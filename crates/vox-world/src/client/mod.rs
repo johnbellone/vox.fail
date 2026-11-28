@@ -974,6 +974,17 @@ impl WorldClient {
         self.floor.is_some_and(|f| c[1] < f) || self.view.solid(c)
     }
 
+    /// How the biome you're standing in changes moving (`vox_core::biome::rules`): its speed
+    /// on the block under your feet, and its gravity.
+    pub fn biome_rules(&self) -> vox_core::biome::Rules {
+        let Some(src) = self.biome_source else { return vox_core::biome::Rules::default() };
+        let [x, y, z] = self.body.pos.map(|v| v.floor() as i32);
+        let below = self.view.get([x, y - 1, z]);
+        let ground = (below != 0).then(|| self.block_name(below));
+        let h = src.height(x, z).unwrap_or(y - 1);
+        vox_core::biome::rules(src.at(x, z, h), ground)
+    }
+
     /// The air where you are.
     pub fn air(&self) -> Option<Air> {
         let p = Vec3::from(self.body.pos) * self.block_size + Vec3::Y * 1.6;

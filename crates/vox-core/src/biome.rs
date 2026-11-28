@@ -86,8 +86,41 @@ pub struct Biome {
     pub plants: Vec<(String, f32)>,
     /// small plants and how many per m²
     pub cover: Vec<(String, f32)>,
-    /// walking speed on its ground (not applied yet: biomes phase 6)
+    /// walking speed on its natural ground (its `ground.top` blocks), as a factor
     pub speed: f32,
+    /// gravity anywhere in it, as a factor (space is light)
+    #[serde(default = "one")]
+    pub gravity: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+/// How a biome changes moving through it: a walking speed factor and a gravity factor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rules {
+    pub speed: f32,
+    pub gravity: f32,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Rules { speed: 1.0, gravity: 1.0 }
+    }
+}
+
+/// The rules for someone standing in `biome` on a block named `ground` (`None` in the air):
+/// slowed only on the biome's own natural ground, so a road through the desert is walked at
+/// full speed; gravity everywhere in it. Kept within 0.2-1 (speed) and 0.1-1 (gravity), so data
+/// can't make anyone faster or heavier than the server's move checks allow for.
+pub fn rules(biome: BiomeId, ground: Option<&str>) -> Rules {
+    let b = table().get(biome);
+    let natural = ground.is_some_and(|g| b.ground.top.iter().any(|t| t == g));
+    Rules {
+        speed: if natural { b.speed.clamp(0.2, 1.0) } else { 1.0 },
+        gravity: b.gravity.clamp(0.1, 1.0),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -386,6 +419,22 @@ mod tests {
         assert_eq!(at(1, 0, 0, SEA - 3), i.sea);
         assert_eq!(at(1, 0, 0, SEA + 1), i.beach);
         assert_ne!(at(1, 0, 0, SEA + 40), i.beach);
+    }
+
+    #[test]
+    fn rules_slow_you_on_natural_ground_only() {
+        let t = table();
+        let desert = t.id("desert").unwrap();
+        assert!(rules(desert, Some("sand")).speed < 1.0);
+        assert_eq!(rules(desert, Some("cobblestone")).speed, 1.0);
+        assert_eq!(rules(desert, None).speed, 1.0);
+        let space = t.id("space").unwrap();
+        assert!(rules(space, None).gravity < 0.5);
+        assert_eq!(rules(t.id("meadow").unwrap(), Some("grass")), Rules::default());
+        for b in 0..t.biomes.len() as BiomeId {
+            let r = rules(b, Some(&t.get(b).ground.top[0]));
+            assert!((0.2..=1.0).contains(&r.speed) && (0.1..=1.0).contains(&r.gravity));
+        }
     }
 
     #[test]
