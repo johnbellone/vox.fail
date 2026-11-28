@@ -102,6 +102,7 @@ pub fn entities(text: &str) -> Result<Vec<Component>, String> {
     let mut json = world.and_then(|w| w.as_object()).cloned().unwrap_or_default();
     json.remove("portals");
     json.remove("objective");
+    json.remove("vehicles");
     out.push(Component::Settings(Settings { json: serde_json::to_string(&json).map_err(|e| e.to_string())? }));
     for c in &mut out {
         c.tidy();
@@ -455,6 +456,22 @@ mod tests {
         assert_eq!(objective.name, "the altar");
         assert_eq!(objective.radius, 6.0);
         assert!(all.iter().any(|c| matches!(c, Component::Portal(_))));
+    }
+
+    #[test]
+    fn vehicles_are_not_settings() {
+        let text = r#"{"world":{"sky":"void","vehicles":[{"kind":"fastback","at":[1,2,3],"yaw":0.5}]}}"#;
+        let all = entities(text).unwrap();
+        let json = all
+            .iter()
+            .find_map(|c| match c {
+                Component::Settings(s) => Some(s.json.as_str()),
+                _ => None,
+            })
+            .expect("settings");
+        let s: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(s["sky"], "void");
+        assert!(s.get("vehicles").is_none());
     }
 
     #[test]
