@@ -2,22 +2,52 @@
     "def": {
         "id": "fastback_wheel",
         "name": "Fastback wheel",
-        "tags": ["vehicle", "part"],
-        "pivot": [4, 0, 4],
-        "place": { "on": ["floor"], "footprint": [[0, 0], [1, 0], [0, 1], [1, 1]], "height": 1 },
+        "tags": [
+            "vehicle",
+            "part"
+        ],
+        "pivot": [
+            4,
+            0,
+            4
+        ],
+        "place": {
+            "on": [
+                "floor"
+            ],
+            "footprint": [
+                [
+                    0,
+                    0
+                ],
+                [
+                    1,
+                    0
+                ],
+                [
+                    0,
+                    1
+                ],
+                [
+                    1,
+                    1
+                ]
+            ],
+            "height": 1
+        },
         "collide": "none",
         "palette_version": 1
     },
     "recipe": {
         "version": 1, "scale": "prop", "seed": 7, "size": [8, 3, 8],
         "ops": [
-            { "lathe": { "axis_at": [4, 4], "from_y": 0, "profile": [4, 4, 4], "mat": "rubber", "tone": 0 } },
-            { "lathe": { "axis_at": [4, 4], "from_y": 2, "profile": [3], "mat": "black", "tone": 1 } },
-            { "cut": { "from": [2, 2, 3], "to": [2, 2, 3] } },
-            { "cut": { "from": [6, 2, 3], "to": [6, 2, 3] } },
-            { "cut": { "from": [3, 2, 6], "to": [3, 2, 6] } },
-            { "cut": { "from": [5, 2, 6], "to": [5, 2, 6] } },
-            { "cut": { "from": [4, 2, 1], "to": [4, 2, 1] } }
+            {"lathe": {"axis_at": [4, 4], "from_y": 0, "profile": [4, 4, 4], "mat": "rubber", "tone": 0}},
+            {"lathe": {"axis_at": [4, 4], "from_y": 2, "profile": [3], "mat": "iron", "tone": 1}},
+            {"cut": {"from": [2, 2, 3], "to": [2, 2, 3]}},
+            {"cut": {"from": [6, 2, 3], "to": [6, 2, 3]}},
+            {"cut": {"from": [3, 2, 6], "to": [3, 2, 6]}},
+            {"cut": {"from": [5, 2, 6], "to": [5, 2, 6]}},
+            {"cut": {"from": [4, 2, 1], "to": [4, 2, 1]}}
         ]
     }
 }
