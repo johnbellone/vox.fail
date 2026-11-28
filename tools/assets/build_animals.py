@@ -904,7 +904,8 @@ def pub():
     owner on 2026-11-28): bald, a full dark beard, one gold hoop earring and a big closed-eye
     grin, as on the cover. An expat in Sayulita, Mexico, who runs a B&B on the beach from his
     bitcoin winnings, always talking cryptography. A navy jacket over an open white shirt, khaki
-    shorts and sandals. Props: a joint (its ember glows), its smoke, a bitcoin and dizzy stars.
+    shorts and sandals. Props: a joint (its ember glows), its smoke, a bitcoin, a golden key and
+    dizzy stars.
 
     The head is 1.25 cm voxels (res=4) so the beard, the ears and the earring have some detail;
     the beard keeps clear of the face kit's mouth, which sits on the face plane (z = 0.30)."""
@@ -1041,6 +1042,17 @@ def pub():
     for x in (-2, -1):
         for y in (5, -6):
             coin.v[(x, y, 1)] = (250, 240, 200)
+    # a big golden key (16 cm, so it reads): a ring bow, a shaft, two bits. Not your keys,
+    # not your coins.
+    # held by the shaft, the bow standing up past his fingers (local -y runs out of the hand)
+    key = Vox(R)
+    for x in range(-6, 7):
+        for y in range(-6, 7):
+            if 3.0 <= math.hypot(x, y) <= 6.0:
+                for z in (0, 1):
+                    key.v[(x, y - 22, z)] = (230, 186, 62)
+    key.box(-1, 1, -16, 2, 0, 2, (230, 186, 62))
+    key.box(1, 5, 0, 2, 0, 2, (204, 160, 46)).box(1, 4, -4, -2, 0, 2, (204, 160, 46))
     # dizzy stars: a ring of five over his head, built four times a few degrees further round;
     # the clip shows one frame after another, so the ring spins (props can't turn, only show)
     def star_ring(turn):
@@ -1058,6 +1070,7 @@ def pub():
         dict(name="joint", parent="LowerArm_R", at=GRIP, rot=(-70, 0, 0), off=(0, 0, 0), vox=joint),
         dict(name="smoke", parent="Head", at=(0.04, 0.05, 0.33), rot=(0, 0, 0), off=(0, 0, 0), vox=smoke),
         dict(name="coin", parent="LowerArm_L", at=GRIP, rot=(0, 0, 0), off=(0, 0, 0), vox=coin),
+        dict(name="key", parent="LowerArm_R", at=GRIP, rot=(0, 0, 0), off=(0, 0, 0), vox=key),
     ] + [dict(name=f"stars{k}", parent="Head", at=(0.0, 0.66, 0.0), rot=(0, 0, 0), off=(0, 0, 0), vox=star_ring(k / 20.0)) for k in range(4)]
     return dict(name="pub", label="Pub", parts=p, props=props, mouth=(0, 0.0, 0.0), tail_at=None, tail_sway=None,
                 note="Pub from the comic From the Brain of Michael Collins: bald, a full dark beard, one gold earring; a beach B&B in Sayulita paid for in bitcoin, a joint and a cryptography lecture.")
@@ -1348,6 +1361,40 @@ def clips_for(name):
             return {"Head": (-16 * k, 0, 4 * k), "Hips": (-5 * k + shake, 0, 0), "UpperArm_L": (shake * 2, 0, 6 + 8 * k),
                     "UpperArm_R": (-shake * 2, 0, -6 - 8 * k), "_hip": (0, abs(osc(t, 0.16, 0.012)) * k, 0)}
         C.append(("Toasty!", 2.0, toasty, lambda t: face("eyes_shut", "brows_raised", "mouth_open" if (t % 0.32) < 0.16 else "mouth_grin")))
+
+        def keys(t):
+            # not your keys, not your coins: a golden key held up and wagged at the camera
+            k = env(t, 0.0, 2.8, 0.3)
+            wag = osc(t, 0.36, 16) * env(t, 0.4, 2.3, 0.15)
+            return {"UpperArm_R": (-115 * k, 0, -6 - 6 * k), "LowerArm_R": (-14 - 40 * k, 0, wag),
+                    "Head": (-4 * k, 0, -8 * k + osc(t, 0.72, 4) * k), "Hips": (-3 * k, 0, 0),
+                    "UpperArm_L": (4, 0, 6 + 6 * k)}
+        C.append(("Not your keys", 2.8, keys, lambda t: face("eyes_squint" if (t % 0.9) < 0.5 else "eyes_open", "brows_raised",
+                                                             ("mouth_open" if (t % 0.24) < 0.12 else "mouth_smirk") if 0.3 < t < 2.4 else "mouth_smirk"),
+                  lambda t: {"key"}))
+
+        def pass_it(t):
+            # puff puff pass: a last puff out of the side of his mouth, then the joint held out to
+            # you, eyebrows going
+            k = env(t, 0.5, 2.9, 0.35)
+            lean = env(t, 0.7, 2.6, 0.3)
+            return {"UpperArm_R": (-78 * k, 0, -6 + 14 * k), "LowerArm_R": (-14 - 10 * k, 0, 0),
+                    "Hips": (-7 * lean, 0, 0), "Head": (6 * lean, 0, -6 * lean), "UpperArm_L": (4, 0, 6 + 4 * lean)}
+        C.append(("Puff puff pass", 3.0, pass_it, lambda t: face("eyes_squint" if t < 0.8 else "eyes_open",
+                                                                 "brows_raised" if (t > 0.9 and (t % 0.4) < 0.2) else "brows_normal",
+                                                                 "mouth_o" if t < 0.6 else "mouth_grin"),
+                  lambda t: {"joint", "smoke"} if t < 0.7 else {"joint"}))
+
+        def vida(t):
+            # pura vida: a sunny Sayulita wave over his head, hips swaying, knees bobbing
+            k = env(t, 0.0, 3.0, 0.3)
+            sway = osc(t, 0.8, 7) * k
+            bob = abs(osc(t, 0.8, 1.0)) * k
+            return {"UpperArm_L": (-20 * k, 0, 6 + 140 * k), "LowerArm_L": (-14 - 30 * k + osc(t, 0.4, 18) * k, 0, 0),
+                    "UpperArm_R": (6, 0, -6 - 10 * k), "Hips": (0, 0, sway), "Head": (-4 * k, 0, -sway * 0.8),
+                    "UpperLeg_L": (-10 * bob, 0, 0), "UpperLeg_R": (-10 * bob, 0, 0), "LowerLeg_L": (18 * bob, 0, 0),
+                    "LowerLeg_R": (18 * bob, 0, 0), "_hip": (0, -0.03 * bob, 0)}
+        C.append(("Pura vida", 3.0, vida, lambda t: face("eyes_squint", "brows_raised", "mouth_grin")))
     elif name == "peanut":
         def tip(t):
             k = env(t, 0.05, 1.15, 0.25)
