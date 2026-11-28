@@ -904,8 +904,8 @@ def pub():
     owner on 2026-11-28): bald, a full dark beard, one gold hoop earring and a big closed-eye
     grin, as on the cover. An expat in Sayulita, Mexico, who runs a B&B on the beach from his
     bitcoin winnings, always talking cryptography. A navy jacket over an open white shirt, khaki
-    shorts and sandals. Props: a joint (its ember glows), its smoke, a bitcoin, a golden key and
-    dizzy stars.
+    shorts and sandals. Props: a joint (its ember glows), its smoke, a bitcoin, a golden key, a
+    straw Panama hat for the hat tip, and dizzy stars.
 
     The head is 1.25 cm voxels (res=4) so the beard, the ears and the earring have some detail;
     the beard keeps clear of the face kit's mouth, which sits on the face plane (z = 0.30)."""
@@ -1053,6 +1053,25 @@ def pub():
                     key.v[(x, y - 22, z)] = (230, 186, 62)
     key.box(-1, 1, -16, 2, 0, 2, (230, 186, 62))
     key.box(1, 5, 0, 2, 0, 2, (204, 160, 46)).box(1, 4, -4, -2, 0, 2, (204, 160, 46))
+    # a straw Panama hat for the hat tip: on his head, and the same hat in his hand (held by the
+    # front of the brim, crown away from the palm); the clip swaps one for the other
+    def panama(to):
+        v = Vox(R)
+        straw, weave, band = (226, 204, 150), (204, 180, 124), (44, 36, 32)
+        for x in range(-34, 35):
+            for z in range(-34, 35):
+                d = math.hypot(x, z)
+                if d <= 34:                                                   # the brim
+                    v.v[to(x, 0, z)] = weave if (x + z) % 3 == 0 else straw
+                    if d >= 32:
+                        v.v[to(x, 1, z)] = straw                              # its turned-up edge
+                for y in range(1, 15):
+                    r = 23 - max(0, y - 10) * 1.5                             # the crown, rounding at the top
+                    if d <= r and not (y == 14 and abs(x) <= 1):              # a crease along the top
+                        v.v[to(x, y, z)] = band if 1 <= y <= 3 else (weave if (x + y + z) % 4 == 0 else straw)
+        return v
+    hat_on = panama(lambda x, y, z: (x, y, z))
+    hat_held = panama(lambda x, y, z: (x, z - 30, y))
     # dizzy stars: a ring of five over his head, built four times a few degrees further round;
     # the clip shows one frame after another, so the ring spins (props can't turn, only show)
     def star_ring(turn):
@@ -1071,6 +1090,8 @@ def pub():
         dict(name="smoke", parent="Head", at=(0.04, 0.05, 0.33), rot=(0, 0, 0), off=(0, 0, 0), vox=smoke),
         dict(name="coin", parent="LowerArm_L", at=GRIP, rot=(0, 0, 0), off=(0, 0, 0), vox=coin),
         dict(name="key", parent="LowerArm_R", at=GRIP, rot=(0, 0, 0), off=(0, 0, 0), vox=key),
+        dict(name="hat", parent="Head", at=(0.0, 0.47, 0.0), rot=(-6, 0, 0), off=(0, 0, 0), vox=hat_on),
+        dict(name="hat_held", parent="LowerArm_R", at=GRIP, rot=(0, 0, 0), off=(0, 0, 0), vox=hat_held),
     ] + [dict(name=f"stars{k}", parent="Head", at=(0.0, 0.66, 0.0), rot=(0, 0, 0), off=(0, 0, 0), vox=star_ring(k / 20.0)) for k in range(4)]
     return dict(name="pub", label="Pub", parts=p, props=props, mouth=(0, 0.0, 0.0), tail_at=None, tail_sway=None,
                 note="Pub from the comic From the Brain of Michael Collins: bald, a full dark beard, one gold earring; a beach B&B in Sayulita paid for in bitcoin, a joint and a cryptography lecture.")
@@ -1362,6 +1383,33 @@ def clips_for(name):
                     "UpperArm_R": (-shake * 2, 0, -6 - 8 * k), "_hip": (0, abs(osc(t, 0.16, 0.012)) * k, 0)}
         C.append(("Toasty!", 2.0, toasty, lambda t: face("eyes_shut", "brows_raised", "mouth_open" if (t % 0.32) < 0.16 else "mouth_grin")))
 
+        def tip(t):
+            # a dramatic hat tip: a finger to the brim, the hat swept off in a big arc, a deep bow
+            # with one foot back and the other arm flung out, held, then up and the hat back on
+            reach = env(t, 0.15, 0.95, 0.3)                    # hand up to the brim
+            sweep = min(1.0, max(0.0, (t - 0.85) / 0.6))        # 0.85-1.45: off, out and down
+            sweep = sweep * sweep * (3 - 2 * sweep)
+            bow = env(t, 1.0, 3.0, 0.45)                       # down into the bow and up again
+            back = env(t, 2.55, 3.4, 0.25)                     # the hat goes back on
+            out = 1.0 - min(1.0, max(0.0, (t - 2.55) / 0.35))
+            # up past his face to the brim (the arm high, the forearm folded over), then out
+            ua = -165 * reach * (1 - sweep) + (-40 - 30 * sweep) * sweep * out - 160 * back
+            la = -14 - 62 * reach * (1 - sweep) - 20 * sweep * out - 55 * back
+            uz = -6 + 26 * reach * (1 - sweep) - 70 * sweep * out + 22 * back
+            return {"UpperArm_R": (ua, 0, uz), "LowerArm_R": (la, 0, 0),
+                    "UpperArm_L": (-20 * bow, 0, 6 + 80 * bow), "LowerArm_L": (-14 - 10 * bow, 0, 0),
+                    "Hips": (32 * bow, 0, 0), "Head": (14 * bow - 6 * back, 0, 0),
+                    "UpperLeg_R": (22 * bow, 0, 0), "LowerLeg_R": (18 * bow, 0, 0), "UpperLeg_L": (-12 * bow, 0, 0),
+                    "_hip": (0, -0.05 * bow, -0.04 * bow)}
+
+        def tip_face(t):
+            if t < 0.9:
+                return face("eyes_open", "brows_raised", "mouth_smirk")
+            if t < 2.5:
+                return face("eyes_shut", "brows_raised", "mouth_grin")
+            return face("eyes_squint", "brows_raised", "mouth_smirk")
+        C.append(("Hat tip", 3.5, tip, tip_face, lambda t: {"hat_held"} if 0.9 <= t < 3.0 else {"hat"}))
+
         def keys(t):
             # not your keys, not your coins: a golden key held up and wagged at the camera
             k = env(t, 0.0, 2.8, 0.3)
@@ -1385,16 +1433,6 @@ def clips_for(name):
                                                                  "mouth_o" if t < 0.6 else "mouth_grin"),
                   lambda t: {"joint", "smoke"} if t < 0.7 else {"joint"}))
 
-        def vida(t):
-            # pura vida: a sunny Sayulita wave over his head, hips swaying, knees bobbing
-            k = env(t, 0.0, 3.0, 0.3)
-            sway = osc(t, 0.8, 7) * k
-            bob = abs(osc(t, 0.8, 1.0)) * k
-            return {"UpperArm_L": (-20 * k, 0, 6 + 140 * k), "LowerArm_L": (-14 - 30 * k + osc(t, 0.4, 18) * k, 0, 0),
-                    "UpperArm_R": (6, 0, -6 - 10 * k), "Hips": (0, 0, sway), "Head": (-4 * k, 0, -sway * 0.8),
-                    "UpperLeg_L": (-10 * bob, 0, 0), "UpperLeg_R": (-10 * bob, 0, 0), "LowerLeg_L": (18 * bob, 0, 0),
-                    "LowerLeg_R": (18 * bob, 0, 0), "_hip": (0, -0.03 * bob, 0)}
-        C.append(("Pura vida", 3.0, vida, lambda t: face("eyes_squint", "brows_raised", "mouth_grin")))
     elif name == "peanut":
         def tip(t):
             k = env(t, 0.05, 1.15, 0.25)
