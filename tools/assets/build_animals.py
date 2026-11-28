@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the animal avatars (Blue the pit bull, peanut, dog, cat, rhino, donkey, capybara, and the Brain) on the shared block rig.
+"""Build the animal avatars (Blue the pit bull, peanut, dog, cat, rhino, donkey, capybara, the Brain and Pub) on the shared block rig.
 
 Starts from the lead's prop-free rig (assets/models/variants/character_rigged.glb) so every character
 keeps the same node tree, the 100 body clips, the 24 face clips and the swappable face parts. Each
@@ -898,6 +898,205 @@ def brain():
                 note="The Brain from the comic From the Brain of Michael Collins: a pink brain with round glasses in a jar of sloshing fluid, on a professor in a red plaid flannel shirt.")
 
 
+def pub():
+    """Pub, from the comic From the Brain of Michael Collins (the requester's own; Pub is a real
+    friend who agreed to be drawn, an exception to the no-likeness rule made by the project's
+    owner on 2026-11-28): bald, a full dark beard, one gold hoop earring and a big closed-eye
+    grin, as on the cover. An expat in Sayulita, Mexico, who runs a B&B on the beach from his
+    bitcoin winnings, always talking cryptography. A navy jacket over an open white shirt, khaki
+    shorts and sandals. Props: a joint (its ember glows), its smoke, a bitcoin, a golden key, a
+    straw Panama hat for the hat tip, and dizzy stars.
+
+    The head is 1.25 cm voxels (res=4) so the beard, the ears and the earring have some detail;
+    the beard keeps clear of the face kit's mouth, which sits on the face plane (z = 0.30)."""
+    R = 4
+    skin, shade, shine = (150, 96, 64), (126, 78, 50), (164, 107, 73)
+    beard, beard_lt, beard_grey = (34, 27, 25), (56, 43, 36), (118, 108, 100)
+    jacket, jacket_dk, shirt = (34, 42, 70), (24, 30, 52), (240, 238, 232)
+    khaki, sandal, gold = (194, 172, 126), (104, 70, 44), (234, 190, 70)
+
+    def torso(t):
+        t.paint(lambda x, y, z: True, jacket)
+        t.paint(lambda x, y, z: z == 3 and -2 <= x <= 1 and y >= 2, shirt)             # the open shirt
+        t.paint(lambda x, y, z: z == 3 and x in (-3, 2) and y >= 3, jacket_dk)          # lapels
+        t.box(-2, 0, 10, 11, 3, 5, shirt).box(0, 2, 10, 11, 3, 5, shirt)                 # the collar's points
+        t.paint(lambda x, y, z: z == 3 and x == 3 and y == 6, jacket_dk)                # a breast pocket
+        t.paint(lambda x, y, z: y <= 1, khaki)                                          # shorts at the waist
+
+    def arm(side, ua, la):
+        ua.paint(lambda x, y, z: True, jacket)
+        la.paint(lambda x, y, z: True, jacket)
+        la.paint(lambda x, y, z: y == -3, jacket_dk)                                     # cuffs
+        la.paint(lambda x, y, z: y <= -4, skin)
+
+    def leg(side, ul, ll):
+        ul.paint(lambda x, y, z: True, khaki)
+        ll.paint(lambda x, y, z: True, skin)                                             # bare shins
+        ll.paint(lambda x, y, z: y >= -1, khaki)                                         # the shorts' hem
+        ll.paint(lambda x, y, z: y == -6, sandal)                                        # soles
+        ll.paint(lambda x, y, z: y == -5 and (x + z) % 2 == 0, sandal)                    # straps
+
+    p = standard_body(jacket, torso, arm, leg, skin)
+
+    # ---- the head: a rounded, bald box with the face on its front plane (z = 0.30)
+    h = Vox(R)
+    for x in range(-28, 28):
+        for y in range(-8, 44):
+            for z in range(-24, 24):
+                # rounded more on top (a bald dome) than at the jaw
+                rx = max(0.0, abs(x + 0.5) - 20) / 8.0
+                rz = max(0.0, abs(z + 0.5) - 16) / 8.0
+                ry = max(0.0, (y + 0.5) - 30) / 14.0 if y >= 30 else max(0.0, -2 - (y + 0.5)) / 6.0
+                if rx * rx + ry * ry + rz * rz <= 1.0:
+                    h.v[(x, y, z)] = skin
+    # shading: a darker jaw and sides, a shine on the crown
+    for k in list(h.v):
+        x, y, z = k
+        if y < 2 or abs(x + 0.5) > 25:
+            h.v[k] = shade
+        # a soft shine on the crown, up and to one side, where the light catches a bald head
+        if y >= 36 and (x + 6) ** 2 + (z - 8) ** 2 < 90:
+            h.v[k] = shine
+    # ears, and the earring on his right ear (-x)
+    for x0 in (-31, 28):
+        h.box(x0, x0 + 3, 14, 27, -2, 5, skin).paint(lambda x, y, z: x0 <= x < x0 + 3 and 14 <= y < 27 and -2 <= z < 5 and (y in (14, 26) or z in (-2, 4)), shade)
+    for y in range(6, 15):
+        for z in range(-1, 6):
+            r = math.hypot(y + 0.5 - 10.5, z + 0.5 - 2.5)
+            if 2.2 <= r < 3.4:
+                h.v[(-32, y, z)] = gold
+
+    # ---- the beard: dark, full, round the mouth (left clear for the face kit) and up the jaw
+    def beard_c(x, y, z):
+        n = (x * 7 + y * 13 + z * 5) % 41
+        return beard_grey if n == 0 else (beard_lt if n < 9 else beard)
+    for k in list(h.v):
+        x, y, z = k
+        on_front = z >= 22
+        cheek = on_front and y < 14 and abs(x + 0.5) > 12.5
+        jaw = y < 0
+        sides = abs(x + 0.5) > 22 and y < 18 and z > -4
+        # round the mouth too: the face kit's mouth draws just in front of the face plane, so the
+        # beard can be coloured under it (only the bulk below keeps out of its way)
+        if cheek or jaw or sides or (on_front and y < 9):
+            h.v[k] = beard_c(x, y, z)
+    # bulk: the beard stands out from the face and hangs below the jaw
+    for x in range(-24, 24):
+        for y in range(-13, 10):
+            for z in range(14, 27):
+                if (x, y, z) in h.v:
+                    continue
+                ax = abs(x + 0.5)
+                # thickest at the chin, thinning up the cheeks
+                front = 24 + (2 if y < 0 else (1 if y < 4 else 0)) - (1 if ax > 16 else 0)
+                low = -13 + int(ax * ax / 60.0)
+                if z < front and y >= low and (y < 0 or ax > 12.5) and (z >= 20 or y < -8):
+                    h.v[(x, y, z)] = beard_c(x, y, z)
+    # an oval of lip and skin behind the mouth: the face kit's mouths are dark lines, which vanish
+    # on a dark beard (as on the cover, the grin shows through the beard)
+    for x in range(-12, 12):
+        for y in range(-1, 10):
+            if ((x + 0.5) / 11.5) ** 2 + ((y - 4.0) / 5.6) ** 2 <= 1.0:
+                h.v[(x, y, 23)] = (138, 84, 62) if ((x + 0.5) / 11.5) ** 2 + ((y - 4.0) / 5.6) ** 2 > 0.75 else skin
+        # the moustache over the mouth, and a nose above it
+    for x in range(-13, 13):
+        for y in range(9, 12):
+            if abs(x + 0.5) < 12.5 - (y - 9) * 1.5:
+                h.v[(x, y, 24)] = beard_c(x, y, 24)
+    h.box(-3, 3, 11, 16, 24, 26, skin).box(-2, 2, 15, 18, 24, 25, skin).box(-2, 2, 11, 13, 26, 27, skin)
+    h.paint(lambda x, y, z: z == 25 and y == 11 and -2 <= x < 2, shade)
+    p["Head"] = h
+
+    # ---- props
+    joint = Vox(R)
+    for y in range(-9, 1):
+        w = 1 if y > -5 else 2                                                           # a cone: wider at the lit end
+        joint.box(0, w, y, y + 1, 0, w, (238, 234, 224))
+    joint.box(0, 1, 0, 2, 0, 1, (190, 150, 96))                                          # the filter
+    joint.box(0, 2, -10, -9, 0, 2, (255, 110, 30)).box(0, 2, -11, -10, 0, 2, (150, 146, 142))   # ember and ash
+    smoke = Vox(R)
+    # out of the corner of his mouth and away to his left, curling up as it goes, so it doesn't
+    # hide his eyes
+    rng = [(0, 0, 0, 2.2), (4, 1, 2, 2.8), (9, 3, 4, 3.2), (14, 6, 5, 3.6), (19, 10, 6, 4.0), (23, 15, 7, 4.4), (25, 21, 7, 4.6)]
+    for cx, cy, cz, r in rng:
+        for x in range(int(cx - r) - 1, int(cx + r) + 2):
+            for y in range(int(cy - r) - 1, int(cy + r) + 2):
+                for z in range(int(cz - r) - 1, int(cz + r) + 2):
+                    if (x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2 <= r * r and (x * 5 + y * 3 + z) % 4 != 0:
+                        smoke.v[(x, y, z)] = (226, 228, 232, 110)
+    coin = Vox(R)
+    # a big cartoon coin (20 cm), so it reads at a distance
+    for x in range(-8, 8):
+        for y in range(-8, 8):
+            d = math.hypot(x + 0.5, y + 0.5)
+            if d <= 8.0:
+                coin.v[(x, y, 0)] = (176, 128, 30) if d > 6.8 else (236, 178, 40)
+                coin.v[(x, y, -1)] = (176, 128, 30)
+    # the B, two voxels to a stroke, and the two strokes through it
+    B = ["####.", "#...#", "####.", "#...#", "####."]
+    for row, line in enumerate(B):
+        for col, ch in enumerate(line):
+            if ch == "#":
+                for dy in (0, 1):
+                    coin.v[(col - 3 + (col > 0) * 0, 4 - row * 2 - dy, 1)] = (250, 240, 200)
+    for x in (-2, -1):
+        for y in (5, -6):
+            coin.v[(x, y, 1)] = (250, 240, 200)
+    # a big golden key (16 cm, so it reads): a ring bow, a shaft, two bits. Not your keys,
+    # not your coins.
+    # held by the shaft, the bow standing up past his fingers (local -y runs out of the hand)
+    key = Vox(R)
+    for x in range(-6, 7):
+        for y in range(-6, 7):
+            if 3.0 <= math.hypot(x, y) <= 6.0:
+                for z in (0, 1):
+                    key.v[(x, y - 22, z)] = (230, 186, 62)
+    key.box(-1, 1, -16, 2, 0, 2, (230, 186, 62))
+    key.box(1, 5, 0, 2, 0, 2, (204, 160, 46)).box(1, 4, -4, -2, 0, 2, (204, 160, 46))
+    # a straw Panama hat for the hat tip: on his head, and the same hat in his hand (held by the
+    # front of the brim, crown away from the palm); the clip swaps one for the other
+    def panama(to):
+        v = Vox(R)
+        straw, weave, band = (226, 204, 150), (204, 180, 124), (44, 36, 32)
+        for x in range(-34, 35):
+            for z in range(-34, 35):
+                d = math.hypot(x, z)
+                if d <= 34:                                                   # the brim
+                    v.v[to(x, 0, z)] = weave if (x + z) % 3 == 0 else straw
+                    if d >= 32:
+                        v.v[to(x, 1, z)] = straw                              # its turned-up edge
+                for y in range(1, 15):
+                    r = 23 - max(0, y - 10) * 1.5                             # the crown, rounding at the top
+                    if d <= r and not (y == 14 and abs(x) <= 1):              # a crease along the top
+                        v.v[to(x, y, z)] = band if 1 <= y <= 3 else (weave if (x + y + z) % 4 == 0 else straw)
+        return v
+    hat_on = panama(lambda x, y, z: (x, y, z))
+    hat_held = panama(lambda x, y, z: (x, z - 30, y))
+    # dizzy stars: a ring of five over his head, built four times a few degrees further round;
+    # the clip shows one frame after another, so the ring spins (props can't turn, only show)
+    def star_ring(turn):
+        v = Vox(R)
+        for i in range(5):
+            a = 2 * math.pi * (i / 5 + turn)
+            cx, cz = 22 * math.cos(a), 22 * math.sin(a)
+            cy = 3 * math.sin(2 * a)
+            for dx, dy, dz in [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
+                               (2, 0, 0), (-2, 0, 0), (0, 2, 0), (0, -2, 0)]:
+                v.v[(round(cx) + dx, round(cy) + dy, round(cz) + dz)] = (255, 220, 60)
+            v.v[(round(cx), round(cy), round(cz))] = (255, 250, 200)
+        return v
+    props = [
+        dict(name="joint", parent="LowerArm_R", at=GRIP, rot=(-70, 0, 0), off=(0, 0, 0), vox=joint),
+        dict(name="smoke", parent="Head", at=(0.04, 0.05, 0.33), rot=(0, 0, 0), off=(0, 0, 0), vox=smoke),
+        dict(name="coin", parent="LowerArm_L", at=GRIP, rot=(0, 0, 0), off=(0, 0, 0), vox=coin),
+        dict(name="key", parent="LowerArm_R", at=GRIP, rot=(0, 0, 0), off=(0, 0, 0), vox=key),
+        dict(name="hat", parent="Head", at=(0.0, 0.47, 0.0), rot=(-6, 0, 0), off=(0, 0, 0), vox=hat_on),
+        dict(name="hat_held", parent="LowerArm_R", at=GRIP, rot=(0, 0, 0), off=(0, 0, 0), vox=hat_held),
+    ] + [dict(name=f"stars{k}", parent="Head", at=(0.0, 0.66, 0.0), rot=(0, 0, 0), off=(0, 0, 0), vox=star_ring(k / 20.0)) for k in range(4)]
+    return dict(name="pub", label="Pub", parts=p, props=props, mouth=(0, 0.0, 0.0), tail_at=None, tail_sway=None,
+                note="Pub from the comic From the Brain of Michael Collins: bald, a full dark beard, one gold earring; a beach B&B in Sayulita paid for in bitcoin, a joint and a cryptography lecture.")
+
+
 # ----------------------------------------------------------------------------------------------
 # Own clips
 # ----------------------------------------------------------------------------------------------
@@ -1110,6 +1309,130 @@ def clips_for(name):
             return {"UpperArm_R": (-70 * k, 0, -6 + 10 * k), "LowerArm_R": (-14 - 60 * k, 0, osc(t, 0.3, 18) * g),
                     "Head": (4 * k, osc(t, 0.35, 14) * g, 0), "Hips": (2 * k, 0, 0)}
         C.append(("Fact check", 2.0, check, lambda t: face("eyes_squint", "brows_angry", "mouth_frown" if (t % 0.7) < 0.5 else "mouth_wavy")))
+    elif name == "pub":
+        def drag(t):
+            # the joint up to his lips, a long draw (his eyes widening as it goes), down and a slow
+            # exhale, and then it hits him: dizzy, head circling, stars round his head
+            up = env(t, 0.1, 1.5, 0.35)
+            back = env(t, 1.4, 2.6, 0.35)
+            d = env(t, 2.5, 4.15, 0.3)
+            return {"UpperArm_R": (-80 * up, 0, -6 + 40 * up - 10 * d), "LowerArm_R": (-14 - 46 * up, 0, 0),
+                    "UpperArm_L": (4, 0, 6 + 4 * back + 14 * d),
+                    "Head": (-12 * back + 4 * up + osc(t, 0.7, 9) * d, 0, osc(t, 0.7, 9, 0.25) * d),
+                    "Hips": (-3 * back, 0, osc(t, 1.4, 5) * d),
+                    "UpperLeg_L": (0, 0, osc(t, 1.4, -3) * d), "UpperLeg_R": (0, 0, osc(t, 1.4, -3) * d),
+                    "_hip": (osc(t, 1.4, 0.03) * d, 0, 0)}
+
+        def drag_face(t):
+            if t < 0.45:
+                return face("eyes_open", "brows_normal", "mouth_smirk")
+            if t < 1.45:
+                # the inhale: small eyes growing big
+                eyes = "eyes_squint" if t < 0.78 else ("eyes_open" if t < 1.1 else "eyes_wide")
+                return face(eyes, "brows_normal" if t < 1.1 else "brows_raised", "mouth_pout")
+            if t < 2.5:
+                return face("eyes_wide" if t < 1.8 else "eyes_squint", "brows_raised", "mouth_o" if t < 2.2 else "mouth_smirk")
+            # dizzy: the eyes roll round, then cross out, the mouth wobbles
+            if t < 3.3:
+                roll = ["eyes_left", "eyes_up", "eyes_right", "eyes_squint"][int((t - 2.5) / 0.11) % 4]
+                return face(roll, "brows_worried", "mouth_wavy")
+            return face("eyes_x", "brows_worried", "mouth_wavy" if (t % 0.4) < 0.2 else "mouth_open")
+
+        def drag_props(t):
+            shown = {"joint"}
+            if 1.45 < t < 2.6:
+                shown.add("smoke")
+            if 2.6 < t < 4.1:
+                shown.add(f"stars{int(t / 0.08) % 4}")
+            return shown
+        C.append(("Slow drag", 4.2, drag, drag_face, drag_props))
+
+        def lecture(t):
+            # "it's all just elliptic curves, man": counting points off on his left hand, the joint
+            # in his right marking the beats
+            k = env(t, 0.0, 2.8, 0.3)
+            beat = osc(t, 0.55, 12) * env(t, 0.3, 2.5, 0.2)
+            return {"UpperArm_L": (-55 * k, 0, 6 - 16 * k), "LowerArm_L": (-14 - 70 * k, 0, 0),
+                    "UpperArm_R": (-35 * k + beat, 0, -6 - 14 * k), "LowerArm_R": (-14 - 60 * k, 0, 0),
+                    "Head": (osc(t, 1.1, 4) * k, osc(t, 1.4, 8) * k, osc(t, 0.9, 4) * k)}
+        C.append(("Elliptic curves", 2.8, lecture, lambda t: face("eyes_open" if (t % 1.2) < 0.9 else "eyes_squint", "brows_raised",
+                                                                    ("mouth_open" if (t % 0.22) < 0.11 else "mouth_grin") if 0.2 < t < 2.5 else "mouth_grin"),
+                  lambda t: {"joint"}))
+
+        def moon(t):
+            # the bitcoin held up to the sky: to the moon
+            k = env(t, 0.0, 2.2, 0.3)
+            return {"UpperArm_L": (-170 * k, 0, 6 + 4 * k), "LowerArm_L": (-14 - 6 * k, 0, 0), "Head": (-20 * k, 0, 6 * k),
+                    "UpperArm_R": (4, 0, -6 - 30 * k), "Hips": (-4 * k, 0, 0), "_hip": (0, 0.03 * env(t, 0.5, 1.6, 0.2), 0)}
+        C.append(("To the moon", 2.2, moon, lambda t: face("eyes_up" if t < 1.6 else "eyes_wide", "brows_raised", "mouth_grin" if t < 1.6 else "mouth_o"),
+                  lambda t: {"coin"}))
+
+        def welcome(t):
+            # welcome to the B&B: arms wide, a little bow
+            k = env(t, 0.0, 2.4, 0.3)
+            bow = env(t, 1.0, 1.9, 0.25)
+            return {"UpperArm_L": (-20 * k, 0, 6 + 70 * k), "UpperArm_R": (-20 * k, 0, -6 - 70 * k), "LowerArm_L": (-14 - 30 * k, 0, 0),
+                    "LowerArm_R": (-14 - 30 * k, 0, 0), "Head": (10 * bow, 0, 0), "Hips": (14 * bow, 0, 0)}
+        C.append(("Welcome to the B&B", 2.4, welcome, lambda t: face("eyes_shut" if 0.3 < t < 2.0 else "eyes_open", "brows_raised", "mouth_grin")))
+
+        def toasty(t):
+            # the laugh from the cover: head back, eyes shut, shoulders shaking
+            k = env(t, 0.0, 2.0, 0.2)
+            shake = osc(t, 0.16, 4) * env(t, 0.2, 1.7, 0.15)
+            return {"Head": (-16 * k, 0, 4 * k), "Hips": (-5 * k + shake, 0, 0), "UpperArm_L": (shake * 2, 0, 6 + 8 * k),
+                    "UpperArm_R": (-shake * 2, 0, -6 - 8 * k), "_hip": (0, abs(osc(t, 0.16, 0.012)) * k, 0)}
+        C.append(("Toasty!", 2.0, toasty, lambda t: face("eyes_shut", "brows_raised", "mouth_open" if (t % 0.32) < 0.16 else "mouth_grin")))
+
+        def tip(t):
+            # a dramatic hat tip: a finger to the brim, the hat swept off in a big arc, a deep bow
+            # with one foot back and the other arm flung out, held, then up and the hat back on
+            reach = env(t, 0.15, 0.95, 0.3)                    # hand up to the brim
+            sweep = min(1.0, max(0.0, (t - 0.85) / 0.6))        # 0.85-1.45: off, out and down
+            sweep = sweep * sweep * (3 - 2 * sweep)
+            bow = env(t, 1.0, 3.0, 0.45)                       # down into the bow and up again
+            back = env(t, 2.55, 3.4, 0.25)                     # the hat goes back on
+            out = 1.0 - min(1.0, max(0.0, (t - 2.55) / 0.35))
+            # up past his face to the brim (the arm high, the forearm folded over), then out
+            ua = -165 * reach * (1 - sweep) + (-40 - 30 * sweep) * sweep * out - 160 * back
+            la = -14 - 62 * reach * (1 - sweep) - 20 * sweep * out - 55 * back
+            uz = -6 + 26 * reach * (1 - sweep) - 70 * sweep * out + 22 * back
+            return {"UpperArm_R": (ua, 0, uz), "LowerArm_R": (la, 0, 0),
+                    "UpperArm_L": (-20 * bow, 0, 6 + 80 * bow), "LowerArm_L": (-14 - 10 * bow, 0, 0),
+                    "Hips": (32 * bow, 0, 0), "Head": (14 * bow - 6 * back, 0, 0),
+                    "UpperLeg_R": (22 * bow, 0, 0), "LowerLeg_R": (18 * bow, 0, 0), "UpperLeg_L": (-12 * bow, 0, 0),
+                    "_hip": (0, -0.05 * bow, -0.04 * bow)}
+
+        def tip_face(t):
+            if t < 0.9:
+                return face("eyes_open", "brows_raised", "mouth_smirk")
+            if t < 2.5:
+                return face("eyes_shut", "brows_raised", "mouth_grin")
+            return face("eyes_squint", "brows_raised", "mouth_smirk")
+        C.append(("Hat tip", 3.5, tip, tip_face, lambda t: {"hat_held"} if 0.9 <= t < 3.0 else {"hat"}))
+
+        def keys(t):
+            # not your keys, not your coins: a golden key held up and wagged at the camera
+            k = env(t, 0.0, 2.8, 0.3)
+            wag = osc(t, 0.36, 16) * env(t, 0.4, 2.3, 0.15)
+            return {"UpperArm_R": (-115 * k, 0, -6 - 6 * k), "LowerArm_R": (-14 - 40 * k, 0, wag),
+                    "Head": (-4 * k, 0, -8 * k + osc(t, 0.72, 4) * k), "Hips": (-3 * k, 0, 0),
+                    "UpperArm_L": (4, 0, 6 + 6 * k)}
+        C.append(("Not your keys", 2.8, keys, lambda t: face("eyes_squint" if (t % 0.9) < 0.5 else "eyes_open", "brows_raised",
+                                                             ("mouth_open" if (t % 0.24) < 0.12 else "mouth_smirk") if 0.3 < t < 2.4 else "mouth_smirk"),
+                  lambda t: {"key"}))
+
+        def pass_it(t):
+            # puff puff pass: a last puff out of the side of his mouth, then the joint held out to
+            # you, eyebrows going
+            k = env(t, 0.5, 2.9, 0.35)
+            lean = env(t, 0.7, 2.6, 0.3)
+            return {"UpperArm_R": (-78 * k, 0, -6 + 14 * k), "LowerArm_R": (-14 - 10 * k, 0, 0),
+                    "Hips": (-7 * lean, 0, 0), "Head": (6 * lean, 0, -6 * lean), "UpperArm_L": (4, 0, 6 + 4 * lean)}
+        C.append(("Puff puff pass", 3.0, pass_it, lambda t: face("eyes_squint" if t < 0.8 else "eyes_open",
+                                                                 "brows_raised" if (t > 0.9 and (t % 0.4) < 0.2) else "brows_normal",
+                                                                 "mouth_o" if t < 0.6 else "mouth_grin"),
+                  lambda t: {"joint", "smoke"} if t < 0.7 else {"joint"}))
+
     elif name == "peanut":
         def tip(t):
             k = env(t, 0.05, 1.15, 0.25)
@@ -1394,9 +1717,9 @@ def main():
     j0, bin0 = load_glb(TEMPLATE)
     iv = j0["bufferViews"][j0["images"][0]["bufferView"]]
     pal_img = Image.open(io.BytesIO(bin0[iv.get("byteOffset", 0):iv.get("byteOffset", 0) + iv["byteLength"]]))
-    want = sys.argv[1:] or ["blue", "dog", "cat", "rhino", "donkey", "capybara", "brain"]
+    want = sys.argv[1:] or ["blue", "dog", "cat", "rhino", "donkey", "capybara", "brain", "pub"]
     report = []
-    for fn in (blue, dog, cat, rhino, donkey, capybara, brain):   # the peanut is built by build_roasted.py
+    for fn in (blue, dog, cat, rhino, donkey, capybara, brain, pub):   # the peanut is built by build_roasted.py
         spec = fn()
         if spec["name"] not in want:
             continue
