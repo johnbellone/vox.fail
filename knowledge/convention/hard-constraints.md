@@ -3,7 +3,7 @@ type: Requirement
 title: Hard Constraints Set by the Owner
 description: "Non-negotiable content, platform and licensing rules; breaking any one of them is a defect."
 tags: [constraints, content, legal, governance]
-generated: { by: agent/mcp, at: "2026-11-27T04:40:31Z" }
+generated: { by: agent/cli, at: "2026-11-28T15:11:31Z" }
 status: stable
 governance: constraint
 code_refs: [Cargo.toml, assets/, source/vox/, testdata/, demo/, data/characters.json, tools/]
@@ -13,7 +13,7 @@ code_refs: [Cargo.toml, assets/, source/vox/, testdata/, demo/, data/characters.
 
 These come from the project owner (see `docs/avatar/PROJECT.md` and `AGENTS.md`). An agent MUST treat a breach of any item as a defect and stop to ask.
 
-1. **No likenesses of real people and no trademarked characters.** All characters are original. Requests for named politicians and for Mr. Peanut were declined. Nothing in the cast is based on a real person.
+1. **No likenesses of real people and no trademarked characters.** All characters are original. Requests for named politicians and for Mr. Peanut were declined. One exception, made by the owner on 2026-11-28: Pub, a real friend who agreed to be drawn (see `decisions/pub-likeness-exception`).
 2. **No synthetic voices.** Test and demo audio is real, unmodified human recordings. Viewers are heard in their own recorded voice, never changed or synthesised.
 3. **The medic uses a green cross.** The red cross emblem on white is legally protected.
 4. **No combat poses that depict assaulting police.** Police animations are defensive only.
@@ -27,5 +27,6 @@ A "January 6 Capitol world" is on the backlog and not started. If it is ever bui
 Edits to characters, props, sounds, test audio or dependencies must follow these rules.
 
 # Related Concepts
+- [Decision: Pub Is a Real Person, by Consent (Owner's Exception)](../decisions/pub-likeness-exception.md): the one owner's exception to constraint 1
 - [Decision: Upgrade to Bevy 0.20.1, and Stay There](../decisions/bevy-0-20-upgrade.md): constraint 5 in detail
 - [Characters, Props, Sets and Content Licences](../project/characters-and-content.md): content the rules apply to

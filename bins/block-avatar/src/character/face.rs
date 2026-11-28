@@ -409,7 +409,7 @@ pub(crate) fn idle_life(mut av: ResMut<Avatar>, lip: Res<Lip>, time: Res<Time>) 
 
 /// Runs after the animation step: sets the face parts from expression + mouth shape + blink, and
 /// layers the voice nod, emotes, bop and dozing on top of the body clip. Overriding here wins over
-/// the faces baked into clips.
+/// the faces baked into clips, except while one of the character's own clips plays (below).
 pub(crate) fn drive_face(
     mut av: ResMut<Avatar>,
     mut fx: ResMut<fx::Fx>,
@@ -520,7 +520,17 @@ pub(crate) fn drive_face(
             mouth = "mouth_open";
         }
     }
+    // a character's own clip (F9-F12, the control page) carries its own faces: the eyes and brows
+    // are the clip's while it plays, and so is the mouth unless you're talking (lip sync still
+    // wins then). Live face capture overrides everything, as always.
+    let own_clip = av.gesture_active && tracked.is_none() && av.own_clips.iter().any(|c| *c == av.body);
+    let talking = av.mouth != Mouth::Rest;
     for (part, mut t) in &mut parts {
+        let is_mouth = part.0.starts_with("mouth_");
+        if own_clip && (!is_mouth || !talking) {
+            // leave the scale the clip's animation gave it this frame
+            continue;
+        }
         let on = part.0 == eyes || part.0 == brows || part.0 == mouth;
         t.scale = if on { Vec3::ONE } else { Vec3::ZERO };
     }
