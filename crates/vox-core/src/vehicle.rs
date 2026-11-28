@@ -175,13 +175,18 @@ fn vec3(v: &Value, key: &str) -> Option<[f32; 3]> {
 pub const MAX_SPEED: f32 = 35.0;
 /// Up, metres a second: ramps and kerbs, never flying.
 pub const MAX_RISE: f32 = 6.0;
-/// Down, metres a second.
+/// Down, metres a second. Banked like sideways and up (from rest a car can drop only what
+/// MAX_FALL allows since its last move): a per-pose slack would let a stream of poses fall
+/// without limit.
 pub const MAX_FALL: f32 = 70.0;
 /// How much unspent movement may be saved up, in seconds' worth.
 pub const SLACK_SECONDS: f32 = 2.0;
 /// Above the ground this far (blocks) for longer than AIR_SECONDS, the car gets no rise budget.
 pub const AIR_HEIGHT: f32 = in_blocks(1.0);
 pub const AIR_SECONDS: f32 = 1.5;
+/// After AIR_SECONDS in the air a car must be coming down at least this fast, m/s; gravity
+/// gives about 15 by then.
+pub const MIN_SINK: f32 = 2.0;
 /// An empty car goes back to its spawn after this long.
 pub const EMPTY_SECONDS: f64 = 120.0;
 /// ...unless a player stands this near its spawn (blocks).
@@ -194,73 +199,88 @@ pub const EDGE_MARGIN: f32 = 2.0;
 pub const MAX_CLEAR_SEARCH: f32 = in_blocks(16.0);
 
 /// One car's movement so far, as `moves::Moves` is for a player.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct VehicleMoves {
-    last: Option<[f32; 3]>,
+    last: [f32; 3],
     at: f64,
     sideways: f32,
     up: f32,
+    fall: f32,
     /// when the car last went airborne (None while on the ground)
     air_since: Option<f64>,
 }
 
 impl VehicleMoves {
-    /// Start the car at `at` (time `now`, seconds). Its first move is checked against it.
-    pub fn start(&mut self, at: [f32; 3], now: f64) {
+    /// A car started at `at` (time `now`, seconds), or None if `at` is not finite. Its first
+    /// move is checked against `at`: there is always a last good position.
+    pub fn new(at: [f32; 3], now: f64) -> Option<VehicleMoves> {
+        if !at.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(VehicleMoves { last: at, at: now, sideways: 0.0, up: 0.0, fall: 0.0, air_since: None })
+    }
+
+    /// Restart the car at `at` (time `now`, seconds), budgets reset. False, and nothing
+    /// changes, if `at` is not finite.
+    pub fn start(&mut self, at: [f32; 3], now: f64) -> bool {
+        if !at.iter().all(|v| v.is_finite()) {
+            return false;
+        }
         self.air_since = None;
         self.accept(at, now);
+        true
     }
 
     /// Where the car last stood, as accepted.
-    pub fn last(&self) -> Option<[f32; 3]> {
+    pub fn last(&self) -> [f32; 3] {
         self.last
     }
 
     /// Spend the budget on a move to `to`. `airborne` is whether the car is more than
     /// AIR_HEIGHT above the ground (the caller works it out with `height_above_ground`).
-    /// Err carries the last good position (the origin if the car was never started).
+    /// Err carries the last good position: a non-finite `to` is refused and gives it back.
     pub fn check(&mut self, to: [f32; 3], now: f64, block_size: f32, airborne: bool) -> Result<(), [f32; 3]> {
         if !to.iter().all(|v| v.is_finite()) {
-            return Err(self.last.unwrap_or([0.0; 3]));
+            return Err(self.last);
         }
         if airborne {
             self.air_since.get_or_insert(now);
         } else {
             self.air_since = None;
         }
+        let from = self.last;
         let elapsed = (now - self.at).max(0.0) as f32;
-        let Some(from) = self.last else {
-            // as Moves: with no start, the first position is taken as it is
-            self.accept(to, now);
-            return Ok(());
-        };
         let per_block = 1.0 / block_size.max(0.01);
         let cap = SLACK_SECONDS * per_block;
         let sideways = (self.sideways + MAX_SPEED * per_block * elapsed).min(MAX_SPEED * cap);
         let up = (self.up + MAX_RISE * per_block * elapsed).min(MAX_RISE * cap);
         let flat = ((to[0] - from[0]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
         let rise = to[1] - from[1];
-        let fall_limit = MAX_FALL * per_block * (elapsed + 0.5);
+        let fall = (self.fall + MAX_FALL * per_block * elapsed).min(MAX_FALL * cap);
         let flying_too_long = self.air_since.is_some_and(|t| now - t > f64::from(AIR_SECONDS));
-        if flat > sideways || rise > up || -rise > fall_limit || (flying_too_long && rise > 0.0) {
+        let hovering = flying_too_long && rise > -(MIN_SINK * per_block * elapsed);
+        if flat > sideways || rise > up || -rise > fall || hovering {
             // refused: keep what was saved up, so a later honest move isn't refused too
             self.sideways = sideways;
             self.up = up;
+            self.fall = fall;
             self.at = now;
             return Err(from);
         }
         self.sideways = sideways - flat;
         self.up = up - rise.max(0.0);
-        self.last = Some(to);
+        self.fall = fall - (-rise).max(0.0);
+        self.last = to;
         self.at = now;
         Ok(())
     }
 
     fn accept(&mut self, to: [f32; 3], now: f64) {
-        self.last = Some(to);
+        self.last = to;
         self.at = now;
         self.sideways = 0.0;
         self.up = 0.0;
+        self.fall = 0.0;
     }
 }
 
@@ -281,7 +301,9 @@ pub fn points(state: &VehicleState, kind: &VehicleKind) -> [[f32; 3]; 5] {
     out
 }
 
-/// None of `points` is in a solid cell (a non-finite point is not clear).
+/// None of `points` is in a solid cell (a non-finite point is not clear). Only the origin and
+/// the four wheel centres are tested: it is cheap, and the body's box is checked by the
+/// client's physics; the server needs only that the car is not sunk into blocks.
 pub fn clear(state: &VehicleState, kind: &VehicleKind, solid: impl Fn(Cell) -> bool) -> bool {
     points(state, kind)
         .iter()
@@ -294,8 +316,8 @@ fn ground_distance(at: [f32; 3], solid: &impl Fn(Cell) -> bool, max: f32) -> Opt
     let max = max.max(0.0);
     let limit = max.ceil().min(4096.0) as i32;
     for k in 0..=limit {
-        let j = c[1] - 1 - k;
-        let d = at[1] - (j + 1) as f32;
+        let j = c[1].saturating_sub(1).saturating_sub(k);
+        let d = at[1] - j.saturating_add(1) as f32;
         if d > max {
             break;
         }
@@ -333,16 +355,17 @@ fn can_stand(p: [f32; 3], solid: &impl Fn(Cell) -> bool) -> bool {
 /// (1.5 m out, standing height free) that is clear and has ground within 2 blocks below.
 pub fn exit_point(state: &VehicleState, kind: &VehicleKind, solid: impl Fn(Cell) -> bool) -> Option<[f32; 3]> {
     let d = in_blocks(1.5);
-    let [sx, sy, sz] = kind.seat;
-    let offsets = [[sx, sy, sz - d], [sx, sy, sz + d], [sx - d, sy, sz], [sx + d, sy, sz]];
+    let [sx, _, sz] = kind.seat;
+    // the feet at the car's floor line (y 0 in the car's frame), not seat height
+    let offsets = [[sx, 0.0, sz - d], [sx, 0.0, sz + d], [sx - d, 0.0, sz], [sx + d, 0.0, sz]];
     offsets
         .into_iter()
         .map(|local| state.to_world(local))
         .find(|&p| can_stand(p, &solid))
 }
 
-/// The lowest upright state at `spawn`'s x/z, from `spawn.at` up to MAX_CLEAR_SEARCH, that
-/// is `clear`; None if none is.
+/// The lowest upright state at `spawn`'s x/z, from `spawn.at` up to MAX_CLEAR_SEARCH
+/// (inclusive), in steps of one block, that is `clear`; None if none is.
 pub fn find_clear_above(spawn: &VehicleSpawn, solid: impl Fn(Cell) -> bool) -> Option<VehicleState> {
     let [x, y0, z] = spawn.at;
     let mut dy = 0.0f32;
@@ -468,8 +491,7 @@ mod tests {
 
     #[test]
     fn ordinary_driving_passes() {
-        let mut m = VehicleMoves::default();
-        m.start([0.0, 0.0, 0.0], 0.0);
+        let mut m = VehicleMoves::new([0.0, 0.0, 0.0], 0.0).unwrap();
         // 25 m/s for 3 s in 0.05 s steps
         let step = 25.0 * 0.05 / BS;
         for i in 1..=60 {
@@ -479,15 +501,13 @@ mod tests {
 
     #[test]
     fn a_teleport_is_refused() {
-        let mut m = VehicleMoves::default();
-        m.start([0.0, 0.0, 0.0], 0.0);
+        let mut m = VehicleMoves::new([0.0, 0.0, 0.0], 0.0).unwrap();
         assert!(m.check([crate::in_blocks(500.0), 0.0, 0.0], 0.1, BS, false).is_err());
     }
 
     #[test]
     fn flying_is_refused_after_air_seconds() {
-        let mut m = VehicleMoves::default();
-        m.start([0.0, 0.0, 0.0], 0.0);
+        let mut m = VehicleMoves::new([0.0, 0.0, 0.0], 0.0).unwrap();
         let mut y = 0.0;
         let mut refused = false;
         for i in 1..=60 {
@@ -499,8 +519,7 @@ mod tests {
 
     #[test]
     fn a_fall_is_allowed() {
-        let mut m = VehicleMoves::default();
-        m.start([0.0, 100.0, 0.0], 0.0);
+        let mut m = VehicleMoves::new([0.0, 100.0, 0.0], 0.0).unwrap();
         assert!(m.check([0.0, 100.0 - 30.0 / BS * 0.5, 0.0], 0.5, BS, true).is_ok());
     }
 
@@ -523,7 +542,81 @@ mod tests {
         // a 5-block-high pile on the spawn
         let pile = |c: Cell| c[1] < 1 || (c[1] < 6 && (5..16).contains(&c[0]) && (5..16).contains(&c[2]));
         let s = find_clear_above(&sp, pile).unwrap();
-        assert!(s.at[1] >= 6.0, "{s:?}");
+        assert!(s.at[1] == 6.0, "{s:?}");
         assert!(find_clear_above(&sp, |_c: Cell| true).is_none());
+    }
+
+    #[test]
+    fn exit_from_a_raised_car_finds_the_floor() {
+        // the car's origin is 1.1 blocks up; the floor's top is at y 1
+        let s = VehicleState::upright([10.0, 1.1, 10.0], 0.0);
+        let floor = |c: Cell| c[1] < 1;
+        assert!(exit_point(&s, &FASTBACK, floor).is_some());
+    }
+
+    #[test]
+    fn exit_skips_a_blocked_side() {
+        // a wall across the -z side (where the left-hand exit stands), from the floor up
+        let s = VehicleState::upright([10.0, 1.0, 10.0], 0.0);
+        let wall = |c: Cell| c[1] < 1 || ((0..=3).contains(&c[2]) && (1..=9).contains(&c[1]));
+        let p = exit_point(&s, &FASTBACK, wall).expect("the right-hand side is clear");
+        assert!(p[2] > 10.0, "{p:?}");
+    }
+
+    #[test]
+    fn an_airborne_car_moving_level_must_sink_after_air_seconds() {
+        let mut m = VehicleMoves::new([0.0, 10.0, 0.0], 0.0).unwrap();
+        let mut x = 0.0;
+        let mut first_refused = None;
+        for i in 1..=60 {
+            x += 5.0 * 0.05 / BS; // 5 m/s sideways at constant height
+            let t = 0.05 * i as f64;
+            if m.check([x, 10.0, 0.0], t, BS, true).is_err() && first_refused.is_none() {
+                first_refused = Some(t);
+            }
+        }
+        let t = first_refused.expect("hovering must be refused");
+        assert!(t > f64::from(AIR_SECONDS), "refused at {t}");
+    }
+
+    #[test]
+    fn an_airborne_car_falling_at_10_mps_is_accepted() {
+        let mut m = VehicleMoves::new([0.0, 100.0, 0.0], 0.0).unwrap();
+        let mut y = 100.0;
+        for i in 1..=40 {
+            y -= 10.0 * 0.05 / BS; // 10 m/s down
+            let t = 0.05 * i as f64;
+            assert!(m.check([0.0, y, 0.0], t, BS, true).is_ok(), "step {i}");
+        }
+    }
+
+    #[test]
+    fn a_stream_of_claimed_ten_metre_drops_runs_out() {
+        let mut m = VehicleMoves::new([0.0, 100.0, 0.0], 0.0).unwrap();
+        let mut y = 100.0;
+        let mut refused = false;
+        for i in 1..=20 {
+            y -= 10.0 / BS; // each pose claims 10 m further down
+            if m.check([0.0, y, 0.0], 0.05 * i as f64, BS, false).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "20 poses of 10 m drops in 0.05 s each must be refused");
+    }
+
+    #[test]
+    fn a_moves_tracker_always_has_a_start() {
+        assert!(VehicleMoves::new([f32::NAN, 0.0, 0.0], 0.0).is_none());
+        let mut m = VehicleMoves::new([1.0, 2.0, 3.0], 0.0).unwrap();
+        assert!(!m.start([f32::INFINITY, 0.0, 0.0], 1.0));
+        assert_eq!(m.last(), [1.0, 2.0, 3.0]);
+        assert_eq!(m.check([f32::NAN, 0.0, 0.0], 1.0, BS, false), Err([1.0, 2.0, 3.0]));
+    }
+
+    #[test]
+    fn ground_search_does_not_overflow_far_below() {
+        assert_eq!(height_above_ground([0.0, -2.1e9, 0.0], |_| false, 4.0), 4.0);
+        assert_eq!(height_above_ground([0.0, -3.0e9, 0.0], |_| false, 4.0), 4.0);
     }
 }
