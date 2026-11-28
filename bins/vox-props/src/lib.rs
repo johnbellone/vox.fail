@@ -185,11 +185,38 @@ fn encode_palettes(palettes: &BTreeMap<u16, Palette>) -> Result<Vec<u8>, String>
 
 /// An isometric picture, as big as fits in [`THUMB_WIDTH`] pixels across.
 fn thumbnail(blob: &PropBlob, palette: &Palette) -> Result<Vec<u8>, String> {
+    // the biggest size that fits: a render refused as too big at one size may fit at a smaller one
+    let mut refused = None;
     for px in (1..=16).rev() {
-        let img = render::view(&blob.grid, palette, View::Iso, px)?;
-        if img.width <= THUMB_WIDTH {
-            return render::encode_png(&img);
+        match render::view(&blob.grid, palette, View::Iso, px) {
+            Ok(img) if img.width <= THUMB_WIDTH => return render::encode_png(&img),
+            Ok(_) => {}
+            Err(e) => refused = Some(e),
         }
     }
-    Err("the prop is too big for a thumbnail".into())
+    Err(refused.unwrap_or_else(|| "the prop is too big for a thumbnail".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// The fastback body is 48 x 14 x 19 voxels, too big for a 16 px picture; the thumbnail must
+    /// fall back to a smaller size rather than fail the whole build.
+    #[test]
+    fn a_large_prop_still_gets_a_thumbnail() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = std::env::temp_dir().join(format!("vox-props-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let report = super::build(&root.join("source/props"), &out).expect("the build writes every prop");
+        assert!(report.props > 0);
+        let png = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "png"))
+            .filter(|p| std::fs::metadata(p).unwrap().len() > 0)
+            .count();
+        assert_eq!(png, report.props, "every prop has a non-empty thumbnail");
+        let _ = std::fs::remove_dir_all(&out);
+    }
 }
