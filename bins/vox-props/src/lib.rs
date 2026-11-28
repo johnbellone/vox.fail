@@ -13,7 +13,7 @@
 //! props use, so the client can colour each prop from the palette its def names (vox-tol.4.19).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -172,7 +172,31 @@ pub fn build(source: &Path, out: &Path) -> Result<Report, String> {
         let path = out.join(name);
         fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     }
+    // A changed recipe gets a new hash, so its old blob and thumbnail would otherwise stay in
+    // `out` forever. Only files named like a blob or thumbnail whose hash the catalogue no longer
+    // lists are removed; anything else in `out` is left alone.
+    let keep: BTreeSet<String> = catalogue.props.values().map(|e| e.hash.hex().to_ascii_lowercase()).collect();
+    for entry in fs::read_dir(out).map_err(|e| format!("{}: {e}", out.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", out.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stale = match prop_file_hash(&name) {
+            Some(hash) => !keep.contains(hash),
+            None => false,
+        };
+        if stale && entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            let path = entry.path();
+            fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
     Ok(report)
+}
+
+/// The hash in a blob or thumbnail file name (`<hash>.voxp` or `<hash>.png`, the hash 32 lowercase
+/// hex characters), or `None` for any other name.
+fn prop_file_hash(name: &str) -> Option<&str> {
+    let hash = name.strip_suffix(".voxp").or_else(|| name.strip_suffix(".png"))?;
+    let hex = hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    hex.then_some(hash)
 }
 
 /// The palettes as `palette.json`: an object keyed by version, with a final newline. The keys are
@@ -185,13 +209,16 @@ fn encode_palettes(palettes: &BTreeMap<u16, Palette>) -> Result<Vec<u8>, String>
 
 /// An isometric picture, as big as fits in [`THUMB_WIDTH`] pixels across.
 fn thumbnail(blob: &PropBlob, palette: &Palette) -> Result<Vec<u8>, String> {
-    // the biggest size that fits: a render refused as too big at one size may fit at a smaller one
+    // the biggest size that fits: a render refused as too big at one size may fit at a smaller one.
+    // The first refusal comes from the largest size, which says most about why the prop is too big.
     let mut refused = None;
     for px in (1..=16).rev() {
         match render::view(&blob.grid, palette, View::Iso, px) {
             Ok(img) if img.width <= THUMB_WIDTH => return render::encode_png(&img),
             Ok(_) => {}
-            Err(e) => refused = Some(e),
+            Err(e) => {
+                refused.get_or_insert(e);
+            }
         }
     }
     Err(refused.unwrap_or_else(|| "the prop is too big for a thumbnail".into()))
@@ -217,6 +244,32 @@ mod tests {
             .filter(|p| std::fs::metadata(p).unwrap().len() > 0)
             .count();
         assert_eq!(png, report.props, "every prop has a non-empty thumbnail");
+        let catalogue = vox_format::prop::Catalogue::decode(&std::fs::read(out.join("catalogue.json")).unwrap())
+            .expect("catalogue decodes");
+        let body = catalogue.props.get("fastback_body").expect("the catalogue lists fastback_body");
+        let name = body.hash.hex().to_ascii_lowercase();
+        assert!(out.join(format!("{name}.png")).is_file(), "fastback_body has its thumbnail");
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// A changed recipe gets a new hash, so the build must not leave the old blob and thumbnail
+    /// behind in `out`; other files in `out` are not the build's to remove.
+    #[test]
+    fn a_rebuild_removes_stale_blobs_and_keeps_other_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = std::env::temp_dir().join(format!("vox-props-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        super::build(&root.join("source/props"), &out).expect("first build");
+
+        let stale = "0123456789abcdef0123456789abcdef";
+        std::fs::write(out.join(format!("{stale}.voxp")), b"old").unwrap();
+        std::fs::write(out.join(format!("{stale}.png")), b"old").unwrap();
+        std::fs::write(out.join("README.md"), b"keep me").unwrap();
+        super::build(&root.join("source/props"), &out).expect("second build");
+
+        assert!(!out.join(format!("{stale}.voxp")).exists(), "stale blob is removed");
+        assert!(!out.join(format!("{stale}.png")).exists(), "stale thumbnail is removed");
+        assert!(out.join("README.md").is_file(), "a file that is not a blob or thumbnail is kept");
         let _ = std::fs::remove_dir_all(&out);
     }
 }
