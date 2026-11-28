@@ -253,7 +253,7 @@ Phases 1, 2 and 4 are in, and the default biome for hand-built worlds:
 
 - **The table** is `data/biomes.json`, compiled into `vox-core` (`biome::table`): nine biomes,
   meadow, forest, desert, tundra, swamp, ash wastes, island beach, sea and space. A biome's
-  `plants` are trees per 100 m²; `cover` and `speed` are read but not used yet.
+  `plants` are trees per 100 m²; `cover` is read but not used yet.
 - **The map** (`vox_core::biome`, `VERSION` 1): `land` picks from temperature and moisture
   fields (1 km and 256 m lattices, warped up to 48 m), with ash wastes where a third field
   peaks; swamps only where the land is within 6 m of the sea (flattening a hilltop to the
@@ -289,9 +289,16 @@ Pictures from the real client on a seed-7 atlas (`vox-host --atlas earth=100x100
 [swamp](biomes/swamp.jpg), [ash wastes](biomes/ash-wastes.jpg), [island beach](biomes/beach.jpg),
 [the sea from above](biomes/sea-above.jpg) and [under the sea](biomes/under-the-sea.jpg).
 
+**Rules** (phase 6): `biome::rules` gives a walking speed factor on a biome's natural ground
+(desert sand and the beach 0.9, tundra snow 0.8, swamp mud 0.75; a road through the desert is
+walked at full speed) and a gravity factor (space 0.35, so a jump, which leaves the ground as
+fast anywhere, goes about three times as high and comes down slowly). The client applies them
+(`WorldClient::biome_rules`); the server's move checks need nothing new, since both only ever
+make you slower than the speeds they budget for, and the factors are clamped so data can't
+make anyone faster.
+
 Not yet: collision with plants (you walk through them), ground cover (grass, flowers, ferns),
-painted biomes (phase 3, `vox-77m`), ambience (phase 5, `vox-et6`), walking speed and gravity
-(phase 6, `vox-p6w`), and the server knowing about plants at all (removal records).
+painted biomes (phase 3, `vox-77m`), ambience (phase 5, `vox-et6`),  and the server knowing about plants at all (removal records).
 
 ## Open questions
 
