@@ -52,7 +52,7 @@ pub struct VehicleState {
     pub rot: [f32; 4],
     /// front wheels' steer angle, radians, within ±MAX_STEER
     pub steer: f32,
-    /// wheel spin angle, radians, wrapped to [0, TAU)
+    /// wheel spin angle, radians, within [0, TAU] inclusive (checked by `valid`)
     pub spin: f32,
 }
 
@@ -84,8 +84,8 @@ impl VehicleState {
             && x < bounds.hi[0] as f32
             && z >= bounds.lo[2] as f32
             && z < bounds.hi[2] as f32
-            && y >= (bounds.lo[1] - 64) as f32
-            && y < (bounds.hi[1] + 128) as f32;
+            && y >= bounds.lo[1].saturating_sub(64) as f32
+            && y < bounds.hi[1].saturating_add(128) as f32;
         let len = self.rot.iter().map(|v| v * v).sum::<f32>().sqrt();
         inside
             && (0.98..=1.02).contains(&len)
@@ -113,6 +113,7 @@ impl VehicleState {
     }
 }
 
+/// a car a level places: its kind, where, and which way it faces
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleSpawn {
     pub kind: &'static VehicleKind,
@@ -179,6 +180,63 @@ mod tests {
     #[test]
     fn upright_is_valid() {
         assert!(VehicleState::upright([0.0, 0.0, 0.0], 1.0).valid(&b()));
+    }
+
+    #[test]
+    fn bounds_edges_lo_inclusive_hi_exclusive() {
+        let at = |x: f32, y: f32, z: f32| VehicleState::upright([x, y, z], 0.0).valid(&b());
+        assert!(at(-100.0, 0.0, 0.0));
+        assert!(!at(100.0, 0.0, 0.0));
+        assert!(at(99.9, 0.0, 0.0));
+        assert!(at(0.0, 0.0, -100.0));
+        assert!(!at(0.0, 0.0, 100.0));
+        assert!(at(0.0, 0.0, 99.9));
+        // y: lo-64 = -74 inclusive, hi+128 = 178 exclusive
+        assert!(at(0.0, -74.0, 0.0));
+        assert!(!at(0.0, -74.5, 0.0));
+        assert!(at(0.0, 177.9, 0.0));
+        assert!(!at(0.0, 178.0, 0.0));
+        assert!(!at(0.0, 178.5, 0.0));
+    }
+
+    #[test]
+    fn to_world_quarter_turns_about_z_and_x() {
+        let h = std::f32::consts::FRAC_PI_4;
+        let about_z = VehicleState { at: [0.0; 3], rot: [0.0, 0.0, h.sin(), h.cos()], steer: 0.0, spin: 0.0 };
+        let p = about_z.to_world([1.0, 0.0, 0.0]);
+        assert!(p.iter().zip([0.0, 1.0, 0.0]).all(|(a, b)| (a - b).abs() < 1e-4), "{p:?}");
+        let about_x = VehicleState { rot: [h.sin(), 0.0, 0.0, h.cos()], ..about_z };
+        let p = about_x.to_world([0.0, 1.0, 0.0]);
+        assert!(p.iter().zip([0.0, 0.0, 1.0]).all(|(a, b)| (a - b).abs() < 1e-4), "{p:?}");
+    }
+
+    #[test]
+    fn rotation_length_is_checked() {
+        let with = |w: f32| VehicleState { rot: [0.0, 0.0, 0.0, w], ..VehicleState::upright([0.0; 3], 0.0) };
+        assert!(!with(0.97).valid(&b()));
+        assert!(with(0.99).valid(&b()));
+        assert!(with(1.01).valid(&b()));
+        assert!(!with(1.03).valid(&b()));
+    }
+
+    #[test]
+    fn steer_and_spin_limits() {
+        let ok = VehicleState::upright([0.0; 3], 0.0);
+        assert!(VehicleState { steer: MAX_STEER, ..ok }.valid(&b()));
+        assert!(VehicleState { steer: -MAX_STEER, ..ok }.valid(&b()));
+        assert!(!VehicleState { steer: -0.61, ..ok }.valid(&b()));
+        assert!(VehicleState { spin: std::f32::consts::TAU, ..ok }.valid(&b()));
+        assert!(!VehicleState { spin: std::f32::consts::TAU + 0.01, ..ok }.valid(&b()));
+    }
+
+    #[test]
+    fn spawn_yaw_at_and_count() {
+        let v = spawns(r#"{"world":{"vehicles":[{"kind":"fastback","at":[0,0,0],"yaw":1e300}]}}"#).unwrap();
+        assert_eq!(v[0].yaw, 0.0);
+        assert!(spawns(r#"{"world":{"vehicles":[{"kind":"fastback"}]}}"#).is_err());
+        let full: Vec<String> = (0..MAX_CARS).map(|_| r#"{"kind":"fastback","at":[0,0,0]}"#.into()).collect();
+        let n = spawns(&format!(r#"{{"world":{{"vehicles":[{}]}}}}"#, full.join(","))).unwrap().len();
+        assert_eq!(n, MAX_CARS);
     }
 
     #[test]
