@@ -3,7 +3,7 @@ type: Design
 title: "Design (proposed): Worlds at 60 km x 60 km"
 description: "The unbuilt plan to scale worlds to about 55,000 times today's size with zones and regions, generated terrain, streaming, simulation owners and caches."
 tags: [design, proposed, scaling, worlds, branch]
-generated: { by: agent/mcp, at: "2026-11-28T03:21:28Z" }
+generated: { by: agent/cli, at: "2026-11-28T19:58:40Z" }
 status: draft
 stale_after: 2027-01-25
 ---
@@ -74,3 +74,4 @@ Related: `architecture/world-format-design`, `architecture/vox-server`, `archite
 - [Decision: Zones Are 256 m, Regions Are 32 x 32 Zones](../decisions/zones-and-regions.md): The unit names and sizes this design uses (128 m at quarter-metre blocks).
 - [Chunks, streaming and draw distance](chunk-streaming-design.md): the newer plan for streaming, memory and far terrain
 - [Quarter-metre blocks](quarter-metre-blocks-decision.md): why the numbers changed
+- [Design (phases 1, 2 and 4 built): Biomes](biomes-design.md): the generator's biomes, as built

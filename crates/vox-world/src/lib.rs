@@ -1,12 +1,14 @@
 //! vox-world: a Vox world on screen, shared by the desktop app (`block_avatar --world`)
 //! and the player client (`vox-client`, on the desktop and in the browser).
 //!
+//! - [`biomes`]: the biome round the camera, blended: tints for the sky and haze, the weather shifted
 //! - [`blocks`]: block definitions, the texture atlas, meshing, and the block, water and flame
 //!   materials.
 //! - [`client`]: the link to a world server, chunks and their meshes, walking and building,
 //!   the camera (Diablo-style or behind the shoulder, and fixed shots), other players, the
 //!   weather between keyframes, the HUD.
 //! - [`outdoors`]: the sky, the sun or moons, haze, fog, rain, the endless floor.
+//! - [`plants`]: trees and plants the biomes grow round you, at a quarter of a block.
 //! - [`portals`]: doorways that show an echo of another place and lead there.
 //! - [`pose`] and [`proto`]: avatars over the network (the pose format and playing it back).
 //! - [`files`]: reading the game's files from disk, or (in the browser) from what was fetched.
@@ -17,6 +19,7 @@
 //! the player's own character (and acting on its `walking`), and a [`WorldRender`] with the
 //! quality to draw at. Lights it wants the sun to drive are marked [`KeyLight`].
 
+pub mod biomes;
 pub mod blocks;
 pub mod client;
 pub mod detail;
@@ -29,6 +32,7 @@ pub mod hud;
 pub mod input;
 pub mod menu;
 pub mod outdoors;
+pub mod plants;
 pub mod portals;
 pub mod pose;
 pub mod props;

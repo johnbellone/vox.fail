@@ -21,6 +21,7 @@
 //! in metres and turned into blocks with [`in_blocks`], so the block size lives in one place.
 
 pub mod auth;
+pub mod biome;
 pub mod body;
 pub mod edit;
 pub mod entitle;

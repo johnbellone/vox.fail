@@ -71,6 +71,8 @@ impl Tile {
             "atlas": { "name": self.atlas, "tile": self.at, "size": self.size, "edges": self.edges() },
             // the atlas's seed and this tile's place on the map, so dips run on across edges
             "relief": { "seed": self.seed, "origin": [self.at[0].saturating_mul(TILE), self.at[1].saturating_mul(TILE)], "version": crate::relief::VERSION },
+            // and the biomes the same way: the client works out what's round it from these
+            "biomes": { "seed": self.seed, "origin": [self.at[0].saturating_mul(TILE), self.at[1].saturating_mul(TILE)], "version": crate::biome::VERSION },
             "hotbar": ["grass", "dirt", "stone", "planks", "log", "sand", "glass", "cobblestone", "bricks"],
         })
     }
@@ -82,7 +84,7 @@ pub fn tile_id(name: &str, at: [i32; 2]) -> String {
 }
 
 /// A 64-bit mix (splitmix64's finaliser).
-fn mix(mut x: u64) -> u64 {
+pub(crate) fn mix(mut x: u64) -> u64 {
     x ^= x >> 30;
     x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x ^= x >> 27;
@@ -98,7 +100,7 @@ fn lattice(seed: u64, o: u32, x: i64, z: i64) -> i64 {
 
 /// Smooth value noise at `(x, z)` with lattice spacing `step` (a power of two), in 0..65536,
 /// in whole numbers only.
-fn noise(seed: u64, o: u32, x: i32, z: i32, step: i32) -> i64 {
+pub(crate) fn noise(seed: u64, o: u32, x: i32, z: i32, step: i32) -> i64 {
     let (x, z, s) = (i64::from(x), i64::from(z), i64::from(step));
     let (x0, z0) = (x.div_euclid(s), z.div_euclid(s));
     let (fx, fz) = (x.rem_euclid(s) * 1024 / s, z.rem_euclid(s) * 1024 / s);
@@ -114,35 +116,71 @@ fn noise(seed: u64, o: u32, x: i32, z: i32, step: i32) -> i64 {
     top + (bottom - top) * v / 1024
 }
 
-/// Ground height at atlas column `(x, z)`, blocks: plains and hills, with lakes and seas below
-/// `SEA`, from about -28 to 124 (-7 m to 31 m).
-pub fn height(seed: u64, x: i32, z: i32) -> i32 {
+/// The shared height field at atlas column `(x, z)`, blocks, before the biomes shape it:
+/// plains and hills, with lakes and seas below `SEA`, from about -28 to 124 (-7 m to 31 m).
+pub fn base_height(seed: u64, x: i32, z: i32) -> i32 {
     // broad land and sea (256 m), then hills (64 m), then roughness (16 m)
     let n = noise(seed, 0, x, z, 1024) * 6 + noise(seed, 1, x, z, 256) * 3 + noise(seed, 2, x, z, 64);
     // 0..655360 → about -28..124
     (n * 152 / 655_360 - 28) as i32
 }
 
-/// Fill `world` with tile `t`'s ground: stone, then dirt, then grass (sand at the shore and
-/// under water), and water up to `SEA`. Blocks are looked up by name in `palette`; one that's
-/// missing is left out.
+/// Ground height at atlas column `(x, z)`, blocks: the shared field as the land biomes round
+/// it shape it (flattened in the tundra, dunes in the desert, pulled to the water line in a
+/// swamp), blended across their borders (`biome::weights`). Below the sea every biome leaves
+/// the field as it is, so coasts and lakes stay where the field puts them.
+pub fn height(seed: u64, x: i32, z: i32) -> i32 {
+    let h = base_height(seed, x, z);
+    if h < SEA {
+        return h;
+    }
+    let w = crate::biome::weights(seed, x, z);
+    let total: i64 = w.iter().map(|(_, k)| i64::from(*k)).sum::<i64>().max(1);
+    let mixed: i64 = w.iter().map(|(b, k)| i64::from(crate::biome::shape(seed, *b, h, x, z)) * i64::from(*k)).sum();
+    // a biome may lift land but never sinks it under the sea (that would move the coast)
+    ((mixed + total / 2).div_euclid(total) as i32).max(SEA)
+}
+
+/// Fill `world` with tile `t`'s ground: each column's biome (`biome::at`) gives its top block,
+/// what's under it and how deep, then stone; water fills up to `SEA`. Blocks are looked up by
+/// name in `palette`; one that's missing is left out.
 pub fn fill(world: &mut World, t: &Tile, palette: &[String]) {
     let id = |name: &str| palette.iter().position(|n| n == name).map(|i| i as u16 + 1);
-    let (stone, dirt, grass, sand, water) = (id("stone"), id("dirt"), id("grass"), id("sand"), id("water"));
+    let water = id("water");
+    let table = crate::biome::table();
+    // each biome's blocks, looked up once
+    struct Blocks {
+        tops: Vec<Option<u16>>,
+        under: Option<u16>,
+        depth: i32,
+        deep: Option<u16>,
+    }
+    let blocks: Vec<Blocks> = table
+        .biomes
+        .iter()
+        .map(|b| Blocks {
+            tops: b.ground.top.iter().map(|n| id(n)).collect(),
+            under: id(&b.ground.under),
+            depth: crate::whole_blocks(b.ground.under_m),
+            deep: id(&b.ground.deep),
+        })
+        .collect();
     let b: Bounds = world.bounds;
     for x in b.lo[0]..b.hi[0] {
         for z in b.lo[2]..b.hi[2] {
             let h = t.height(x, z).clamp(b.lo[1], b.hi[1] - 1);
-            // within half a metre of the water: sand
-            let shore = h <= SEA + crate::whole_blocks(0.5);
+            let (ax, az) = (t.at[0] * TILE + x, t.at[1] * TILE + z);
+            let biome = crate::biome::at(t.seed, ax, az, h);
+            let g = &blocks[usize::from(biome)];
+            // a biome with several top blocks picks one per column, by a hash
+            let top = g.tops[(mix(t.seed ^ (ax as u64) << 32 ^ az as u64) % g.tops.len().max(1) as u64) as usize];
             for y in b.lo[1]..=h {
                 let block = if y == h {
-                    if shore { sand } else { grass }
-                } else if y >= h - crate::whole_blocks(1.5) {
-                    // a metre and a half of dirt (or sand) under the top
-                    if shore { sand } else { dirt }
+                    top
+                } else if y >= h - g.depth {
+                    g.under
                 } else {
-                    stone
+                    g.deep
                 };
                 if let Some(block) = block {
                     world.set([x, y, z], block);
@@ -212,7 +250,7 @@ mod tests {
 
     #[test]
     fn filled_ground() {
-        let palette: Vec<String> = ["grass", "dirt", "stone", "sand", "water"].map(String::from).to_vec();
+        let palette: Vec<String> = ["grass", "dirt", "stone", "sand", "water", "snow", "gravel", "ash", "basalt"].map(String::from).to_vec();
         let mut w = World::new(Bounds { lo: [-8, -32, -8], hi: [8, 96, 8] }, palette.len() as u16);
         let t = tile([1, 1]);
         fill(&mut w, &t, &palette);
@@ -221,6 +259,28 @@ mod tests {
             // `ground` is where you'd stand: on the top block, or on the water if that counts
             let top = w.ground(x, z, 95).unwrap();
             assert!(top == h + 1 || (h < SEA && top == SEA + 1), "column {x},{z}: {top} for {h}");
+        }
+    }
+
+    #[test]
+    fn biomes_choose_the_ground() {
+        // find a tundra column and a desert column on the map, and fill round each
+        let palette: Vec<String> = ["grass", "dirt", "stone", "sand", "water", "snow", "gravel", "ash", "basalt"].map(String::from).to_vec();
+        let t = crate::biome::table();
+        for (want, block) in [("tundra", "snow"), ("desert", "sand")] {
+            let id = t.id(want).unwrap();
+            let (ax, az) = (0..400_000)
+                .step_by(97)
+                .map(|k| (k, k * 7 % 300_000))
+                .find(|(x, z)| { let h = height(7, *x, *z); h > SEA + 8 && crate::biome::at(7, *x, *z, h) == id })
+                .expect("the map has one");
+            let tile = Tile { atlas: "earth".into(), seed: 7, size: [1000, 1000], at: [ax.div_euclid(TILE), az.div_euclid(TILE)] };
+            let (x, z) = (ax.rem_euclid(TILE), az.rem_euclid(TILE));
+            let mut w = World::new(Bounds { lo: [x - 1, -32, z - 1], hi: [x + 2, 128, z + 2] }, palette.len() as u16);
+            fill(&mut w, &tile, &palette);
+            let top = tile.height(x, z);
+            let got = w.get([x, top, z]);
+            assert_eq!(palette.get(usize::from(got).wrapping_sub(1)).map(String::as_str), Some(block), "{want} at {ax},{az}");
         }
     }
 }

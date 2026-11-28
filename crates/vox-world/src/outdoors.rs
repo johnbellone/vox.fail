@@ -923,6 +923,7 @@ pub fn update(
     mut pool: Query<(&mut PointLight, &mut Transform, &mut Visibility), (With<PoolLight>, Without<DirectionalLight>, Without<SkyDome>)>,
     prop_cache: Option<Res<PropCache>>,
     entities: Option<Res<WorldEntities>>,
+    biome: Option<Res<crate::biomes::BiomeHere>>,
     mut commands: Commands,
 ) {
     if !w.active() {
@@ -954,7 +955,15 @@ pub fn update(
     if out.running {
         out.hours = (out.hours + real.delta_secs() / DAY * 24.0).rem_euclid(24.0);
     }
-    let look = sky_at(out.style, out.hours);
+    let mut look = sky_at(out.style, out.hours);
+    // the biome you're in tints the sky and the haze, and changes the light and how far you see
+    if let Some(b) = biome.as_deref() {
+        look.zenith *= b.sky;
+        look.horizon *= b.sky * b.fog;
+        look.ground *= b.fog;
+        look.lux *= b.light;
+        look.visibility *= b.haze;
+    }
     w.hours = out.hours;
     let Ok((cam, cam_t)) = cams.single() else { return };
     // ---- once: the dome, the light pool, the key light's shadow reach
@@ -1085,7 +1094,19 @@ pub fn update(
         Style::Earth => look.light * (1.0 - look.night) * 0.4,
     };
     let air_vis = w.air().map_or(f32::INFINITY, |a| a.visibility);
-    let vis = if volumetric { look.visibility.max(220.0) } else { look.visibility.min(air_vis.max(25.0)) };
+    let mut vis = if volumetric { look.visibility.max(220.0) } else { look.visibility.min(air_vis.max(25.0)) };
+    // under water: a short blue-green haze, lit from above, instead of the sky's
+    let eye = (cam_t.translation / w.block_size()).floor();
+    let under = {
+        let b = w.view.get([eye.x as i32, eye.y as i32, eye.z as i32]);
+        b != 0 && w.is_liquid(b) && w.block_name(b) == "water"
+    };
+    let h = if under {
+        vis = vis.min(22.0);
+        Vec3::new(0.035, 0.16, 0.19) * (1.0 - 0.7 * look.night)
+    } else {
+        h
+    };
     commands.entity(cam).insert(DistanceFog {
         color: Color::linear_rgb(h.x, h.y, h.z),
         directional_light_color: Color::linear_rgba(sun_haze.x, sun_haze.y, sun_haze.z, 0.5),
