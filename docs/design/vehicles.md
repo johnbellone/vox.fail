@@ -42,7 +42,7 @@ Keeping the risk small:
 | Car model | `source/props/car_body.json`, `source/props/car_wheel.json` | Prop scale (0.10 m voxels, at most 64 a side): body about 48 x 19 x 14 voxels (4.8 x 1.9 x 1.4 m); wheel separate so it can spin and steer. Built into `data/props` by `vox-props`. |
 | Vehicle rules | new `crates/vox-core/src/vehicle.rs` | Engine-free. `VehicleKind` (size, seat offset, wheel positions, enter radius 2.5 m), `VehicleState` (position in blocks, rotation quaternion, steer angle, wheel spin), the vehicle move budget (sideways about 35 m/s, rise well under flying, falls fast, two seconds of slack), the empty timer (2 minutes). Validation of a state: all finite, inside the world, rotation near unit length. |
 | Wire | `crates/vox-core/src/wire.rs`, `PROTOCOL` bumped to the next free number when built | To server: `Enter { vehicle }`, `Leave`, `VehiclePose { vehicle, state }`, `ResetCar`. To client: `Vehicles(Vec<..>)` on join, `Occupied { vehicle, driver: Option<u32> }`, `VehiclePose { vehicle, state }`, `VehicleReset { vehicle, state }`. Checked decoding; `VehiclePose` is droppable like `Pose`. |
-| Level data | `data/levels/yard.json` (`vox-core::level`) | A `vehicles` list: kind `"fastback"`, spawn position, yaw. |
+| Level data | `data/levels/yard.json` | A `vehicles` list under the level's `"world"` object (beside `portals`): kind `"fastback"`, spawn position, yaw. Parsed by `vox-core::vehicle::spawns`, and left out of the world's settings JSON. Not a world-entity component (that enum is matched in ten files). |
 | Server | new `bins/vox-server/src/vehicles.rs` | Holds the cars; grants `Enter` (in reach, seat free, not already driving); checks and relays `VehiclePose`; frees the seat on `Leave` or disconnect; resets a car to its spawn after 2 minutes empty (only if no player is within 4 m of the spawn) or when it falls out of the world. |
 | Client physics | new `crates/vox-world/src/vehicle/` | Driver only: a dynamic chassis with four raycast wheels (spring, damper, grip, steer). Wheels ray-cast with `vox-core::ray` straight against chunk data; the chassis collides with avian voxel colliders for the car's chunk and one ring around it (about 3 x 3 x 2), cached per chunk, rebuilt only when that chunk changes, at most one per frame within the remesh budget. Others: interpolate received poses (about 100 ms buffer), spin and steer wheels from the state. |
 | Controls and camera | `crates/vox-world/src/input/`, `client/` | Interact to enter and leave; throttle, brake/reverse, steer, handbrake, reset car, on keyboard and gamepad; a chase camera while driving; the player hidden or seated. |
@@ -65,14 +65,14 @@ still driver-only. No other new dependency.
 4. **Check.** Each `VehiclePose` spends the vehicle budget. A failure answers the driver
    with `VehicleReset { last_good }`: the client puts the body there with no velocity. Good
    poses are relayed by interest distance, as player poses are.
-5. **Others** interpolate and animate wheels; no physics. When a car comes into a client's
-   interest range, or the client's copy of it is out of date, the server sends that client the
-   car's latest `VehiclePose`, so a car parked far away is not shown where it was.
-   `Occupied` and `VehicleReset` go to every client.
+5. **Others** interpolate and animate wheels; no physics. `VehiclePose`, `Occupied` and
+   `VehicleReset` go to every other client, as `ToClient::Pose` does today
+   (`World::broadcast`, not filtered by distance), so no client keeps a stale car. If poses are
+   ever filtered by interest, cars must then send their latest state on coming into range.
 6. **Leave.** Interact or disconnect: `Occupied { driver: None }`. The car stays put; the
    player steps out on the driver's side at the first free cell the server checks. While
    seated the player's walking `Moves` is not run (their position is the seat); on leaving,
-   the server resets it at the exit cell (`Moves::reset_at`) so the first step is not
+   the server restarts it at the exit cell (`Moves::start`, which exists) so the first step is not
    corrected back to where they got in.
 7. **Portals and atlas edges** are out of scope: `Through` is refused while seated, and the
    client sends no edge crossing while seated. Cars stop at an invisible wall at the
@@ -138,7 +138,7 @@ portals or atlas edges; editor placement; other vehicle kinds; a general synced-
 - Collision cost: wheel rays on chunk data; colliders only for the car's chunk and one ring, cached.
 - Branch and protocol: built on its own branch after far-field merges; next free protocol number; model recipes may start now.
 - Edges: invisible wall at world bounds and two blocks inside atlas edges; no crossing while seated.
-- Stale cars: latest state sent when a car enters a client's interest range.
+- Stale cars: poses are broadcast to every client, as player poses are (found in `vox-server` while planning), so none goes stale; filtering by interest later must send the latest state on coming into range.
 - Trademark: the Fastback name everywhere, no marks in the model, owner checks the contact sheet, okf exception recorded.
 - Resets: spawn checked clear first; upward search for a car out of the world.
 - Physics tests: a headless avian test of speed, step, wall and roll.
