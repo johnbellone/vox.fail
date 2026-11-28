@@ -91,6 +91,9 @@ pub struct Biome {
     /// gravity anywhere in it, as a factor (space is light)
     #[serde(default = "one")]
     pub gravity: f32,
+    /// its ambience: a loop in `assets/sounds/ambience/<name>.wav`, or none (silence)
+    #[serde(default)]
+    pub sound: Option<String>,
 }
 
 fn one() -> f32 {

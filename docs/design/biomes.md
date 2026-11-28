@@ -297,8 +297,17 @@ fast anywhere, goes about three times as high and comes down slowly). The client
 make you slower than the speeds they budget for, and the factors are clamped so data can't
 make anyone faster.
 
+**Sound** (phase 5, `vox_world::ambience`): each biome names a loop (`sound` in
+`data/biomes.json`): crickets in the meadow, birds in the forest, wind over the desert and
+tundra, frogs in the swamp, a fire's crackle in the ash wastes, waves at the beach and sea,
+silence in space. They are real CC0 recordings from ESC-50, made into seamless loops and
+levelled (credits in `assets/sounds/README.md`). The nine samples that blend the look weigh
+the sounds, and each loop fades towards its weight; under water everything but the waves is
+muffled. They're WAV, read by `avatar_voice::wav` into an asset Bevy's audio plays (it decodes
+only Ogg as built), on the desktop and in the browser.
+
 Not yet: collision with plants (you walk through them), ground cover (grass, flowers, ferns),
-painted biomes (phase 3, `vox-77m`), ambience (phase 5, `vox-et6`),  and the server knowing about plants at all (removal records).
+painted biomes (phase 3, `vox-77m`),  and the server knowing about plants at all (removal records).
 
 ## Open questions
 

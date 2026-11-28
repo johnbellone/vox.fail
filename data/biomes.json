@@ -1,5 +1,5 @@
 {
-  "about": "Biomes (docs/design/biomes.md). Compiled into vox-core (biome::table), so the server and every client agree; changing a biome changes generated worlds, so bump version. ground: blocks by name from blocks.json (top may be a list, picked per column); shape: how the shared height field is used (scale around the sea level, base and dunes in metres, a pull towards the water line); climate: offsets on the world's weather where you stand; look: tints for the fog and sky, factors for the light and the haze distance; plants and cover: species from vox-art's grow (trees per 100 m², small plants per m²); speed: walking speed on its natural ground (a paved road in a desert is walked at full speed); gravity: a factor on gravity everywhere in it (space is light).",
+  "about": "Biomes (docs/design/biomes.md). Compiled into vox-core (biome::table), so the server and every client agree; changing a biome changes generated worlds, so bump version. ground: blocks by name from blocks.json (top may be a list, picked per column); shape: how the shared height field is used (scale around the sea level, base and dunes in metres, a pull towards the water line); climate: offsets on the world's weather where you stand; look: tints for the fog and sky, factors for the light and the haze distance; plants and cover: species from vox-art's grow (trees per 100 m², small plants per m²); speed: walking speed on its natural ground (a paved road in a desert is walked at full speed); gravity: a factor on gravity everywhere in it (space is light); sound: an ambience loop in assets/sounds/ambience/ (real CC0 recordings, credits in assets/sounds/README.md), or null for silence.",
   "version": 1,
   "biomes": [
     {
@@ -11,6 +11,7 @@
       "plants": [["oak", 0.25], ["birch", 0.15], ["shrub", 0.6]],
       "cover": [["grass", 0.35], ["flower", 0.06]],
       "speed": 1.0,
+      "sound": "crickets",
       "gravity": 1.0
     },
     {
@@ -22,6 +23,7 @@
       "plants": [["oak", 2.2], ["birch", 1.5], ["autumn maple", 0.5], ["pine", 0.8], ["shrub", 1.2]],
       "cover": [["grass", 0.3], ["fern", 0.25], ["flower", 0.04]],
       "speed": 1.0,
+      "sound": "birds",
       "gravity": 1.0
     },
     {
@@ -33,6 +35,7 @@
       "plants": [["cactus", 0.5], ["shrub", 0.25], ["acacia", 0.05]],
       "cover": [["beach grass", 0.04]],
       "speed": 0.9,
+      "sound": "wind",
       "gravity": 1.0
     },
     {
@@ -44,6 +47,7 @@
       "plants": [["snow pine", 1.0]],
       "cover": [],
       "speed": 0.8,
+      "sound": "wind",
       "gravity": 1.0
     },
     {
@@ -55,6 +59,7 @@
       "plants": [["swamp tree", 1.6], ["shrub", 0.8]],
       "cover": [["grass", 0.35], ["fern", 0.15]],
       "speed": 0.75,
+      "sound": "frogs",
       "gravity": 1.0
     },
     {
@@ -66,6 +71,7 @@
       "plants": [["snag", 0.6]],
       "cover": [],
       "speed": 1.0,
+      "sound": "fire",
       "gravity": 1.0
     },
     {
@@ -77,6 +83,7 @@
       "plants": [["palm", 1.2]],
       "cover": [["beach grass", 0.2]],
       "speed": 0.9,
+      "sound": "waves",
       "gravity": 1.0
     },
     {
@@ -88,6 +95,7 @@
       "plants": [["kelp", 4.0], ["coral", 2.0]],
       "cover": [["seagrass", 0.3]],
       "speed": 1.0,
+      "sound": "waves",
       "gravity": 1.0
     },
     {
@@ -99,6 +107,7 @@
       "plants": [["crystal spire", 0.4]],
       "cover": [["glow bulb", 0.08]],
       "speed": 1.0,
+      "sound": null,
       "gravity": 0.35
     }
   ]

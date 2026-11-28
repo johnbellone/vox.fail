@@ -1,6 +1,7 @@
 //! vox-world: a Vox world on screen, shared by the desktop app (`block_avatar --world`)
 //! and the player client (`vox-client`, on the desktop and in the browser).
 //!
+//! - [`ambience`]: the biome's sound round you (loops of real recordings, blended).
 //! - [`biomes`]: the biome round the camera, blended: tints for the sky and haze, the weather shifted
 //! - [`blocks`]: block definitions, the texture atlas, meshing, and the block, water and flame
 //!   materials.
@@ -19,6 +20,7 @@
 //! the player's own character (and acting on its `walking`), and a [`WorldRender`] with the
 //! quality to draw at. Lights it wants the sun to drive are marked [`KeyLight`].
 
+pub mod ambience;
 pub mod biomes;
 pub mod blocks;
 pub mod client;
