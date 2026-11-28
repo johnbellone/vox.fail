@@ -113,8 +113,12 @@ jobs:
       - name: Submit for review
         if: steps.check.outputs.ok == 'true' && steps.render.outcome == 'success'
         run: |
-          # (marking ready has no REST call: gh pr ready uses GraphQL)
-          if [ "$(gh api "repos/$GH_REPO/pulls/$PR" -q .draft)" = "true" ]; then gh pr ready "$PR"; fi
+          # (marking ready has no REST call: gh pr ready uses GraphQL). The workflow's token may not
+          # be allowed to (GitHub answers "Resource not accessible by integration"); the avatar has
+          # still passed, so say so and leave the draft for a person to mark ready, rather than fail
+          if [ "$(gh api "repos/$GH_REPO/pulls/$PR" -q .draft)" = "true" ]; then
+            gh pr ready "$PR" || echo "::notice::The avatar passed; this token can't mark a draft ready, so mark it ready for review by hand."
+          fi
           author=$(gh api "repos/$GH_REPO/pulls/$PR" -q .user.login)
           owner='${{ github.repository_owner }}'
           if [ "$author" != "$owner" ]; then gh api "repos/$GH_REPO/pulls/$PR/requested_reviewers" -f "reviewers[]=$owner" > /dev/null; fi
