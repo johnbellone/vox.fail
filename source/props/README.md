@@ -11,4 +11,6 @@ Rebuild `data/props` from the repository root (it refuses a prop that fails the 
 cargo run -p vox-props -- --source source/props --out data/props
 ```
 
+The build also removes the blobs and thumbnails of props that are no longer in the catalogue.
+
 `cargo test -p vox-props` fails if `data/props` is out of step with these sources.
