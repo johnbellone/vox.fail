@@ -1,8 +1,9 @@
 //! Vehicles: what kinds there are, a car's state on the wire, the checks the world makes on
 //! it, and the cars a level places. Engine-free; the client simulates, the server checks.
 
+use crate::body::PLAYER_HEIGHT;
 use crate::in_blocks;
-use crate::world::Bounds;
+use crate::world::{Bounds, Cell};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -170,6 +171,191 @@ fn vec3(v: &Value, key: &str) -> Option<[f32; 3]> {
     Some(out)
 }
 
+/// Sideways, metres a second: top speed about 30, with room for lag.
+pub const MAX_SPEED: f32 = 35.0;
+/// Up, metres a second: ramps and kerbs, never flying.
+pub const MAX_RISE: f32 = 6.0;
+/// Down, metres a second.
+pub const MAX_FALL: f32 = 70.0;
+/// How much unspent movement may be saved up, in seconds' worth.
+pub const SLACK_SECONDS: f32 = 2.0;
+/// Above the ground this far (blocks) for longer than AIR_SECONDS, the car gets no rise budget.
+pub const AIR_HEIGHT: f32 = in_blocks(1.0);
+pub const AIR_SECONDS: f32 = 1.5;
+/// An empty car goes back to its spawn after this long.
+pub const EMPTY_SECONDS: f64 = 120.0;
+/// ...unless a player stands this near its spawn (blocks).
+pub const SPAWN_CLEAR: f32 = in_blocks(4.0);
+/// ResetCar at most this often.
+pub const RESET_COOLDOWN: f64 = 5.0;
+/// Cars stay this many blocks inside a world's x/z bounds (an atlas tile's edge included).
+pub const EDGE_MARGIN: f32 = 2.0;
+/// Highest a reset searches above a blocked spawn, blocks.
+pub const MAX_CLEAR_SEARCH: f32 = in_blocks(16.0);
+
+/// One car's movement so far, as `moves::Moves` is for a player.
+#[derive(Clone, Debug, Default)]
+pub struct VehicleMoves {
+    last: Option<[f32; 3]>,
+    at: f64,
+    sideways: f32,
+    up: f32,
+    /// when the car last went airborne (None while on the ground)
+    air_since: Option<f64>,
+}
+
+impl VehicleMoves {
+    /// Start the car at `at` (time `now`, seconds). Its first move is checked against it.
+    pub fn start(&mut self, at: [f32; 3], now: f64) {
+        self.air_since = None;
+        self.accept(at, now);
+    }
+
+    /// Where the car last stood, as accepted.
+    pub fn last(&self) -> Option<[f32; 3]> {
+        self.last
+    }
+
+    /// Spend the budget on a move to `to`. `airborne` is whether the car is more than
+    /// AIR_HEIGHT above the ground (the caller works it out with `height_above_ground`).
+    /// Err carries the last good position (the origin if the car was never started).
+    pub fn check(&mut self, to: [f32; 3], now: f64, block_size: f32, airborne: bool) -> Result<(), [f32; 3]> {
+        if !to.iter().all(|v| v.is_finite()) {
+            return Err(self.last.unwrap_or([0.0; 3]));
+        }
+        if airborne {
+            self.air_since.get_or_insert(now);
+        } else {
+            self.air_since = None;
+        }
+        let elapsed = (now - self.at).max(0.0) as f32;
+        let Some(from) = self.last else {
+            // as Moves: with no start, the first position is taken as it is
+            self.accept(to, now);
+            return Ok(());
+        };
+        let per_block = 1.0 / block_size.max(0.01);
+        let cap = SLACK_SECONDS * per_block;
+        let sideways = (self.sideways + MAX_SPEED * per_block * elapsed).min(MAX_SPEED * cap);
+        let up = (self.up + MAX_RISE * per_block * elapsed).min(MAX_RISE * cap);
+        let flat = ((to[0] - from[0]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
+        let rise = to[1] - from[1];
+        let fall_limit = MAX_FALL * per_block * (elapsed + 0.5);
+        let flying_too_long = self.air_since.is_some_and(|t| now - t > f64::from(AIR_SECONDS));
+        if flat > sideways || rise > up || -rise > fall_limit || (flying_too_long && rise > 0.0) {
+            // refused: keep what was saved up, so a later honest move isn't refused too
+            self.sideways = sideways;
+            self.up = up;
+            self.at = now;
+            return Err(from);
+        }
+        self.sideways = sideways - flat;
+        self.up = up - rise.max(0.0);
+        self.last = Some(to);
+        self.at = now;
+        Ok(())
+    }
+
+    fn accept(&mut self, to: [f32; 3], now: f64) {
+        self.last = Some(to);
+        self.at = now;
+        self.sideways = 0.0;
+        self.up = 0.0;
+    }
+}
+
+/// The cell holding point `p`, or None if `p` is not finite.
+fn cell_of(p: [f32; 3]) -> Option<Cell> {
+    if !p.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some([p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32])
+}
+
+/// The car's origin plus its four wheel centres, in world blocks.
+pub fn points(state: &VehicleState, kind: &VehicleKind) -> [[f32; 3]; 5] {
+    let mut out = [state.at; 5];
+    for (o, w) in out[1..].iter_mut().zip(kind.wheels) {
+        *o = state.to_world(w);
+    }
+    out
+}
+
+/// None of `points` is in a solid cell (a non-finite point is not clear).
+pub fn clear(state: &VehicleState, kind: &VehicleKind, solid: impl Fn(Cell) -> bool) -> bool {
+    points(state, kind)
+        .iter()
+        .all(|p| cell_of(*p).is_some_and(|c| !solid(c)))
+}
+
+/// The distance from `at` down to the top of the first solid cell, if that is within `max`.
+fn ground_distance(at: [f32; 3], solid: &impl Fn(Cell) -> bool, max: f32) -> Option<f32> {
+    let c = cell_of(at)?;
+    let max = max.max(0.0);
+    let limit = max.ceil().min(4096.0) as i32;
+    for k in 0..=limit {
+        let j = c[1] - 1 - k;
+        let d = at[1] - (j + 1) as f32;
+        if d > max {
+            break;
+        }
+        if solid([c[0], j, c[2]]) {
+            return Some(d.max(0.0));
+        }
+    }
+    None
+}
+
+/// Blocks from `at` down to the first solid cell, capped at `max`.
+pub fn height_above_ground(at: [f32; 3], solid: impl Fn(Cell) -> bool, max: f32) -> f32 {
+    ground_distance(at, &solid, max).unwrap_or(max)
+}
+
+/// `at` is at least EDGE_MARGIN inside `bounds` on x and z.
+pub fn inside_wall(at: [f32; 3], bounds: &Bounds) -> bool {
+    let [x, _, z] = at;
+    x >= bounds.lo[0] as f32 + EDGE_MARGIN
+        && x <= bounds.hi[0] as f32 - EDGE_MARGIN
+        && z >= bounds.lo[2] as f32 + EDGE_MARGIN
+        && z <= bounds.hi[2] as f32 - EDGE_MARGIN
+}
+
+/// A driver's feet at `p` can stand there: the cells at its feet and head are free and there
+/// is ground within 2 blocks below.
+fn can_stand(p: [f32; 3], solid: &impl Fn(Cell) -> bool) -> bool {
+    let (Some(feet), Some(head)) = (cell_of(p), cell_of([p[0], p[1] + PLAYER_HEIGHT, p[2]])) else {
+        return false;
+    };
+    !solid(feet) && !solid(head) && ground_distance(p, solid, 2.0).is_some()
+}
+
+/// Where a driver steps out: the first of left-of-seat, right-of-seat, behind, in front
+/// (1.5 m out, standing height free) that is clear and has ground within 2 blocks below.
+pub fn exit_point(state: &VehicleState, kind: &VehicleKind, solid: impl Fn(Cell) -> bool) -> Option<[f32; 3]> {
+    let d = in_blocks(1.5);
+    let [sx, sy, sz] = kind.seat;
+    let offsets = [[sx, sy, sz - d], [sx, sy, sz + d], [sx - d, sy, sz], [sx + d, sy, sz]];
+    offsets
+        .into_iter()
+        .map(|local| state.to_world(local))
+        .find(|&p| can_stand(p, &solid))
+}
+
+/// The lowest upright state at `spawn`'s x/z, from `spawn.at` up to MAX_CLEAR_SEARCH, that
+/// is `clear`; None if none is.
+pub fn find_clear_above(spawn: &VehicleSpawn, solid: impl Fn(Cell) -> bool) -> Option<VehicleState> {
+    let [x, y0, z] = spawn.at;
+    let mut dy = 0.0f32;
+    while dy <= MAX_CLEAR_SEARCH {
+        let s = VehicleState::upright([x, y0 + dy, z], spawn.yaw);
+        if clear(&s, spawn.kind, &solid) {
+            return Some(s);
+        }
+        dy += 1.0;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +462,68 @@ mod tests {
         let many: Vec<String> = (0..=MAX_CARS).map(|_| r#"{"kind":"fastback","at":[0,0,0]}"#.into()).collect();
         assert!(spawns(&format!(r#"{{"world":{{"vehicles":[{}]}}}}"#, many.join(","))).is_err());
         assert!(spawns(r#"{"world":{}}"#).unwrap().is_empty());
+    }
+
+    const BS: f32 = crate::BLOCK_M;
+
+    #[test]
+    fn ordinary_driving_passes() {
+        let mut m = VehicleMoves::default();
+        m.start([0.0, 0.0, 0.0], 0.0);
+        // 25 m/s for 3 s in 0.05 s steps
+        let step = 25.0 * 0.05 / BS;
+        for i in 1..=60 {
+            assert!(m.check([step * i as f32, 0.0, 0.0], 0.05 * i as f64, BS, false).is_ok(), "step {i}");
+        }
+    }
+
+    #[test]
+    fn a_teleport_is_refused() {
+        let mut m = VehicleMoves::default();
+        m.start([0.0, 0.0, 0.0], 0.0);
+        assert!(m.check([crate::in_blocks(500.0), 0.0, 0.0], 0.1, BS, false).is_err());
+    }
+
+    #[test]
+    fn flying_is_refused_after_air_seconds() {
+        let mut m = VehicleMoves::default();
+        m.start([0.0, 0.0, 0.0], 0.0);
+        let mut y = 0.0;
+        let mut refused = false;
+        for i in 1..=60 {
+            y += 4.0 * 0.05 / BS; // 4 m/s up, under MAX_RISE
+            if m.check([0.0, y, 0.0], 0.05 * i as f64, BS, true).is_err() { refused = true; break; }
+        }
+        assert!(refused, "a car climbing in the air for 3 s must be refused");
+    }
+
+    #[test]
+    fn a_fall_is_allowed() {
+        let mut m = VehicleMoves::default();
+        m.start([0.0, 100.0, 0.0], 0.0);
+        assert!(m.check([0.0, 100.0 - 30.0 / BS * 0.5, 0.0], 0.5, BS, true).is_ok());
+    }
+
+    #[test]
+    fn clear_and_wall_and_exit() {
+        let s = VehicleState::upright([10.0, 1.0, 10.0], 0.0);
+        let floor = |c: Cell| c[1] < 1;
+        assert!(clear(&s, &FASTBACK, floor));
+        assert!(!clear(&s, &FASTBACK, |_c: Cell| true));
+        let b = Bounds { lo: [0, -10, 0], hi: [100, 50, 100] };
+        assert!(inside_wall([10.0, 1.0, 10.0], &b));
+        assert!(!inside_wall([1.0, 1.0, 10.0], &b));
+        assert!(exit_point(&s, &FASTBACK, floor).is_some());
+        assert!(exit_point(&s, &FASTBACK, |c: Cell| c[1] < 1 || c[1] > 0).is_none());
+    }
+
+    #[test]
+    fn reset_searches_up_past_a_build() {
+        let sp = VehicleSpawn { kind: &FASTBACK, at: [10.0, 1.0, 10.0], yaw: 0.0 };
+        // a 5-block-high pile on the spawn
+        let pile = |c: Cell| c[1] < 1 || (c[1] < 6 && (5..16).contains(&c[0]) && (5..16).contains(&c[2]));
+        let s = find_clear_above(&sp, pile).unwrap();
+        assert!(s.at[1] >= 6.0, "{s:?}");
+        assert!(find_clear_above(&sp, |_c: Cell| true).is_none());
     }
 }
