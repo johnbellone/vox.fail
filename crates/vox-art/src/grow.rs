@@ -1009,3 +1009,25 @@ mod sizes {
         }
     }
 }
+
+#[cfg(test)]
+mod faces {
+    #[test]
+    #[ignore]
+    fn print_faces() {
+        use std::collections::HashSet;
+        for s in super::Species::ALL {
+            let p = s.grow(3);
+            let set: HashSet<[i32; 3]> = p.voxels.keys().copied().collect();
+            let mut f = 0;
+            for k in &set {
+                for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
+                    if !set.contains(&[k[0] + d[0], k[1] + d[1], k[2] + d[2]]) {
+                        f += 1;
+                    }
+                }
+            }
+            eprintln!("{:14} {:7} voxels {:7} faces", s.name(), p.voxels.len(), f);
+        }
+    }
+}

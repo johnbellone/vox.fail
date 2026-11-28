@@ -2,6 +2,7 @@
  "name": "Yard",
  "about": "A back yard: a brick house with a stepped plank roof, a cobblestone path between lamp posts, trees, a snowy hill, crates, a sand pit. Blocks are half a metre; (0, 0, 0) is where the character stands, -z is away from the camera.",
  "world": {
+  "biome": "meadow",
   "sky": "earth",
   "time": 16.5,
   "relief": {
