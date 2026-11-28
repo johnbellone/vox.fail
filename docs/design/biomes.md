@@ -54,9 +54,20 @@ made with, so changing a biome never changes a world that already exists without
 same rule as `relief::VERSION`).
 
 First set: **meadow** (today's ground), **forest**, **desert**, **tundra**, **swamp**, **ash
-wastes**, **beach** (the shore band, not a region). Every block they need exists already
+wastes**, **island beach**, **sea** and **space**. Every ground block they need exists already
 (`grass`, `dirt`, `stone`, `sand`, `gravel`, `snow`, `leaves`, `log`, `ash`, `basalt`,
-`magma`, `water`).
+`magma`, `water`, `crystal`, `lumen`).
+
+- **Island beach**: pale sand rising out of shallow, clear water; palms, beach grass and
+  driftwood; warm, bright and windy. The generator makes islands where the height field just
+  breaks the sea, and a beach band along every shore.
+- **Sea**: the seabed under deep water (the dark sea's world, and the atlas below `SEA`): sand and
+  gravel with basalt stacks; kelp forests, coral and seagrass that grow up from the bottom. Its
+  look applies when the camera is under water: short blue-green haze, light from above.
+  Swimming rules come with it.
+- **Space**: airless ground in orbit (`data/levels/orbit.json`) and on whatever floats there:
+  grey cratered regolith, crystal spires and glowing bulbs (`crystal`, `lumen`); a black sky with
+  stars and a hard, low sun; no weather at all, no sound but your own, and lighter gravity.
 
 ### 2. The generated biome map (vox-core)
 
@@ -131,7 +142,12 @@ size ranges, its blocks and where it will grow:
 | `column` | a trunk with arms that bend upward | cactus |
 | `snag` | a dead trunk with a few broken limbs, no leaves | the ash wastes' burnt trees |
 | `shrub` | a low blob of leaves on short stems | bushes, dry scrub, berry bushes |
-| `cover` | small plants on the ground's surface, not blocks (below) | grass tufts, flowers, ferns, reeds, mushrooms |
+| `palm` | a ringed trunk curving up and over, a crown of drooping fronds, coconuts | palm |
+| `kelp` | a stipe wandering up from the seabed with blades and floats | kelp |
+| `coral` | short branching in one colour, knobbed tips | coral |
+| `crystal` | spires leaning out from one root, lit along their edges | crystal spires (space) |
+| `glow` | a curling stalk with a glowing bulb and beads | glow bulbs (space) |
+| `cover` | small plants on the ground's surface, not blocks (below) | grass tufts, beach grass, seagrass, flowers, ferns, reeds |
 
 Ranges (height, trunk width, crown size and shape, branch angle, lean) are picked per plant from
 its seed, so a stand of one species varies. Plants take the biome's look too: snow on conifers in
@@ -163,6 +179,13 @@ version reads `data/plants.json` and becomes recipe operations `grow` and `scatt
 the closed operation list as its rules require. The same code serves world generation, the editor (place a tree, regrow it with a new
 seed) and the prop pipeline.
 
+**Forests are not even.** A forest's density follows slow noise, so trees stand in groves with
+clearings between them; young trees (30 to 60% grown, the same species' rules) come up at the
+edges of groves where light reaches, ferns grow in the shade near the old trees, and grass and
+flowers fill the open ground. Leaves grow as flattish pads in layers, in two tones per tree, with
+the gaps between leaves in small lumps rather than single holes, so a crown reads as foliage
+rather than as noise or a cauliflower.
+
 **Placement** is a jittered grid, sparse by default: each 4 m cell may root one tree (16 to 30
 in 100 m of forest edge, far fewer in the open), chosen by a hash of the seed
 and the cell, with the species picked by the biome weights at that spot (so forests thin out
@@ -185,9 +208,11 @@ constraint); finding and checking them is its own task.
 
 ### 7. Rules
 
-A walking speed factor per biome's ground (sand 0.9, deep snow 0.8, swamp water 0.75). It goes
-in `vox-core` (`body` and `moves`), so the client's prediction and the server's move checks
-agree. Heat and cold that hurt wait for health.
+A walking speed factor per biome's ground (sand 0.9, deep snow 0.8, swamp water 0.75), and for
+space a gravity factor (about a third: higher jumps, slower falls). They go in `vox-core`
+(`body` and `moves`), so the client's prediction and the server's move checks agree (the
+server's fall allowance has to know the gravity). Heat and cold that hurt, and running out of
+air under the sea or in space, wait for health.
 
 ## Plan
 
@@ -212,12 +237,14 @@ world-scaling work).
 
 ## Prototype (2026-11-28)
 
-`vox_art::grow` grows twelve species (oak, birch, autumn maple, acacia, swamp tree, pine, snow
-pine, cactus, snag, shrub, grass tuft, flower) at 6.25 cm, and places them on a jittered grid
-with spacing. `cargo run --release -p vox-world --example vegetation_proof -- <dir>` draws them
-with Bevy (sun, shadows, haze) into nine pictures: the species, small plants, a forest from above
-and from the floor, one oak at block size and at plant size, tundra, desert, ash wastes and
-swamp. Not yet: collision, the editor, ground cover as instanced meshes (the prototype draws
+`vox_art::grow` grows twenty species (oak, birch, autumn maple, acacia, swamp tree, pine, snow
+pine, cactus, snag, shrub, grass tuft, flower, fern, palm, beach grass, kelp, coral, seagrass,
+crystal spire, glow bulb) at 6.25 cm, young trees at part size, and places them on a jittered
+grid with spacing. `cargo run --release -p vox-world --example vegetation_proof -- <dir>` draws
+them with Bevy (sun, shadows, haze, each biome's own sky and air) into thirteen pictures: the
+species, small plants, a forest (groves, young trees, ferns) from above and from the floor, one
+oak at block size and at plant size, tundra, desert, ash wastes, swamp, an island beach, the sea
+from above and under the water, and space. Not yet: collision, the editor, ground cover as instanced meshes (the prototype draws
 grass as voxels), meshing that's fit for a whole world.
 
 ## Open questions

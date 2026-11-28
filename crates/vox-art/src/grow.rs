@@ -49,6 +49,32 @@ pub enum Mat {
     Petal,
     SwampLeaf,
     Moss,
+    /// a second leaf tone, so a crown is patchy rather than one green
+    LeafOlive,
+    Fern,
+    PalmBark,
+    PalmRing,
+    Frond,
+    FrondDark,
+    Coconut,
+    Kelp,
+    KelpBladder,
+    Seagrass,
+    CoralPink,
+    CoralOrange,
+    CoralPurple,
+    Crystal,
+    CrystalLight,
+    /// glows (drawn emissive)
+    Glow,
+    GlowStem,
+}
+
+impl Mat {
+    /// Whether this material gives off light.
+    pub fn glows(self) -> bool {
+        matches!(self, Mat::Glow | Mat::CrystalLight)
+    }
 }
 
 /// A grown plant: voxels at [`VOXEL_M`], (0, 0, 0) the middle of its root on the ground.
@@ -85,10 +111,18 @@ pub enum Species {
     Shrub,
     GrassTuft,
     Flower,
+    Fern,
+    Palm,
+    BeachGrass,
+    Kelp,
+    Coral,
+    Seagrass,
+    CrystalSpire,
+    GlowBulb,
 }
 
 impl Species {
-    pub const ALL: [Species; 12] = [
+    pub const ALL: [Species; 20] = [
         Species::Oak,
         Species::Birch,
         Species::AutumnMaple,
@@ -101,6 +135,14 @@ impl Species {
         Species::Shrub,
         Species::GrassTuft,
         Species::Flower,
+        Species::Fern,
+        Species::Palm,
+        Species::BeachGrass,
+        Species::Kelp,
+        Species::Coral,
+        Species::Seagrass,
+        Species::CrystalSpire,
+        Species::GlowBulb,
     ];
 
     pub fn name(self) -> &'static str {
@@ -117,6 +159,14 @@ impl Species {
             Species::Shrub => "shrub",
             Species::GrassTuft => "grass",
             Species::Flower => "flower",
+            Species::Fern => "fern",
+            Species::Palm => "palm",
+            Species::BeachGrass => "beach grass",
+            Species::Kelp => "kelp",
+            Species::Coral => "coral",
+            Species::Seagrass => "seagrass",
+            Species::CrystalSpire => "crystal spire",
+            Species::GlowBulb => "glow bulb",
         }
     }
 
@@ -130,26 +180,47 @@ impl Species {
             Species::Snag => 5.0,
             Species::Cactus => 3.0,
             Species::Shrub => 2.0,
-            Species::GrassTuft | Species::Flower => 0.25,
+            Species::Palm => 5.0,
+            Species::Kelp => 1.2,
+            Species::Coral => 1.0,
+            Species::CrystalSpire => 3.5,
+            Species::GlowBulb => 1.5,
+            Species::Fern => 0.8,
+            Species::GrassTuft | Species::Flower | Species::BeachGrass | Species::Seagrass => 0.25,
         }
     }
 
-    /// Grows one plant of this species from `seed`.
+    /// Grows one full-grown plant of this species from `seed`.
     pub fn grow(self, seed: u64) -> Plant {
+        self.grow_sized(seed, 1.0)
+    }
+
+    /// Grows one plant at `size` (0.3 to 1) of full grown: young trees for a forest's
+    /// understorey. Only trees take any notice of it.
+    pub fn grow_sized(self, seed: u64, size: f32) -> Plant {
         let mut r = Rng::new(seed ^ 0x005E_ED0F_7EE5);
+        let size = size.clamp(0.3, 1.0);
         match self {
-            Species::Oak => broadleaf(&mut r, &Broadleaf::OAK),
-            Species::Birch => broadleaf(&mut r, &Broadleaf::BIRCH),
-            Species::Acacia => broadleaf(&mut r, &Broadleaf::ACACIA),
-            Species::SwampTree => broadleaf(&mut r, &Broadleaf::SWAMP),
-            Species::AutumnMaple => broadleaf(&mut r, &Broadleaf::MAPLE),
-            Species::Pine => conifer(&mut r, false),
-            Species::SnowPine => conifer(&mut r, true),
+            Species::Oak => broadleaf(&mut r, &Broadleaf::OAK, size),
+            Species::Birch => broadleaf(&mut r, &Broadleaf::BIRCH, size),
+            Species::Acacia => broadleaf(&mut r, &Broadleaf::ACACIA, size),
+            Species::SwampTree => broadleaf(&mut r, &Broadleaf::SWAMP, size),
+            Species::AutumnMaple => broadleaf(&mut r, &Broadleaf::MAPLE, size),
+            Species::Pine => conifer(&mut r, false, size),
+            Species::SnowPine => conifer(&mut r, true, size),
             Species::Cactus => cactus(&mut r),
             Species::Snag => snag(&mut r),
-            Species::Shrub => broadleaf(&mut r, &Broadleaf::SHRUB),
-            Species::GrassTuft => grass(&mut r),
+            Species::Shrub => broadleaf(&mut r, &Broadleaf::SHRUB, 1.0),
+            Species::GrassTuft => grass(&mut r, Mat::Grass, Mat::GrassDry, 3, 7),
             Species::Flower => flower(&mut r),
+            Species::Fern => fern(&mut r),
+            Species::Palm => palm(&mut r),
+            Species::BeachGrass => grass(&mut r, Mat::GrassDry, Mat::Grass, 5, 10),
+            Species::Kelp => kelp(&mut r),
+            Species::Coral => coral(&mut r),
+            Species::Seagrass => grass(&mut r, Mat::Seagrass, Mat::Kelp, 6, 14),
+            Species::CrystalSpire => crystals(&mut r),
+            Species::GlowBulb => glow_bulb(&mut r),
         }
     }
 }
@@ -249,9 +320,13 @@ fn clump(plant: &mut Plant, c: V3, rad: f32, flat: f32, fill: u32, salt: u64, le
                 if e > 1.0 {
                     continue;
                 }
-                // fuller in the middle, ragged at the edge
+                // fuller in the middle, ragged at the edge; the gaps come in 2-voxel lumps (a
+                // speckle of single holes reads as noise from any distance), plus a few strays
                 let keep = fill as f32 * (1.15 - 0.5 * e);
-                if (hash3([x, y, z], salt) % 1000) as f32 >= keep {
+                if (hash3([x.div_euclid(2), y.div_euclid(2), z.div_euclid(2)], salt) % 1000) as f32 >= keep {
+                    continue;
+                }
+                if hash3([x, y, z], salt ^ 0x55) % 1000 < 80 {
                     continue;
                 }
                 let up = q[1] / ry;
@@ -266,6 +341,7 @@ fn clump(plant: &mut Plant, c: V3, rad: f32, flat: f32, fill: u32, salt: u64, le
 // broadleaf: space colonisation
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct Broadleaf {
     /// height of the whole tree, m
     height: (f32, f32),
@@ -414,8 +490,18 @@ struct Node {
     children: u32,
 }
 
-fn broadleaf(r: &mut Rng, s: &Broadleaf) -> Plant {
-    let h = range(r, s.height.0, s.height.1);
+fn broadleaf(r: &mut Rng, s: &Broadleaf, size: f32) -> Plant {
+    // a young tree: smaller and with fewer, closer branch points, but twigs and leaves as big
+    let h = range(r, s.height.0, s.height.1) * size;
+    let k = size.sqrt();
+    let s = &Broadleaf {
+        points: ((s.points as f32) * size).max(60.0) as u32,
+        step: s.step * k,
+        reach: s.reach * k,
+        kill: s.kill * k,
+        leaves: s.leaves * (0.5 + 0.5 * k),
+        ..*s
+    };
     let crown_lo = h * s.crown_from;
     // the crown fills the height above `crown_lo`; `squash` only flattens the leaf clumps
     let rx = h * s.width * range(r, 0.85, 1.15);
@@ -537,15 +623,24 @@ fn broadleaf(r: &mut Rng, s: &Broadleaf) -> Plant {
             rod(&mut plant, [0.0, 0.7, 0.0], end, base * 0.5, 0.04, &bark_mat);
         }
     }
-    // leaves only round the tips and the twigs just behind them: separate clumps with sky
-    // between them, not one mass
+    // leaves round the tips and the twigs just behind them, as flattish pads (foliage lies in
+    // layers, it isn't a ball), each pad one of the tree's two tones so the crown is patchy
     let thin = 2.0 * tip2;
+    let flat = (s.squash * 0.6).clamp(0.38, 0.8);
+    let other = match s.leaf.0 {
+        Mat::Leaf => (Mat::LeafOlive, Mat::Leaf, Mat::LeafDark),
+        Mat::LeafLight => (Mat::Leaf, Mat::LeafLight, Mat::LeafOlive),
+        Mat::SwampLeaf => (Mat::LeafOlive, Mat::Moss, Mat::SwampLeaf),
+        _ => s.leaf,
+    };
     let mut k = 0u64;
     for n in nodes.iter() {
         if n.area <= thin && n.pos[1] > crown_lo * 0.8 {
             k += 1;
-            let size = s.leaves * range(r, 0.7, 1.15);
-            clump(&mut plant, n.pos, size, if s.squash < 0.5 { 0.55 } else { 0.8 }, s.fill, k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 31, s.leaf);
+            let size = s.leaves * range(r, 0.6, 1.1);
+            let tone = if r.unit() < 0.35 { other } else { s.leaf };
+            let at = add(n.pos, [0.0, size * flat * 0.4, 0.0]);
+            clump(&mut plant, at, size, flat, s.fill, k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 31, tone);
         }
     }
     plant
@@ -555,8 +650,8 @@ fn broadleaf(r: &mut Rng, s: &Broadleaf) -> Plant {
 // conifer
 // ---------------------------------------------------------------------------------------------
 
-fn conifer(r: &mut Rng, snow: bool) -> Plant {
-    let h = range(r, 7.0, 13.0);
+fn conifer(r: &mut Rng, snow: bool, size: f32) -> Plant {
+    let h = range(r, 7.0, 13.0) * size;
     let base_r = h * 0.018 + 0.08;
     let bare = h * range(r, 0.18, 0.26);
     let mut plant = Plant::default();
@@ -652,18 +747,18 @@ fn snag(r: &mut Rng) -> Plant {
     plant
 }
 
-fn grass(r: &mut Rng) -> Plant {
+fn grass(r: &mut Rng, blade: Mat, tip: Mat, lo: u32, hi: u32) -> Plant {
     let mut plant = Plant::default();
     let dry = r.unit() < 0.2;
     for _ in 0..r.below(5) + 4 {
         let (x, z) = (r.below(3) as i32 - 1, r.below(3) as i32 - 1);
-        let tall = 3 + r.below(5) as i32;
+        let tall = (lo + r.below(hi - lo + 1)) as i32;
         let lean = flat_dir(r);
         for y in 0..tall {
             let k = y as f32 / tall as f32;
             let dx = (lean[0] * k * 1.6).round() as i32;
             let dz = (lean[2] * k * 1.6).round() as i32;
-            plant.put([x + dx, y, z + dz], if dry || (y == tall - 1 && r.unit() < 0.3) { Mat::GrassDry } else { Mat::Grass });
+            plant.put([x + dx, y, z + dz], if dry || (y == tall - 1 && r.unit() < 0.3) { tip } else { blade });
         }
     }
     plant
@@ -684,6 +779,159 @@ fn flower(r: &mut Rng) -> Plant {
         let (dx, dz) = [(1, 0), (-1, 0), (0, 1), (0, -1)][r.below(4) as usize];
         plant.put([dx, 1 + r.below(tall as u32 - 2) as i32, dz], Mat::Grass);
     }
+    plant
+}
+
+/// A fern: fronds arching out from the middle, leaflets either side shrinking to the tip.
+fn fern(r: &mut Rng) -> Plant {
+    let mut plant = Plant::default();
+    let n = 5 + r.below(4);
+    for _ in 0..n {
+        let d = flat_dir(r);
+        let side = [-d[2], 0.0, d[0]];
+        let reach = range(r, 0.45, 0.8);
+        let rise = range(r, 0.25, 0.45);
+        let mut prev = [0.0, 0.05, 0.0];
+        for i in 1..=10 {
+            let t = i as f32 / 10.0;
+            // up and out, then over: a parabola
+            let p = add(mul(d, reach * t), [0.0, 0.05 + rise * 4.0 * t * (1.0 - t) + rise * 0.3 * t, 0.0]);
+            rod(&mut plant, prev, p, 0.02, 0.02, &|_, _| Mat::Fern);
+            let leaf = 0.16 * (1.0 - t) + 0.03;
+            for sgn in [-1.0f32, 1.0] {
+                let q = add(p, add(mul(side, sgn * leaf), [0.0, -0.02, 0.0]));
+                rod(&mut plant, p, q, 0.025, 0.02, &|_, _| if t > 0.7 { Mat::LeafLight } else { Mat::Fern });
+            }
+            prev = p;
+        }
+    }
+    plant
+}
+
+/// A palm: a ringed trunk curving up and over, a crown of drooping fronds and a few coconuts.
+fn palm(r: &mut Rng) -> Plant {
+    let mut plant = Plant::default();
+    let h = range(r, 5.0, 8.0);
+    let lean = mul(flat_dir(r), range(r, 0.8, 2.2));
+    let ringed = |p: [i32; 3], _t: f32| if p[1].rem_euclid(4) == 0 { Mat::PalmRing } else { Mat::PalmBark };
+    // the trunk bends: offset grows with the square of the height
+    let mut prev = [0.0; 3];
+    let segs = 14;
+    for i in 1..=segs {
+        let t = i as f32 / segs as f32;
+        let p = add(mul(lean, t * t), [0.0, h * t, 0.0]);
+        let rad = 0.17 - 0.05 * t;
+        rod(&mut plant, prev, p, rad + 0.01, rad, &ringed);
+        prev = p;
+    }
+    let top = prev;
+    for _ in 0..r.below(4) + 3 {
+        let c = add(top, add(mul(unit_vec(r), 0.12), [0.0, -0.15, 0.0]));
+        clump(&mut plant, c, 0.1, 1.0, 1000, 7, (Mat::Coconut, Mat::Coconut, Mat::Coconut));
+    }
+    let fronds = 8 + r.below(4);
+    for f in 0..fronds {
+        let d = flat_dir(r);
+        let side = [-d[2], 0.0, d[0]];
+        let reach = range(r, 2.0, 3.0);
+        let up = range(r, 0.3, 0.7);
+        let mut prev = top;
+        for i in 1..=12 {
+            let t = i as f32 / 12.0;
+            // up a little, then drooping well down at the tip
+            let p = add(top, add(mul(d, reach * t), [0.0, up * t - (up + 1.1) * t * t, 0.0]));
+            rod(&mut plant, prev, p, 0.03, 0.025, &|_, _| Mat::FrondDark);
+            let leaf = 0.5 * (1.0 - 0.7 * t);
+            for sgn in [-1.0f32, 1.0] {
+                let q = add(p, add(mul(side, sgn * leaf), [0.0, -0.18 * leaf, 0.0]));
+                let m = if (f + i) % 3 == 0 { Mat::FrondDark } else { Mat::Frond };
+                rod(&mut plant, p, q, 0.025, 0.02, &move |_, _| m);
+            }
+            prev = p;
+        }
+    }
+    plant
+}
+
+/// Kelp: a stipe wandering up from the seabed, with blades and floats along it.
+fn kelp(r: &mut Rng) -> Plant {
+    let mut plant = Plant::default();
+    let h = range(r, 2.5, 6.0);
+    let mut p = [0.0; 3];
+    let mut drift = [0.0f32; 3];
+    let mut y = 0.0;
+    let mut i = 0;
+    while y < h {
+        // a slow random walk sideways: kelp sways, it never grows straight
+        drift = add(mul(drift, 0.8), mul(flat_dir(r), 0.04));
+        let q = add(p, add(drift, [0.0, 0.2, 0.0]));
+        rod(&mut plant, p, q, 0.03, 0.03, &|_, _| Mat::Kelp);
+        i += 1;
+        if i % 2 == 0 {
+            let d = flat_dir(r);
+            let tip = add(q, add(mul(d, range(r, 0.25, 0.45)), [0.0, 0.25, 0.0]));
+            rod(&mut plant, q, tip, 0.06, 0.03, &|_, _| Mat::Kelp);
+            plant.put(vox(add(q, mul(d, 0.06))), Mat::KelpBladder);
+        }
+        p = q;
+        y = p[1];
+    }
+    plant
+}
+
+/// Branching coral in one of three colours, knobbed at the tips.
+fn coral(r: &mut Rng) -> Plant {
+    let mut plant = Plant::default();
+    let colour = [Mat::CoralPink, Mat::CoralOrange, Mat::CoralPurple][r.below(3) as usize];
+    let mut stack: Vec<(V3, V3, f32, u32)> = vec![([0.0; 3], [0.0, 1.0, 0.0], 0.06, 0)];
+    while let Some((at, dir, rad, depth)) = stack.pop() {
+        let l = range(r, 0.12, 0.22);
+        let to = add(at, mul(dir, l));
+        rod(&mut plant, at, to, rad, rad * 0.8, &move |_, _| colour);
+        if depth < 4 {
+            for _ in 0..2 + r.below(2) {
+                let d = norm(add(dir, add(mul(unit_vec(r), 0.7), [0.0, 0.25, 0.0])));
+                stack.push((to, d, rad * 0.8, depth + 1));
+            }
+        } else {
+            clump(&mut plant, to, 0.05, 1.0, 1000, 3, (colour, colour, colour));
+        }
+    }
+    plant
+}
+
+/// A cluster of crystal spires from one root, leaning out, lit along their edges.
+fn crystals(r: &mut Rng) -> Plant {
+    let mut plant = Plant::default();
+    for i in 0..r.below(5) + 3 {
+        let d = norm(add([0.0, 1.0, 0.0], mul(unit_vec(r), if i == 0 { 0.15 } else { 0.55 })));
+        let len_m = if i == 0 { range(r, 2.0, 3.5) } else { range(r, 0.6, 1.8) };
+        let rad = len_m * 0.11;
+        let tip = mul(d, len_m);
+        // a column, then a point
+        let shoulder = mul(d, len_m * 0.75);
+        rod(&mut plant, [0.0; 3], shoulder, rad, rad, &|p, _| if (p[0] + p[1] + p[2]).rem_euclid(5) == 0 { Mat::CrystalLight } else { Mat::Crystal });
+        rod(&mut plant, shoulder, tip, rad, 0.0, &|_, t| if t > 0.6 { Mat::CrystalLight } else { Mat::Crystal });
+    }
+    plant
+}
+
+/// A glow bulb: a curling stalk with a lit bulb at its end, and glowing beads on its stem.
+fn glow_bulb(r: &mut Rng) -> Plant {
+    let mut plant = Plant::default();
+    let h = range(r, 0.8, 2.0);
+    let bend = mul(flat_dir(r), range(r, 0.2, 0.6));
+    let mut prev = [0.0; 3];
+    for i in 1..=8 {
+        let t = i as f32 / 8.0;
+        let p = add(mul(bend, t * t), [0.0, h * t, 0.0]);
+        rod(&mut plant, prev, p, 0.045, 0.035, &|_, _| Mat::GlowStem);
+        if i % 3 == 0 {
+            plant.put(vox(add(p, [0.06, 0.0, 0.0])), Mat::Glow);
+        }
+        prev = p;
+    }
+    clump(&mut plant, add(prev, [0.0, 0.12, 0.0]), range(r, 0.14, 0.22), 1.2, 1000, 11, (Mat::Glow, Mat::Glow, Mat::Glow));
     plant
 }
 
