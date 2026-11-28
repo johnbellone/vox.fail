@@ -904,7 +904,7 @@ def pub():
     owner on 2026-11-28): bald, a full dark beard, one gold hoop earring and a big closed-eye
     grin, as on the cover. An expat in Sayulita, Mexico, who runs a B&B on the beach from his
     bitcoin winnings, always talking cryptography. A navy jacket over an open white shirt, khaki
-    shorts and sandals. Props: a joint (its ember glows), its smoke, and a bitcoin.
+    shorts and sandals. Props: a joint (its ember glows), its smoke, a bitcoin and dizzy stars.
 
     The head is 1.25 cm voxels (res=4) so the beard, the ears and the earring have some detail;
     the beard keeps clear of the face kit's mouth, which sits on the face plane (z = 0.30)."""
@@ -991,7 +991,13 @@ def pub():
                 low = -13 + int(ax * ax / 60.0)
                 if z < front and y >= low and (y < 0 or ax > 12.5) and (z >= 20 or y < -8):
                     h.v[(x, y, z)] = beard_c(x, y, z)
-    # the moustache over the mouth, and a nose above it
+    # an oval of lip and skin behind the mouth: the face kit's mouths are dark lines, which vanish
+    # on a dark beard (as on the cover, the grin shows through the beard)
+    for x in range(-12, 12):
+        for y in range(-1, 10):
+            if ((x + 0.5) / 11.5) ** 2 + ((y - 4.0) / 5.6) ** 2 <= 1.0:
+                h.v[(x, y, 23)] = (138, 84, 62) if ((x + 0.5) / 11.5) ** 2 + ((y - 4.0) / 5.6) ** 2 > 0.75 else skin
+        # the moustache over the mouth, and a nose above it
     for x in range(-13, 13):
         for y in range(9, 12):
             if abs(x + 0.5) < 12.5 - (y - 9) * 1.5:
@@ -1035,11 +1041,24 @@ def pub():
     for x in (-2, -1):
         for y in (5, -6):
             coin.v[(x, y, 1)] = (250, 240, 200)
+    # dizzy stars: a ring of five over his head, built four times a few degrees further round;
+    # the clip shows one frame after another, so the ring spins (props can't turn, only show)
+    def star_ring(turn):
+        v = Vox(R)
+        for i in range(5):
+            a = 2 * math.pi * (i / 5 + turn)
+            cx, cz = 22 * math.cos(a), 22 * math.sin(a)
+            cy = 3 * math.sin(2 * a)
+            for dx, dy, dz in [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
+                               (2, 0, 0), (-2, 0, 0), (0, 2, 0), (0, -2, 0)]:
+                v.v[(round(cx) + dx, round(cy) + dy, round(cz) + dz)] = (255, 220, 60)
+            v.v[(round(cx), round(cy), round(cz))] = (255, 250, 200)
+        return v
     props = [
         dict(name="joint", parent="LowerArm_R", at=GRIP, rot=(-70, 0, 0), off=(0, 0, 0), vox=joint),
         dict(name="smoke", parent="Head", at=(0.04, 0.05, 0.33), rot=(0, 0, 0), off=(0, 0, 0), vox=smoke),
         dict(name="coin", parent="LowerArm_L", at=GRIP, rot=(0, 0, 0), off=(0, 0, 0), vox=coin),
-    ]
+    ] + [dict(name=f"stars{k}", parent="Head", at=(0.0, 0.66, 0.0), rot=(0, 0, 0), off=(0, 0, 0), vox=star_ring(k / 20.0)) for k in range(4)]
     return dict(name="pub", label="Pub", parts=p, props=props, mouth=(0, 0.0, 0.0), tail_at=None, tail_sway=None,
                 note="Pub from the comic From the Brain of Michael Collins: bald, a full dark beard, one gold earring; a beach B&B in Sayulita paid for in bitcoin, a joint and a cryptography lecture.")
 
@@ -1258,17 +1277,41 @@ def clips_for(name):
         C.append(("Fact check", 2.0, check, lambda t: face("eyes_squint", "brows_angry", "mouth_frown" if (t % 0.7) < 0.5 else "mouth_wavy")))
     elif name == "pub":
         def drag(t):
-            # the joint up to his lips, a long draw, then down and a slow exhale
+            # the joint up to his lips, a long draw (his eyes widening as it goes), down and a slow
+            # exhale, and then it hits him: dizzy, head circling, stars round his head
             up = env(t, 0.1, 1.5, 0.35)
-            back = env(t, 1.4, 2.9, 0.4)
-            # the upper arm forward and the forearm angled up, so the hand comes to his lips in
-            # front of the beard rather than behind it
-            return {"UpperArm_R": (-80 * up, 0, -6 + 40 * up), "LowerArm_R": (-14 - 46 * up, 0, 0),
-                    "Head": (-12 * back + 4 * up, 0, 0), "Hips": (-3 * back, 0, 0), "UpperArm_L": (4, 0, 6 + 4 * back)}
-        C.append(("Slow drag", 3.0, drag, lambda t: face("eyes_shut" if 0.45 < t < 1.4 else ("eyes_squint" if t >= 1.4 else "eyes_open"),
-                                                         "brows_normal" if t < 1.4 else "brows_raised",
-                                                         "mouth_pout" if 0.45 < t < 1.4 else ("mouth_o" if t < 2.4 else "mouth_smirk")),
-                  lambda t: {"joint", "smoke"} if 1.45 < t < 2.6 else {"joint"}))
+            back = env(t, 1.4, 2.6, 0.35)
+            d = env(t, 2.5, 4.15, 0.3)
+            return {"UpperArm_R": (-80 * up, 0, -6 + 40 * up - 10 * d), "LowerArm_R": (-14 - 46 * up, 0, 0),
+                    "UpperArm_L": (4, 0, 6 + 4 * back + 14 * d),
+                    "Head": (-12 * back + 4 * up + osc(t, 0.7, 9) * d, 0, osc(t, 0.7, 9, 0.25) * d),
+                    "Hips": (-3 * back, 0, osc(t, 1.4, 5) * d),
+                    "UpperLeg_L": (0, 0, osc(t, 1.4, -3) * d), "UpperLeg_R": (0, 0, osc(t, 1.4, -3) * d),
+                    "_hip": (osc(t, 1.4, 0.03) * d, 0, 0)}
+
+        def drag_face(t):
+            if t < 0.45:
+                return face("eyes_open", "brows_normal", "mouth_smirk")
+            if t < 1.45:
+                # the inhale: small eyes growing big
+                eyes = "eyes_squint" if t < 0.78 else ("eyes_open" if t < 1.1 else "eyes_wide")
+                return face(eyes, "brows_normal" if t < 1.1 else "brows_raised", "mouth_pout")
+            if t < 2.5:
+                return face("eyes_wide" if t < 1.8 else "eyes_squint", "brows_raised", "mouth_o" if t < 2.2 else "mouth_smirk")
+            # dizzy: the eyes roll round, then cross out, the mouth wobbles
+            if t < 3.3:
+                roll = ["eyes_left", "eyes_up", "eyes_right", "eyes_squint"][int((t - 2.5) / 0.11) % 4]
+                return face(roll, "brows_worried", "mouth_wavy")
+            return face("eyes_x", "brows_worried", "mouth_wavy" if (t % 0.4) < 0.2 else "mouth_open")
+
+        def drag_props(t):
+            shown = {"joint"}
+            if 1.45 < t < 2.6:
+                shown.add("smoke")
+            if 2.6 < t < 4.1:
+                shown.add(f"stars{int(t / 0.08) % 4}")
+            return shown
+        C.append(("Slow drag", 4.2, drag, drag_face, drag_props))
 
         def lecture(t):
             # "it's all just elliptic curves, man": counting points off on his left hand, the joint
