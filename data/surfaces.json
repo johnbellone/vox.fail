@@ -147,5 +147,13 @@
   },
   "models/blue.glb": {
     "5c687c": "hair"
+  },
+  "models/pub.glb": {
+    "221b19": "hair",
+    "382b24": "hair",
+    "766c64": "hair",
+    "222a46": "cloth",
+    "c2ac7e": "cloth",
+    "ff6e1e": "glow"
   }
 }
