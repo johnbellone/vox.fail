@@ -1,4 +1,13 @@
 ## 2026-11-28
+* **Relate** [2026-11-28T15:11:31Z]: Linked `convention/hard-constraints.md` to `project/characters-and-content.md` (content the rules apply to).
+* **Relate** [2026-11-28T15:11:31Z]: Linked `convention/hard-constraints.md` to `decisions/bevy-0-20-upgrade.md` (constraint 5 in detail).
+* **Relate** [2026-11-28T15:11:24Z]: Linked `convention/hard-constraints.md` to `decisions/pub-likeness-exception.md` (the one owner's exception to constraint 1).
+* **Update** [2026-11-28T15:11:24Z]: Updated concept `convention/hard-constraints.md`. — Owner's exception for Pub
+* **Creation** [2026-11-28T15:11:24Z]: Documented concept `decisions/pub-likeness-exception.md` (Decision: Pub Is a Real Person, by Consent (Owner's Exception)). — Pub avatar: the owner's exception to hard constraint 1
+* **Relate** [2026-11-28T05:28:24Z]: Linked `architecture/asset-pipeline.md` to `decisions/fine-voxel-parts-and-jar-fluid.md` (Finer-than-5 cm avatar parts and the VoxelFluid material).
+* **Creation** [2026-11-28T05:28:19Z]: Documented concept `decisions/fine-voxel-parts-and-jar-fluid.md` (Decision: Finer Voxel Parts and a Sloshing Fluid Material for Avatars). — The Brain: finer head, plaid flannel, sloshing jar fluid (commit 4ac49e5).
+* **Update** [2026-11-28T13:54:52Z]: Updated concept `architecture/wire-protocol.md`. — Protocol 12: View and FarTile (vox-cti.6), View before Hello (vox-cti.7).
+* **Creation** [2026-11-28T13:54:24Z]: Documented concept `decisions/streaming-by-view-as-built.md` (Streaming by View Radius, as Built (Paletted Chunks, Protocol 12)). — Recorded streaming as built (vox-cti.4, .6, .7, .8).
 * **Update** [2026-11-28T07:04:06Z]: Updated concept `decisions/seamless-transitions.md`. — Built: crossings carry motion and a frame (vox-81l.2), doorway states (vox-81l.8).
 * **Update** [2026-11-28T07:03:47Z]: Updated concept `decisions/traversing-servers.md`. — Built: server-to-server links (vox-7jh.1).
 * **Update** [2026-11-28T06:27:35Z]: Updated concept `architecture/wire-protocol.md`. — Protocol 11: Through and Travel carry motion and a frame; Prepare, DoorState (vox-81l.2).

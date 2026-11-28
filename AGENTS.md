@@ -373,7 +373,7 @@ From the code review; none are regressions, but know they exist before relying o
   (this file is the agent instructions; do not let `bd init` rewrite it).
 - **okf** (`knowledge/`) is durable project knowledge: architecture, technologies, decisions and
   status. Search it before large changes; record decisions in it when you finish.
-- Hard constraints: no real-person likenesses or trademarked characters; no synthetic voices
+- Hard constraints: no real-person likenesses (one owner's exception: Pub, who agreed) or trademarked characters; no synthetic voices
   (test and demo audio are real recordings); the medic's cross is green; no poses of assaulting
   police; sound effects are real CC0 recordings; stay on Bevy 0.20.1 (upgraded from 0.19.1 on the owner's say-so, 2026-11-27). See
   `knowledge/convention/hard-constraints.md`.
