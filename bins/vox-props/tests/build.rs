@@ -9,6 +9,15 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// The number of props in the sources: every `.json` recipe in `source/props` except the palette.
+fn source_props() -> usize {
+    fs::read_dir(root().join("source/props"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json") && p.file_name().is_some_and(|n| n != "palette.json"))
+        .count()
+}
+
 fn temp(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("vox-props-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -18,12 +27,13 @@ fn temp(tag: &str) -> PathBuf {
 #[test]
 fn every_entry_decodes_and_data_props_is_in_step() {
     let out = temp("build");
+    let n = source_props();
     let report = vox_props::build(&root().join("source/props"), &out).expect("build");
-    assert_eq!(report.props, 3);
+    assert_eq!(report.props, n);
 
     let bytes = fs::read(out.join("catalogue.json")).unwrap();
     let catalogue = Catalogue::decode(&bytes).expect("catalogue decodes");
-    assert_eq!(catalogue.props.len(), 3);
+    assert_eq!(catalogue.props.len(), n);
     for entry in catalogue.props.values() {
         let name = entry.hash.hex().to_ascii_lowercase();
         let blob = fs::read(out.join(format!("{name}.voxp"))).unwrap();
@@ -36,8 +46,8 @@ fn every_entry_decodes_and_data_props_is_in_step() {
     let committed = root().join("data/props");
     let mut made: Vec<String> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     made.sort();
-    // three blobs and three thumbnails, the catalogue and the palette file
-    assert_eq!(made.len(), 3 * 2 + 2);
+    // a blob and a thumbnail per prop, the catalogue and the palette file
+    assert_eq!(made.len(), n * 2 + 2);
     for name in &made {
         let want = fs::read(out.join(name)).unwrap();
         let have = fs::read(committed.join(name)).unwrap_or_else(|_| panic!("data/props/{name} is missing: run vox-props"));
