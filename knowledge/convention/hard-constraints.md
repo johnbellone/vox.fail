@@ -3,7 +3,7 @@ type: Requirement
 title: Hard Constraints Set by the Owner
 description: "Non-negotiable content, platform and licensing rules; breaking any one of them is a defect."
 tags: [constraints, content, legal, governance]
-generated: { by: agent/mcp, at: "2026-11-27T04:40:31Z" }
+generated: { by: agent/mcp, at: "2026-11-28T17:05:32Z" }
 status: stable
 governance: constraint
 code_refs: [Cargo.toml, assets/, source/vox/, testdata/, demo/, data/characters.json, tools/]
@@ -19,6 +19,10 @@ These come from the project owner (see `docs/avatar/PROJECT.md` and `AGENTS.md`)
 4. **No combat poses that depict assaulting police.** Police animations are defensive only.
 5. **Stay on Bevy 0.20.1.** Never upgrade without the owner's say-so. The owner approved the move from 0.19.1 to 0.20.1 on 2026-11-27. See `decisions/bevy-0-20-upgrade`.
 6. **Sound effects are real recordings (CC0)**, only trimmed and levelled.
+
+## Owner's exceptions
+
+- **The Fastback car (2026-11-28).** The first vehicle follows the shape of a real production car (the S550 Mustang Mach 1) with every name, badge, emblem and logo removed; it is called the Fastback everywhere (kind `"fastback"`). The owner accepted that the shape is the maker's trade dress. Its look lives only in `source/props/car_body.json` and `car_wheel.json`. This is an exception for that one vehicle, **not a precedent**: characters stay original, and any other real-product likeness needs the owner's say-so again. See `docs/decisions/0006-driver-simulated-vehicles.md` and `docs/design/vehicles.md`.
 
 ## Related backlog constraint
 A "January 6 Capitol world" is on the backlog and not started. If it is ever built, the same rules apply (invented characters only, defensive police animations), and the owner wants Twitch and YouTube rules on streaming real violent events settled *before* any modelling starts. See `status/roadmap`.

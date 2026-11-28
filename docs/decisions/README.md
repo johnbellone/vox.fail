@@ -11,6 +11,7 @@ considered, and what follows. A later record that changes one says so at the top
 | [0003](0003-lua-triggers.md) | Lua (Luau) triggers in the world format: scripts as hashed blobs and a `Trigger` component, run only by the world server through a checked host API, with budgets | proposed |
 | [0004](0004-seamless-transitions.md) | Seamless transitions: make-before-break crossings between worlds (prepared by time, the destination woken, a live echo, doorways showing whether the way is open); falling from orbit into the sea through a shared planet frame and a compressed descent | proposed, amended |
 | [0005](0005-traversing-servers.md) | Traversing servers without seams: make before break everywhere, neighbouring servers share a border margin with one owner per cell, a gateway holding each player's one connection, moving boundaries later | proposed |
+| [0006](0006-driver-simulated-vehicles.md) | Vehicles simulated by their driver with avian, owned and checked by the world (budget, sense checks, no building while seated); the Fastback as the owner's exception to hard constraint 1 | proposed |
 
 Larger plans live in [../design/](../design/); decisions are also recorded in the project's
 knowledge base (`knowledge/decisions/`, through the `okf_*` tools).
