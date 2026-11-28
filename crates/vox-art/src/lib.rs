@@ -4,12 +4,14 @@
 //! - [`grid`]: a sparse grid of palette indices with checked bounds.
 //! - [`palette`]: the project palette, its named materials and their colour ramps.
 //! - [`rng`]: one small seeded generator, the same on every target.
+//! - [`grow`]: plants grown from a seed (trees, shrubs, cacti, ground cover), a prototype.
 //!
 //! Runs natively and in wasm: no threads, no clocks, no file system.
 
 pub mod check;
 pub mod export;
 pub mod grid;
+pub mod grow;
 pub mod import;
 pub mod palette;
 pub mod prop;

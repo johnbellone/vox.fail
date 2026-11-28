@@ -305,6 +305,10 @@ Proposals live in `docs/design/`. Read the relevant one before large changes:
   into chunks, streaming by view radius, draw distance (64 m browser, 128 m desktop), a sparse
   voxel octree for far terrain (meshed rings, then a ray-marching prototype); how Minecraft and
   others do it.
+- [biomes.md](docs/design/biomes.md): biomes (proposed): a seeded biome map in 4 m cells
+  (`vox-core::biome`) plus areas owners paint in the editor (`BiomePaint`), each setting ground,
+  procedurally grown trees and plants (`grow` and `scatter` in `vox-art`), the air's look and
+  climate offsets, ambience and walking speed; `data/biomes.json`, `data/plants.json`.
 - [cloudflare-hosting.md](docs/design/cloudflare-hosting.md): vox.fail on Cloudflare Containers: one
   container (directory and vox-host) behind the edge Worker as a Durable Object, sleeping when
   idle; SQLite kept, streamed to R2 by Litestream; the Worker serves the site; the server path retired.
