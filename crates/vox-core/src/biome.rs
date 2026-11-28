@@ -147,6 +147,9 @@ fn ids() -> &'static Ids {
     })
 }
 
+/// Swamps only where the land is this low (blocks above the sea: 6 m); wet land higher up is forest.
+const SWAMP_ABOVE_SEA: i32 = 24;
+
 // salts keep the biome fields apart from the height field's octaves (0-2) and each other
 const TEMP: u32 = 20;
 const WET: u32 = 21;
@@ -170,7 +173,8 @@ pub fn land(seed: u64, x: i32, z: i32) -> BiomeId {
         i.tundra
     } else if t > 650 && m < 430 {
         i.desert
-    } else if t > 560 && m > 640 {
+    } else if t > 560 && m > 640 && crate::terrain::base_height(seed, x, z) < SEA + SWAMP_ABOVE_SEA {
+        // swamps are lowlands: flattening a hilltop towards the water line would dig a pit
         i.swamp
     } else if m > 520 {
         i.forest
@@ -209,20 +213,22 @@ pub fn shape(seed: u64, b: BiomeId, h: i32, x: i32, z: i32) -> i32 {
 }
 
 /// The biome of atlas column `(x, z)` whose ground is at height `h` (blocks): the sea below the
-/// water, the beach along it, else the land biome, with a ragged edge (each column looks a few
+/// water, the beach along it (except a swamp's shore), else the land biome, with a ragged edge (each column looks a few
 /// metres off, by a hash, so borders aren't straight lines on the 4 m grid).
 pub fn at(seed: u64, x: i32, z: i32, h: i32) -> BiomeId {
     let i = ids();
     if h < SEA {
         return i.sea;
     }
-    if h <= SEA + crate::whole_blocks(0.75) {
-        return i.beach;
-    }
     let j = crate::terrain::mix(seed ^ 0xB10E ^ (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (z as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
     let dx = (j & 31) as i32 - 16;
     let dz = ((j >> 8) & 31) as i32 - 16;
-    land(seed, x.saturating_add(dx), z.saturating_add(dz))
+    let l = land(seed, x.saturating_add(dx), z.saturating_add(dz));
+    // a swamp's shore is mud and reeds, not a beach (and a swamp lies just above the water)
+    if h <= SEA + crate::whole_blocks(0.75) && l != i.swamp {
+        return i.beach;
+    }
+    l
 }
 
 /// Where a world's biomes come from, read from its settings: a generated map (an atlas tile's

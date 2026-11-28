@@ -1,4 +1,7 @@
 ## 2026-11-28
+* **Relate** [2026-11-28T19:58:40Z]: Linked `architecture/biomes-design.md` to `architecture/ground-relief-design.md` (the other part of generated ground).
+* **Relate** [2026-11-28T19:58:40Z]: Linked `architecture/world-scaling-design.md` to `architecture/biomes-design.md` (the generator's biomes, as built).
+* **Creation** [2026-11-28T19:58:40Z]: Documented concept `architecture/biomes-design.md` (Design (phases 1, 2 and 4 built): Biomes). — Biomes v1: map, ground, look and climate, vegetation (vox-be6)
 * **Relate** [2026-11-28T15:11:31Z]: Linked `convention/hard-constraints.md` to `project/characters-and-content.md` (content the rules apply to).
 * **Relate** [2026-11-28T15:11:31Z]: Linked `convention/hard-constraints.md` to `decisions/bevy-0-20-upgrade.md` (constraint 5 in detail).
 * **Relate** [2026-11-28T15:11:24Z]: Linked `convention/hard-constraints.md` to `decisions/pub-likeness-exception.md` (the one owner's exception to constraint 1).

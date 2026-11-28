@@ -1,0 +1,393 @@
+//! Grown vegetation in the world (`docs/design/biomes.md`, *Vegetation*): the trees, shrubs,
+//! cacti, kelp and crystals the biome map roots round you, grown by `vox_art::grow` at a
+//! quarter of a block (6.25 cm), so a branch is thinner than a trunk and a crown has gaps.
+//!
+//! Which plant stands in which 4 m cell comes from the world's seed and the biome there
+//! (`vox_core::biome::plant`), so every client grows the same forest and nothing is sent. Only
+//! generated ground (an atlas) grows plants; a hand-built world gets its biome's look but no
+//! trees it didn't place. A plant
+//! roots on the top solid block of its column, and only on its biome's natural ground (a placed
+//! block, water or air stops it), so building over a spot clears it.
+//!
+//! Plants are seen, not touched, for now: you walk through them (collision is a later step).
+//! To keep the cost down, each species grows a few shared variants and every plant of that
+//! species uses one of them; plants near you are drawn at plant size, those further off at
+//! block size (about a tenth of the mesh), and none beyond the draw radius. Meshes are built a
+//! few a frame, nearest first. Ground cover (grass, flowers, ferns) isn't drawn yet.
+
+use std::collections::{HashMap, HashSet};
+
+use bevy::{
+    asset::RenderAssetUsages,
+    mesh::{Indices, PrimitiveTopology},
+    prelude::*,
+};
+use vox_art::grow::{Mat, Plant, Species, VOXEL_M};
+use vox_core::biome;
+
+use crate::client::WorldClient;
+
+/// Variants grown per species (every plant of a species looks like one of these).
+const VARIANTS: u64 = 4;
+/// Plants nearer than this are drawn at plant size, m.
+const NEAR_M: f32 = 18.0;
+/// No plants beyond this, m (less in the browser, which has less to spare).
+#[cfg(not(target_arch = "wasm32"))]
+const FAR_M: f32 = 64.0;
+#[cfg(target_arch = "wasm32")]
+const FAR_M: f32 = 40.0;
+/// New meshes built per frame, at most.
+const BUILD_PER_FRAME: usize = 2;
+/// Root checks per frame, at most (each scans a column of loaded blocks).
+const ROOTS_PER_FRAME: usize = 120;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Lod {
+    Near,
+    Far,
+}
+
+/// A species by its name in `data/biomes.json`.
+fn species(name: &str) -> Option<Species> {
+    Species::ALL.iter().copied().find(|s| s.name() == name)
+}
+
+/// One plant's colours (linear), by material.
+fn colour(m: Mat) -> [u8; 3] {
+    match m {
+        Mat::Bark => [88, 62, 44],
+        Mat::BirchBark => [226, 222, 208],
+        Mat::BirchMark => [44, 40, 38],
+        Mat::Leaf => [74, 124, 48],
+        Mat::LeafLight => [112, 158, 60],
+        Mat::LeafDark => [48, 88, 38],
+        Mat::LeafOlive => [104, 120, 50],
+        Mat::LeafAutumn => [204, 92, 32],
+        Mat::Needle => [42, 90, 60],
+        Mat::NeedleDark => [28, 64, 44],
+        Mat::Snow => [238, 242, 248],
+        Mat::Cactus => [82, 134, 72],
+        Mat::CactusRib => [58, 106, 56],
+        Mat::Blossom => [236, 96, 128],
+        Mat::DeadWood => [108, 96, 84],
+        Mat::Char => [38, 34, 32],
+        Mat::Grass => [92, 152, 58],
+        Mat::GrassDry => [184, 168, 98],
+        Mat::Petal => [246, 206, 66],
+        Mat::SwampLeaf => [86, 108, 52],
+        Mat::Moss => [124, 136, 70],
+        Mat::Fern => [60, 120, 52],
+        Mat::PalmBark => [150, 118, 82],
+        Mat::PalmRing => [112, 86, 60],
+        Mat::Frond => [70, 150, 62],
+        Mat::FrondDark => [46, 112, 50],
+        Mat::Coconut => [96, 70, 40],
+        Mat::Kelp => [128, 136, 56],
+        Mat::KelpBladder => [150, 140, 60],
+        Mat::Seagrass => [58, 128, 82],
+        Mat::CoralPink => [236, 110, 140],
+        Mat::CoralOrange => [244, 140, 60],
+        Mat::CoralPurple => [150, 90, 190],
+        Mat::Crystal => [120, 90, 210],
+        Mat::CrystalLight => [200, 170, 255],
+        Mat::Glow => [120, 255, 220],
+        Mat::GlowStem => [60, 70, 96],
+    }
+}
+
+/// A plant at block size: a block is filled where any of its voxels is, with the most common
+/// material (what far plants are drawn as).
+pub fn coarse(plant: &Plant, k: i32) -> Plant {
+    let mut counts: std::collections::BTreeMap<[i32; 3], std::collections::BTreeMap<Mat, u32>> = Default::default();
+    for (p, m) in &plant.voxels {
+        *counts.entry([p[0].div_euclid(k), p[1].div_euclid(k), p[2].div_euclid(k)]).or_default().entry(*m).or_default() += 1;
+    }
+    let mut out = Plant::default();
+    for (b, ms) in counts {
+        if let Some((m, _)) = ms.into_iter().max_by_key(|(m, n)| (*n, *m)) {
+            out.voxels.insert(b, m);
+        }
+    }
+    out
+}
+
+/// Meshes a plant: one quad per visible voxel face, coloured per voxel (a slight shade by a
+/// hash, so a crown isn't flat), glowing voxels in their own mesh. Positions in metres, the
+/// root's voxel centred on the origin.
+pub fn mesh(plant: &Plant, size: f32) -> (Option<Mesh>, Option<Mesh>) {
+    #[derive(Default)]
+    struct Part {
+        pos: Vec<[f32; 3]>,
+        nrm: Vec<[f32; 3]>,
+        col: Vec<[f32; 4]>,
+        idx: Vec<u32>,
+    }
+    const DIRS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+    let corners = |d: [i32; 3]| -> [[f32; 3]; 4] {
+        match d {
+            [1, 0, 0] => [[1., 0., 0.], [1., 1., 0.], [1., 1., 1.], [1., 0., 1.]],
+            [-1, 0, 0] => [[0., 0., 0.], [0., 0., 1.], [0., 1., 1.], [0., 1., 0.]],
+            [0, 1, 0] => [[0., 1., 0.], [0., 1., 1.], [1., 1., 1.], [1., 1., 0.]],
+            [0, -1, 0] => [[0., 0., 0.], [1., 0., 0.], [1., 0., 1.], [0., 0., 1.]],
+            [0, 0, 1] => [[0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]],
+            _ => [[0., 0., 0.], [0., 1., 0.], [1., 1., 0.], [1., 0., 0.]],
+        }
+    };
+    let set: HashSet<[i32; 3]> = plant.voxels.keys().copied().collect();
+    let (mut solid, mut glow) = (Part::default(), Part::default());
+    let off = Vec3::new(-0.5, 0.0, -0.5);
+    for (p, m) in &plant.voxels {
+        let h = (p[0] as i64 as u64).wrapping_mul(73_856_093) ^ (p[1] as i64 as u64).wrapping_mul(19_349_663) ^ (p[2] as i64 as u64).wrapping_mul(83_492_791);
+        let shade = 0.92 + 0.16 * ((h >> 7) & 255) as f32 / 255.0;
+        let c = colour(*m);
+        let l = Color::srgb_u8(c[0], c[1], c[2]).to_linear();
+        let col = [l.red * shade, l.green * shade, l.blue * shade, 1.0];
+        let part = if m.glows() { &mut glow } else { &mut solid };
+        for d in DIRS {
+            if set.contains(&[p[0] + d[0], p[1] + d[1], p[2] + d[2]]) {
+                continue;
+            }
+            let base = part.pos.len() as u32;
+            for k in corners(d) {
+                let v = (Vec3::new(p[0] as f32 + k[0], p[1] as f32 + k[1], p[2] as f32 + k[2]) + off) * size;
+                part.pos.push(v.to_array());
+                part.nrm.push([d[0] as f32, d[1] as f32, d[2] as f32]);
+                part.col.push(col);
+            }
+            part.idx.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    let build = |p: Part| {
+        (!p.idx.is_empty()).then(|| {
+            Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, p.pos)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, p.nrm)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, p.col)
+                .with_inserted_indices(Indices::U32(p.idx))
+        })
+    };
+    (build(solid), build(glow))
+}
+
+/// A variant's meshes: its ordinary voxels, and the ones that glow.
+type Meshes = (Option<Handle<Mesh>>, Option<Handle<Mesh>>);
+
+/// The plants round you, their shared meshes, and what's waiting to be built.
+#[derive(Resource, Default)]
+pub struct Plants {
+    /// for each world, so a new world starts clean
+    world: Option<String>,
+    solid: Option<Handle<StandardMaterial>>,
+    glow: Option<Handle<StandardMaterial>>,
+    /// (species, variant, lod) -> its meshes (solid, glowing), built once
+    meshes: HashMap<(u8, u64, Lod), Meshes>,
+    /// cell -> the plant shown there: its entity, its lod
+    shown: HashMap<[i32; 2], (Entity, Lod)>,
+    /// cells looked at and found empty (no plant, or nothing to root on), and when
+    empty: HashMap<[i32; 2], f32>,
+    /// the camera's cell when the wanted set was last worked out
+    centre: Option<[i32; 2]>,
+    /// cells to look at, nearest first
+    todo: Vec<[i32; 2]>,
+}
+
+/// Where a plant roots in column `(x, z)`: the top solid, non-liquid block, if that's natural
+/// ground for its biome (and the column is loaded). Returns the block above it. The whole
+/// height of the world is looked down, so a plant far below you (seen from a hill, or from
+/// the air) still finds its ground.
+fn root(w: &WorldClient, src: &biome::Source, x: i32, z: i32) -> Option<(i32, biome::BiomeId)> {
+    let b = w.view.confirmed.bounds;
+    let (lo, mut y) = (b.lo[1], b.hi[1] - 1);
+    while y > lo {
+        let b = w.view.get([x, y, z]);
+        if b != 0 && !w.is_liquid(b) {
+            let h = src.height(x, z).unwrap_or(y);
+            let biome = src.at(x, z, h);
+            let t = biome::table().get(biome);
+            let name = w.block_name(b);
+            let natural = t.ground.top.iter().any(|n| n == name) || (biome::table().get(biome).id == "sea" && (name == "sand" || name == "gravel"));
+            return natural.then_some((y + 1, biome));
+        }
+        y -= 1;
+    }
+    None
+}
+
+/// Every frame in a world: work out which cells want a plant, grow and mesh a few, show them
+/// at the right size, and drop those out of range.
+#[allow(clippy::too_many_arguments)]
+pub fn update(
+    mut plants: ResMut<Plants>,
+    w: Res<WorldClient>,
+    time: Res<Time>,
+    cams: Query<&Transform, With<crate::WorldCamera>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut commands: Commands,
+) {
+    let plants = &mut *plants;
+    // a new world: clear everything (the meshes are per species, so they stay)
+    let here = (w.active() && w.ready).then(|| w.world.clone());
+    if plants.world != here {
+        for (_, (e, _)) in plants.shown.drain() {
+            commands.entity(e).try_despawn();
+        }
+        plants.empty.clear();
+        plants.todo.clear();
+        plants.centre = None;
+        plants.world = here;
+    }
+    // only generated ground grows plants: a hand-built world's grass is someone's lawn, and
+    // where trees go there is the owner's to say (painted biomes, later)
+    let (Some(src @ biome::Source::Map { seed, .. }), Some(_)) = (w.biome_source, plants.world.as_ref()) else { return };
+    let Ok(cam) = cams.single() else { return };
+    let size = w.block_size();
+    let me = cam.translation / size;
+    let cell_m = biome::CELL as f32 * size;
+    let centre = [(me.x / biome::CELL as f32).floor() as i32, (me.z / biome::CELL as f32).floor() as i32];
+    let reach = (FAR_M / cell_m).ceil() as i32;
+    let solid = plants.solid.get_or_insert_with(|| mats.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.9, reflectance: 0.2, ..default() })).clone();
+    let glow = plants
+        .glow
+        .get_or_insert_with(|| mats.add(StandardMaterial { base_color: Color::WHITE, emissive: LinearRgba::rgb(2.0, 2.0, 2.0), perceptual_roughness: 0.6, ..default() }))
+        .clone();
+    // the cells in range, nearest first, whenever you cross into a new cell
+    if plants.centre != Some(centre) {
+        plants.centre = Some(centre);
+        let mut cells = Vec::new();
+        for i in -reach..=reach {
+            for j in -reach..=reach {
+                if (i * i + j * j) as f32 * cell_m * cell_m <= FAR_M * FAR_M {
+                    cells.push([centre[0] + i, centre[1] + j]);
+                }
+            }
+        }
+        cells.sort_by_key(|c| (c[0] - centre[0]).pow(2) + (c[1] - centre[1]).pow(2));
+        // drop plants out of range
+        let keep: HashSet<[i32; 2]> = cells.iter().copied().collect();
+        plants.shown.retain(|c, (e, _)| {
+            let k = keep.contains(c);
+            if !k {
+                commands.entity(*e).try_despawn();
+            }
+            k
+        });
+        plants.empty.retain(|c, _| keep.contains(c));
+        plants.todo = cells;
+    }
+    let now = time.elapsed_secs();
+    let mut built = 0;
+    let mut looked = 0;
+    let todo = std::mem::take(&mut plants.todo);
+    for c in &todo {
+        if looked >= ROOTS_PER_FRAME || built >= BUILD_PER_FRAME {
+            break;
+        }
+        let d = ((c[0] - centre[0]).pow(2) + (c[1] - centre[1]).pow(2)) as f32 * cell_m * cell_m;
+        let lod = if d.sqrt() < NEAR_M { Lod::Near } else { Lod::Far };
+        if plants.shown.get(c).is_some_and(|(_, l)| *l == lod) {
+            continue;
+        }
+        // an empty cell is looked at again now and then (its chunk may have arrived since)
+        if plants.empty.get(c).is_some_and(|t| now - t < 3.0) {
+            continue;
+        }
+        looked += 1;
+        // which biome, and is there a plant in this cell?
+        let (bx, bz) = (c[0] * biome::CELL, c[1] * biome::CELL);
+        let mid_h = src.height(bx + biome::CELL / 2, bz + biome::CELL / 2).unwrap_or(vox_core::terrain::SEA + 40);
+        let cell_biome = src.at(bx + biome::CELL / 2, bz + biome::CELL / 2, mid_h);
+        let Some(rooted) = biome::plant(seed, cell_biome, c[0], c[1]) else {
+            plants.empty.insert(*c, f32::INFINITY);
+            continue;
+        };
+        let Some(sp) = species(&rooted.species) else {
+            plants.empty.insert(*c, f32::INFINITY);
+            continue;
+        };
+        let (x, z) = (bx + rooted.at[0], bz + rooted.at[1]);
+        let Some((y, _)) = root(&w, &src, x, z) else {
+            plants.empty.insert(*c, now);
+            continue;
+        };
+        // sea plants need water over them: kelp stands up to 6 m tall, so it needs 5 m of sea;
+        // coral a metre
+        let depth = vox_core::terrain::SEA + 1 - y;
+        let need = match sp {
+            Species::Kelp => vox_core::whole_blocks(5.0),
+            Species::Coral | Species::Seagrass => vox_core::whole_blocks(1.0),
+            _ => 0,
+        };
+        if need > 0 && depth < need {
+            plants.empty.insert(*c, f32::INFINITY);
+            continue;
+        }
+        let variant = rooted.seed % VARIANTS;
+        let key = (sp as u8, variant, lod);
+        let (ms, mg) = plants
+            .meshes
+            .entry(key)
+            .or_insert_with(|| {
+                let grown = sp.grow(variant.wrapping_mul(0x9E37_79B9) ^ sp as u64);
+                let m = match lod {
+                    Lod::Near => mesh(&grown, VOXEL_M),
+                    Lod::Far => mesh(&coarse(&grown, (BLOCK_M / VOXEL_M).round() as i32), BLOCK_M),
+                };
+                built += 1;
+                (m.0.map(|m| meshes.add(m)), m.1.map(|m| meshes.add(m)))
+            })
+            .clone();
+        // turned by the seed, so a stand of one variant doesn't all face the same way
+        let turn = (rooted.seed >> 20) % 4;
+        let at = Vec3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5) * size;
+        let e = commands
+            .spawn((Transform::from_translation(at).with_rotation(Quat::from_rotation_y(turn as f32 * std::f32::consts::FRAC_PI_2)), Visibility::Visible, Name::new("plant")))
+            .with_children(|p| {
+                if let Some(m) = ms {
+                    p.spawn((Mesh3d(m), MeshMaterial3d(solid.clone()), crate::NoBevel));
+                }
+                if let Some(m) = mg {
+                    p.spawn((Mesh3d(m), MeshMaterial3d(glow.clone()), crate::NoBevel));
+                }
+            })
+            .id();
+        if let Some((old, _)) = plants.shown.insert(*c, (e, lod)) {
+            commands.entity(old).try_despawn();
+        }
+    }
+    plants.todo = todo;
+}
+
+/// A block's edge in metres, as plants are drawn far off (`vox_core::BLOCK_M`).
+const BLOCK_M: f32 = vox_core::BLOCK_M;
+
+pub struct PlantsPlugin;
+
+impl Plugin for PlantsPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Plants>().add_systems(Update, update);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_species_a_biome_names_can_grow() {
+        for b in &biome::table().biomes {
+            for (name, _) in b.plants.iter().chain(&b.cover) {
+                assert!(species(name).is_some(), "{}: no species {name}", b.id);
+            }
+        }
+    }
+
+    #[test]
+    fn far_plants_are_much_lighter() {
+        let oak = Species::Oak.grow(1);
+        let (near, _) = mesh(&oak, VOXEL_M);
+        let (far, _) = mesh(&coarse(&oak, 4), BLOCK_M);
+        let n = |m: &Option<Mesh>| m.as_ref().map_or(0, |m| m.count_vertices());
+        assert!(n(&far) * 8 < n(&near), "far {} near {}", n(&far), n(&near));
+    }
+}

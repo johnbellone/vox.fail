@@ -408,6 +408,12 @@ pub struct WorldClient {
     /// on a tile of an atlas: the edges that lead on to the next tile (`east`, `west`, `south`,
     /// `north`); walking up to one asks the world the way (`edge:<name>`)
     pub edges: Vec<String>,
+    /// what the biome you're in does to the air where you stand: °C and humidity added
+    /// (`crate::biomes`, set every frame; 0 where a world has no biomes)
+    pub biome_shift: [f32; 2],
+    /// where this world's biomes come from (from its settings: an atlas tile's map, or one
+    /// biome for a hand-built world), kept when the sky takes the settings
+    pub biome_source: Option<vox_core::biome::Source>,
     pub portals_gen: u32,
     /// where to come out in the next world (going through a portal)
     arrival: Option<Arrival>,
@@ -524,6 +530,8 @@ impl Default for WorldClient {
             auto_jump: false,
             portals: Vec::new(),
             edges: Vec::new(),
+            biome_shift: [0.0, 0.0],
+            biome_source: None,
             portals_gen: 0,
             arrival: None,
             travel: None,
@@ -649,6 +657,7 @@ impl WorldClient {
     /// The world's settings, changed while you are in it: the outdoors system applies them
     /// as it does on joining (it takes them with [`Self::take_settings`]).
     pub fn set_settings(&mut self, s: serde_json::Value) {
+        self.biome_source = vox_core::biome::Source::from_settings(&s);
         self.settings = Some(s);
     }
 
@@ -968,7 +977,17 @@ impl WorldClient {
     /// The air where you are.
     pub fn air(&self) -> Option<Air> {
         let p = Vec3::from(self.body.pos) * self.block_size + Vec3::Y * 1.6;
-        self.weather.as_ref().map(|w| w.air(p.to_array()))
+        let [dt, dh] = self.biome_shift;
+        self.weather.as_ref().map(|w| {
+            let mut a = w.air(p.to_array());
+            // the biome you're in: colder in the tundra, drier in the desert (where most of the
+            // rain misses), wetter in a swamp
+            a.temperature += dt;
+            a.dew_point += dt;
+            a.humidity = (a.humidity + dh).clamp(0.0, 1.3);
+            a.rain *= (1.0 + 2.0 * dh).clamp(0.0, 1.5);
+            a
+        })
     }
 
     /// Ask the server to change the weather.

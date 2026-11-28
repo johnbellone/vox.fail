@@ -108,6 +108,7 @@ pub fn receive(
                         w.welcome(you, world, palette, block_size, bounds, spawn, local);
                         w.settings = Some(serde_json::from_str(&settings).unwrap_or(serde_json::json!({})));
                         let set = w.settings.clone().unwrap_or_default();
+                        w.biome_source = vox_core::biome::Source::from_settings(&set);
                         // the endless floor, fixed cameras, the camera's starting angle and the block bar
                         w.apply_settings(&set, true);
                         w.settings_seen = Some(settings_key(&set));

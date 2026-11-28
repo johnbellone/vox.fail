@@ -1,4 +1,4 @@
-# Biomes (proposed)
+# Biomes (phases 1, 2 and 4 built)
 
 Areas of a world that differ from each other: a meadow, a pine forest, dunes, a snowfield, a
 swamp, ash wastes. A biome sets the ground, the plants on it, the air over it (sky, fog,
@@ -246,6 +246,52 @@ species, small plants, a forest (groves, young trees, ferns) from above and from
 oak at block size and at plant size, tundra, desert, ash wastes, swamp, an island beach, the sea
 from above and under the water, and space. Not yet: collision, the editor, ground cover as instanced meshes (the prototype draws
 grass as voxels), meshing that's fit for a whole world.
+
+## As built (2026-11-28)
+
+Phases 1, 2 and 4 are in, and the default biome for hand-built worlds:
+
+- **The table** is `data/biomes.json`, compiled into `vox-core` (`biome::table`): nine biomes,
+  meadow, forest, desert, tundra, swamp, ash wastes, island beach, sea and space. A biome's
+  `plants` are trees per 100 m²; `cover` and `speed` are read but not used yet.
+- **The map** (`vox_core::biome`, `VERSION` 1): `land` picks from temperature and moisture
+  fields (1 km and 256 m lattices, warped up to 48 m), with ash wastes where a third field
+  peaks; swamps only where the land is within 6 m of the sea (flattening a hilltop to the
+  water line would dig a pit). Over 40,000 columns of seed 7 it comes out about 38% forest,
+  34% meadow, 11% tundra, 8% desert, 3% sea, 2% swamp, 2% ash wastes and 1% beach, in runs of
+  tens to hundreds of metres.
+  `at` adds the sea below the water and the beach within 0.75 m of it (but a swamp's shore
+  stays swamp), and a ragged edge (each column looks up to 4 m
+  off by a hash). `weights` blends over a 16 m grid, which `terrain::height` uses to shape
+  the shared height field (`terrain::base_height`) by biome; land is never sunk below the sea,
+  so coasts don't move. `terrain::fill` takes each column's ground from its biome.
+- **Sources**: an atlas tile's settings carry `"biomes": {"seed", "origin", "version"}`; a
+  hand-built world names one (`"biome"`): islands are the beach, orbit is space, the sea is
+  the sea, the yard is a meadow; the Void has none. The client keeps it as
+  `WorldClient::biome_source`.
+- **The client's look** (`vox_world::biomes`): nine samples round the camera, 16 m apart, eased
+  in at 1.2 a second; it multiplies the sky's colours, the haze's colour and distance, and the
+  sunlight, and shifts the air you stand in (`WorldClient::air`: colder, wetter or drier,
+  with less rain where it's dry), so snow falls in the tundra while it rains next door. Under
+  water (any world) the haze turns a short blue-green. Sea plants need water over them (kelp
+  5 m, coral and seagrass 1 m).
+- **Vegetation** (`vox_world::plants`): on generated ground only (a hand-built world's grass
+  is someone's lawn), `biome::plant` roots at most one tree or shrub in a 4 m cell by a hash of
+  the world's seed, the species by the biome's densities. The client grows four variants of each species
+  (`vox_art::grow`) and turns each plant by its seed; plants within 18 m are drawn at 6.25 cm,
+  out to 64 m (40 m in the browser) at block size, none beyond, two meshes built a frame. A
+  plant roots on its biome's natural top block only, so a placed block, water or air stops
+  it.
+
+Pictures from the real client on a seed-7 atlas (`vox-host --atlas earth=100x100@7`), in
+[biomes/](biomes/): [forest from above](biomes/forest-above.jpg), [the forest floor](biomes/forest-floor.jpg),
+[meadow](biomes/meadow.jpg), [desert](biomes/desert.jpg), [tundra](biomes/tundra.jpg),
+[swamp](biomes/swamp.jpg), [ash wastes](biomes/ash-wastes.jpg), [island beach](biomes/beach.jpg),
+[the sea from above](biomes/sea-above.jpg) and [under the sea](biomes/under-the-sea.jpg).
+
+Not yet: collision with plants (you walk through them), ground cover (grass, flowers, ferns),
+painted biomes (phase 3, `vox-77m`), ambience (phase 5, `vox-et6`), walking speed and gravity
+(phase 6, `vox-p6w`), and the server knowing about plants at all (removal records).
 
 ## Open questions
 

@@ -149,11 +149,20 @@ pub fn fill(world: &mut World, t: &Tile, palette: &[String]) {
     let water = id("water");
     let table = crate::biome::table();
     // each biome's blocks, looked up once
-    let blocks: Vec<(Vec<Option<u16>>, Option<u16>, i32, Option<u16>)> = table
+    struct Blocks {
+        tops: Vec<Option<u16>>,
+        under: Option<u16>,
+        depth: i32,
+        deep: Option<u16>,
+    }
+    let blocks: Vec<Blocks> = table
         .biomes
         .iter()
-        .map(|b| {
-            (b.ground.top.iter().map(|n| id(n)).collect(), id(&b.ground.under), crate::whole_blocks(b.ground.under_m), id(&b.ground.deep))
+        .map(|b| Blocks {
+            tops: b.ground.top.iter().map(|n| id(n)).collect(),
+            under: id(&b.ground.under),
+            depth: crate::whole_blocks(b.ground.under_m),
+            deep: id(&b.ground.deep),
         })
         .collect();
     let b: Bounds = world.bounds;
@@ -162,16 +171,16 @@ pub fn fill(world: &mut World, t: &Tile, palette: &[String]) {
             let h = t.height(x, z).clamp(b.lo[1], b.hi[1] - 1);
             let (ax, az) = (t.at[0] * TILE + x, t.at[1] * TILE + z);
             let biome = crate::biome::at(t.seed, ax, az, h);
-            let (tops, under, depth, deep) = &blocks[usize::from(biome)];
+            let g = &blocks[usize::from(biome)];
             // a biome with several top blocks picks one per column, by a hash
-            let top = tops[(mix(t.seed ^ (ax as u64) << 32 ^ az as u64) % tops.len().max(1) as u64) as usize];
+            let top = g.tops[(mix(t.seed ^ (ax as u64) << 32 ^ az as u64) % g.tops.len().max(1) as u64) as usize];
             for y in b.lo[1]..=h {
                 let block = if y == h {
                     top
-                } else if y >= h - depth {
-                    *under
+                } else if y >= h - g.depth {
+                    g.under
                 } else {
-                    *deep
+                    g.deep
                 };
                 if let Some(block) = block {
                     world.set([x, y, z], block);
