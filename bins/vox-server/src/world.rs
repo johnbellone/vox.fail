@@ -6,6 +6,7 @@ use super::*;
 use crate::entities::{self, Entities};
 use crate::neighbours;
 use crate::props;
+use crate::sim;
 use vox_core::edit::{self, Ctx, EYES, PlotArea, REACH, Role};
 use vox_core::entity::{Axis, Component, Dest, EntityWhy, Portal, Prop, Settings, Spawn, prop_cell};
 use vox_core::portal::Door;
@@ -44,6 +45,21 @@ const PLAN_EVERY: Duration = Duration::from_secs(2);
 /// instead of one big message. Under the wire's cap (`wire::MAX_STATE_CHANGES`), so a tick is
 /// one `State` per player.
 const STATE_PER_TICK: usize = 2048;
+/// Most `Applied` entries in one `Edits` message from fire. A tick's fire edits in chunks that are
+/// not sent whole go out in several messages, in order.
+const FIRE_EDITS_PER_MESSAGE: usize = 2048;
+/// Most sim ticks one `sim_step` runs: a stall catches up over this many, and the rest is not owed.
+const SIM_CATCH_UP: u32 = 4;
+
+/// The sim ticks due after `behind`, the wall clock since the sim's clock was last brought up to
+/// date: whole ticks, at most [`SIM_CATCH_UP`]. Returns the count and the time they account for,
+/// so the caller moves the clock by that much and no more.
+fn sim_ticks_due(behind: Duration) -> (u32, Duration) {
+    let tick = Duration::from_millis(sim::TICK_MS);
+    let whole = u32::try_from(behind.as_millis() / tick.as_millis()).unwrap_or(u32::MAX);
+    let due = whole.min(SIM_CATCH_UP);
+    (due, tick * due)
+}
 
 impl WorldState {
     pub(super) fn open(mut cfg: Config) -> Result<WorldState, String> {
@@ -91,6 +107,7 @@ impl WorldState {
             cfg.palette = names;
         }
         let seq: u64 = meta("seq").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let sim_tick: u64 = meta("sim_tick").and_then(|s| s.parse().ok()).unwrap_or(0);
         let settings = match meta("settings") {
             Some(s) if !fresh => s,
             _ => match &cfg.tile {
@@ -174,6 +191,31 @@ impl WorldState {
         };
         let weather = weather_from(climate, &set, name_seed(&cfg.name));
         let build_palette = vox_graph::entity::build_palette(&cfg.palette);
+        let rules = sim::Rules::from_palette(&cfg.palette, cfg.blocks_json.as_deref());
+        let sim_seed = name_seed(&cfg.name);
+        // a fire that was burning when the world closed goes on: its states are woken here (the
+        // end ticks are compared with the saved sim tick, so they still read right). A woken fire
+        // has no igniter (the account that lit it is not kept), so `may_burn` keeps it out of every
+        // plot's cells: the conservative choice. With fire off nothing burns: the saved fires are
+        // put out here, and the chunks are saved with the next flush.
+        let mut burning = Vec::new();
+        for k in world.state_chunks() {
+            let Some(states) = world.states(k) else { continue };
+            for (idx, kind, value) in states.iter() {
+                if kind == Kind::Burning && value != 0 {
+                    burning.push(cell_at(k, idx));
+                }
+            }
+        }
+        let mut fire = sim::Fire::new();
+        let mut state_dirty = HashSet::new();
+        for cell in burning {
+            if cfg.fire {
+                fire.wake(cell, None);
+            } else if world.set_state(cell, Kind::Burning, 0).is_ok() {
+                state_dirty.insert(ChunkKey::of(cell));
+            }
+        }
         let mut s = WorldState {
             cfg,
             db,
@@ -187,7 +229,7 @@ impl WorldState {
             encoded: std::cell::RefCell::new(HashMap::new()),
             streamed_at: Instant::now(),
             dirty,
-            state_dirty: HashSet::new(),
+            state_dirty,
             pending_states: BTreeSet::new(),
             clear_state_table: false,
             log: Vec::new(),
@@ -227,11 +269,19 @@ impl WorldState {
             last_build: None,
             plan: None,
             plan_at: Instant::now(),
+            fire,
+            rules,
+            sim_tick,
+            sim_at: Instant::now(),
+            sim_seed,
+            sim_expose: HashMap::new(),
+            sim_env_override: None,
+            sim_logged_at: 0,
         };
         // the entities are the source of truth: where the stored settings differ from them, the
         // world takes the entities' (a change made while it was closed)
         s.refresh_from_entities();
-        if fresh || s.settings_unsaved {
+        if fresh || s.settings_unsaved || !s.state_dirty.is_empty() {
             s.flush()?;
         }
         if let Some(dir) = s.cfg.snapshots.clone() {
@@ -272,6 +322,7 @@ impl WorldState {
                         self.save();
                     }
                     self.build_step();
+                    self.sim_step();
                     self.broadcast_states();
                     self.stream_step();
                     if self.doors_at.elapsed() >= DOOR_CHECK {
@@ -367,7 +418,8 @@ impl WorldState {
     /// Write changed chunks, their states, the edit log and the meta rows in one transaction.
     pub(super) fn flush(&mut self) -> Result<(), String> {
         self.last_flush = Instant::now();
-        if self.dirty.is_empty() && self.state_dirty.is_empty() && self.log.is_empty() && !self.entities.changed() && !self.settings_unsaved && !self.clear_state_table && self.seq > 0 {
+        // a burning fire keeps the sim tick moving, so it is written too (the tick is in the meta rows)
+        if self.dirty.is_empty() && self.state_dirty.is_empty() && self.log.is_empty() && !self.entities.changed() && !self.settings_unsaved && !self.clear_state_table && self.fire.is_empty() && self.seq > 0 {
             return Ok(());
         }
         let e = |e: rusqlite::Error| e.to_string();
@@ -421,6 +473,7 @@ impl WorldState {
         let palette = serde_json::to_string(&self.cfg.palette).map_err(|e| e.to_string())?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('palette', ?1)", [palette]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('seq', ?1)", [self.seq.to_string()]).map_err(e)?;
+        t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sim_tick', ?1)", [self.sim_tick.to_string()]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('settings', ?1)", [self.settings.clone()]).map_err(e)?;
         self.entities.write(&t)?;
         t.commit().map_err(e)?;
@@ -1043,9 +1096,6 @@ impl WorldState {
     ///
     /// Rule: states exist only on non-air blocks. A plant's char and its snow sit on the ground
     /// block under the plant's root, never on the air above it (docs/design/block-state.md §2).
-    // the fire rules (docs/design/block-state.md §3) are the first caller; until they land, only
-    // the tests set states
-    #[allow(dead_code)]
     pub(super) fn set_cell_state(&mut self, c: vox_core::world::Cell, kind: Kind, value: u16) -> bool {
         if self.world.get(c) == 0 || self.world.state(c, kind) == value {
             return false;
@@ -1057,6 +1107,143 @@ impl WorldState {
         // a key queued twice stays one key: the tick sends the value the state has then
         self.pending_states.insert((c, kind as u8));
         true
+    }
+
+    /// The fire's tick, run by the world thread on every `Tick` before the states go out. Each
+    /// `sim::TICK_MS` of wall clock is one sim tick, at most four in a row, so a stall catches up
+    /// over a few ticks rather than in one burst. With fire off nothing runs; an idle world (no
+    /// fire burning) only counts its ticks.
+    ///
+    /// Determinism: the rules are integers over the tick, the cell and the seed. The weather is
+    /// floats, sampled once per chunk per tick and quantised by `Env::from_air`, so the guarantee
+    /// is that the rules give the same changes for the same Env sequence (`sim::tests`), and two
+    /// servers agree while they see the same weather.
+    pub(super) fn sim_step(&mut self) {
+        if !self.cfg.fire {
+            return;
+        }
+        let tick = Duration::from_millis(sim::TICK_MS);
+        let (due, paid) = sim_ticks_due(self.sim_at.elapsed());
+        self.sim_at += paid;
+        // still behind after the catch-up: those ticks are not owed, so the clock starts over
+        if self.sim_at.elapsed() >= tick {
+            self.sim_at = Instant::now();
+        }
+        self.sim_run(due);
+    }
+
+    /// `ticks` sim ticks, without the clock: `sim_step` calls this, and the tests drive it.
+    fn sim_run(&mut self, ticks: u32) {
+        for _ in 0..ticks {
+            self.sim_tick += 1;
+            if !self.fire.is_empty() {
+                let tick = self.sim_tick;
+                self.sim_one(tick);
+            }
+        }
+    }
+
+    /// One tick of fire: `Fire::step` decides every change from the world as it is at the start
+    /// of the tick, then the changes are applied in the order it returns. Block changes are
+    /// ordinary edits made by the fire (logged as "fire", sent as `FIRE_PLAYER`) at the end of
+    /// the tick: as `Edits`, or a chunk whole when it changed by more than `BULK_CHUNK`.
+    fn sim_one(&mut self, tick: u64) {
+        self.sim_expose.clear();
+        let changes = {
+            let world = &self.world;
+            let weather = self.weather.as_ref();
+            let (over, block_size) = (self.sim_env_override, self.cfg.block_size);
+            let mut env = |k: ChunkKey| env_at(weather, over, k, block_size);
+            let expose = &mut self.sim_expose;
+            let mut exposed = |c: [i32; 3]| sim::exposed_in(world, c, expose);
+            let plots = &self.plots;
+            let may = |c: [i32; 3], account: Option<u64>| may_burn(plots, c, account);
+            self.fire.step(world, &self.rules, tick, self.sim_seed, self.cfg.fire_cap, &mut env, &mut exposed, &may)
+        };
+        let mut applied = Vec::new();
+        let mut burnt = Vec::new();
+        let mut refused = 0usize;
+        // block changes per chunk: a chunk changed by more than BULK_CHUNK goes out whole, below
+        let mut per_chunk: HashMap<ChunkKey, usize> = HashMap::new();
+        for change in changes {
+            match change {
+                sim::Change::Burning { cell, value } => {
+                    // refused (a full chunk): the fire is not kept either, so it is not burning
+                    if !self.set_cell_state(cell, Kind::Burning, value) {
+                        self.fire.forget(cell);
+                        refused += 1;
+                    }
+                }
+                sim::Change::Char { cell, value } => {
+                    if !self.set_cell_state(cell, Kind::Char, u16::from(value)) {
+                        refused += 1;
+                    }
+                }
+                sim::Change::Clear { cell } => {
+                    self.set_cell_state(cell, Kind::Burning, 0);
+                }
+                sim::Change::Block { cell, block } => {
+                    let key = ChunkKey::of(cell);
+                    let Ok(old) = self.world.edit(cell, block) else {
+                        refused += 1;
+                        continue;
+                    };
+                    self.seq += 1;
+                    self.log.push((self.seq, now_unix(), "fire".into(), None, cell, old, block));
+                    self.dirty.insert(key);
+                    let now_secs = self.started.elapsed().as_secs_f64();
+                    self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
+                    self.snap_changed.insert(vox_format::zone_of(key));
+                    *per_chunk.entry(key).or_default() += 1;
+                    if old != 0 {
+                        burnt.push(cell);
+                    }
+                    applied.push(Applied { seq: self.seq, player: wire::FIRE_PLAYER, id: 0, cell, block });
+                }
+            }
+        }
+        // at most every 120 ticks (a minute): a full chunk would otherwise log every tick
+        if refused > 0 && tick.saturating_sub(self.sim_logged_at) >= 120 {
+            self.sim_logged_at = tick;
+            eprintln!("{}: fire: {refused} change(s) refused at tick {tick} (a full chunk, or a block that would not change)", self.cfg.name);
+        }
+        // as a build does (`build_step`): a chunk changed by more than BULK_CHUNK goes out whole,
+        // with its states; the rest go out as Edits, in order
+        let bulk: HashSet<ChunkKey> = per_chunk.iter().filter(|(_, n)| **n > BULK_CHUNK).map(|(k, _)| *k).collect();
+        let applied: Vec<Applied> = applied.into_iter().filter(|a| !bulk.contains(&ChunkKey::of(a.cell))).collect();
+        for part in applied.chunks(FIRE_EDITS_PER_MESSAGE) {
+            self.broadcast_edits(part.to_vec());
+        }
+        let mut whole: Vec<ChunkKey> = bulk.into_iter().collect();
+        whole.sort();
+        for key in whole {
+            self.broadcast_chunk(key);
+        }
+        // what fire burnt away may have been holding a prop up, as a player's edit may
+        if !burnt.is_empty() {
+            self.drop_unsupported("fire", None, burnt);
+        }
+    }
+
+    /// Light the burnable blocks on the six faces of a placed `fire` block, for an igniter who may
+    /// build in them (`may_burn`). Only the states are set here; the first changes come on the
+    /// next tick. A player's edit calls this, and so do the tests.
+    pub(super) fn ignite_around(&mut self, cell: [i32; 3], account: Option<u64>) {
+        if !self.cfg.fire {
+            return;
+        }
+        for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
+            let nb = [cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]];
+            if !may_burn(&self.plots, nb, account) {
+                continue;
+            }
+            let Some(sim::Change::Burning { cell: at, value }) = self.fire.ignite(nb, account, &self.world, &self.rules, self.sim_tick, self.sim_seed) else {
+                continue;
+            };
+            if !self.set_cell_state(at, Kind::Burning, value) {
+                self.fire.forget(at);
+            }
+        }
     }
 
     /// The queued state changes, once per tick, to each player and watcher who sees the chunk each
@@ -2096,6 +2283,8 @@ impl WorldState {
         // a block that held something and was changed: who changed it, and where (props that
         // stood on it are dealt with once the player is no longer borrowed)
         let mut broke: Option<(String, Option<u64>, [i32; 3])> = None;
+        // a fire block placed: the blocks round it are lit once the edit is made (`ignite_around`)
+        let mut lit_by: Option<([i32; 3], Option<u64>)> = None;
         match msg {
             ToServer::Hello { .. } | ToServer::Watch { .. } => {}
             ToServer::Put { id, entity, expect, component } => {
@@ -2308,6 +2497,9 @@ impl WorldState {
                         if old != 0 {
                             broke = Some((p.name.clone(), p.account, cell));
                         }
+                        if block != 0 && block == self.rules.fire_block && self.cfg.fire {
+                            lit_by = Some((cell, p.account));
+                        }
                         self.broadcast_edits(vec![a]);
                     }
                 }
@@ -2315,6 +2507,9 @@ impl WorldState {
         }
         if let Some((by, account, cell)) = broke {
             self.drop_unsupported(&by, account, vec![cell]);
+        }
+        if let Some((cell, account)) = lit_by {
+            self.ignite_around(cell, account);
         }
     }
 }
@@ -2492,6 +2687,36 @@ fn weather_from(climate: Climate, set: &serde_json::Value, seed: u32) -> Option<
 /// The seed of a world's weather: a hash of its name, so the same world always starts alike.
 fn name_seed(name: &str) -> u32 {
     name.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
+}
+
+/// The Env of chunk `k`: the air at its centre, read the way the client reads the air at a
+/// position (blocks times `block_size` give metres), and quantised by `Env::from_air`. A world
+/// with no weather (orbit) is dry. `over` (tests) replaces the air.
+fn env_at(weather: Option<&Weather>, over: Option<sim::Env>, k: ChunkKey, block_size: f32) -> sim::Env {
+    if let Some(e) = over {
+        return e;
+    }
+    let Some(w) = weather else { return sim::Env::dry() };
+    let o = k.origin();
+    let mid = vox_core::world::CHUNK as f32 / 2.0;
+    let at = [0usize, 1, 2].map(|i| (o[i] as f32 + mid) * block_size);
+    let a = w.air(at);
+    sim::Env::from_air(a.temperature, a.humidity, a.wind, a.rain)
+}
+
+/// The plot rule for fire (docs/design/block-state.md §4): fire never enters a cell in a plot its
+/// igniter cannot build in. The same test the edit path makes (`Why::Claimed`).
+fn may_burn(plots: &[Plot], cell: [i32; 3], account: Option<u64>) -> bool {
+    !plots.iter().any(|pl| pl.holds(cell) && !account.is_some_and(|a| pl.builders.contains(&a)))
+}
+
+/// The cell a state index sits at in chunk `k`. The index is the one `vox_core::world` keeps for
+/// a chunk: y, then z, then x, each 0 to 31.
+fn cell_at(k: ChunkKey, idx: u16) -> [i32; 3] {
+    let i = i32::from(idx);
+    let o = k.origin();
+    let c = vox_core::world::CHUNK;
+    [o[0] + i % c, o[1] + i / (c * c), o[2] + (i / c) % c]
 }
 
 /// The Settings entity's JSON (`{}` when there is none), read as `settings_now` reads it.
@@ -2930,5 +3155,254 @@ mod state_tests {
         drop(c);
         let s = open(&path);
         assert!(s.world.state_chunks().is_empty(), "no chunk, so nothing to put the state on");
+    }
+}
+
+#[cfg(test)]
+mod fire_tests {
+    //! Fire on the world thread without a socket: what lights it, how a tick changes the world,
+    //! what a reopen keeps, and what the plot rule and rain do. The air is pinned to dry (or to
+    //! rain) with `sim_env_override`, so a test does not depend on the weather's floats.
+
+    use super::*;
+    use vox_core::state::Kind;
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A database file of its own for one test.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-fire-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    /// A world with the real palette and burn rules, in dry air.
+    fn open(db: &str) -> WorldState {
+        open_fire(db, true)
+    }
+
+    /// As `open`, with fire on or off.
+    fn open_fire(db: &str, fire: bool) -> WorldState {
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let mut c = Config::new(db, palette);
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        c.fire = fire;
+        let mut s = WorldState::open(c).unwrap();
+        s.sim_env_override = Some(sim::Env::dry());
+        s
+    }
+
+    fn id(s: &WorldState, name: &str) -> u16 {
+        (s.cfg.palette.iter().position(|n| n == name).unwrap() + 1) as u16
+    }
+
+    /// A block at `cell`, put as an edit would (the chunk is dirty).
+    fn put(s: &mut WorldState, cell: [i32; 3], block: u16) {
+        s.world.set(cell, block);
+        s.dirty.insert(ChunkKey::of(cell));
+    }
+
+    #[test]
+    fn a_fire_block_lights_the_log_by_it_and_the_fire_burns_its_leaves_to_air() {
+        let path = db("ignite");
+        let mut s = open(&path);
+        let (fire, log, leaves) = (id(&s, "fire"), id(&s, "log"), id(&s, "leaves"));
+        let (log_cell, fire_cell, leaves_cell) = ([0, 10, 0], [1, 10, 0], [0, 11, 0]);
+        put(&mut s, log_cell, log);
+        put(&mut s, leaves_cell, leaves);
+        put(&mut s, fire_cell, fire);
+        let (tx, mut rx) = mpsc::channel(4096);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], None, None, None);
+        while rx.try_recv().is_ok() {}
+
+        s.ignite_around(fire_cell, Some(7));
+        assert_ne!(s.world.state(log_cell, Kind::Burning), 0, "the log did not light");
+        assert_eq!(s.world.get(fire_cell), fire, "the hearth is inert");
+        // 400 ticks (200 s) is past the log's burn (120 ticks plus a little) and the leaves' (24)
+        s.sim_run(400);
+
+        assert_eq!(s.world.get(leaves_cell), 0, "the leaves did not burn away");
+        assert_eq!(s.world.state(log_cell, Kind::Char), 255, "the log did not char");
+        assert_eq!(s.world.state(log_cell, Kind::Burning), 0);
+        assert!(s.fire.is_empty(), "fires still burning: {}", s.fire.len());
+        assert!(s.log.iter().any(|e| e.2 == "fire" && e.4 == leaves_cell && e.6 == 0), "the leaves' burn is not logged as fire");
+        // the fire's block changes went to the players as edits by the fire's own number
+        let mut fire_edit = false;
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m
+                && let Ok(ToClient::Edits(v)) = wire::decode(&b)
+            {
+                fire_edit |= v.iter().any(|a| a.player == wire::FIRE_PLAYER && a.cell == leaves_cell && a.block == 0);
+            }
+        }
+        assert!(fire_edit, "no Applied edit by FIRE_PLAYER reached the player");
+    }
+
+    #[test]
+    fn burning_fires_and_the_sim_tick_survive_a_reopen() {
+        let path = db("reopen");
+        let (log_cell, fire_cell) = ([0, 10, 0], [1, 10, 0]);
+        let (tick, value);
+        {
+            let mut s = open(&path);
+            let (fire, log) = (id(&s, "fire"), id(&s, "log"));
+            put(&mut s, log_cell, log);
+            put(&mut s, fire_cell, fire);
+            s.ignite_around(fire_cell, None);
+            s.sim_run(10);
+            assert!(!s.fire.is_empty());
+            tick = s.sim_tick;
+            value = s.world.state(log_cell, Kind::Burning);
+            assert_ne!(value, 0);
+            s.flush().unwrap();
+        }
+        let mut s = open(&path);
+        assert_eq!(s.sim_tick, tick, "the sim tick was not kept");
+        assert_eq!(s.world.state(log_cell, Kind::Burning), value, "the fire's end was not kept");
+        assert_eq!(s.fire.len(), 1, "the burning log was not woken");
+        s.sim_run(5);
+        assert_eq!(s.sim_tick, tick + 5);
+        assert!(!s.fire.is_empty(), "the fire went out at once");
+        assert_eq!(s.world.state(log_cell, Kind::Burning), value);
+    }
+
+    #[test]
+    fn a_stall_runs_at_most_four_ticks_and_the_lost_time_is_not_owed() {
+        let path = db("stall");
+        let mut s = open(&path);
+        // ten seconds behind: four ticks run, and the clock is set to now rather than kept behind
+        s.sim_at = Instant::now().checked_sub(Duration::from_secs(10)).expect("a clock that far back");
+        s.sim_step();
+        assert_eq!(s.sim_tick, 4, "a stall ran more than four ticks");
+        assert!(s.sim_at.elapsed() < Duration::from_millis(sim::TICK_MS), "the lost time is still owed");
+        s.sim_step();
+        assert_eq!(s.sim_tick, 4, "a tick ran straight after the catch-up");
+        // the rule itself: whole ticks, capped; the time they take is what is paid
+        let ms = Duration::from_millis;
+        assert_eq!(sim_ticks_due(ms(1_200)), (2, ms(1_000)));
+        assert_eq!(sim_ticks_due(ms(499)), (0, ms(0)));
+        assert_eq!(sim_ticks_due(ms(2_000)), (4, ms(2_000)));
+        assert_eq!(sim_ticks_due(Duration::from_secs(3_600)), (4, ms(2_000)));
+    }
+
+    #[test]
+    fn a_saved_fire_is_put_out_when_the_world_opens_with_fire_off() {
+        let path = db("fire-off-open");
+        let (log_cell, fire_cell) = ([0, 10, 0], [1, 10, 0]);
+        {
+            let mut s = open(&path);
+            let (fire, log) = (id(&s, "fire"), id(&s, "log"));
+            put(&mut s, log_cell, log);
+            put(&mut s, fire_cell, fire);
+            s.ignite_around(fire_cell, None);
+            assert_ne!(s.world.state(log_cell, Kind::Burning), 0, "the log did not light");
+            s.flush().unwrap();
+        }
+        let s = open_fire(&path, false);
+        assert!(s.fire.is_empty(), "a fire woke with fire off");
+        assert_eq!(s.world.state(log_cell, Kind::Burning), 0, "the saved fire was not put out");
+        assert_eq!(s.world.state(log_cell, Kind::Char), 0, "fire off charred the log");
+        assert_eq!(s.world.get(log_cell), id(&s, "log"));
+        drop(s);
+        // the clearing was saved: a reopen with fire on finds nothing burning
+        let s = open(&path);
+        assert_eq!(s.world.state(log_cell, Kind::Burning), 0, "the clearing was not saved");
+        assert!(s.fire.is_empty());
+    }
+
+    #[test]
+    fn a_chunk_that_fire_changes_by_more_than_bulk_chunk_goes_out_whole() {
+        let path = db("bulk");
+        let mut s = open(&path);
+        let leaves = id(&s, "leaves");
+        // 1,024 leaves in the chunk at the origin, and 10 in the next chunk along x: all lit to end
+        // at tick 1, so one tick burns them all to air
+        let mut cells = Vec::new();
+        for x in 0..32 {
+            for z in 0..32 {
+                cells.push([x, 10, z]);
+            }
+        }
+        cells.extend((40..50).map(|x| [x, 10, 0]));
+        for &c in &cells {
+            put(&mut s, c, leaves);
+            s.world.set_state(c, Kind::Burning, 1).unwrap();
+            s.fire.wake(c, None);
+        }
+        let (tx, mut rx) = mpsc::channel(4096);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], None, None, None);
+        while rx.try_recv().is_ok() {}
+
+        s.sim_run(1);
+        assert!(cells.iter().all(|&c| s.world.get(c) == 0), "the leaves did not burn away");
+        let (mut whole, mut fire_edits) = (Vec::new(), 0);
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                match wire::decode(&b) {
+                    Ok(ToClient::Chunk { key, .. }) => whole.push(key),
+                    Ok(ToClient::Edits(v)) => fire_edits += v.iter().filter(|a| a.player == wire::FIRE_PLAYER).count(),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(whole, vec![ChunkKey::of([0, 10, 0])], "the big chunk did not go out whole alone");
+        assert_eq!(fire_edits, 10, "the small chunk's fire edits did not go out one by one");
+    }
+
+    #[test]
+    fn with_fire_off_nothing_lights_and_the_clock_does_nothing() {
+        let path = db("off");
+        let mut s = open(&path);
+        s.cfg.fire = false;
+        let (fire, log) = (id(&s, "fire"), id(&s, "log"));
+        put(&mut s, [0, 10, 0], log);
+        put(&mut s, [1, 10, 0], fire);
+        s.ignite_around([1, 10, 0], None);
+        assert!(s.fire.is_empty());
+        assert_eq!(s.world.state([0, 10, 0], Kind::Burning), 0);
+        s.sim_step();
+        assert_eq!(s.sim_tick, 0, "a tick ran with fire off");
+        assert_eq!(s.world.get([0, 10, 0]), log);
+    }
+
+    #[test]
+    fn fire_does_not_light_a_plot_its_igniter_cannot_build_in() {
+        let path = db("plot");
+        let mut s = open(&path);
+        let (fire, log) = (id(&s, "fire"), id(&s, "log"));
+        // account 2 builds in the plot; account 1 places a fire just outside its edge
+        s.plots = vec![Plot { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![2] }];
+        put(&mut s, [0, 10, 5], log);
+        put(&mut s, [-1, 10, 5], fire);
+        s.ignite_around([-1, 10, 5], Some(1));
+        assert_eq!(s.world.state([0, 10, 5], Kind::Burning), 0, "lit by a stranger");
+        assert!(s.fire.is_empty());
+        // the builder may light it
+        s.ignite_around([-1, 10, 5], Some(2));
+        assert_ne!(s.world.state([0, 10, 5], Kind::Burning), 0, "not lit by a builder");
+    }
+
+    #[test]
+    fn rain_puts_out_an_exposed_fire_and_a_charred_block_does_not_catch_again() {
+        let path = db("rain");
+        let mut s = open(&path);
+        let (fire, log) = (id(&s, "fire"), id(&s, "log"));
+        let log_cell = [0, 10, 0];
+        s.sim_env_override = Some(sim::Env { rain_tenths: 50, ..sim::Env::dry() });
+        put(&mut s, log_cell, log);
+        put(&mut s, [1, 10, 0], fire);
+        s.ignite_around([1, 10, 0], None);
+        assert!(!s.fire.is_empty());
+        s.sim_run(200);
+        assert!(s.fire.is_empty(), "the rain did not put it out");
+        assert_eq!(s.world.get(log_cell), log, "the log is still there");
+        assert_eq!(s.world.state(log_cell, Kind::Char), 128, "the rain's char");
+        // the wet log is charred: a fire beside it does not take it again
+        s.ignite_around([1, 10, 0], None);
+        assert!(s.fire.is_empty());
+        assert_eq!(s.world.state(log_cell, Kind::Burning), 0);
     }
 }

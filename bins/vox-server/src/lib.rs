@@ -27,6 +27,9 @@ mod interest;
 mod neighbours;
 mod props;
 mod rescale;
+// the fire rules and the scheduler's core (docs/design/block-state.md §3 and §4), run by the world
+// thread (`world::sim_step`)
+mod sim;
 mod snapshot;
 mod world;
 #[allow(unused_imports)]
@@ -164,6 +167,13 @@ pub struct Config {
     /// the host is a `vox-host`: a doorway's `":7781"` is the alias of a world on `link_base`
     /// (`/w/7781/link`), not another server on that port of this machine
     pub link_hosted: bool,
+    /// fire (docs/design/block-state.md §3): burning blocks spread and burn out, and a placed
+    /// `fire` block lights the blocks round it. Off: no fire at all.
+    pub fire: bool,
+    /// most burning cells that spread in one tick; the rest wait their turn (`sim::Fire::step`)
+    pub fire_cap: usize,
+    /// `data/blocks.json`'s text, for the burn rules (`sim::Rules`). None: the built-in defaults.
+    pub blocks_json: Option<String>,
 }
 
 impl Config {
@@ -201,6 +211,9 @@ impl Config {
             far_classes: vox_core::octree::Classes::all_solid(),
             link_base: None,
             link_hosted: false,
+            fire: true,
+            fire_cap: 256,
+            blocks_json: None,
         }
     }
 }
@@ -693,6 +706,23 @@ struct WorldState {
     /// last worked out
     plan: Option<watch::Sender<Vec<neighbours::Target>>>,
     plan_at: Instant,
+    /// the fires (sim.rs): the burning cells, and the block rules they burn by (from the palette
+    /// and blocks.json, read once at open)
+    fire: sim::Fire,
+    rules: sim::Rules,
+    /// the sim tick: one per `sim::TICK_MS`, kept in `meta` as `sim_tick` (the `Burning` states'
+    /// end ticks are compared against it, so the two are saved together)
+    sim_tick: u64,
+    /// when the next sim tick is due (`sim_step` advances it by one tick at a time)
+    sim_at: Instant,
+    /// the seed the fire's dice are rolled from: the world's name, as the weather's is
+    sim_seed: u32,
+    /// the exposure cache of this tick (`sim::exposed_in`): cleared every tick
+    sim_expose: HashMap<(i32, i32), i32>,
+    /// a test's weather in place of the world's air (None: the world's own)
+    sim_env_override: Option<sim::Env>,
+    /// the tick a problem was last logged at (fire's refusals are logged at most every 120 ticks)
+    sim_logged_at: u64,
 }
 
 /// A place in a world to reach: a dungeon's objective.

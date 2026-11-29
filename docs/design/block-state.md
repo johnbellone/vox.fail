@@ -115,17 +115,24 @@ Capped at `MAX_STATES_PER_CHUNK = 4096`. Absent state costs nothing.
 
 - A sim tick every 500 ms (`sim_tick: u64`). The wall clock only decides *when* `step(tick)` runs;
   every rule uses `tick` and `roll(seed, tick, cell, salt) -> u8` (a splitmix of the world-name
-  hash, tick, cell and salt, top byte). No wall clock, no RNG, no float in a rule.
+  hash, tick, cell and salt, top byte). No wall clock, no RNG, no float in a rule. A stall catches
+  up at most 4 ticks (`SIM_CATCH_UP`); the time beyond that is not owed, and the clock is set to now.
 - **Env** is quantised integers per chunk per tick, from `Weather::air` at the chunk centre:
   temperature in tenths of a degree, humidity percent, wind in dm/s (x, z), rain in tenths of mm/h,
   `snowing`. A world with no air (orbit, `weather: none`) gets a constant dry Env, so fire
   burns out there without spreading. Tests inject Env sequences.
-- **Fire**: all `Burning` cells are stepped every tick (at most `fire_cap`, default 256, so at most
-  ~2.5k neighbour checks), **double-buffered**: changes are computed from the start-of-tick state in
-  cell order and then applied, so there is no directional bias and the cost is bounded without a
-  cursor. On load only `Burning` cells are woken. `--fire off|on` (default on), `--fire-cap N`.
-- **Exposure** (can rain or snow reach this cell): a lazily cached per-(x, z) highest solid y from
-  held chunks, invalidated by edits in that column; unloaded above counts as exposed.
+- **Fire**: every `Burning` cell has its burnout checked each tick, so a tick costs O(burning) and
+  that part is not capped. At most `fire_cap` burning cells spread per tick (default 256, so at most
+  ~2.5k neighbour checks). When more burn, the window rotates by `fire_cap` each tick, so every
+  burning cell rolls within ceil(n / cap) ticks. **Double-buffered**: changes are computed from the
+  start-of-tick state and then applied, so there is no directional bias. At most `MAX_BURNING`
+  (16384) cells burn at once in a world; ignition and spread refuse a new fire at that count. On load
+  only `Burning` cells are woken, and with fire off they are put out. Flags: `--fire off|on` (default
+  on), `--fire-cap N` (1 to 4096).
+- **Exposure** (can rain reach this cell): a lazily cached per-(x, z) highest solid y from held
+  chunks, cleared every tick so edits are seen. A cell is exposed when `y >= top`, so the highest
+  solid block is exposed; unloaded above counts as exposed. Only asked when it rains, so dry weather
+  never scans a column.
 
 ## 4. Rules
 
@@ -136,14 +143,24 @@ Block data `"burn": { "ticks": N, "spread": 0..255, "leaves": "char" | "air" }` 
 - **Ignition:** an explicit act only: placing a `fire` block against a flammable face (the existing
   edit path; needs build rights at that cell, so `Why::Claimed` applies), or `ignite(cell)` for a
   future tool or lightning. The `fire` block itself never spreads or expires.
-- **Spread** each tick, for each burning cell: 6 neighbours plus the 4 above-diagonals; a flammable,
-  unburning neighbour ignites when `roll < min(255, spread * f(temp) * g(wind) / h(humidity))`,
-  at most 2 ignitions per burning cell per tick; `f` is 0.5 at -10 C rising to 1.5 at 35 C, `g` is
-  1.5 downwind, 1.0 sideways, 0.6 upwind, `h` is `1 + humidity/50`. A water block next to the
-  neighbour sets its spread to 0. **Fire never spreads into a plot its igniter cannot build in**
-  (the ignition records its account; the plot check is the edit check's).
-- **Rain** puts a fire out only when the cell is exposed and `Env.rain >= 5`: a roll below 80 each
-  tick removes the state and adds `Char`.
+- **Spread** each tick, for each burning cell: 6 neighbours plus the 4 above-diagonals, tried from a
+  rolled start (roll salt 13) and wrapping through all ten, so the cut at two ignitions has no
+  direction. A flammable, unburning neighbour ignites when
+  `roll < min(255, spread * f(temp) * g(wind) / h(humidity))`, at most 2 ignitions per burning cell
+  per tick. `f` is 0.5 at -10 C rising to 1.5 at 35 C. `g` is 24/16 (1.5) downwind, 16/16 (1.0)
+  sideways and 10/16 upwind; downwind and upwind mean the wind along the spread is more than 2 m/s
+  either way. `h` is `1 + humidity/50`. A water block next to the neighbour sets its spread to 0.
+  **Fire never spreads into a plot its igniter cannot build in** (the ignition records its account;
+  the plot check is the edit check's). A woken fire (after a reopen) has no igniter, so it spreads
+  into no plot's cells.
+- **Rain** puts a fire out only when the cell is exposed (§3) and `Env.rain_tenths >= 5` (0.5 mm/h):
+  a roll below 80 each tick removes the state and sets `Char` to 128 (a burnout sets 255).
+- **Charred blocks** (`Char` above 0) do not catch again: ignition and spread refuse them, so a log or
+  plank that has burnt or rained out stays in place.
+- **Fire's edits and plots:** the block changes fire makes (leaves to air, a log or plank charring)
+  are ordinary edits by the server, and the plot rule above is the only check on spread. So fire can
+  char or burn away builds that no one has claimed. A snapshot restore undoes those changes like any
+  other edit, since each is logged as "fire".
 - **End:** at the end tick `leaves: "air"` removes the block (an ordinary edit), logs and planks
   keep the block and gain `Char = 255`, a grown plant's root gets `PlantChar` and the client
   draws it burnt and stops colliding with its trunk. A block placed into a burning cell clears it
