@@ -14,6 +14,90 @@ impl WorldClient {
     }
 }
 
+/// Apply the server's state changes to the confirmed world. A change is kept only when its cell is
+/// inside the world and its chunk is held: a state for a chunk this client doesn't hold has nothing
+/// to sit on, and the chunk's own states come with the chunk when it arrives. Returns each kept
+/// change as (cell, kind, value before, value after); a kind this build doesn't know is skipped.
+fn apply_state_changes(view: &mut View, changes: &[vox_core::state::StateChange]) -> Vec<(vox_core::world::Cell, vox_core::state::Kind, u16, u16)> {
+    let mut applied = Vec::new();
+    for ch in changes {
+        let Some(kind) = vox_core::state::Kind::from_u8(ch.kind) else { continue };
+        if !view.confirmed.bounds.contains(ch.cell) || view.confirmed.chunk(ChunkKey::of(ch.cell)).is_none() {
+            continue;
+        }
+        let old = view.confirmed.state(ch.cell, kind);
+        view.confirmed.apply_state_change(ch);
+        applied.push((ch.cell, kind, old, view.confirmed.state(ch.cell, kind)));
+    }
+    applied
+}
+
+impl WorldClient {
+    /// The mesh and the lights follow the confirmed states that changed. A char or snow change
+    /// remeshes the cell's chunk (the opaque mesh shows them); burning is the fire overlay's, and
+    /// a burning cell is a light while it burns.
+    /// Returns whether a burning cell changed (the fire on screen may have too).
+    fn states_changed(&mut self, applied: &[(vox_core::world::Cell, vox_core::state::Kind, u16, u16)]) -> bool {
+        for &(cell, kind, old, new) in applied {
+            if state_marks(old, new, kind) {
+                self.dirty.insert(ChunkKey::of(cell));
+            }
+            if kind == vox_core::state::Kind::Burning {
+                let block = self.light_kind(self.view.confirmed.get(cell));
+                set_burning_light(&mut self.lights, cell, new > 0, block);
+            }
+        }
+        burns_in(applied)
+    }
+
+    /// A chunk's states came, after its chunk: its burning cells are fire lights, and any char or
+    /// snow means the chunk's mesh must show them (it may have been meshed before they came).
+    /// Returns whether it brought fire (the fire on screen may have changed).
+    fn chunk_states_arrived(&mut self, key: ChunkKey) -> bool {
+        let Some(s) = self.view.confirmed.states(key) else { return false };
+        let (fire, remesh) = arrival_marks(s, key);
+        let burns = !fire.is_empty();
+        for cell in fire {
+            self.lights.insert(cell, LightKind::Fire);
+        }
+        if remesh {
+            self.dirty.insert(key);
+        }
+        burns
+    }
+}
+
+/// A cell's light for its burning state: a fire light while it burns; put out, the light its block
+/// is (`block_light`, none for a plain block), so a lamp stays one.
+fn set_burning_light(lights: &mut HashMap<[i32; 3], LightKind>, cell: vox_core::world::Cell, burning: bool, block_light: Option<LightKind>) {
+    lights.remove(&cell);
+    if burning {
+        lights.insert(cell, LightKind::Fire);
+    } else if let Some(k) = block_light {
+        lights.insert(cell, k);
+    }
+}
+
+/// Whether any of these applied changes is a burning state.
+fn burns_in(applied: &[(vox_core::world::Cell, vox_core::state::Kind, u16, u16)]) -> bool {
+    applied.iter().any(|&(_, kind, _, _)| kind == vox_core::state::Kind::Burning)
+}
+
+/// What a chunk's arriving states mean: its burning cells (the fire lights) and whether its mesh
+/// must show them (any char or snow).
+fn arrival_marks(s: &vox_core::state::ChunkStates, key: ChunkKey) -> (Vec<vox_core::world::Cell>, bool) {
+    let mut fire = Vec::new();
+    let mut remesh = false;
+    for (idx, kind, value) in s.iter() {
+        match kind {
+            vox_core::state::Kind::Burning if value > 0 => fire.push(crate::fire_draw::cell_of(key, idx)),
+            vox_core::state::Kind::Char | vox_core::state::Kind::Snow if value > 0 => remesh = true,
+            _ => {}
+        }
+    }
+    (fire, remesh)
+}
+
 /// Connect, and take in what the server sends.
 #[allow(clippy::too_many_arguments)]
 pub fn receive(
@@ -27,6 +111,8 @@ pub fn receive(
     mut commands: Commands,
     detail: Option<Res<crate::detail::Detail>>,
     mut far_note_at: Local<f64>,
+    mut state_note_at: Local<f64>,
+    mut fire_dirty: ResMut<crate::fire_draw::FireDirty>,
 ) {
     // how far this device sees (its profile can change: the page picks one for a phone)
     let d = crate::detail::Detail::of(detail.as_deref());
@@ -70,6 +156,7 @@ pub fn receive(
                 // only what's near (docs/design/chunk-streaming.md §3)
                 if s == "Connected" {
                     w.granted_radius = None;
+                    w.granted_rings = None;
                     w.forget_view();
                     // a new connection may be another world: its far tiles are not these
                     w.far.clear();
@@ -207,6 +294,11 @@ pub fn receive(
                             }
                             if let Some(c) = w.view.applied(&a, me) {
                                 w.mark(c);
+                                // a top's sky bit reads the 24 blocks above it, so the tops up to 24
+                                // blocks below this edit are in the chunks at its own y - 1 and y - 24
+                                w.dirty.insert(ChunkKey::of([c[0], c[1] - 1, c[2]]));
+                                w.dirty.insert(ChunkKey::of([c[0], c[1] - 24, c[2]]));
+                                fire_dirty.bump();
                             }
                         }
                     }
@@ -298,6 +390,35 @@ pub fn receive(
                             }
                         }
                     }
+                    // per-block state (protocol 13): the chunk's states come right after its chunk
+                    // (which clears them); changes apply to the confirmed world. A blob that doesn't
+                    // read is logged and left out, as a bad chunk is.
+                    ToClient::ChunkState { key, data } => match vox_core::state::ChunkStates::decode(&data) {
+                        Ok(s) => {
+                            w.view.chunk_state(key, s);
+                            if w.chunk_states_arrived(key) {
+                                fire_dirty.bump();
+                            }
+                        }
+                        // a bad blob from the server is the server's doing: said once in a while, as
+                        // a bad far tile is (the same five seconds)
+                        Err(e) => {
+                            if now - *state_note_at >= 5.0 {
+                                *state_note_at = now;
+                                crate::note!("[world] bad chunk state {key:?}: {e}");
+                            }
+                        }
+                    },
+                    ToClient::State(changes) => {
+                        if vox_core::wire::sane_changes(&changes) {
+                            let applied = apply_state_changes(&mut w.view, &changes);
+                            if w.states_changed(&applied) {
+                                fire_dirty.bump();
+                            }
+                        } else {
+                            crate::note!("[world] {} state changes refused: over the cap", changes.len());
+                        }
+                    }
                     // world entities (protocol 9); the portals are drawn from them in portals.rs
                     ToClient::Entities(changes) => {
                         entities.apply(&changes);
@@ -354,5 +475,88 @@ pub fn receive(
         && let Some(v) = w.stream()
     {
         w.send(&ToServer::View(v));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_state_changes, arrival_marks, burns_in, set_burning_light};
+    use vox_core::predict::View;
+    use vox_core::state::{ChunkStates, Kind, StateChange};
+    use vox_core::world::{Bounds, ChunkKey, World};
+
+    fn change(cell: [i32; 3], value: u16) -> StateChange {
+        StateChange { cell, kind: Kind::Char as u8, value }
+    }
+
+    #[test]
+    fn a_state_is_kept_only_in_a_held_chunk_inside_the_world() {
+        let mut view = View::new(World::new(Bounds::default(), 4));
+        // a block in a held chunk, a cell in a chunk this client doesn't hold, and a held
+        // chunk's cell outside the world (the bounds are the server's to say, not the chunk's)
+        let held = [1, 1, 1];
+        let unheld = [100, 1, 1];
+        let outside = [600, 1, 1];
+        view.confirmed.set(held, 2);
+        view.confirmed.set(outside, 2);
+        assert!(Bounds::default().contains(held) && !Bounds::default().contains(outside));
+        apply_state_changes(&mut view, &[change(held, 5), change(unheld, 5), change(outside, 5)]);
+        assert_eq!(view.confirmed.state(held, Kind::Char), 5);
+        assert!(view.confirmed.states(ChunkKey::of(unheld)).is_none(), "nothing kept for an unheld chunk");
+        assert_eq!(view.confirmed.state(outside, Kind::Char), 0, "nothing kept outside the world");
+    }
+
+    #[test]
+    fn a_burning_cell_is_a_fire_light_until_it_is_put_out() {
+        use crate::client::LightKind;
+        use std::collections::HashMap;
+        let c = [2, 3, 4];
+        let mut lights = HashMap::new();
+        set_burning_light(&mut lights, c, true, None);
+        assert_eq!(lights.get(&c), Some(&LightKind::Fire));
+        // put out over a lamp: the lamp is its light again
+        set_burning_light(&mut lights, c, false, Some(LightKind::Lamp));
+        assert_eq!(lights.get(&c), Some(&LightKind::Lamp));
+        // put out over a plain block: no light
+        set_burning_light(&mut lights, c, true, None);
+        set_burning_light(&mut lights, c, false, None);
+        assert!(!lights.contains_key(&c));
+    }
+
+    #[test]
+    fn a_chunk_with_fire_is_lit_and_one_with_char_or_snow_is_remeshed() {
+        let key = ChunkKey([1, 0, 0]);
+        // cell 40 of this chunk is (40, 0, 1): fire is the overlay's, so no remesh
+        let mut fire = ChunkStates::new();
+        fire.set(40, Kind::Burning, 500).unwrap();
+        assert_eq!(arrival_marks(&fire, key), (vec![[40, 0, 1]], false));
+        let mut char = ChunkStates::new();
+        char.set(7, Kind::Char, 200).unwrap();
+        assert_eq!(arrival_marks(&char, key), (Vec::new(), true));
+        let mut snow = ChunkStates::new();
+        snow.set(7, Kind::Snow, 3).unwrap();
+        assert_eq!(arrival_marks(&snow, key), (Vec::new(), true));
+        // a burnt plant is drawn by the plant: neither a fire nor a remesh
+        let mut plant = ChunkStates::new();
+        plant.set(7, Kind::PlantChar, 200).unwrap();
+        assert_eq!(arrival_marks(&plant, key), (Vec::new(), false));
+    }
+
+    #[test]
+    fn only_a_burning_change_is_reported_to_the_fire() {
+        let c = [1, 1, 1];
+        assert!(burns_in(&[(c, Kind::Burning, 0, 500)]));
+        assert!(!burns_in(&[(c, Kind::Char, 0, 200)]));
+        assert!(!burns_in(&[]));
+    }
+
+    #[test]
+    fn a_zero_clears_a_held_state() {
+        let mut view = View::new(World::new(Bounds::default(), 4));
+        let c = [1, 1, 1];
+        view.confirmed.set(c, 2);
+        apply_state_changes(&mut view, &[change(c, 5)]);
+        apply_state_changes(&mut view, &[change(c, 0)]);
+        assert_eq!(view.confirmed.state(c, Kind::Char), 0);
     }
 }

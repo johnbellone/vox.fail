@@ -179,6 +179,13 @@ const FILL_RAIN: f32 = 2.0;
 const FILL_SECS: f32 = 240.0;
 /// Full puddles dry in about this long on a mild (15 °C), half-dry, still day.
 const DRY_SECS: f32 = 900.0;
+/// Snow builds at this rate (mm/h) to a full cover in [`SNOW_FILL_SECS`]: 0.5 mm/h of cold rain
+/// fills a column in twenty minutes of game time, heavier falls faster.
+const SNOW_RAIN: f32 = 0.5;
+const SNOW_FILL_SECS: f32 = 1200.0;
+/// Snow melts (a share of full, a second) per degree above 0.5 °C: a full cover goes in about
+/// fifteen minutes at +5 °C, which is 4.5 degrees above the line.
+const MELT_PER_DEG: f32 = 1.0 / (900.0 * 4.5);
 
 /// How fast puddles dry (a share of full, a second) in air this warm (°C), this damp (0-1) and
 /// this windy (m/s). Frozen ones barely do.
@@ -218,6 +225,9 @@ pub struct Air {
     /// how full the ground's dips are here, 0 (dry) to 1 (brimming)
     #[serde(default)]
     pub puddles: f32,
+    /// snow cover on the ground here, 0 (bare) to 1 (covered)
+    #[serde(default)]
+    pub snow: f32,
     /// m
     pub visibility: f32,
     /// hPa
@@ -250,6 +260,8 @@ pub struct Weather {
     pub rain: Vec<f32>,
     /// how full the ground's dips are per column, 0-1 (puddles)
     pub ground: Vec<f32>,
+    /// snow cover on the ground per column, 0-1 (the block-state snow field)
+    pub snow: Vec<f32>,
     seed: u32,
 }
 
@@ -306,6 +318,7 @@ impl Weather {
             rain: vec![0.0; n[0] * n[2]],
             // a world whose climate keeps its ground soaked starts with water in its dips
             ground: vec![start_puddles(climate.wetness); n[0] * n[2]],
+            snow: vec![0.0; n[0] * n[2]],
             seed,
         };
         let wind = climate.wind();
@@ -400,6 +413,7 @@ impl Weather {
             cloud: lwc,
             rain: col,
             puddles: self.ground.get(column).copied().unwrap_or(0.0),
+            snow: self.snow.get(column).copied().unwrap_or(0.0),
             visibility: visibility(lwc, rh),
             pressure: pr,
         }
@@ -438,6 +452,7 @@ impl Weather {
         self.project(24);
         self.moisture(dt);
         self.puddles(dt);
+        self.snowpack(dt);
         self.time += dt as f64;
     }
 
@@ -548,6 +563,27 @@ impl Weather {
                 self.rain[k * nx + i] = self.qr[c] * RAIN_FALL * RHO * 3600.0 * CLOUD_ABOVE;
                 let frac = (RAIN_FALL * dt / self.cell[1]).min(1.0);
                 self.qr[c] *= 1.0 - frac;
+            }
+        }
+    }
+
+    /// Snow builds on the ground in cold rain and melts in warm air: cover (0-1) per column,
+    /// from the lowest layer's air and the rain falling there.
+    fn snowpack(&mut self, dt: f32) {
+        for k in 0..self.nz {
+            for i in 0..self.nx {
+                let t = self.t[self.idx(i, 0, k)];
+                let col = k * self.nx + i;
+                let rain = self.rain[col];
+                let change = if t <= 0.5 && rain > 0.05 {
+                    rain / SNOW_RAIN / SNOW_FILL_SECS * dt
+                } else if t > 0.5 {
+                    -(t - 0.5) * MELT_PER_DEG * dt
+                } else {
+                    0.0
+                };
+                let s = self.snow[col] + change;
+                self.snow[col] = if s.is_finite() { s.clamp(0.0, 1.0) } else { 0.0 };
             }
         }
     }
@@ -728,6 +764,7 @@ impl Weather {
             fields,
             rain: self.rain.iter().map(|r| q8(r.sqrt(), 0.0, 20.0)).collect(),
             ground: self.ground.iter().map(|g| q8(*g, 0.0, 1.0)).collect(),
+            snow: self.snow.iter().map(|s| (s * 1000.0).round().clamp(0.0, 1000.0) as u16).collect(),
         }
     }
 
@@ -738,6 +775,10 @@ impl Weather {
         let len = n[0].checked_mul(n[1]).and_then(|v| v.checked_mul(n[2])).ok_or_else(bad)?;
         let rain = n[0].checked_mul(n[2]).ok_or_else(bad)?;
         if len == 0 || len > 1 << 20 || k.fields.len() != len * 7 || k.rain.len() != rain || k.ground.len() != rain {
+            return Err(bad());
+        }
+        // snow is one value a column, or none (protocol 13)
+        if !k.snow.is_empty() && k.snow.len() != rain {
             return Err(bad());
         }
         let mut w = Weather::with_grid(k.climate.sane(), k.seed, n, k.cell, k.origin);
@@ -754,6 +795,9 @@ impl Weather {
         }
         w.rain = k.rain.iter().map(|r| d(*r, 0.0, 20.0).powi(2)).collect();
         w.ground = k.ground.iter().map(|g| d(*g, 0.0, 1.0)).collect();
+        if !k.snow.is_empty() {
+            w.snow = k.snow.iter().map(|s| (*s).min(1000) as f32 / 1000.0).collect();
+        }
         w.time = k.time;
         w.sun = k.sun;
         Ok(w)
@@ -774,6 +818,9 @@ pub struct Keyframe {
     pub rain: Vec<u16>,
     /// how full the ground's dips are per column, 0-1 (protocol 8)
     pub ground: Vec<u16>,
+    /// snow cover per column in thousandths of a block-depth, 0-1000; empty when there is none
+    /// (protocol 13); [`Weather::keyframe`] fills it from the snow field.
+    pub snow: Vec<u16>,
 }
 
 #[cfg(test)]
@@ -913,6 +960,15 @@ mod tests {
         let mut bad = k.clone();
         bad.fields.pop();
         assert!(Weather::from_keyframe(&bad).is_err());
+        // snow goes round the wire, one value a column (or none)
+        let mut with_snow = k.clone();
+        with_snow.snow = vec![1000; with_snow.rain.len()];
+        let back: Keyframe = crate::wire::decode(&crate::wire::encode(&with_snow)).unwrap();
+        assert_eq!(back, with_snow);
+        assert!(Weather::from_keyframe(&back).is_ok());
+        let mut short = k.clone();
+        short.snow = vec![1000; 3];
+        assert!(Weather::from_keyframe(&short).is_err());
         let mut bad = k.clone();
         bad.ground.pop();
         assert!(Weather::from_keyframe(&bad).is_err(), "the ground water must cover every column");
@@ -964,6 +1020,92 @@ mod tests {
         let rain = small(Climate::preset("rain", 0.0).unwrap()).ground[0];
         assert!((0.6..=0.7).contains(&rain), "{rain}");
         assert_eq!(start_puddles(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn cold_rain_builds_snow_and_warm_air_melts_it() {
+        let mut w = small(Climate::preset("clear", 0.0).unwrap());
+        // steady 0.5 mm/h of cold rain (the rate SNOW_RAIN names): half a cover in ten minutes,
+        // full (and no more) in twenty
+        for _ in 0..300 {
+            w.rain.iter_mut().for_each(|r| *r = 0.5);
+            w.t.iter_mut().for_each(|t| *t = -3.0);
+            w.snowpack(2.0);
+        }
+        assert!((w.snow[0] - 0.5).abs() < 0.01, "after ten minutes: {}", w.snow[0]);
+        for _ in 0..400 {
+            w.rain.iter_mut().for_each(|r| *r = 0.5);
+            w.t.iter_mut().for_each(|t| *t = -3.0);
+            w.snowpack(2.0);
+        }
+        assert!(w.snow.iter().all(|s| *s == 1.0), "clamped at a full cover");
+        // heavy snow is faster
+        let mut heavy = small(Climate::preset("clear", 0.0).unwrap());
+        heavy.rain.iter_mut().for_each(|r| *r = 8.0);
+        heavy.t.iter_mut().for_each(|t| *t = -3.0);
+        heavy.snowpack(400.0);
+        assert_eq!(heavy.snow[0], 1.0);
+        // no rain, or rain in warm air: no snow
+        let mut none = small(Climate::preset("clear", 0.0).unwrap());
+        none.t.iter_mut().for_each(|t| *t = -3.0);
+        none.snowpack(600.0);
+        assert!(none.snow.iter().all(|s| *s == 0.0), "no rain, no snow");
+        let mut warm = small(Climate::preset("clear", 0.0).unwrap());
+        warm.rain.iter_mut().for_each(|r| *r = SNOW_RAIN);
+        warm.t.iter_mut().for_each(|t| *t = 3.0);
+        warm.snowpack(600.0);
+        assert!(warm.snow.iter().all(|s| *s == 0.0), "warm rain is rain");
+        // warm air melts a full cover in about fifteen minutes at +5 °C
+        let mut melt = small(Climate::preset("clear", 0.0).unwrap());
+        melt.snow.iter_mut().for_each(|s| *s = 1.0);
+        melt.t.iter_mut().for_each(|t| *t = 5.0);
+        for _ in 0..450 {
+            melt.snowpack(2.0);
+        }
+        assert!(melt.snow.iter().all(|s| *s < 0.01), "after fifteen minutes at 5 °C: {}", melt.snow[0]);
+        // whatever the air, the cover stays 0-1 and a broken value becomes bare
+        w.rain.iter_mut().for_each(|r| *r = 1e6);
+        w.t.iter_mut().for_each(|t| *t = -40.0);
+        w.snow[1] = f32::NAN;
+        w.snowpack(2.0);
+        assert!(w.snow.iter().all(|s| (0.0..=1.0).contains(s)));
+        assert_eq!(w.snow[1], 0.0);
+        w.t.iter_mut().for_each(|t| *t = f32::NAN);
+        w.snow[2] = f32::NAN;
+        w.snowpack(2.0);
+        assert_eq!(w.snow[2], 0.0);
+    }
+
+    #[test]
+    fn snow_is_the_same_in_two_identical_weathers() {
+        let mut a = small(Climate::preset("snow", 0.0).unwrap());
+        let mut b = a.clone();
+        a.step(300.0);
+        b.step(300.0);
+        assert_eq!(a.snow, b.snow);
+        assert_eq!(a.keyframe(), b.keyframe());
+    }
+
+    #[test]
+    fn snow_goes_round_the_keyframe_and_the_air() {
+        let mut w = small(Climate::preset("clear", 0.0).unwrap());
+        for (i, s) in w.snow.iter_mut().enumerate() {
+            *s = (i % 5) as f32 / 4.0;
+        }
+        let k = w.keyframe();
+        assert_eq!(k.snow.len(), w.snow.len());
+        assert_eq!(k.snow[1], 250);
+        let back = Weather::from_keyframe(&k).unwrap();
+        for (a, b) in w.snow.iter().zip(&back.snow) {
+            assert!((a - b).abs() <= 0.0005 + 1e-6, "{a} {b}");
+        }
+        // no snow in the keyframe: the field starts bare
+        let mut bare = k.clone();
+        bare.snow.clear();
+        assert!(Weather::from_keyframe(&bare).unwrap().snow.iter().all(|s| *s == 0.0));
+        // the air reports the cover of its column
+        w.snow.iter_mut().for_each(|s| *s = 0.5);
+        assert_eq!(w.air([0.0, 1.0, 0.0]).snow, 0.5);
     }
 
     #[test]

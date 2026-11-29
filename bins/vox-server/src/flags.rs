@@ -8,10 +8,17 @@
 //! directory), `--link-base <ws url>` (where this host answers, for links to neighbouring worlds; by default
 //! its `--listen`, see [`listening`]). Snapshots go next to the world's database (`<db>.snapshots/`) unless turned off or the world is in
 //! memory.
+//!
+//! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3) and `--snow off|on`
+//! (snow, §2) are here too, so `vox-host` takes them for every world it runs.
 
 use std::{path::PathBuf, time::Duration};
 
 use crate::Config;
+
+/// Most burning cells one tick may spread from (`--fire-cap`); the range the flag accepts is 1 to
+/// this, as docs/design/block-state.md §3 says.
+const FIRE_CAP_MAX: usize = 4096;
 
 /// Apply the shared flags in `args` to `cfg`. Call after `cfg.db` is set: the snapshots folder
 /// is named after it.
@@ -77,6 +84,23 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
     if let Some(dir) = arg("--props") {
         cfg.props = PathBuf::from(dir);
     }
+    match arg("--fire").as_deref() {
+        None | Some("on") => cfg.fire = true,
+        Some("off") => cfg.fire = false,
+        Some(other) => return Err(format!("--fire takes off or on, not {other}")),
+    }
+    if let Some(n) = arg("--fire-cap") {
+        cfg.fire_cap = n
+            .parse()
+            .ok()
+            .filter(|n| (1..=FIRE_CAP_MAX).contains(n))
+            .ok_or_else(|| format!("--fire-cap takes a number of cells from 1 to {FIRE_CAP_MAX}, not {n}"))?;
+    }
+    match arg("--snow").as_deref() {
+        None | Some("on") => cfg.snow = true,
+        Some("off") => cfg.snow = false,
+        Some(other) => return Err(format!("--snow takes off or on, not {other}")),
+    }
     Ok(())
 }
 
@@ -128,6 +152,29 @@ mod tests {
         assert_eq!(c.snapshots, None);
         let mut c = Config::new("a.db", vec![]);
         assert!(apply(&mut c, &args("x --directory-key abc")).is_err());
+    }
+
+    #[test]
+    fn fire_flags() {
+        let mut c = Config::new("a.db", vec![]);
+        apply(&mut c, &args("x")).unwrap();
+        assert!(c.fire);
+        assert_eq!(c.fire_cap, 256);
+        apply(&mut c, &args("x --fire off --fire-cap 4096")).unwrap();
+        assert!(!c.fire);
+        assert_eq!(c.fire_cap, 4096);
+        apply(&mut c, &args("x --fire on --fire-cap 1")).unwrap();
+        assert!(c.fire);
+        assert_eq!(c.fire_cap, 1);
+        assert!(c.snow);
+        apply(&mut c, &args("x --snow off")).unwrap();
+        assert!(!c.snow);
+        apply(&mut c, &args("x --snow on")).unwrap();
+        assert!(c.snow);
+        for bad in ["x --fire maybe", "x --fire-cap 0", "x --fire-cap 4097", "x --fire-cap many", "x --snow maybe"] {
+            let mut c = Config::new("a.db", vec![]);
+            assert!(apply(&mut c, &args(bad)).is_err(), "{bad} was taken");
+        }
     }
 
     #[test]

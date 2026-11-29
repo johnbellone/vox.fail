@@ -456,7 +456,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "avatar-voice"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "axum"
@@ -2200,7 +2200,7 @@ dependencies = [
 
 [[package]]
 name = "block_avatar"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "avatar-voice",
@@ -7011,7 +7011,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vox-art"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "png",
@@ -7021,7 +7021,7 @@ dependencies = [
 
 [[package]]
 name = "vox-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "getrandom 0.3.4",
@@ -7037,7 +7037,7 @@ dependencies = [
 
 [[package]]
 name = "vox-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -7045,11 +7045,12 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "vox-art",
 ]
 
 [[package]]
 name = "vox-directory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "axum",
@@ -7066,7 +7067,7 @@ dependencies = [
 
 [[package]]
 name = "vox-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "ruzstd 0.8.3",
@@ -7079,7 +7080,7 @@ dependencies = [
 
 [[package]]
 name = "vox-graph"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7089,7 +7090,7 @@ dependencies = [
 
 [[package]]
 name = "vox-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -7103,14 +7104,14 @@ dependencies = [
 
 [[package]]
 name = "vox-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tungstenite 0.27.0",
 ]
 
 [[package]]
 name = "vox-props"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7120,7 +7121,7 @@ dependencies = [
 
 [[package]]
 name = "vox-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -7133,7 +7134,7 @@ dependencies = [
 
 [[package]]
 name = "vox-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "avatar-voice",
  "axum",
@@ -7154,11 +7155,11 @@ dependencies = [
 
 [[package]]
 name = "vox-voice"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "vox-world"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "avatar-voice",
  "bevy",

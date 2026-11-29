@@ -46,6 +46,8 @@ import bevy_pbr::render::pbr_bindings;
 // water on the ground where you are (the weather's): x how full the dips are, y how wet the
 // ground is (0-1), z 1 when it's frozen, w the rain falling (mm/h)
 @group(constants::MATERIAL_BIND_GROUP) @binding(106) var<uniform> water: vec4<f32>;
+// snow cover on the ground where you are, 0 (bare) to 1 (covered): the weather's
+@group(constants::MATERIAL_BIND_GROUP) @binding(107) var<uniform> snow: f32;
 
 // Rain landing in a puddle at p (blocks): rings spreading from where drops fall, as a slope.
 // Two staggered layers of half-block cells, each with a drop now and then (more cells and
@@ -186,6 +188,12 @@ fn noise3(p: vec3<f32>) -> f32 {
     return mix(a, b, u.z);
 }
 
+// The white a snow cover of `amount` puts on a face whose cell has noise `n` (0-1). The noise
+// moves where the edge falls, so the snow thins out in patches rather than in one line.
+fn snow_edge(amount: f32, n: f32) -> f32 {
+    return smoothstep(0.0, 0.25, amount * 1.2 - n * 0.4);
+}
+
 @fragment
 fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var in = vertex_output;
@@ -211,7 +219,8 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     let flags = pbr_input.material.flags;
     let uv = in.uv;
     if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
-        pbr_input.material.base_color = m.base_color * in.color
+        // the shading is in red only: green is the char level and blue and alpha the snow flags
+        pbr_input.material.base_color = m.base_color * vec4(in.color.rrr, 1.0)
             * textureSampleGrad(pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, uv, ddx, ddy);
     }
     if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_EMISSIVE_TEXTURE_BIT) != 0u {
@@ -296,6 +305,31 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
                 }
             }
         }
+    }
+    }
+    @if(VERTEX_UVS_B) {
+    // a burnt block is soot (its char level, 0 to 1, in green) and gives no glow
+    let char_level = in.color.g;
+    let soot = vec3(0.05, 0.045, 0.04);
+    let burnt = pbr_input.material.base_color;
+    pbr_input.material.base_color = vec4(mix(burnt.rgb * mix(1.0, 0.18, char_level), soot, char_level * 0.2), burnt.a);
+    let em = pbr_input.material.emissive;
+    pbr_input.material.emissive = vec4(em.rgb * (1.0 - char_level), em.a);
+    // snow: white on the tops that are open to the sky (blue), and on the leaves that carry
+    // it (alpha): most on the tops, a little down the sides
+    let up = vertex_output.world_normal.y;
+    let cell = hash3(floor(in.world_position.xyz * 4.0));
+    var cover = 0.0;
+    // (not on the undersides: a leaf's snow sits on top and a little down the sides)
+    if in.color.a > 0.5 && up > -0.3 {
+        cover = snow_edge(select(0.25, 0.85, up > 0.3), cell);
+    }
+    if snow > 0.0 && up > 0.7 && in.color.b > 0.5 {
+        cover = max(cover, snow_edge(snow, cell));
+    }
+    if cover > 0.0 {
+        let white = pbr_input.material.base_color;
+        pbr_input.material.base_color = vec4(mix(white.rgb, vec3(0.93, 0.95, 0.98), cover), white.a);
     }
     }
     pbr_input.material.base_color = alpha_discard(pbr_input.material.flags, pbr_input.material.alpha_cutoff, pbr_input.material.base_color);

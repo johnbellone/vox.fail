@@ -1,0 +1,515 @@
+//! Which grown plant stands where, and the 0.25 m block cells it fills: the rules the server
+//! (burning, later collision) and the client (drawing, walking) share.
+//!
+//! Placement is the client's rule moved here unchanged: the world's seed and the biome of the
+//! 4 m cell (`biome::plant`), the root on the column's natural ground, and the sea's depth for
+//! kelp and coral. The ground itself is the caller's (only the client has the blocks), passed
+//! in as a closure, so everything else here is pure and both sides agree. A grown plant's
+//! voxels are cut to block cells (`cells`): a cell is trunk when a quarter of its voxels are
+//! wood, and trunk below head height is the only part you bump into.
+
+use std::collections::BTreeMap;
+
+use vox_art::grow::{Mat, Plant, Species};
+
+use crate::world::Bounds;
+use crate::{Cell, biome, terrain, whole_blocks};
+
+/// Variants grown per species (every plant of a species looks like one of these).
+pub const VARIANTS: u64 = 4;
+/// Trunk cells this high (metres, from the root) and above are crown: you duck under them.
+const HEAD_M: f32 = 2.2;
+
+/// A species by its name in `data/biomes.json`.
+pub fn species(name: &str) -> Option<Species> {
+    Species::ALL.iter().copied().find(|s| s.name() == name)
+}
+
+/// A plant placed in one 4 m cell: where its root is, which species and variant, and its turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    /// the 4 m cell (`biome::CELL` blocks) it roots in
+    pub cell: [i32; 2],
+    pub species: Species,
+    /// the block the root stands on: `x` and `z` in the column, `y` the first free block above
+    /// the ground
+    pub root: [i32; 3],
+    /// which of the species' [`VARIANTS`] it grows from
+    pub variant: u64,
+    /// quarter turns about +y, 0 to 3
+    pub turn: u8,
+}
+
+/// The seed a world's plants are placed by: the map's seed when it has one, else the world's
+/// name (hashed as the client always has), but only where something is painted (a hand-built
+/// world gets no trees its owner didn't paint). `None` where no plants grow.
+pub fn placement_seed(src: &biome::Lookup, world_name: &str) -> Option<u64> {
+    match src.source {
+        Some(biome::Source::Map { seed, .. }) => Some(seed),
+        _ if !src.paint.is_empty() => Some(world_name.bytes().fold(0xC0FF_EE00u64, |h, b| h.rotate_left(5) ^ u64::from(b))),
+        _ => None,
+    }
+}
+
+/// What the plant in `cell` is, if any: its biome (the generated ground's at the cell's middle,
+/// else the painting's), the tree or shrub that biome roots there, and where it stands.
+///
+/// `root(x, z, biome)` gives the block above the top solid, non-liquid block of column `(x, z)`,
+/// if that block is natural ground for `biome` (the column's own biome, which is what the
+/// client checks) and the column is known; `None` otherwise. Nothing is placed where the world
+/// has no biome, no species of that name, or the sea is too shallow for the species.
+pub fn place_cell(src: &biome::Lookup, seed: u64, cell: [i32; 2], root: &impl Fn(i32, i32, biome::BiomeId) -> Option<i32>) -> Option<Placed> {
+    let generated = matches!(src.source, Some(biome::Source::Map { .. }));
+    let [cx, cz] = cell;
+    // checked: the cell comes from positions the network sent, so it can be anything
+    let c = biome::CELL;
+    let (bx, bz) = (cx.checked_mul(c)?, cz.checked_mul(c)?);
+    let (mx, mz) = (bx.checked_add(c / 2)?, bz.checked_add(c / 2)?);
+    let mid_h = src.height(mx, mz).unwrap_or(terrain::SEA + 40);
+    let cell_biome = if generated { src.at(mx, mz, mid_h) } else { src.painted(mx, mz) }?;
+    let rooted = biome::plant(seed, cell_biome, cx, cz)?;
+    let sp = species(&rooted.species)?;
+    let (x, z) = (bx.checked_add(rooted.at[0])?, bz.checked_add(rooted.at[1])?);
+    // the column's height only matters to a generated map (`Source::at` ignores it otherwise)
+    let column = src.at(x, z, src.height(x, z).unwrap_or(terrain::SEA))?;
+    let y = root(x, z, column)?;
+    // sea plants need water over them: kelp stands up to 6 m tall, so it needs 5 m of sea;
+    // coral and seagrass a metre
+    let depth = (terrain::SEA + 1).saturating_sub(y);
+    let need = match sp {
+        Species::Kelp => whole_blocks(5.0),
+        Species::Coral | Species::Seagrass => whole_blocks(1.0),
+        _ => 0,
+    };
+    if need > 0 && depth < need {
+        return None;
+    }
+    Some(Placed { cell, species: sp, root: [x, y, z], variant: rooted.seed % VARIANTS, turn: ((rooted.seed >> 20) % 4) as u8 })
+}
+
+/// The root a plant gets in column `(x, z)` of `biome`: the block above the top solid, non-liquid
+/// block there, if that block is natural ground for `biome`. The whole height of the world is
+/// looked down, so a plant far below you (seen from a hill, or from the air) still finds its
+/// ground. `None` where the column isn't loaded or isn't natural ground.
+///
+/// The client and the server both call this, with their own blocks (`get`), liquids (`liquid`)
+/// and block names (`name`, of an id). Natural ground is the biome's `ground.top`, and sand or
+/// gravel under the sea.
+pub fn natural_root(
+    get: &impl Fn(Cell) -> u16,
+    liquid: &impl Fn(u16) -> bool,
+    name: &impl Fn(u16) -> String,
+    bounds: Bounds,
+    x: i32,
+    z: i32,
+    biome: biome::BiomeId,
+) -> Option<i32> {
+    let (lo, hi) = (bounds.lo[1], bounds.hi[1]);
+    // exclusive of `lo`: a column is at most the bounds' height, so a scan costs that much at most
+    for y in (lo.saturating_add(1)..hi).rev() {
+        let b = get([x, y, z]);
+        if b != 0 && !liquid(b) {
+            let t = biome::table().get(biome);
+            let name = name(b);
+            let natural = t.ground.top.contains(&name) || (t.id == "sea" && (name == "sand" || name == "gravel"));
+            return natural.then_some(y + 1);
+        }
+    }
+    None
+}
+
+/// The plant to grow for a placed one: its species, from its variant's seed. The turn is not
+/// part of the shape (`cells` and the client's mesh apply it).
+pub fn grow(p: &Placed) -> Plant {
+    p.species.grow(p.variant.wrapping_mul(0x9E37_79B9) ^ p.species as u64)
+}
+
+/// What a block cell of a plant is: wood you bump into, a crown or leaves that slow you, or
+/// ground cover (grass, kelp, coral) that slows you less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    Trunk,
+    Crown,
+    Cover,
+}
+
+/// The part a voxel material belongs to. Every material is classified: the match has no
+/// wildcard, so a new `Mat` fails to compile here until it is given a part.
+pub fn part_of(m: Mat) -> Option<Part> {
+    Some(match m {
+        Mat::Bark
+        | Mat::BirchBark
+        | Mat::BirchMark
+        | Mat::DeadWood
+        | Mat::Char
+        | Mat::PalmBark
+        | Mat::PalmRing
+        | Mat::Cactus
+        | Mat::CactusRib
+        | Mat::GlowStem
+        | Mat::Crystal
+        | Mat::CrystalLight => Part::Trunk,
+        Mat::Leaf
+        | Mat::LeafLight
+        | Mat::LeafDark
+        | Mat::LeafAutumn
+        | Mat::LeafOlive
+        | Mat::SwampLeaf
+        | Mat::Needle
+        | Mat::NeedleDark
+        | Mat::Snow
+        | Mat::Blossom
+        | Mat::Moss
+        | Mat::Frond
+        | Mat::FrondDark
+        | Mat::Coconut
+        | Mat::Glow => Part::Crown,
+        Mat::Grass
+        | Mat::GrassDry
+        | Mat::Petal
+        | Mat::Fern
+        | Mat::Kelp
+        | Mat::KelpBladder
+        | Mat::Seagrass
+        | Mat::CoralPink
+        | Mat::CoralOrange
+        | Mat::CoralPurple => Part::Cover,
+    })
+}
+
+/// The plant's block cells, as the server and the client both see them: its voxels cut to
+/// 0.25 m cells, turned `p.turn` quarter turns about the root, with the trunk above head height
+/// made crown.
+///
+/// A voxel is a quarter block, so a cell holds 4 × 4 × 4 of them, and a cell is trunk when a
+/// quarter of its voxels are wood, else crown when crown and trunk make an eighth, else cover
+/// when any part makes a sixteenth. The mesh is centred half a voxel off the cell grid in x
+/// and z, so a voxel can sit on a cell's edge; the cells are worked out for the unturned plant
+/// and then turned, which keeps the four quarter turns exact.
+pub fn cells(p: &Placed, plant: &Plant) -> BTreeMap<Cell, Part> {
+    // voxel counts per cell, by offset from the root's block; index: trunk, crown, cover
+    let mut counts: BTreeMap<[i64; 3], [u32; 3]> = BTreeMap::new();
+    for (v, m) in &plant.voxels {
+        let Some(part) = part_of(*m) else { continue };
+        // in eighths of a block from the root's middle (the middle of its block, at 4): a
+        // voxel's centre is at (vx, vy + 0.5) voxels in the mesh, with x and z centred on vx,
+        // so 2·vx and 2·vy + 1 eighths (a voxel is a quarter block, so 2 eighths)
+        let off = [
+            (4 + 2 * i64::from(v[0])).div_euclid(8),
+            (2 * i64::from(v[1]) + 1).div_euclid(8),
+            (4 + 2 * i64::from(v[2])).div_euclid(8),
+        ];
+        counts.entry(off).or_default()[part as usize] += 1;
+    }
+    let head = i64::from(whole_blocks(HEAD_M));
+    let turns = i64::from(p.turn % 4);
+    let mut out = BTreeMap::new();
+    for (off, [trunk, crown, cover]) in counts {
+        let part = if trunk >= 16 {
+            Part::Trunk
+        } else if trunk + crown >= 8 {
+            Part::Crown
+        } else if trunk + crown + cover >= 4 {
+            Part::Cover
+        } else {
+            continue;
+        };
+        // you do not collide with a trunk above your head
+        let part = if part == Part::Trunk && off[1] >= head { Part::Crown } else { part };
+        // a quarter turn maps (x, z) to (z, -x) about the root, the same turn as the mesh's
+        let (mut x, mut z) = (off[0], off[2]);
+        for _ in 0..turns {
+            (x, z) = (z, -x);
+        }
+        let cell = [i64::from(p.root[0]) + x, i64::from(p.root[1]) + off[1], i64::from(p.root[2]) + z];
+        let (Ok(a), Ok(b), Ok(c)) = (i32::try_from(cell[0]), i32::try_from(cell[1]), i32::try_from(cell[2])) else { continue };
+        out.insert([a, b, c], part);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use vox_art::grow::VOXEL_M;
+
+    /// The mesh's voxel size is a quarter of a block: the eighths in `cells` rely on it.
+    #[test]
+    fn a_voxel_is_a_quarter_block() {
+        assert_eq!(VOXEL_M * 4.0, crate::BLOCK_M);
+    }
+
+    fn map_lookup() -> biome::Lookup {
+        biome::Lookup { source: Some(biome::Source::Map { seed: 7, origin: [0, 0] }), paint: Vec::new() }
+    }
+
+    /// Natural ground at block 100, whatever the biome.
+    fn flat(_: i32, _: i32, _: biome::BiomeId) -> Option<i32> {
+        Some(100)
+    }
+
+    fn placed(species: Species, variant: u64, turn: u8) -> Placed {
+        Placed { cell: [0, 0], species, root: [100, 100, 100], variant, turn }
+    }
+
+    /// Every material, so a new one shows up here as well as in `part_of`'s match.
+    const ALL_MATS: [Mat; 37] = [
+        Mat::Bark,
+        Mat::BirchBark,
+        Mat::BirchMark,
+        Mat::Leaf,
+        Mat::LeafLight,
+        Mat::LeafDark,
+        Mat::LeafAutumn,
+        Mat::Needle,
+        Mat::NeedleDark,
+        Mat::Snow,
+        Mat::Cactus,
+        Mat::CactusRib,
+        Mat::Blossom,
+        Mat::DeadWood,
+        Mat::Char,
+        Mat::Grass,
+        Mat::GrassDry,
+        Mat::Petal,
+        Mat::SwampLeaf,
+        Mat::Moss,
+        Mat::LeafOlive,
+        Mat::Fern,
+        Mat::PalmBark,
+        Mat::PalmRing,
+        Mat::Frond,
+        Mat::FrondDark,
+        Mat::Coconut,
+        Mat::Kelp,
+        Mat::KelpBladder,
+        Mat::Seagrass,
+        Mat::CoralPink,
+        Mat::CoralOrange,
+        Mat::CoralPurple,
+        Mat::Crystal,
+        Mat::CrystalLight,
+        Mat::Glow,
+        Mat::GlowStem,
+    ];
+
+    #[test]
+    fn every_material_is_classified() {
+        for m in ALL_MATS {
+            assert!(part_of(m).is_some(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn placement_is_deterministic_and_finds_plants() {
+        let src = map_lookup();
+        let mut found = 0;
+        let mut species = BTreeSet::new();
+        for cx in 0..64 {
+            for cz in 0..64 {
+                let a = place_cell(&src, 7, [cx, cz], &flat);
+                assert_eq!(a, place_cell(&src, 7, [cx, cz], &flat));
+                if let Some(p) = a {
+                    found += 1;
+                    species.insert(p.species.name());
+                    assert!(p.variant < VARIANTS && p.turn < 4);
+                    assert_eq!(p.root[1], 100);
+                    assert_eq!([p.root[0].div_euclid(biome::CELL), p.root[2].div_euclid(biome::CELL)], [cx, cz]);
+                }
+            }
+        }
+        assert!(found > 0, "no plants in 64 x 64 cells");
+        assert!(species.len() > 1, "one species only: {species:?}");
+    }
+
+    #[test]
+    fn an_oak_has_a_trunk_at_its_root_and_a_crown_above_the_head() {
+        for variant in 0..VARIANTS {
+            let p = placed(Species::Oak, variant, 0);
+            let c = cells(&p, &grow(&p));
+            assert!(
+                c.iter().any(|(k, part)| *part == Part::Trunk && (k[0] - 100).abs() <= 2 && (k[2] - 100).abs() <= 2 && (100..=104).contains(&k[1])),
+                "variant {variant}: no trunk at the root"
+            );
+            assert!(c.iter().any(|(k, part)| *part == Part::Crown && k[1] >= 109), "variant {variant}: no crown above the head");
+            assert!(c.iter().all(|(k, part)| !(*part == Part::Trunk && k[1] >= 109)), "variant {variant}: trunk above the head");
+        }
+    }
+
+    /// Every species that grows a trunk (palm included), so the trunk tests cover them all.
+    const TREES: [Species; 10] = [
+        Species::Oak,
+        Species::Birch,
+        Species::AutumnMaple,
+        Species::Acacia,
+        Species::SwampTree,
+        Species::Pine,
+        Species::SnowPine,
+        Species::Cactus,
+        Species::Snag,
+        Species::Palm,
+    ];
+
+    /// Every tree, variant and turn has a trunk cell at its root: the cell just above the root's
+    /// block, or the next three up, within a block of the root across.
+    #[test]
+    fn every_tree_has_a_trunk_cell_at_its_root() {
+        for sp in TREES {
+            for variant in 0..VARIANTS {
+                for turn in 0..4u8 {
+                    let p = placed(sp, variant, turn);
+                    let c = cells(&p, &grow(&p));
+                    let at_root = c.iter().any(|(k, part)| {
+                        *part == Part::Trunk && (k[0] - 100).abs() <= 1 && (k[2] - 100).abs() <= 1 && (100..=103).contains(&k[1])
+                    });
+                    assert!(at_root, "{sp:?} variant {variant} turn {turn}: no trunk cell at the root");
+                }
+            }
+        }
+    }
+
+    /// A trunk cell holds wood: every `Trunk` cell is one a trunk voxel falls in, turned as
+    /// `cells` turns them.
+    #[test]
+    fn every_trunk_cell_holds_a_trunk_voxel() {
+        for sp in TREES {
+            for variant in 0..VARIANTS {
+                for turn in 0..4u8 {
+                    let p = placed(sp, variant, turn);
+                    let plant = grow(&p);
+                    let mut wood = BTreeSet::new();
+                    for (v, m) in &plant.voxels {
+                        if part_of(*m) != Some(Part::Trunk) {
+                            continue;
+                        }
+                        let (mut x, mut z) = (
+                            (4 + 2 * i64::from(v[0])).div_euclid(8),
+                            (4 + 2 * i64::from(v[2])).div_euclid(8),
+                        );
+                        for _ in 0..turn {
+                            (x, z) = (z, -x);
+                        }
+                        let y = (2 * i64::from(v[1]) + 1).div_euclid(8);
+                        wood.insert([i64::from(p.root[0]) + x, i64::from(p.root[1]) + y, i64::from(p.root[2]) + z]);
+                    }
+                    for (k, part) in cells(&p, &plant) {
+                        if part == Part::Trunk {
+                            let k = k.map(i64::from);
+                            assert!(wood.contains(&k), "{sp:?} variant {variant} turn {turn}: trunk cell {k:?} holds no wood");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crystals_are_trunk_and_glow_is_crown() {
+        assert_eq!(part_of(Mat::Crystal), Some(Part::Trunk));
+        assert_eq!(part_of(Mat::CrystalLight), Some(Part::Trunk));
+        assert_eq!(part_of(Mat::Glow), Some(Part::Crown));
+    }
+
+    #[test]
+    fn a_cactus_has_trunk_and_grass_is_only_cover() {
+        let cactus = placed(Species::Cactus, 0, 0);
+        assert!(cells(&cactus, &grow(&cactus)).values().any(|p| *p == Part::Trunk));
+        let grass = placed(Species::GrassTuft, 0, 0);
+        assert!(cells(&grass, &grow(&grass)).values().all(|p| *p == Part::Cover));
+    }
+
+    #[test]
+    fn a_quarter_turn_maps_each_cell_offset_to_its_turned_one() {
+        let p0 = placed(Species::Oak, 0, 0);
+        let plant = grow(&p0);
+        let c0 = cells(&p0, &plant);
+        for turn in 1u8..4 {
+            let p = Placed { turn, ..p0 };
+            let ct = cells(&p, &plant);
+            assert_eq!(c0.len(), ct.len(), "turn {turn}");
+            // (dx, dz) from the root's block turns to (dz, -dx), once per quarter turn
+            let mut want = c0.clone();
+            for _ in 0..turn {
+                want = want.iter().map(|(k, part)| ([100 + (k[2] - 100), k[1], 100 - (k[0] - 100)], *part)).collect();
+            }
+            assert_eq!(ct, want, "turn {turn}");
+        }
+        assert!(c0.values().any(|p| *p == Part::Trunk));
+    }
+
+    /// Block names by id for the fake columns below (0 is air).
+    const NAMES: [&str; 6] = ["air", "grass", "stone", "water", "sand", "gravel"];
+
+    fn name(b: u16) -> String {
+        NAMES[usize::from(b)].to_string()
+    }
+
+    fn wet(b: u16) -> bool {
+        b == 3
+    }
+
+    /// The root of column (0, 0) of `bounds` when it holds `blocks` (`(y, id)`), air elsewhere.
+    fn root_of(blocks: &[(i32, u16)], bounds: Bounds, biome: biome::BiomeId) -> Option<i32> {
+        let get = |c: Cell| blocks.iter().find(|(y, _)| *y == c[1]).map_or(0, |(_, b)| *b);
+        natural_root(&get, &wet, &name, bounds, 0, 0, biome)
+    }
+
+    #[test]
+    fn natural_root_is_the_block_above_the_top_solid_natural_block() {
+        let forest = biome::table().id("forest").unwrap();
+        let desert = biome::table().id("desert").unwrap();
+        let sea = biome::table().id("sea").unwrap();
+        let b = Bounds { lo: [0, 0, 0], hi: [1, 10, 1] };
+        // grass with air above: the root is the block above the grass
+        assert_eq!(root_of(&[(3, 1)], b, forest), Some(4));
+        // water over the grass is skipped, so the root is still above the grass
+        assert_eq!(root_of(&[(3, 1), (5, 3)], b, forest), Some(4));
+        // stone is not a forest's ground; sand is a desert's
+        assert_eq!(root_of(&[(3, 2)], b, forest), None);
+        assert_eq!(root_of(&[(3, 4)], b, desert), Some(4));
+        assert_eq!(root_of(&[(3, 4)], b, forest), None);
+        // the sea takes sand and gravel under its water, and nothing else
+        assert_eq!(root_of(&[(2, 4), (4, 3)], b, sea), Some(3));
+        assert_eq!(root_of(&[(2, 5)], b, sea), Some(3));
+        assert_eq!(root_of(&[(2, 5)], b, forest), None);
+        assert_eq!(root_of(&[(2, 2)], b, sea), None);
+        // only water, or nothing at all: no root
+        assert_eq!(root_of(&[(3, 3)], b, forest), None);
+        assert_eq!(root_of(&[], b, forest), None);
+        // the scan stops at the bounds' bottom: ground at `lo` itself is not looked at
+        assert_eq!(root_of(&[(0, 1)], b, forest), None);
+        // ...and the column's top is the bounds' top, exclusive
+        let tall = Bounds { lo: [0, 0, 0], hi: [1, 3, 1] };
+        assert_eq!(root_of(&[(2, 1)], tall, forest), Some(3));
+        assert_eq!(root_of(&[(3, 1)], tall, forest), None);
+    }
+
+    #[test]
+    fn extreme_coordinates_are_skipped_not_overflowed() {
+        let src = map_lookup();
+        for cell in [[i32::MAX, i32::MAX], [i32::MIN, i32::MIN], [i32::MAX / 32, i32::MAX / 32], [i32::MIN / 32, 0]] {
+            let _ = place_cell(&src, 7, cell, &flat);
+        }
+        assert!(place_cell(&src, 7, [i32::MAX, 0], &flat).is_none());
+        let lowest = |_: i32, _: i32, _: biome::BiomeId| Some(i32::MIN);
+        let highest = |_: i32, _: i32, _: biome::BiomeId| Some(i32::MAX);
+        let _ = place_cell(&src, 7, [0, 0], &lowest);
+        let _ = place_cell(&src, 7, [0, 0], &highest);
+        let p = Placed { cell: [0, 0], species: Species::Oak, root: [i32::MAX, i32::MIN, i32::MAX], variant: 0, turn: 3 };
+        let _ = cells(&p, &grow(&p));
+    }
+
+    #[test]
+    fn a_painted_world_seeds_by_its_name_and_an_empty_one_grows_nothing() {
+        let forest = biome::table().id("forest").unwrap();
+        let painted = biome::Lookup { source: None, paint: vec![([0, 0], [1, 1], forest)] };
+        let fold = "yard".bytes().fold(0xC0FF_EE00u64, |h, b| h.rotate_left(5) ^ u64::from(b));
+        assert_eq!(placement_seed(&painted, "yard"), Some(fold));
+        assert_eq!(placement_seed(&biome::Lookup::default(), "yard"), None);
+        assert_eq!(placement_seed(&map_lookup(), "yard"), Some(7));
+        // one biome for a whole hand-built world, not painted: no plants
+        let one = biome::Lookup { source: Some(biome::Source::One(forest)), paint: Vec::new() };
+        assert_eq!(placement_seed(&one, "yard"), None);
+    }
+}

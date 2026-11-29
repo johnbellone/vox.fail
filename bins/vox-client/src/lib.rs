@@ -105,6 +105,7 @@ pub fn app(start: Start, assets: String) -> App {
     let start_edit = start.edit;
     let level = if cfg!(target_arch = "wasm32") { Level::Medium } else { Level::High };
     // screenshots at a set size (`VOX_SCREENSHOT_SIZE=960x540`), so pictures stay comparable
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut window = bevy::window::WindowResolution::default();
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((w, h)) = std::env::var("VOX_SCREENSHOT_SIZE").ok().and_then(|s| {
@@ -145,7 +146,7 @@ pub fn app(start: Start, assets: String) -> App {
         MaterialPlugin::<outdoors::RainMaterial>::default(),
         MaterialPlugin::<portals::PortalMaterial>::default(),
     ))
-    .add_plugins((vox_world::far_march::FarMarchPlugin, FrameTimeDiagnosticsPlugin::default(), vox_world::input::InputPlugin, vox_world::voice::plugin::VoicePlugin, vox_world::hud::HudPlugin, vox_world::wheel::WheelPlugin, vox_world::menu::MenuPlugin, vox_world::props::PropPlugin, vox_world::fluid::FluidPlugin, vox_world::biomes::BiomePlugin, vox_world::plants::PlantsPlugin, vox_world::ambience::AmbiencePlugin))
+    .add_plugins((vox_world::far_march::FarMarchPlugin, FrameTimeDiagnosticsPlugin::default(), vox_world::input::InputPlugin, vox_world::voice::plugin::VoicePlugin, vox_world::hud::HudPlugin, vox_world::wheel::WheelPlugin, vox_world::menu::MenuPlugin, vox_world::props::PropPlugin, vox_world::fluid::FluidPlugin, vox_world::biomes::BiomePlugin, vox_world::plants::PlantsPlugin, vox_world::fire_draw::FirePlugin, vox_world::icicles::IciclesPlugin, vox_world::ambience::AmbiencePlugin))
     .insert_resource(ClearColor(Color::srgb(0.93, 0.94, 0.96)))
     .insert_resource({
         let profile = start.detail.as_deref().and_then(vox_world::detail::Profile::parse).unwrap_or_else(vox_world::detail::Profile::native);
@@ -324,8 +325,12 @@ fn update_fps(diagnostics: Res<DiagnosticsStore>, mut q: Query<&mut Text, With<F
 }
 
 fn setup(mut commands: Commands, render: Res<WorldRender>) {
+    // The far-march pass samples the depth the meshes wrote (`far_march.rs`), so the depth texture
+    // needs TEXTURE_BINDING as well as the render attachment.
+    let depth_usages = bevy::render::render_resource::TextureUsages::RENDER_ATTACHMENT
+        | bevy::render::render_resource::TextureUsages::TEXTURE_BINDING;
     let mut cam = commands.spawn((
-        Camera3d::default(),
+        Camera3d { depth_texture_usages: depth_usages.into(), ..default() },
         WorldCamera,
         Tonemapping::TonyMcMapface,
         Transform::from_xyz(0.0, 6.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),

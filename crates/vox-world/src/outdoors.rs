@@ -32,6 +32,7 @@ use std::f32::consts::TAU;
 
 use bevy::{
     asset::RenderAssetUsages,
+    ecs::system::SystemParam,
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     light::{CascadeShadowConfigBuilder, FogVolume, NotShadowCaster, NotShadowReceiver, VolumetricFog, VolumetricLight},
     pbr::{DistanceFog, FogFalloff},
@@ -43,6 +44,7 @@ use bevy::{
 };
 
 use crate::{FillLight, KeyLight, RimLight, WorldRender as Studio};
+use crate::detail::Detail;
 use crate::client::{LightKind, WorldClient};
 use crate::props::{PropCache, light_spots};
 use crate::entities::WorldEntities;
@@ -909,6 +911,24 @@ pub fn sky_uniform(look: &SkyLook, clouds: f32, wind: Vec4) -> SkyUniform {
     }
 }
 
+/// The haze's visibility in metres, held to where the far field ends. With far tiles drawn the
+/// last ring reaches `view_m * 2^lod_rings`, so the haze must not stop short of it; with them
+/// off, the haze stops at 1.5 times full detail. A cap only ever makes the haze thicker.
+pub fn fog_visibility(vis: f32, view_m: f32, lod_rings: u8, far: bool) -> f32 {
+    let reach = if far { view_m * 2f32.powi(i32::from(lod_rings.min(8))) } else { view_m * 1.5 };
+    vis.min(reach)
+}
+
+/// The optional world resources [`update`] reads. Grouped here because a system takes at most
+/// sixteen parameters.
+#[derive(SystemParam)]
+pub struct FrameExtras<'w> {
+    prop_cache: Option<Res<'w, PropCache>>,
+    entities: Option<Res<'w, WorldEntities>>,
+    /// the app's own Detail; the avatar app has none, so the haze is not capped there
+    detail: Option<Res<'w, Detail>>,
+}
+
 /// Every frame in a world: the clock, the key light, the sky dome, the environment map, the
 /// haze, and the lamps and fires.
 #[allow(clippy::too_many_arguments)]
@@ -925,8 +945,7 @@ pub fn update(
     cams: Query<(Entity, &Transform), (With<crate::WorldCamera>, Without<DirectionalLight>, Without<SkyDome>, Without<PoolLight>)>,
     mut domes: Query<&mut Transform, (With<SkyDome>, Without<DirectionalLight>, Without<PoolLight>)>,
     mut pool: Query<(&mut PointLight, &mut Transform, &mut Visibility), (With<PoolLight>, Without<DirectionalLight>, Without<SkyDome>)>,
-    prop_cache: Option<Res<PropCache>>,
-    entities: Option<Res<WorldEntities>>,
+    extras: FrameExtras,
     biome: Option<Res<crate::biomes::BiomeHere>>,
     mut commands: Commands,
 ) {
@@ -1099,6 +1118,10 @@ pub fn update(
     };
     let air_vis = w.air().map_or(f32::INFINITY, |a| a.visibility);
     let mut vis = if volumetric { look.visibility.max(220.0) } else { look.visibility.min(air_vis.max(25.0)) };
+    // the app's own Detail (the avatar app has none: no cap there)
+    if let Some(d) = extras.detail.as_deref() {
+        vis = fog_visibility(vis, d.view_m, d.lod_rings, d.far);
+    }
     // under water: a short blue-green haze, lit from above, instead of the sky's
     let eye = (cam_t.translation / w.block_size()).floor();
     let under = {
@@ -1140,7 +1163,7 @@ pub fn update(
             let (rgb, drive) = if fire { (FIRE_RGB, Drive::Fire) } else { (LAMP_RGB, Drive::Lamp) };
             near.push((centre.distance_squared(me), placed, Color::srgb(rgb[0], rgb[1], rgb[2]), drive));
         }
-        if let (Some(cache), Some(entities)) = (&prop_cache, &entities) {
+        if let (Some(cache), Some(entities)) = (&extras.prop_cache, &extras.entities) {
             for spot in light_spots(cache, entities, lamps_lit) {
                 let at = spot.at / size;
                 let [r, g, b] = spot.rgb;
@@ -1467,17 +1490,20 @@ pub fn relief_to_blocks(
         }
         None => Vec4::ZERO,
     };
+    // snow cover on the ground where you are: the exposed tops of blocks go white under it
+    let snow = w.air().map_or(0.0, |a| if a.snow.is_finite() { a.snow.clamp(0.0, 1.0) } else { 0.0 });
     // small changes wait, so the material isn't sent again every frame as puddles creep
     let stale = mats.get(&blocks.world_solid).is_some_and(|m| {
         let e = &m.extension;
         // (the rain rate only sets how busy the rings are: a coarser step will do)
         let d = (e.water - water).abs();
-        e.relief.x != dip || e.relief_at != at || d.x.max(d.y) > 0.01 || d.w > 0.25 || e.water.z != water.z
+        e.relief.x != dip || e.relief_at != at || d.x.max(d.y) > 0.01 || d.w > 0.25 || e.water.z != water.z || (e.snow - snow).abs() > 0.01
     });
     if stale && let Some(mut m) = mats.get_mut(&blocks.world_solid) {
         m.extension.relief.x = dip;
         m.extension.relief_at = at;
         m.extension.water = water;
+        m.extension.snow = snow;
     }
 }
 
@@ -1591,6 +1617,22 @@ mod tests {
         assert_eq!(water_look(Some(&silly)), WaterLook { tint: [1.0, 0.0, 0.5], swell: 3.0, opacity: 0.0 });
         let short = json!({"colour": [0.1, 0.2], "swell": "high"});
         assert_eq!(water_look(Some(&short)), WaterLook::default());
+    }
+
+    #[test]
+    fn fog_stops_where_the_far_field_ends() {
+        // desktop: 128 m full detail, 3 rings: the last ring reaches 1024 m
+        assert_eq!(fog_visibility(450.0, 128.0, 3, true), 450.0, "the Void's haze is shorter, so it stays");
+        assert_eq!(fog_visibility(5000.0, 128.0, 3, true), 1024.0);
+        // browser: 64 m, 3 rings: 512 m
+        assert_eq!(fog_visibility(5000.0, 64.0, 3, true), 512.0);
+        // phone: 32 m, 2 rings: 128 m
+        assert_eq!(fog_visibility(450.0, 32.0, 2, true), 128.0);
+        // far field off: 1.5 times full detail
+        assert_eq!(fog_visibility(5000.0, 128.0, 3, false), 192.0);
+        assert_eq!(fog_visibility(100.0, 128.0, 3, false), 100.0);
+        // a ring count past the shader's cap of 8 does not overflow
+        assert_eq!(fog_visibility(f32::INFINITY, 16.0, 200, true), 16.0 * 256.0);
     }
 
     #[test]

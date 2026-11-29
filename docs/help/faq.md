@@ -31,6 +31,23 @@ The hints draw the button you press. On a controller, they show the button as it
 the controller in your hands. On a keyboard, they show the key. They change as soon as you
 switch device or rebind a control.
 
+## Why did my wooden house burn?
+
+A `fire` block placed against wood lights it, and fire spreads through leaves, logs, planks and tree
+roots that the one who lit it may build on, faster in warm, dry, windy weather. Rain puts it out
+where the rain can reach. Fire does not spread into a plot that the one who lit it may not build
+on. Claim a plot to protect a build (see [Building](building.md)); a build outside a plot can burn.
+
+## Why can't I walk through a tree?
+
+Trunks are solid. The crown above them is not: you can walk under it, but it slows you to under
+half speed, and ground cover slows you a little.
+
+## Why do players push me when we touch?
+
+Players push apart softly when their bodies overlap. It is a gentle nudge, not a wall, so nobody
+is stuck.
+
 ## Can I use a virtual webcam on Linux?
 
 No. The `W` virtual camera is Windows-only. On Linux, use OBS window capture, or OBS's own

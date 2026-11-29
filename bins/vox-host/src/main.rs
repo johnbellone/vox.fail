@@ -68,6 +68,7 @@ async fn main() {
         let mut cfg = vox_server::Config::new(data_dir.join(format!("{id}.db")), palette.clone());
         cfg.block_size = vox_core::block_size(&blocks).unwrap_or_else(|e| panic!("{e}"));
         cfg.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
+        cfg.blocks_json = Some(blocks.clone());
         cfg.name = id.clone();
         cfg.seed = std::fs::read_to_string(&seed).ok();
         if cfg.seed.is_none() {
@@ -89,6 +90,7 @@ async fn main() {
         let mut base = vox_server::Config::new(":memory:", palette.clone());
         base.block_size = vox_core::block_size(&blocks).unwrap_or_else(|e| panic!("{e}"));
         base.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
+        base.blocks_json = Some(blocks.clone());
         vox_server::flags::apply(&mut base, &args).unwrap_or_else(|e| panic!("{e}"));
         vox_server::flags::listening(&mut base, &listen, true);
         let minutes = |k: &str, d: f64| arg(k).map_or(d, |v| v.parse().ok().filter(|m: &f64| m.is_finite() && *m >= 1.0).unwrap_or_else(|| panic!("{k} takes minutes, at least 1")));
@@ -114,6 +116,7 @@ async fn main() {
             let mut base = vox_server::Config::new(data_dir.join(format!("atlas-{name}.db")), palette.clone());
             base.block_size = vox_core::block_size(&blocks).unwrap_or_else(|e| panic!("{e}"));
             base.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
+            base.blocks_json = Some(blocks.clone());
             vox_server::flags::apply(&mut base, &args).unwrap_or_else(|e| panic!("{e}"));
             vox_server::flags::listening(&mut base, &listen, true);
             let snapshots = base.snapshots.is_some();

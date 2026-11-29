@@ -4,11 +4,15 @@
 #[allow(unused_imports)]
 use super::*;
 use crate::entities::{self, Entities};
+use crate::flora;
 use crate::neighbours;
 use crate::props;
+use crate::sim;
+use crate::snow;
 use vox_core::edit::{self, Ctx, EYES, PlotArea, REACH, Role};
 use vox_core::entity::{Axis, Component, Dest, EntityWhy, Portal, Prop, Settings, Spawn, prop_cell};
 use vox_core::portal::Door;
+use vox_core::state::{ChunkStates, Kind, StateChange};
 use vox_core::travel::{DoorState, Frame, Motion};
 
 /// How often doorways are checked for the players near them.
@@ -38,6 +42,26 @@ const BUILD_PER_TICK: usize = 4_096;
 const BULK_CHUNK: usize = 256;
 /// How often the world works out its neighbours again (portals and settings change).
 const PLAN_EVERY: Duration = Duration::from_secs(2);
+/// Most state changes sent in one tick, world-wide (`broadcast_states`). The rest wait for the
+/// next tick, in cell order, so a fire that changes many cells at once spreads over a few ticks
+/// instead of one big message. Under the wire's cap (`wire::MAX_STATE_CHANGES`), so a tick is
+/// one `State` per player.
+const STATE_PER_TICK: usize = 2048;
+/// Most `Applied` entries in one `Edits` message from fire. A tick's fire edits in chunks that are
+/// not sent whole go out in several messages, in order.
+const FIRE_EDITS_PER_MESSAGE: usize = 2048;
+/// Most sim ticks one `sim_step` runs: a stall catches up over this many, and the rest is not owed.
+const SIM_CATCH_UP: u32 = 4;
+
+/// The sim ticks due after `behind`, the wall clock since the sim's clock was last brought up to
+/// date: whole ticks, at most [`SIM_CATCH_UP`]. Returns the count and the time they account for,
+/// so the caller moves the clock by that much and no more.
+fn sim_ticks_due(behind: Duration) -> (u32, Duration) {
+    let tick = Duration::from_millis(sim::TICK_MS);
+    let whole = u32::try_from(behind.as_millis() / tick.as_millis()).unwrap_or(u32::MAX);
+    let due = whole.min(SIM_CATCH_UP);
+    (due, tick * due)
+}
 
 impl WorldState {
     pub(super) fn open(mut cfg: Config) -> Result<WorldState, String> {
@@ -48,6 +72,7 @@ impl WorldState {
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS chunks(x INTEGER, y INTEGER, z INTEGER, version INTEGER NOT NULL,
                  data BLOB NOT NULL, PRIMARY KEY(x, y, z));
+             CREATE TABLE IF NOT EXISTS chunk_state(x INTEGER, y INTEGER, z INTEGER, data BLOB NOT NULL, PRIMARY KEY(x, y, z));
              CREATE TABLE IF NOT EXISTS edits(seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, player TEXT NOT NULL,
                  account INTEGER, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL, old INTEGER NOT NULL, new INTEGER NOT NULL);",
         )
@@ -84,6 +109,7 @@ impl WorldState {
             cfg.palette = names;
         }
         let seq: u64 = meta("seq").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let sim_tick: u64 = meta("sim_tick").and_then(|s| s.parse().ok()).unwrap_or(0);
         let settings = match meta("settings") {
             Some(s) if !fresh => s,
             _ => match &cfg.tile {
@@ -111,6 +137,27 @@ impl WorldState {
             for row in rows {
                 let (k, version, data) = row.map_err(e)?;
                 world.put_chunk(k, Chunk::decode(&data, version)?);
+            }
+        }
+        // states after the chunks: a chunk put clears its states. A row that doesn't read is
+        // logged and left out (it stays in the table), and the open goes on.
+        {
+            let mut q = db.prepare("SELECT x, y, z, data FROM chunk_state").map_err(e)?;
+            let rows = q
+                .query_map([], |r| Ok((ChunkKey([r.get(0)?, r.get(1)?, r.get(2)?]), r.get::<_, Vec<u8>>(3)?)))
+                .map_err(e)?;
+            for row in rows {
+                let (k, data) = row.map_err(e)?;
+                // states sit on blocks: a row for a chunk with no blocks has nothing to sit on
+                // (its row stays; a later change to that chunk rewrites it)
+                if world.chunk(k).is_none() {
+                    eprintln!("{}: chunk {:?} has states but no blocks: left out", cfg.name, k.0);
+                    continue;
+                }
+                match ChunkStates::decode(&data) {
+                    Ok(s) => world.put_states(k, s),
+                    Err(err) => eprintln!("{}: chunk {:?} has a bad state blob ({err}): left out", cfg.name, k.0),
+                }
             }
         }
         let spawn = match world.ground(0, 0, cfg.bounds.hi[1] - 1) {
@@ -146,6 +193,41 @@ impl WorldState {
         };
         let weather = weather_from(climate, &set, name_seed(&cfg.name));
         let build_palette = vox_graph::entity::build_palette(&cfg.palette);
+        let rules = sim::Rules::from_palette(&cfg.palette, cfg.blocks_json.as_deref());
+        let sim_seed = name_seed(&cfg.name);
+        // a fire that was burning when the world closed goes on: its states are woken here (the
+        // end ticks are compared with the saved sim tick, so they still read right). A woken fire
+        // has no igniter (the account that lit it is not kept), so `may_burn` keeps it out of every
+        // plot's cells: the conservative choice. With fire off nothing burns: the saved fires are
+        // put out here, and the chunks are saved with the next flush.
+        let mut burning = Vec::new();
+        for k in world.state_chunks() {
+            let Some(states) = world.states(k) else { continue };
+            for (idx, kind, value) in states.iter() {
+                if kind == Kind::Burning && value != 0 {
+                    burning.push(cell_at(k, idx));
+                }
+            }
+        }
+        let mut flora = flora::Flora::new();
+        build_flora(&mut flora, &ents, &cfg.name);
+        let mut fire = sim::Fire::new();
+        let mut state_dirty = HashSet::new();
+        {
+            // (a block scope: the closure borrows `rules`, which moves into the state below)
+            let skips = rules.root_skips();
+            for cell in burning {
+                // a block that burns wakes as a block; a Burning state on a plant's anchor (the ground
+                // under its root, which has no burn rule) wakes as a plant. Anything else is stale.
+                if cfg.fire && rules.burn(world.get(cell)).is_some() {
+                    fire.wake(cell, None);
+                } else if cfg.fire && flora.plant_at_anchor(cell, &world, &cfg.palette, &skips).is_some() {
+                    fire.wake_plant(cell, None);
+                } else if world.set_state(cell, Kind::Burning, 0).is_ok() {
+                    state_dirty.insert(ChunkKey::of(cell));
+                }
+            }
+        }
         let mut s = WorldState {
             cfg,
             db,
@@ -159,6 +241,9 @@ impl WorldState {
             encoded: std::cell::RefCell::new(HashMap::new()),
             streamed_at: Instant::now(),
             dirty,
+            state_dirty,
+            pending_states: BTreeSet::new(),
+            clear_state_table: false,
             log: Vec::new(),
             spawn,
             settings,
@@ -196,11 +281,22 @@ impl WorldState {
             last_build: None,
             plan: None,
             plan_at: Instant::now(),
+            fire,
+            rules,
+            flora,
+            sim_tick,
+            sim_at: Instant::now(),
+            sim_seed,
+            sim_expose: HashMap::new(),
+            sim_env_override: None,
+            sim_logged_at: 0,
+            snow: snow::SnowSweep::new(),
+            snow_logged_at: 0,
         };
         // the entities are the source of truth: where the stored settings differ from them, the
         // world takes the entities' (a change made while it was closed)
         s.refresh_from_entities();
-        if fresh || s.settings_unsaved {
+        if fresh || s.settings_unsaved || !s.state_dirty.is_empty() {
             s.flush()?;
         }
         if let Some(dir) = s.cfg.snapshots.clone() {
@@ -241,6 +337,8 @@ impl WorldState {
                         self.save();
                     }
                     self.build_step();
+                    self.sim_step();
+                    self.broadcast_states();
                     self.stream_step();
                     if self.doors_at.elapsed() >= DOOR_CHECK {
                         self.doors_at = Instant::now();
@@ -332,14 +430,20 @@ impl WorldState {
         }
     }
 
-    /// Write changed chunks and the edit log in one transaction.
+    /// Write changed chunks, their states, the edit log and the meta rows in one transaction.
     pub(super) fn flush(&mut self) -> Result<(), String> {
         self.last_flush = Instant::now();
-        if self.dirty.is_empty() && self.log.is_empty() && !self.entities.changed() && !self.settings_unsaved && self.seq > 0 {
+        // a burning fire keeps the sim tick moving, so it is written too (the tick is in the meta rows)
+        if self.dirty.is_empty() && self.state_dirty.is_empty() && self.log.is_empty() && !self.entities.changed() && !self.settings_unsaved && !self.clear_state_table && self.fire.is_empty() && self.seq > 0 {
             return Ok(());
         }
         let e = |e: rusqlite::Error| e.to_string();
         let t = self.db.transaction().map_err(e)?;
+        // a restore empties the table first, in this transaction; the rows below (for the chunks
+        // that still hold states) are written after it
+        if self.clear_state_table {
+            t.execute("DELETE FROM chunk_state", []).map_err(e)?;
+        }
         for &k in self.dirty.iter() {
             match self.world.chunk(k) {
                 Some(c) if !c.is_empty() => {
@@ -355,6 +459,24 @@ impl WorldState {
                 }
             }
         }
+        // a chunk whose blocks changed is looked at too: a block change clears its states, so its
+        // row may have to go. A chunk with no states has no row.
+        let state_keys: HashSet<ChunkKey> = self.dirty.union(&self.state_dirty).copied().collect();
+        for &k in state_keys.iter() {
+            match self.world.states(k).filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    t.execute(
+                        "INSERT OR REPLACE INTO chunk_state(x, y, z, data) VALUES (?1, ?2, ?3, ?4)",
+                        params![k.0[0], k.0[1], k.0[2], s.encode()],
+                    )
+                    .map_err(e)?;
+                }
+                None => {
+                    t.execute("DELETE FROM chunk_state WHERE x = ?1 AND y = ?2 AND z = ?3", params![k.0[0], k.0[1], k.0[2]])
+                        .map_err(e)?;
+                }
+            }
+        }
         for (seq, at, player, account, c, old, new) in self.log.iter() {
             let (seq, at) = (*seq, *at);
             t.execute(
@@ -366,11 +488,14 @@ impl WorldState {
         let palette = serde_json::to_string(&self.cfg.palette).map_err(|e| e.to_string())?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('palette', ?1)", [palette]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('seq', ?1)", [self.seq.to_string()]).map_err(e)?;
+        t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sim_tick', ?1)", [self.sim_tick.to_string()]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('settings', ?1)", [self.settings.clone()]).map_err(e)?;
         self.entities.write(&t)?;
         t.commit().map_err(e)?;
         // forget what was written only now: a failed write keeps it for the next flush
         self.dirty.clear();
+        self.state_dirty.clear();
+        self.clear_state_table = false;
         self.log.clear();
         self.entities.written();
         self.settings_unsaved = false;
@@ -475,6 +600,9 @@ impl WorldState {
     /// restarts the weather, a floor change moves the ground, and nothing else touches the
     /// running simulation.
     pub(super) fn refresh_from_entities(&mut self) {
+        // the plants follow the settings and the paints; snapshot restore comes here too, after the
+        // blocks it replaced, which clears the plant cache with them
+        build_flora(&mut self.flora, &self.entities, &self.cfg.name);
         let objective = objective_of(&self.entities);
         if objective != self.objective {
             // a new place to reach is reached afresh
@@ -541,6 +669,9 @@ impl WorldState {
             Some(i) => {
                 let mut s: serde_json::Value = serde_json::from_str(&self.settings_now()).unwrap_or_else(|_| serde_json::json!({}));
                 s["view_radius"] = serde_json::json!(i.radius());
+                // the world's rings, not the view's: a client's rings can change later (its far
+                // field is switched on), and what it was granted must still cover them
+                s["view_rings"] = serde_json::json!(self.limits().rings.min(vox_core::wire::MAX_VIEW_RINGS));
                 s.to_string()
             }
             None => self.settings_now(),
@@ -567,7 +698,9 @@ impl WorldState {
         };
         for k in keys {
             if let Some(m) = self.chunk_message(k) {
-                ok &= Self::send_to(tx, &m);
+                // a chunk's states come right after it (protocol 13)
+                let states = self.chunk_state_message(k);
+                ok &= Self::send_chunk(tx, &m, states.as_ref());
             }
         }
         for batch in entities::batches(self.entities.all_from(from)) {
@@ -930,6 +1063,18 @@ impl WorldState {
         Some(ToClient::Chunk { key, version: c.version, data })
     }
 
+    /// A chunk's states as a message, sent right after its `Chunk` when it has any (protocol 13).
+    /// Not cached: a chunk has few states, and they change far less often than its blocks.
+    fn chunk_state_message(&self, key: ChunkKey) -> Option<ToClient> {
+        let s = self.world.states(key).filter(|s| !s.is_empty())?;
+        Some(ToClient::ChunkState { key, data: s.encode() })
+    }
+
+    /// A chunk to one player, then its states if it has any. False if the player is gone.
+    fn send_chunk(tx: &mpsc::Sender<Message>, m: &ToClient, states: Option<&ToClient>) -> bool {
+        Self::send_to(tx, m) && states.is_none_or(|s| Self::send_to(tx, s))
+    }
+
     /// Edits to everyone who sees them: everything to those who don't stream by view, and to
     /// those who do, the edits in chunks within their view (not in one still queued, which will
     /// carry them).
@@ -963,9 +1108,329 @@ impl WorldState {
         }
     }
 
+    /// Set a cell's state (fire's burning, char, snow, a plant's char) and queue the change for
+    /// the players who see its chunk. False, with nothing changed, when the value is already that,
+    /// when the cell is air, or when the chunk is full (see `ChunkStates::set`).
+    ///
+    /// Rule: states exist only on non-air blocks. A plant's char and its snow sit on the ground
+    /// block under the plant's root, never on the air above it (docs/design/block-state.md §2).
+    pub(super) fn set_cell_state(&mut self, c: vox_core::world::Cell, kind: Kind, value: u16) -> bool {
+        if self.world.get(c) == 0 || self.world.state(c, kind) == value {
+            return false;
+        }
+        if self.world.set_state(c, kind, value).is_err() {
+            return false;
+        }
+        self.state_dirty.insert(ChunkKey::of(c));
+        // a key queued twice stays one key: the tick sends the value the state has then
+        self.pending_states.insert((c, kind as u8));
+        true
+    }
+
+    /// The fire's tick, run by the world thread on every `Tick` before the states go out. Each
+    /// `sim::TICK_MS` of wall clock is one sim tick, at most four in a row, so a stall catches up
+    /// over a few ticks rather than in one burst. Fire runs only while something burns, and snow
+    /// (`snow_one`) runs on every tick of a world with weather. With both off nothing runs.
+    ///
+    /// Determinism: the rules are integers over the tick, the cell and the seed. The weather is
+    /// floats, sampled once per chunk per tick and quantised by `Env::from_air`, so the guarantee
+    /// is that the rules give the same changes for the same Env sequence (`sim::tests`), and two
+    /// servers agree while they see the same weather.
+    pub(super) fn sim_step(&mut self) {
+        if !self.cfg.fire && !self.cfg.snow {
+            return;
+        }
+        let tick = Duration::from_millis(sim::TICK_MS);
+        let (due, paid) = sim_ticks_due(self.sim_at.elapsed());
+        self.sim_at += paid;
+        // still behind after the catch-up: those ticks are not owed, so the clock starts over
+        if self.sim_at.elapsed() >= tick {
+            self.sim_at = Instant::now();
+        }
+        self.sim_run(due);
+    }
+
+    /// `ticks` sim ticks, without the clock: `sim_step` calls this, and the tests drive it.
+    fn sim_run(&mut self, ticks: u32) {
+        for _ in 0..ticks {
+            self.sim_tick += 1;
+            let tick = self.sim_tick;
+            if !self.fire.is_empty() {
+                self.sim_one(tick);
+            }
+            if self.cfg.snow {
+                self.snow_one(tick);
+            }
+        }
+    }
+
+    /// One tick of fire: `Fire::step` decides every change from the world as it is at the start
+    /// of the tick, then the changes are applied in the order it returns. Block changes are
+    /// ordinary edits made by the fire (logged as "fire", sent as `FIRE_PLAYER`) at the end of
+    /// the tick: as `Edits`, or a chunk whole when it changed by more than `BULK_CHUNK`.
+    fn sim_one(&mut self, tick: u64) {
+        self.sim_expose.clear();
+        let changes = {
+            let world = &self.world;
+            let weather = self.weather.as_ref();
+            let (over, block_size) = (self.sim_env_override, self.cfg.block_size);
+            let mut env = |k: ChunkKey| env_at(weather, over, k, block_size);
+            let expose = &mut self.sim_expose;
+            let mut exposed = |c: [i32; 3]| sim::exposed_in(world, c, expose);
+            let plots = &self.plots;
+            let may = |c: [i32; 3], account: Option<u64>| may_burn(plots, c, account);
+            // the two plant closures share the flora cache, so the cell is borrowed for both. A
+            // tick's answer for a cell is kept for the rest of the tick: the world does not change
+            // while the tick decides (its changes are applied after).
+            let flora = std::cell::RefCell::new(&mut self.flora);
+            let palette = &self.cfg.palette;
+            let skips = self.rules.root_skips();
+            type Near = Vec<([i32; 3], Option<sim::Burn>)>;
+            let mut near_memo: HashMap<[i32; 3], Near> = HashMap::new();
+            let mut plants_near = |c: [i32; 3]| -> Near {
+                if let Some(v) = near_memo.get(&c) {
+                    return v.clone();
+                }
+                let anchors = flora.borrow_mut().plants_touching(c, world, palette, &skips);
+                let v: Near = anchors
+                    .into_iter()
+                    .map(|a| {
+                        let burn = flora.borrow_mut().plant_at_anchor(a, world, palette, &skips).and_then(|p| sim::plant_burn(p.species));
+                        (a, burn)
+                    })
+                    .collect();
+                near_memo.insert(c, v.clone());
+                v
+            };
+            let mut plant_cells = |a: [i32; 3]| -> Option<(sim::Burn, std::sync::Arc<[[i32; 3]]>)> {
+                let mut f = flora.borrow_mut();
+                let p = f.plant_at_anchor(a, world, palette, &skips)?;
+                Some((sim::plant_burn(p.species)?, p.cells.clone()))
+            };
+            self.fire.step(world, &self.rules, tick, self.sim_seed, self.cfg.fire_cap, &mut env, &mut exposed, &may, &mut plants_near, &mut plant_cells)
+        };
+        let mut applied = Vec::new();
+        let mut burnt = Vec::new();
+        let mut refused = 0usize;
+        // block changes per chunk: a chunk changed by more than BULK_CHUNK goes out whole, below
+        let mut per_chunk: HashMap<ChunkKey, usize> = HashMap::new();
+        for change in changes {
+            match change {
+                sim::Change::Burning { cell, value } => {
+                    // refused (a full chunk): the fire is not kept either, so it is not burning
+                    if !self.kindle(cell, value) {
+                        self.fire.forget(cell);
+                        refused += 1;
+                    }
+                }
+                sim::Change::Char { cell, value } => {
+                    if !self.set_cell_state(cell, Kind::Char, u16::from(value)) {
+                        refused += 1;
+                    }
+                }
+                sim::Change::PlantChar { cell, value } => {
+                    if !self.set_cell_state(cell, Kind::PlantChar, u16::from(value)) {
+                        refused += 1;
+                    }
+                }
+                sim::Change::Clear { cell } => {
+                    self.set_cell_state(cell, Kind::Burning, 0);
+                }
+                sim::Change::Block { cell, block } => {
+                    let key = ChunkKey::of(cell);
+                    let Ok(old) = self.world.edit(cell, block) else {
+                        refused += 1;
+                        continue;
+                    };
+                    self.flora.invalidate_column(cell[0], cell[2]);
+                    self.seq += 1;
+                    self.log.push((self.seq, now_unix(), "fire".into(), None, cell, old, block));
+                    self.dirty.insert(key);
+                    let now_secs = self.started.elapsed().as_secs_f64();
+                    self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
+                    self.snap_changed.insert(vox_format::zone_of(key));
+                    *per_chunk.entry(key).or_default() += 1;
+                    if old != 0 {
+                        burnt.push(cell);
+                    }
+                    applied.push(Applied { seq: self.seq, player: wire::FIRE_PLAYER, id: 0, cell, block });
+                }
+            }
+        }
+        // at most every 120 ticks (a minute): a full chunk would otherwise log every tick
+        if refused > 0 && tick.saturating_sub(self.sim_logged_at) >= 120 {
+            self.sim_logged_at = tick;
+            eprintln!("{}: fire: {refused} change(s) refused at tick {tick} (a full chunk, or a block that would not change)", self.cfg.name);
+        }
+        // as a build does (`build_step`): a chunk changed by more than BULK_CHUNK goes out whole,
+        // with its states; the rest go out as Edits, in order
+        let bulk: HashSet<ChunkKey> = per_chunk.iter().filter(|(_, n)| **n > BULK_CHUNK).map(|(k, _)| *k).collect();
+        let applied: Vec<Applied> = applied.into_iter().filter(|a| !bulk.contains(&ChunkKey::of(a.cell))).collect();
+        for part in applied.chunks(FIRE_EDITS_PER_MESSAGE) {
+            self.broadcast_edits(part.to_vec());
+        }
+        let mut whole: Vec<ChunkKey> = bulk.into_iter().collect();
+        whole.sort();
+        for key in whole {
+            self.broadcast_chunk(key);
+        }
+        // what fire burnt away may have been holding a prop up, as a player's edit may
+        if !burnt.is_empty() {
+            self.drop_unsupported("fire", None, burnt);
+        }
+    }
+
+    /// Light `cell` (a block, or a plant's anchor) with `value` as its `Burning` state. The snow on
+    /// it goes too: a burning block holds none (docs/design/block-state.md §2). False when the
+    /// state was refused, as `set_cell_state` is.
+    fn kindle(&mut self, cell: vox_core::world::Cell, value: u16) -> bool {
+        if !self.set_cell_state(cell, Kind::Burning, value) {
+            return false;
+        }
+        self.set_cell_state(cell, Kind::Snow, 0);
+        true
+    }
+
+    /// The snow's tick (docs/design/block-state.md §2): the sweep reads a few chunks (snow.rs) and
+    /// returns the depths that changed, which are applied as `Snow` states. A world with no weather
+    /// (and no test air) has no snow to make or melt, so it does nothing.
+    fn snow_one(&mut self, tick: u64) {
+        if self.weather.is_none() && self.sim_env_override.is_none() {
+            return;
+        }
+        self.sim_expose.clear();
+        let changes = {
+            let world = &self.world;
+            let weather = self.weather.as_ref();
+            let (over, block_size) = (self.sim_env_override, self.cfg.block_size);
+            let mut env = |k: ChunkKey| env_at(weather, over, k, block_size);
+            // the same exposure cache as fire's, cleared above: a column is scanned once a tick
+            let expose = &mut self.sim_expose;
+            let mut exposed = |c: vox_core::world::Cell| sim::exposed_in(world, c, expose);
+            self.snow.step(world, &self.rules, &mut self.flora, &self.cfg.palette, tick, self.sim_seed, &mut env, &mut exposed)
+        };
+        let mut refused = 0usize;
+        for (cell, depth) in changes {
+            // a full chunk refuses its new snow: the cell keeps what it had, and the sweep tries
+            // again when it next reads the chunk
+            if !self.set_cell_state(cell, Kind::Snow, depth) {
+                refused += 1;
+            }
+        }
+        if refused > 0 && tick.saturating_sub(self.snow_logged_at) >= 120 {
+            self.snow_logged_at = tick;
+            eprintln!("{}: snow: {refused} change(s) refused at tick {tick} (a full chunk)", self.cfg.name);
+        }
+    }
+
+    /// Light the burnable blocks on the six faces of a placed `fire` block, for an igniter who may
+    /// build in them (`may_burn`). Only the states are set here; the first changes come on the
+    /// next tick. A player's edit calls this, and so do the tests.
+    pub(super) fn ignite_around(&mut self, cell: [i32; 3], account: Option<u64>) {
+        if !self.cfg.fire {
+            return;
+        }
+        for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
+            let nb = [cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]];
+            if !may_burn(&self.plots, nb, account) {
+                continue;
+            }
+            let Some(sim::Change::Burning { cell: at, value }) = self.fire.ignite(nb, account, &self.world, &self.rules, self.sim_tick, self.sim_seed) else {
+                continue;
+            };
+            if !self.kindle(at, value) {
+                self.fire.forget(at);
+            }
+        }
+        // the grown plants that touch the fire block light too, at their anchors (the plot rule is
+        // checked there, and a charred plant does not catch: `ignite_plant` refuses it)
+        let anchors = {
+            let skips = self.rules.root_skips();
+            self.flora.plants_touching(cell, &self.world, &self.cfg.palette, &skips)
+        };
+        for anchor in anchors {
+            if !may_burn(&self.plots, anchor, account) {
+                continue;
+            }
+            let burn = {
+                let skips = self.rules.root_skips();
+                self.flora.plant_at_anchor(anchor, &self.world, &self.cfg.palette, &skips).and_then(|p| sim::plant_burn(p.species))
+            };
+            let Some(burn) = burn else { continue };
+            let Some(sim::Change::Burning { cell: at, value }) = self.fire.ignite_plant(anchor, account, &self.world, burn, self.sim_tick, self.sim_seed) else {
+                continue;
+            };
+            if !self.kindle(at, value) {
+                self.fire.forget(at);
+            }
+        }
+    }
+
+    /// The queued state changes, once per tick, to each player and watcher who sees the chunk each
+    /// change is in: the same test as edits (`Interest::wants_edit`), and everyone without a view.
+    /// Each change carries the state's value now, so a state a block change cleared since it was
+    /// queued goes out as 0. At most `STATE_PER_TICK` keys a tick, in cell order. Nothing is sent
+    /// when nothing is queued.
+    pub(super) fn broadcast_states(&mut self) {
+        if self.pending_states.is_empty() {
+            return;
+        }
+        let keys: Vec<(vox_core::world::Cell, u8)> = self.pending_states.iter().take(STATE_PER_TICK).copied().collect();
+        for key in &keys {
+            self.pending_states.remove(key);
+        }
+        let changes: Vec<StateChange> = keys
+            .iter()
+            .filter_map(|&(cell, kind)| {
+                let kind = Kind::from_u8(kind)?;
+                Some(StateChange { cell, kind: kind as u8, value: self.world.state(cell, kind) })
+            })
+            .collect();
+        let for_view = |i: &mut Interest, changes: &[StateChange]| -> Vec<StateChange> {
+            let mut out = Vec::new();
+            for ch in changes {
+                let k = ChunkKey::of(ch.cell);
+                if i.wants_edit(k) {
+                    i.mark_sent(k);
+                    out.push(*ch);
+                }
+            }
+            out
+        };
+        let mut gone = Vec::new();
+        for (conn, p) in self.players.iter_mut() {
+            let mine = match p.interest.as_mut() {
+                None => changes.clone(),
+                Some(i) => for_view(i, &changes),
+            };
+            if !mine.is_empty() && !Self::send_states(&p.tx, &mine) {
+                gone.push(*conn);
+            }
+        }
+        for (conn, tx) in &self.watchers {
+            let mine = match self.watcher_interest.get_mut(conn) {
+                None => changes.clone(),
+                Some(i) => for_view(i, &changes),
+            };
+            if !mine.is_empty() && !Self::send_states(tx, &mine) {
+                gone.push(*conn);
+            }
+        }
+        for conn in gone {
+            self.leave(conn);
+        }
+    }
+
+    /// `changes` as `ToClient::State` messages, each at most the wire's cap. False if the player
+    /// can't be sent them.
+    fn send_states(tx: &mpsc::Sender<Message>, changes: &[StateChange]) -> bool {
+        changes.chunks(wire::MAX_STATE_CHANGES).all(|part| Self::send_to(tx, &ToClient::State(part.to_vec())))
+    }
+
     /// A whole chunk again (after a big build) to everyone who sees it.
     fn broadcast_chunk(&mut self, key: ChunkKey) {
         let Some(m) = self.chunk_message(key) else { return };
+        let states = self.chunk_state_message(key);
         let mut gone = Vec::new();
         for (conn, p) in self.players.iter_mut() {
             let wanted = p.interest.as_mut().is_none_or(|i| {
@@ -975,7 +1440,7 @@ impl WorldState {
                 }
                 w
             });
-            if wanted && !Self::send_to(&p.tx, &m) {
+            if wanted && !Self::send_chunk(&p.tx, &m, states.as_ref()) {
                 gone.push(*conn);
             }
         }
@@ -987,7 +1452,7 @@ impl WorldState {
                 }
                 w
             });
-            if wanted && !Self::send_to(tx, &m) {
+            if wanted && !Self::send_chunk(tx, &m, states.as_ref()) {
                 gone.push(*conn);
             }
         }
@@ -1033,8 +1498,9 @@ impl WorldState {
         let mut gone = Vec::new();
         for (tx, conn, keys) in out {
             for k in keys {
+                let states = self.chunk_state_message(k);
                 if let Some(m) = self.chunk_message(k)
-                    && !Self::send_to(&tx, &m)
+                    && !Self::send_chunk(&tx, &m, states.as_ref())
                 {
                     gone.push(conn);
                     break;
@@ -1414,7 +1880,9 @@ impl WorldState {
                 }
                 let mut zones = vec![entities::zone_key(&component)];
                 zones.extend(old.as_ref().map(entities::zone_key));
-                let touched = is_objective_or_settings(&component) || old.as_ref().is_some_and(is_objective_or_settings);
+                let touched = is_objective_or_settings(&component)
+                    || is_biome_paint(&component)
+                    || old.as_ref().is_some_and(|c| is_objective_or_settings(c) || is_biome_paint(c));
                 (EntityChange { seq, entity: eid, component: Some(component) }, zones, touched)
             }
             Edit::Build { node } => return self.start_build(conn, id, node),
@@ -1428,7 +1896,8 @@ impl WorldState {
                     vacated = self.props.cells(q);
                 }
                 keyed = matches!(old, Component::Portal(ref p) if p.key.is_some());
-                (EntityChange { seq, entity, component: None }, vec![entities::zone_key(&old)], is_objective_or_settings(&old))
+                let touched = is_objective_or_settings(&old) || is_biome_paint(&old);
+                (EntityChange { seq, entity, component: None }, vec![entities::zone_key(&old)], touched)
             }
         };
         self.seq = seq;
@@ -1739,6 +2208,7 @@ impl WorldState {
             }
             // a block already there is no change, as an ordinary edit refuses it
             let Ok(old) = self.world.edit(cell, block) else { continue };
+            self.flora.invalidate_column(cell[0], cell[2]);
             match job.undo.as_mut() {
                 Some(u) => u.restored += 1,
                 None => job.changed.push((cell, old, block)),
@@ -1937,6 +2407,8 @@ impl WorldState {
         // a block that held something and was changed: who changed it, and where (props that
         // stood on it are dealt with once the player is no longer borrowed)
         let mut broke: Option<(String, Option<u64>, [i32; 3])> = None;
+        // a fire block placed: the blocks round it are lit once the edit is made (`ignite_around`)
+        let mut lit_by: Option<([i32; 3], Option<u64>)> = None;
         match msg {
             ToServer::Hello { .. } | ToServer::Watch { .. } => {}
             ToServer::Put { id, entity, expect, component } => {
@@ -2136,6 +2608,7 @@ impl WorldState {
                         }
                     }
                     Ok(old) => {
+                        self.flora.invalidate_column(cell[0], cell[2]);
                         if block != 0 {
                             p.placed = p.placed.saturating_add(1);
                         }
@@ -2149,6 +2622,9 @@ impl WorldState {
                         if old != 0 {
                             broke = Some((p.name.clone(), p.account, cell));
                         }
+                        if block != 0 && block == self.rules.fire_block && self.cfg.fire {
+                            lit_by = Some((cell, p.account));
+                        }
                         self.broadcast_edits(vec![a]);
                     }
                 }
@@ -2156,6 +2632,9 @@ impl WorldState {
         }
         if let Some((by, account, cell)) = broke {
             self.drop_unsupported(&by, account, vec![cell]);
+        }
+        if let Some((cell, account)) = lit_by {
+            self.ignite_around(cell, account);
         }
     }
 }
@@ -2319,20 +2798,98 @@ fn sun_for(set: &serde_json::Value) -> f32 {
 
 /// The weather a world runs with `climate`: none when its settings say "none" (no air to
 /// simulate or send), else the weather with the sun the settings give, the air settled before
-/// anyone arrives.
+/// anyone arrives. The settling is `VOX_WEATHER_PRESTEP` seconds (default 120, at most 3600): a
+/// test knob, so a shot can start with the weather already in its state (`tools/dev/state_shots.sh`).
 fn weather_from(climate: Climate, set: &serde_json::Value, seed: u32) -> Option<Weather> {
     let airless = set.get("weather").and_then(|v| v.as_str()) == Some("none");
     (!airless).then(|| {
         let mut weather = Weather::new(climate, seed);
         weather.sun = sun_for(set);
-        weather.step(120.0);
+        // one step: Weather::step cuts it into pieces of 2 s itself (exact in time, unlike
+        // a loop of odd-sized steps, which leaves the clock a rounding short of its total)
+        weather.step(prestep_secs());
         weather
     })
+}
+
+/// The seconds `weather_from` settles the air for: `VOX_WEATHER_PRESTEP`, 120 when unset or not
+/// a number, held to 0 to 3600 (an hour). The step runs once, when the world starts, so the
+/// cap keeps a typo from holding up the first connection (`vox-host` starts worlds lazily).
+fn prestep_secs() -> f32 {
+    parse_prestep(std::env::var("VOX_WEATHER_PRESTEP").ok().as_deref())
+}
+
+/// [`prestep_secs`]'s reading of the variable's text (`None` when unset).
+fn parse_prestep(text: Option<&str>) -> f32 {
+    text.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(120.0, |v| v.clamp(0.0, 3600.0))
+}
+
+#[cfg(test)]
+mod prestep_tests {
+    use super::parse_prestep;
+
+    #[test]
+    fn prestep_reads_seconds_and_is_held_to_an_hour() {
+        assert_eq!(parse_prestep(None), 120.0, "unset");
+        assert_eq!(parse_prestep(Some(" 300 ")), 300.0, "a number, trimmed");
+        assert_eq!(parse_prestep(Some("0")), 0.0);
+        assert_eq!(parse_prestep(Some("-5")), 0.0, "below zero is zero");
+        assert_eq!(parse_prestep(Some("7200")), 3600.0, "held to an hour");
+        assert_eq!(parse_prestep(Some("inf")), 120.0, "not finite is unset");
+        assert_eq!(parse_prestep(Some("soon")), 120.0, "not a number is unset");
+    }
 }
 
 /// The seed of a world's weather: a hash of its name, so the same world always starts alike.
 fn name_seed(name: &str) -> u32 {
     name.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
+}
+
+/// The Env of chunk `k`: the air at its centre, read the way the client reads the air at a
+/// position (blocks times `block_size` give metres), and quantised by `Env::from_air`. A world
+/// with no weather (orbit) is dry. `over` (tests) replaces the air.
+fn env_at(weather: Option<&Weather>, over: Option<sim::Env>, k: ChunkKey, block_size: f32) -> sim::Env {
+    if let Some(e) = over {
+        return e;
+    }
+    let Some(w) = weather else { return sim::Env::dry() };
+    let o = k.origin();
+    let mid = vox_core::world::CHUNK as f32 / 2.0;
+    let at = [0usize, 1, 2].map(|i| (o[i] as f32 + mid) * block_size);
+    let a = w.air(at);
+    sim::Env::from_air(a.temperature, a.humidity, a.wind, a.rain)
+}
+
+/// The plot rule for fire (docs/design/block-state.md §4): fire never enters a cell in a plot its
+/// igniter cannot build in. The same test the edit path makes (`Why::Claimed`).
+fn may_burn(plots: &[Plot], cell: [i32; 3], account: Option<u64>) -> bool {
+    !plots.iter().any(|pl| pl.holds(cell) && !account.is_some_and(|a| pl.builders.contains(&a)))
+}
+
+/// The cell a state index sits at in chunk `k`. The index is the one `vox_core::world` keeps for
+/// a chunk: y, then z, then x, each 0 to 31.
+fn cell_at(k: ChunkKey, idx: u16) -> [i32; 3] {
+    let i = i32::from(idx);
+    let o = k.origin();
+    let c = vox_core::world::CHUNK;
+    [o[0] + i % c, o[1] + i / (c * c), o[2] + (i / c) % c]
+}
+
+/// Rebuilds the world's plants from its settings and its painted biomes. The entities are the
+/// source of truth, as for the other settings; the plants are placed again on their next ask.
+fn build_flora(flora: &mut flora::Flora, ents: &Entities, world_name: &str) {
+    let paints = ents.map.values().filter_map(|(_, c)| match c {
+        Component::BiomePaint(b) => Some(b),
+        _ => None,
+    });
+    flora.rebuild(&settings_of(ents), world_name, paints);
+}
+
+/// A biome paint: the plants it grows depend on it (see `build_flora`).
+fn is_biome_paint(c: &Component) -> bool {
+    matches!(c, Component::BiomePaint(_))
 }
 
 /// The Settings entity's JSON (`{}` when there is none), read as `settings_now` reads it.
@@ -2530,5 +3087,821 @@ mod voice_tests {
         let s = who(1, [0.0, 0.0, 0.0], Some(100));
         let others = [who(2, [0.0, 0.0, 0.0], Some(100))];
         assert!(voice_audience(&s, &others, 32.0, &p, 7).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    //! Block state on the world thread without a socket: what joining players are sent, what a
+    //! tick sends, and what is written to and read from the database.
+
+    use super::*;
+    use vox_core::state::Kind;
+    use vox_core::wire::View;
+
+    /// A database file of its own for one test.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-state-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    fn open(db: &str) -> WorldState {
+        let mut c = Config::new(db, vec!["grass".into(), "stone".into()]);
+        c.name = "unit".into();
+        WorldState::open(c).unwrap()
+    }
+
+    /// Everything waiting in a player's channel, decoded.
+    fn drain(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                out.push(wire::decode(&b).unwrap());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_state_reads_back_after_a_reopen() {
+        let path = db("reopen");
+        let c = [1, -1, 1];
+        {
+            let mut s = open(&path);
+            stone(&mut s, &[c]);
+            assert!(s.set_cell_state(c, Kind::Char, 5));
+            s.flush().unwrap();
+        }
+        let s = open(&path);
+        assert_eq!(s.world.state(c, Kind::Char), 5);
+        assert_eq!(s.world.state_chunks(), vec![ChunkKey::of(c)]);
+    }
+
+    #[test]
+    fn a_block_change_clears_its_states_and_their_row() {
+        let path = db("clear");
+        let c = [1, -1, 1];
+        let mut s = open(&path);
+        stone(&mut s, &[c]);
+        assert!(s.set_cell_state(c, Kind::Char, 5));
+        s.flush().unwrap();
+        // what an accepted edit does: World::set clears the cell's states, and the chunk is dirty
+        s.world.set(c, 2);
+        s.dirty.insert(ChunkKey::of(c));
+        assert_eq!(s.world.state(c, Kind::Char), 0);
+        s.flush().unwrap();
+        drop(s);
+        let s = open(&path);
+        assert!(s.world.state_chunks().is_empty(), "the row went with the block change");
+    }
+
+    #[test]
+    fn a_state_change_reaches_each_player_once_and_not_one_who_cannot_see_it() {
+        let path = db("broadcast");
+        let mut s = open(&path);
+        let (tx_all, mut rx_all) = mpsc::channel(64);
+        s.join(1, tx_all, PROTOCOL, "All".into(), vec![], None, None, None);
+        // a view standing over the cell's chunk, and one a hundred chunks away
+        let view = View { centre: ChunkKey([0, 0, 0]), radius: 2, rings: 0, budget_kbps: 0 };
+        let (tx_near, mut rx_near) = mpsc::channel(64);
+        s.join(2, tx_near, PROTOCOL, "Near".into(), vec![], None, Some([1.0, -1.0, 1.0]), Some(view));
+        let (tx_far, mut rx_far) = mpsc::channel(64);
+        s.join(3, tx_far, PROTOCOL, "Far".into(), vec![], None, Some([3200.0, 0.0, 3200.0]), Some(view));
+        drain(&mut rx_all);
+        drain(&mut rx_near);
+        drain(&mut rx_far);
+
+        let c = [1, -1, 1];
+        let change = StateChange { cell: c, kind: Kind::Char as u8, value: 5 };
+        stone(&mut s, &[c]);
+        assert!(s.set_cell_state(c, Kind::Char, 5));
+        assert!(drain(&mut rx_all).is_empty(), "nothing is sent until the tick");
+        s.broadcast_states();
+        assert_eq!(drain(&mut rx_all), vec![ToClient::State(vec![change])]);
+        assert_eq!(drain(&mut rx_near), vec![ToClient::State(vec![change])]);
+        assert!(drain(&mut rx_far).is_empty(), "a player whose view is far off is not sent it");
+        // a tick with nothing new sends nothing
+        s.broadcast_states();
+        assert!(drain(&mut rx_all).is_empty());
+        assert!(drain(&mut rx_near).is_empty());
+    }
+
+    /// The changes in some `State` messages, in order; any other message is a failure.
+    fn states_in(msgs: &[ToClient]) -> Vec<StateChange> {
+        msgs.iter()
+            .flat_map(|m| match m {
+                ToClient::State(v) => v.clone(),
+                m => panic!("{m:?}"),
+            })
+            .collect()
+    }
+
+    /// A block at each cell, so a state can go on it (states are on non-air blocks only).
+    fn stone(s: &mut WorldState, cells: &[[i32; 3]]) {
+        for &c in cells {
+            s.world.set(c, 1);
+            s.dirty.insert(ChunkKey::of(c));
+        }
+    }
+
+    #[test]
+    fn a_block_change_before_the_tick_sends_the_state_as_cleared() {
+        let path = db("cleared-first");
+        let c = [1, -1, 1];
+        let mut s = open(&path);
+        stone(&mut s, &[c]);
+        assert!(s.set_cell_state(c, Kind::Char, 5));
+        // the block changes before the tick: World::set clears the cell's states
+        s.world.set(c, 2);
+        s.dirty.insert(ChunkKey::of(c));
+        let (tx, mut rx) = mpsc::channel(64);
+        s.join(1, tx, PROTOCOL, "All".into(), vec![], None, None, None);
+        drain(&mut rx);
+        s.broadcast_states();
+        let msgs = drain(&mut rx);
+        let want = StateChange { cell: c, kind: Kind::Char as u8, value: 0 };
+        assert_eq!(msgs, vec![ToClient::State(vec![want])], "sent at the value now, which is 0");
+        // a client that holds the chunk reads 0 after it
+        let mut view = vox_core::predict::View::default();
+        view.confirmed.set(c, 2);
+        view.state_changes(&states_in(&msgs));
+        assert_eq!(view.confirmed.state(c, Kind::Char), 0);
+    }
+
+    #[test]
+    fn a_tick_over_the_budget_sends_the_rest_on_the_next_tick() {
+        let path = db("budget");
+        let mut s = open(&path);
+        let (tx, mut rx) = mpsc::channel(64);
+        s.join(1, tx, PROTOCOL, "All".into(), vec![], None, None, None);
+        drain(&mut rx);
+        let n = STATE_PER_TICK as i32 + 10;
+        let cells: Vec<[i32; 3]> = (0..n).map(|i| [i % 1024, -1, i / 1024]).collect();
+        stone(&mut s, &cells);
+        for &c in &cells {
+            assert!(s.set_cell_state(c, Kind::Snow, 1));
+        }
+        s.broadcast_states();
+        let first = states_in(&drain(&mut rx));
+        assert_eq!(first.len(), STATE_PER_TICK, "the first tick takes its budget");
+        s.broadcast_states();
+        let second = states_in(&drain(&mut rx));
+        assert_eq!(second.len(), 10, "the rest go on the next tick");
+        s.broadcast_states();
+        assert!(drain(&mut rx).is_empty(), "then nothing is left");
+        // in cell order, each once: the first tick has the lowest cells
+        let mut sorted = cells.clone();
+        sorted.sort();
+        let mut got: Vec<[i32; 3]> = first.iter().chain(&second).map(|ch| ch.cell).collect();
+        assert_eq!(first.iter().map(|ch| ch.cell).collect::<Vec<_>>(), sorted[..STATE_PER_TICK].to_vec());
+        got.sort();
+        assert_eq!(got, sorted);
+    }
+
+    #[test]
+    fn a_state_on_air_is_refused() {
+        let path = db("air");
+        let c = [1, -1, 1];
+        let mut s = open(&path);
+        assert!(!s.set_cell_state(c, Kind::Char, 5), "no block there: air");
+        assert_eq!(s.world.state(c, Kind::Char), 0);
+        assert!(s.pending_states.is_empty());
+        assert!(s.state_dirty.is_empty());
+        stone(&mut s, &[c]);
+        assert!(s.set_cell_state(c, Kind::Char, 5), "a block there takes it");
+    }
+
+    #[test]
+    fn a_no_op_set_is_refused_and_queues_nothing() {
+        let path = db("noop");
+        let c = [1, -1, 1];
+        let mut s = open(&path);
+        stone(&mut s, &[c]);
+        assert!(s.set_cell_state(c, Kind::Char, 5));
+        let (tx, mut rx) = mpsc::channel(64);
+        s.join(1, tx, PROTOCOL, "All".into(), vec![], None, None, None);
+        drain(&mut rx);
+        // the first set goes out on the tick; then the queue is empty
+        s.broadcast_states();
+        assert_eq!(drain(&mut rx).len(), 1);
+        assert!(!s.set_cell_state(c, Kind::Char, 5), "the same value again");
+        assert!(s.pending_states.is_empty(), "nothing queued");
+        // a second value before the tick is one key, sent once at the value then
+        assert!(s.set_cell_state(c, Kind::Char, 6));
+        assert!(s.set_cell_state(c, Kind::Char, 7));
+        assert_eq!(s.pending_states.len(), 1);
+        s.broadcast_states();
+        assert_eq!(states_in(&drain(&mut rx)), vec![StateChange { cell: c, kind: Kind::Char as u8, value: 7 }]);
+    }
+
+    #[test]
+    fn a_restore_clears_the_table_in_the_flush_that_commits_it() {
+        let path = db("restore-flag");
+        let c = [1, -1, 1];
+        {
+            let mut s = open(&path);
+            stone(&mut s, &[c]);
+            assert!(s.set_cell_state(c, Kind::Char, 5));
+            s.flush().unwrap();
+        }
+        let mut s = open(&path);
+        assert_eq!(s.world.state(c, Kind::Char), 5);
+        // what a restore asks for: the table goes in the next flush, with nothing else changed
+        s.clear_state_table = true;
+        s.flush().unwrap();
+        assert!(!s.clear_state_table, "cleared once the flush committed");
+        let rows: i64 = s.db.query_row("SELECT COUNT(*) FROM chunk_state", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "the rows went with the flush");
+    }
+
+    #[test]
+    fn a_state_row_for_a_chunk_with_no_blocks_is_left_out_on_open() {
+        let path = db("orphan");
+        drop(open(&path));
+        let mut st = ChunkStates::new();
+        st.set(0, Kind::Char, 3).unwrap();
+        let c = Connection::open(&path).unwrap();
+        c.execute("INSERT OR REPLACE INTO chunk_state(x, y, z, data) VALUES (9, 9, 9, ?1)", [st.encode()]).unwrap();
+        drop(c);
+        let s = open(&path);
+        assert!(s.world.state_chunks().is_empty(), "no chunk, so nothing to put the state on");
+    }
+}
+
+#[cfg(test)]
+mod fire_tests {
+    //! Fire on the world thread without a socket: what lights it, how a tick changes the world,
+    //! what a reopen keeps, and what the plot rule and rain do. The air is pinned to dry (or to
+    //! rain) with `sim_env_override`, so a test does not depend on the weather's floats.
+
+    use super::*;
+    use std::time::Duration;
+    use vox_core::state::Kind;
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A database file of its own for one test.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-fire-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    /// A world with the real palette and burn rules, in dry air.
+    fn open(db: &str) -> WorldState {
+        open_fire(db, true)
+    }
+
+    /// As `open`, with fire on or off.
+    fn open_fire(db: &str, fire: bool) -> WorldState {
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let mut c = Config::new(db, palette);
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        c.fire = fire;
+        let mut s = WorldState::open(c).unwrap();
+        s.sim_env_override = Some(sim::Env::dry());
+        s
+    }
+
+    fn id(s: &WorldState, name: &str) -> u16 {
+        (s.cfg.palette.iter().position(|n| n == name).unwrap() + 1) as u16
+    }
+
+    /// A block at `cell`, put as an edit would (the chunk is dirty).
+    fn put(s: &mut WorldState, cell: [i32; 3], block: u16) {
+        s.world.set(cell, block);
+        s.flora.invalidate_column(cell[0], cell[2]);
+        s.dirty.insert(ChunkKey::of(cell));
+    }
+
+    /// A forest world for the plant tests: the Settings entity names the forest biome, a biome
+    /// paint makes it forest over x and z -20..20 (a plant's seed needs a paint), and a grass floor
+    /// at y 10 covers the same area, so plants root on it.
+    fn forest_world(db: &str) -> WorldState {
+        forest_of(db, 20)
+    }
+
+    /// As `forest_world`, over x and z `-r..r` blocks.
+    fn forest_of(db: &str, r: i32) -> WorldState {
+        let mut s = open(db);
+        let grass = id(&s, "grass");
+        for x in -r..r {
+            for z in -r..r {
+                put(&mut s, [x, 10, z], grass);
+            }
+        }
+        let settings = Component::Settings(Settings { json: r#"{"biome":"forest"}"#.into() });
+        let side = u16::try_from(2 * r).expect("a paint's size");
+        let paint = Component::BiomePaint(vox_core::entity::BiomePaint { at: [-r, -r], size: [side, side], biome: "forest".into() });
+        let seq = s.seq + 1;
+        s.entities.put(seq, 0, "unit".into(), None, None, settings).expect("a settings entity");
+        s.entities.put(seq + 1, 0, "unit".into(), None, None, paint).expect("a biome paint");
+        s.seq = seq + 1;
+        s.refresh_from_entities();
+        s
+    }
+
+    /// The first plant the forest grows near the origin.
+    fn first_plant(s: &mut WorldState) -> flora::Plant {
+        for cx in -5..5 {
+            for cz in -5..5 {
+                let skips = s.rules.root_skips();
+                if let Some(p) = s.flora.at_cell([cx, cz], &s.world, &s.cfg.palette, &skips).cloned() {
+                    return p;
+                }
+            }
+        }
+        panic!("no plant near the origin");
+    }
+
+    /// A fire block placed beside the plant's first cell, lit by an igniter. Returns the plant's
+    /// anchor and the fire's cell.
+    fn light_beside(s: &mut WorldState, p: &flora::Plant) -> ([i32; 3], [i32; 3]) {
+        let fire_cell = [p.cells[0][0] + 1, p.cells[0][1], p.cells[0][2]];
+        let fire = id(s, "fire");
+        put(s, fire_cell, fire);
+        s.ignite_around(fire_cell, Some(7));
+        (p.anchor, fire_cell)
+    }
+
+    #[test]
+    fn a_fire_beside_a_plant_burns_it_to_char_on_its_anchor() {
+        let path = db("plant-burns");
+        let mut s = forest_world(&path);
+        let p = first_plant(&mut s);
+        let (anchor, _) = light_beside(&mut s, &p);
+        assert_ne!(s.world.state(anchor, Kind::Burning), 0, "the plant beside the fire did not light");
+        s.sim_run(200);
+        assert_eq!(s.world.state(anchor, Kind::PlantChar), 255, "the plant did not burn out");
+        assert_eq!(s.world.state(anchor, Kind::Burning), 0);
+        assert!(s.fire.is_empty());
+    }
+
+    #[test]
+    fn a_plant_fire_survives_a_reopen() {
+        let path = db("plant-reopen");
+        let (anchor, value);
+        {
+            let mut s = forest_world(&path);
+            let p = first_plant(&mut s);
+            let (a, _) = light_beside(&mut s, &p);
+            s.sim_run(10);
+            anchor = a;
+            value = s.world.state(a, Kind::Burning);
+            assert_ne!(value, 0);
+            s.flush().unwrap();
+        }
+        let mut s = open(&path);
+        assert_eq!(s.world.state(anchor, Kind::Burning), value, "the plant's fire was not kept");
+        assert!(!s.fire.is_empty(), "the burning plant was not woken");
+        s.sim_run(200);
+        assert_eq!(s.world.state(anchor, Kind::PlantChar), 255, "the woken plant did not burn out");
+    }
+
+    #[test]
+    fn a_fire_block_on_a_plant_root_keeps_the_plant() {
+        let path = db("plant-root-fire");
+        let mut s = forest_world(&path);
+        let p = first_plant(&mut s);
+        // the fire block takes the root's own cell: a root scan passes over it, as the clients do
+        let root = [p.anchor[0], p.anchor[1] + 1, p.anchor[2]];
+        let fire = id(&s, "fire");
+        put(&mut s, root, fire);
+        let skips = s.rules.root_skips();
+        assert_eq!(s.flora.plant_at_anchor(p.anchor, &s.world, &s.cfg.palette, &skips).cloned(), Some(p), "the plant went under a fire block");
+    }
+
+    /// Timing: one tick over 256 burning plants (the forest's first 256 in a 40 x 40 cell area, or
+    /// all of them when there are fewer), with the real flora. The limit is loose for a debug build.
+    #[test]
+    fn a_step_over_a_forest_of_burning_plants_is_quick() {
+        let path = db("plant-timing");
+        // a forest over 640 x 640 blocks: the 40 x 40 cells of the area are all inside it
+        let mut s = forest_of(&path, 320);
+        let mut found = Vec::new();
+        for cx in -20..20 {
+            for cz in -20..20 {
+                let skips = s.rules.root_skips();
+                if let Some(p) = s.flora.at_cell([cx, cz], &s.world, &s.cfg.palette, &skips).cloned() {
+                    found.push((p.anchor, p.species));
+                }
+            }
+        }
+        let burning = found.iter().filter(|(_, sp)| sim::plant_burn(*sp).is_some()).count().min(256);
+        assert!(burning > 0, "no plant in the area");
+        for &(anchor, species) in found.iter().filter(|(_, sp)| sim::plant_burn(*sp).is_some()).take(burning) {
+            let burn = sim::plant_burn(species).unwrap();
+            let Some(sim::Change::Burning { cell, value }) = s.fire.ignite_plant(anchor, None, &s.world, burn, s.sim_tick, s.sim_seed) else {
+                panic!("the plant at {anchor:?} did not light");
+            };
+            assert!(s.set_cell_state(cell, Kind::Burning, value), "{cell:?} refused");
+        }
+        let started = Instant::now();
+        s.sim_run(1);
+        let took = started.elapsed();
+        eprintln!("one step, {burning} burning plants of {} in the area: {took:?} ({} burning after)", found.len(), s.fire.len());
+        let limit = Duration::from_millis(if cfg!(debug_assertions) { 1500 } else { 100 });
+        assert!(s.fire.len() >= burning, "the fire went out in one tick");
+        assert!(took < limit, "one step over {burning} burning plants took {took:?}");
+    }
+
+    #[test]
+    fn a_charred_plant_does_not_light_again() {
+        let path = db("plant-charred");
+        let mut s = forest_world(&path);
+        let p = first_plant(&mut s);
+        let (anchor, fire_cell) = light_beside(&mut s, &p);
+        s.sim_run(200);
+        assert_eq!(s.world.state(anchor, Kind::PlantChar), 255);
+        s.ignite_around(fire_cell, Some(7));
+        assert_eq!(s.world.state(anchor, Kind::Burning), 0, "a charred plant caught again");
+        assert!(s.fire.is_empty());
+    }
+
+    #[test]
+    fn a_fire_block_lights_the_log_by_it_and_the_fire_burns_its_leaves_to_air() {
+        let path = db("ignite");
+        let mut s = open(&path);
+        let (fire, log, leaves) = (id(&s, "fire"), id(&s, "log"), id(&s, "leaves"));
+        let (log_cell, fire_cell, leaves_cell) = ([0, 10, 0], [1, 10, 0], [0, 11, 0]);
+        put(&mut s, log_cell, log);
+        put(&mut s, leaves_cell, leaves);
+        put(&mut s, fire_cell, fire);
+        let (tx, mut rx) = mpsc::channel(4096);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], None, None, None);
+        while rx.try_recv().is_ok() {}
+
+        s.ignite_around(fire_cell, Some(7));
+        assert_ne!(s.world.state(log_cell, Kind::Burning), 0, "the log did not light");
+        assert_eq!(s.world.get(fire_cell), fire, "the hearth is inert");
+        // 400 ticks (200 s) is past the log's burn (120 ticks plus a little) and the leaves' (24)
+        s.sim_run(400);
+
+        assert_eq!(s.world.get(leaves_cell), 0, "the leaves did not burn away");
+        assert_eq!(s.world.state(log_cell, Kind::Char), 255, "the log did not char");
+        assert_eq!(s.world.state(log_cell, Kind::Burning), 0);
+        assert!(s.fire.is_empty(), "fires still burning: {}", s.fire.len());
+        assert!(s.log.iter().any(|e| e.2 == "fire" && e.4 == leaves_cell && e.6 == 0), "the leaves' burn is not logged as fire");
+        // the fire's block changes went to the players as edits by the fire's own number
+        let mut fire_edit = false;
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m
+                && let Ok(ToClient::Edits(v)) = wire::decode(&b)
+            {
+                fire_edit |= v.iter().any(|a| a.player == wire::FIRE_PLAYER && a.cell == leaves_cell && a.block == 0);
+            }
+        }
+        assert!(fire_edit, "no Applied edit by FIRE_PLAYER reached the player");
+    }
+
+    #[test]
+    fn burning_fires_and_the_sim_tick_survive_a_reopen() {
+        let path = db("reopen");
+        let (log_cell, fire_cell) = ([0, 10, 0], [1, 10, 0]);
+        let (tick, value);
+        {
+            let mut s = open(&path);
+            let (fire, log) = (id(&s, "fire"), id(&s, "log"));
+            put(&mut s, log_cell, log);
+            put(&mut s, fire_cell, fire);
+            s.ignite_around(fire_cell, None);
+            s.sim_run(10);
+            assert!(!s.fire.is_empty());
+            tick = s.sim_tick;
+            value = s.world.state(log_cell, Kind::Burning);
+            assert_ne!(value, 0);
+            s.flush().unwrap();
+        }
+        let mut s = open(&path);
+        assert_eq!(s.sim_tick, tick, "the sim tick was not kept");
+        assert_eq!(s.world.state(log_cell, Kind::Burning), value, "the fire's end was not kept");
+        assert_eq!(s.fire.len(), 1, "the burning log was not woken");
+        s.sim_run(5);
+        assert_eq!(s.sim_tick, tick + 5);
+        assert!(!s.fire.is_empty(), "the fire went out at once");
+        assert_eq!(s.world.state(log_cell, Kind::Burning), value);
+    }
+
+    #[test]
+    fn a_stall_runs_at_most_four_ticks_and_the_lost_time_is_not_owed() {
+        let path = db("stall");
+        let mut s = open(&path);
+        // ten seconds behind: four ticks run, and the clock is set to now rather than kept behind
+        s.sim_at = Instant::now().checked_sub(Duration::from_secs(10)).expect("a clock that far back");
+        s.sim_step();
+        assert_eq!(s.sim_tick, 4, "a stall ran more than four ticks");
+        assert!(s.sim_at.elapsed() < Duration::from_millis(sim::TICK_MS), "the lost time is still owed");
+        s.sim_step();
+        assert_eq!(s.sim_tick, 4, "a tick ran straight after the catch-up");
+        // the rule itself: whole ticks, capped; the time they take is what is paid
+        let ms = Duration::from_millis;
+        assert_eq!(sim_ticks_due(ms(1_200)), (2, ms(1_000)));
+        assert_eq!(sim_ticks_due(ms(499)), (0, ms(0)));
+        assert_eq!(sim_ticks_due(ms(2_000)), (4, ms(2_000)));
+        assert_eq!(sim_ticks_due(Duration::from_secs(3_600)), (4, ms(2_000)));
+    }
+
+    #[test]
+    fn a_saved_fire_is_put_out_when_the_world_opens_with_fire_off() {
+        let path = db("fire-off-open");
+        let (log_cell, fire_cell) = ([0, 10, 0], [1, 10, 0]);
+        {
+            let mut s = open(&path);
+            let (fire, log) = (id(&s, "fire"), id(&s, "log"));
+            put(&mut s, log_cell, log);
+            put(&mut s, fire_cell, fire);
+            s.ignite_around(fire_cell, None);
+            assert_ne!(s.world.state(log_cell, Kind::Burning), 0, "the log did not light");
+            s.flush().unwrap();
+        }
+        let s = open_fire(&path, false);
+        assert!(s.fire.is_empty(), "a fire woke with fire off");
+        assert_eq!(s.world.state(log_cell, Kind::Burning), 0, "the saved fire was not put out");
+        assert_eq!(s.world.state(log_cell, Kind::Char), 0, "fire off charred the log");
+        assert_eq!(s.world.get(log_cell), id(&s, "log"));
+        drop(s);
+        // the clearing was saved: a reopen with fire on finds nothing burning
+        let s = open(&path);
+        assert_eq!(s.world.state(log_cell, Kind::Burning), 0, "the clearing was not saved");
+        assert!(s.fire.is_empty());
+    }
+
+    #[test]
+    fn a_chunk_that_fire_changes_by_more_than_bulk_chunk_goes_out_whole() {
+        let path = db("bulk");
+        let mut s = open(&path);
+        let leaves = id(&s, "leaves");
+        // 1,024 leaves in the chunk at the origin, and 10 in the next chunk along x: all lit to end
+        // at tick 1, so one tick burns them all to air
+        let mut cells = Vec::new();
+        for x in 0..32 {
+            for z in 0..32 {
+                cells.push([x, 10, z]);
+            }
+        }
+        cells.extend((40..50).map(|x| [x, 10, 0]));
+        for &c in &cells {
+            put(&mut s, c, leaves);
+            s.world.set_state(c, Kind::Burning, 1).unwrap();
+            s.fire.wake(c, None);
+        }
+        let (tx, mut rx) = mpsc::channel(4096);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], None, None, None);
+        while rx.try_recv().is_ok() {}
+
+        s.sim_run(1);
+        assert!(cells.iter().all(|&c| s.world.get(c) == 0), "the leaves did not burn away");
+        let (mut whole, mut fire_edits) = (Vec::new(), 0);
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                match wire::decode(&b) {
+                    Ok(ToClient::Chunk { key, .. }) => whole.push(key),
+                    Ok(ToClient::Edits(v)) => fire_edits += v.iter().filter(|a| a.player == wire::FIRE_PLAYER).count(),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(whole, vec![ChunkKey::of([0, 10, 0])], "the big chunk did not go out whole alone");
+        assert_eq!(fire_edits, 10, "the small chunk's fire edits did not go out one by one");
+    }
+
+    #[test]
+    fn with_fire_off_nothing_lights_and_the_clock_does_nothing() {
+        let path = db("off");
+        let mut s = open(&path);
+        s.cfg.fire = false;
+        let (fire, log) = (id(&s, "fire"), id(&s, "log"));
+        put(&mut s, [0, 10, 0], log);
+        put(&mut s, [1, 10, 0], fire);
+        s.ignite_around([1, 10, 0], None);
+        assert!(s.fire.is_empty());
+        assert_eq!(s.world.state([0, 10, 0], Kind::Burning), 0);
+        s.sim_step();
+        assert_eq!(s.sim_tick, 0, "a tick ran with fire off");
+        assert_eq!(s.world.get([0, 10, 0]), log);
+    }
+
+    #[test]
+    fn fire_does_not_light_a_plot_its_igniter_cannot_build_in() {
+        let path = db("plot");
+        let mut s = open(&path);
+        let (fire, log) = (id(&s, "fire"), id(&s, "log"));
+        // account 2 builds in the plot; account 1 places a fire just outside its edge
+        s.plots = vec![Plot { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![2] }];
+        put(&mut s, [0, 10, 5], log);
+        put(&mut s, [-1, 10, 5], fire);
+        s.ignite_around([-1, 10, 5], Some(1));
+        assert_eq!(s.world.state([0, 10, 5], Kind::Burning), 0, "lit by a stranger");
+        assert!(s.fire.is_empty());
+        // the builder may light it
+        s.ignite_around([-1, 10, 5], Some(2));
+        assert_ne!(s.world.state([0, 10, 5], Kind::Burning), 0, "not lit by a builder");
+    }
+
+    #[test]
+    fn rain_puts_out_an_exposed_fire_and_a_charred_block_does_not_catch_again() {
+        let path = db("rain");
+        let mut s = open(&path);
+        let (fire, log) = (id(&s, "fire"), id(&s, "log"));
+        let log_cell = [0, 10, 0];
+        s.sim_env_override = Some(sim::Env { rain_tenths: 50, ..sim::Env::dry() });
+        put(&mut s, log_cell, log);
+        put(&mut s, [1, 10, 0], fire);
+        s.ignite_around([1, 10, 0], None);
+        assert!(!s.fire.is_empty());
+        s.sim_run(200);
+        assert!(s.fire.is_empty(), "the rain did not put it out");
+        assert_eq!(s.world.get(log_cell), log, "the log is still there");
+        assert_eq!(s.world.state(log_cell, Kind::Char), 128, "the rain's char");
+        // the wet log is charred: a fire beside it does not take it again
+        s.ignite_around([1, 10, 0], None);
+        assert!(s.fire.is_empty());
+        assert_eq!(s.world.state(log_cell, Kind::Burning), 0);
+    }
+}
+
+#[cfg(test)]
+mod snow_tests {
+    //! Snow on the world thread without a socket: what cold snowfall builds on a leaf, what a
+    //! reopen keeps, what an edit clears, what a fire takes away, and what `--snow off` does. The
+    //! air is pinned with `sim_env_override`, so a test does not depend on the weather's floats.
+
+    use super::*;
+    use vox_core::state::Kind;
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A database file of its own for one test.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-snow-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    /// A world with the real palette and no weather of its own.
+    fn open(db: &str, snow: bool) -> WorldState {
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let mut c = Config::new(db, palette);
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        c.snow = snow;
+        WorldState::open(c).unwrap()
+    }
+
+    fn id(s: &WorldState, name: &str) -> u16 {
+        (s.cfg.palette.iter().position(|n| n == name).unwrap() + 1) as u16
+    }
+
+    /// A block at `cell`, put as an edit would (the chunk is dirty).
+    fn put(s: &mut WorldState, cell: [i32; 3], block: u16) {
+        s.world.set(cell, block);
+        s.flora.invalidate_column(cell[0], cell[2]);
+        s.dirty.insert(ChunkKey::of(cell));
+    }
+
+    /// Cold snowfall over open ground.
+    fn snowfall() -> sim::Env {
+        sim::Env { temp_dc: -50, humidity: 90, wind_dms: [0, 0], rain_tenths: 30, snowing: true }
+    }
+
+    /// A leaf with nothing above it: its top is open to the snow.
+    const LEAF: [i32; 3] = [4, 10, 4];
+
+    #[test]
+    fn a_leaf_under_open_sky_gains_snow_in_cold_snowfall_and_keeps_it() {
+        let path = db("gain");
+        {
+            let mut s = open(&path, true);
+            let leaves = id(&s, "leaves");
+            put(&mut s, LEAF, leaves);
+            s.sim_env_override = Some(snowfall());
+            s.sim_run(200);
+            assert_eq!(s.world.state(LEAF, Kind::Snow), 10, "snow did not reach the leaf's hold of 10");
+            s.flush().unwrap();
+        }
+        let s = open(&path, true);
+        assert_eq!(s.world.state(LEAF, Kind::Snow), 10, "the snow did not survive a reopen");
+    }
+
+    #[test]
+    fn an_edit_clears_the_snow_on_its_block() {
+        let path = db("edit");
+        let mut s = open(&path, true);
+        let (leaves, stone) = (id(&s, "leaves"), id(&s, "stone"));
+        put(&mut s, LEAF, leaves);
+        s.world.set_state(LEAF, Kind::Snow, 6).unwrap();
+        s.world.edit(LEAF, stone).unwrap();
+        assert_eq!(s.world.state(LEAF, Kind::Snow), 0, "a new block kept the old block's snow");
+    }
+
+    #[test]
+    fn snow_needs_the_flag_and_weather() {
+        let path = db("off");
+        let mut s = open(&path, false);
+        let leaves = id(&s, "leaves");
+        put(&mut s, LEAF, leaves);
+        s.sim_env_override = Some(snowfall());
+        s.sim_run(200);
+        assert_eq!(s.world.state(LEAF, Kind::Snow), 0, "snow made with --snow off");
+        assert!(s.world.states(ChunkKey::of(LEAF)).is_none());
+
+        // on, but no weather at all (orbit): nothing is made either. The world is given no
+        // weather here, so the case is not the default one (which has weather)
+        let mut s = open(&db("noweather"), true);
+        assert!(s.weather.is_some(), "the test world starts with weather");
+        s.weather = None;
+        put(&mut s, LEAF, leaves);
+        s.sim_run(200);
+        assert_eq!(s.world.state(LEAF, Kind::Snow), 0, "snow made in a world with no weather");
+    }
+
+    #[test]
+    fn a_block_that_catches_fire_loses_its_snow() {
+        let path = db("kindle");
+        let mut s = open(&path, true);
+        let (leaves, fire) = (id(&s, "leaves"), id(&s, "fire"));
+        put(&mut s, LEAF, leaves);
+        s.world.set_state(LEAF, Kind::Snow, 6).unwrap();
+        let lit = [4, 10, 5];
+        put(&mut s, lit, fire);
+        s.ignite_around(lit, None);
+        assert_ne!(s.world.state(LEAF, Kind::Burning), 0, "the leaf did not catch");
+        assert_eq!(s.world.state(LEAF, Kind::Snow), 0, "a burning block kept its snow");
+
+        // snow keeps falling on the burning leaf. At 0.3 mm/h it does not rain the fire out (that
+        // takes 0.5 mm/h), so the leaf burns on, and the sweep must not give it snow back
+        s.sim_env_override = Some(sim::Env { temp_dc: -50, humidity: 90, wind_dms: [0, 0], rain_tenths: 3, snowing: true });
+        for _ in 0..5 {
+            s.sim_run(1);
+            assert_ne!(s.world.state(LEAF, Kind::Burning), 0, "the leaf stopped burning in the test");
+            assert_eq!(s.world.state(LEAF, Kind::Snow), 0, "a burning block gained snow");
+        }
+    }
+
+    /// A forest over x and z -96..96 with a grass floor at y 10, as fire's forest tests build it
+    /// (theirs is smaller): plants root on the grass. Wide, so the forest's cover (a grass tuft is
+    /// a small share of it) is in the cells the tests look at.
+    fn forest(s: &mut WorldState) {
+        let grass = id(s, "grass");
+        for x in -96..96 {
+            for z in -96..96 {
+                put(s, [x, 10, z], grass);
+            }
+        }
+        let settings = Component::Settings(Settings { json: r#"{"biome":"forest"}"#.into() });
+        let paint = Component::BiomePaint(vox_core::entity::BiomePaint { at: [-96, -96], size: [192, 192], biome: "forest".into() });
+        let seq = s.seq + 1;
+        s.entities.put(seq, 0, "unit".into(), None, None, settings).expect("a settings entity");
+        s.entities.put(seq + 1, 0, "unit".into(), None, None, paint).expect("a biome paint");
+        s.seq = seq + 1;
+        s.refresh_from_entities();
+    }
+
+    /// The plants the forest grows in the 4 m cells near the origin (the grass floor's cells).
+    fn plants_near_origin(s: &mut WorldState) -> Vec<flora::Plant> {
+        let mut out = Vec::new();
+        for cx in -6..6 {
+            for cz in -6..6 {
+                let skips = s.rules.root_skips();
+                out.extend(s.flora.at_cell([cx, cz], &s.world, &s.cfg.palette, &skips).cloned());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_tree_takes_snow_on_its_ground_and_a_shrub_does_not() {
+        use vox_art::grow::Species;
+        let path = db("plant-anchors");
+        let mut s = open(&path, true);
+        forest(&mut s);
+        let found = plants_near_origin(&mut s);
+        let tree = found.iter().find(|p| snow::snow_plant(p.species)).expect("no tree near the origin").clone();
+        // the forest grows shrubs (its ground cover that is not a tree); it grows no grass tuft here
+        let shrub = found.iter().find(|p| p.species == Species::Shrub).expect("no shrub near the origin").clone();
+        s.sim_env_override = Some(snowfall());
+        s.sim_run(200);
+        assert_eq!(s.world.state(tree.anchor, Kind::Snow), 10, "a tree's ground took no snow");
+        assert_eq!(s.world.state(shrub.anchor, Kind::Snow), 0, "a shrub's ground took snow");
+    }
+
+    #[test]
+    fn a_plant_whose_ground_is_dug_out_takes_no_snow() {
+        let path = db("plant-dug");
+        let mut s = open(&path, true);
+        forest(&mut s);
+        let tree = plants_near_origin(&mut s).into_iter().find(|p| snow::snow_plant(p.species)).expect("no tree near the origin");
+        put(&mut s, tree.anchor, 0);
+        s.sim_env_override = Some(snowfall());
+        s.sim_run(50);
+        assert_eq!(s.world.state(tree.anchor, Kind::Snow), 0, "an air anchor took snow");
     }
 }

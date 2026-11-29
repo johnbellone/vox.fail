@@ -24,6 +24,7 @@
 
 use crate::entity::{Component, EntityId, EntityWhy};
 use crate::travel::{DoorState, Frame, Motion};
+use crate::state::StateChange;
 use crate::world::{Bounds, Cell, ChunkKey, Why};
 use serde::{Deserialize, Serialize};
 
@@ -35,8 +36,24 @@ use serde::{Deserialize, Serialize};
 /// position, size and level is at the new scale, so an older client must not come in); 11:
 /// crossings carry motion and a frame (`ToServer::Through`'s `motion`, `ToClient::Travel`'s
 /// `motion` and `frame`, `ToClient::Prepare`, `ToClient::DoorState`; ADR 0004); 12: streaming by
-/// view radius (`ToServer::View`, `ToClient::FarTile`; docs/design/chunk-streaming.md).
-pub const PROTOCOL: u32 = 12;
+/// view radius (`ToServer::View`, `ToClient::FarTile`; docs/design/chunk-streaming.md); 13:
+/// per-block state (`ToClient::ChunkState`, `ToClient::State`, `Keyframe::snow`;
+/// docs/design/block-state.md).
+pub const PROTOCOL: u32 = 13;
+
+/// The player number of the edits fire makes (a block burnt, a leaf gone to air). No real player
+/// has it, so a client never takes such an edit for its own confirmation; it is logged as "fire".
+/// Not `u32::MAX`: that is the server's number for a watcher (who is no player), so it must not
+/// be taken for one.
+pub const FIRE_PLAYER: u32 = u32::MAX - 1;
+/// Most [`StateChange`]s in one [`ToClient::State`]. The receivers' cap: a longer one is refused
+/// whole. (At most 13 bytes an entry, so this stays under [`MAX_MESSAGE`].)
+pub const MAX_STATE_CHANGES: usize = 4096;
+
+/// Whether a [`ToClient::State`] is one to apply: no longer than [`MAX_STATE_CHANGES`].
+pub fn sane_changes(v: &[StateChange]) -> bool {
+    v.len() <= MAX_STATE_CHANGES
+}
 
 /// The most chunks of full detail a client may ask for round it, before the world's own limit
 /// clamps it further (64 chunks: 512 m).
@@ -244,6 +261,14 @@ pub enum ToClient {
     /// client checks it with [`far_tile_ok`] before reading `bytes`. Added last, so older
     /// messages keep their numbers.
     FarTile { key: [i32; 3], depth: u8, bytes: Vec<u8> },
+    /// The per-block state of the chunk `key` (protocol 13, docs/design/block-state.md): after
+    /// the [`ToClient::Chunk`] for it, and sent only for chunks that have any. `data` is
+    /// [`crate::state::ChunkStates::encode`]. Added last, so older messages keep their numbers.
+    ChunkState { key: ChunkKey, data: Vec<u8> },
+    /// State changes, once per simulation tick, in the order they were made (protocol 13). At most
+    /// [`MAX_STATE_CHANGES`]; see [`sane_changes`]. Added last, so older messages keep their
+    /// numbers.
+    State(Vec<StateChange>),
 }
 
 /// Whether a far tile from the network is one to read: not too deep, and no bigger than a frame.
@@ -324,6 +349,11 @@ mod tests {
             ToClient::Prepare { url: "/w/sea/ws".into(), ticket: None, frame: Frame::moved([0.0, -8000.0, 0.0]) },
             ToClient::DoorState { portal: "Down Gate".into(), state: DoorState::Restricted(crate::travel::Restriction::Party) },
             ToClient::FarTile { key: [-1, 0, 3], depth: 6, bytes: vec![0xff, 3, 0, 1] },
+            ToClient::ChunkState { key: ChunkKey([0, -2, 5]), data: vec![1, 2, 3] },
+            ToClient::State(vec![
+                StateChange { cell: [1, -2, 3], kind: 1, value: 40_000 },
+                StateChange { cell: [1, -2, 3], kind: 9, value: 0 },
+            ]),
         ];
         for m in msgs {
             let back: ToClient = decode(&encode(&m)).unwrap();
@@ -437,6 +467,8 @@ mod tests {
         assert_eq!(encode(&ToClient::DoorState { portal: String::new(), state: DoorState::Unknown })[0], 18);
         assert_eq!(encode(&ToClient::FarTile { key: [0; 3], depth: 0, bytes: vec![] })[0], 19);
         assert_eq!(encode(&ToServer::View(View { centre: ChunkKey([0; 3]), radius: 0, rings: 0, budget_kbps: 0 }))[0], 11);
+        assert_eq!(encode(&ToClient::ChunkState { key: ChunkKey([0; 3]), data: vec![] })[0], 20);
+        assert_eq!(encode(&ToClient::State(vec![]))[0], 21);
     }
 
     #[test]
@@ -466,6 +498,27 @@ mod tests {
         let back: ToServer = decode(&bytes).unwrap();
         assert_eq!(back, ToServer::Voice(p.clone()));
         assert!(!p.valid());
+    }
+
+    #[test]
+    fn state_changes_are_capped_and_fire_has_its_own_player() {
+        let one = StateChange { cell: [0; 3], kind: 1, value: 1 };
+        assert!(sane_changes(&vec![one; MAX_STATE_CHANGES]));
+        assert!(!sane_changes(&vec![one; MAX_STATE_CHANGES + 1]));
+        // the largest a State can be, with the biggest cells a world allows, stays a frame
+        let far = StateChange { cell: [-((1 << 20) - 1), (1 << 20) - 1, -((1 << 20) - 1)], kind: 4, value: u16::MAX };
+        let bytes = encode(&ToClient::State(vec![far; MAX_STATE_CHANGES]));
+        assert!(bytes.len() < MAX_MESSAGE, "a full State is {} bytes", bytes.len());
+        assert_ne!(FIRE_PLAYER, u32::MAX, "u32::MAX is the watchers' number");
+    }
+
+    #[test]
+    fn state_messages_are_never_dropped() {
+        // nothing re-sends a state change, so a full queue drops the player rather than the
+        // change (world.rs `send_to`); a pose or a keyframe is made up by the next one
+        let one = StateChange { cell: [0; 3], kind: 1, value: 1 };
+        assert!(!ToClient::State(vec![one]).droppable());
+        assert!(!ToClient::ChunkState { key: ChunkKey([0; 3]), data: vec![1] }.droppable());
     }
 
     #[test]

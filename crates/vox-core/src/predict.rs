@@ -1,6 +1,7 @@
 //! A player's view of the world: the blocks the server has confirmed, with the player's own
 //! edits on top until the server answers them. Edits show at once; a refused one disappears.
 
+use crate::state::{ChunkStates, Kind, StateChange};
 use crate::wire::Applied;
 use crate::world::{Cell, ChunkKey, Chunk, Why, World};
 
@@ -112,9 +113,33 @@ impl View {
         (self.get(cell) != before).then_some(cell)
     }
 
-    /// A whole chunk from the server.
+    /// A whole chunk from the server. Its states are dropped, as the world's are; the server
+    /// sends them next with [`View::chunk_state`].
     pub fn chunk(&mut self, k: ChunkKey, c: Chunk) {
         self.confirmed.put_chunk(k, c);
+    }
+
+    /// The states of chunk `k`, right after its [`View::chunk`] (empty removes them).
+    pub fn chunk_state(&mut self, k: ChunkKey, s: ChunkStates) {
+        self.confirmed.put_states(k, s);
+    }
+
+    /// State changes from the server, applied to the confirmed world. Unknown kinds are skipped.
+    pub fn state_changes(&mut self, changes: &[StateChange]) {
+        for ch in changes {
+            self.confirmed.apply_state_change(ch);
+        }
+    }
+
+    /// The state of `kind` at `c` as this player sees it. The predicted edits are not a world, so
+    /// a cell whose predicted block differs from the confirmed one reads 0: the block there is
+    /// not the one its state was about. The confirmed world clears the state itself when the
+    /// server's edit lands ([`World::set`]).
+    pub fn state(&self, c: Cell, kind: Kind) -> u16 {
+        if self.get(c) != self.confirmed.get(c) {
+            return 0;
+        }
+        self.confirmed.state(c, kind)
     }
 
     /// Edits not answered yet.
@@ -210,5 +235,44 @@ mod tests {
         let _b = v.edit([0, 0, 0], 2).unwrap();
         assert_eq!(v.refused(a), None);
         assert_eq!(v.get([0, 0, 0]), 2);
+    }
+
+    #[test]
+    fn a_predicted_block_hides_the_state_it_would_clear() {
+        let mut v = View::new(World::new(Bounds::default(), 4));
+        // blocks first: a block change clears the states at its cell
+        v.confirmed.set([0, 0, 0], 2);
+        v.confirmed.set([1, 0, 0], 2);
+        // the chunk's states come as one blob, which replaces any earlier ones
+        let mut s = ChunkStates::new();
+        s.set(0, Kind::Char, 7).unwrap();
+        s.set(0, Kind::Burning, 99).unwrap();
+        s.set(1, Kind::Burning, 50).unwrap();
+        v.chunk_state(ChunkKey::of([0, 0, 0]), s);
+        assert_eq!(v.state([0, 0, 0], Kind::Char), 7);
+        assert_eq!(v.state([0, 0, 0], Kind::Burning), 99);
+        // a local edit to a cell shows at once, and its state reads 0 until the server answers
+        let id = v.edit([0, 0, 0], 3).unwrap();
+        assert_eq!(v.state([0, 0, 0], Kind::Char), 0);
+        assert_eq!(v.state([0, 0, 0], Kind::Burning), 0);
+        assert_eq!(v.state([1, 0, 0], Kind::Burning), 50, "other cells are not affected");
+        // the server's answer lands: the block changes, so the confirmed states go with it
+        v.applied(&applied(1, 9, id, [0, 0, 0], 3), 9);
+        assert_eq!(v.confirmed.state([0, 0, 0], Kind::Char), 0);
+        assert_eq!(v.confirmed.state([0, 0, 0], Kind::Burning), 0);
+        assert_eq!(v.state([1, 0, 0], Kind::Burning), 50);
+    }
+
+    #[test]
+    fn state_changes_apply_to_the_confirmed_world() {
+        let mut v = View::new(World::new(Bounds::default(), 4));
+        v.state_changes(&[
+            StateChange { cell: [3, 3, 3], kind: 3, value: 8 },
+            StateChange { cell: [3, 3, 3], kind: 200, value: 1 },
+        ]);
+        assert_eq!(v.confirmed.state([3, 3, 3], Kind::Snow), 8);
+        v.state_changes(&[StateChange { cell: [3, 3, 3], kind: 3, value: 0 }]);
+        assert_eq!(v.confirmed.state([3, 3, 3], Kind::Snow), 0);
+        assert!(v.confirmed.states(ChunkKey::of([3, 3, 3])).is_none(), "an empty chunk keeps no entry");
     }
 }

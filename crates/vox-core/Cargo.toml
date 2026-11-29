@@ -12,3 +12,5 @@ ed25519-dalek = "2"
 base64 = "0.22"
 # the neighbour link's proofs (keyed hashes of the world secret); already built for vox-format, wasm too
 blake3 = "1"
+# plant shapes are part of the rules the server and clients share (`plants`); vox-art depends on nothing of ours
+vox-art = { path = "../vox-art" }

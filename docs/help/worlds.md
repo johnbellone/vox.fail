@@ -75,6 +75,20 @@ Commands:
 - `world:time:18.5` or `world:time:auto` (on earth skies; `auto` is a day every 24 minutes)
 - `world:clouds:0.7`
 
+## Fire, snow and icicles
+
+A `fire` block lights the wood next to it. Place one against a log, plank, leaf or tree root that
+you may build on, and the fire spreads through the wood, faster in warm, dry, windy weather.
+Leaves burn away. Logs and planks char and stay where they are, and a whole tree burns down to
+a charred trunk. Rain puts a fire out where the rain can reach it.
+
+Fire does not spread into a plot that the person who lit it may not build on. Claim a plot to
+keep your builds safe; a build outside a plot can burn.
+
+Snow falls on the ground in cold weather and melts when it warms. It settles on leaves and round
+the roots of trees, and a strong gust blows it off. When the air is between -6 and 2 °C, icicles
+hang under the edge of a snowy roof.
+
 ## Plots, authority and raids
 
 Authority is the currency every world shares. You start with 25, and you earn more by staying

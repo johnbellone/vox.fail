@@ -198,8 +198,9 @@ export function EditorPage() {
       const want = new URLSearchParams(location.search).get("world") ?? "";
       const t = await post<Token>("/api/token");
       // the id ("yard") is what links carry; a name ("The Yard") is accepted for links made by other pages
-      const found = t.worlds.find((w) => w.id === want) ?? t.worlds.find((w) => w.name === want);
-      if (!found) throw new Error(want ? `there is no world called ${want}` : "name the world to edit, as /edit?world=yard");
+      // with no world named (the page's own link, /edit), the first world on the list
+      const found = want ? (t.worlds.find((w) => w.id === want) ?? t.worlds.find((w) => w.name === want)) : t.worlds[0];
+      if (!found) throw new Error(want ? `there is no world called ${want}` : "there is no world to edit");
       if (cancelled) return;
       setWorld(found);
       setPageContext({ world: `${found.name} (${found.id}), editing` });

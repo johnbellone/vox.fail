@@ -1,6 +1,6 @@
 # ADR 0001: Simulation state in the sparse voxel octree
 
-- **Status:** proposed
+- **Status:** accepted in part (0.2): per-block state and the sim tick shipped as a world-level state table, not in the octree; octree summaries remain proposed
 - **Date:** 2026-11-28
 - **Decider:** the owner
 - **Builds on:** [chunk-streaming.md](../design/chunk-streaming.md) §5 (the far-field octree) and

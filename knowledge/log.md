@@ -1,4 +1,7 @@
 ## 2026-11-29
+* **Creation** [2026-11-29T20:02:57Z]: Documented concept `status/release-0-2.md` (Release 0.2.0 status (ready to tag)); set stale_after 2027-01-28. — Release 0.2.0 status concept
+* **Update** [2026-11-29T20:02:29Z]: Updated concept `status/current-state.md`. — noop
+* **Update** [2026-11-29T20:02:29Z]: Updated concept `decisions/block-state-fire-snow-collision.md`. — Release 0.2.0 shipped: facts brought up to the final implementation, status stable
 * **Update** [2026-11-29T04:57:12Z]: Updated concept `decisions/alpha-reports-to-github.md`. — reports carry the player's position from the browser client
 * **Update** [2026-11-29T02:21:07Z]: Updated concept `decisions/alpha-reports-to-github.md`. — link related concepts
 * **Creation** [2026-11-29T02:20:54Z]: Documented concept `decisions/alpha-reports-to-github.md` (Closed alpha banner and reports filed as GitHub issues). — Alpha banner and report form (bead vox-34v)

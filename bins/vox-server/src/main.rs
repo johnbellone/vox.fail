@@ -2,7 +2,8 @@
 //! [--seed data/levels/void.json] [--blocks data/blocks.json] [--max-players 100] [--max-watchers 200] [--trust-moves]
 //! [--voice-radius <blocks, default 64, which is 16 m>]
 //! [--directory-key <hex or file> [--guests]] [--directory-url http://127.0.0.1:7700]
-//! [--snapshots <dir> | --no-snapshots] [--snapshot-every <seconds>] [--oxen [<binary>]]`.
+//! [--snapshots <dir> | --no-snapshots] [--snapshot-every <seconds>] [--oxen [<binary>]]
+//! [--fire off|on] [--fire-cap <1 to 4096: burning cells spreading per tick, default 256>] [--snow off|on]`.
 //!
 //! Snapshots (vox-format) go to `<db>.snapshots/` by default: the zones that changed (and their regions), every
 //! five minutes and on closing, kept a week. With `--oxen` (or `VOX_OXEN=<binary>`; the
@@ -19,6 +20,13 @@
 //!
 //! With `--directory-key`, players must sign in at the directory (vox-directory) and bring
 //! its token; they go by the name in it. `--guests` lets people in without one too.
+//!
+//! Fire (docs/design/block-state.md) is on by default: a placed `fire` block lights the wood
+//! round it, and fire spreads and burns out. `--fire off` turns it off; `--fire-cap` bounds the
+//! work one tick does.
+//!
+//! Snow (docs/design/block-state.md §2) falls on exposed tops in cold snowfall and melts or blows off;
+//! `--snow off` turns it off.
 //!
 //! A new database is filled from the seed level; after that the world is whatever its
 //! players built. Ctrl-C (or SIGTERM) saves and stops. Put it behind TLS (a reverse proxy or Cloudflare)
@@ -38,6 +46,7 @@ async fn main() {
     let palette = vox_core::palette_names(&blocks).expect("block palette");
     let mut cfg = vox_server::Config::new(arg("--db").unwrap_or_else(|| "world.db".into()), palette);
     cfg.block_size = vox_core::block_size(&blocks).expect("block palette");
+    cfg.blocks_json = Some(blocks.clone());
     cfg.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
     cfg.name = arg("--name").unwrap_or_else(|| "void".into());
     // a new world starts as the void, the first world everyone enters
@@ -45,7 +54,8 @@ async fn main() {
     cfg.seed = std::fs::read_to_string(&seed).ok();
     cfg.level = seed.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     if let Err(e) = vox_server::flags::apply(&mut cfg, &args) {
-        panic!("{e}");
+        eprintln!("vox-server: {e}");
+        std::process::exit(2);
     }
     vox_server::flags::listening(&mut cfg, &listen, false);
     // one world alone may put its snapshots anywhere

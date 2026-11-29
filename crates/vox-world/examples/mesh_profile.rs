@@ -75,7 +75,7 @@ fn copy_region(world: &World, lo: IVec3, size: i32, out: &mut Vec<u16>) {
     }
 }
 
-/// Mesh one chunk the way `spawn_chunk` does: copy the chunk and a block all round it into a
+/// Mesh one chunk (a close copy of `spawn_chunk`'s stages: the client now folds the remap into one pass and feeds `mesh_cells` a lazy iterator, so the copy+remap+gather column here overstates its cost): copy the chunk and a block all round it into a
 /// padded grid, remap it, gather the cells (its non-air blocks), `mesh_cells` with merge on, then
 /// the mesh builds (the packed one for solid blocks, the standard one for the rest, and only
 /// where there are faces). The Bevy mesh is built without an App: plain calls.
@@ -120,7 +120,7 @@ fn mesh_chunk(world: &World, key: ChunkKey, pal: &Palette, rects: &HashMap<Strin
             world.get(p.to_array())
         }
     };
-    let blocks::Meshes { opaque, glass, water, flame } = blocks::mesh_cells(cells, get, pal, rects, true);
+    let blocks::Meshes { opaque, glass, water, flame } = blocks::mesh_cells(cells, get, |_| 0, pal, rects, true);
     let t2 = Instant::now();
     for (i, part) in [&opaque, &glass, &water, &flame].into_iter().enumerate() {
         rec.faces[i] = part.faces();

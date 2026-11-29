@@ -75,6 +75,8 @@ before the tag), by hand or by an agent:
    - `okf validate knowledge --strict --drift` passes with no errors and no warnings.
 3. Merge, then tag the merge commit.
 
+Release notes live in `docs/releases/<version>.md` (for 0.2.0, `docs/releases/0.2.0.md`).
+
 Push a version tag: `git tag v0.5.0 && git push origin v0.5.0`. `.github/workflows/release.yml`
 then:
 

@@ -19,6 +19,13 @@ A Vox world is a shared block space that stays: what people build is kept.
 decides who hears each voice: players within that radius, and raid party members in the same
 world at any distance.
 
+**Fire and snow:** `--fire off|on` (default `on`) lets a placed `fire` block light the wood beside it
+and spread; `--fire-cap <1 to 4096>` (default 256) bounds how many burning cells spread in one tick;
+`--snow off|on` (default `on`) turns snow on or off. Fire's changes are logged as `fire`, and a
+snapshot restore undoes them. Fire can char and burn builds that no one has claimed, so claim plots
+to protect them. The state these keep is in a `chunk_state` table, made when the world opens. What
+changes for players and for running servers in 0.2 is in [the 0.2.0 release notes](../releases/0.2.0.md).
+
 ## Play Vox from a web page
 
 Players sign in on a web page, make their character there, and walk into the Void in the
@@ -166,6 +173,7 @@ the world sends. `--detail desktop|browser|mobile` picks a profile. These tune i
 
 | flag | meaning | desktop / browser / mobile |
 | --- | --- | --- |
+| `--far-view_m <m>` | draw distance: full detail out to this far, 16 to 256 (the haze ends at the last ring) | 128 / 64 / 32 |
 | `--far-far 0\|1` | keep and draw far tiles | on / on / on |
 | `--far-march 0\|1` | ray-march the far field instead of the rings (needs HDR) | off / off / off |
 | `--far-march_m <m>` | farthest the march reaches (held to full detail x 2^rings) | 1024 / 512 / 0 |
@@ -175,6 +183,10 @@ the world sends. `--detail desktop|browser|mobile` picks a profile. These tune i
 | `--far-far_depth <1-9>` | finest far cell: 9 is 0.5 m, 6 is 4 m | 9 / 8 / 6 |
 | `--far-far_kbps <kbps>` | far tile budget | 2000 / 768 / 384 |
 | `--far-far_mb <mb>` | memory kept for far tiles | 64 / 16 / 8 |
+| `--far-far_ambient <0-4>` | scales the march's ambient light so far terrain matches the rings | 0.5 / 0.5 / 0.5 |
+
+The fog ends where the last ring ends (`view_m` x 2^rings, 1024 m on the desktop), or at 1.5 times
+`view_m` with the far field off, so the haze stops where the drawn terrain stops.
 
 The march is off everywhere because the rings measured cheaper on an integrated GPU; the numbers,
 how to repeat them (`tools/dev/far_bench.sh`) and what is not yet measured are in
@@ -195,7 +207,8 @@ These exist and are not covered above (`bins/vox-server/src/flags.rs`, `main.rs`
   undone. vox.fail runs `--no-snapshots`: there, Litestream's copy in R2 is the history.
 - **Testing and tools:** `--trust-moves` (positions taken unchecked; test and automation worlds),
   `--props <folder>` (default `data/props`), `--blocks <file>`, `--link-base <url>` (where
-  neighbouring worlds dial).
+  neighbouring worlds dial). `VOX_WEATHER_PRESTEP=<secs>` (default 120, held to 0 to 3600) is how long
+  the air is run before anyone arrives; a test knob for shots of a weather already under way.
 - **vox-host:** `--data <dir>` (default `.`); dungeon copies: `--instance-idle <minutes>` (5),
   `--instances-most <n>` (50), `--instance-players <n>` (8).
 - **The far view:** a flag can also be written `--far-<key>=<value>`. Values are held in range:
