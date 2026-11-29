@@ -3,7 +3,7 @@ type: Analysis
 title: "Player Capacity: An Estimate from the Code (2026-11-28)"
 description: "About 25 to 40 players a world on a full core as built, because every pose goes to every player; 150 to 300 with pose interest filtering; thousands across an atlas; nothing load-tested."
 tags: [status, analysis, scaling, performance, vox-server, networking]
-generated: { by: agent/mcp, at: "2026-11-29T03:59:24Z" }
+generated: { by: agent/mcp, at: "2026-11-29T04:06:37Z" }
 status: draft
 stale_after: 2027-01-28
 ---
@@ -39,3 +39,6 @@ The configured cap is 100 a world (`max_players`, `bins/vox-server/src/lib.rs:17
 A measured bot run (`vox-6iq.1.17`); a larger container; a smaller or delta-coded pose; a per-world thread budget in `vox-host`.
 
 Related: `status/project-audit-2026-11-28`, `architecture/chunk-streaming-design`, `architecture/world-scaling-design`.
+
+# Related Concepts
+- [Plan (proposed): Scaling vox.fail in Production](../architecture/production-scaling-plan.md): The four-step plan to raise these numbers on vox.fail, with costs.

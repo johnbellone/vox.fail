@@ -1,4 +1,8 @@
 ## 2026-11-29
+* **Update** [2026-11-29T04:06:37Z]: Updated concept `status/project-audit-2026-11-28.md`. — Production scaling beads added (vox-6iq.5).
+* **Relate** [2026-11-29T04:06:37Z]: Linked `architecture/deployment.md` to `architecture/production-scaling-plan.md` (Proposed changes to the one-container deployment as players grow: caps, container size, splitting the directory and worlds.).
+* **Relate** [2026-11-29T04:06:37Z]: Linked `status/player-capacity-estimate.md` to `architecture/production-scaling-plan.md` (The four-step plan to raise these numbers on vox.fail, with costs.).
+* **Creation** [2026-11-29T04:06:30Z]: Documented concept `architecture/production-scaling-plan.md` (Plan (proposed): Scaling vox.fail in Production); set stale_after 2027-01-28. — Recommendations for scaling production after the capacity estimate; beads under vox-6iq.5.
 * **Relate** [2026-11-29T04:01:13Z]: Linked `project/game-mode-ideas.md` to `status/player-capacity-estimate.md` (The per-world player limit that bounds any mode gathering a crowd.).
 * **Relate** [2026-11-29T04:01:13Z]: Linked `status/project-audit-2026-11-28.md` to `project/game-mode-ideas.md` (Ten game modes that build on what only this project has, following the audit's gameplay findings.).
 * **Relate** [2026-11-29T04:01:13Z]: Linked `status/project-audit-2026-11-28.md` to `status/player-capacity-estimate.md` (How many players a world holds as built, and why pose relay is the limit.).
