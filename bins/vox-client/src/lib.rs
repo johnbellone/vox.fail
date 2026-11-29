@@ -105,6 +105,7 @@ pub fn app(start: Start, assets: String) -> App {
     let start_edit = start.edit;
     let level = if cfg!(target_arch = "wasm32") { Level::Medium } else { Level::High };
     // screenshots at a set size (`VOX_SCREENSHOT_SIZE=960x540`), so pictures stay comparable
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut window = bevy::window::WindowResolution::default();
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((w, h)) = std::env::var("VOX_SCREENSHOT_SIZE").ok().and_then(|s| {

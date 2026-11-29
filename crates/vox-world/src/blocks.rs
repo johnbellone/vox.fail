@@ -314,8 +314,6 @@ pub fn tile_average(px: &TilePixels) -> [f32; 3] {
 /// tile that can't be read (its error is noted).
 pub fn block_colours(pal: &Palette, dir: &Path) -> Vec<[f32; 4]> {
     let mut out = vec![[0.0f32; 4]; 2 * (pal.defs.len() + 1)];
-    // the same scale the atlas's emissive uses (`setup`)
-    let glow_k = pal.defs.iter().map(|d| d.glow).fold(0.0, f32::max).max(1.0);
     let mut seen: HashMap<String, Option<[f32; 3]>> = HashMap::new();
     let mut colour = |name: &str| -> Option<[f32; 3]> {
         if let Some(c) = seen.get(name) {

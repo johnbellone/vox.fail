@@ -54,7 +54,8 @@ async fn main() {
     cfg.seed = std::fs::read_to_string(&seed).ok();
     cfg.level = seed.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     if let Err(e) = vox_server::flags::apply(&mut cfg, &args) {
-        panic!("{e}");
+        eprintln!("vox-server: {e}");
+        std::process::exit(2);
     }
     vox_server::flags::listening(&mut cfg, &listen, false);
     // one world alone may put its snapshots anywhere
