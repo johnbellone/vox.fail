@@ -122,6 +122,47 @@ async fn authority_is_earned_and_spent() {
 }
 
 #[tokio::test]
+async fn presence_pays_only_for_minutes_the_player_moved() {
+    let (_d, base) = serve().await;
+    let ann = P::new(&base, "Ann").await;
+    let start = ann.authority().await;
+    let at = json!([40.2, 1.0, 40.7]);
+    // nine minutes of moving, then half an hour standing still: idle minutes neither pay nor
+    // cost progress, so one more minute of moving completes the ten
+    for _ in 0..9 {
+        report(&base, "void", json!([{ "account": ann.id, "at": at, "active": true }])).await;
+    }
+    for _ in 0..30 {
+        report(&base, "void", json!([{ "account": ann.id, "at": at, "active": false }])).await;
+    }
+    assert_eq!(ann.authority().await, start, "nine minutes of moving and idle ones pay nothing yet");
+    report(&base, "void", json!([{ "account": ann.id, "at": at, "active": true }])).await;
+    assert_eq!(ann.authority().await, start + 1, "the tenth minute of moving pays one");
+}
+
+#[tokio::test]
+async fn blocks_still_earn_while_a_player_stands_still() {
+    let (_d, base) = serve().await;
+    let bob = P::new(&base, "Bob").await;
+    let start = bob.authority().await;
+    // 200 blocks added net, reported by a player who did not move: one authority, as before
+    let (st, _) = report(&base, "void", json!([{ "account": bob.id, "at": [40.2, 1.0, 40.7], "edits": 200, "active": false }])).await;
+    assert_eq!(st, 200);
+    assert_eq!(bob.authority().await, start + 1);
+}
+
+#[test]
+fn a_report_without_active_is_read_as_active() {
+    // a world server from before `active` sends none: its players keep earning as they did
+    let old: game::Presence = serde_json::from_value(json!({ "account": 5, "at": [1.0, 2.0, 3.0], "edits": 7 })).unwrap();
+    assert!(old.active);
+    assert_eq!(old.edits, 7);
+    let idle: game::Presence = serde_json::from_value(json!({ "account": 5, "active": false })).unwrap();
+    assert!(!idle.active);
+    assert_eq!(idle.edits, 0);
+}
+
+#[tokio::test]
 async fn plots_portals_and_what_worlds_enforce() {
     let (_d, base) = serve().await;
     let ann = P::new(&base, "Ann").await;

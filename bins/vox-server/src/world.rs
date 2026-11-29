@@ -281,6 +281,7 @@ impl WorldState {
             last_build: None,
             kept_away: HashMap::new(),
             kept_away_order: VecDeque::new(),
+            net: Net::default(),
             plan: None,
             plan_at: Instant::now(),
             fire,
@@ -315,6 +316,35 @@ impl WorldState {
             s.snaps = Some(snaps);
         }
         Ok(s)
+    }
+
+    /// The players a world reports to the directory, one entry per signed-in account (its
+    /// connections together): where it stands (an active connection's position, else any), the
+    /// blocks it added net since the last report (`Net::pay`: a debt stays, to be paid off by later
+    /// placements), and whether it moved since the last report (`active` if any connection did:
+    /// presence pays only for that).
+    fn report_players(&mut self) -> Vec<serde_json::Value> {
+        let mut seen: HashMap<u64, (Option<[f32; 3]>, bool)> = HashMap::new();
+        for p in self.players.values_mut() {
+            let Some(a) = p.account else { continue };
+            // the first report after joining has nothing to compare with: not active yet
+            let moved_now = match (p.at, p.reported_at) {
+                (Some(now), Some(before)) => moved(before, now),
+                _ => false,
+            };
+            p.reported_at = p.at;
+            let (at, active) = seen.entry(a).or_insert((None, false));
+            if moved_now || at.is_none() {
+                *at = p.at;
+            }
+            *active |= moved_now;
+        }
+        seen.into_iter()
+            .map(|(a, (at, active))| {
+                let edits = self.net.pay(a);
+                serde_json::json!({ "account": a, "at": at, "edits": edits, "active": active })
+            })
+            .collect()
     }
 
     pub(super) fn run(mut self, mut rx: mpsc::Receiver<Event>) {
@@ -369,15 +399,7 @@ impl WorldState {
                     });
                 }
                 Event::Report(reply) => {
-                    let players: Vec<serde_json::Value> = self
-                        .players
-                        .values_mut()
-                        .filter_map(|p| {
-                            let a = p.account?;
-                            let placed = std::mem::take(&mut p.placed);
-                            Some(serde_json::json!({ "account": a, "at": p.at, "edits": placed }))
-                        })
-                        .collect();
+                    let players = self.report_players();
                     let _ = reply.send(serde_json::json!({
                         "world": self.cfg.name, "level": self.cfg.level, "spawn": self.spawn, "players": players,
                     }));
@@ -790,7 +812,7 @@ impl WorldState {
             Some(a) => self.take_away(a),
             None => VecDeque::new(),
         };
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, placed: 0, edits, pending: None, kept, doors: HashMap::new(), interest, far });
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, pending: None, kept, doors: HashMap::new(), interest, far });
     }
 
     /// Send `conn` on to `url`, arriving at `arrive` moving as `motion` (both in the arriving
@@ -1224,6 +1246,8 @@ impl WorldState {
             };
             self.fire.step(world, &self.rules, tick, self.sim_seed, self.cfg.fire_cap, &mut env, &mut exposed, &may, &mut plants_near, &mut plant_cells)
         };
+        // the igniters of the blocks this tick's burnouts take to air: `step` has forgotten them
+        let mut burnt_by: HashMap<[i32; 3], Option<u64>> = self.fire.take_burnt_air().into_iter().collect();
         let mut applied = Vec::new();
         let mut burnt = Vec::new();
         let mut refused = 0usize;
@@ -1257,6 +1281,11 @@ impl WorldState {
                         refused += 1;
                         continue;
                     };
+                    // a fire that burns out takes back what its igniter added there: burning the
+                    // leaves a player placed counts as breaking them. Fire lit by nobody charges nobody.
+                    if let Some(Some(a)) = burnt_by.remove(&cell) {
+                        self.net.count(a, old, block);
+                    }
                     self.flora.invalidate_column(cell[0], cell[2]);
                     self.seq += 1;
                     self.log.push((self.seq, now_unix(), "fire".into(), None, cell, old, block));
@@ -2748,8 +2777,8 @@ impl WorldState {
                     }
                     Ok(old) => {
                         self.flora.invalidate_column(cell[0], cell[2]);
-                        if block != 0 {
-                            p.placed = p.placed.saturating_add(1);
+                        if let Some(a) = p.account {
+                            self.net.count(a, old, block);
                         }
                         self.seq += 1;
                         let a = Applied { seq: self.seq, player: p.id, id, cell, block };
@@ -2979,11 +3008,384 @@ mod kept_tests {
     }
 }
 
+#[cfg(test)]
+mod net_tests {
+    //! What a report says about a player: the blocks they added net (a block into air counts, a
+    //! break takes one back, a replacement or no change counts nothing), and whether they moved
+    //! since the last report. No socket: edits go through `message`, the report through
+    //! `report_players`.
+
+    use super::*;
+
+    /// Where the test player stands (feet, in blocks): every cell the tests edit is in reach.
+    const AT: [f32; 3] = [0.5, 3.0, 0.5];
+
+    fn open(name: &str) -> WorldState {
+        let dir = std::env::temp_dir().join(format!("vox-net-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        let mut c = Config::new(p.to_str().unwrap(), vec!["grass".into(), "stone".into()]);
+        c.name = "unit".into();
+        // the tests make thousands of edits in a row: the edit rate is not what they check
+        c.edit_rate = 1_000_000.0;
+        WorldState::open(c).unwrap()
+    }
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A world with the real palette and burn rules (leaves burn, fire is on), in dry air.
+    fn open_burning(name: &str) -> WorldState {
+        let dir = std::env::temp_dir().join(format!("vox-net-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        let mut c = Config::new(p.to_str().unwrap(), vox_core::palette_names(BLOCKS).unwrap());
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        c.fire = true;
+        c.edit_rate = 1_000_000.0;
+        let mut s = WorldState::open(c).unwrap();
+        s.sim_env_override = Some(sim::Env::dry());
+        s
+    }
+
+    fn block_id(s: &WorldState, name: &str) -> u16 {
+        (s.cfg.palette.iter().position(|n| n == name).unwrap() + 1) as u16
+    }
+
+    /// A signed-in player joins standing at `at`. The receiver must live as long as the test: a
+    /// player whose channel is closed is removed.
+    fn join(s: &mut WorldState, at: [f32; 3]) -> (u64, mpsc::Receiver<Message>) {
+        let (tx, rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], Some(7), Some(at), None);
+        (1, rx)
+    }
+
+    fn edit(s: &mut WorldState, conn: u64, cell: [i32; 3], block: u16) {
+        s.message(conn, ToServer::Edit { id: 0, cell, block });
+    }
+
+    /// Moves the player on `conn` to `to`, as a pose they could reach would.
+    fn move_to(s: &mut WorldState, conn: u64, to: [f32; 3]) {
+        s.players.get_mut(&conn).unwrap().at = Some(to);
+    }
+
+    /// The report's (edits, active) for the one signed-in player in the world.
+    fn report(s: &mut WorldState) -> (i64, bool) {
+        let v = s.report_players();
+        assert_eq!(v.len(), 1, "one signed-in player is reported");
+        (v[0]["edits"].as_i64().unwrap(), v[0]["active"].as_bool().expect("the report says whether the player moved"))
+    }
+
+    /// `n` by `n` cells at height `y`, from the origin, all in reach of `AT`.
+    fn square(n: i32, y: i32) -> Vec<[i32; 3]> {
+        (0..n).flat_map(|x| (0..n).map(move |z| [x, y, z])).collect()
+    }
+
+    #[test]
+    fn placing_and_breaking_the_same_block_over_and_over_earns_nothing() {
+        let mut s = open("loop");
+        let (conn, _rx) = join(&mut s, AT);
+        let c = [1, 0, 1];
+        for _ in 0..1000 {
+            edit(&mut s, conn, c, 1);
+            edit(&mut s, conn, c, 0);
+        }
+        assert_eq!(s.world.get(c), 0, "the cell is air again");
+        assert_eq!(report(&mut s).0, 0, "a block placed and broken again adds nothing net");
+    }
+
+    #[test]
+    fn placing_blocks_reports_each_once() {
+        let mut s = open("place");
+        let (conn, _rx) = join(&mut s, AT);
+        let cells: Vec<[i32; 3]> = (0..3).flat_map(|y| square(10, y)).collect();
+        assert_eq!(cells.len(), 300);
+        for &c in &cells {
+            assert_eq!(s.world.get(c), 0, "the test cells start as air");
+            edit(&mut s, conn, c, 1);
+        }
+        assert_eq!(report(&mut s).0, 300, "each block placed into air counts once");
+        assert_eq!(report(&mut s).0, 0, "the next report starts again");
+    }
+
+    #[test]
+    fn breaking_blocks_then_placing_them_back_earns_nothing() {
+        let mut s = open("break");
+        let (conn, _rx) = join(&mut s, AT);
+        let cells = square(10, 0);
+        for &c in &cells {
+            s.world.set(c, 1);
+        }
+        for &c in &cells {
+            edit(&mut s, conn, c, 0);
+        }
+        assert_eq!(report(&mut s).0, 0, "breaking takes nothing from a report");
+        for &c in &cells {
+            edit(&mut s, conn, c, 1);
+        }
+        assert_eq!(report(&mut s).0, 0, "placing them back pays off the breaks, and nothing more");
+    }
+
+    #[test]
+    fn a_break_is_paid_off_by_later_placements() {
+        let mut s = open("debt");
+        let (conn, _rx) = join(&mut s, AT);
+        let cells = square(10, 0);
+        for &c in &cells {
+            s.world.set(c, 1);
+            edit(&mut s, conn, c, 0);
+        }
+        assert_eq!(report(&mut s).0, 0, "a break owes the next placements");
+        // 150 new blocks, one layer up: the first 100 pay off the breaks
+        let more: Vec<[i32; 3]> = square(10, 1).into_iter().chain(square(10, 2).into_iter().take(50)).collect();
+        for &c in &more {
+            edit(&mut s, conn, c, 1);
+        }
+        assert_eq!(report(&mut s).0, 50, "only the placements past the breaks count");
+    }
+
+    #[test]
+    fn replacing_a_block_counts_only_the_placement_into_air() {
+        let mut s = open("replace");
+        let (conn, _rx) = join(&mut s, AT);
+        let c = [2, 0, 2];
+        edit(&mut s, conn, c, 1);
+        edit(&mut s, conn, c, 2);
+        edit(&mut s, conn, c, 2);
+        edit(&mut s, conn, [3, 0, 3], 0);
+        assert_eq!(report(&mut s).0, 1, "one block into air; the replacement and the no-ops count nothing");
+    }
+
+    #[test]
+    fn building_without_moving_is_not_active() {
+        let mut s = open("idle-build");
+        let (conn, _rx) = join(&mut s, AT);
+        assert!(!report(&mut s).1, "the first report has nothing to compare with");
+        for x in 0..5 {
+            edit(&mut s, conn, [x, 0, 1], 1);
+        }
+        let (edits, active) = report(&mut s);
+        assert_eq!(edits, 5);
+        assert!(!active, "edits alone are not presence");
+    }
+
+    #[test]
+    fn a_player_is_active_only_after_moving_since_the_last_report() {
+        let mut s = open("moves");
+        let (conn, _rx) = join(&mut s, AT);
+        assert!(!report(&mut s).1, "the first report has nothing to compare with");
+        assert!(!report(&mut s).1, "standing still");
+        move_to(&mut s, conn, [AT[0] + 3.0, AT[1], AT[2]]);
+        assert!(report(&mut s).1, "three blocks across since the last report");
+        assert!(!report(&mut s).1, "and not again until they move");
+        move_to(&mut s, conn, [AT[0] + 3.0, AT[1] + 1.5, AT[2]]);
+        assert!(report(&mut s).1, "a jump up counts too");
+    }
+
+    /// The squares of `square` at each height in `ys`: 100 cells per height.
+    fn layers(ys: &[i32]) -> Vec<[i32; 3]> {
+        ys.iter().flat_map(|&y| square(10, y)).collect()
+    }
+
+    /// A signed-in player of `account` on `conn`, joined at `AT`. Its receiver must be kept.
+    fn join_conn(s: &mut WorldState, conn: u64, account: u64) -> mpsc::Receiver<Message> {
+        let (tx, rx) = mpsc::channel(16_384);
+        s.join(conn, tx, PROTOCOL, "Ann".into(), vec![], Some(account), Some(AT), None);
+        rx
+    }
+
+    /// Sets `cells` to a block (stone's id 1 here), as they were before a player broke them.
+    fn fill(s: &mut WorldState, cells: &[[i32; 3]]) {
+        for &c in cells {
+            s.world.set(c, 1);
+        }
+    }
+
+    #[test]
+    fn a_debt_follows_the_account_across_leaving_and_rejoining() {
+        let mut s = open("debt-rejoin");
+        let _first = join_conn(&mut s, 1, 7);
+        for &c in &layers(&[1, 2]) {
+            edit(&mut s, 1, c, 1);
+        }
+        assert_eq!(report(&mut s).0, 200, "200 placed");
+        let broken = layers(&[0, 3]);
+        fill(&mut s, &broken);
+        for &c in &broken {
+            edit(&mut s, 1, c, 0);
+        }
+        s.leave(1);
+        let _again = join_conn(&mut s, 1, 7);
+        for &c in &layers(&[4, 5]) {
+            edit(&mut s, 1, c, 1);
+        }
+        assert_eq!(report(&mut s).0, 0, "the 200 placed after rejoining only pay off the 200 broken before leaving");
+    }
+
+    #[test]
+    fn two_connections_of_one_account_share_one_net() {
+        let mut s = open("two-conns");
+        let _a = join_conn(&mut s, 1, 7);
+        let _b = join_conn(&mut s, 2, 7);
+        for &c in &layers(&[1, 2]) {
+            edit(&mut s, 1, c, 1);
+        }
+        let broken = layers(&[0, 3]);
+        fill(&mut s, &broken);
+        for &c in &broken {
+            edit(&mut s, 2, c, 0);
+        }
+        let v = s.report_players();
+        assert_eq!(v.len(), 1, "one account is one entry, however many connections it has");
+        assert_eq!(v[0]["edits"].as_i64(), Some(0), "200 placed by one connection, 200 broken by the other");
+        s.leave(2);
+        assert_eq!(report(&mut s).0, 0, "the breaking connection leaving does not bring the debt back");
+    }
+
+    #[test]
+    fn the_net_is_bounded_per_account_and_zero_is_not_stored() {
+        let mut n = Net::default();
+        let last = NET_ACCOUNTS as u64 + 1;
+        for a in 1..=last {
+            n.count(a, 0, 1);
+        }
+        assert_eq!(n.by_account.len(), NET_ACCOUNTS, "the oldest account is dropped at the bound");
+        assert_eq!(n.get(1), 0, "the one that became non-zero first is gone");
+        assert_eq!(n.get(last), 1, "the newest is kept");
+        // account 9 goes back to zero: it is not stored, so nothing else is dropped when it returns
+        n.count(9, 1, 0);
+        assert_eq!(n.by_account.len(), NET_ACCOUNTS - 1, "a zero is not stored");
+        n.count(9, 0, 1);
+        assert_eq!(n.get(2), 1, "no account was dropped for account 9 coming back");
+    }
+
+    #[test]
+    fn the_net_is_clamped_and_a_debt_is_paid_only_by_placements() {
+        let mut n = Net::default();
+        for _ in 0..5_000 {
+            n.count(42, 0, 1);
+        }
+        assert_eq!(n.get(42), EDITS_REPORTED_MOST, "the credit is capped");
+        assert_eq!(n.pay(42), EDITS_REPORTED_MOST);
+        assert_eq!(n.get(42), 0, "paying takes the credit");
+        n.count(43, 1, 0);
+        assert_eq!(n.pay(43), 0, "a debt is not paid out");
+        assert_eq!(n.get(43), -1, "and stays");
+    }
+
+    /// Places 200 leaves as account 7, lights them from a fire block beside them (lit by
+    /// `igniter`), lets them burn out, and returns the report's edits for account 7.
+    fn burn_out_placed_leaves(name: &str, igniter: Option<u64>) -> i64 {
+        let mut s = open_burning(name);
+        let leaves = block_id(&s, "leaves");
+        let fire = block_id(&s, "fire");
+        let _rx = join_conn(&mut s, 1, 7);
+        let cells = layers(&[0, 1]);
+        for &c in &cells {
+            edit(&mut s, 1, c, leaves);
+        }
+        // the fire block is put in as the world's own (no edit, so it is not counted)
+        let spark = [-1, 0, 0];
+        s.world.set(spark, fire);
+        s.ignite_around(spark, igniter);
+        assert!(!s.fire.is_empty(), "the leaves beside the fire did not light");
+        s.sim_run(400);
+        assert!(cells.iter().all(|&c| s.world.get(c) == 0), "the leaves did not all burn out");
+        assert!(s.fire.is_empty(), "the fire did not end");
+        report(&mut s).0
+    }
+
+    #[test]
+    fn fire_that_burns_out_leaves_a_player_placed_counts_as_breaking_them() {
+        assert_eq!(burn_out_placed_leaves("burnout", Some(7)), 0, "200 placed, 200 burnt by their own igniter");
+    }
+
+    #[test]
+    fn fire_lit_by_nobody_charges_nobody() {
+        assert_eq!(burn_out_placed_leaves("nobody", None), 200, "the burnt leaves are not charged to anyone");
+    }
+}
+
 pub(super) fn within_reach(at: Option<[f32; 3]>, cell: [i32; 3]) -> bool {
     let Some(at) = at else { return false };
     let eye = [at[0], at[1] + EYES, at[2]];
     let d2: f32 = (0..3).map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2)).sum();
     d2 <= REACH * REACH
+}
+
+/// The most blocks a report carries for one player, and the most a player's debt may be. The
+/// directory pays for at most this many per report too (`EDITS_REPORTED_MOST` there), so the two
+/// are kept equal on purpose. The debt cap keeps a long break spree to one report's worth of debt.
+const EDITS_REPORTED_MOST: i64 = 4_800;
+
+/// How far (in blocks) a player must go across, or up or down, between two reports to count as
+/// having moved. A player standing still does not drift this far; a walk or a jump does.
+const MOVED_ACROSS: f32 = 2.0;
+const MOVED_UP: f32 = 1.0;
+
+/// Accounts whose net the world keeps (a bound on memory). The account whose net became non-zero
+/// longest ago is dropped first.
+const NET_ACCOUNTS: usize = 4_096;
+
+/// The blocks each signed-in account added net in this world: a block into air is +1, a block
+/// broken to air is -1, and a replacement or no change is nothing. So placing and breaking the same
+/// cell earns nothing, and a replacement is not a new block. Only non-zero values are stored. A
+/// debt (negative) is kept until later placements pay it off, and it is kept across leaving and
+/// rejoining: the account's, not the connection's.
+#[derive(Default)]
+pub(super) struct Net {
+    by_account: HashMap<u64, i64>,
+    /// the accounts stored, the one that became non-zero longest ago first
+    order: VecDeque<u64>,
+}
+
+impl Net {
+    fn get(&self, account: u64) -> i64 {
+        self.by_account.get(&account).copied().unwrap_or(0)
+    }
+
+    /// Counts one accepted change to a block. Clamped to `EDITS_REPORTED_MOST` either way.
+    pub(super) fn count(&mut self, account: u64, old: u16, block: u16) {
+        let change = match (old, block) {
+            (0, b) if b != 0 => 1,
+            (o, 0) if o != 0 => -1,
+            _ => 0,
+        };
+        if change != 0 {
+            self.set(account, (self.get(account) + change).clamp(-EDITS_REPORTED_MOST, EDITS_REPORTED_MOST));
+        }
+    }
+
+    /// Takes what a report owes an account: its positive net, which is then zero. A debt stays.
+    pub(super) fn pay(&mut self, account: u64) -> i64 {
+        let net = self.get(account);
+        self.set(account, net.min(0));
+        net.max(0)
+    }
+
+    fn set(&mut self, account: u64, value: i64) {
+        if value == 0 {
+            if self.by_account.remove(&account).is_some() {
+                self.order.retain(|&a| a != account);
+            }
+            return;
+        }
+        if self.by_account.insert(account, value).is_none() {
+            self.order.push_back(account);
+            while self.order.len() > NET_ACCOUNTS {
+                let Some(old) = self.order.pop_front() else { break };
+                self.by_account.remove(&old);
+            }
+        }
+    }
+}
+
+/// Did a player move between two reports? See `MOVED_ACROSS`.
+fn moved(before: [f32; 3], now: [f32; 3]) -> bool {
+    let across = ((now[0] - before[0]).powi(2) + (now[2] - before[2]).powi(2)).sqrt();
+    across > MOVED_ACROSS || (now[1] - before[1]).abs() > MOVED_UP
 }
 
 /// The cell a position (feet, in blocks) stands in.

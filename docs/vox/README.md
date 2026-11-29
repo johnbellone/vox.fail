@@ -73,9 +73,13 @@ the form says reports are off. The banner's wording and its switch are in
 `apps/site/src/report/alpha.ts`.
 
 **Authority, coins, the inventory, friends and raids.** Authority is the currency every
-world shares: 25 to start, then one for every 10 minutes in a world and every 200 blocks you
-place (up to 60 a day), and 15 for each raid your party wins. It can't be sent: it's spent on
-feats. **Claim a plot** (20): 64 × 64 blocks (16 m) around where you last stood (in the last week), at least 12 m from the spawn, up to six in a world, holding up to two portals, which only you, or a
+world shares: 25 to start, then one for every 10 minutes you move in a world and every 200 blocks
+you add net (up to 60 a day), and 15 for each raid your party wins. Standing still or only talking
+earns no time, and the first minute after you enter a world does not count. A block placed into air
+adds one; a block you break takes one away, which later placements pay off (the debt is kept for
+your account in that world, up to 4800 blocks). A block placed over another, or a block placed and
+broken again, adds nothing. A block that fire burns out counts as broken, against the player whose
+fire lit it. It can't be sent: it's spent on feats. **Claim a plot** (20): 64 × 64 blocks (16 m) around where you last stood (in the last week), at least 12 m from the spawn, up to six in a world, holding up to two portals, which only you, or a
 group you share it with, can build in. **Open a portal** (30): a doorway in your plot to another
 world. **Issue a currency** (100): a world's owner gives it its own coin, with a fixed supply,
 which anyone can then send to anyone. **Dungeons**: the Low Door, south of the Circle in the Void, leads into the Crypt. A doorway

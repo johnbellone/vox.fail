@@ -172,7 +172,7 @@ function Standing({ wallet }: { wallet: Wallet }) {
           </Text>
           <Progress value={Math.min(100, (e.today / Math.max(1, e.daily)) * 100)} aria-hidden />
           <Text fz="sm" c="moon.5">
-            One for every {e.minutes_per} minutes in a world and every {e.edits_per} blocks you place.
+            One for every {e.minutes_per} minutes you move in a world and every {e.edits_per} blocks you add (net of those you break).
           </Text>
         </Stack>
       </Group>

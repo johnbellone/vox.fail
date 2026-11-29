@@ -47,9 +47,10 @@ pub const COST_PLOT: i64 = 20;
 pub const COST_PORTAL: i64 = 30;
 pub const COST_CURRENCY: i64 = 100;
 pub const COST_RAID: i64 = 10;
-/// Earning: one authority per this many minutes in a world, and per this many blocks placed,
-/// up to `DAILY` a day. A wall the same size in metres takes four times the quarter-metre
-/// blocks it took in half-metre ones, so the blocks per authority went up four times too.
+/// Earning: one authority per this many minutes in a world (minutes the player moved, see
+/// `Presence::active`), and per this many blocks added net, up to `DAILY` a day. A wall the same
+/// size in metres takes four times the quarter-metre blocks it took in half-metre ones, so the
+/// blocks per authority went up four times too.
 pub const MINUTES_PER: i64 = 10;
 pub const EDITS_PER: i64 = 200;
 /// The most blocks placed a world may report for one player in one report (a minute).
@@ -1110,8 +1111,17 @@ pub struct Report {
 pub struct Presence {
     pub account: u64,
     pub at: Option<[f64; 3]>,
+    /// blocks added net since the last report (the world counts them; a break owes them back)
     #[serde(default)]
     pub edits: i64,
+    /// whether the player moved since the last report: only then does a minute count toward
+    /// `MINUTES_PER`. Missing from older world servers' reports, which count as active, as before.
+    #[serde(default = "yes")]
+    pub active: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub(crate) async fn report(State(d): State<Directory>, h: HeaderMap, Json(r): Json<Report>) -> Res<Json<Value>> {
@@ -1147,15 +1157,17 @@ pub(crate) async fn report(State(d): State<Directory>, h: HeaderMap, Json(r): Js
             )
             .map_err(oops)?;
         }
-        earned_total += earn(&tx, p.account, p.edits.clamp(0, EDITS_REPORTED_MOST), &wname)?;
+        earned_total += earn(&tx, p.account, p.edits.clamp(0, EDITS_REPORTED_MOST), &wname, p.active)?;
     }
     let finished = raids(&tx, &r.world, &wname, &here)?;
     tx.commit().map_err(oops)?;
     Ok(Json(json!({ "players": here.len(), "earned": earned_total, "raids_finished": finished })))
 }
 
-/// A minute in a world with `edits` blocks placed: authority as it adds up. Returns how much.
-fn earn(db: &Connection, account: u64, edits: i64, world: &str) -> Res<i64> {
+/// A report from a world: `edits` blocks added net, and a minute if the player was `active` (moved
+/// since the last report; an idle minute is not counted at all, so it costs no progress either).
+/// Blocks earn whether or not the player moved. Returns the authority earned.
+fn earn(db: &Connection, account: u64, edits: i64, world: &str, active: bool) -> Res<i64> {
     let today = day();
     let (mut minutes, mut placed, mut earned, was) = db
         .query_row("SELECT minutes, edits, earned, day FROM activity WHERE account = ?1", params![account as i64], |r| {
@@ -1167,7 +1179,9 @@ fn earn(db: &Connection, account: u64, edits: i64, world: &str) -> Res<i64> {
     if was != today {
         earned = 0;
     }
-    minutes += 1;
+    if active {
+        minutes += 1;
+    }
     placed += edits;
     let due = minutes / MINUTES_PER + placed / EDITS_PER;
     minutes %= MINUTES_PER;
