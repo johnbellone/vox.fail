@@ -1,0 +1,11 @@
+label: islands/off
+frames: 500
+frame_ms: median 18.290 p95 73.649 max 99.166
+gpu_main_opaque_ms: median 2.980 p95 3.087 max 3.185
+gpu_far_march_ms: median n/a p95 n/a max n/a
+gpu_main_transparent_ms: median 0.021 p95 0.023 max 0.034
+far_ms: median 0.002 p95 0.004 max 0.007
+frames over 16.7 ms: 351
+frames over 33.3 ms: 109
+far build_ms max: 0.000
+rss_kb max: 426956

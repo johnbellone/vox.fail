@@ -1,0 +1,11 @@
+label: sea_walk/march
+frames: 500
+frame_ms: median 25.319 p95 38.861 max 1566.104
+gpu_main_opaque_ms: median 1.895 p95 3.007 max 4.422
+gpu_far_march_ms: median 7.423 p95 8.652 max 8.782
+gpu_main_transparent_ms: median 0.943 p95 2.256 max 2.527
+far_ms: median 0.002 p95 0.005 max 9.527
+frames over 16.7 ms: 465
+frames over 33.3 ms: 70
+far build_ms max: 5.739
+rss_kb max: 831452

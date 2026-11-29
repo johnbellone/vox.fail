@@ -21,6 +21,9 @@ pub const DEFAULT_KBPS: u32 = 8000;
 pub const MOST_KBPS: u32 = 64_000;
 /// Seconds of budget that may be saved up.
 const BURST_SECONDS: f64 = 1.0;
+/// The share of a view's budget the chunks get; far tiles get a quarter (far.rs), so the two
+/// together stay within the budget.
+pub const CHUNK_SHARE: f64 = 0.75;
 
 /// What a world allows a view.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,7 +140,7 @@ impl Interest {
     /// budget lasts (`size` gives each one's bytes). At least one goes out whenever the budget
     /// isn't in debt, so a chunk bigger than a second's budget still gets through.
     pub fn take_paced(&mut self, dt: f64, size: impl Fn(ChunkKey) -> usize) -> Vec<ChunkKey> {
-        let per_second = self.view.budget_kbps as f64 * 1000.0 / 8.0;
+        let per_second = self.view.budget_kbps as f64 * 1000.0 / 8.0 * CHUNK_SHARE;
         self.tokens = (self.tokens + per_second * dt.max(0.0)).min(per_second * BURST_SECONDS);
         let mut out = Vec::new();
         while self.tokens > 0.0 {
@@ -264,15 +267,15 @@ mod tests {
 
     #[test]
     fn sending_is_paced_to_the_budget_but_never_stalls() {
-        // 80 kbps is 10,000 bytes a second
+        // 80 kbps is 10,000 bytes a second, and the chunks get three quarters of it: 7,500
         let mut i = Interest::new(View { budget_kbps: 80, ..view([0, 0, 0], 4) }, LIMITS, bounds());
         let keys: Vec<ChunkKey> = (0..4).map(|x| ChunkKey([x, 0, 0])).collect();
         i.queue(keys.iter().copied());
-        // a tenth of a second: 1,000 bytes, so one 3,000-byte chunk goes (and the budget is in debt)
+        // a tenth of a second: 750 bytes, so one 3,000-byte chunk goes (and the budget is in debt)
         assert_eq!(i.take_paced(0.1, |_| 3000).len(), 1);
         assert!(i.take_paced(0.1, |_| 3000).is_empty(), "still paying for the first");
-        // a second's worth (the most that saves up): three more
-        assert_eq!(i.take_paced(1.0, |_| 3000).len(), 3);
+        // a second's worth (saved up to 6,000 after the debt): two more
+        assert_eq!(i.take_paced(1.0, |_| 3000).len(), 2);
         // one bigger than a second's budget still goes
         let mut big = Interest::new(View { budget_kbps: 8, ..view([0, 0, 0], 4) }, LIMITS, bounds());
         big.queue(keys[..1].iter().copied());

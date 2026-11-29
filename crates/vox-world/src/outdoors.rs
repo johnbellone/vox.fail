@@ -107,6 +107,10 @@ pub struct SkyMaterial {
 }
 
 impl Material for SkyMaterial {
+    /// The dome's depth is 0 (infinity), see `shaders/sky.wesl`.
+    fn vertex_shader() -> ShaderRef {
+        "shaders/sky.wesl".into()
+    }
     fn fragment_shader() -> ShaderRef {
         "shaders/sky.wesl".into()
     }

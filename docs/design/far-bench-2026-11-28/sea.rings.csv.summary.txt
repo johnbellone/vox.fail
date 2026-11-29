@@ -1,0 +1,11 @@
+label: sea/rings
+frames: 500
+frame_ms: median 23.795 p95 38.573 max 42.200
+gpu_main_opaque_ms: median 3.102 p95 3.266 max 4.590
+gpu_far_march_ms: median n/a p95 n/a max n/a
+gpu_main_transparent_ms: median 2.674 p95 2.780 max 3.845
+far_ms: median 0.002 p95 0.003 max 0.040
+frames over 16.7 ms: 500
+frames over 33.3 ms: 158
+far build_ms max: 0.000
+rss_kb max: 862412

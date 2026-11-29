@@ -3,7 +3,7 @@ type: Component
 title: "vox-core: Shared Rules, Wire Format and Tokens"
 description: "The engine-free crate that holds block chunks, edit checks, ray casts, body movement, levels, weather, the world wire format and token signing."
 tags: [component, vox-core, rust, blocks]
-generated: { by: agent/mcp, at: "2026-11-28T03:24:20Z" }
+generated: { by: agent/cli, at: "2026-11-28T19:31:25Z" }
 status: stable
 code_refs: [crates/vox-core/src/]
 ---
@@ -43,3 +43,7 @@ Everything from the network is untrusted: use checked arithmetic, reject non-fin
 - [Decision: Keep vox-core Free of Bevy](../decisions/core-without-bevy.md): why it has no engine
 - [Decision: The World Editor](../decisions/world-editor.md): the entity and edit rules it serves
 - [Quarter-metre blocks](quarter-metre-blocks-decision.md): the block size and how saved worlds were converted
+
+
+## Far field (octree, tree64)
+`octree.rs`: far tiles (256 m cubes, 0.5 m cells, `Tile` build/edit/lookup/visit/visit_region/encode/decode with caps). `tree64.rs`: the GPU's 64-tree built from tiles (`Tree64`, `to_words`, `validate_words`) and its CPU march (`cast` in f64, `cast_view` in f32, the exact twin of the shader). Pure, wasm32-safe. See `docs/design/far-field-octree.md` and `docs/design/tree64.md`.

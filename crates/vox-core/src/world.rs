@@ -258,7 +258,7 @@ impl Chunk {
     }
 }
 
-fn varint(out: &mut Vec<u8>, mut v: u32) {
+pub(crate) fn varint(out: &mut Vec<u8>, mut v: u32) {
     loop {
         let byte = (v & 0x7f) as u8;
         v >>= 7;
@@ -270,17 +270,29 @@ fn varint(out: &mut Vec<u8>, mut v: u32) {
     }
 }
 
-fn read_varint(data: &[u8], pos: &mut usize) -> Result<u32, String> {
+/// Reads a varint written by [`varint`], and only that form, so each number has one set of
+/// bytes: at most five bytes, the fifth at most 0x0F (it must fit a u32), and no padding (a
+/// multi-byte number whose last byte is 0 could have been written shorter). Every failure gives
+/// the same error, so a bad byte says nothing more.
+pub(crate) fn read_varint(data: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let start = *pos;
     let mut v: u32 = 0;
     for shift in (0..35).step_by(7) {
-        let byte = *data.get(*pos).ok_or("chunk data ends mid-number")?;
+        let byte = *data.get(*pos).ok_or("bad varint")?;
         *pos += 1;
+        // The fifth byte carries the top four bits of a u32; more would be lost.
+        if shift == 28 && byte > 0x0F {
+            return Err("bad varint".into());
+        }
         v |= ((byte & 0x7f) as u32) << shift;
         if byte & 0x80 == 0 {
+            if *pos - start > 1 && byte == 0 {
+                return Err("bad varint".into());
+            }
             return Ok(v);
         }
     }
-    Err("bad number in chunk data".into())
+    Err("bad varint".into())
 }
 
 /// The blocks a world may use: lo inclusive, hi exclusive.

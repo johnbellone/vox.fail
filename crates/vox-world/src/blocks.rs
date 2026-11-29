@@ -291,6 +291,58 @@ fn mips(mut level: Vec<[f32; 4]>, mut w: usize, mut h: usize, enc: impl Fn([f32;
     out
 }
 
+/// A tile's average colour in linear light (rgb, 0-1). The exact sRGB curve, so a mid grey (128)
+/// is about 0.2159. Alpha is left out: the far field's colour table has no use for it.
+pub fn tile_average(px: &TilePixels) -> [f32; 3] {
+    let lin = |c: u8| {
+        let c = c as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let mut sum = [0.0f64; 3];
+    for p in &px.rgba {
+        for (s, &c) in sum.iter_mut().zip(p[..3].iter()) {
+            *s += f64::from(lin(c));
+        }
+    }
+    let n = px.rgba.len().max(1) as f64;
+    [(sum[0] / n) as f32, (sum[1] / n) as f32, (sum[2] / n) as f32]
+}
+
+/// The far field's colour table, indexed by this palette's id: `[2 * id]` is the block's top
+/// colour, `[2 * id + 1]` its side colour (linear rgb, from `tile_average`). Alpha is the glow:
+/// the block's own `glow` strength (the near meshes' emissive is `glow` times the glow map). Id 0 (air) is zero, and so is any
+/// tile that can't be read (its error is noted).
+pub fn block_colours(pal: &Palette, dir: &Path) -> Vec<[f32; 4]> {
+    let mut out = vec![[0.0f32; 4]; 2 * (pal.defs.len() + 1)];
+    // the same scale the atlas's emissive uses (`setup`)
+    let glow_k = pal.defs.iter().map(|d| d.glow).fold(0.0, f32::max).max(1.0);
+    let mut seen: HashMap<String, Option<[f32; 3]>> = HashMap::new();
+    let mut colour = |name: &str| -> Option<[f32; 3]> {
+        if let Some(c) = seen.get(name) {
+            return *c;
+        }
+        let c = match load_tile(dir, name) {
+            Ok(px) => Some(tile_average(&px)),
+            Err(e) => {
+                crate::note!("[blocks] far colour: {e}");
+                None
+            }
+        };
+        seen.insert(name.to_string(), c);
+        c
+    };
+    for (i, d) in pal.defs.iter().enumerate() {
+        let glow = d.glow.max(0.0);
+        if let Some(c) = colour(&d.top) {
+            out[2 * (i + 1)] = [c[0], c[1], c[2], glow];
+        }
+        if let Some(c) = colour(d.side()) {
+            out[2 * (i + 1) + 1] = [c[0], c[1], c[2], glow];
+        }
+    }
+    out
+}
+
 fn image(bytes: Vec<u8>, w: usize, h: usize, format: TextureFormat) -> Image {
     let mut img = Image::new_uninit(Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 }, TextureDimension::D2, format, RenderAssetUsages::RENDER_WORLD);
     img.data = Some(bytes);
@@ -932,6 +984,37 @@ pub fn sky_mesh() -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_average_is_linear_light() {
+        let flat = |c: [u8; 4]| TilePixels { rgba: vec![c; TILE * TILE], height: vec![0.0; TILE * TILE], glow: vec![0.0; TILE * TILE] };
+        let grey = tile_average(&flat([128, 128, 128, 255]));
+        assert!(grey.iter().all(|&c| (c - 0.2159).abs() < 0.001), "{grey:?}");
+        assert_eq!(tile_average(&flat([0, 0, 0, 255])), [0.0; 3]);
+        assert_eq!(tile_average(&flat([255, 255, 255, 0])), [1.0; 3], "alpha is not averaged in");
+        let red = tile_average(&flat([255, 0, 0, 255]));
+        assert!((red[0] - 1.0).abs() < 1e-6 && red[1] == 0.0 && red[2] == 0.0);
+    }
+
+    #[test]
+    fn block_colours_follow_the_palette() {
+        let pal = palette();
+        let dir = crate::files::base().join("assets/blocks/tiles");
+        let cols = block_colours(&pal, &dir);
+        assert_eq!(cols.len(), 2 * (pal.defs.len() + 1));
+        assert_eq!(cols[0], [0.0; 4], "air");
+        assert_eq!(cols[1], [0.0; 4], "air's side");
+        let stone = pal.id("stone").unwrap() as usize;
+        assert!(cols[2 * stone][..3].iter().any(|&c| c > 0.0), "stone is not black");
+        assert_eq!(cols[2 * stone][3], 0.0, "stone does not glow");
+        let lamp = pal.id("lamp").unwrap() as usize;
+        assert!(cols[2 * lamp][3] > 0.0, "a lamp glows");
+        let glow_k = pal.defs.iter().map(|d| d.glow).fold(0.0, f32::max);
+        assert!(cols[2 * lamp][3] <= glow_k, "the glow is the block's own strength, as the near emissive uses it");
+        // grass: its top and its side are different tiles
+        let grass = pal.id("grass").unwrap() as usize;
+        assert_ne!(cols[2 * grass], cols[2 * grass + 1]);
+    }
 
     fn palette() -> Palette {
         Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json")

@@ -143,3 +143,26 @@ magma, and the nearest lamps and fires lighting what's around them. On earth the
 change: `world:time:18.5`, or `world:time:auto` for a day every 24 minutes; `world:clouds:0.7`.
 A level chooses its own sky, time, weather, camera, block bar and portals in a `"world"`
 object. Quality **high** for shadows, bloom and the volume of fog.
+
+## Draw distance and the far field (client)
+
+The client draws full detail out to its profile's distance (128 m on the desktop, 64 m in a
+browser, 32 m on a phone) and the far terrain beyond it as coarser mesh rings built from far tiles
+the world sends. `--detail desktop|browser|mobile` picks a profile. These tune it (flags, or the
+`VOX_FAR_<KEY>` environment variable; the flag wins):
+
+| flag | meaning | desktop / browser / mobile |
+| --- | --- | --- |
+| `--far-far 0\|1` | keep and draw far tiles | on / on / on |
+| `--far-march 0\|1` | ray-march the far field instead of the rings (needs HDR) | off / off / off |
+| `--far-march_m <m>` | farthest the march reaches (held to full detail x 2^rings) | 1024 / 512 / 0 |
+| `--far-march_steps <n>` | most steps per ray | 160 / 96 / 0 |
+| `--far-footprint_px <px>` | a march node stops refining under this many pixels | 1 / 1.5 / 2 |
+| `--far-tree_mb <mb>` | the march's tree buffer, at most 96 | 64 / 16 / 0 |
+| `--far-far_depth <1-9>` | finest far cell: 9 is 0.5 m, 6 is 4 m | 9 / 8 / 6 |
+| `--far-far_kbps <kbps>` | far tile budget | 2000 / 768 / 384 |
+| `--far-far_mb <mb>` | memory kept for far tiles | 64 / 16 / 8 |
+
+The march is off everywhere because the rings measured cheaper on an integrated GPU; the numbers,
+how to repeat them (`tools/dev/far_bench.sh`) and what is not yet measured are in
+[far-bench-2026-11-28.md](../design/far-bench-2026-11-28.md).

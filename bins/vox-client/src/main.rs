@@ -5,6 +5,9 @@
 //! that lets guests in. `--world` defaults to the Void at vox.fail (`--world
 //! ws://127.0.0.1:7780/ws` for one on this machine). `--detail browser` or `--detail mobile`
 //! draws and keeps as little as a browser or a phone would (`vox_world::detail`), to try them.
+//! `--far-<key> <value>` (or `--far-<key>=<value>`) overrides one of its far-field numbers, such
+//! as `--far-march 0` or `--far-march_m 1500`; `VOX_FAR_<KEY>` in the environment does the same,
+//! and the command line wins. The keys are in `vox_world::detail::OVERRIDE_KEYS`.
 
 // a release build on Windows opens no console window beside the game (as block_avatar)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -32,9 +35,32 @@ fn main() {
         // the in-world editor is a page feature: only the browser client starts it
         edit: false,
         detail: arg("--detail"),
+        far: far_overrides(&args),
     }
     .from_token();
     vox_client::app(start, root.join("assets").to_string_lossy().into_owned()).run();
+}
+
+/// The far-field overrides as `key=value` pairs: `--far-<key>` on the command line, else the
+/// `VOX_FAR_<KEY>` environment variable.
+fn far_overrides(args: &[String]) -> Vec<String> {
+    vox_world::detail::OVERRIDE_KEYS
+        .iter()
+        .filter_map(|key| {
+            let flag = format!("--far-{key}");
+            let inline = format!("{flag}=");
+            let from_args = args.iter().enumerate().find_map(|(i, a)| {
+                if a.as_str() == flag {
+                    // a following flag is not this flag's value
+                    args.get(i + 1).filter(|v| !v.starts_with("--")).cloned()
+                } else {
+                    a.strip_prefix(inline.as_str()).map(String::from)
+                }
+            });
+            let value = from_args.or_else(|| std::env::var(format!("VOX_FAR_{}", key.to_ascii_uppercase())).ok().filter(|v| !v.trim().is_empty()))?;
+            Some(format!("{key}={value}"))
+        })
+        .collect()
 }
 
 /// The folder holding data/ and assets/: here, or above the executable.

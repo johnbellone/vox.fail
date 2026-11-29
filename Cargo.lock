@@ -7164,6 +7164,7 @@ dependencies = [
  "bevy",
  "cpal",
  "js-sys",
+ "naga",
  "png",
  "postcard",
  "serde",

@@ -8,3 +8,4 @@
 * [Documentation Drift: Where the Docs Disagree with the Code](documentation-drift.md) - A list of stale or contradictory statements in docs/PROJECT.md and the READMEs, so agents know which source to trust.
 * [Repository and Disk Hygiene Findings](repository-hygiene.md) - Untracked runtime files, a 141 GB worktree build directory, an unpushed branch, and other housekeeping items found during analysis.
 * [Props: Phases and Open Questions](props-phases-and-open-questions.md) - The six build phases for the prop pipeline and the questions still open; nothing is built yet.
+* [Render Hot Path: Measured Meshing Costs and Follow-ups (2026-11-27)](render-hot-path.md) - Where chunk meshing time, memory and entities go on the sea, islands and Void; what was read in the render path; and the follow-up beads filed (vox-cti.28 to .34).

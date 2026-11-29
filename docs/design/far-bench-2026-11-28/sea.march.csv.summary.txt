@@ -1,0 +1,11 @@
+label: sea/march
+frames: 500
+frame_ms: median 28.030 p95 29.456 max 30.820
+gpu_main_opaque_ms: median 3.097 p95 3.192 max 3.474
+gpu_far_march_ms: median 5.908 p95 6.115 max 6.458
+gpu_main_transparent_ms: median 2.418 p95 2.538 max 2.682
+far_ms: median 0.003 p95 0.006 max 0.024
+frames over 16.7 ms: 500
+frames over 33.3 ms: 0
+far build_ms max: 4.700
+rss_kb max: 817512

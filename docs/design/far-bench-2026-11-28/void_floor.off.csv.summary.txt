@@ -1,0 +1,11 @@
+label: void_floor/off
+frames: 500
+frame_ms: median 29.494 p95 40.366 max 43.946
+gpu_main_opaque_ms: median 0.722 p95 0.747 max 0.767
+gpu_far_march_ms: median n/a p95 n/a max n/a
+gpu_main_transparent_ms: median 0.015 p95 0.017 max 0.037
+far_ms: median 0.002 p95 0.004 max 0.019
+frames over 16.7 ms: 499
+frames over 33.3 ms: 160
+far build_ms max: 0.000
+rss_kb max: 796132
