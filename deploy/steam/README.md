@@ -101,6 +101,6 @@ lists what would go in each depot without uploading.
   1280×800, then ask for the Deck compatibility review in Steamworks.
 - **macOS.** There is no macOS build. It needs a universal `.app`, a microphone usage
   description (for voice) and signing.
-- **Size.** The depots carry all of `assets/` (about 117 MB), Block Avatar's files included.
+- **Size.** The depots carry all of `assets/` (about 125 MB), Block Avatar's files included.
 - **Pinning.** The workflow uses the runtime SDK's `latest` image. Pin it to a dated version
   once one has built.

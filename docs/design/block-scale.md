@@ -1,6 +1,7 @@
-# Quarter-metre blocks and a 25 km Void (proposed)
+# Quarter-metre blocks and a 25 km Void
 
-Status: proposed, 2026-11-27. Owner's request: smaller blocks in every world, the Void 100
+Status: built (`vox_core::BLOCK_M` is 0.25 m; the conversion is `rescale` in vox-core, the server
+and the directory). Proposed 2026-11-27. Owner's request: smaller blocks in every world, the Void 100
 times wider, less fog there, more places to build.
 
 [world-scaling.md](world-scaling.md) listed "changing the block size" as out of scope. This

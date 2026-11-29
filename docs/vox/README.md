@@ -15,7 +15,7 @@ A Vox world is a shared block space that stays: what people build is kept.
    `http://<server>:7780/` says who's in.
 2. **Join:** `block_avatar --world ws://<server>:7780 --name Sam`.
 
-**Voice:** `--voice-radius <blocks>` (default 32) sets how far nearby voice carries. The server
+**Voice:** `--voice-radius <blocks>` (default 64 blocks, which is 16 m) sets how far nearby voice carries. The server
 decides who hears each voice: players within that radius, and raid party members in the same
 world at any distance.
 
@@ -59,7 +59,7 @@ still work.
 **Authority, coins, the inventory, friends and raids.** Authority is the currency every
 world shares: 25 to start, then one for every 10 minutes in a world and every 200 blocks you
 place (up to 60 a day), and 15 for each raid your party wins. It can't be sent: it's spent on
-feats. **Claim a plot** (20): 64 × 64 blocks (16 m) around where you last stood, up to six in a world, which only you, or a
+feats. **Claim a plot** (20): 64 × 64 blocks (16 m) around where you last stood (in the last week), at least 12 m from the spawn, up to six in a world, holding up to two portals, which only you, or a
 group you share it with, can build in. **Open a portal** (30): a doorway in your plot to another
 world. **Issue a currency** (100): a world's owner gives it its own coin, with a fixed supply,
 which anyone can then send to anyone. **Dungeons**: the Low Door, south of the Circle in the Void, leads into the Crypt. A doorway
@@ -68,7 +68,7 @@ dungeon (`data/levels/dungeons/<name>.json`): nobody else can come in, and it's 
 later or once it has been empty for five minutes. A party opens at most three copies an hour,
 and coming back to one that has gone (a fresh copy) counts as one. **Start a raid** (10): your
 party's leader picks a world, or a dungeon (`dungeon:crypt`); in a world, when two or more of you
-spend ten minutes there together within the hour, everyone there gets 15 authority and a
+spend ten minutes there together within the hour, everyone there gets 15 authority (at most twice a day) and a
 trophy; in a dungeon, when one of you reaches its objective (the Crypt's altar), every one of
 the party who's in there with you does. The **Inventory** page holds coins, deeds, portal keys, banners,
 trophies and the wardrobe (filter by kind and world, search, sort), the feats and the ledger
@@ -126,7 +126,10 @@ earth=40x30@7` (and the directory's `--atlas earth=40x30`) makes tile `atlas-ear
 first time someone goes there, its ground generated from the seed (hills, plains, lakes and
 seas). Walk off a tile's edge and you're on the next one, in the same place on the map. Give
 players a way in with a portal to `/w/atlas-earth-0-0/ws`, or list a tile:
-`--world "earth=Earth=/w/atlas-earth-0-0/ws"`.
+`--world "atlas-earth-0-0=Earth=/w/atlas-earth-0-0/ws"` (the id must be the tile's own name). Tiles are kept in
+`<data>/atlas-<name>/<i>-<j>.db`; the seed defaults to 1. On vox.fail's container only top-level
+databases are restored at start (`deploy/docker/start.sh`), so an atlas there would lose its tiles at
+each restart.
 
 **Weather:** each world runs a small simulation of its air (wind, temperature, humidity,
 clouds, rain), shared by everyone in it. A world without air (orbit, `"weather": "none"`) runs none
@@ -167,3 +170,28 @@ the world sends. `--detail desktop|browser|mobile` picks a profile. These tune i
 The march is off everywhere because the rings measured cheaper on an integrated GPU; the numbers,
 how to repeat them (`tools/dev/far_bench.sh`) and what is not yet measured are in
 [far-bench-2026-11-28.md](../design/far-bench-2026-11-28.md).
+
+## Other world and host flags
+
+These exist and are not covered above (`bins/vox-server/src/flags.rs`, `main.rs`;
+`bins/vox-host/src/main.rs`):
+
+- **Caps:** `--max-players <n>` (default 100) and `--max-watchers <n>` (default 200) a world.
+  Every pose goes to every player in the world today, so a world is unlikely to serve 100;
+  see `knowledge/status/player-capacity-estimate.md`.
+- **Snapshots:** every 300 s and on shutdown, into `<db>.snapshots/`, kept a week.
+  `--snapshot-every <secs>`, `--snapshots <dir>`, `--no-snapshots`, `--oxen [path]` (or `VOX_OXEN`)
+  to keep them as Oxen commits. With the world stopped: `--list-snapshots`,
+  `--restore <id|latest>`, `--restore-at <unix time>`; a restore is itself a snapshot, so it can be
+  undone. vox.fail runs `--no-snapshots`: there, Litestream's copy in R2 is the history.
+- **Testing and tools:** `--trust-moves` (positions taken unchecked; test and automation worlds),
+  `--props <folder>` (default `data/props`), `--blocks <file>`, `--link-base <url>` (where
+  neighbouring worlds dial).
+- **vox-host:** `--data <dir>` (default `.`); dungeon copies: `--instance-idle <minutes>` (5),
+  `--instances-most <n>` (50), `--instance-players <n>` (8).
+- **The far view:** a flag can also be written `--far-<key>=<value>`. Values are held in range:
+  `march_steps` at most 256, `far_kbps` 16 to 8000, `far_mb` 1 to 256. The server offers
+  `view_radius_m` 128 and 3 rings, with no flag.
+- **The client:** `VOX_TOKEN` in place of `--token`, `--watch` (look on without playing),
+  `--wear`.
+- **Directory limits:** 500 friends, 20 groups or parties each, 32 editors a world.

@@ -1,106 +1,149 @@
 # Vox
 
-A shared world built from blocks that you walk into from a link. Sign in, make a block
-character, and step into worlds you build in together: the same Rust client runs on the desktop
-and in a browser tab, so whoever you send the link to is standing next to you seconds later. Live
-at https://vox.fail. This repository also holds **Block Avatar**, a mic-driven avatar app for
-streams, built from the same characters and blocks, so a stream's audience can follow the
-streamer into a world.
+A shared world made of blocks that you walk into from a link. Sign in, make a block character,
+and step into worlds you build together. The same game runs on the desktop and in a browser tab,
+so the person you send the link to is standing next to you seconds later. It is live at
+https://vox.fail.
+
+This repository also holds **Block Avatar**, an app that turns your voice into a moving block
+character for live streams. It uses the same characters and blocks, so a stream's audience can
+follow the streamer into a world.
 
 ![Through the Void's doorway, the yard on the other side](docs/screenshots/void.png)
 
 ## Why Vox
 
 Building together in a world of blocks is one of the largest audiences in games, and two closed
-platforms own it: Roblox had 123 million daily users in Q2 2026, and Minecraft 155 million
-monthly users at Microsoft's last count (October 2025). Both ask for an install and an account
-before anyone can join. Vox goes after the moment before that: someone shares a link, often
-during a live stream, and the viewer is in the world in a browser tab, building next to the
-person who sent it. Demand for new voxel worlds is not used up either: Hytale passed a million
-players in the first days of an unfinished early access in January 2026.
+platforms own it: Roblox has reported 123 million daily users, and Microsoft 155 million monthly
+Minecraft players. Both ask for an install and an account before anyone can join. Vox goes after
+the moment before that: someone shares a link, often during a live stream, and the viewer is in
+the world in a browser tab, building next to the person who sent it. There is room for new block
+worlds too: Hytale passed a million players in the first days of an unfinished early access.
 ([Sources](#sources).)
 
 ## What makes it different
 
-**One client, desktop and browser.** The game is Rust and Bevy, compiled natively and to
-WebAssembly from one codebase, with the rules in an engine-free crate both share. The browser
-isn't a cut-down port: a link opens the real game.
+**One game, desktop and browser.** The game is written in Rust with the Bevy engine and built
+both as a desktop program and for the browser, from the same code. The rules of the world live in
+one place that the game and the servers share. The browser version isn't a cut-down port: a link
+opens the real game.
 
-**Worlds joined by doorways.** Portals show the world on the other side, and walking through
-hands you to that world's server with a one-use ticket. Raid parties get their own
-copies of dungeons, and atlases tile generated ground into large maps whose edges are portals.
+**Worlds joined by doorways.** A doorway shows the world on the other side. Walking through
+hands you to that world's server with a ticket that works once. Raid parties get their own copy
+of a dungeon, and big maps are made of generated tiles whose edges lead on to the next tile.
 
 ![The pier's fires over the Dark Sea's swell](docs/screenshots/sea.png)
 
-**Worlds that feel alive.** A weather model on the server (fog, rain, wind) is sent to every
-player; the sea rolls in swells under a gale; fires, waves and rain each move to their own noise;
-natural ground dips a few centimetres where the world's seed says so. The stormy sea holds a
-steady 60 fps on an integrated laptop GPU in the desktop client.
+**Worlds that feel alive.** The server runs the weather (fog, rain, wind) and sends it to
+every player. The sea rolls in swells under a gale, and natural ground dips a few centimetres
+here and there. Generated land comes in nine kinds, from meadow and forest to desert, tundra and
+open sea, each with its own ground, plants, air and sounds. The stormy sea holds a steady 60
+frames a second on a laptop's built-in graphics in the desktop game.
 
 ![A doorway among the floating islands](docs/screenshots/islands.png)
 
-**The server is the authority, and costs nothing when empty.** Every edit is ordered by the
-server; clients predict with the same rule code, and impossible moves are corrected. Many worlds
-share one process and port: a world starts on its first visitor and stops when the last one
-leaves. Sign-in tokens are checked offline, so worlds run anywhere without calling home.
+**Small blocks, long views.** A block is a quarter of a metre, so builds can have detail. Near
+you the world is drawn block by block, out to 128 m on the desktop and 64 m in the browser.
+Beyond that a simpler copy of the land carries on into the distance.
 
-**History you can go back through.** Worlds are saved as content-addressed 256 m zones grouped
-into 8 km regions. A snapshot every five minutes shares everything unchanged, and the last week
-is kept (in a folder or as Oxen commits), so a world can be rolled back to any moment in it.
-Builds have an owner and separate rights to use, copy and edit them.
+**The server decides, and costs nothing when empty.** The server puts every edit in order. Your
+game shows your own edits at once using the same rules, and the server corrects a move that
+isn't possible. Many worlds share one program: a world starts when its first visitor arrives and
+stops when the last one leaves. Worlds check who you are without calling home, so they can run
+anywhere.
+
+**History you can go back through.** A world is saved in pieces 128 m across, grouped into
+areas about 4 km across. A snapshot is taken every five minutes and shares everything that did
+not change. The last week is kept, so a world can be rolled back to any moment in it. A build has
+an owner, with separate rights to use it, copy it and change it.
 
 ![A character at home in the yard](docs/screenshots/yard.png)
 
-**Voice where you stand.** Talk to whoever is nearby (it fades with distance and pans to where
-they are) or to your raid party anywhere, relayed by the world server at about 76 kbit/s a
-voice. Only real voices: no synthetic voices and no voice changers.
+**An editor in the browser.** At vox.fail/edit you change a running world in place: add
+doorways and props, paint the kind of land, set where people arrive, and undo. The server checks
+every change, and what you may do depends on whether you own a plot or the whole world.
+
+**Voice where you stand.** Talk to whoever is nearby (voices fade with distance and come from
+where the speaker is) or to your raid party anywhere. The world's server passes voices on, at
+about 76 kbit/s each. Only real voices: no made-up voices and no voice changers.
 
 ![The planet from the orbital station's truss, 250 km up](docs/screenshots/orbit.png)
 
-**Block Avatar, for streams.** A desktop app that drives a block character from the microphone
-(lip sync, laughter and singing, reactions), takes Twitch chat and recorded viewer questions, and
-outputs to OBS. The characters are the same ones that walk in Vox worlds.
+**Block Avatar, for streams.** A desktop app that moves a block character from your microphone
+(lip sync, laughter and singing, reactions), takes Twitch chat and recorded questions from
+viewers, and shows in OBS. The characters are the same ones that walk in Vox worlds.
 
 <img src="testdata/visual/ref/studio_dog.png" alt="A Block Avatar character in the studio" width="320">
 
 The pictures are made by the game itself: `tools/dev/screenshots.sh` starts each world from its
-level file and has the real client draw it from a set view into `docs/screenshots/`. Run it when
+level file and has the real game draw it from a set view into `docs/screenshots/`. Run it when
 the look of the game changes and commit the pictures with that change. (The Block Avatar picture
 is a visual-test reference, refreshed with `tools/test/visual_test.py --update`.)
+
+## Where it stands
+
+The latest tagged version is 0.1.2, and version 0.2 is in progress. Tagging a version builds the
+desktop game for Windows and Linux and deploys vox.fail.
+
+**What you can do today.** Walk through five worlds (the Void, the yard, the floating islands,
+the Dark Sea and orbit) and one dungeon (the Crypt). If you host worlds yourself you can also
+run large generated maps. Build with others, claim a
+plot, open doorways to other worlds, add friends, form groups and raid parties, and talk by
+voice. Sign in with Steam, Discord, or a name and password. Playing earns Authority, which pays
+for plots and doorways.
+
+**What isn't there yet.**
+
+- **Goals.** Vox is a place to build, not yet a game with something to win or lose. There is no
+  health, nothing to collect and nothing that fights back, and the one dungeon is a short walk.
+- **Things you can use.** Props light up and move, but doors, switches, seats and signs are
+  designed, not built.
+- **Faster building.** You place one block a click. Filling, replacing, and copy and paste are
+  planned for the editor.
+- **Crowds.** A world should be comfortable with a few dozen players at once. That is an
+  estimate from the code; nobody has tested it with a real crowd.
+- **Checks on every change.** The game's and servers' tests are run by hand before a change
+  goes in, not automatically.
+
+Known bugs are in [GitHub Issues](https://github.com/johnbellone/vox.fail/issues).
 
 ## Quick start: walk around in Vox
 
 ```bash
-tools/dev/play-local.sh                                    # five local worlds, then the client in the Void
+tools/dev/play-local.sh                                    # five local worlds, then the game in the Void
 tools/dev/play-local.sh --name Sam --model models/dog.glb  # your name and character
 ```
 
 That builds in release mode (the first build compiles Bevy and takes several minutes), starts
-the Void, the yard, the islands, the Dark Sea and orbit locally with guests allowed, and opens the
-client in the Void. Click to look round, WASD to walk, left click breaks, right click places, E
-for every block, hold Tab for the block wheel and G for emotes, Esc for the menu; a controller works too, with its
-own button hints. Walk into a doorway to cross to another world. If a port is taken by a leftover
-server, `pkill vox-server`.
+the Void, the yard, the islands, the Dark Sea and orbit on your machine with guests allowed, and
+opens the game in the Void. Click to look round, WASD to walk, left click breaks, right click
+places, E for every block, hold Tab for the block wheel and G for emotes, Esc for the menu. A
+controller works too, with its own button hints. Walk into a doorway to cross to another world.
+If a port is taken by a leftover server, `pkill vox-server`.
 
 ## What's here
 
 | Folder | What |
 | --- | --- |
-| `crates/vox-core` | The rules every part shares, with no engine: blocks and chunks, edits, raycasts, walking physics, levels, the wire protocol, sign-in tokens, weather, generated ground and relief |
-| `crates/vox-world` | A world on screen (Bevy): meshing, sky, portals, the server link, input actions, HUD, menus, voice |
-| `crates/vox-format` | The world format: zones as compressed, content-addressed blobs; regions; snapshots kept a week, in a folder or Oxen |
-| `crates/vox-voice`, `crates/avatar-voice` | Voice chat's codec and packets; Block Avatar's voice analysis (lip sync, laughter, singing) |
-| `bins/vox-client` | The player client, on the desktop and (as WebAssembly) in the browser |
-| `bins/vox-server` | One world server |
-| `bins/vox-host` | Many worlds in one process on one port, started on demand, and raid parties' dungeon copies |
-| `bins/vox-directory` | Accounts, characters, the economy, the web pages' API |
-| `bins/vox-relay` | Relays network shows for the avatar app |
+| `crates/vox-core` | The rules every part shares, with no game engine: blocks and chunks, edits, raycasts, walking, levels, the messages between game and server, sign-in tokens, weather, generated ground and its kinds of land, the far view's data |
+| `crates/vox-world` | A world on screen (Bevy): drawing blocks near and far, sky, doorways, the link to the server, input, the on-screen display, menus, voice, the editor's in-world side |
+| `crates/vox-format` | How a world is saved: compressed pieces named by their contents, grouped into areas; snapshots kept a week, in a folder or in Oxen |
+| `crates/vox-art`, `crates/vox-graph` | Building things from recipes with no game engine: props, plants and structures; a world laid out as a graph of parts that expand into blocks |
+| `crates/vox-voice`, `crates/avatar-voice` | Voice chat's sound coding and packets; Block Avatar's voice analysis (lip sync, laughter, singing) |
+| `crates/vox-link` | A connection between servers that reconnects by itself |
+| `bins/vox-client` | The game, on the desktop and (as WebAssembly) in the browser |
+| `bins/vox-server` | One world's server |
+| `bins/vox-host` | Many worlds in one program, started when needed; raid parties' dungeon copies; generated map tiles |
+| `bins/vox-directory` | Accounts, characters, the economy, and what the web pages ask for |
+| `bins/vox-relay` | Passes network shows along for the avatar app |
+| `bins/vox-props` | Builds the accepted props from their recipes |
 | `bins/block-avatar` | The streaming avatar app |
-| `apps/site` | The vox.fail pages (React, Mantine, Bun) |
-| `assets/`, `data/` | Models, props, sets, sounds, fonts; blocks, characters, wardrobe, levels |
-| `tools/assets`, `tools/dev`, `tools/test` | Asset builders; dev scripts (local play, the browser build, the README's screenshots); test drivers |
-| `deploy/` | vox.fail on Cloudflare; systemd units, a container image and a Helm chart for hosting it yourself; the desktop client on Steam (`deploy/steam`) |
-| `docs/` | `help/` (player help), `vox/` (playing and running worlds), `avatar/` (the avatar app's manual), `design/` (design documents), `screenshots/` (the pictures above) |
+| `apps/site` | The vox.fail pages (React, Mantine, Bun), including the editor |
+| `apps/edge` | vox.fail's front door on Cloudflare: serves the pages and wakes the servers when someone needs them |
+| `assets/`, `data/` | Models, props, sets, sounds, fonts, shaders; blocks, characters, wardrobe, kinds of land, plants, levels |
+| `tools/assets`, `tools/dev`, `tools/test`, `tools/review` | Asset builders; dev scripts (local play, the browser build, this page's pictures); test drivers; avatar review |
+| `deploy/` | vox.fail on Cloudflare; files for hosting it yourself (systemd, a container image, a Helm chart); the desktop game on Steam (`deploy/steam`) |
+| `docs/` | `help/` (player help), `vox/` (playing and running worlds), `avatar/` (the avatar app's manual), `design/` (design documents), `decisions/` (decision records), `screenshots/` (the pictures above) |
 
 ## Building
 
@@ -109,8 +152,8 @@ cargo build --workspace          # every Rust crate (a bare `cargo build` does t
 cargo test --workspace
 bun install                      # the web apps' dependencies
 (cd apps/site && bun run build)  # the pages, into apps/site/dist
-tools/dev/build_web.sh           # the browser client, into apps/site/public/pkg
-tools/dev/screenshots.sh         # the README's pictures, into docs/screenshots
+tools/dev/build_web.sh           # the browser game, into apps/site/public/pkg
+tools/dev/screenshots.sh         # this page's pictures, into docs/screenshots
 ```
 
 On Linux, install the audio, input and Wayland headers first:
@@ -119,29 +162,29 @@ On Linux, install the audio, input and Wayland headers first:
 
 ## How we track work
 
-- **GitHub Issues** are for people: bugs, feature requests and questions from users and contributors.
-- **[beads](https://github.com/steveyegge/beads)** (`bd`) is for agents: task breakdowns, dependencies
-  and follow-ups, each referencing its GitHub issue (`gh-42`). Users never need it.
-- **[okf](https://github.com/okf-memory/okf-agent-memory)** keeps long-term project knowledge in
-  `knowledge/` (architecture, technologies, decisions, status). An MCP server is set up in
-  `.mcp.json`; the rules for agents are in [AGENTS.md](AGENTS.md).
+Bugs, requests and questions go in
+[GitHub Issues](https://github.com/johnbellone/vox.fail/issues). How tasks are split up for
+contributors and AI agents, and where the project's long-term notes are kept, is in
+[AGENTS.md](AGENTS.md).
 
 ## Read next
 
-- [docs/help](docs/help/README.md): player help: getting started, controls, building, worlds,
-  accounts, troubleshooting, FAQ. Also on the site at /help.
-- [docs/vox](docs/vox/README.md): running worlds, the directory, signing in, authority, plots,
-  portals, raids.
+- [docs/help](docs/help/README.md): player help: getting started, controls, building, the
+  editor, worlds, voice, accounts, troubleshooting, FAQ. Also on the site at /help.
+- [docs/vox](docs/vox/README.md): running worlds, the directory, signing in, Authority, plots,
+  doorways, raids.
 - [docs/avatar/manual.md](docs/avatar/manual.md): Block Avatar, the streaming app.
 - [deploy/README.md](deploy/README.md): how vox.fail is deployed.
-- [docs/design](docs/design): world scaling, the world format, worlds joined by portals, ground
-  relief, props, controls and HUD, the repository layout.
+- [docs/design](docs/design): the larger plans: big worlds, how worlds are saved, worlds joined
+  by doorways, the far view, kinds of land, props, the editor, controls, hosting.
+- [docs/decisions](docs/decisions/README.md): decisions that are hard to undo, and why they were
+  made.
 - [AGENTS.md](AGENTS.md): for contributors and AI agents: layout, commands, conventions.
 
 ## Sources
 
-Market figures are third-party, as of November 2026, and vary by method.
+Market figures come from third parties and vary by method.
 
-- Roblox Q2 2026 users and bookings: [Nasdaq, Q2 2026 earnings call highlights](https://www.nasdaq.com/articles/roblox-q2-earnings-call-highlights).
-- Minecraft's 155M monthly users (Microsoft, October 2025): [DemandSage, Minecraft statistics](https://demandsage.com/minecraft-statistics/).
-- Hytale's early access: [Notebookcheck, over a million players](https://www.notebookcheck.net/Hytale-s-Early-Access-surges-past-1-Million-players-as-19-99-sandbox-RPG-returns-from-the-brink.1206095.0.html); [Massively Overpowered, launch on January 13, 2026](https://massivelyop.com/2026/01/13/hytale-has-officially-opened-its-early-access-to-hungry-pixel-mmo-players-today/).
+- Roblox's users and bookings: [Nasdaq, earnings call highlights](https://www.nasdaq.com/articles/roblox-q2-earnings-call-highlights).
+- Minecraft's 155 million monthly players, as counted by Microsoft: [DemandSage, Minecraft statistics](https://demandsage.com/minecraft-statistics/).
+- Hytale's early access: [Notebookcheck, over a million players](https://www.notebookcheck.net/Hytale-s-Early-Access-surges-past-1-Million-players-as-19-99-sandbox-RPG-returns-from-the-brink.1206095.0.html); [Massively Overpowered, the early access launch](https://massivelyop.com/2026/01/13/hytale-has-officially-opened-its-early-access-to-hungry-pixel-mmo-players-today/).

@@ -1,6 +1,9 @@
 # Design: worlds at 60 km × 60 km
 
-Status: **proposed** · 2026-11-25 · nothing here is built yet
+Status: **partly built** · proposed 2026-11-25 · built since: zones and regions (`vox-format`),
+generated terrain and atlases of 256 m tiles, streaming by view radius (protocol 12), and
+quarter-metre blocks ([block-scale.md](block-scale.md); this document was written at 0.5 m).
+Not built: one world of 60 km, simulation owners.
 
 ## Summary
 

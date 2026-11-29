@@ -20,8 +20,7 @@ Orientation for anyone (human or AI agent) working in this repository. Read this
    do not read `knowledge/` with file tools (use `okf_*`, see the end of this file).
 
 Quick commands: `cargo check --workspace` (types), `cargo test --workspace` (tests),
-`cd apps/site && bun run build` (pages), `tools/dev/check_links.sh` (markdown links, once it
-exists), `bd ready` / `bd close <id> --reason "..."` (work).
+`cd apps/site && bun run build` (pages), `tools/dev/check_links.sh` (markdown links), `bd ready` / `bd close <id> --reason "..."` (work).
 
 ## What this is
 
@@ -40,16 +39,16 @@ Two products share one Cargo workspace:
 
 | Path | Crate | Role |
 | --- | --- | --- |
-| `crates/vox-core/` | `vox-core` | Engine-free rules shared by everyone: blocks and chunks (`world`), voxel raycast (`ray`), walking physics (`body`), level files (`level`), the wire protocol (`wire`), sign-in tokens (`auth`), client-side prediction (`predict`), weather simulation (`weather`), who may use, copy and edit a structure (`entitle`), doorways (`portal`), an atlas's generated ground (`terrain`: integer noise over map-wide coordinates, so tiles agree at their edges) and its biomes (`biome`: the table from `data/biomes.json`, the biome map, plant placement). **No Bevy here.** The far field: `octree` (256 m tiles of 0.5 m cells to 256 m, canonical encode/decode), `tree64` (the GPU's 64-tree and its CPU twin `cast_view`) |
-| `crates/vox-world/` | `vox-world` | A world on screen, shared by the app and the client: block meshing and materials (`blocks`), server link, chunks, controls, camera (`client`), input actions, bindings, controller brands and button hints (`input/`), the pixel HUD and quick wheel (`hud`), menus with controller navigation (`menu`), sky and fog (`outdoors`), portals (`portals`), the biome round the camera (`biomes`) and the plants it grows (`plants`), avatar pose streaming (`pose`, `proto`), file access that also works in the browser (`files`). Far field on screen: `client::far` (tile store), `client::rings` and `far_rings` (mesh rings), `far_tree` and `far_march` (the ray-march pass, `assets/shaders/far_march.wgsl`), `detail` (device profiles and the `--far-*` tunables) |
-| `crates/vox-format/` | `vox-format` | The world format: zones (16 × 16 chunk columns, 128 m) as checked, zstd-compressed blobs named by their BLAKE3 hash (`zone`), regions (32 × 32 zones, 4 km) as hashed lists of their zones' hashes (`region`), a blob store and snapshots (manifests of region hashes, shared blobs, kept a week; `store`), in a folder or an Oxen repository with a commit per snapshot and history older than the week squashed (`oxen`, runs the `oxen` command line). Decodes in wasm too (`ruzstd`); encoding is native. |
-| `crates/vox-link/` | `vox-link` | A WebSocket kept open on its own thread, reconnecting with backoff; a `Dial` says where and how (world servers, the relay). Desktop only. |
+| `crates/vox-core/` | `vox-core` | Engine-free rules shared by everyone: blocks and chunks (`world`), voxel raycast (`ray`), walking physics (`body`), level files (`level`), the wire protocol (`wire`), sign-in tokens (`auth`), client-side prediction (`predict`), weather simulation (`weather`), who may use, copy and edit a structure (`entitle`), doorways (`portal`), crossings between worlds (`travel`, ADR 0004), world entities and who may change them (`entity`, `edit`), move checks (`moves`), neighbour links' handshake (`neighbour`, ADR 0005), ground relief (`relief`), the quarter-metre conversion (`rescale`), an atlas's generated ground (`terrain`: integer noise over map-wide coordinates, so tiles agree at their edges) and its biomes (`biome`: the table from `data/biomes.json`, the biome map, plant placement). **No Bevy here.** The far field: `octree` (256 m tiles of 0.5 m cells to 256 m, canonical encode/decode), `tree64` (the GPU's 64-tree and its CPU twin `cast_view`) |
+| `crates/vox-world/` | `vox-world` | A world on screen, shared by the app and the client: block meshing and materials (`blocks`), server link, chunks, controls, camera (`client`), input actions, bindings, controller brands and button hints (`input/`), the pixel HUD (`hud`), the block and emote wheels (`wheel`, `emote`), menus with controller navigation (`menu`), sky and fog (`outdoors`), portals (`portals`), the biome round the camera (`biomes`) and the plants it grows (`plants`), avatar pose streaming (`pose`, `proto`), file access that also works in the browser (`files`), ambience (`ambience`), world entities on screen (`entities`), water and lava (`fluid`), props (`props`), voice chat (`voice/`), the editor's in-world side: picking, ghosts, handles, undo and the page bridge (`editor/`). Far field on screen: `client::far` (tile store), `client::rings` and `client::far_rings` (mesh rings), `far_tree` and `far_march` (the ray-march pass, `assets/shaders/far_march.wgsl`), `detail` (device profiles and the `--far-*` tunables) |
+| `crates/vox-format/` | `vox-format` | The world format: zones (16 × 16 chunk columns, 128 m) as checked, zstd-compressed blobs named by their BLAKE3 hash (`zone`), regions (32 × 32 zones, 4 km) as hashed lists of their zones' hashes (`region`), a blob store and snapshots (manifests of region hashes, shared blobs, kept a week; `store`), in a folder or an Oxen repository with a commit per snapshot and history older than the week squashed (`oxen`, runs the `oxen` command line), props as one blob (`prop`). Decodes in wasm too (`ruzstd`); encoding is native. |
+| `crates/vox-link/` | `vox-link` | A WebSocket kept open on its own thread, reconnecting with backoff; a `Dial` says where and how (world servers, the relay, and world-to-world neighbour links in `vox-server`). Desktop only. |
 | `crates/avatar-voice/` | `avatar-voice` | Block Avatar's voice analysis, pure Rust: lip sync (`lipsync`), pitch and formants (`voice`), laugh and sing detection (`detect`), WAV files (`wav`, one hardened reader). Its tests run on real recordings in `testdata/real`. |
 | `crates/vox-art/` | `vox-art` | Voxels in the project's style with no engine: scales, a sparse grid, the palette, a seeded RNG (`rng`), prop definitions and their checks (`prop`, `check`), the MagicaVoxel reader and palette import (`vox`, `import`), recipes (typed building operations, `recipe`), a GPU-free contact-sheet render (`render`), and world-scale builds as named block cells (`export`). Deterministic and wasm-safe. |
 | `crates/vox-graph/` | `vox-graph` | The world graph: nodes (kind, detail, footprint, recipe, seed), links, constraints, and `expand` (a node to blocks through `vox-art`, at most 32,768); `entity` turns a world's node entity and palette into those, for the server's Build and the editor's preview alike. Wasm-safe. |
 | `crates/vox-voice/` | `vox-voice` | The voice codecs for world voice chat and Block Avatar, pure Rust with no engine and no dependencies: IMA ADPCM (`adpcm`), a linear resampler (`resample`), a jitter buffer (`jitter`), and 20 ms packets behind a silence gate (`packet`). Shared by `vox-world`, `vox-server` (tests) and `block_avatar`; wasm-safe. |
-| `bins/vox-client/` | `vox-client` | The player client: a thin Bevy app (`lib.rs`) around `vox-world`. Builds natively and to wasm32. Also the FPS counter, the portal sweep and watch mode (the front page's live view). |
-| `bins/vox-server/` | `vox-server` | One world: a single thread owns the blocks, players and edit order; WebSocket on `/ws` for players and watchers; SQLite persistence, with `vox-format` snapshots beside it (`<db>.snapshots/`) and restore (`snapshot`); relays voice (nearby and raid party, decided by the server). `far.rs` keeps far tiles and sends them with the chunks (`ToClient::FarTile`) |
+| `bins/vox-client/` | `vox-client` | The player client: a thin Bevy app (`lib.rs`) around `vox-world`. Builds natively and to wasm32. Also the FPS counter, the portal sweep, watch mode (the front page's live view) and measurement mode (`measure`, `VOX_FRAME_LOG`). |
+| `bins/vox-server/` | `vox-server` | One world: a single thread owns the blocks, players and edit order; WebSocket on `/ws` for players and watchers; SQLite persistence, with `vox-format` snapshots beside it (`<db>.snapshots/`) and restore (`snapshot`); relays voice (nearby and raid party, decided by the server). `far.rs` keeps far tiles and sends them with the chunks (`ToClient::FarTile`). Also: connections (`connection`), doorway states (`doors`), world entities (`entities`), streaming by view (`interest`), links to neighbouring worlds on `/link` (`neighbours`), props (`props`), the quarter-metre conversion (`rescale`) |
 | `bins/vox-host/` | `vox-host` | Many worlds in one process on one port, each a `vox-server` world routed by path (`/w/<id>/ws`, plus an alias such as its old port); `GET /` lists them. With `--idle-stop <minutes>` worlds start on their first connection and stop when unused (`--keep <id>` always runs). With `--instances` it makes raid parties' copies of dungeons (`data/levels/dungeons/*.json`) when the directory asks (`POST /api/host/instance`, world secret), thrown away when empty or done. With `--atlas <name>=<w>x<h>[@seed]`, any tile `atlas-<name>-<i>-<j>` of a big map is a world, made (ground generated) on its first visit. Takes the same world flags (`vox_server::flags`). |
 | `bins/vox-directory/` | `vox-directory` | Accounts (Steam, Discord, name and password), characters, authority and world currencies, plots, portals, raids, friends and groups, structures and their entitlements (`structures`), token signing; serves the site and the game's files. |
 | `bins/vox-relay/` | `vox-relay` | Lists live shows and relays traffic for the avatar app's network shows. |
@@ -57,24 +56,28 @@ Two products share one Cargo workspace:
 | `bins/block-avatar/` | `block_avatar` | The avatar app (and its Windows installer). It re-exports blocks, weather and the world client from `vox-world`; its own `bevel`, `lighting` and `particles` are different systems, not copies. |
 | `apps/site/` | (Bun) | The vox.fail pages: React 19, Mantine 9, built with Bun into `dist/`. `public/pkg/` is the wasm client (generated, ignored). See its README. |
 | `apps/edge/` | (Bun) | vox.fail's Cloudflare Worker: serves the site, runs the servers' container behind a Durable Object (`src/container.ts`), and shows an offline page when they can't start. Configured in `wrangler.jsonc`; deployed by `.github/workflows/release.yml`. See its README. |
-| `data/` | | Game data: `blocks.json`, `characters.json`, `wardrobe.json`, `levels/*.json` (void, yard, islands, sea, orbit), clip manifests. |
+| `data/` | | Game data: `blocks.json`, `characters.json`, `wardrobe.json`, `levels/*.json` (void, yard, islands, sea, orbit) and `levels/dungeons/` (the Crypt), `biomes.json`, `surfaces.json`, `props/` (the built props), `bare_heads.json`, `head_fit.json`, clip manifests. |
 | `assets/` | | Models, props, sets, sounds, fonts, shaders. |
 | `deploy/` | | vox.fail on Cloudflare: `cloudflare-setup.sh` (zone, DNS, R2, secrets), and the container's start (`docker/start.sh`, `vox-supervise`, `litestream.yml`, the args files). Self-hosting: systemd units, a Cloudflare Tunnel config, the container image (`docker/Dockerfile`) and a Helm chart (`helm/vox`). The desktop client on Steam: `steam/upload.sh` and `steam/README.md`. See `deploy/README.md`. |
 | `tools/assets/` | | Python asset builders (models, sets, wardrobe, block tiles, levels). |
-| `tools/dev/` | | `play-local.sh` (run everything locally), `build_web.sh` (the wasm client), `oxen_probe.sh` (the snapshot store against Oxen), `screenshots.sh` (the README's pictures, drawn by the real client into `docs/screenshots/`; run by hand when the look changes). |
-| `tools/test/` | | `visual_test.py`, `web_e2e.py`, `eval_voice.py`. |
+| `tools/dev/` | | `play-local.sh` (run everything locally), `build_web.sh` (the wasm client), `oxen_probe.sh` (the snapshot store against Oxen), `check_links.sh` (markdown links), `far_bench.sh` (far-field frame times), `litestream_probe.sh` and `container_probe.sh` (the container's start against a test bucket), `screenshots.sh` (the README's pictures, drawn by the real client into `docs/screenshots/`; run by hand when the look changes). |
+| `tools/test/` | | `visual_test.py`, `web_e2e.py`, `editor_e2e.py`, `eval_voice.py`. |
 | `tools/review/` | | Avatar review: `render_sheet.mjs` (the close-up sheet, three.js), `ingame.py` (the in-game sheet, the app's snapshot mode), `avatar_pr.py` (check an avatar, write or check its pull request). See `docs/avatar/avatar-workflow.md`. |
-| `docs/` | | `help/` (player help, also shown on the site; being added, bead `vox-dg5.4` onward), `vox/` (worlds), `avatar/` (the avatar manual), `design/` (design documents), `decisions/` (architecture decision records, numbered). |
+| `docs/` | | `help/` (player help, also shown on the site), `vox/` (worlds), `avatar/` (the avatar manual), `design/` (design documents), `decisions/` (architecture decision records, numbered). |
 | `.pi/agents/` | | Project subagents: `vox-writer` (haiku) and `vox-reviewer` (sonnet). See [Models and subagents](#models-and-subagents). |
 | `.pi/prompts/`, `.agents/skills/` | | Pi commands (`/new-avatar`, `/review-avatar`) and skills (`new-avatar`, `okf-memory`). |
 | `.beads/` | | The beads task database (`bd`). Never edit by hand. |
 | `knowledge/` | | okf project memory. Use the `okf_*` tools, not file tools. |
-| `source/vox/` | | MagicaVoxel sources for the characters and props. |
+| `source/` | | `vox/`: MagicaVoxel sources for the characters and props; `props/`: prop recipes. |
+| `testdata/`, `demo/` | | Real recordings and visual-test references; demo material. |
+| `.github/workflows/` | | CI: `edge.yml` (site build, Worker tests), `visual.yml`, `avatar-review.yml`, `avatar-request.yml` on pull requests; `release.yml`, `steam.yml`, `windows.yml` on `v*` tags. **No workflow runs `cargo test --workspace` on a pull request** (bead `vox-6iq.1.1`). |
+| `package.json` | | The Bun workspace (`apps/*`). |
 
 Dependency direction: `vox-art` depends on nothing of ours; `vox-format` and `vox-graph` use
 `vox-core` and `vox-art`; `vox-core` <- `vox-world` <- `vox-client` and `block_avatar`
-(`vox-world` also uses `vox-format`, `vox-art` and `vox-graph`); `vox-server` uses `vox-core`,
-`vox-format` and, for props and Build, `vox-art` and `vox-graph`; `vox-directory` depends on
+(`vox-world` also uses `vox-format`, `vox-art`, `vox-graph`, `vox-voice`, `avatar-voice` and, native
+only, `vox-link`); `vox-server` uses `vox-core`, `vox-format`, `vox-link` and, for props and Build,
+`vox-art` and `vox-graph`; `vox-directory` depends on
 `vox-core` only. None of the shared crates but `vox-world` depends on Bevy.
 Keep it that way: rules go in `vox-core`, rendering in `vox-world`. Rust libraries live in
 `crates/`, Rust programs in `bins/`, Bun web apps in `apps/`.
@@ -123,7 +126,7 @@ ignores `*.db`).
 - **Portals:** a level lists portals with a destination `url` (`":7781"` means the same host,
   that port; `"/w/7781/ws"` a path). Walking into one, the client sends `Through`; the world
   checks it's in the doorway (`vox-core::portal`), works out the arrival point, asks the
-  directory for a ticket (`POST /api/world/travel`) and answers `Travel { url, ticket, arrive }`.
+  directory for a ticket (`POST /api/world/travel`) and answers `Travel { url, ticket, arrive, motion, frame }` (the client sends `Through { portal, side, motion }`).
   The client then reconnects (`WorldClient::travel`) and says hello with the ticket; the world
   there admits each ticket once and starts the player at its arrival point. Without a directory
   (local play) the answer has no ticket. If the way can't be reached the client returns to the
@@ -137,6 +140,9 @@ ignores `*.db`).
   `Through { portal: "edge:east" }`; the world sends you to the same place on the map just inside
   the next tile, by ticket like any portal. The directory needs the same `--atlas` to know the
   tiles.
+- **World <-> world:** neighbouring worlds on one host keep a link on `/w/<id>/link`, each end
+  proving it knows the world secret (`vox-core::neighbour`, `vox-server/src/neighbours.rs`; ADR
+  0005 step 2). Nothing but a heartbeat travels on it yet. The edge refuses `/link` from outside.
 - **Worlds -> directory:** each world reports who is present once a minute (authority, raids,
   plots) over localhost with `VOX_WORLD_SECRET`. Those endpoints (`/api/world/*`) must not be
   exposed publicly; the edge Worker refuses them (as does the self-hosting tunnel config).
@@ -148,7 +154,7 @@ ignores `*.db`).
 ## Conventions
 
 - Rust 2024 edition, Bevy 0.20 (0.20.1). Shaders are WESL (`assets/shaders/*.wesl`: `import …;`,
-  `@if(…)`, `constants::MATERIAL_BIND_GROUP`), as Bevy 0.20 requires. Positions in `vox-core` are in **blocks**; a block is
+  `@if(…)`, `constants::MATERIAL_BIND_GROUP`), as Bevy 0.20 requires; the far-march pass alone is plain WGSL (`assets/shaders/far_march.wgsl`). The wire protocol is version 12 (`vox_core::wire::PROTOCOL`). Positions in `vox-core` are in **blocks**; a block is
   `vox_core::BLOCK_M` (0.25 m), and sizes that are really metres are written as
   `in_blocks(metres)` (docs/design/block-scale.md).
 - The client crate also compiles to **wasm32**. Do not use threads, blocking I/O, `std::time`
@@ -263,24 +269,24 @@ avatar request bot builds them once a maintainer adds `avatar-go`. Everything is
 
 Proposals live in `docs/design/`. Read the relevant one before large changes:
 
-- [world-scaling.md](docs/design/world-scaling.md): 60 km worlds; zones and regions, generated terrain,
+- [world-scaling.md](docs/design/world-scaling.md) (partly built): 60 km worlds; zones and regions, generated terrain,
   streaming by view radius, simulation owners, zone and region hashes; browser and desktop budgets.
-- [repo-structure.md](docs/design/repo-structure.md): moving to `bins/`, `crates/` and `apps/`, folders
+- [repo-structure.md](docs/design/repo-structure.md) (done): moving to `bins/`, `crates/` and `apps/`, folders
   and plugins inside the avatar app and `vox-world`, and the step-by-step migration.
 - [world-graph-and-art.md](docs/design/world-graph-and-art.md): levels as graphs of nodes
   refined in passes by a language model; recipes (typed building operations) interpreted by
-  Rust into voxels in the project's style, native and wasm; the `vox-art`, `vox-graph`,
-  `vox-library` crates and the `vox-forge` tool.
-- [world-format.md](docs/design/world-format.md): zones as compressed blobs, grouped in regions (blocks in
+  Rust into voxels in the project's style, native and wasm; the `vox-art` and `vox-graph` crates
+  (built), `vox-library` and the `vox-forge` tool (not built).
+- [world-format.md](docs/design/world-format.md) (phases 1 and 2 built): zones as compressed blobs, grouped in regions (blocks in
   run-length encoding + zstd, entities as Bevy `DynamicWorld` in RON or postcard),
   content-addressed snapshots, levels as files, the `vox-format` crate.
-- [world-network.md](docs/design/world-network.md): many worlds; worlds by id with many per
+- [world-network.md](docs/design/world-network.md) (phases 1 to 4 built): many worlds; worlds by id with many per
   host, a world registry, server-driven portal travel with tickets, dungeon instances for raid
   parties, an atlas of tiled worlds; the rollout in phases.
 - [bevy-ecosystem.md](docs/design/bevy-ecosystem.md): an analysis of 42 Bevy ecosystem crates
-  (use directly, copy the pattern, watch or skip), the Bevy 0.20 upgrade question, and what belongs
+  (use directly, copy the pattern, watch or skip), the Bevy 0.20 upgrade (done), and what belongs
   in the world format and a pack.
-- [props.md](docs/design/props.md): props (small authored objects with behaviours) as recipes or
+- [props.md](docs/design/props.md) (partly built: the pipeline, placing, `light` and `motion`; no `use` yet): props (small authored objects with behaviours) as recipes or
   imported MagicaVoxel files, the checks and review pipeline, placing them in worlds, and a
   seventy-prop catalogue with a twelve-prop first wave.
 - [world-editor.md](docs/design/world-editor.md): the world editor as built (vox.fail/edit):
@@ -292,30 +298,42 @@ Proposals live in `docs/design/`. Read the relevant one before large changes:
   (proposed): workshops (worlds you own for building), whole operations (fill, replace, paste)
   checked by the server with undo, and saving as a level or a structure; public worlds change
   through workshops and review.
-- [ground-relief.md](docs/design/ground-relief.md): natural ground with generated dips of a few
+- [ground-relief.md](docs/design/ground-relief.md) (built): natural ground with generated dips of a few
   centimetres (a function of the world's seed, drawn in the block shader), and puddles that
   fill them from ground water the weather keeps.
 - [controls-and-hud.md](docs/design/controls-and-hud.md): block-game controls on an action
-  layer, gamepad out of the box with brand-matched button hints, HUD (hotbar, health), menus
-  with controller navigation, server-side inventory and health.
-- [block-scale.md](docs/design/block-scale.md): quarter-metre blocks in every world, sizes
+  layer, gamepad out of the box with brand-matched button hints, HUD (wheels in place of a hotbar),
+  menus with controller navigation; phases 1-4 built; server-side inventory and health not built.
+- [block-scale.md](docs/design/block-scale.md) (built): quarter-metre blocks in every world, sizes
   written in metres (`vox_core::BLOCK_M`, `in_blocks`), the 25 km Void, and the one-time
   conversion of saved worlds and the directory.
-- [chunk-streaming.md](docs/design/chunk-streaming.md): paletted chunks, levels loaded straight
+- [chunk-streaming.md](docs/design/chunk-streaming.md) (partly built): paletted chunks, levels loaded straight
   into chunks, streaming by view radius, draw distance (64 m browser, 128 m desktop), a sparse
   voxel octree for far terrain (meshed rings, then a ray-marching prototype); how Minecraft and
   others do it.
-- [biomes.md](docs/design/biomes.md): biomes (phases 1, 2 and 4 built): a seeded biome map in 4 m cells
+- [biomes.md](docs/design/biomes.md): biomes (built): a seeded biome map in 4 m cells
   (`vox-core::biome`) plus areas owners paint in the editor (`BiomePaint`), each setting ground,
-  procedurally grown trees and plants (`grow` and `scatter` in `vox-art`), the air's look and
-  climate offsets, ambience and walking speed; `data/biomes.json`, `data/plants.json`.
-- [cloudflare-hosting.md](docs/design/cloudflare-hosting.md): vox.fail on Cloudflare Containers: one
+  procedurally grown trees and plants (`vox-art::grow`), the air's look and climate offsets,
+  ambience and walking speed; `data/biomes.json`.
+- [cloudflare-hosting.md](docs/design/cloudflare-hosting.md) (built): vox.fail on Cloudflare Containers: one
   container (directory and vox-host) behind the edge Worker as a Durable Object, sleeping when
   idle; SQLite kept, streamed to R2 by Litestream; the Worker serves the site; the server path retired.
 - [gateway.md](docs/design/gateway.md) (proposed): the gateway that holds each player's one
   connection (ADR 0005 step 3), in `vox-host` rather than the Durable Object; everything still
   goes through the player's own world (which forwards across borders, as ADR 0005 says); a
   crossing as a slot swap over one socket; resume tokens MACed with the world secret; cost per hop.
+- The far field (built, release 0.2): [far-field-octree.md](docs/design/far-field-octree.md)
+  (tiles and rings), [tree64.md](docs/design/tree64.md) (the GPU's 64-tree),
+  [far-march-pass.md](docs/design/far-march-pass.md) (the ray-march pass),
+  [far-bench-2026-11-28.md](docs/design/far-bench-2026-11-28.md) (why the march is off),
+  [render-hot-path.md](docs/design/render-hot-path.md) (measured meshing costs).
+- [vehicles.md](docs/design/vehicles.md) (proposed, ADR 0006): vehicles simulated by their driver.
+- [name-change.md](docs/design/name-change.md) (built): changing your name, with names held.
+
+Decisions that are hard to undo are in [docs/decisions](docs/decisions/README.md) (ADRs 0001-0006:
+simulation in the octree, BSN scenes, Lua triggers, seamless transitions, traversing servers,
+vehicles). 0004 and 0005 step 2 are partly in code (`vox-core::travel`, `vox-server/src/doors.rs`,
+`neighbours.rs`).
 
 ## Known gaps (not yet done)
 
@@ -335,19 +353,28 @@ From the code review; none are regressions, but know they exist before relying o
 - The avatar app's systems are plugins by pipeline (`app/plugins.rs`: `Setup`, `Frame`, `Motion`,
   `Network`, `WorldGlue`), not by folder: several chains run systems from different folders in
   a set order. Resources are built from the settings in `app/configure.rs`; `main()` is about
-  50 lines. Check schedule changes with `tools/test/visual_test.py` (render references with the
+  60 lines. Check schedule changes with `tools/test/visual_test.py` (render references with the
   old build, `--update`, then compare the new one).
 - Remeshing copies voxels chunk by chunk and runs within a per-frame budget (8 ms desktop,
-  5 ms browser), nearest first. World faces use a packed 20-byte vertex (`blocks::ATTRIBUTE_BLOCK_UV`
+  5 ms browser, 3 ms mobile), nearest first; the far rings take a second budget of the same size
+  (bead `vox-6iq.3.4`). World faces use a packed 20-byte vertex (`blocks::ATTRIBUTE_BLOCK_UV`
   and `ATTRIBUTE_BLOCK_FACE`, unpacked by `assets/shaders/block_vertex.wesl`); neighbouring
   solid faces with the same tile and even light are merged (`mesh_cells(.., merge: true)`), and
   `assets/shaders/block.wesl` repeats the tile across them, sampling every texture with the
   unwrapped coordinates' derivatives (no seams). Anything drawn with `BlockMaterial` must use
   `into_packed_mesh`; chunk meshes live only on the GPU (`bounds()` gives their `Aabb`). Still:
-  a one-block edit rebuilds its whole chunk, and weather and fog baking run on the main thread.
+  a one-block edit rebuilds its whole chunk; the weather step runs on a task pool natively (on the
+  main thread in wasm), and fog bakes a few rows a frame on the main thread.
 - Duplicated helpers: several xorshift generators, value noise in both
   `vox-core::weather` and `vox-world::outdoors`, and the child-spawning for opaque, glass, water
   and flame meshes.
+- The 2026-11-28 audit (okf `status/project-audit-2026-11-28`, beads under `vox-6iq`, bugs #50-#58)
+  found, among others: no workflow runs the Rust tests on a pull request; every pose goes to
+  every player in a world, so a world holds about 25-40 players (okf
+  `status/player-capacity-estimate`, an estimate); Authority can be farmed by placing and breaking
+  one block (#50); the editor's Basic portal limits disagree between world, directory and page
+  (#51) and its undo can wedge (#52); no sky light or block light. Scaling and cost options are in
+  okf `architecture/production-scaling-plan`.
 - The Linux webcam output does not exist: the `W` virtual camera is Windows-only (it writes
   OBS's DirectShow shared-memory queue). On Linux use OBS window capture and OBS's own
   virtual camera.
