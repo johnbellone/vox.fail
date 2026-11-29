@@ -17,9 +17,18 @@ fn splitmix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// A hash of a cell (x, y, z). Negative coordinates hash too (`as u32` keeps their bits).
-fn cell_hash(cell: [i32; 3]) -> u64 {
-    cell.iter().fold(0u64, |h, &v| splitmix(h.wrapping_add(v as u32 as u64).wrapping_add(0x9e37_79b9_7f4a_7c15)))
+/// A hash of a cell (x, y, z), starting from `salt`. Different salts give unrelated hashes of the
+/// same cell, so one rule can draw several things in a cell without them moving together (`length`
+/// uses salt 0; the drawing's sideways offset uses its own). Negative coordinates hash too (`as u32`
+/// keeps their bits).
+pub fn cell_hash(cell: [i32; 3], salt: u64) -> u64 {
+    cell.iter().fold(salt, |h, &v| splitmix(h.wrapping_add(v as u32 as u64).wrapping_add(0x9e37_79b9_7f4a_7c15)))
+}
+
+/// Whether the air is in the icicle bands at all: enough snow cover and a temperature between the
+/// two limits. Outside them `length` is 0 for every cell, so a caller can skip the scan.
+pub fn forms(snow_thousandths: u16, temp_dc: i16) -> bool {
+    snow_thousandths >= SNOW_MIN && (TEMP_MIN_DC..=TEMP_MAX_DC).contains(&temp_dc)
 }
 
 /// The length of the icicle in an edge cell, in quarter-metre steps (0-8; 0 is none).
@@ -30,10 +39,10 @@ fn cell_hash(cell: [i32; 3]) -> u64 {
 /// The base length is shortened as the air warms above -2 °C, reaching none at 2 °C; colder air
 /// never makes it shorter, so the same cell is never shorter in colder air.
 pub fn length(cell: [i32; 3], snow_thousandths: u16, temp_dc: i16) -> u8 {
-    if snow_thousandths < SNOW_MIN || !(TEMP_MIN_DC..=TEMP_MAX_DC).contains(&temp_dc) {
+    if !forms(snow_thousandths, temp_dc) {
         return 0;
     }
-    let h = cell_hash(cell);
+    let h = cell_hash(cell, 0);
     if (h >> 32).is_multiple_of(3) {
         return 0;
     }
@@ -81,6 +90,20 @@ mod tests {
             assert_eq!(length(c, 1000, 60), 0, "warm");
             assert_eq!(length(c, 1000, -61), 0, "below -6.0 C");
         }
+    }
+
+    #[test]
+    fn forms_only_in_the_snow_and_temperature_bands() {
+        assert!(forms(SNOW_MIN, TEMP_MIN_DC) && forms(1000, TEMP_MAX_DC));
+        assert!(!forms(SNOW_MIN - 1, -40), "under the snow band");
+        assert!(!forms(1000, TEMP_MIN_DC - 1) && !forms(1000, TEMP_MAX_DC + 1), "outside the temperature band");
+    }
+
+    #[test]
+    fn salts_give_unrelated_hashes() {
+        let same = cells().filter(|c| cell_hash(*c, 0) == cell_hash(*c, 0x6a09_e667_f3bc_c908)).count();
+        assert_eq!(same, 0, "the same cell, two salts");
+        assert_eq!(cell_hash([3, 4, 5], 7), cell_hash([3, 4, 5], 7), "deterministic");
     }
 
     #[test]

@@ -260,7 +260,7 @@ fn spawn_ring(
     let local = |id: u16| w.local(id);
     let cells = cells_for(key, grid, local);
     let get = |p: IVec3| grid_block(grid, key, p, local);
-    let Meshes { opaque, glass, water, flame } = mesh_cells(cells, get, pal, &blocks.rects, true);
+    let Meshes { opaque, glass, water, flame } = mesh_cells(cells, get, |_| 0, pal, &blocks.rects, true);
     let want = ring_parts(key.level, opaque.faces() > 0, glass.faces() > 0, flame.faces() > 0, water.faces() > 0);
     // nothing wanted (a coarse ring whose only faces were glass or flame): no entity at all
     if !(want.opaque || want.glass || want.flame || want.water) {
@@ -788,7 +788,7 @@ mod tests {
         let g = grid_with(&[([1, 0, 0], stone)]);
         let cells = cells_for(key, &g, |id| id);
         assert_eq!(cells, vec![(IVec3::new(1, 0, 0), stone)]);
-        let m = mesh_cells(cells, |p| grid_block(&g, key, p, |id| id), &scaled, &rects(&pal), true);
+        let m = mesh_cells(cells, |p| grid_block(&g, key, p, |id| id), |_| 0, &scaled, &rects(&pal), true);
         assert_eq!(m.opaque.faces(), 6, "a lone block: six faces");
         let lo = m.opaque.pos.iter().fold([f32::MAX; 3], |a, p| [0, 1, 2].map(|i| a[i].min(p[i])));
         let hi = m.opaque.pos.iter().fold([f32::MIN; 3], |a, p| [0, 1, 2].map(|i| a[i].max(p[i])));

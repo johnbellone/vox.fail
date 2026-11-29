@@ -191,7 +191,8 @@ These exist and are not covered above (`bins/vox-server/src/flags.rs`, `main.rs`
   undone. vox.fail runs `--no-snapshots`: there, Litestream's copy in R2 is the history.
 - **Testing and tools:** `--trust-moves` (positions taken unchecked; test and automation worlds),
   `--props <folder>` (default `data/props`), `--blocks <file>`, `--link-base <url>` (where
-  neighbouring worlds dial).
+  neighbouring worlds dial). `VOX_WEATHER_PRESTEP=<secs>` (default 120, at most 7200) is how long
+  the air is run before anyone arrives; a test knob for shots of a weather already under way.
 - **vox-host:** `--data <dir>` (default `.`); dungeon copies: `--instance-idle <minutes>` (5),
   `--instances-most <n>` (50), `--instance-players <n>` (8).
 - **The far view:** a flag can also be written `--far-<key>=<value>`. Values are held in range:

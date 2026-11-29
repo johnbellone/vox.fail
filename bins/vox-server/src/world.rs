@@ -2798,15 +2798,48 @@ fn sun_for(set: &serde_json::Value) -> f32 {
 
 /// The weather a world runs with `climate`: none when its settings say "none" (no air to
 /// simulate or send), else the weather with the sun the settings give, the air settled before
-/// anyone arrives.
+/// anyone arrives. The settling is `VOX_WEATHER_PRESTEP` seconds (default 120, at most 7200): a
+/// test knob, so a shot can start with the weather already in its state (`tools/dev/state_shots.sh`).
 fn weather_from(climate: Climate, set: &serde_json::Value, seed: u32) -> Option<Weather> {
     let airless = set.get("weather").and_then(|v| v.as_str()) == Some("none");
     (!airless).then(|| {
         let mut weather = Weather::new(climate, seed);
         weather.sun = sun_for(set);
-        weather.step(120.0);
+        // one step: Weather::step cuts it into pieces of 2 s itself (exact in time, unlike
+        // a loop of odd-sized steps, which leaves the clock a rounding short of its total)
+        weather.step(prestep_secs());
         weather
     })
+}
+
+/// The seconds `weather_from` settles the air for: `VOX_WEATHER_PRESTEP`, 120 when unset or not
+/// a number, held to 0 to 3600 (an hour). The step runs once, when the world starts, so the
+/// cap keeps a typo from holding up the first connection (`vox-host` starts worlds lazily).
+fn prestep_secs() -> f32 {
+    parse_prestep(std::env::var("VOX_WEATHER_PRESTEP").ok().as_deref())
+}
+
+/// [`prestep_secs`]'s reading of the variable's text (`None` when unset).
+fn parse_prestep(text: Option<&str>) -> f32 {
+    text.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(120.0, |v| v.clamp(0.0, 3600.0))
+}
+
+#[cfg(test)]
+mod prestep_tests {
+    use super::parse_prestep;
+
+    #[test]
+    fn prestep_reads_seconds_and_is_held_to_an_hour() {
+        assert_eq!(parse_prestep(None), 120.0, "unset");
+        assert_eq!(parse_prestep(Some(" 300 ")), 300.0, "a number, trimmed");
+        assert_eq!(parse_prestep(Some("0")), 0.0);
+        assert_eq!(parse_prestep(Some("-5")), 0.0, "below zero is zero");
+        assert_eq!(parse_prestep(Some("7200")), 3600.0, "held to an hour");
+        assert_eq!(parse_prestep(Some("inf")), 120.0, "not finite is unset");
+        assert_eq!(parse_prestep(Some("soon")), 120.0, "not a number is unset");
+    }
 }
 
 /// The seed of a world's weather: a hash of its name, so the same world always starts alike.

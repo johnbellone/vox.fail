@@ -179,9 +179,9 @@ const FILL_RAIN: f32 = 2.0;
 const FILL_SECS: f32 = 240.0;
 /// Full puddles dry in about this long on a mild (15 °C), half-dry, still day.
 const DRY_SECS: f32 = 900.0;
-/// Snow builds at this rate (mm/h) to a full cover in [`SNOW_FILL_SECS`]: 2 mm/h of cold rain fills
-/// a column in twenty minutes of game time, heavier falls faster.
-const SNOW_RAIN: f32 = 2.0;
+/// Snow builds at this rate (mm/h) to a full cover in [`SNOW_FILL_SECS`]: 0.5 mm/h of cold rain
+/// fills a column in twenty minutes of game time, heavier falls faster.
+const SNOW_RAIN: f32 = 0.5;
 const SNOW_FILL_SECS: f32 = 1200.0;
 /// Snow melts (a share of full, a second) per degree above 0.5 °C: a full cover goes in about
 /// fifteen minutes at +5 °C, which is 4.5 degrees above the line.
@@ -1025,15 +1025,16 @@ mod tests {
     #[test]
     fn cold_rain_builds_snow_and_warm_air_melts_it() {
         let mut w = small(Climate::preset("clear", 0.0).unwrap());
-        // steady 2 mm/h of cold rain: half a cover in ten minutes, full (and no more) in twenty
+        // steady 0.5 mm/h of cold rain (the rate SNOW_RAIN names): half a cover in ten minutes,
+        // full (and no more) in twenty
         for _ in 0..300 {
-            w.rain.iter_mut().for_each(|r| *r = SNOW_RAIN);
+            w.rain.iter_mut().for_each(|r| *r = 0.5);
             w.t.iter_mut().for_each(|t| *t = -3.0);
             w.snowpack(2.0);
         }
         assert!((w.snow[0] - 0.5).abs() < 0.01, "after ten minutes: {}", w.snow[0]);
         for _ in 0..400 {
-            w.rain.iter_mut().for_each(|r| *r = SNOW_RAIN);
+            w.rain.iter_mut().for_each(|r| *r = 0.5);
             w.t.iter_mut().for_each(|t| *t = -3.0);
             w.snowpack(2.0);
         }

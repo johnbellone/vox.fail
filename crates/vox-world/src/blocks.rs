@@ -426,7 +426,8 @@ const FACES: [(IVec3, Vec3, Vec3); 6] = [
 pub const ATTRIBUTE_BLOCK_UV: bevy::mesh::MeshVertexAttribute =
     bevy::mesh::MeshVertexAttribute::new("BlockUv", 0x766f_7801, bevy::mesh::VertexFormat::Unorm16x2);
 /// Bits 0-2: the face (the order of `FACES`); bits 8-15: shading, 255 = full light; bits
-/// 16-21 and 22-27: the vertex's place across the face along u and v, in blocks.
+/// 16-21 and 22-27: the vertex's place across the face along u and v, in blocks; bits 28-31:
+/// the mood ([`with_mood`]): the char level in 28-29, a sky-exposed top in 30, snow in 31.
 pub const ATTRIBUTE_BLOCK_FACE: bevy::mesh::MeshVertexAttribute =
     bevy::mesh::MeshVertexAttribute::new("BlockFace", 0x766f_7802, bevy::mesh::VertexFormat::Uint32);
 
@@ -447,6 +448,12 @@ pub fn pack_face(normal: [f32; 3], shade: f32) -> u32 {
     face_index(normal) | ((shade.clamp(0.0, 1.0) * 255.0).round() as u32) << 8
 }
 
+/// `face` (from [`pack_face`]) with its mood set: the low four bits of `mood` go to bits 28-31,
+/// and the rest of the word is left alone.
+pub fn with_mood(face: u32, mood: u8) -> u32 {
+    (face & 0x0FFF_FFFF) | u32::from(mood & 15) << 28
+}
+
 #[derive(Default)]
 pub struct MeshData {
     pub pos: Vec<[f32; 3]>,
@@ -459,6 +466,9 @@ pub struct MeshData {
     /// face spans several), and the corner of its tile in the atlas
     pub local: Vec<[u8; 2]>,
     pub tile: Vec<[f32; 2]>,
+    /// for the packed form: the mood bits of each vertex's face (see [`with_mood`]); glass and
+    /// water keep 0
+    pub mood: Vec<u8>,
 }
 
 impl MeshData {
@@ -504,12 +514,17 @@ impl MeshData {
     pub fn into_packed_mesh(self) -> Mesh {
         let tile: Vec<[u16; 2]> =
             self.tile.iter().map(|[u, v]| [(u.clamp(0.0, 1.0) * 65535.0).round() as u16, (v.clamp(0.0, 1.0) * 65535.0).round() as u16]).collect();
+        debug_assert_eq!(self.mood.len(), self.nrm.len(), "every face quad sets its mood");
         let face: Vec<u32> = self
             .nrm
             .iter()
             .zip(&self.col)
             .zip(&self.local)
-            .map(|((n, c), l)| pack_face(*n, c[0]) | (l[0].min(63) as u32) << 16 | (l[1].min(63) as u32) << 22)
+            .enumerate()
+            .map(|(i, ((n, c), l))| {
+                let face = pack_face(*n, c[0]) | (l[0].min(63) as u32) << 16 | (l[1].min(63) as u32) << 22;
+                with_mood(face, self.mood.get(i).copied().unwrap_or(0))
+            })
             .collect();
         // the GPU's copy is the only one: nothing reads a chunk's mesh back (the caller sets
         // its bounds, see `bounds`)
@@ -533,7 +548,7 @@ impl MeshData {
 /// corner where blocks meet is shaded darker.
 /// Two crossed quads through a block, each both ways round, a block and a half tall; uv runs
 /// 0-1 across and 0 (bottom) to 1 (top); the colour's red is a random seed per fire.
-fn flame_quads(out: &mut MeshData, p: IVec3, s: f32) {
+pub(crate) fn flame_quads(out: &mut MeshData, p: IVec3, s: f32) {
     let seed = {
         let h = (p.x as u32).wrapping_mul(73856093) ^ (p.y as u32).wrapping_mul(19349663) ^ (p.z as u32).wrapping_mul(83492791);
         (h % 1000) as f32 / 1000.0
@@ -575,7 +590,7 @@ pub struct Meshes {
 pub fn mesh_level(cells: &HashMap<IVec3, u16>, pal: &Palette, rects: &HashMap<String, [f32; 4]>) -> Meshes {
     let mut keys: Vec<(IVec3, u16)> = cells.iter().map(|(p, b)| (*p, *b)).collect();
     keys.sort_by_key(|(p, _)| (p.y, p.z, p.x));
-    mesh_cells(keys, |p| cells.get(&p).copied().unwrap_or(0), pal, rects, false)
+    mesh_cells(keys, |p| cells.get(&p).copied().unwrap_or(0), |_| 0, pal, rects, false)
 }
 
 /// [`mesh_level`] for a level held as chunks ([`load_level_world`]). Faces come chunk by chunk
@@ -593,7 +608,7 @@ pub fn mesh_world(world: &vox_core::World, pal: &Palette, rects: &HashMap<String
                 id => Some((IVec3::from(p), id)),
             })
     });
-    mesh_cells(cells, |p| world.get(p.to_array()), pal, rects, false)
+    mesh_cells(cells, |p| world.get(p.to_array()), |_| 0, pal, rects, false)
 }
 
 /// [`mesh_level`] for some of a bigger world's blocks (a chunk): `cells` are the blocks to
@@ -605,9 +620,26 @@ pub fn mesh_world(world: &vox_core::World, pal: &Palette, rects: &HashMap<String
 pub fn mesh_cells(
     cells: impl IntoIterator<Item = (IVec3, u16)>,
     get: impl Fn(IVec3) -> u16,
+    // the mood of a block (its char and snow, see `with_mood`); only opaque faces read it. A
+    // top face also gets its sky-exposure bit here, from `get`.
+    mood: impl Fn(IVec3) -> u8,
     pal: &Palette,
     rects: &HashMap<String, [f32; 4]>,
     merge: bool,
+) -> Meshes {
+    mesh_cells_with(cells, get, mood, pal, rects, merge, true)
+}
+
+/// [`mesh_cells`], with `roofs` saying whether top faces get their sky-exposure bit. Without it
+/// the bit stays 0, which is what the reference mesher (with no such bit) is compared against.
+fn mesh_cells_with(
+    cells: impl IntoIterator<Item = (IVec3, u16)>,
+    get: impl Fn(IVec3) -> u16,
+    mood: impl Fn(IVec3) -> u8,
+    pal: &Palette,
+    rects: &HashMap<String, [f32; 4]>,
+    merge: bool,
+    roofs: bool,
 ) -> Meshes {
     // the neighbour checks read one byte a block (`flags`); the tiles are read per drawn face
     let flags = flags(pal);
@@ -620,6 +652,8 @@ pub fn mesh_cells(
         let b = get(p);
         b != 0 && !clear(b)
     };
+    // a top is sheltered when a solid block is in the 24 blocks above it (6 m)
+    let sky = |p: IVec3| !(1..=24).any(|k| solid_at(p + IVec3::Y * k));
     let mut m = Meshes::default();
     let s = pal.size;
     // faces waiting to be merged, by their face, slice and place across it
@@ -667,10 +701,18 @@ pub fn mesh_cells(
                 ao[k] = [1.0, 0.82, 0.68, 0.55][occ as usize];
             }
             let plain = f & (LIQUID | GLASS) == 0;
+            // an opaque face's mood: the caller's, and whether a top face is open to the sky
+            // (glass and water have none)
+            let md = if !plain {
+                0
+            } else {
+                let open = dir == IVec3::Y && roofs && sky(p);
+                (mood(p) & 0b1011) | if open { 0b100 } else { 0 }
+            };
             if merge && plain && ao.iter().all(|a| *a == ao[0]) {
                 // a candidate for merging: by its slice, and where it is across the face
                 let (u, v) = (p.as_vec3().dot(udir).round() as i32, p.as_vec3().dot(vdir).round() as i32);
-                patches.set(fi, p.as_vec3().dot(nrm).round() as i32, u, v, (r, ao[0]));
+                patches.set(fi, p.as_vec3().dot(nrm).round() as i32, u, v, (r, ao[0], md));
                 continue;
             }
             let out = if f & LIQUID != 0 {
@@ -689,7 +731,7 @@ pub fn mesh_cells(
                 }
                 c
             });
-            quad(out, corners, (dir, udir, vdir), r, [1, 1], ao);
+            quad(out, corners, (dir, udir, vdir), r, [1, 1], ao, md);
         }
     }
     // merge: the greedy way, row by row, each face as wide and then as tall as it can go. The
@@ -698,10 +740,11 @@ pub fn mesh_cells(
     let mut order = std::mem::take(&mut patches.order);
     order.sort_unstable_by_key(|&(fi, slice, u, v)| (fi, slice, v, u));
     for (fi, slice, u0, v0) in order {
-        let Some((r, shade)) = patches.get(fi, slice, u0, v0) else { continue };
+        let Some((r, shade, md)) = patches.get(fi, slice, u0, v0) else { continue };
         let (dir, udir, vdir) = FACES[fi];
         let nrm = dir.as_vec3();
-        let same = |u: i32, v: i32| patches.get(fi, slice, u, v).is_some_and(|(r2, s2)| r2 == r && s2 == shade);
+        // faces merge only when tile, shade and mood (char, sky, snow) all match
+        let same = |u: i32, v: i32| patches.get(fi, slice, u, v).is_some_and(|(r2, s2, m2)| r2 == r && s2 == shade && m2 == md);
         let mut w = 1;
         while w < 32 && same(u0 + w, v0) {
             w += 1;
@@ -730,7 +773,7 @@ pub fn mesh_cells(
             corner(block(u1, v1), 1.0, 1.0),
             corner(block(u0, v1), -1.0, 1.0),
         ];
-        quad(&mut m.opaque, corners, (dir, udir, vdir), r, [w as u8, h as u8], [shade; 4]);
+        quad(&mut m.opaque, corners, (dir, udir, vdir), r, [w as u8, h as u8], [shade; 4], md);
     }
     m
 }
@@ -740,7 +783,7 @@ const CORNERS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 
 
 /// One face (`size` blocks across along u and v) into `out`: its corners in [`CORNERS`] order,
 /// counter-clockwise seen from outside, split along the brighter diagonal.
-fn quad(out: &mut MeshData, corners: [Vec3; 4], (dir, udir, vdir): (IVec3, Vec3, Vec3), r: [f32; 4], size: [u8; 2], ao: [f32; 4]) {
+fn quad(out: &mut MeshData, corners: [Vec3; 4], (dir, udir, vdir): (IVec3, Vec3, Vec3), r: [f32; 4], size: [u8; 2], ao: [f32; 4], mood: u8) {
     let nrm = dir.as_vec3();
     let base = out.pos.len() as u32;
     let w = if nrm.cross(udir).dot(vdir) >= 0.0 { 1.0 } else { -1.0 };
@@ -752,6 +795,7 @@ fn quad(out: &mut MeshData, corners: [Vec3; 4], (dir, udir, vdir): (IVec3, Vec3,
         out.col.push([ao[k], ao[k], ao[k], 1.0]);
         out.local.push([if cu < 0.0 { 0 } else { size[0] }, if cv < 0.0 { 0 } else { size[1] }]);
         out.tile.push([r[0], r[1]]);
+        out.mood.push(mood);
     }
     // split the square along the brighter diagonal, so the shading doesn't zigzag
     if ao[0] + ao[2] >= ao[1] + ao[3] {
@@ -839,8 +883,8 @@ struct Patches {
 }
 
 type PatchKey = (usize, i32, i32, i32);
-/// A face waiting to be merged: its tile rectangle and its shade.
-type Face = ([f32; 4], f32);
+/// A face waiting to be merged: its tile rectangle, its shade and its mood.
+type Face = ([f32; 4], f32, u8);
 
 impl Patches {
     /// The key of the patch holding (u, v), and the cell within it.
@@ -940,6 +984,7 @@ pub fn setup(
                     relief: Vec4::new(0.0, pal.size, 0.0, 0.0),
                     relief_at: UVec4::ZERO,
                     water: Vec4::ZERO,
+                    snow: 0.0,
                 },
             });
             let water = water_mats.add(WaterMaterial {
@@ -1008,6 +1053,10 @@ pub struct BlockExt {
     /// frozen, the rain falling (mm/h)
     #[uniform(106)]
     pub water: Vec4,
+    /// snow cover on the ground where you are, 0 (bare) to 1 (covered); the weather's, set by
+    /// `outdoors::relief_to_blocks`
+    #[uniform(107)]
+    pub snow: f32,
 }
 
 impl bevy::pbr::MaterialExtension for BlockExt {
@@ -1396,6 +1445,7 @@ mod packed_tests {
         // a face three blocks wide and two high, its tile's corner at (0.25, 0.5)
         m.local = vec![[0, 0], [3, 0], [3, 2], [0, 2]];
         m.tile = vec![[0.25, 0.5]; 4];
+        m.mood = vec![0; 4];
         let mesh = m.into_packed_mesh();
         let ids: Vec<_> = mesh.attributes().map(|(a, _)| a.id).collect();
         assert_eq!(ids.len(), 3);
@@ -1407,6 +1457,84 @@ mod packed_tests {
         assert_eq!(f[2], 209 << 8 | 3 << 16 | 2 << 22);
         // 12 + 4 + 4 bytes a vertex
         assert_eq!(mesh.get_vertex_size(), 20);
+    }
+
+    fn palette() -> Palette {
+        Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json")
+    }
+
+    /// The top faces of a packed opaque mesh, as (char, sky-exposed, area in blocks).
+    fn top_faces(mesh: &Mesh) -> Vec<(u32, u32, u32)> {
+        let Some(bevy::mesh::VertexAttributeValues::Uint32(f)) = mesh.attribute(ATTRIBUTE_BLOCK_FACE) else { panic!("face") };
+        // a quad's four vertices come together, and the largest place across it is its size
+        f.chunks(4)
+            .filter(|q| q[0] & 7 == 4)
+            .map(|q| {
+                let w = q.iter().map(|v| (*v >> 16) & 63).max().unwrap_or(0);
+                let h = q.iter().map(|v| (*v >> 22) & 63).max().unwrap_or(0);
+                ((q[0] >> 28) & 3, (q[0] >> 30) & 1, w * h)
+            })
+            .collect()
+    }
+
+    fn stone_rects(pal: &Palette) -> HashMap<String, [f32; 4]> {
+        let dir = crate::files::base().join("assets/blocks/tiles");
+        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
+        build_atlas(pal, &tiles).rects
+    }
+
+    #[test]
+    fn mood_packs_into_the_top_bits_and_leaves_the_rest() {
+        let base = pack_face([0.0, 1.0, 0.0], 1.0) | 63 << 16 | 63 << 22;
+        for mood in 0..=255u8 {
+            let f = with_mood(base, mood);
+            assert_eq!(f >> 28, u32::from(mood & 15), "mood {mood}");
+            assert_eq!(f & 0x0FFF_FFFF, base, "mood {mood}: the face, shade and place are untouched");
+        }
+        // char in bits 28-29, the sky-exposed top in 30, snow in 31
+        let charred = with_mood(0, 0b1011);
+        assert_eq!((charred >> 28) & 3, 3);
+        assert_eq!((charred >> 30) & 1, 0);
+        assert_eq!(charred >> 31, 1);
+        assert_eq!((with_mood(0, 0b0100) >> 30) & 1, 1);
+    }
+
+    #[test]
+    fn a_charred_top_does_not_merge_and_the_mood_is_packed() {
+        let pal = palette();
+        let rects = stone_rects(&pal);
+        let stone = pal.id("stone").unwrap();
+        // a 3 x 3 floor, its middle block charred (char 3 is the mood's bits 0-1)
+        let at = |p: IVec3| if (0..3).contains(&p.x) && (0..3).contains(&p.z) && p.y == 0 { stone } else { 0 };
+        let cells: Vec<_> = (0..3).flat_map(|z| (0..3).map(move |x| (IVec3::new(x, 0, z), stone))).collect();
+        let mood = |p: IVec3| if p == IVec3::new(1, 0, 1) { 3 } else { 0 };
+        let mesh = mesh_cells(cells, at, mood, &pal, &rects, true).opaque.into_packed_mesh();
+        let tops = top_faces(&mesh);
+        let charred: Vec<_> = tops.iter().filter(|t| t.0 == 3).collect();
+        assert_eq!(charred.len(), 1, "the charred block's top is its own face");
+        assert_eq!(*charred[0], (3, 1, 1), "one block, open to the sky");
+        let plain: Vec<_> = tops.iter().filter(|t| t.0 == 0).collect();
+        assert_eq!(plain.iter().map(|t| t.2).sum::<u32>(), 8, "the other eight blocks' tops");
+        assert!(plain.len() < 8, "and they still merge: {} faces", plain.len());
+        assert!(tops.iter().all(|t| t.1 == 1), "every top on an open floor is open to the sky");
+    }
+
+    #[test]
+    fn a_top_under_a_roof_is_not_open_to_the_sky() {
+        let pal = palette();
+        let rects = stone_rects(&pal);
+        let stone = pal.id("stone").unwrap();
+        let mut cells: Vec<(IVec3, u16)> = (0..3).flat_map(|z| (0..3).map(move |x| (IVec3::new(x, 0, z), stone))).collect();
+        // a roof over the middle block only, five blocks up
+        cells.push((IVec3::new(1, 5, 1), stone));
+        let solid = cells.clone();
+        let at = move |p: IVec3| if solid.iter().any(|(q, _)| *q == p) { stone } else { 0 };
+        let mesh = mesh_cells(cells, at, |_| 0, &pal, &rects, true).opaque.into_packed_mesh();
+        let tops = top_faces(&mesh);
+        let under: u32 = tops.iter().filter(|t| t.1 == 0).map(|t| t.2).sum();
+        let open: u32 = tops.iter().filter(|t| t.1 == 1).map(|t| t.2).sum();
+        // the floor under the roof; the other eight floor tops and the roof's own top
+        assert_eq!((under, open), (1, 9));
     }
 }
 
@@ -1433,8 +1561,8 @@ mod merge_tests {
             let mut keys: Vec<(IVec3, u16)> = cells.iter().map(|(p, b)| (*p, *b)).collect();
             keys.sort_by_key(|(p, _)| (p.y, p.z, p.x));
             let get = |p: IVec3| cells.get(&p).copied().unwrap_or(0);
-            let each = mesh_cells(keys.clone(), get, &pal, &rects, false);
-            let merged = mesh_cells(keys, get, &pal, &rects, true);
+            let each = mesh_cells(keys.clone(), get, |_| 0, &pal, &rects, false);
+            let merged = mesh_cells(keys, get, |_| 0, &pal, &rects, true);
             // the same area of solid surface, in blocks
             let area = |m: &MeshData| -> f32 {
                 m.idx.chunks(3).map(|t| {
@@ -1542,7 +1670,7 @@ mod mesh_equality_tests {
                     }
                     c
                 });
-                quad(out, corners, (dir, udir, vdir), r, [1, 1], ao);
+                quad(out, corners, (dir, udir, vdir), r, [1, 1], ao, 0);
             }
         }
         // merge: the greedy way, row by row, each face as wide and then as tall as it can go
@@ -1584,7 +1712,7 @@ mod mesh_equality_tests {
                     corner(block(u1, v1), 1.0, 1.0),
                     corner(block(u0, v1), -1.0, 1.0),
                 ];
-                quad(&mut m.opaque, corners, (dir, udir, vdir), r, [w as u8, h as u8], [shade; 4]);
+                quad(&mut m.opaque, corners, (dir, udir, vdir), r, [w as u8, h as u8], [shade; 4], 0);
             }
         }
         m
@@ -1666,7 +1794,7 @@ mod mesh_equality_tests {
             }
         }
         for merge in [true, false] {
-            let new = mesh_cells(cells.clone(), &at, &pal, &rects, merge);
+            let new = mesh_cells_with(cells.clone(), &at, |_| 0, &pal, &rects, merge, false);
             let old = mesh_cells_reference(cells.clone(), &at, &pal, &rects, merge);
             assert!(new.opaque.faces() > 1000 && new.glass.faces() > 0 && new.water.faces() > 0 && new.flame.faces() > 0);
             same_meshes(&new, &old, merge);

@@ -27,6 +27,7 @@ use vox_art::grow::{Mat, Plant, VOXEL_M};
 use vox_core::body::Occupancy;
 use vox_core::biome;
 use vox_core::plants::{self as shared, Part, Placed};
+use vox_core::state::Kind;
 use vox_core::world::Cell;
 
 use crate::client::WorldClient;
@@ -112,6 +113,83 @@ pub fn coarse(plant: &Plant, k: i32) -> Plant {
     for (b, ms) in counts {
         if let Some((m, _)) = ms.into_iter().max_by_key(|(m, n)| (*n, *m)) {
             out.voxels.insert(b, m);
+        }
+    }
+    out
+}
+
+/// How a plant is drawn: as it grew, with snow on its crown, or burnt. Each look has its own
+/// meshes ([`Plants::meshes`]), and a shown plant is drawn again when its look changes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Look {
+    Plain,
+    Snowy,
+    Charred,
+}
+
+impl Look {
+    fn apply(self, grown: &Plant) -> Plant {
+        match self {
+            Look::Plain => grown.clone(),
+            Look::Snowy => snowy(grown),
+            Look::Charred => charred(grown),
+        }
+    }
+}
+
+/// The look of a plant rooted at `root`. Its state sits on the ground under the root
+/// (`docs/design/block-state.md`, section 2): `PlantChar` burns it, `Snow` whitens it.
+fn look_at(w: &WorldClient, root: [i32; 3]) -> Look {
+    let ground = [root[0], root[1] - 1, root[2]];
+    if w.view.state(ground, Kind::PlantChar) > 0 {
+        Look::Charred
+    } else if w.view.state(ground, Kind::Snow) > 0 {
+        Look::Snowy
+    } else {
+        Look::Plain
+    }
+}
+
+/// A plant as it looks burnt: its wood is char, its crown is gone, and its ground cover is
+/// only the lowest layer, as flat char stubs.
+pub fn charred(plant: &Plant) -> Plant {
+    let low = plant.voxels.iter().filter(|(_, m)| shared::part_of(**m) == Some(Part::Cover)).map(|(p, _)| p[1]).min();
+    let mut out = Plant::default();
+    for (p, m) in &plant.voxels {
+        match shared::part_of(*m) {
+            Some(Part::Trunk) => {
+                out.voxels.insert(*p, Mat::Char);
+            }
+            Some(Part::Cover) if Some(p[1]) == low => {
+                out.voxels.insert(*p, Mat::Char);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A plant with snow on its crown: each leaf-like voxel with nothing above it is snow. Voxels
+/// with something above keep their colour, as snow does not reach under the crown.
+pub fn snowy(plant: &Plant) -> Plant {
+    const LEAFY: [Mat; 12] = [
+        Mat::Leaf,
+        Mat::LeafLight,
+        Mat::LeafDark,
+        Mat::LeafAutumn,
+        Mat::LeafOlive,
+        Mat::SwampLeaf,
+        Mat::Needle,
+        Mat::NeedleDark,
+        Mat::Moss,
+        Mat::Fern,
+        Mat::Frond,
+        Mat::FrondDark,
+    ];
+    let mut out = plant.clone();
+    for (p, m) in &plant.voxels {
+        if LEAFY.contains(m) && !plant.voxels.contains_key(&[p[0], p[1] + 1, p[2]]) {
+            out.voxels.insert(*p, Mat::Snow);
         }
     }
     out
@@ -296,10 +374,11 @@ pub struct Plants {
     biomes: Option<biome::Lookup>,
     solid: Option<Handle<StandardMaterial>>,
     glow: Option<Handle<StandardMaterial>>,
-    /// (species, variant, lod) -> its meshes (solid, glowing), built once
-    meshes: HashMap<(u8, u64, Lod), Meshes>,
-    /// cell -> the plant shown there: its entity, its lod, the column and height it roots at
-    shown: HashMap<[i32; 2], (Entity, Lod, [i32; 3])>,
+    /// (species, variant, lod, look) -> its meshes (solid, glowing), built once
+    meshes: HashMap<(u8, u64, Lod, Look), Meshes>,
+    /// cell -> the plant shown there: its entity, its lod, the column and height it roots at,
+    /// and the look it was drawn with
+    shown: HashMap<[i32; 2], (Entity, Lod, [i32; 3], Look)>,
     /// shown cells still to be looked at again this round ([`RECHECKS_PER_FRAME`])
     recheck: Vec<[i32; 2]>,
     /// cells looked at and found empty (no plant, or nothing to root on), and when
@@ -351,7 +430,7 @@ pub fn update(
     // a new world: clear everything (the meshes are per species, so they stay)
     let here = (w.active() && w.ready).then(|| w.world.clone());
     if plants.world != here || plants.biomes.as_ref() != Some(&w.biomes) {
-        for (_, (e, _, _)) in plants.shown.drain() {
+        for (_, (e, _, _, _)) in plants.shown.drain() {
             commands.entity(e).try_despawn();
         }
         *plant_cells = PlantCells::default();
@@ -393,7 +472,7 @@ pub fn update(
         cells.sort_by_key(|c| (c[0] - centre[0]).pow(2) + (c[1] - centre[1]).pow(2));
         // drop plants out of range
         let keep: HashSet<[i32; 2]> = cells.iter().copied().collect();
-        plants.shown.retain(|c, (e, _, _)| {
+        plants.shown.retain(|c, (e, _, _, _)| {
             let k = keep.contains(c);
             if !k {
                 commands.entity(*e).try_despawn();
@@ -411,13 +490,18 @@ pub fn update(
     }
     for _ in 0..RECHECKS_PER_FRAME {
         let Some(c) = plants.recheck.pop() else { break };
-        let Some(&(e, _, at)) = plants.shown.get(&c) else { continue };
-        if placed_at(&w, &src, seed, c).map(|p| p.root) != Some(at) {
+        let Some(&(e, _, at, look)) = plants.shown.get(&c) else { continue };
+        let moved = placed_at(&w, &src, seed, c).map(|p| p.root) != Some(at);
+        // a plant whose ground was burnt or snowed over is drawn again: the normal path builds it
+        // with its new look (it is not "empty", as it is still the same plant)
+        if moved || look_at(&w, at) != look {
             commands.entity(e).try_despawn();
             plants.shown.remove(&c);
             plant_cells.forget(c);
-            // looked at again soon: its ground may have been made good for another plant
-            plants.empty.insert(c, now);
+            if moved {
+                // looked at again soon: its ground may have been made good for another plant
+                plants.empty.insert(c, now);
+            }
         }
     }
     let mut built = 0;
@@ -430,7 +514,7 @@ pub fn update(
         }
         let d = ((c[0] - centre[0]).pow(2) + (c[1] - centre[1]).pow(2)) as f32 * cell_m * cell_m;
         let lod = if d.sqrt() < NEAR_M { Lod::Near } else { Lod::Far };
-        if plants.shown.get(c).is_some_and(|(_, l, _)| *l == lod) {
+        if plants.shown.get(c).is_some_and(|(_, l, _, _)| *l == lod) {
             continue;
         }
         // an empty cell is looked at again now and then (its chunk may have arrived since)
@@ -451,12 +535,13 @@ pub fn update(
             plants.empty.insert(*c, if missing.get() { now } else { f32::INFINITY });
             continue;
         };
-        let key = (p.species as u8, p.variant, lod);
+        let look = look_at(&w, p.root);
+        let key = (p.species as u8, p.variant, lod, look);
         let (ms, mg) = plants
             .meshes
             .entry(key)
             .or_insert_with(|| {
-                let grown = shared::grow(&p);
+                let grown = look.apply(&shared::grow(&p));
                 let m = match lod {
                     Lod::Near => mesh(&grown, VOXEL_M),
                     Lod::Far => mesh(&coarse(&grown, (BLOCK_M / VOXEL_M).round() as i32), BLOCK_M),
@@ -485,10 +570,13 @@ pub fn update(
         plant_cells.forget(*c);
         if lod == Lod::Near {
             let offs = offsets_of(&mut plants.offsets, &p);
+            // a burnt plant holds its trunk only: its crown and cover are gone (`charred`)
+            let trunk: Vec<(Cell, Part)> = if look == Look::Charred { offs.iter().copied().filter(|(_, part)| *part == Part::Trunk).collect() } else { Vec::new() };
+            let offs: &[(Cell, Part)] = if look == Look::Charred { &trunk } else { offs };
             cells += offs.len();
             plant_cells.show(*c, p.root, offs);
         }
-        if let Some((old, _, _)) = plants.shown.insert(*c, (e, lod, p.root)) {
+        if let Some((old, _, _, _)) = plants.shown.insert(*c, (e, lod, p.root, look)) {
             commands.entity(old).try_despawn();
         }
     }
@@ -601,5 +689,40 @@ mod tests {
         let (far, _) = mesh(&coarse(&oak, 4), BLOCK_M);
         let n = |m: &Option<Mesh>| m.as_ref().map_or(0, |m| m.count_vertices());
         assert!(n(&far) * 8 < n(&near), "far {} near {}", n(&far), n(&near));
+    }
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    fn plant(voxels: &[([i32; 3], Mat)]) -> Plant {
+        Plant { voxels: voxels.iter().copied().collect() }
+    }
+
+    #[test]
+    fn a_burnt_tree_keeps_its_trunk_as_char_and_loses_its_crown() {
+        // a trunk of two, its leaves above, and cover at the root and one layer up
+        let grown = plant(&[
+            ([0, 0, 0], Mat::Bark),
+            ([0, 1, 0], Mat::Bark),
+            ([0, 2, 0], Mat::Leaf),
+            ([0, 0, 1], Mat::Grass),
+            ([1, 1, 0], Mat::Grass),
+        ]);
+        let out = charred(&grown);
+        let want = plant(&[([0, 0, 0], Mat::Char), ([0, 1, 0], Mat::Char), ([0, 0, 1], Mat::Char)]);
+        assert_eq!(out.voxels, want.voxels);
+    }
+
+    #[test]
+    fn snow_lies_on_the_tops_of_leaves_only() {
+        let grown = plant(&[([0, 0, 0], Mat::Bark), ([0, 1, 0], Mat::Leaf), ([0, 2, 0], Mat::Leaf), ([1, 1, 0], Mat::Leaf)]);
+        let out = snowy(&grown);
+        assert_eq!(out.voxels.get(&[0, 0, 0]), Some(&Mat::Bark), "wood keeps its colour");
+        assert_eq!(out.voxels.get(&[0, 1, 0]), Some(&Mat::Leaf), "leaves with a leaf above keep theirs");
+        assert_eq!(out.voxels.get(&[0, 2, 0]), Some(&Mat::Snow), "the top leaf is snow");
+        assert_eq!(out.voxels.get(&[1, 1, 0]), Some(&Mat::Snow), "a leaf with nothing above is snow");
+        assert_eq!(out.voxels.len(), grown.voxels.len());
     }
 }

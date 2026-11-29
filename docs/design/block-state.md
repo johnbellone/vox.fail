@@ -163,13 +163,20 @@ Block data `"burn": { "ticks": N, "spread": 0..255, "leaves": "char" | "air" }` 
   other edit, since each is logged as "fire".
 - **End:** at the end tick `leaves: "air"` removes the block (an ordinary edit), logs and planks
   keep the block and gain `Char = 255`, a grown plant's root gets `PlantChar` and the client
-  draws it burnt and stops colliding with its trunk. A block placed into a burning cell clears it
+  draws it burnt, with only its trunk left to collide with (its crown and cover are gone, `plants.rs`).
+  A block placed into a burning cell clears it
   (the invariant).
 - **Ground snow (field):** per column, in the weather keyframe, as a cover from 0 to 1: `+` when the
   lowest layer's air is at or below 0.5 C and rain falls faster than 0.05 mm/h (`weather.rs`,
   `snowpack`), `-` when warmer than 0.5 C.
-  Drawn by `block.wesl` on exposed top faces (a mesher-computed sky-exposed bit) scaled by the
-  block's `snow_hold` (glass 0).
+  Drawn by `block.wesl` on exposed top faces (a mesher-computed sky-exposed bit), from the field
+  alone: ground snow ignores the block's `snow_hold` (only the leaf and plant-root state uses it).
+  Glass and water get none. Rain at 0.5 mm/h fills a column in twenty minutes (`SNOW_RAIN`,
+  `SNOW_FILL_SECS`: a column's rate is rain / 0.5 / 1200 s). Warm air melts a full cover in about
+  fifteen minutes at +5 C.
+- **Weather at start:** a world settles its weather forward `VOX_WEATHER_PRESTEP` seconds when it
+  starts (120 when unset; 0 to 3600, so a typo cannot hold up the first connection), in
+  `bins/vox-server/src/world.rs`. Snow and puddles are then already there.
 - **Snow on leaves (state):** a leaf block, or the ground under a tree's or snag's root (`snow.rs`,
   `snow_plant`), with `snow_hold` gains `Snow` only where `Env.snowing`: rain of at least 0.3 mm/h at
   0.5 C or colder (`sim::Env::from_air`). The ground field needs only 0.05 mm/h, so light snow
@@ -188,7 +195,8 @@ Block data `"burn": { "ticks": N, "spread": 0..255, "leaves": "char" | "air" }` 
   gets none). It needs the column's snow at 4/16 or more (250 of 1000) and the keyframe temperature
   between -6 and 2 C. A cell hash gives each edge cell a base length of 0..=8 quarter-metre steps,
   and about one edge in three is a gap. From -2 C the length tapers, reaching none at 2 C; colder air
-  never makes it shorter (`vox-core::icicle`).
+  never makes it shorter (`vox-core::icicle`). Only air (block 0) holds an icicle: glass and water
+  are neither air nor roof (`icicles.rs`). Outside the two bands nothing is scanned at all.
 
 ## 5. Drawing (`vox-world`)
 
@@ -197,14 +205,22 @@ Block data `"burn": { "ticks": N, "spread": 0..255, "leaves": "char" | "air" }` 
   (today it writes `color = (shade, shade, shade, 1)` and `block.wesl` multiplies by
   `in.color`: change that to `vec4(in.color.rrr, 1)`). `mesh_cells` takes a `mood(cell) -> u8`
   closure beside `get`, and mood joins the merge key. `block.wesl` darkens and soots by char (and
-  kills glow), whitens exposed tops by the column snow field times the block's `snow_hold`, with a
+  kills glow), whitens exposed tops by the column snow field (ground snow ignores `snow_hold`; leaf
+  snow is the `Snow` state, which uses it), with a
   noisy edge. Unpacked materials (glass, water) ignore mood.
 - **Flames:** a per-chunk **fire overlay** entity (flame quads for `Burning` cells), rebuilt from
   state without remeshing the opaque mesh; `Burning` cells also enter `w.lights` as `LightKind::Fire`.
-  The opaque mesh remeshes only when `Char` is first set (about once per cell). State messages
-  coalesce into the existing `dirty` set and budget.
-- **Icicles:** a small mesh per chunk (`ChunkIcicles`) built with the chunk's remesh from the
-  derivation above; none for chunks without eligible edges.
+  The opaque mesh remeshes when a cell's char level or its snow flag changes (`state_marks`), not for
+  burning. The fire overlay (`fire_draw.rs`) is scanned only after a change (`FireDirty`: a burning
+  state, fire arriving with a chunk, an edit), so a quiet world does no per-frame work. State
+  messages coalesce into the existing `dirty` set and budget.
+- **Icicles:** a small mesh per chunk (`icicles.rs`), rebuilt when the chunk is remeshed or the air's
+  snow or temperature moves to another bucket; none for chunks without eligible edges. Their
+  sideways offset has its own hash (`vox-core::icicle::cell_hash` with another salt).
+- **Known limitation (sky bit):** a top's sky bit reads the 24 blocks above it. A server edit remeshes
+  the chunks holding the tops up to 24 blocks below it (`receive.rs`). A predicted edit of your own
+  does not, so the floor under a roof you have just placed keeps its sky bit until the server's edit
+  arrives. Icicles under it follow the same rule.
 - Screenshots of a burning tree, burnt ground, snowy leaves, snow on the ground and icicles on the
   real GPU are part of the acceptance and are judged by looking at them.
 

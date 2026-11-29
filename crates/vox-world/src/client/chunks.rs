@@ -233,6 +233,29 @@ pub fn remesh(
     }
 }
 
+/// The char level a block's `Char` state shows, for the mesh's mood bits (`blocks::mesh_cells`):
+/// 0 for none, then thirds of 1..=255. A burning cell has no char until it chars.
+pub fn char_mood(value: u16) -> u8 {
+    match value {
+        0 => 0,
+        1..=85 => 1,
+        86..=170 => 2,
+        _ => 3,
+    }
+}
+
+/// Whether a state changing from `old` to `new` changes what the chunk's opaque mesh shows: the
+/// char level or the snow bit. Burning draws in the fire overlay (no remesh); PlantChar is
+/// drawn by the plant (no remesh).
+pub fn state_marks(old: u16, new: u16, kind: vox_core::state::Kind) -> bool {
+    use vox_core::state::Kind;
+    match kind {
+        Kind::Char => char_mood(old) != char_mood(new),
+        Kind::Snow => (old > 0) != (new > 0),
+        Kind::Burning | Kind::PlantChar => false,
+    }
+}
+
 pub(super) fn spawn_chunk(
     w: &WorldClient,
     k: ChunkKey,
@@ -281,7 +304,26 @@ pub(super) fn spawn_chunk(
             0 => None,
             b => Some((o + l, b)),
         });
-    let crate::blocks::Meshes { opaque, glass, water, flame } = crate::blocks::mesh_cells(cells, get, pal, &blocks.rects, true);
+    // the mood: char and snow from the confirmed states (a chunk with none reads no state at all)
+    let has_states = w.view.confirmed.states(k).is_some();
+    // mesh_cells asks for each face of a cell in turn, so the last cell's answer is kept (two
+    // state lookups a call otherwise)
+    let last_mood = std::cell::Cell::new((IVec3::splat(i32::MIN), 0u8));
+    let mood = |p: IVec3| {
+        if !has_states {
+            return 0;
+        }
+        let (last, m) = last_mood.get();
+        if last == p {
+            return m;
+        }
+        let c = p.to_array();
+        let snow = u8::from(w.view.state(c, vox_core::state::Kind::Snow) > 0) << 3;
+        let m = char_mood(w.view.state(c, vox_core::state::Kind::Char)) | snow;
+        last_mood.set((p, m));
+        m
+    };
+    let crate::blocks::Meshes { opaque, glass, water, flame } = crate::blocks::mesh_cells(cells, get, mood, pal, &blocks.rects, true);
     let e = commands
         .spawn((
             ChunkMesh,
@@ -328,4 +370,29 @@ pub(super) fn spawn_chunk(
         }
     });
     Some(e)
+}
+
+#[cfg(test)]
+mod mood_tests {
+    use super::*;
+    use vox_core::state::Kind;
+
+    #[test]
+    fn char_levels_are_thirds_of_the_range() {
+        let levels: Vec<u8> = [0u16, 1, 85, 86, 170, 171, 255].iter().map(|&v| char_mood(v)).collect();
+        assert_eq!(levels, vec![0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(char_mood(u16::MAX), 3, "a value past 255 is the top level");
+    }
+
+    #[test]
+    fn a_char_or_snow_change_remeshes_but_burning_does_not() {
+        assert!(state_marks(0, 1, Kind::Char), "charring starts");
+        assert!(!state_marks(1, 2, Kind::Char), "same level: no remesh");
+        assert!(state_marks(200, 0, Kind::Char), "char cleared");
+        assert!(state_marks(0, 5, Kind::Snow), "snow arrives");
+        assert!(!state_marks(3, 7, Kind::Snow), "more snow, same bit");
+        assert!(state_marks(5, 0, Kind::Snow), "snow melts");
+        assert!(!state_marks(0, 200, Kind::Burning), "fire is an overlay");
+        assert!(!state_marks(0, 5, Kind::PlantChar), "plants are drawn by the plant");
+    }
 }

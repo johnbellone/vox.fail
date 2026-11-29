@@ -1490,17 +1490,20 @@ pub fn relief_to_blocks(
         }
         None => Vec4::ZERO,
     };
+    // snow cover on the ground where you are: the exposed tops of blocks go white under it
+    let snow = w.air().map_or(0.0, |a| if a.snow.is_finite() { a.snow.clamp(0.0, 1.0) } else { 0.0 });
     // small changes wait, so the material isn't sent again every frame as puddles creep
     let stale = mats.get(&blocks.world_solid).is_some_and(|m| {
         let e = &m.extension;
         // (the rain rate only sets how busy the rings are: a coarser step will do)
         let d = (e.water - water).abs();
-        e.relief.x != dip || e.relief_at != at || d.x.max(d.y) > 0.01 || d.w > 0.25 || e.water.z != water.z
+        e.relief.x != dip || e.relief_at != at || d.x.max(d.y) > 0.01 || d.w > 0.25 || e.water.z != water.z || (e.snow - snow).abs() > 0.01
     });
     if stale && let Some(mut m) = mats.get_mut(&blocks.world_solid) {
         m.extension.relief.x = dip;
         m.extension.relief_at = at;
         m.extension.water = water;
+        m.extension.snow = snow;
     }
 }
 

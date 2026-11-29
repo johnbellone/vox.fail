@@ -3,7 +3,7 @@
 // holds which of the six faces this is (bits 0-2, in the mesher's FACES order), the corner's
 // shading (bits 8-15) and where the vertex is across the face, in blocks (bits 16-21 along u,
 // 22-27 along v: a merged face spans several). The normal and tangent are the face's, rebuilt
-// here; the shading becomes the vertex colour; `uv` carries the place across the face and
+// here; the shading and the mood (bits 28-31) become the vertex colour; `uv` carries the place across the face and
 // `uv_b` the tile, for block.wesl to repeat the tile across the face.
 
 import bevy_pbr::render::{
@@ -55,7 +55,9 @@ fn vertex(v: BlockVertex) -> VertexOutput {
     out.world_tangent = mesh_functions::mesh_tangent_local_to_world(world_from_local, face_tangent(f), v.instance_index);
     out.uv = vec2<f32>(f32((v.face >> 16u) & 63u), f32((v.face >> 22u) & 63u));
     out.uv_b = v.tile;
-    out.color = vec4<f32>(shade, shade, shade, 1.0);
+    // the mood: char level 0-3 in green (as 0 to 1), the sky-exposed top in blue, snow in alpha
+    let mood = (v.face >> 28u) & 15u;
+    out.color = vec4<f32>(shade, f32(mood & 3u) / 3.0, f32((mood >> 2u) & 1u), f32((mood >> 3u) & 1u));
     @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     out.instance_index = v.instance_index;
     @if(VISIBILITY_RANGE_DITHER)

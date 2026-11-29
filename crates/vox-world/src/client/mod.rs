@@ -1178,6 +1178,12 @@ impl WorldClient {
         self.dirty.extend(ChunkKey::touched(c));
     }
 
+    /// The meshed chunks and their mesh entities. A remesh gives a chunk a new entity, so a
+    /// view of the chunk (the icicles) can tell it has changed.
+    pub fn chunk_meshes(&self) -> impl Iterator<Item = (ChunkKey, Entity)> + '_ {
+        self.meshes.iter().map(|(k, e)| (*k, *e))
+    }
+
     /// Make an edit: shown now, sent to the server.
     fn edit(&mut self, cell: [i32; 3], block: u16) {
         if block != 0 && self.body.blocked(&|c| c == cell, self.body.pos) {

@@ -120,7 +120,7 @@ fn mesh_chunk(world: &World, key: ChunkKey, pal: &Palette, rects: &HashMap<Strin
             world.get(p.to_array())
         }
     };
-    let blocks::Meshes { opaque, glass, water, flame } = blocks::mesh_cells(cells, get, pal, rects, true);
+    let blocks::Meshes { opaque, glass, water, flame } = blocks::mesh_cells(cells, get, |_| 0, pal, rects, true);
     let t2 = Instant::now();
     for (i, part) in [&opaque, &glass, &water, &flame].into_iter().enumerate() {
         rec.faces[i] = part.faces();
