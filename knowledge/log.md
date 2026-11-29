@@ -1,4 +1,9 @@
 ## 2026-11-29
+* **Relate** [2026-11-29T03:33:48Z]: Linked `technologies/bounding-volume-hierarchy.md` to `architecture/chunk-streaming-design.md` (Streaming interest and chunk grids are the uniform-grid alternative to a BVH for moving players.).
+* **Relate** [2026-11-29T03:33:48Z]: Linked `decisions/far-field-svo-and-raymarch.md` to `technologies/bounding-volume-hierarchy.md` (Why a BVH is not used for the far field, and the instancing option that would use one.).
+* **Relate** [2026-11-29T03:33:48Z]: Linked `technologies/bounding-volume-hierarchy.md` to `decisions/far-field-svo-and-raymarch.md` (The 64-tree already does a BVH's job for voxels; an instanced far field would add a BVH of placements above it.).
+* **Update** [2026-11-29T03:33:48Z]: Updated concept `technologies/bounding-volume-hierarchy.md`. — Fix the far-field cross-reference.
+* **Creation** [2026-11-29T03:33:34Z]: Documented concept `technologies/bounding-volume-hierarchy.md` (Bounding Volume Hierarchies: Where They Would and Would Not Help); set stale_after 2027-02-27. — Analysis of bounding volume hierarchies against the current code (2026-11-28); recommendations only, nothing adopted.
 * **Relate** [2026-11-29T00:16:18Z]: Linked `architecture/biomes-design.md` to `architecture/ground-relief-design.md` (the other part of generated ground).
 * **Update** [2026-11-29T00:16:15Z]: Updated concept `architecture/biomes-design.md`. — As built after the follow-ups
 * **Update** [2026-11-29T00:16:05Z]: Updated concept `architecture/biomes-design.md`. — Follow-ups built: painted biomes, ambience, rules

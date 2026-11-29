@@ -11,3 +11,4 @@
 * [Windows Integration: Hotkeys, OBS Virtual Camera, Installer](windows-integration.md) - The Windows-only pieces, how they work, and the fact that none of them has run on Windows.
 * [Developer and Agent Tooling: okf, beads, pi, MCP](dev-and-agent-tooling.md) - The agent-facing tools set up around the repository and where their configuration lives.
 * [Bevy Ecosystem Crates: Use, Copy, Watch or Skip](bevy-ecosystem.md) - Verdicts on 42 Bevy ecosystem crates for vox.fail as of 2026-11-26, the Bevy 0.20 upgrade question, and what belongs in the world format and a pack.
+* [Bounding Volume Hierarchies: Where They Would and Would Not Help](bounding-volume-hierarchy.md) - A BVH is mostly the wrong tool for a voxel grid that already has a DDA walk and an octree/64-tree; worth considering only for instanced far-field structures, editor picking at scale, and desktop hardware ray tracing.

@@ -3,7 +3,7 @@ type: Decision
 title: "Decision: Far Field as a Sparse Voxel Octree, Ray-Marched Through a 64-tree (Build Order and Tunables)"
 description: "How the far-field octree, FarTile wire messages (protocol 11), mesh rings, 64-tree and the Bevy 0.20 ray-march pass are built, in what order, and which tunables differ per device profile."
 tags: [decision, octree, ray-marching, lod, performance, wasm]
-generated: { by: agent/cli, at: "2026-11-28T19:31:25Z" }
+generated: { by: agent/mcp, at: "2026-11-29T03:33:48Z" }
 status: stable
 ---
 
@@ -66,3 +66,6 @@ Overridable by `--far-*` flags and `VOX_FAR_*` environment variables for measure
 - **Tunables** on `vox_world::detail::Detail` with `--far-<key>` / `VOX_FAR_<KEY>`.
 - **Measured** on a Radeon 890M (docs/design/far-bench-2026-11-28.md): the march costs 5.6 to 9.1 ms of GPU a frame (no early-Z), so **rings are the default and the march is off for every profile**. Chrome, discrete GPUs, 1080p and quiet-machine CPU times are unmeasured.
 - **Render hot path** profile: status/render-hot-path; follow-ups `vox-cti.28` to `.34` and `.35` to `.42`.
+
+# Related Concepts
+- [Bounding Volume Hierarchies: Where They Would and Would Not Help](../technologies/bounding-volume-hierarchy.md): Why a BVH is not used for the far field, and the instancing option that would use one.
