@@ -34,6 +34,37 @@ body {
   background: var(--vox-fog);
 }
 
+/* ---- the closed alpha's banner (components/AlphaBanner.tsx) and the report button */
+.vox-alpha {
+  position: relative;
+  z-index: 150;
+  padding: 6px 12px;
+  background: #fff4d6;
+  color: #5a4300;
+  border-bottom: 1px solid #e8d49a;
+  text-align: center;
+}
+.vox-alpha-overlay {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(760px, calc(100vw - 260px));
+  border: 1px solid #e8d49a;
+  border-radius: 8px;
+  opacity: 0.94;
+}
+@media (max-width: 767px) {
+  .vox-alpha-overlay { max-width: calc(100vw - 16px); top: 52px; }
+}
+.vox-report-button {
+  position: fixed;
+  right: 12px;
+  bottom: 12px;
+  z-index: 150;
+}
+
 /* ---- the void behind every page: sky, moons, a floor to the horizon */
 .vox-void {
   position: fixed;

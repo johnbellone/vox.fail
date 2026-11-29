@@ -67,7 +67,7 @@ The owner's choices (2026-11-27):
   - Dungeon instances keep nothing on disk. Atlas tiles are databases made on first visit
     under `<data>/atlas-<name>/`; vox.fail doesn't run an atlas.
 - **Secrets** (`deploy/directory.env`): `VOX_DISCORD_CLIENT_ID`, `VOX_DISCORD_CLIENT_SECRET`,
-  `VOX_STEAM_KEY` and `VOX_WORLD_SECRET`.
+  `VOX_STEAM_KEY`, `VOX_WORLD_SECRET` and `VOX_GITHUB_TOKEN` (the site's Report / Suggest form).
 - **Cloudflare today:**
   - the `vox-edge` Worker on `vox.fail/*`, which shows the offline page when the origin is down;
   - the tunnel `vox`, with no server connected;

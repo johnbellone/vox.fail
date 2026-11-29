@@ -16,6 +16,19 @@ const root = import.meta.dir;
 const out = path.join(root, "dist");
 const pages = path.join(root, "src/pages");
 
+/** Which build this is, for bug reports: the CI's commit, else the checkout's, else none. */
+function buildId(): string {
+  const env = process.env.VOX_BUILD ?? process.env.GITHUB_SHA;
+  if (env) return env.slice(0, 12);
+  try {
+    const r = Bun.spawnSync(["git", "rev-parse", "--short=12", "HEAD"], { cwd: root, stderr: "ignore" });
+    return r.success ? r.stdout.toString().trim() : "";
+  } catch {
+    return "";
+  }
+}
+const BUILD = buildId();
+
 async function build() {
   const started = performance.now();
   const entrypoints = (await readdir(pages)).filter((f) => f.endsWith(".html")).map((f) => path.join(pages, f));
@@ -27,7 +40,7 @@ async function build() {
     splitting: true,
     sourcemap: "linked",
     naming: { entry: "[name].[ext]", chunk: "chunks/[name]-[hash].[ext]", asset: "static/[name]-[hash].[ext]" },
-    define: { "process.env.NODE_ENV": JSON.stringify("production") },
+    define: { "process.env.NODE_ENV": JSON.stringify("production"), __VOX_BUILD__: JSON.stringify(BUILD) },
   });
   if (!result.success) {
     for (const log of result.logs) console.error(log);

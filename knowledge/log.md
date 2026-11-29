@@ -1,4 +1,7 @@
 ## 2026-11-29
+* **Update** [2026-11-29T04:57:12Z]: Updated concept `decisions/alpha-reports-to-github.md`. — reports carry the player's position from the browser client
+* **Update** [2026-11-29T02:21:07Z]: Updated concept `decisions/alpha-reports-to-github.md`. — link related concepts
+* **Creation** [2026-11-29T02:20:54Z]: Documented concept `decisions/alpha-reports-to-github.md` (Closed alpha banner and reports filed as GitHub issues). — Alpha banner and report form (bead vox-34v)
 * **Relate** [2026-11-29T00:16:18Z]: Linked `architecture/biomes-design.md` to `architecture/ground-relief-design.md` (the other part of generated ground).
 * **Update** [2026-11-29T00:16:15Z]: Updated concept `architecture/biomes-design.md`. — As built after the follow-ups
 * **Update** [2026-11-29T00:16:05Z]: Updated concept `architecture/biomes-design.md`. — Follow-ups built: painted biomes, ambience, rules

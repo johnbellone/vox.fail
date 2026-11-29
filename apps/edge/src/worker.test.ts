@@ -181,6 +181,17 @@ describe("the servers", () => {
     expect(seen).toEqual([]);
   });
 
+  test("reports from the site's form go on to the directory (not mistaken for a world's report)", async () => {
+    const seen = servers(200);
+    const r = await worker.fetch(
+      new Request("https://vox.fail/api/report", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }),
+      env,
+    );
+    expect(r.status).toBe(200);
+    expect(seen).toEqual(["/api/report"]);
+    expect(portFor("/api/report")).toBe(7700);
+  });
+
   for (const status of [530, 502, 522, "throw"] as const) {
     test(`when they can't be reached (${status}), the API says vox is offline`, async () => {
       servers(status);

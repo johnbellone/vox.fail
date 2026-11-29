@@ -20,7 +20,10 @@
 //! back); with `VOX_STEAM_KEY` (a Steam Web API key) in the environment, new accounts take
 //! their Steam name. Discord needs `VOX_DISCORD_CLIENT_ID` and `VOX_DISCORD_CLIENT_SECRET`
 //! from a Discord application whose redirect is `<public url>/auth/discord/return`. Secrets
-//! come from the environment so they don't show in the process list.
+//! come from the environment so they don't show in the process list. The site's Report /
+//! Suggest form files GitHub issues with `VOX_GITHUB_TOKEN` (a fine-grained token with Issues:
+//! read and write on johnbellone/vox.fail, or on `VOX_GITHUB_REPO`); without it the form says
+//! reports are off.
 //!
 //! The signing key is made the first time and kept in `--key`; its public half is written
 //! next to it (`directory.key.pub`) and served at `/api/key`. Start world servers with
@@ -29,7 +32,7 @@
 
 use std::path::PathBuf;
 
-use vox_directory::{Config, Directory, Discord, Social, WorldInfo, load_or_make_key};
+use vox_directory::{Config, Directory, Discord, Reports, Social, WorldInfo, load_or_make_key};
 
 #[tokio::main]
 async fn main() {
@@ -89,6 +92,9 @@ async fn main() {
                 Some((name.to_string(), [w.parse().ok()?, h.parse().ok()?]))
             })
             .collect(),
+        // the site's Report / Suggest form files GitHub issues with this token (fine-grained,
+        // Issues: read and write, on the one repository); VOX_GITHUB_REPO overrides where
+        reports: env("VOX_GITHUB_TOKEN").map(|token| Reports::github(token, env("VOX_GITHUB_REPO"))),
     };
     let offered = cfg.social.offered();
     let dir = Directory::open(cfg).unwrap_or_else(|e| panic!("{e}"));

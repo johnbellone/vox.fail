@@ -61,9 +61,9 @@ helm install vox deploy/helm/vox -n vox --create-namespace \
 ```
 
 Secrets: either let the chart make them (`secrets.discordClientId`, `secrets.discordClientSecret`,
-`secrets.steamKey`; the world secret is made up once and kept across upgrades), or make your
+`secrets.steamKey`, `secrets.githubToken` for the Report / Suggest form; the world secret is made up once and kept across upgrades), or make your
 own Secret with the keys `VOX_WORLD_SECRET`, `VOX_DISCORD_CLIENT_ID`,
-`VOX_DISCORD_CLIENT_SECRET` and `VOX_STEAM_KEY` and set `secrets.existingSecret`.
+`VOX_DISCORD_CLIENT_SECRET`, `VOX_STEAM_KEY` and `VOX_GITHUB_TOKEN` and set `secrets.existingSecret`.
 
 With the Cloudflare Tunnel instead of an Ingress:
 

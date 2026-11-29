@@ -26,7 +26,8 @@ imagePullSecrets: []
 publicUrl: https://vox.fail
 
 # The secrets the directory and worlds share. Either name a Secret you made yourself (keys
-# VOX_WORLD_SECRET, VOX_DISCORD_CLIENT_ID, VOX_DISCORD_CLIENT_SECRET, VOX_STEAM_KEY), or leave
+# VOX_WORLD_SECRET, VOX_DISCORD_CLIENT_ID, VOX_DISCORD_CLIENT_SECRET, VOX_STEAM_KEY and, for the
+# site's Report / Suggest form, VOX_GITHUB_TOKEN), or leave
 # existingSecret empty and the chart makes one from the values below. An empty worldSecret is
 # made up once at random and kept across upgrades.
 secrets:
@@ -35,6 +36,9 @@ secrets:
   discordClientId: ""
   discordClientSecret: ""
   steamKey: ""
+  # a fine-grained GitHub token with Issues: read and write on the repository reports go to;
+  # empty: the form says reports are off
+  githubToken: ""
 
 podSecurityContext:
   runAsNonRoot: true

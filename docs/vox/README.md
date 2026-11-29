@@ -55,6 +55,15 @@ their Steam name. A first sign-in makes an account named after you there (the ne
 name); signed in already, **Link your Steam account** adds it to yours. Name and password
 still work.
 
+**Reports and suggestions.** Every page has a **Report / Suggest** button (and the closed
+alpha's banner a link to it): a problem, an idea, a new avatar or a new prop, sent as a GitHub
+issue on johnbellone/vox.fail without a GitHub account. The page, browser, screen, world, the
+player's position (from the browser client's `position()`) and the page's recent errors go with it (shown before sending); the reporter's name and character
+only if they tick the box. The directory files it with `VOX_GITHUB_TOKEN` (a fine-grained token,
+Issues: read and write, on that repository; `VOX_GITHUB_REPO` sends them elsewhere); without it
+the form says reports are off. The banner's wording and its switch are in
+`apps/site/src/report/alpha.ts`.
+
 **Authority, coins, the inventory, friends and raids.** Authority is the currency every
 world shares: 25 to start, then one for every 10 minutes in a world and every 200 blocks you
 place (up to 60 a day), and 15 for each raid your party wins. It can't be sent: it's spent on

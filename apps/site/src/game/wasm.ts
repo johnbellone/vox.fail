@@ -33,6 +33,8 @@ interface Client {
   start: (config: string) => void;
   /** the editor's command entry point (client/src/lib.rs, `editor_command`) */
   editor_command?: (json: string) => void;
+  /** where the player stands, as JSON in blocks, or "" before they're in (client/src/lib.rs, `position`) */
+  position?: () => string;
 }
 
 // where the client is served; a variable so the bundler leaves the import alone
@@ -79,6 +81,21 @@ export function editorCommand(json: string): void {
   const send = loaded?.editor_command;
   if (!send) throw new Error("the editor isn't running");
   send(json);
+}
+
+/** Where the player stands (blocks), for bug reports; undefined when no client is running, it
+ *  predates `position`, or the player isn't in a world yet. */
+export function playerPosition(get: (() => string) | undefined = loaded?.position): { x: number; y: number; z: number } | undefined {
+  if (!get) return undefined;
+  try {
+    const text = get();
+    if (!text) return undefined;
+    const p = JSON.parse(text) as { x?: unknown; y?: unknown; z?: unknown };
+    const ok = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+    return ok(p.x) && ok(p.y) && ok(p.z) ? { x: p.x, y: p.y, z: p.z } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 interface Gpu {
