@@ -1,4 +1,9 @@
 ## 2026-11-29
+* **Relate** [2026-11-29T03:43:58Z]: Linked `status/project-audit-2026-11-28.md` to `architecture/controls-and-hud-design.md` (Health and inventory are designed there but not built; the audit ranks prop use and visits ahead of them.).
+* **Relate** [2026-11-29T03:43:58Z]: Linked `status/project-audit-2026-11-28.md` to `architecture/world-editor-design.md` (The editor as designed and built, which the audit's editor bugs and recommendations are measured against.).
+* **Relate** [2026-11-29T03:43:58Z]: Linked `status/project-audit-2026-11-28.md` to `status/render-hot-path.md` (The measured meshing and water costs the graphics findings build on.).
+* **Relate** [2026-11-29T03:43:58Z]: Linked `status/roadmap.md` to `status/project-audit-2026-11-28.md` (The 2026-11-28 audit's ranked recommendations for engineering practice, gameplay, graphics and the editor.).
+* **Creation** [2026-11-29T03:43:51Z]: Documented concept `status/project-audit-2026-11-28.md` (Project Audit (2026-11-28): Engineering Practice, Gameplay, Graphics and the Editor); set stale_after 2027-01-28. — Audit of the v0.2 branch by four read-only reviews plus a clippy run; findings and ranked recommendations, nothing changed in code.
 * **Relate** [2026-11-29T03:33:48Z]: Linked `technologies/bounding-volume-hierarchy.md` to `architecture/chunk-streaming-design.md` (Streaming interest and chunk grids are the uniform-grid alternative to a BVH for moving players.).
 * **Relate** [2026-11-29T03:33:48Z]: Linked `decisions/far-field-svo-and-raymarch.md` to `technologies/bounding-volume-hierarchy.md` (Why a BVH is not used for the far field, and the instancing option that would use one.).
 * **Relate** [2026-11-29T03:33:48Z]: Linked `technologies/bounding-volume-hierarchy.md` to `decisions/far-field-svo-and-raymarch.md` (The 64-tree already does a BVH's job for voxels; an instanced far field would add a BVH of placements above it.).
