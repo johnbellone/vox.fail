@@ -3,7 +3,7 @@
 // and which detail profile the device gets.
 
 import { expect, test } from "bun:test";
-import { deviceDetail, webgpuProblem } from "./wasm";
+import { deviceDetail, playerPosition, webgpuProblem } from "./wasm";
 
 const FIREFOX = "Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0";
 const CHROME = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0 Safari/537.36";
@@ -34,4 +34,17 @@ test("phones and tablets get the mobile profile, computers the browser one", () 
   expect(deviceDetail({ coarse: false, mobile: true })).toBe("mobile");
   expect(deviceDetail({ coarse: false, mobile: false })).toBe("browser");
   expect(deviceDetail({ coarse: false })).toBe("browser");
+});
+
+test("the player's position is read only when the client gives a real one", () => {
+  expect(playerPosition(undefined)).toBeUndefined();
+  expect(playerPosition(() => "")).toBeUndefined();
+  expect(playerPosition(() => '{"x":1.5,"y":2,"z":-3}')).toEqual({ x: 1.5, y: 2, z: -3 });
+  expect(playerPosition(() => '{"x":"1","y":2,"z":3}')).toBeUndefined();
+  expect(playerPosition(() => "not json")).toBeUndefined();
+  expect(
+    playerPosition(() => {
+      throw new Error("client gone");
+    }),
+  ).toBeUndefined();
 });

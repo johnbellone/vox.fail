@@ -60,9 +60,11 @@ pub mod game;
 mod editors;
 pub mod people;
 mod rescale;
+pub mod reports;
 mod structures;
 pub mod social;
 pub use social::{Discord, Sites, Social, name_from};
+pub use reports::Reports;
 
 const COOKIE: &str = "vox_session";
 /// How long a web session lasts, s.
@@ -118,6 +120,9 @@ pub struct Config {
     /// big maps of tiles (`--atlas earth=40x30`): their tiles (`atlas-earth-<i>-<j>`) are worlds
     /// of this directory too, without each being listed
     pub atlases: Vec<(String, [i32; 2])>,
+    /// where reports from the site's Report / Suggest form go (GitHub issues); None: the form
+    /// is answered 503 and points people at GitHub themselves
+    pub reports: Option<Reports>,
 }
 
 impl WorldInfo {
@@ -204,6 +209,9 @@ struct Inner {
     report_every: u64,
     instance_host: Option<String>,
     atlases: Vec<(String, [i32; 2])>,
+    reports: Option<Reports>,
+    /// reports sent lately, by who sent them (see `reports::Limiter`)
+    sent: Mutex<reports::Limiter>,
     tries: Mutex<HashMap<String, (u32, Instant)>>,
     /// password hashes being worked out at once (each takes about 19 MB and a core)
     hashing: tokio::sync::Semaphore,

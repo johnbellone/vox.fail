@@ -35,3 +35,10 @@ switch device or rebind a control.
 
 No. The `W` virtual camera is Windows-only. On Linux, use OBS window capture, or OBS's own
 virtual camera. See [Troubleshooting](troubleshooting.md).
+
+## Will my worlds and characters be kept?
+
+Not for certain yet. Vox is in a closed alpha, a test with friends and family, and its worlds,
+characters and items may be wiped at any time. The banner at the top of each page says so; its
+cross hides it until your next visit. To tell us about a problem or ask for something, see
+[Something else is wrong, or you have an idea](troubleshooting.md#something-else-is-wrong-or-you-have-an-idea).

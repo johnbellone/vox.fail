@@ -6,7 +6,7 @@
 //                           Cloudflare's registry, and deploys; releases do this (release.yml)
 //
 // Secrets (deploy/cloudflare-setup.sh sets them): VOX_WORLD_SECRET, VOX_DISCORD_CLIENT_ID,
-// VOX_DISCORD_CLIENT_SECRET, VOX_STEAM_KEY, VOX_DIRECTORY_KEY, LITESTREAM_ACCESS_KEY_ID,
+// VOX_DISCORD_CLIENT_SECRET, VOX_STEAM_KEY, VOX_GITHUB_TOKEN, VOX_DIRECTORY_KEY, LITESTREAM_ACCESS_KEY_ID,
 // LITESTREAM_SECRET_ACCESS_KEY.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",

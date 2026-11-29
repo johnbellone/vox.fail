@@ -50,7 +50,7 @@ Two products share one Cargo workspace:
 | `bins/vox-client/` | `vox-client` | The player client: a thin Bevy app (`lib.rs`) around `vox-world`. Builds natively and to wasm32. Also the FPS counter, the portal sweep, watch mode (the front page's live view) and measurement mode (`measure`, `VOX_FRAME_LOG`). |
 | `bins/vox-server/` | `vox-server` | One world: a single thread owns the blocks, players and edit order; WebSocket on `/ws` for players and watchers; SQLite persistence, with `vox-format` snapshots beside it (`<db>.snapshots/`) and restore (`snapshot`); relays voice (nearby and raid party, decided by the server). `far.rs` keeps far tiles and sends them with the chunks (`ToClient::FarTile`). Also: connections (`connection`), doorway states (`doors`), world entities (`entities`), streaming by view (`interest`), links to neighbouring worlds on `/link` (`neighbours`), props (`props`), the quarter-metre conversion (`rescale`) |
 | `bins/vox-host/` | `vox-host` | Many worlds in one process on one port, each a `vox-server` world routed by path (`/w/<id>/ws`, plus an alias such as its old port); `GET /` lists them. With `--idle-stop <minutes>` worlds start on their first connection and stop when unused (`--keep <id>` always runs). With `--instances` it makes raid parties' copies of dungeons (`data/levels/dungeons/*.json`) when the directory asks (`POST /api/host/instance`, world secret), thrown away when empty or done. With `--atlas <name>=<w>x<h>[@seed]`, any tile `atlas-<name>-<i>-<j>` of a big map is a world, made (ground generated) on its first visit. Takes the same world flags (`vox_server::flags`). |
-| `bins/vox-directory/` | `vox-directory` | Accounts (Steam, Discord, name and password), characters, authority and world currencies, plots, portals, raids, friends and groups, structures and their entitlements (`structures`), token signing; serves the site and the game's files. |
+| `bins/vox-directory/` | `vox-directory` | Accounts (Steam, Discord, name and password), characters, authority and world currencies, plots, portals, raids, friends and groups, structures and their entitlements (`structures`), token signing, the site's Report / Suggest form filed as GitHub issues (`reports`, `VOX_GITHUB_TOKEN`); serves the site and the game's files. |
 | `bins/vox-relay/` | `vox-relay` | Lists live shows and relays traffic for the avatar app's network shows. |
 | `bins/vox-props/` | `vox-props` | Builds the accepted props (`data/props`: catalogue, VOXP blobs, palette, thumbnails) from the prop recipes in `source/props/`. Native tool. |
 | `bins/block-avatar/` | `block_avatar` | The avatar app (and its Windows installer). It re-exports blocks, weather and the world client from `vox-world`; its own `bevel`, `lighting` and `particles` are different systems, not copies. |
@@ -386,7 +386,7 @@ From the code review; none are regressions, but know they exist before relying o
 - Do not edit generated or binary assets by hand (`assets/models`, `apps/site/public/pkg`, `apps/site/dist`); use the scripts
   in `tools/`.
 - Do not commit `*.db`, `directory.key*`, or anything under `/etc/vox` equivalents. Secrets
-  (`VOX_WORLD_SECRET`, `VOX_DISCORD_CLIENT_SECRET`, `VOX_STEAM_KEY`) live in environment files
+  (`VOX_WORLD_SECRET`, `VOX_DISCORD_CLIENT_SECRET`, `VOX_STEAM_KEY`, `VOX_GITHUB_TOKEN`) live in environment files
   on the server, never in the repo.
 
 ## Task tracking and agent memory
