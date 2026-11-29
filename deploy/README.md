@@ -67,7 +67,8 @@ before the tag), by hand or by an agent:
 Push a version tag: `git tag v0.5.0 && git push origin v0.5.0`. `.github/workflows/release.yml`
 then:
 
-1. builds the image once (`deploy/docker/Dockerfile`, which includes the browser client);
+1. builds the image once (`deploy/docker/Dockerfile`, which includes the browser client, and
+   lists the release's desktop downloads on the site);
 2. takes the site, assets and data out of it for the Worker;
 3. pushes the image to Cloudflare's registry;
 4. deploys the Worker, its Durable Object and the container with `wrangler deploy`.
