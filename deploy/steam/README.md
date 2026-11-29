@@ -76,7 +76,8 @@ branch (Actions → Steam → Run workflow) does the same: only tags upload.
 
 ## Releasing
 
-1. Tag a version (`v0.2.0`). `release.yml` deploys vox.fail; `steam.yml` uploads the client to
+1. Update the README and `knowledge/` first ([Releasing](../README.md#releasing)), then tag a
+   version (`v0.2.0`). `release.yml` deploys vox.fail; `steam.yml` uploads the client to
    `beta`.
 2. In the Steam client: the game's Properties → Betas → `beta`. Play it on Windows, Linux and
    a Steam Deck.

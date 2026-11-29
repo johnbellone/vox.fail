@@ -379,6 +379,8 @@ From the code review; none are regressions, but know they exist before relying o
   `knowledge/convention/hard-constraints.md`.
 - Before finishing code changes run `cargo test --workspace`, and
   `okf validate knowledge --strict --drift` when you touched `knowledge/`.
+- A release updates `README.md` and `knowledge/` before its tag: the checklist is under
+  "Releasing" in `deploy/README.md`.
 - Done means: acceptance command passed, review passed, bead closed with a reason, decisions
   recorded in okf (lead only).
 
