@@ -155,7 +155,7 @@ fn pose(at: [f32; 3]) -> ToServer {
 }
 
 fn portal(name: &str, at: [f32; 3], to: Dest, key: Option<i64>) -> Component {
-    Component::Portal(Portal { name: name.into(), at, axis: Axis::X, size: [4.0, 6.0], yaw: 0.0, level: "yard".into(), to, key })
+    Component::Portal(Portal { name: name.into(), at, axis: Axis::X, size: [8.0, 12.0], yaw: 0.0, level: "yard".into(), to, key })
 }
 
 /// A portal row as the directory's rules give it: its destination world (`to`) and that world's
@@ -169,7 +169,7 @@ fn row(key: i64, at: [f64; 3], size: [f64; 2], yaw: f64) -> Value {
 
 /// A paired portal's row: it leads to its other end (`pair`), which arrives at `arrive`.
 fn paired(key: i64, at: [f64; 3], pair: i64, arrive: [f64; 3]) -> Value {
-    let mut r = row(key, at, [4.0, 6.0], 0.0);
+    let mut r = row(key, at, [8.0, 12.0], 0.0);
     r["pair"] = json!(pair);
     r["arrive"] = json!(arrive);
     r
@@ -388,7 +388,7 @@ async fn editor_portal_builder_is_charged_once_and_everyone_sees_it() {
     assert_eq!(asks.len(), 1, "one charge for one edit");
     assert_eq!(asks[0]["to"], json!("yard"));
     assert_eq!(asks[0]["axis"], json!("x"));
-    assert_eq!(asks[0]["size"], json!([4.0, 6.0]));
+    assert_eq!(asks[0]["size"], json!([8.0, 12.0]));
     // a hash of the world, account, connection and edit id: always 32 hex characters, which
     // the directory accepts whatever the world is called
     assert!(
@@ -500,7 +500,7 @@ fn with_keyed_portal(st: &Stand, portals: Vec<Value>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_builder_moves_its_own_keyed_portal_through_the_directory() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     // the builder moves it: the directory moves it first, then the world applies the change
@@ -529,7 +529,7 @@ async fn editor_portal_builder_moves_its_own_keyed_portal_through_the_directory(
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_an_editor_cannot_move_or_remove_a_players_keyed_portal() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     // a player's portal belongs to its owner: refused here, with no call to the directory
@@ -549,7 +549,7 @@ async fn editor_portal_an_editor_cannot_move_or_remove_a_players_keyed_portal() 
 async fn editor_portal_a_builder_repoints_its_portal_to_another_pair_through_link() {
     let st = Arc::new(Stand::default());
     // 42 leads to the world; 43 is another of the builder's portals
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0), row(43, [7.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0), row(43, [7.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut a = join(&url, "Cy", 8).await;
@@ -568,7 +568,7 @@ async fn editor_portal_a_builder_repoints_its_portal_to_another_pair_through_lin
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_walking_into_a_world_portal_travels_to_its_rows_url() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut a = join(&url, "Di", 7).await;
@@ -603,7 +603,7 @@ async fn editor_portal_walking_into_a_pair_travels_to_the_other_end() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_remove_of_a_keyed_portal_waits_for_the_directory() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     // builder 8 removes its own keyed portal (no refund: the directory does not give Authority back here)
@@ -695,7 +695,7 @@ async fn editor_portal_a_new_portal_is_walkable_once_the_directory_has_it() {
 async fn editor_portal_a_repointed_portal_travels_to_its_new_pair_at_once() {
     let st = Arc::new(Stand::default());
     // 42 leads to the world; 43 is another of the builder's portals
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0), row(43, [7.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0), row(43, [7.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let mut cfg = asking(&directory(st.clone()).await);
     cfg.rules_every = Duration::from_secs(60);
     let (_server, url) = serve(cfg).await;
@@ -801,7 +801,7 @@ async fn editor_portal_with_no_id_left_is_refused_and_the_charge_refunded() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_reconcile_an_unchanged_list_broadcasts_nothing() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut w = join(&url, "Di", 7).await;
@@ -812,7 +812,7 @@ async fn editor_portal_reconcile_an_unchanged_list_broadcasts_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_reconcile_a_changed_value_replaces_it_at_the_same_id() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut w = join(&url, "Di", 7).await;
@@ -832,7 +832,7 @@ async fn editor_portal_reconcile_a_changed_value_replaces_it_at_the_same_id() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_reconcile_a_dropped_key_is_removed_live() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut w = join(&url, "Di", 7).await;
@@ -845,7 +845,7 @@ async fn editor_portal_reconcile_a_dropped_key_is_removed_live() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_reconcile_a_duplicate_key_keeps_the_first() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0), row(42, [7.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0), row(42, [7.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let w = join(&url, "Di", 7).await;
@@ -857,7 +857,7 @@ async fn editor_portal_reconcile_a_duplicate_key_keeps_the_first() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_reconcile_a_row_without_a_key_is_skipped() {
     let st = Arc::new(Stand::default());
-    let mut keyless = row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0);
+    let mut keyless = row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0);
     keyless.as_object_mut().unwrap().remove("key");
     with_keyed_portal(&st, vec![keyless]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
@@ -872,12 +872,12 @@ async fn editor_portal_reconcile_a_malformed_row_removes_its_portal() {
     // deliberately: the directory is the record of keyed portals, so a row it sends that does not
     // read as a doorway means the portal is gone from its list, and it is removed here too
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut w = join(&url, "Di", 7).await;
     let before = keyed(&w.entities, 42).unwrap().clone();
-    let mut bad = row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0);
+    let mut bad = row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0);
     bad.as_object_mut().unwrap().remove("level");
     with_keyed_portal(&st, vec![bad]);
     let gone = next_entities(&mut w.ws).await;
@@ -889,7 +889,7 @@ async fn editor_portal_startup_reconciles_before_anyone_joins() {
     // the first rules fetch comes at once when the world starts (restore runs before it), so the
     // portals are placed without any further change
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let w = join(&url, "Di", 7).await;

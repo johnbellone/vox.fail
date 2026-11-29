@@ -161,9 +161,15 @@ impl EditorState {
     }
 
     /// The event for a refusal of the edit numbered `id`. Unavailable keeps the edit tracked, so
-    /// the page's retry reuses its number; any other reason ends it.
+    /// the page's retry reuses its number; any other reason ends it. An undo or redo whose step
+    /// was dropped says so in the text, so the author knows which step is gone and why.
     pub(crate) fn refused(&mut self, id: u32, why: EntityWhy) -> Event {
-        self.history.refused(id, why);
+        let text = match self.history.refused(id, why) {
+            undo::Refusal::Dropped { undo } => {
+                format!("{} step dropped: {why}", if undo { "undo" } else { "redo" })
+            }
+            undo::Refusal::Kept | undo::Refusal::NoStep => why.to_string(),
+        };
         let mut page = None;
         if let Some(i) = self.tracked.iter().position(|t| t.id == id) {
             page = Some(self.tracked[i].page);
@@ -173,7 +179,7 @@ impl EditorState {
                 self.tracked.remove(i);
             }
         }
-        Event::Refused { id, r#ref: page, why: format!("{why:?}"), text: why.to_string() }
+        Event::Refused { id, r#ref: page, why: format!("{why:?}"), text }
     }
 
     /// The server applied the edit numbered `id`: the page's `Done` for it, if the page gave it
@@ -539,6 +545,33 @@ mod tests {
         // without a ref every send is fresh and a refusal carries none
         let Slot::Fresh(a) = st.slot(None) else { panic!() };
         assert_eq!(st.refused(a, EntityWhy::Blocked), Event::Refused { id: a, r#ref: None, why: "Blocked".into(), text: EntityWhy::Blocked.to_string() });
+    }
+
+    #[test]
+    fn editor_undo_and_redo_refusals_say_which_step_was_dropped() {
+        let spawn = |x: f32| Component::Spawn(Spawn { at: [x, 0.0, 0.0], yaw: 0.0 });
+        let mut st = EditorState::default();
+        st.history.sent_own(1, Some(spawn(1.0)), Some(spawn(2.0)));
+        st.history.done(1, EntityId(4), 5);
+        assert!(st.history.take(2, true).is_some());
+        assert_eq!(
+            st.refused(2, EntityWhy::NotYours),
+            Event::Refused { id: 2, r#ref: None, why: "NotYours".into(), text: "undo step dropped: that's not yours".into() },
+        );
+        // a transient refusal keeps the step and says only the reason
+        st.history.sent_own(3, Some(spawn(1.0)), Some(spawn(2.0)));
+        st.history.done(3, EntityId(4), 6);
+        assert!(st.history.take(4, true).is_some());
+        assert_eq!(
+            st.refused(4, EntityWhy::Unavailable),
+            Event::Refused { id: 4, r#ref: None, why: "Unavailable".into(), text: EntityWhy::Unavailable.to_string() },
+        );
+        assert!(st.history.take(5, true).is_some());
+        assert_eq!(
+            st.refused(5, EntityWhy::Changed),
+            Event::Refused { id: 5, r#ref: None, why: "Changed".into(), text: "undo step dropped: that changed since you looked".into() },
+        );
+        assert!(st.history.take(6, true).is_none());
     }
 
     #[test]

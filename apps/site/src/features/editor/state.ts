@@ -281,7 +281,8 @@ const DUNGEON_NAME = /^[a-z0-9_-]{1,64}$/;
 export const MAX_PORTAL_NAME = 32;
 
 /** The size a Basic builder may give a portal, in blocks: width and height, each a range
- * (inclusive). 2 to 4 m wide and 3 to 8 m tall at quarter-metre blocks (the directory's limits). */
+ * (inclusive). 2 to 4 m wide and 3 to 8 m tall at quarter-metre blocks (the directory's limits).
+ * The world's copy is vox-core::edit::BASIC_PORTAL_*_M; a Rust test reads these two lines and checks them. */
 export const BASIC_WIDTH: readonly [number, number] = [8, 16];
 export const BASIC_HEIGHT: readonly [number, number] = [12, 32];
 

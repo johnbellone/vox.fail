@@ -169,7 +169,7 @@ version goes to 2; version 1 blobs read as "no entities". The hash covers both.
 | Who | the plot's builders (owner and its shared group) | the world's owner and its editors |
 | Where | inside that plot (the whole footprint and the arrival point) | anywhere in the world |
 | Blocks | as today | as today, and not stopped by plots (`Why::Claimed` doesn't apply to owner/editors) |
-| Portals | place, move, turn, resize (4 × 6 to 8 × 16), remove; `World` or `Pair` destinations; cost and cap as today | any destination; no cost; no cap but the zone's |
+| Portals | place, move, turn, resize (2 to 4 m wide, 3 to 8 m tall: 8 to 16 × 12 to 32 blocks), remove; `World` or `Pair` destinations; cost and cap as today | any destination; no cost; no cap but the zone's |
 | Spawn, objective, settings | no | yes, including closing an atlas tile's edges (`Settings.edges`; the edge check refuses `edge:*` through a closed one) |
 | Props | catalogue props, and their own (entitlement `use`); 64 a plot | any prop they may use; states, variants, channels, `readable` text |
 | Graph nodes | no | add, edit, build |
@@ -279,7 +279,9 @@ React text; a test fails if `features/editor` uses `dangerouslySetInnerHTML` or 
 The editor keeps the author's own changes as pairs (before, after), up to 100. Undo sends the
 `before` as a `Put` (or a `Remove` for something made) with `expect` set to the `seq` of the
 author's own change; if someone else has changed that entity since, the server refuses it
-(`Changed`) and the step is dropped. Undoing a `Build` is done by the server
+(`Changed`) and the step is dropped. A refusal that may pass later (`TooFast`, `Unavailable`,
+`CantAfford`) keeps the step on its stack; any other refusal drops it too, so it cannot sit on
+top and hide the older steps. The page is told which step went ("undo step dropped: ..."). Undoing a `Build` is done by the server
 (`ToServer::Unbuild`): it puts each block's old value back only where the block still holds
 what the build put there, 4,096 a tick like a build; blocks others have changed since are
 left, and the editor says how many. (Block edits are limited to 20 a second a player, so an
