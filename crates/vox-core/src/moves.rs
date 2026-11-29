@@ -5,7 +5,8 @@
 //! keeps a budget of distance per player, refilled at the fastest a player can go (flying,
 //! with room for lag) and capped at a couple of seconds' worth, and spends it on each move.
 //! A move the budget can't pay for is refused: the player is told to go back to their last
-//! good position. Falling is allowed to be fast; climbing and going sideways aren't.
+//! good position. Falling is allowed to be fast, but it draws on a banked budget like sideways
+//! and up, so a stream of poses can't fall without limit; climbing and going sideways aren't.
 //!
 //! Positions are in blocks; speeds in metres a second, divided by the block size.
 
@@ -13,8 +14,12 @@
 pub const MAX_SPEED: f32 = 11.0;
 /// Up: flying up is 7 m/s and a jump about 5.5.
 pub const MAX_RISE: f32 = 9.0;
-/// Down: a long fall gets fast.
+/// Down: a long fall gets fast. Falls are banked like sideways and up, not granted fresh on
+/// each pose: a fresh allowance per pose would let a stream of poses fall without limit.
 pub const MAX_FALL: f32 = 70.0;
+/// The fastest a player falls, m/s: the client caps falling here (a person tops out near 55).
+/// Below MAX_FALL so lag has headroom.
+pub const TERMINAL_FALL: f32 = 60.0;
 /// How much unspent movement may be saved up: lag bunches moves together.
 pub const SLACK_SECONDS: f32 = 2.0;
 /// Arriving within a metre of the spawn is always allowed (falling out of the world puts you
@@ -28,6 +33,7 @@ pub struct Moves {
     at: f64,
     sideways: f32,
     up: f32,
+    down: f32,
 }
 
 impl Moves {
@@ -63,18 +69,20 @@ impl Moves {
         let cap = SLACK_SECONDS * per_block;
         let sideways = (self.sideways + MAX_SPEED * per_block * elapsed).min(MAX_SPEED * cap);
         let up = (self.up + MAX_RISE * per_block * elapsed).min(MAX_RISE * cap);
+        let down = (self.down + MAX_FALL * per_block * elapsed).min(MAX_FALL * cap);
         let flat = ((to[0] - from[0]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
         let rise = to[1] - from[1];
-        let fall_limit = MAX_FALL * per_block * (elapsed + 0.5);
-        if flat > sideways || rise > up || -rise > fall_limit {
+        if flat > sideways || rise > up || -rise > down {
             // refused: keep what was saved up, so a later honest move isn't refused too
             self.sideways = sideways;
             self.up = up;
+            self.down = down;
             self.at = now;
             return Err(from);
         }
         self.sideways = sideways - flat;
         self.up = up - rise.max(0.0);
+        self.down = down - (-rise).max(0.0);
         self.last = Some(to);
         self.at = now;
         Ok(())
@@ -85,6 +93,7 @@ impl Moves {
         self.at = now;
         self.sideways = 0.0;
         self.up = 0.0;
+        self.down = 0.0;
     }
 }
 
@@ -149,5 +158,76 @@ mod tests {
         m.check([300.0, -60.0, 0.0], 100.0, B, SPAWN).unwrap();
         assert_eq!(m.check(SPAWN, 100.1, B, SPAWN), Ok(()), "fell out, back at the start");
         assert!(m.check([f32::NAN, 0.0, 0.0], 100.2, B, SPAWN).is_err());
+    }
+
+    #[test]
+    fn a_pose_stream_cannot_fall_without_limit() {
+        let mut m = Moves::default();
+        m.start([10.0, 1000.0, 0.0], 100.0);
+        // two seconds idle (the budget is full), then poses 0.05 s apart, each 10 m lower
+        let mut y = 1000.0;
+        let mut t = 102.0;
+        let mut refused = false;
+        for _ in 0..60 {
+            t += 0.05;
+            y -= 10.0 / B;
+            if m.check([10.0, y, 0.0], t, B, SPAWN).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "200 m/s of falling was never refused");
+    }
+
+    #[test]
+    fn an_honest_fall_passes() {
+        let mut m = Moves::default();
+        m.start([10.0, 4000.0, 0.0], 100.0);
+        // 60 m/s (under MAX_FALL) in 0.05 s poses, 200 of them
+        let mut y = 4000.0;
+        let mut t = 100.0;
+        for _ in 0..200 {
+            t += 0.05;
+            y -= 60.0 * 0.05 / B;
+            assert_eq!(m.check([10.0, y, 0.0], t, B, SPAWN), Ok(()), "at y {y}");
+        }
+    }
+
+    #[test]
+    fn a_jump_and_land_passes() {
+        let mut m = Moves::default();
+        m.start([10.0, 0.0, 0.0], 100.0);
+        let mut y = 0.0;
+        let mut t = 100.0;
+        // up 1.2 m over 0.3 s, then down 1.2 m over 0.3 s
+        for _ in 0..6 {
+            t += 0.05;
+            y += 0.2;
+            assert_eq!(m.check([10.0, y, 0.0], t, B, SPAWN), Ok(()), "rising at {t}");
+        }
+        for _ in 0..6 {
+            t += 0.05;
+            y -= 0.2;
+            assert_eq!(m.check([10.0, y, 0.0], t, B, SPAWN), Ok(()), "falling at {t}");
+        }
+    }
+
+    #[test]
+    fn terminal_fall_is_under_the_check() {
+        assert!(TERMINAL_FALL < MAX_FALL);
+    }
+
+    #[test]
+    fn a_fall_at_terminal_speed_passes_for_a_minute() {
+        let mut m = Moves::default();
+        m.check([10.0, 100000.0, 0.0], 0.0, B, SPAWN).unwrap();
+        let mut y = 100000.0;
+        let mut t = 0.0;
+        // 1200 poses of 0.05 s, a minute at the fastest a client may fall
+        for _ in 0..1200 {
+            t += 0.05;
+            y -= TERMINAL_FALL * 0.05 / B;
+            assert_eq!(m.check([10.0, y, 0.0], t, B, SPAWN), Ok(()), "at t {t}");
+        }
     }
 }
