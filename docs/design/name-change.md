@@ -1,6 +1,7 @@
 # Changing your name
 
-Status: approved 2026-11-27; beads filed under vox-r58. Nothing here is built yet.
+Status: built (the directory's rename and held names, `bins/vox-directory/src/routes.rs`; the
+start page's `NameChange`). Approved 2026-11-27; beads under vox-r58.
 
 A signed-in player can change the name they go by from the start page. The directory checks
 the new name, limits how often it changes, and holds the old name for a while so nobody else

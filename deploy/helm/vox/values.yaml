@@ -13,7 +13,7 @@
 #              which the directory marks cacheable for five minutes), routes /w/<port>/ to the
 #              worlds (WebSockets), and refuses /api/world/ (only the worlds use it, inside).
 #   ingress    optional: a Kubernetes Ingress to the edge.
-#   cloudflared optional: a Cloudflare Tunnel to the edge (as vox.fail runs today).
+#   cloudflared optional: a Cloudflare Tunnel to the edge.
 
 image:
   repository: ghcr.io/johnbellone/vox
