@@ -475,6 +475,30 @@ impl MeshData {
             .with_inserted_indices(Indices::U32(self.idx))
     }
 
+    /// [`MeshData::into_mesh`] for the GPU only: the main world keeps no copy, so the caller
+    /// must set the mesh's bounds (see [`MeshData::bounds`]). Glass and flames.
+    pub fn into_gpu_mesh(self) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.nrm)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, self.tan)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.col)
+            .with_inserted_indices(Indices::U32(self.idx))
+    }
+
+    /// Water, for the GPU only (see [`MeshData::into_gpu_mesh`]), without tangents: its
+    /// material has no normal map, so nothing reads them (`VERTEX_TANGENTS` is off), and
+    /// the vertex is 48 bytes, not 64. The local and tile lists are dropped here too.
+    pub fn into_water_mesh(self) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.nrm)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.col)
+            .with_inserted_indices(Indices::U32(self.idx))
+    }
+
     /// The packed form for the world's solid blocks ([`ATTRIBUTE_BLOCK_UV`],
     /// [`ATTRIBUTE_BLOCK_FACE`]), drawn with [`BlockMaterial`]. Only for axis-aligned block faces.
     pub fn into_packed_mesh(self) -> Mesh {
@@ -585,23 +609,32 @@ pub fn mesh_cells(
     rects: &HashMap<String, [f32; 4]>,
     merge: bool,
 ) -> Meshes {
+    // the neighbour checks read one byte a block (`flags`); the tiles are read per drawn face
+    let flags = flags(pal);
+    let tiles = tiles(pal, rects);
+    let flag = |id: u16, bit: u8| flags.get(id as usize).is_some_and(|f| f & bit != 0);
     // see-through: glass and water
-    let clear = |id: u16| pal.def(id).is_some_and(|d| d.glass || d.liquid || d.flame);
-    let liquid = |id: u16| pal.def(id).is_some_and(|d| d.liquid);
+    let clear = |id: u16| flag(id, CLEAR);
+    let liquid = |id: u16| flag(id, LIQUID);
     let solid_at = |p: IVec3| {
         let b = get(p);
         b != 0 && !clear(b)
     };
     let mut m = Meshes::default();
     let s = pal.size;
-    // faces waiting to be merged: (face, slice) -> (u, v) across it -> (tile, shade)
-    let mut flat: HashMap<(usize, i32), HashMap<(i32, i32), ([f32; 4], f32)>> = HashMap::new();
+    // faces waiting to be merged, by their face, slice and place across it
+    let mut patches = Patches::default();
     for (p, id) in cells {
-        let Some(def) = pal.def(id) else { continue };
-        if def.flame {
+        // (air, and ids the palette does not define, have no flags)
+        let f = flags.get(id as usize).copied().unwrap_or(0);
+        if f & DEF == 0 {
+            continue;
+        }
+        if f & FLAME != 0 {
             flame_quads(&mut m.flame, p, s);
             continue;
         }
+        let t = tiles[id as usize];
         for (fi, (dir, udir, vdir)) in FACES.into_iter().enumerate() {
             let n = p + dir;
             // hidden behind a solid block, or glass next to the same glass
@@ -612,16 +645,16 @@ pub fn mesh_cells(
                 _ => {}
             }
             let tile = match dir {
-                IVec3::Y => def.top.as_str(),
-                IVec3::NEG_Y => def.bottom(),
-                _ => match &def.side_covered {
-                    Some(t) if solid_at(p + IVec3::Y) => t.as_str(),
-                    _ => def.side(),
+                IVec3::Y => t.top,
+                IVec3::NEG_Y => t.bottom,
+                _ => match t.covered {
+                    Some(c) if solid_at(p + IVec3::Y) => c,
+                    _ => t.side,
                 },
             };
-            let Some(r) = rects.get(tile).copied() else { continue };
+            let Some(r) = tile else { continue };
             // the top of a pool sits a little below the block's top
-            let surface = def.liquid && !liquid(get(p + IVec3::Y));
+            let surface = f & LIQUID != 0 && !liquid(get(p + IVec3::Y));
             let nrm = dir.as_vec3();
             // corner shading: the blocks in front of the face around each corner
             let mut ao = [0.0f32; 4];
@@ -633,16 +666,16 @@ pub fn mesh_cells(
                 let occ = if a && b { 3 } else { a as u8 + b as u8 + c as u8 };
                 ao[k] = [1.0, 0.82, 0.68, 0.55][occ as usize];
             }
-            let plain = !def.liquid && !def.glass;
+            let plain = f & (LIQUID | GLASS) == 0;
             if merge && plain && ao.iter().all(|a| *a == ao[0]) {
                 // a candidate for merging: by its slice, and where it is across the face
                 let (u, v) = (p.as_vec3().dot(udir).round() as i32, p.as_vec3().dot(vdir).round() as i32);
-                flat.entry((fi, p.as_vec3().dot(nrm).round() as i32)).or_default().insert((u, v), (r, ao[0]));
+                patches.set(fi, p.as_vec3().dot(nrm).round() as i32, u, v, (r, ao[0]));
                 continue;
             }
-            let out = if def.liquid {
+            let out = if f & LIQUID != 0 {
                 &mut m.water
-            } else if def.glass {
+            } else if f & GLASS != 0 {
                 &mut m.glass
             } else {
                 &mut m.opaque
@@ -659,45 +692,45 @@ pub fn mesh_cells(
             quad(out, corners, (dir, udir, vdir), r, [1, 1], ao);
         }
     }
-    // merge: the greedy way, row by row, each face as wide and then as tall as it can go
-    for ((fi, slice), mut faces) in flat {
+    // merge: the greedy way, row by row, each face as wide and then as tall as it can go. The
+    // faces are walked by face, then slice, then row (v) and column (u): the order the greedy
+    // way needs, the same on every run.
+    let mut order = std::mem::take(&mut patches.order);
+    order.sort_unstable_by_key(|&(fi, slice, u, v)| (fi, slice, v, u));
+    for (fi, slice, u0, v0) in order {
+        let Some((r, shade)) = patches.get(fi, slice, u0, v0) else { continue };
         let (dir, udir, vdir) = FACES[fi];
         let nrm = dir.as_vec3();
-        let mut keys: Vec<(i32, i32)> = faces.keys().copied().collect();
-        keys.sort_by_key(|(u, v)| (*v, *u));
-        for (u0, v0) in keys {
-            let Some(&(r, shade)) = faces.get(&(u0, v0)) else { continue };
-            let same = |f: Option<&([f32; 4], f32)>| f.is_some_and(|(r2, s2)| *r2 == r && *s2 == shade);
-            let mut w = 1;
-            while w < 32 && same(faces.get(&(u0 + w, v0))) {
-                w += 1;
-            }
-            let mut h = 1;
-            'grow: while h < 32 {
-                for du in 0..w {
-                    if !same(faces.get(&(u0 + du, v0 + h))) {
-                        break 'grow;
-                    }
-                }
-                h += 1;
-            }
-            for dv in 0..h {
-                for du in 0..w {
-                    faces.remove(&(u0 + du, v0 + dv));
-                }
-            }
-            // the block at (u, v) in this slice, and a corner of it
-            let block = |u: i32, v: i32| nrm * slice as f32 + udir * u as f32 + vdir * v as f32;
-            let corner = |b: Vec3, cu: f32, cv: f32| (b + Vec3::splat(0.5) + nrm * 0.5 + (udir * cu + vdir * cv) * 0.5) * s;
-            let (u1, v1) = (u0 + w - 1, v0 + h - 1);
-            let corners = [
-                corner(block(u0, v0), -1.0, -1.0),
-                corner(block(u1, v0), 1.0, -1.0),
-                corner(block(u1, v1), 1.0, 1.0),
-                corner(block(u0, v1), -1.0, 1.0),
-            ];
-            quad(&mut m.opaque, corners, (dir, udir, vdir), r, [w as u8, h as u8], [shade; 4]);
+        let same = |u: i32, v: i32| patches.get(fi, slice, u, v).is_some_and(|(r2, s2)| r2 == r && s2 == shade);
+        let mut w = 1;
+        while w < 32 && same(u0 + w, v0) {
+            w += 1;
         }
+        let mut h = 1;
+        'grow: while h < 32 {
+            for du in 0..w {
+                if !same(u0 + du, v0 + h) {
+                    break 'grow;
+                }
+            }
+            h += 1;
+        }
+        for dv in 0..h {
+            for du in 0..w {
+                patches.remove(fi, slice, u0 + du, v0 + dv);
+            }
+        }
+        // the block at (u, v) in this slice, and a corner of it
+        let block = |u: i32, v: i32| nrm * slice as f32 + udir * u as f32 + vdir * v as f32;
+        let corner = |b: Vec3, cu: f32, cv: f32| (b + Vec3::splat(0.5) + nrm * 0.5 + (udir * cu + vdir * cv) * 0.5) * s;
+        let (u1, v1) = (u0 + w - 1, v0 + h - 1);
+        let corners = [
+            corner(block(u0, v0), -1.0, -1.0),
+            corner(block(u1, v0), 1.0, -1.0),
+            corner(block(u1, v1), 1.0, 1.0),
+            corner(block(u0, v1), -1.0, 1.0),
+        ];
+        quad(&mut m.opaque, corners, (dir, udir, vdir), r, [w as u8, h as u8], [shade; 4]);
     }
     m
 }
@@ -731,6 +764,111 @@ fn quad(out: &mut MeshData, corners: [Vec3; 4], (dir, udir, vdir): (IVec3, Vec3,
     if (b - a).cross(c - a).dot(nrm) < 0.0 {
         let l = out.idx.len();
         out.idx[l - 6..].chunks_mut(3).for_each(|t| t.swap(1, 2));
+    }
+}
+
+/// Faces are merged within a patch of this many blocks a side: a merged face spans at most 32.
+const PATCH: i32 = 32;
+
+/// Bits of [`flags`]: the palette defines the block (air, and ids it does not, do not), it is
+/// see-through (glass, water or flame), liquid, glass, flame.
+const DEF: u8 = 1;
+const CLEAR: u8 = 2;
+const LIQUID: u8 = 4;
+const GLASS: u8 = 8;
+const FLAME: u8 = 16;
+
+/// The bits above for every id, read once per call: index `id` is `pal.def(id)`, index 0 is air.
+fn flags(pal: &Palette) -> Vec<u8> {
+    let mut out = vec![0];
+    for d in &pal.defs {
+        let mut f = DEF;
+        if d.glass || d.liquid || d.flame {
+            f |= CLEAR;
+        }
+        if d.liquid {
+            f |= LIQUID;
+        }
+        if d.glass {
+            f |= GLASS;
+        }
+        if d.flame {
+            f |= FLAME;
+        }
+        out.push(f);
+    }
+    out
+}
+
+/// The atlas rectangles of one block's tiles (see [`tiles`]).
+#[derive(Clone, Copy, Default)]
+struct Tiles {
+    /// `None` where the atlas has no such tile (the face is not drawn)
+    top: Option<[f32; 4]>,
+    bottom: Option<[f32; 4]>,
+    side: Option<[f32; 4]>,
+    /// the sides under a solid block (`side_covered`); `None` when the block has none
+    covered: Option<Option<[f32; 4]>>,
+}
+
+/// The [`Tiles`] of every id, in the same index as [`flags`]: air's are empty.
+fn tiles(pal: &Palette, rects: &HashMap<String, [f32; 4]>) -> Vec<Tiles> {
+    let rect = |t: &str| rects.get(t).copied();
+    let mut out = vec![Tiles::default()];
+    for d in &pal.defs {
+        out.push(Tiles {
+            top: rect(d.top.as_str()),
+            bottom: rect(d.bottom()),
+            side: rect(d.side()),
+            covered: d.side_covered.as_deref().map(rect),
+        });
+    }
+    out
+}
+
+/// The faces waiting to be merged: per (face, slice, patch of u and v) a dense grid of (tile
+/// rectangle, shade), `None` where there is no face. Patches exist only where faces do, so an
+/// unbounded level (`mesh_level`) costs what its faces cost.
+#[derive(Default)]
+struct Patches {
+    /// (face, slice, u / 32, v / 32) -> the patch's place in `grids`
+    at: HashMap<PatchKey, usize>,
+    grids: Vec<Box<[Option<Face>]>>,
+    /// each face's (face, slice, u, v), once
+    order: Vec<(usize, i32, i32, i32)>,
+}
+
+type PatchKey = (usize, i32, i32, i32);
+/// A face waiting to be merged: its tile rectangle and its shade.
+type Face = ([f32; 4], f32);
+
+impl Patches {
+    /// The key of the patch holding (u, v), and the cell within it.
+    fn place(fi: usize, slice: i32, u: i32, v: i32) -> (PatchKey, usize) {
+        let key = (fi, slice, u.div_euclid(PATCH), v.div_euclid(PATCH));
+        (key, (v.rem_euclid(PATCH) * PATCH + u.rem_euclid(PATCH)) as usize)
+    }
+    fn set(&mut self, fi: usize, slice: i32, u: i32, v: i32, face: Face) {
+        let Patches { at, grids, order } = self;
+        let (key, cell) = Self::place(fi, slice, u, v);
+        let g = *at.entry(key).or_insert_with(|| {
+            grids.push(vec![None; (PATCH * PATCH) as usize].into_boxed_slice());
+            grids.len() - 1
+        });
+        if grids[g][cell].is_none() {
+            order.push((fi, slice, u, v));
+        }
+        grids[g][cell] = Some(face);
+    }
+    fn get(&self, fi: usize, slice: i32, u: i32, v: i32) -> Option<Face> {
+        let (key, cell) = Self::place(fi, slice, u, v);
+        self.grids[*self.at.get(&key)?][cell]
+    }
+    fn remove(&mut self, fi: usize, slice: i32, u: i32, v: i32) {
+        let (key, cell) = Self::place(fi, slice, u, v);
+        if let Some(&g) = self.at.get(&key) {
+            self.grids[g][cell] = None;
+        }
     }
 }
 
@@ -1141,6 +1279,41 @@ mod tests {
     }
 
     #[test]
+    fn a_lake_keeps_one_face_per_side_and_its_bounds_cover_it() {
+        let pal = palette();
+        let dir = crate::files::base().join("assets/blocks/tiles");
+        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
+        let rects = build_atlas(&pal, &tiles).rects;
+        let (water, stone) = (pal.id("water").unwrap(), pal.id("stone").unwrap());
+        // a 24 x 4 x 24 lake on a stone floor: water is not merged (its uv is one atlas tile per
+        // face), so the count is the faces it shows: 24 x 24 tops and 4 x 4 x 24 sides
+        let mut cells = HashMap::new();
+        for x in 0..24 {
+            for z in 0..24 {
+                cells.insert(IVec3::new(x, -1, z), stone);
+                for y in 0..4 {
+                    cells.insert(IVec3::new(x, y, z), water);
+                }
+            }
+        }
+        let m = mesh_level(&cells, &pal, &rects);
+        assert_eq!(m.water.faces(), 24 * 24 + 4 * 4 * 24);
+        // the bounds box every vertex, the top of the pool included (it sits below the block's top)
+        let aabb = m.water.bounds().expect("a lake has vertices");
+        let (lo, hi) = (Vec3::from(aabb.min()), Vec3::from(aabb.max()));
+        for p in &m.water.pos {
+            let p = Vec3::from(*p);
+            assert!(p.cmpge(lo).all() && p.cmple(hi).all(), "{p:?} outside {lo:?}..{hi:?}");
+        }
+        assert!(hi.y < 4.0 * pal.size && hi.y > 3.8 * pal.size, "surface at {}", hi.y);
+        // the GPU-only water mesh: no main-world copy, no tangents, and the same vertices
+        let mesh = m.water.into_water_mesh();
+        assert_eq!(mesh.asset_usage, RenderAssetUsages::RENDER_WORLD);
+        assert!(mesh.attribute(Mesh::ATTRIBUTE_TANGENT).is_none());
+        assert_eq!(mesh.count_vertices(), 4 * (24 * 24 + 4 * 4 * 24));
+    }
+
+    #[test]
     fn a_level_held_as_chunks_meshes_as_the_map_does() {
         let pal = palette();
         let rects = HashMap::from([("stone".to_string(), [0.0, 0.0, 1.0, 1.0]), ("glass".to_string(), [0.0, 0.0, 1.0, 1.0])]);
@@ -1279,6 +1452,224 @@ mod merge_tests {
             assert!((merged.opaque.faces() as f32) < each.opaque.faces() as f32 * (1.0 - at_least), "{name}");
             // every merged face's place across it stays within what the vertex can hold
             assert!(merged.opaque.local.iter().all(|l| l[0] <= 32 && l[1] <= 32));
+        }
+    }
+}
+
+/// The mesher as it was before the patch grids and the kind table, kept as the reference the
+/// new one must equal. One change: the merge visits its (face, slice) groups in sorted order;
+/// the old `HashMap` order differed from run to run, so there was no one order to match.
+#[cfg(test)]
+mod mesh_equality_tests {
+    use super::*;
+
+    #[allow(clippy::too_many_lines)]
+    fn mesh_cells_reference(
+        cells: impl IntoIterator<Item = (IVec3, u16)>,
+        get: impl Fn(IVec3) -> u16,
+        pal: &Palette,
+        rects: &HashMap<String, [f32; 4]>,
+        merge: bool,
+    ) -> Meshes {
+        // see-through: glass and water
+        let clear = |id: u16| pal.def(id).is_some_and(|d| d.glass || d.liquid || d.flame);
+        let liquid = |id: u16| pal.def(id).is_some_and(|d| d.liquid);
+        let solid_at = |p: IVec3| {
+            let b = get(p);
+            b != 0 && !clear(b)
+        };
+        let mut m = Meshes::default();
+        let s = pal.size;
+        // faces waiting to be merged: (face, slice) -> (u, v) across it -> (tile, shade)
+        let mut flat: HashMap<(usize, i32), HashMap<(i32, i32), ([f32; 4], f32)>> = HashMap::new();
+        for (p, id) in cells {
+            let Some(def) = pal.def(id) else { continue };
+            if def.flame {
+                flame_quads(&mut m.flame, p, s);
+                continue;
+            }
+            for (fi, (dir, udir, vdir)) in FACES.into_iter().enumerate() {
+                let n = p + dir;
+                // hidden behind a solid block, or glass next to the same glass
+                match get(n) {
+                    0 => {}
+                    nb if !clear(nb) => continue,
+                    nb if nb == id => continue,
+                    _ => {}
+                }
+                let tile = match dir {
+                    IVec3::Y => def.top.as_str(),
+                    IVec3::NEG_Y => def.bottom(),
+                    _ => match &def.side_covered {
+                        Some(t) if solid_at(p + IVec3::Y) => t.as_str(),
+                        _ => def.side(),
+                    },
+                };
+                let Some(r) = rects.get(tile).copied() else { continue };
+                // the top of a pool sits a little below the block's top
+                let surface = def.liquid && !liquid(get(p + IVec3::Y));
+                let nrm = dir.as_vec3();
+                // corner shading: the blocks in front of the face around each corner
+                let mut ao = [0.0f32; 4];
+                for (k, (cu, cv)) in CORNERS.into_iter().enumerate() {
+                    let side1 = n + (udir * cu).round().as_ivec3();
+                    let side2 = n + (vdir * cv).round().as_ivec3();
+                    let diag = n + (udir * cu + vdir * cv).round().as_ivec3();
+                    let (a, b, c) = (solid_at(side1), solid_at(side2), solid_at(diag));
+                    let occ = if a && b { 3 } else { a as u8 + b as u8 + c as u8 };
+                    ao[k] = [1.0, 0.82, 0.68, 0.55][occ as usize];
+                }
+                let plain = !def.liquid && !def.glass;
+                if merge && plain && ao.iter().all(|a| *a == ao[0]) {
+                    // a candidate for merging: by its slice, and where it is across the face
+                    let (u, v) = (p.as_vec3().dot(udir).round() as i32, p.as_vec3().dot(vdir).round() as i32);
+                    flat.entry((fi, p.as_vec3().dot(nrm).round() as i32)).or_default().insert((u, v), (r, ao[0]));
+                    continue;
+                }
+                let out = if def.liquid {
+                    &mut m.water
+                } else if def.glass {
+                    &mut m.glass
+                } else {
+                    &mut m.opaque
+                };
+                let top = (p.y as f32 + 1.0) * s;
+                let centre = (p.as_vec3() + Vec3::splat(0.5) + nrm * 0.5) * s;
+                let corners = CORNERS.map(|(cu, cv)| {
+                    let mut c = centre + (udir * cu + vdir * cv) * (s * 0.5);
+                    if surface && (c.y - top).abs() < 1e-4 {
+                        c.y -= 0.12 * s;
+                    }
+                    c
+                });
+                quad(out, corners, (dir, udir, vdir), r, [1, 1], ao);
+            }
+        }
+        // merge: the greedy way, row by row, each face as wide and then as tall as it can go
+        let mut groups: Vec<_> = flat.into_iter().collect();
+        groups.sort_by_key(|(k, _)| *k);
+        for ((fi, slice), mut faces) in groups {
+            let (dir, udir, vdir) = FACES[fi];
+            let nrm = dir.as_vec3();
+            let mut keys: Vec<(i32, i32)> = faces.keys().copied().collect();
+            keys.sort_by_key(|(u, v)| (*v, *u));
+            for (u0, v0) in keys {
+                let Some(&(r, shade)) = faces.get(&(u0, v0)) else { continue };
+                let same = |f: Option<&([f32; 4], f32)>| f.is_some_and(|(r2, s2)| *r2 == r && *s2 == shade);
+                let mut w = 1;
+                while w < 32 && same(faces.get(&(u0 + w, v0))) {
+                    w += 1;
+                }
+                let mut h = 1;
+                'grow: while h < 32 {
+                    for du in 0..w {
+                        if !same(faces.get(&(u0 + du, v0 + h))) {
+                            break 'grow;
+                        }
+                    }
+                    h += 1;
+                }
+                for dv in 0..h {
+                    for du in 0..w {
+                        faces.remove(&(u0 + du, v0 + dv));
+                    }
+                }
+                // the block at (u, v) in this slice, and a corner of it
+                let block = |u: i32, v: i32| nrm * slice as f32 + udir * u as f32 + vdir * v as f32;
+                let corner = |b: Vec3, cu: f32, cv: f32| (b + Vec3::splat(0.5) + nrm * 0.5 + (udir * cu + vdir * cv) * 0.5) * s;
+                let (u1, v1) = (u0 + w - 1, v0 + h - 1);
+                let corners = [
+                    corner(block(u0, v0), -1.0, -1.0),
+                    corner(block(u1, v0), 1.0, -1.0),
+                    corner(block(u1, v1), 1.0, 1.0),
+                    corner(block(u0, v1), -1.0, 1.0),
+                ];
+                quad(&mut m.opaque, corners, (dir, udir, vdir), r, [w as u8, h as u8], [shade; 4]);
+            }
+        }
+        m
+    }
+
+    fn same_part(a: &MeshData, b: &MeshData, what: &str) {
+        assert_eq!(a.pos, b.pos, "{what}: pos");
+        assert_eq!(a.idx, b.idx, "{what}: idx");
+        assert_eq!(a.nrm, b.nrm, "{what}: nrm");
+        assert_eq!(a.uv, b.uv, "{what}: uv");
+        assert_eq!(a.tan, b.tan, "{what}: tan");
+        assert_eq!(a.col, b.col, "{what}: col");
+        assert_eq!(a.local, b.local, "{what}: local");
+        assert_eq!(a.tile, b.tile, "{what}: tile");
+    }
+
+    fn same_meshes(a: &Meshes, b: &Meshes, merge: bool) {
+        same_part(&a.opaque, &b.opaque, &format!("opaque (merge {merge})"));
+        same_part(&a.glass, &b.glass, &format!("glass (merge {merge})"));
+        same_part(&a.water, &b.water, &format!("water (merge {merge})"));
+        same_part(&a.flame, &b.flame, &format!("flame (merge {merge})"));
+    }
+
+    #[test]
+    fn patch_mesher_equals_the_reference() {
+        let pal = Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json");
+        let dir = crate::files::base().join("assets/blocks/tiles");
+        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
+        let rects = build_atlas(&pal, &tiles).rects;
+        let (stone, grass, glass, water, fire) = (
+            pal.id("stone").unwrap(),
+            pal.id("grass").unwrap(),
+            pal.id("glass").unwrap(),
+            pal.id("water").unwrap(),
+            pal.id("fire").unwrap(),
+        );
+        // a 40 x 40 x 40 field from -20 to 19 on each axis, from a seeded xorshift: a flat
+        // slab (so faces merge), then random blocks with holes, as glass, water and fire too
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const N: i32 = 40;
+        let mut field = vec![0u16; (N * N * N) as usize];
+        for y in 0..N {
+            for z in 0..N {
+                for x in 0..N {
+                    let r = next();
+                    let id = match (y, r % 100) {
+                        (0..=3, 0..=94) => stone,
+                        (0..=3, _) => 0,
+                        (_, 0..=39) => 0,
+                        (_, 40..=59) => stone,
+                        (_, 60..=74) => grass,
+                        (_, 75..=84) => glass,
+                        (_, 85..=94) => water,
+                        _ => fire,
+                    };
+                    field[((y * N + z) * N + x) as usize] = id;
+                }
+            }
+        }
+        let at = |p: IVec3| {
+            let q = p + IVec3::splat(20);
+            if q.cmpge(IVec3::ZERO).all() && q.cmplt(IVec3::splat(N)).all() { field[((q.y * N + q.z) * N + q.x) as usize] } else { 0 }
+        };
+        let mut cells = Vec::new();
+        for y in -20..20 {
+            for z in -20..20 {
+                for x in -20..20 {
+                    let p = IVec3::new(x, y, z);
+                    if at(p) != 0 {
+                        cells.push((p, at(p)));
+                    }
+                }
+            }
+        }
+        for merge in [true, false] {
+            let new = mesh_cells(cells.clone(), &at, &pal, &rects, merge);
+            let old = mesh_cells_reference(cells.clone(), &at, &pal, &rects, merge);
+            assert!(new.opaque.faces() > 1000 && new.glass.faces() > 0 && new.water.faces() > 0 && new.flame.faces() > 0);
+            same_meshes(&new, &old, merge);
         }
     }
 }

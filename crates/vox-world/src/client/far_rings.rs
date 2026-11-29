@@ -23,7 +23,8 @@ const SIDE: i32 = 32;
 /// last looked has lost some and must redo every ring.
 const LOG_REACH: u64 = 4096;
 
-/// A ring chunk's entity: the chunk's key, with its meshes as children.
+/// A ring chunk's entity: the chunk's key. Its meshes are children, or the ring itself when it has
+/// one mesh part (see [`ring_parts`]).
 #[derive(Component)]
 pub struct FarRing {
     pub key: RingKey,
@@ -41,6 +42,10 @@ pub struct FarDraw {
 pub struct FarStats {
     /// ring entities alive
     pub rings: usize,
+    /// ring mesh parts alive (opaque, glass, flame and water meshes, summed over the rings)
+    pub parts: usize,
+    /// entities alive for the rings: each ring's entity plus its child parts
+    pub entities: usize,
     /// ring chunks waiting to be meshed
     pub backlog: usize,
     /// ring chunks that drew nothing, so have no entity and are not refilled on a replan
@@ -200,8 +205,45 @@ pub fn cells_for(key: RingKey, grid: &RingGrid, local: impl Fn(u16) -> u16) -> V
     out
 }
 
+/// The mesh parts a ring spawns, decided by its level and by which of the four meshes have faces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingParts {
+    pub opaque: bool,
+    pub glass: bool,
+    pub flame: bool,
+    pub water: bool,
+    /// exactly one part: that part is the ring's own entity, with no child
+    pub single: bool,
+}
+
+/// Which parts a ring spawns. Glass and flame are drawn at level 1 only, where a cell is 0.5 m: a
+/// flame at level 2 is a 1 m cross and reads as wrong. Water is kept at every level (the sea
+/// surface must reach the horizon). Each argument says whether that mesh has faces.
+pub fn ring_parts(level: u8, opaque: bool, glass: bool, flame: bool, water: bool) -> RingParts {
+    let fine = level < 2;
+    let (glass, flame) = (glass && fine, flame && fine);
+    let count = [opaque, glass, flame, water].iter().filter(|&&on| on).count();
+    RingParts { opaque, glass, flame, water, single: count == 1 }
+}
+
+/// A ring's spawned entities: its root (the ring, or its one part), the mesh parts on it, and every
+/// entity it made (the root and its children).
+#[derive(Clone, Copy, Debug)]
+pub struct Spawned {
+    root: Entity,
+    parts: usize,
+    entities: usize,
+}
+
+/// The entity a ring's next mesh part goes on: the ring itself when it has one part, else a new
+/// child of the ring (so the parts go with it when it is despawned).
+fn part_host(commands: &mut Commands, ring: Entity, single: bool) -> Entity {
+    if single { ring } else { commands.spawn(ChildOf(ring)).id() }
+}
+
 /// Meshes one ring chunk's grid. Spawned the way `spawn_chunk` spawns a chunk's meshes, under a
-/// [`FarRing`] parent. `None` when the ring draws nothing (the caller removes the old one).
+/// [`FarRing`] (the ring itself when it has one part, see [`ring_parts`]). `None` when the ring
+/// draws nothing (the caller removes the old one).
 fn spawn_ring(
     key: RingKey,
     grid: &RingGrid,
@@ -210,7 +252,7 @@ fn spawn_ring(
     blocks: &Blocks,
     meshes: &mut Assets<Mesh>,
     commands: &mut Commands,
-) -> Option<Entity> {
+) -> Option<Spawned> {
     if grid.drawn == 0 {
         return None;
     }
@@ -219,7 +261,13 @@ fn spawn_ring(
     let cells = cells_for(key, grid, local);
     let get = |p: IVec3| grid_block(grid, key, p, local);
     let Meshes { opaque, glass, water, flame } = mesh_cells(cells, get, pal, &blocks.rects, true);
-    let e = commands
+    let want = ring_parts(key.level, opaque.faces() > 0, glass.faces() > 0, flame.faces() > 0, water.faces() > 0);
+    // nothing wanted (a coarse ring whose only faces were glass or flame): no entity at all
+    if !(want.opaque || want.glass || want.flame || want.water) {
+        return None;
+    }
+    let single = want.single;
+    let root = commands
         .spawn((
             FarRing { key },
             Transform::from_xyz(0.0, ring_drop(key.level), 0.0),
@@ -227,33 +275,57 @@ fn spawn_ring(
             Name::new(format!("far ring {key:?}")),
         ))
         .id();
-    commands.entity(e).with_children(|c| {
-        if opaque.faces() > 0 {
-            // (its data lives only on the GPU, so its bounds are given, not worked out from it)
-            let aabb = opaque.bounds();
-            let mut e = c.spawn((Mesh3d(meshes.add(opaque.into_packed_mesh())), MeshMaterial3d(blocks.world_solid.clone()), crate::NoBevel));
-            if let Some(b) = aabb {
-                e.insert(b);
-            }
+    let mut parts = 0;
+    if want.opaque {
+        // (its data lives only on the GPU, so its bounds are given, not worked out from it)
+        let aabb = opaque.bounds();
+        let host = part_host(commands, root, single);
+        let mut e = commands.entity(host);
+        e.insert((Mesh3d(meshes.add(opaque.into_packed_mesh())), MeshMaterial3d(blocks.world_solid.clone()), crate::NoBevel));
+        if let Some(b) = aabb {
+            e.insert(b);
         }
-        // Glass and flame are drawn at level 1 only, where a cell is 0.5 m: a flame at level 2 is a
-        // 1 m cross and reads as wrong. Water is flat, so it stays at every level.
-        if key.level < 2 && glass.faces() > 0 {
-            c.spawn((Mesh3d(meshes.add(glass.into_mesh())), MeshMaterial3d(blocks.glass.clone()), crate::NoBevel));
+        parts += 1;
+    }
+    // (as the solid part, these parts' data lives only on the GPU, so their bounds are given)
+    if want.glass {
+        let aabb = glass.bounds();
+        let host = part_host(commands, root, single);
+        let mut e = commands.entity(host);
+        e.insert((Mesh3d(meshes.add(glass.into_gpu_mesh())), MeshMaterial3d(blocks.glass.clone()), crate::NoBevel));
+        if let Some(b) = aabb {
+            e.insert(b);
         }
-        if key.level < 2 && flame.faces() > 0 {
-            c.spawn((Mesh3d(meshes.add(flame.into_mesh())), MeshMaterial3d(blocks.flame.clone()), crate::NoBevel));
+        parts += 1;
+    }
+    if want.flame {
+        let aabb = flame.bounds();
+        let host = part_host(commands, root, single);
+        let mut e = commands.entity(host);
+        e.insert((Mesh3d(meshes.add(flame.into_gpu_mesh())), MeshMaterial3d(blocks.flame.clone()), crate::NoBevel));
+        if let Some(b) = aabb {
+            e.insert(b);
         }
-        if water.faces() > 0 {
-            c.spawn((
-                Mesh3d(meshes.add(water.into_mesh())),
-                MeshMaterial3d(blocks.water.clone()),
-                bevy::light::NotShadowCaster,
-                crate::NoBevel,
-            ));
+        parts += 1;
+    }
+    if want.water {
+        let aabb = water.bounds();
+        let host = part_host(commands, root, single);
+        let mut e = commands.entity(host);
+        e.insert((
+            Mesh3d(meshes.add(water.into_water_mesh())),
+            MeshMaterial3d(blocks.water.clone()),
+            bevy::light::NotShadowCaster,
+            crate::NoBevel,
+        ));
+        if let Some(b) = aabb {
+            e.insert(b);
         }
-    });
-    Some(e)
+        parts += 1;
+    }
+    // a single part is the root itself, so the ring is one entity; otherwise the root plus each child
+    let entities = if single { 1 } else { 1 + parts };
+    Some(Spawned { root, parts, entities })
 }
 
 /// The system's own memory: the plan's inputs and what is stale, the ring entities and their
@@ -266,7 +338,7 @@ pub struct FarState {
     /// the far field's version when the plan was last made
     version: u64,
     /// the ring entity at each key (a BTreeMap: `RingKey` has no `Hash`)
-    entities: BTreeMap<RingKey, Entity>,
+    entities: BTreeMap<RingKey, Spawned>,
     /// the fingerprint of the cells each ring entity was meshed from
     hashes: BTreeMap<RingKey, u64>,
     /// ring chunks to mesh, nearest first; rebuilt by each replan
@@ -280,14 +352,14 @@ impl FarState {
     fn despawn(&mut self, k: RingKey, commands: &mut Commands) {
         self.hashes.remove(&k);
         if let Some(e) = self.entities.remove(&k) {
-            commands.entity(e).try_despawn();
+            commands.entity(e.root).try_despawn();
         }
     }
 
     /// Takes every ring away and forgets the plan (the rings are off, or the world is not ready).
     fn reset(&mut self, commands: &mut Commands) {
         for (_, e) in std::mem::take(&mut self.entities) {
-            commands.entity(e).try_despawn();
+            commands.entity(e.root).try_despawn();
         }
         self.hashes.clear();
         self.backlog.clear();
@@ -299,6 +371,8 @@ fn publish(stats: Option<&mut FarStats>, st: &FarState, meshed: usize, started: 
     if let Some(s) = stats {
         *s = FarStats {
             rings: st.entities.len(),
+            parts: st.entities.values().map(|s| s.parts).sum(),
+            entities: st.entities.values().map(|s| s.entities).sum(),
             backlog: st.backlog.len(),
             known_empty: st.plan.known_empty.len(),
             stale: st.plan.stale.len(),
@@ -397,10 +471,10 @@ pub fn far_rings(
         }
         let sp = st.pals.entry(k.level).or_insert_with(|| scaled_palette(pal, k.level));
         match spawn_ring(k, &grid, &w, sp, &blocks, &mut meshes, &mut commands) {
-            Some(e) => {
+            Some(s) => {
                 meshed += 1;
-                if let Some(old) = st.entities.insert(k, e) {
-                    commands.entity(old).try_despawn();
+                if let Some(old) = st.entities.insert(k, s) {
+                    commands.entity(old.root).try_despawn();
                 }
                 st.hashes.insert(k, hash);
             }
@@ -721,5 +795,37 @@ mod tests {
         // x from 1 × 0.25 × 4 = 1.0 m to 2.0 m; y from 0 to 1.0 m (the top)
         assert_eq!(lo, [1.0, 0.0, 0.0]);
         assert_eq!(hi, [2.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn far_ring_parts_at_level_one_keep_every_mesh() {
+        let all = ring_parts(1, true, true, true, true);
+        assert_eq!(all, RingParts { opaque: true, glass: true, flame: true, water: true, single: false });
+        let opaque = ring_parts(1, true, false, false, false);
+        assert_eq!(opaque, RingParts { opaque: true, glass: false, flame: false, water: false, single: true });
+        let water = ring_parts(1, false, false, false, true);
+        assert_eq!(water, RingParts { opaque: false, glass: false, flame: false, water: true, single: true }, "water alone is the ring");
+        let opaque_water = ring_parts(1, true, false, false, true);
+        assert_eq!(opaque_water, RingParts { opaque: true, glass: false, flame: false, water: true, single: false }, "level 1 with water: not single");
+        let glass = ring_parts(1, true, true, false, false);
+        assert!(glass.glass && !glass.single, "glass at level 1 is a second part");
+        let nothing = ring_parts(1, false, false, false, false);
+        assert_eq!(nothing, RingParts { opaque: false, glass: false, flame: false, water: false, single: false }, "no parts: no single");
+    }
+
+    #[test]
+    fn far_ring_parts_from_level_two_drop_glass_and_flame_but_keep_water() {
+        for level in 2..=rings::MAX_LEVEL {
+            let all = ring_parts(level, true, true, true, true);
+            assert_eq!(all, RingParts { opaque: true, glass: false, flame: false, water: true, single: false }, "level {level}");
+            let opaque_water = ring_parts(level, true, false, false, true);
+            assert_eq!(opaque_water, RingParts { opaque: true, glass: false, flame: false, water: true, single: false }, "level {level}");
+            let water = ring_parts(level, false, false, false, true);
+            assert_eq!(water, RingParts { opaque: false, glass: false, flame: false, water: true, single: true }, "level {level}: water alone is one entity");
+            let opaque = ring_parts(level, true, false, false, false);
+            assert_eq!(opaque, RingParts { opaque: true, glass: false, flame: false, water: false, single: true }, "level {level}");
+            let glass_flame = ring_parts(level, false, true, true, false);
+            assert_eq!(glass_flame, RingParts { opaque: false, glass: false, flame: false, water: false, single: false }, "level {level}");
+        }
     }
 }
