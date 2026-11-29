@@ -2,8 +2,11 @@
 //! computer, and a phone or tablet (docs/design/chunk-streaming.md, *Budgets*).
 //!
 //! The desktop picks its own; in the browser the page says which (`Start::detail`), since only
-//! the page can tell a phone from a laptop. Systems read the [`Detail`] resource, or the
-//! platform's default when an app doesn't insert one (the avatar app).
+//! the page can tell a phone from a laptop. Any of the far-field numbers can be overridden
+//! (`Start::far`: the desktop's `--far-<key>` flags and `VOX_FAR_<KEY>` variables, or the page),
+//! and [`Detail::with_overrides`] clamps the result to what the renderer can hold. Systems read
+//! the [`Detail`] resource, or the platform's default when an app doesn't insert one (the avatar
+//! app).
 
 use bevy::prelude::*;
 
@@ -17,6 +20,9 @@ pub enum Profile {
     /// a browser on a phone or tablet: little memory, a small screen, a battery
     Mobile,
 }
+
+/// The setting names [`Detail::with_overrides`] accepts (`--far-<key>`, `VOX_FAR_<KEY>`).
+pub const OVERRIDE_KEYS: [&str; 9] = ["far", "march", "march_m", "march_steps", "footprint_px", "tree_mb", "far_depth", "far_kbps", "far_mb"];
 
 impl Profile {
     /// A profile by name (`desktop`, `browser`, `mobile`), as the page sends it.
@@ -37,9 +43,55 @@ impl Profile {
 
     pub fn detail(self) -> Detail {
         match self {
-            Profile::Desktop => Detail { profile: self, view_m: 128.0, lod_rings: 3, echo_m: 64.0, mesh_budget_ms: 8 },
-            Profile::Browser => Detail { profile: self, view_m: 64.0, lod_rings: 3, echo_m: 48.0, mesh_budget_ms: 5 },
-            Profile::Mobile => Detail { profile: self, view_m: 32.0, lod_rings: 2, echo_m: 24.0, mesh_budget_ms: 3 },
+            Profile::Desktop => Detail {
+                profile: self,
+                view_m: 128.0,
+                lod_rings: 3,
+                echo_m: 64.0,
+                mesh_budget_ms: 8,
+                // off until the march beats the rings on the target GPUs (docs/design/far-bench-2026-11-28.md)
+                far: true,
+                march: false,
+                march_m: 1024.0,
+                march_steps: 160,
+                footprint_px: 1.0,
+                tree_mb: 64,
+                far_depth: 9,
+                far_kbps: 2000,
+                far_mb: 64,
+            },
+            Profile::Browser => Detail {
+                profile: self,
+                view_m: 64.0,
+                lod_rings: 3,
+                echo_m: 48.0,
+                mesh_budget_ms: 5,
+                far: true,
+                march: false,
+                march_m: 512.0,
+                march_steps: 96,
+                footprint_px: 1.5,
+                tree_mb: 16,
+                far_depth: 8,
+                far_kbps: 768,
+                far_mb: 16,
+            },
+            Profile::Mobile => Detail {
+                profile: self,
+                view_m: 32.0,
+                lod_rings: 2,
+                echo_m: 24.0,
+                mesh_budget_ms: 3,
+                far: true,
+                march: false,
+                march_m: 0.0,
+                march_steps: 0,
+                footprint_px: 2.0,
+                tree_mb: 0,
+                far_depth: 6,
+                far_kbps: 384,
+                far_mb: 8,
+            },
         }
     }
 }
@@ -56,6 +108,25 @@ pub struct Detail {
     pub echo_m: f32,
     /// meshing may take this long each frame (at least one chunk always goes)
     pub mesh_budget_ms: u32,
+    /// far-field tiles are kept and drawn as mesh rings
+    pub far: bool,
+    /// the ray-march pass draws the far field
+    pub march: bool,
+    /// farthest the ray-march reaches, metres. `with_overrides` zeroes it while the march is off;
+    /// the raw browser table keeps its reach so that `march=1` has one
+    pub march_m: f32,
+    /// most steps per ray (the shader's own cap is 512; this one is 256)
+    pub march_steps: u32,
+    /// a march node stops being refined when smaller than this many pixels
+    pub footprint_px: f32,
+    /// the ray-march tree buffer cap, MB (kept under WebGPU's default 128 MiB binding)
+    pub tree_mb: u32,
+    /// finest far-octree depth the client asks for and meshes (9 = 0.5 m cells, 6 = 4 m)
+    pub far_depth: u8,
+    /// far tile budget, kilobits per second (the server paces it)
+    pub far_kbps: u32,
+    /// memory the client keeps for far tiles, MB
+    pub far_mb: u32,
 }
 
 impl Default for Detail {
@@ -69,11 +140,112 @@ impl Detail {
     pub fn of(d: Option<&Detail>) -> Detail {
         d.copied().unwrap_or_default()
     }
+
+    /// This profile's numbers with `key=value` overrides applied, in order (a later pair wins).
+    /// Keys are [`OVERRIDE_KEYS`]; bools take 1, 0, true, false, on or off. A pair that is not
+    /// `key=value`, an unknown key or an unparsable value is returned as a problem and left
+    /// out; the rest still apply. The result is clamped to what the renderer can hold.
+    pub fn with_overrides(self, pairs: &[String]) -> (Detail, Vec<String>) {
+        let mut d = self;
+        let mut problems = Vec::new();
+        // march=1 said outright: the one way a phone gets the march
+        let mut explicit_march = false;
+        for pair in pairs {
+            let Some((key, value)) = pair.split_once('=') else {
+                problems.push(format!("detail override {pair:?} is not key=value; ignored"));
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim();
+            let set = match key.as_str() {
+                "far" => flag(value).map(|v| d.far = v),
+                "march" => flag(value).map(|v| {
+                    d.march = v;
+                    explicit_march = v;
+                }),
+                "march_m" => float(value).map(|v| d.march_m = v),
+                "march_steps" => whole(value).map(|v| d.march_steps = v),
+                "footprint_px" => float(value).map(|v| d.footprint_px = v),
+                "tree_mb" => whole(value).map(|v| d.tree_mb = v),
+                "far_depth" => whole(value).map(|v| d.far_depth = v),
+                "far_kbps" => whole(value).map(|v| d.far_kbps = v),
+                "far_mb" => whole(value).map(|v| d.far_mb = v),
+                _ => {
+                    problems.push(format!("detail override {pair:?}: no setting called {key:?}; ignored"));
+                    continue;
+                }
+            };
+            if let Err(why) = set {
+                problems.push(format!("detail override {pair:?}: {why}; ignored"));
+            }
+        }
+        (d.clamp(explicit_march), problems)
+    }
+
+    /// Keep every number inside what the renderer and the memory budget can hold, and turn the
+    /// march off wherever it has nothing to draw with.
+    fn clamp(mut self, explicit_march: bool) -> Detail {
+        // a NaN or infinity gets the profile's own value, never spreads into the renderer
+        let base = self.profile.detail();
+        if !self.march_m.is_finite() {
+            self.march_m = base.march_m;
+        }
+        if !self.footprint_px.is_finite() {
+            self.footprint_px = base.footprint_px;
+        }
+        // the server only has far tiles out to full detail times 2^rings: farther is empty air
+        let supplied = self.view_m * (1u32 << self.lod_rings.min(8)) as f32;
+        self.march_m = self.march_m.clamp(0.0, 8192.0).min(supplied);
+        self.march_steps = self.march_steps.min(256);
+        self.footprint_px = self.footprint_px.clamp(0.25, 8.0);
+        // WebGPU's default binding is 128 MiB; stay well under it
+        self.tree_mb = self.tree_mb.min(96);
+        self.far_depth = self.far_depth.clamp(1, 9);
+        self.far_kbps = self.far_kbps.clamp(16, 8000);
+        self.far_mb = self.far_mb.clamp(1, 256);
+        // a phone marches only when asked for by name
+        if self.profile == Profile::Mobile && !explicit_march {
+            self.march = false;
+        }
+        if !self.far || self.tree_mb == 0 || self.march_m == 0.0 || self.march_steps == 0 {
+            self.march = false;
+        }
+        if !self.march {
+            self.march_m = 0.0;
+        }
+        self
+    }
+}
+
+/// A bool setting: 1, 0, true, false, on or off (any case).
+fn flag(value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => Ok(true),
+        "0" | "false" | "off" => Ok(false),
+        _ => Err(format!("expected 1, 0, true, false, on or off, got {value:?}")),
+    }
+}
+
+/// A whole-number setting.
+fn whole<T: std::str::FromStr>(value: &str) -> Result<T, String> {
+    value.parse().map_err(|_| format!("expected a whole number, got {value:?}"))
+}
+
+/// A metres or pixels setting: a finite number.
+fn float(value: &str) -> Result<f32, String> {
+    match value.parse::<f32>() {
+        Ok(x) if x.is_finite() => Ok(x),
+        _ => Err(format!("expected a finite number, got {value:?}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ov(pairs: &[&str]) -> Vec<String> {
+        pairs.iter().map(|p| p.to_string()).collect()
+    }
 
     #[test]
     fn profiles_by_name_and_smaller_on_smaller_devices() {
@@ -84,7 +256,139 @@ mod tests {
         for (big, small) in [(d, b), (b, m)] {
             assert!(big.view_m >= small.view_m && big.echo_m >= small.echo_m && big.mesh_budget_ms >= small.mesh_budget_ms);
             assert!(big.lod_rings >= small.lod_rings);
+            assert!(big.march_m >= small.march_m && big.march_steps >= small.march_steps);
+            assert!(big.tree_mb >= small.tree_mb && big.far_depth >= small.far_depth);
+            assert!(big.far_kbps >= small.far_kbps && big.far_mb >= small.far_mb);
         }
         assert_eq!(Detail::default().profile, Profile::native());
+        assert_eq!(Detail::default(), Profile::native().detail());
+    }
+
+    #[test]
+    fn far_field_table_per_profile() {
+        let d = Profile::Desktop.detail();
+        assert!(d.far && !d.march, "the rings are the default until the march measures better");
+        assert_eq!(d.march_m, 1024.0);
+        assert_eq!(d.march_steps, 160);
+        assert_eq!(d.footprint_px, 1.0);
+        assert_eq!(d.tree_mb, 64);
+        assert_eq!(d.far_depth, 9);
+        assert_eq!(d.far_kbps, 2000);
+        assert_eq!(d.far_mb, 64);
+
+        let b = Profile::Browser.detail();
+        assert!(b.far && !b.march);
+        assert_eq!(b.march_m, 512.0);
+        assert_eq!(b.march_steps, 96);
+        assert_eq!(b.footprint_px, 1.5);
+        assert_eq!(b.tree_mb, 16);
+        assert_eq!(b.far_depth, 8);
+        assert_eq!(b.far_kbps, 768);
+        assert_eq!(b.far_mb, 16);
+
+        let m = Profile::Mobile.detail();
+        assert!(m.far && !m.march);
+        assert_eq!(m.march_m, 0.0);
+        assert_eq!(m.march_steps, 0);
+        assert_eq!(m.footprint_px, 2.0);
+        assert_eq!(m.tree_mb, 0);
+        assert_eq!(m.far_depth, 6);
+        assert_eq!(m.far_kbps, 384);
+        assert_eq!(m.far_mb, 8);
+    }
+
+    #[test]
+    fn overrides_apply() {
+        let (d, problems) = Profile::Browser.detail().with_overrides(&ov(&["march=1", "march_m=300", "far_depth=7"]));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(d.march);
+        assert_eq!(d.march_m, 300.0);
+        assert_eq!(d.far_depth, 7);
+        assert_eq!(d.march_steps, 96, "untouched keys keep the profile's value");
+    }
+
+    #[test]
+    fn every_key_is_known_and_bools_take_words() {
+        for key in OVERRIDE_KEYS {
+            let (_, problems) = Profile::Desktop.detail().with_overrides(&[format!("{key}=0")]);
+            assert!(problems.is_empty(), "{key}: {problems:?}");
+        }
+        let (d, problems) = Profile::Desktop.detail().with_overrides(&ov(&["far=OFF"]));
+        assert!(problems.is_empty());
+        assert!(!d.far);
+        let (d, _) = Profile::Browser.detail().with_overrides(&ov(&["march=on"]));
+        assert!(d.march);
+    }
+
+    #[test]
+    fn unknown_and_bad_values_are_reported_and_ignored() {
+        let base = Profile::Desktop.detail();
+        let (d, problems) = base.with_overrides(&ov(&[
+            "bogus=1",
+            "far_depth=lots",
+            "march=maybe",
+            "tree_mb",
+            "footprint_px=NaN",
+            "far_mb=-4",
+        ]));
+        assert_eq!(problems.len(), 6, "{problems:?}");
+        assert_eq!(d, base.with_overrides(&[]).0, "nothing bad was applied (march_m is zeroed while the march is off)");
+    }
+
+    #[test]
+    fn values_are_clamped() {
+        let (d, _) = Profile::Desktop.detail().with_overrides(&ov(&["march=1", "march_steps=9999", "tree_mb=500", "far_depth=0"]));
+        assert_eq!(d.march_steps, 256);
+        assert_eq!(d.tree_mb, 96);
+        assert_eq!(d.far_depth, 1);
+
+        let (d, _) = Profile::Desktop.detail().with_overrides(&ov(&["march=1", "footprint_px=100", "march_m=1e9", "far_kbps=1", "far_mb=9999"]));
+        assert_eq!(d.footprint_px, 8.0);
+        assert_eq!(d.march_m, 1024.0, "held to what the rings can supply: 128 m x 2^3");
+        assert_eq!(d.far_kbps, 16);
+        assert_eq!(d.far_mb, 256);
+
+        let (d, problems) = Profile::Desktop.detail().with_overrides(&ov(&["footprint_px=NaN"]));
+        assert_eq!(problems.len(), 1);
+        assert_eq!(d.footprint_px, Profile::Desktop.detail().footprint_px);
+    }
+
+    #[test]
+    fn march_off_without_far_or_tree_or_reach() {
+        let (d, _) = Profile::Desktop.detail().with_overrides(&ov(&["far=0", "march=1"]));
+        assert!(!d.far && !d.march);
+        assert_eq!(d.march_m, 0.0);
+
+        let (d, _) = Profile::Desktop.detail().with_overrides(&ov(&["tree_mb=0"]));
+        assert!(!d.march);
+
+        let (d, _) = Profile::Desktop.detail().with_overrides(&ov(&["march_m=0"]));
+        assert!(!d.march);
+    }
+
+    #[test]
+    fn mobile_marches_only_when_asked_for_by_name() {
+        let (d, _) = Profile::Mobile.detail().with_overrides(&[]);
+        assert!(!d.march);
+
+        // no reach and no tree on a phone: nothing to march with
+        let (d, _) = Profile::Mobile.detail().with_overrides(&ov(&["march=1"]));
+        assert!(!d.march);
+
+        let (d, problems) = Profile::Mobile.detail().with_overrides(&ov(&["march=1", "march_m=100", "tree_mb=16"]));
+        assert!(problems.is_empty());
+        // (still no steps: a march that cannot step draws nothing, so it stays off)
+        assert!(!d.march);
+        let (d, problems) = Profile::Mobile.detail().with_overrides(&ov(&["march=1", "march_m=100", "tree_mb=16", "march_steps=64"]));
+        assert!(problems.is_empty());
+        assert!(d.march);
+        assert_eq!(d.march_m, 100.0);
+    }
+
+    #[test]
+    fn override_pairs_without_equals_are_reported() {
+        let (d, problems) = Profile::Desktop.detail().with_overrides(&ov(&["far"]));
+        assert_eq!(problems.len(), 1);
+        assert_eq!(d, Profile::Desktop.detail().with_overrides(&[]).0);
     }
 }

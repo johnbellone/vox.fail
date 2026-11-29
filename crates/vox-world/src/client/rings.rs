@@ -1,0 +1,760 @@
+//! The far rings the client draws beyond full detail (docs/design/far-field-octree.md): which
+//! ring chunks to draw, and each one's cells filled from the far tiles held.
+//!
+//! A ring of level `L` is made of cells `2^L` blocks a side, read from the octree at depth
+//! `10 - L` (level 1 is the finest, half a metre). A ring chunk is 32 × 32 × 32 of those cells,
+//! so it spans `32 << L` blocks a side. Full detail is the server's sphere of chunks round the
+//! camera (`radius_chunks`): a cell in a held chunk is never drawn by a ring. Level 1 draws the
+//! cells outside that sphere and within `2R`; levels 2 and up draw by distance alone. Near an
+//! annulus edge two adjacent levels can both draw a location (each judges its own cell centre);
+//! the renderer sinks each coarser ring a little (`far_rings::ring_drop`) so they do not z-fight.
+//! This file is plain maths and data; the renderer turns a [`RingGrid`] into meshes.
+
+use std::collections::HashSet;
+
+use vox_core::octree::{self, MAX_DEPTH, TILE_BLOCKS, TileKey};
+use vox_core::world::Cell;
+
+use super::far::FarStore;
+
+/// The coarsest level drawn. Level 8 cells are 256 blocks a side; past it every level is 8.
+pub const MAX_LEVEL: u8 = 8;
+/// Cells along a ring chunk's side.
+const SIDE: i32 = 32;
+/// A grid's side: the chunk's cells and a border cell on each face (see [`RingGrid`]).
+pub const GRID_SIDE: usize = SIDE as usize + 2;
+/// The most ring chunks one [`plan`] returns.
+pub const MAX_PLAN: usize = 16384;
+/// The most blocks of height one [`plan`] looks at, centred on the camera: keeps the work the same
+/// in a tall world as in a short one.
+const PLAN_Y_SPAN: i64 = 4096;
+/// Slack, in blocks, on the boundary test of [`touches_boundary`]: a ring chunk's cells can sit
+/// up to a chunk away from its box, so an edge that close still counts.
+const BOUNDARY_SLACK: f64 = 64.0;
+
+/// The ring level that draws a location `d_blocks` from the camera, for a full-detail radius of
+/// `radius_blocks` (`R`), by distance alone. Level 1 covers `[R, 2R)`, level 2 `[2R, 4R)`, level 3
+/// `[4R, 8R)` and so on, up to level 8 (which takes everything farther); closer than `R` is `None`.
+/// Level 1 also needs its cell to be outside the full-detail sphere, which this function cannot
+/// see, so [`drawn_by`] applies that rule and a cell nearer than `R` can still be drawn by level 1.
+/// NaN, a negative distance and a radius that is not positive give `None`.
+pub fn level_at(d_blocks: f64, radius_blocks: f64) -> Option<u8> {
+    let r = radius_blocks;
+    if !(r > 0.0 && d_blocks >= r) {
+        return None;
+    }
+    // Doubling in floats keeps the edges exact (each edge is R times a power of two), so this
+    // agrees with the integer edges used by `plan`.
+    let mut level = 1u8;
+    let mut edge = 2.0 * r;
+    while level < MAX_LEVEL && d_blocks >= edge {
+        edge *= 2.0;
+        level += 1;
+    }
+    Some(level)
+}
+
+/// One ring chunk: its level and its position in chunks of that level (`cell div span`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RingKey {
+    pub level: u8,
+    pub at: [i32; 3],
+}
+
+impl RingKey {
+    /// The chunk's side in blocks at `level`: `32 << level`. Levels outside 1..=8 are clamped.
+    pub fn span(level: u8) -> i32 {
+        SIDE << level.clamp(1, MAX_LEVEL)
+    }
+
+    /// The chunk's lowest block (clamped to the i32 range at the very edge of the world).
+    pub fn origin(self) -> Cell {
+        self.origin64().map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+    }
+
+    /// The chunk that holds `cell` at `level`.
+    pub fn of_cell(level: u8, cell: Cell) -> RingKey {
+        let level = level.clamp(1, MAX_LEVEL);
+        let s = Self::span(level);
+        RingKey { level, at: cell.map(|c| c.div_euclid(s)) }
+    }
+
+    fn origin64(self) -> [i64; 3] {
+        let s = i64::from(Self::span(self.level));
+        self.at.map(|k| i64::from(k) * s)
+    }
+}
+
+/// The ring chunks that could hold a cell drawn by their level, nearest first (by the distance
+/// of each chunk's centre to the camera's cell centre), at most [`MAX_PLAN`].
+///
+/// `camera_chunk` is the chunk the camera is in and `radius_chunks` the full-detail radius in
+/// chunks (`R = 32 × radius_chunks` blocks): a level-1 ring chunk is kept only if one of the chunks
+/// it covers lies outside that sphere. A ring chunk is kept only if one of the tiles it overlaps
+/// has blocks at its height: `tile_span` gives each tile's occupied `[lo, hi)` y range (or `None`
+/// for a tile not held). `y_range_blocks` (`[lo, hi)`) is cut to [`PLAN_Y_SPAN`] blocks around
+/// the camera. The levels are 1 to `rings` (at most 8). Outside `R << 8` nothing is planned, even
+/// when `rings` is 8; a caller that wants the coarsest ring farther out would need a larger level.
+///
+/// The work is one pass over each level's box of chunks, so it grows with the number of ring
+/// chunks in range, and the y range keeps that small.
+pub fn plan(
+    camera_cell: Cell,
+    camera_chunk: [i32; 3],
+    radius_chunks: u16,
+    rings: u8,
+    y_range_blocks: (i32, i32),
+    tile_span: impl Fn(TileKey) -> Option<(i32, i32)>,
+) -> Vec<RingKey> {
+    let r_chunks = i64::from(radius_chunks);
+    let r = r_chunks * i64::from(SIDE);
+    let cam = camera_cell.map(i64::from);
+    let cam_chunk = camera_chunk.map(i64::from);
+    let y_lo = i64::from(y_range_blocks.0).max(cam[1] - PLAN_Y_SPAN / 2);
+    let y_hi = i64::from(y_range_blocks.1).min(cam[1] + PLAN_Y_SPAN / 2);
+    if r == 0 || rings == 0 || y_lo >= y_hi {
+        return Vec::new();
+    }
+    // Doubled coordinates: the camera's and the cells' centres are half-integers, so doubling
+    // makes every distance an exact integer (no float edge cases at R or 2R).
+    let cam2 = cam.map(|v| 2 * v + 1);
+    let mut found: Vec<(i128, RingKey)> = Vec::new();
+    for level in 1..=rings.min(MAX_LEVEL) {
+        let s = i64::from(RingKey::span(level));
+        // half a cell: from a cell's edge to its centre
+        let half = 1i64 << (level - 1);
+        // The doubled squared edges of the level's distance band. Level 1 has no inner edge: its
+        // cells nearer than R are drawn when their chunk is outside the sphere (`drawn_by`).
+        let inner2: i128 = if level == 1 { 0 } else { i128::from(2 * (r << (level - 1))) };
+        let outer2 = i128::from(2 * (r << level));
+        let lo = cam.map(|v| (v - (r << level)).div_euclid(s));
+        let hi = cam.map(|v| (v + (r << level)).div_euclid(s));
+        let y_first = lo[1].max(y_lo.div_euclid(s));
+        let y_last = hi[1].min((y_hi - 1).div_euclid(s));
+        for ix in lo[0]..=hi[0] {
+            for iy in y_first..=y_last {
+                for iz in lo[2]..=hi[2] {
+                    let at = [ix, iy, iz];
+                    let o = at.map(|k| k * s);
+                    // Per axis, the squared distance of a cell centre is separable, so the
+                    // farthest centre of the chunk is at an end of its centre range. The nearest
+                    // is at the range's end or inside it (0 is a bound: the test stays
+                    // conservative and never drops a chunk that holds a drawn cell).
+                    let (far2, near2) = (0..3).fold((0i128, 0i128), |(f, n), a| {
+                        let lo_c = 2 * (o[a] + half);
+                        let hi_c = 2 * (o[a] + s - half);
+                        let p = cam2[a];
+                        let far = (lo_c - p).abs().max((hi_c - p).abs());
+                        let near = if p < lo_c {
+                            lo_c - p
+                        } else if p > hi_c {
+                            p - hi_c
+                        } else {
+                            0
+                        };
+                        (f + i128::from(far) * i128::from(far), n + i128::from(near) * i128::from(near))
+                    });
+                    // every cell inside the full-detail sphere (levels 2 and up), or every cell
+                    // out past this annulus
+                    if (level > 1 && far2 < inner2 * inner2) || near2 >= outer2 * outer2 {
+                        continue;
+                    }
+                    if !occupied_here(o, s, &tile_span) {
+                        continue;
+                    }
+                    if level == 1 && !any_chunk_outside(o, cam_chunk, radius_chunks) {
+                        continue;
+                    }
+                    // the chunk's centre, doubled, against the camera's
+                    let centre2: i128 = (0..3)
+                        .map(|a| {
+                            let d = i128::from(2 * o[a] + s - cam2[a]);
+                            d * d
+                        })
+                        .sum();
+                    found.push((centre2, RingKey { level, at: at.map(|k| k as i32) }));
+                    // keep only the nearest so far, so the list never holds much more than the cap
+                    if found.len() >= 2 * MAX_PLAN {
+                        found.sort_unstable();
+                        found.truncate(MAX_PLAN);
+                    }
+                }
+            }
+        }
+    }
+    found.sort_unstable();
+    found.truncate(MAX_PLAN);
+    found.into_iter().map(|(_, k)| k).collect()
+}
+
+/// One ring chunk's cells: [`GRID_SIDE`]³ block ids in `y, z, x` order (the order of the copy
+/// `spawn_chunk` makes of a chunk). The chunk's cell `(x, y, z)`, each 0..32, is at
+/// `((y + 1) * GRID_SIDE + (z + 1)) * GRID_SIDE + (x + 1)`. The outer layer is the border: it
+/// is always 0 (air), so the faces at the chunk's edge close against it. A cell is 0 unless the
+/// ring draws it. `drawn` counts the non-air cells inside the 32³.
+pub struct RingGrid {
+    pub cells: Vec<u16>,
+    pub drawn: u32,
+}
+
+/// The chunk's cells at `key`'s level, from the far tiles held, as the server's block ids. A
+/// cell is drawn when the ring draws it (see [`drawn_by`]) and `key.level <= rings`; any other
+/// cell, and the border, is 0. The tiles are read no finer than `max_far_depth` (the device's
+/// setting, `Detail::far_depth`): a node coarser than a cell fills every cell it covers. A level
+/// outside 1..=`rings` (or 8) gives an empty grid.
+pub fn fill(
+    key: RingKey,
+    camera_cell: Cell,
+    camera_chunk: [i32; 3],
+    radius_chunks: u16,
+    rings: u8,
+    max_far_depth: u8,
+    store: &FarStore,
+) -> RingGrid {
+    let mut grid = RingGrid { cells: vec![0; GRID_SIDE * GRID_SIDE * GRID_SIDE], drawn: 0 };
+    let level = key.level;
+    if level == 0 || level > rings.min(MAX_LEVEL) {
+        return grid;
+    }
+    let o = key.origin64();
+    let s = i64::from(RingKey::span(level));
+    let c = 1i64 << level;
+    // the octree's depth for this level: 10 - L, so a node is one cell (size 2^L)
+    let cell_depth = MAX_DEPTH + 1 - level;
+    let camera = camera_cell.map(i64::from);
+    let cam_chunk = camera_chunk.map(i64::from);
+    // the chunk's own box, so a tile is walked only where the chunk is
+    let lo: Cell = o.map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+    let hi: Cell = std::array::from_fn(|a| (o[a] + s).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+    any_tile(o, s, |k| {
+        let Some(tile) = store.get(k) else { return false };
+        let depth = cell_depth.min(max_far_depth).min(tile.depth_limit());
+        tile.visit_region(depth, lo, hi, |at, size, block| {
+            let at = at.map(i64::from);
+            let size = i64::from(size);
+            // the part of this node inside the chunk (nodes are aligned to cells, so the
+            // steps below land on cell edges)
+            let from: [i64; 3] = std::array::from_fn(|a| at[a].max(o[a]));
+            let to: [i64; 3] = std::array::from_fn(|a| (at[a] + size).min(o[a] + s));
+            if (0..3).any(|a| from[a] >= to[a]) {
+                return;
+            }
+            let step = c as usize;
+            for y in (from[1]..to[1]).step_by(step) {
+                for z in (from[2]..to[2]).step_by(step) {
+                    for x in (from[0]..to[0]).step_by(step) {
+                        if drawn_by(level, [x, y, z], camera, cam_chunk, radius_chunks, rings) {
+                            let i = [x - o[0], y - o[1], z - o[2]].map(|v| (v / c) as usize + 1);
+                            grid.cells[(i[1] * GRID_SIDE + i[2]) * GRID_SIDE + i[0]] = block;
+                            grid.drawn += 1;
+                        }
+                    }
+                }
+            }
+        });
+        false
+    });
+    grid
+}
+
+/// The ring chunks among `keys` that overlap a changed tile, in `keys`' order.
+pub fn dirty_rings(changed: &[TileKey], keys: &[RingKey]) -> Vec<RingKey> {
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let changed: HashSet<TileKey> = changed.iter().copied().collect();
+    keys.iter()
+        .copied()
+        .filter(|k| any_tile(k.origin64(), i64::from(RingKey::span(k.level)), |t| changed.contains(&t)))
+        .collect()
+}
+
+/// Whether a ring chunk whose distance band from either camera (`old_camera`, `new_camera`)
+/// straddles a level edge needs its ring rebuilt. The edges are `R × 2^k` for `k` in 0..=`rings`
+/// (`R` as in [`plan`]), and the band is the nearest and farthest distance from the camera's cell
+/// centre to the chunk's box, each widened by [`BOUNDARY_SLACK`]. A chunk whose band lies wholly
+/// between two edges does not change level when the camera moves between the two cameras.
+pub fn touches_boundary(key: RingKey, old_camera: Cell, new_camera: Cell, radius_chunks: u16, rings: u8) -> bool {
+    let r = f64::from(radius_chunks) * f64::from(SIDE);
+    let edges: Vec<f64> = (0..=rings.min(MAX_LEVEL)).map(|k| r * 2f64.powi(i32::from(k))).collect();
+    let s = f64::from(RingKey::span(key.level));
+    let o = key.origin64().map(|v| v as f64);
+    for cam in [old_camera, new_camera] {
+        let p = cam.map(|v| f64::from(v) + 0.5);
+        let (mut near2, mut far2) = (0f64, 0f64);
+        for a in 0..3 {
+            let (lo, hi) = (o[a], o[a] + s);
+            let gap = (lo - p[a]).max(p[a] - hi).max(0.0);
+            let far = (lo - p[a]).abs().max((hi - p[a]).abs());
+            near2 += gap * gap;
+            far2 += far * far;
+        }
+        let (dmin, dmax) = (near2.sqrt(), far2.sqrt());
+        if edges.iter().any(|&b| dmin - BOUNDARY_SLACK <= b && b <= dmax + BOUNDARY_SLACK) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether ring `level` draws the cell whose lowest block is `cell`, seen from `camera` (a block
+/// cell) in the chunk `camera_chunk`. The distance is from the camera's cell centre to the cell's
+/// centre. Level 1 draws a cell that is outside the full-detail sphere (`radius_chunks` chunks
+/// round the camera) and within `2R`; the cells of a chunk inside the sphere are full detail.
+/// Levels 2 and up draw by distance (see [`level_at`]).
+fn drawn_by(level: u8, cell: [i64; 3], camera: [i64; 3], camera_chunk: [i64; 3], radius_chunks: u16, rings: u8) -> bool {
+    if level == 0 || level > rings {
+        return false;
+    }
+    let half = f64::from(1u32 << level) / 2.0;
+    let d2: f64 = (0..3)
+        .map(|a| {
+            let d = (cell[a] as f64 + half) - (camera[a] as f64 + 0.5);
+            d * d
+        })
+        .sum();
+    let r = f64::from(radius_chunks) * f64::from(SIDE);
+    if level == 1 {
+        let chunk = cell.map(|v| v.div_euclid(i64::from(SIDE)));
+        return d2 < 4.0 * r * r && outside_sphere(chunk, camera_chunk, radius_chunks);
+    }
+    level_at(d2.sqrt(), r) == Some(level)
+}
+
+/// Whether the chunk `chunk` lies outside the full-detail sphere: more than `radius_chunks` chunks
+/// from `cam_chunk`, measured as the squared chunk distance (the server's rule, `dist2 > r²`).
+fn outside_sphere(chunk: [i64; 3], cam_chunk: [i64; 3], radius_chunks: u16) -> bool {
+    dist2_chunks(chunk, cam_chunk) > i64::from(radius_chunks).pow(2)
+}
+
+/// The squared distance between two chunks, in chunks. Chunk keys are i32, so a difference fits
+/// an i64; the square saturates rather than wrap.
+fn dist2_chunks(a: [i64; 3], b: [i64; 3]) -> i64 {
+    (0..3).fold(0i64, |s, i| {
+        let d = a[i].saturating_sub(b[i]);
+        s.saturating_add(d.saturating_mul(d))
+    })
+}
+
+/// Whether a level-1 ring chunk at `o` covers at least one chunk outside the sphere. A level-1
+/// ring chunk spans 2 × 2 × 2 chunks, and only cells in an outside chunk are drawn.
+fn any_chunk_outside(o: [i64; 3], cam_chunk: [i64; 3], radius_chunks: u16) -> bool {
+    let base = o.map(|v| v.div_euclid(i64::from(SIDE)));
+    let per = i64::from(RingKey::span(1) / SIDE);
+    for dx in 0..per {
+        for dy in 0..per {
+            for dz in 0..per {
+                if outside_sphere([base[0] + dx, base[1] + dy, base[2] + dz], cam_chunk, radius_chunks) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the box `[o, o + s)` overlaps a tile whose blocks reach its height: the tile's occupied
+/// y range (`tile_span`) meets `[o[1], o[1] + s)`. A tile not held has no range and does not count.
+fn occupied_here<F: Fn(TileKey) -> Option<(i32, i32)>>(o: [i64; 3], s: i64, tile_span: &F) -> bool {
+    any_tile(o, s, |k| tile_span(k).is_some_and(|(lo, hi)| i64::from(lo) < o[1] + s && o[1] < i64::from(hi)))
+}
+
+/// Calls `f` for each tile that the box `[o, o + s)` (on every axis, in blocks) overlaps, and
+/// returns true as soon as one call does. Keys past [`octree::MAX_TILE_KEY`] are skipped, since
+/// no tile is held there.
+fn any_tile(o: [i64; 3], s: i64, mut f: impl FnMut(TileKey) -> bool) -> bool {
+    let t = i64::from(TILE_BLOCKS);
+    let max = i64::from(octree::MAX_TILE_KEY);
+    let lo = o.map(|v| v.div_euclid(t));
+    let hi = o.map(|v| (v + s - 1).div_euclid(t));
+    for x in lo[0]..=hi[0] {
+        for y in lo[1]..=hi[1] {
+            for z in lo[2]..=hi[2] {
+                let k = [x, y, z];
+                if k.iter().all(|v| v.abs() <= max) && f(k.map(|v| v as i32)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vox_core::{
+        octree::{Classes, Tile},
+        world::{Bounds, World},
+    };
+
+    const STONE: u16 = 3;
+    const KINDS: u16 = 6;
+    const BIG: usize = 1 << 30;
+
+    /// The chunk that holds a cell (32 blocks a side).
+    fn chunk_of(cell: Cell) -> [i32; 3] {
+        cell.map(|v| v.div_euclid(SIDE))
+    }
+
+    /// Every tile is held, at every height.
+    fn all_tiles(_: TileKey) -> Option<(i32, i32)> {
+        Some((i32::MIN, i32::MAX))
+    }
+
+    #[test]
+    fn level_at_follows_the_annuli() {
+        let r = 64.0;
+        assert_eq!(level_at(0.0, r), None);
+        assert_eq!(level_at(63.9, r), None, "inside full detail");
+        assert_eq!(level_at(64.0, r), Some(1));
+        assert_eq!(level_at(127.9, r), Some(1));
+        assert_eq!(level_at(128.0, r), Some(2), "2R is level 2");
+        assert_eq!(level_at(255.9, r), Some(2));
+        assert_eq!(level_at(256.0, r), Some(3), "4R is level 3");
+        assert_eq!(level_at(512.0, r), Some(4), "8R is level 4");
+        assert_eq!(level_at(64.0 * 128.0, r), Some(8), "the cap");
+        assert_eq!(level_at(1e12, r), Some(8));
+        assert_eq!(level_at(f64::INFINITY, r), Some(8));
+        assert_eq!(level_at(f64::NAN, r), None);
+        assert_eq!(level_at(-1.0, r), None);
+        assert_eq!(level_at(1e9, 0.0), None, "no radius, no rings");
+    }
+
+    #[test]
+    fn ring_keys_round_trip_through_their_cells() {
+        assert_eq!(RingKey::span(1), 64);
+        assert_eq!(RingKey::span(8), 8192);
+        assert_eq!(RingKey::of_cell(1, [-1, -64, -65]), RingKey { level: 1, at: [-1, -1, -2] });
+        assert_eq!(RingKey::of_cell(1, [-1, -64, -65]).origin(), [-64, -64, -128]);
+        for level in 1..=MAX_LEVEL {
+            for cell in [[0, 0, 0], [63, -1, -64], [-65, 1000, -8193], [i32::MIN + 5, 7, i32::MAX - 3]] {
+                let key = RingKey::of_cell(level, cell);
+                assert_eq!(key.level, level);
+                let s = i64::from(RingKey::span(level));
+                for (o, c) in key.origin().iter().zip(cell) {
+                    assert!(i64::from(*o) <= i64::from(c) && i64::from(c) < i64::from(*o) + s, "{cell:?} at level {level}");
+                }
+                assert_eq!(RingKey::of_cell(level, key.origin()), key);
+            }
+        }
+    }
+
+    /// The distance from the camera's cell centre to a chunk's centre.
+    fn centre_distance(key: RingKey, camera: Cell) -> f64 {
+        let s = f64::from(RingKey::span(key.level));
+        let o = key.origin();
+        (0..3)
+            .map(|a| {
+                let d = f64::from(o[a]) + s / 2.0 - (f64::from(camera[a]) + 0.5);
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt()
+    }
+
+    #[test]
+    fn plan_is_nearest_first_and_inside_the_y_range() {
+        let cam = [10, 20, -30];
+        let keys = plan(cam, chunk_of(cam), 2, 3, (0, 128), all_tiles);
+        assert!(!keys.is_empty());
+        let dists: Vec<f64> = keys.iter().map(|k| centre_distance(*k, cam)).collect();
+        assert!(dists.windows(2).all(|w| w[0] <= w[1]), "nearest first");
+        for k in &keys {
+            let (o, s) = (k.origin()[1], RingKey::span(k.level));
+            assert!(o < 128 && o + s > 0, "{k:?} is outside y 0..128");
+        }
+    }
+
+    #[test]
+    fn plan_is_capped() {
+        let keys = plan([0, 0, 0], [0, 0, 0], 16, 8, (-(1 << 20), 1 << 20), all_tiles);
+        assert_eq!(keys.len(), MAX_PLAN);
+        let dists: Vec<f64> = keys.iter().map(|k| centre_distance(*k, [0, 0, 0])).collect();
+        assert!(dists.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn plan_looks_at_4096_blocks_of_height_around_the_camera() {
+        let cam = [0, 1000, 0];
+        let keys = plan(cam, [0, 31, 0], 4, 3, (-(1 << 20), 1 << 20), all_tiles);
+        assert!(!keys.is_empty());
+        for k in &keys {
+            let (lo, hi) = (k.origin()[1], k.origin()[1] + RingKey::span(k.level));
+            assert!(lo < 1000 + 2048 && hi > 1000 - 2048, "{k:?} is outside the 4096 blocks around the camera");
+        }
+    }
+
+    #[test]
+    fn plan_skips_absent_tiles() {
+        let keys = plan([0, 0, 0], [0, 0, 0], 2, 3, (-64, 256), |k| (k == [0, 0, 0]).then_some((i32::MIN, i32::MAX)));
+        assert!(!keys.is_empty());
+        for k in &keys {
+            let (o, s) = (k.origin64(), i64::from(RingKey::span(k.level)));
+            assert!(o.iter().all(|&v| v < 1024 && v + s > 0), "{k:?} is off tile 0");
+        }
+    }
+
+    #[test]
+    fn plan_skips_ring_chunks_above_the_blocks_of_their_tiles() {
+        // Tile 0 holds blocks only at y 0..64. Ring chunks higher up, in reach of the camera and
+        // over the tile, are not planned; the same plan with every tile held does plan them.
+        let cam = [512, 16, 512];
+        let only_low = |k: TileKey| (k == [0, 0, 0]).then_some((0, 64));
+        let keys = plan(cam, chunk_of(cam), 8, 1, (-4096, 4096), only_low);
+        assert!(!keys.is_empty());
+        for k in &keys {
+            let (lo, hi) = (k.origin()[1], k.origin()[1] + RingKey::span(k.level));
+            assert!(lo < 64 && hi > 0, "{k:?} is above tile 0's blocks");
+        }
+        let everywhere = plan(cam, chunk_of(cam), 8, 1, (-4096, 4096), all_tiles);
+        assert!(everywhere.iter().any(|k| k.origin()[1] >= 256), "the test has ring chunks above to skip");
+    }
+
+    #[test]
+    fn plan_leaves_out_chunks_wholly_inside_full_detail() {
+        let (r, cam) = (64.0, [0, 0, 0]);
+        let keys = plan(cam, chunk_of(cam), 2, 3, (-512, 512), all_tiles);
+        assert!(!keys.is_empty());
+        for k in &keys {
+            if k.level == 1 {
+                // a level-1 chunk covers 2 × 2 × 2 chunks (64 blocks); one of them must be outside
+                // the sphere (squared chunk distance over r² = 4)
+                let base = k.origin().map(|v| v.div_euclid(SIDE));
+                let outside = (0..8).any(|i| {
+                    let c = [base[0] + (i & 1), base[1] + ((i >> 1) & 1), base[2] + ((i >> 2) & 1)];
+                    c.iter().map(|&v| i64::from(v).pow(2)).sum::<i64>() > 4
+                });
+                assert!(outside, "{k:?} is wholly inside full detail");
+                continue;
+            }
+            // the farthest cell centre of the chunk is at a corner of its centre range
+            let s = RingKey::span(k.level);
+            let h = f64::from(1u32 << k.level) / 2.0;
+            let far2: f64 = k
+                .origin()
+                .iter()
+                .zip(cam)
+                .map(|(&o, c)| {
+                    let p = f64::from(c) + 0.5;
+                    let lo = f64::from(o) + h;
+                    let hi = f64::from(o) + f64::from(s) - h;
+                    let d = (lo - p).abs().max((hi - p).abs());
+                    d * d
+                })
+                .sum();
+            assert!(far2.sqrt() >= r, "{k:?} is wholly inside full detail");
+        }
+    }
+
+    #[test]
+    fn plan_has_every_chunk_that_draws_a_cell() {
+        let (radius, rings, cam) = (2u16, 2u8, [5i64, 3, -7]);
+        let cam_chunk = cam.map(|v| v.div_euclid(32) as i32);
+        let keys = plan(cam.map(|v| v as i32), cam_chunk, radius, rings, (-64, 128), all_tiles);
+        let cam_chunk = cam_chunk.map(i64::from);
+        for level in 1..=rings {
+            let s = i64::from(RingKey::span(level));
+            let c = 1i64 << level;
+            for ix in -4..=4 {
+                for iy in -2..=2 {
+                    for iz in -4..=4 {
+                        let o = [ix * s, iy * s, iz * s];
+                        // only chunks that overlap the y range can be drawn
+                        if !(o[1] < 128 && o[1] + s > -64) {
+                            continue;
+                        }
+                        let mut any = false;
+                        'cells: for y in (o[1]..o[1] + s).step_by(c as usize) {
+                            for z in (o[2]..o[2] + s).step_by(c as usize) {
+                                for x in (o[0]..o[0] + s).step_by(c as usize) {
+                                    if drawn_by(level, [x, y, z], cam, cam_chunk, radius, rings) {
+                                        any = true;
+                                        break 'cells;
+                                    }
+                                }
+                            }
+                        }
+                        if any {
+                            let key = RingKey { level, at: [ix as i32, iy as i32, iz as i32] };
+                            assert!(keys.contains(&key), "{key:?} draws a cell but is not planned");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cell_in_an_outside_chunk_nearer_than_r_is_drawn() {
+        // R = 512 blocks (16 chunks). The camera is at its chunk's centre. The chunk at offset
+        // (12, 11, 0) is outside the sphere (dist² 265 > 256), yet its corner cell is 499 blocks
+        // away, nearer than R: level 1 draws it, and the chunk is planned.
+        let (radius, cam) = (16u16, [16i32, 16, 16]);
+        let cell = [384i64, 352, 16];
+        // the cell's centre is 1 block on from its corner; the camera's is 0.5 on
+        let d = ((cell[0] as f64 + 1.0 - 16.5).powi(2) + (cell[1] as f64 + 1.0 - 16.5).powi(2) + (cell[2] as f64 + 1.0 - 16.5).powi(2)).sqrt();
+        assert!(d < 512.0, "{d}");
+        let camera = cam.map(i64::from);
+        assert!(drawn_by(1, cell, camera, [0, 0, 0], radius, 2));
+        let keys = plan(cam, [0, 0, 0], radius, 2, (0, 1024), all_tiles);
+        assert!(keys.contains(&RingKey::of_cell(1, [cell[0] as i32, cell[1] as i32, cell[2] as i32])));
+    }
+
+    #[test]
+    fn a_cell_farther_than_r_inside_a_held_chunk_is_not_drawn() {
+        // R = 32 blocks (1 chunk). The chunk at offset (1, 0, 0) is held (dist² 1 is not over 1),
+        // so its cells are full detail even at 32.9 blocks: no ring draws them.
+        let cam = [16i32, 16, 16];
+        let camera = cam.map(i64::from);
+        let far_in_held = [40i64, 0, 0];
+        let d = ((far_in_held[0] as f64 + 1.0 - 16.5).powi(2) + (far_in_held[1] as f64 + 1.0 - 16.5).powi(2) + (far_in_held[2] as f64 + 1.0 - 16.5).powi(2)).sqrt();
+        assert!(d > 32.0, "{d}");
+        assert!(!drawn_by(1, far_in_held, camera, [0, 0, 0], 1, 2));
+        // the same distance in an outside chunk (offset (2, 0, 0)) is drawn
+        assert!(drawn_by(1, [64, 0, 0], camera, [0, 0, 0], 1, 2));
+    }
+
+    /// A stone slab `side` blocks square and `thick` deep, from the tile's floor, as a far tile in
+    /// a store (one tile, the chunks of its bottom layer built).
+    fn slab(side: i32, thick: i32) -> FarStore {
+        let mut w = World::new(Bounds { lo: [-2048, -64, -2048], hi: [2048, 192, 2048] }, KINDS);
+        for x in 0..side {
+            for z in 0..side {
+                for y in 0..thick {
+                    w.set([x, y, z], STONE);
+                }
+            }
+        }
+        let tile = Tile::build([0, 0, 0], |k| w.chunk(k), 0..=0, &Classes::all_solid());
+        let mut store = FarStore::default();
+        store.ingest([0, 0, 0], 9, &tile.encode(9), KINDS, BIG).unwrap();
+        store
+    }
+
+    /// A stone floor 128 blocks square and 4 deep, inside tile 0, as a far tile in a store.
+    fn floor_store() -> FarStore {
+        slab(128, 4)
+    }
+
+    #[test]
+    fn fill_draws_the_floor_beyond_full_detail() {
+        let store = floor_store();
+        // R = 32 blocks (radius 1 chunk), the camera at its chunk's centre. The level-1 chunk
+        // [0, 64)³ covers the chunks (0..2)³: (1, 0, 0) is inside the sphere (dist² 1), (1, 0, 1)
+        // is outside (dist² 2).
+        let g = fill(RingKey::of_cell(1, [0, 0, 0]), [16, 16, 16], [0, 0, 0], 1, 2, 9, &store);
+        assert_eq!(g.cells.len(), GRID_SIDE * GRID_SIDE * GRID_SIDE);
+        assert!(g.drawn > 0);
+        for (i, &v) in g.cells.iter().enumerate() {
+            let (x, z, y) = (i % GRID_SIDE, (i / GRID_SIDE) % GRID_SIDE, i / (GRID_SIDE * GRID_SIDE));
+            let border = [x, y, z].iter().any(|&v| v == 0 || v == GRID_SIDE - 1);
+            if border {
+                assert_eq!(v, 0, "border cell {x},{y},{z}");
+            }
+        }
+        // the cell at block (40, 0, 40) is in chunk (1, 0, 1), outside the sphere: stone, level 1
+        let at = |x: usize, y: usize, z: usize| g.cells[(y * GRID_SIDE + z) * GRID_SIDE + x];
+        assert_eq!(at(21, 1, 21), STONE);
+        // the cell at block (40, 0, 0) is in the held chunk (1, 0, 0): full detail, not a ring
+        assert_eq!(at(21, 1, 1), 0, "a held chunk's cell is not drawn by a ring");
+        assert_eq!(at(1, 1, 1), 0, "the cell at the camera is inside full detail");
+    }
+
+    #[test]
+    fn fill_draws_nothing_inside_full_detail() {
+        let store = floor_store();
+        let g = fill(RingKey::of_cell(1, [0, 0, 0]), [0, 0, 0], [0, 0, 0], 1, 2, 9, &store);
+        for y in 0..SIDE {
+            for z in 0..SIDE {
+                for x in 0..SIDE {
+                    // the cell's origin is 2 × its index and its centre 1 block on; the camera's is 0.5
+                    let d = ((f64::from(x) * 2.0 + 0.5).powi(2) + (f64::from(y) * 2.0 + 0.5).powi(2) + (f64::from(z) * 2.0 + 0.5).powi(2)).sqrt();
+                    if d < 32.0 {
+                        let i = ((y as usize + 1) * GRID_SIDE + z as usize + 1) * GRID_SIDE + x as usize + 1;
+                        assert_eq!(g.cells[i], 0, "cell {x},{y},{z} at {d}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_at_a_coarser_far_depth_draws_the_same_cells() {
+        // The slab is 16 blocks thick and 64 square, so every 16-block node the depth-6 read uses
+        // is whole: the coarser read gives exactly the cells the finest read does.
+        let store = slab(64, 16);
+        let key = RingKey::of_cell(1, [0, 0, 0]);
+        let fine = fill(key, [16, 16, 16], [0, 0, 0], 1, 2, 9, &store);
+        let coarse = fill(key, [16, 16, 16], [0, 0, 0], 1, 2, 6, &store);
+        assert!(fine.drawn > 0);
+        assert_eq!(coarse.drawn, fine.drawn);
+        assert!(coarse.cells == fine.cells);
+        let at = |x: usize, y: usize, z: usize| coarse.cells[(y * GRID_SIDE + z) * GRID_SIDE + x];
+        assert_eq!(at(21, 1, 21), STONE, "block (40, 0, 40)");
+        assert_eq!(at(21, 8, 21), STONE, "block (40, 14, 40), the slab's top layer");
+        assert_eq!(at(21, 9, 21), 0, "block (40, 16, 40) is above the slab");
+    }
+
+    #[test]
+    fn fill_draws_nothing_above_the_rings() {
+        let store = floor_store();
+        let g = fill(RingKey::of_cell(2, [0, 0, 0]), [0, 0, 0], [0, 0, 0], 1, 1, 9, &store);
+        assert_eq!(g.drawn, 0);
+        assert!(g.cells.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn a_location_is_drawn_by_at_most_two_adjacent_rings() {
+        // `drawn_by`, the predicate `fill` uses, on random block corners (each level reads the
+        // corner as the lowest block of its own cell). Two levels can both draw a corner only at
+        // an annulus edge, where each judges its own cell centre; they are always adjacent levels.
+        // `ring_drop` puts the finer one over the coarser where they overlap.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let cam_chunk = [0i64; 3];
+        for radius in [1u16, 2, 16] {
+            let camera = [16i64, 16, 16];
+            for _ in 0..10_000 {
+                let cell = [0; 3].map(|_| (next() % 4096) as i64 - 2048);
+                let levels: Vec<u8> = (1..=MAX_LEVEL).filter(|&l| drawn_by(l, cell, camera, cam_chunk, radius, MAX_LEVEL)).collect();
+                assert!(levels.len() <= 2, "{cell:?} from radius {radius} is drawn by levels {levels:?}");
+                if let [a, b] = levels[..] {
+                    assert_eq!(b, a + 1, "{cell:?} from radius {radius} is drawn by levels {levels:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dirty_rings_are_those_over_a_changed_tile() {
+        let keys = [RingKey::of_cell(1, [0, 0, 0]), RingKey::of_cell(1, [1024, 0, 0]), RingKey::of_cell(8, [0, 0, 0])];
+        assert_eq!(dirty_rings(&[[1, 0, 0]], &keys), vec![keys[1], keys[2]]);
+        assert_eq!(dirty_rings(&[[0, 0, 0]], &keys), vec![keys[0], keys[2]]);
+        assert_eq!(dirty_rings(&[[5, 5, 5]], &keys), vec![keys[2]], "one big chunk spans many tiles");
+        assert_eq!(dirty_rings(&[[9, 9, 9]], &keys), Vec::<RingKey>::new());
+        assert_eq!(dirty_rings(&[], &keys), Vec::<RingKey>::new());
+    }
+
+    #[test]
+    fn a_ring_chunk_far_from_every_edge_does_not_touch_one() {
+        // R = 64 (2 chunks), edges 64, 128, 256. The chunk at x 640..704 is 640 blocks out.
+        let key = RingKey { level: 1, at: [10, 0, 0] };
+        assert!(!touches_boundary(key, [0, 0, 0], [0, 0, 0], 2, 2));
+        assert!(!touches_boundary(key, [0, 0, 0], [8, 0, 8], 2, 2));
+    }
+
+    #[test]
+    fn a_ring_chunk_on_an_edge_touches_it_from_either_camera() {
+        // The chunk at x 256..320 has its nearest point 255 blocks from the camera: the edge 256.
+        let key = RingKey { level: 1, at: [4, 0, 0] };
+        assert!(touches_boundary(key, [0, 0, 0], [0, 0, 0], 2, 2));
+        // from far away the chunk is far from every edge; the new camera brings it onto one
+        assert!(touches_boundary(key, [5000, 0, 0], [0, 0, 0], 2, 2));
+    }
+}

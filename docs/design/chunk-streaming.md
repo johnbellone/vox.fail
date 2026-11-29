@@ -1,6 +1,10 @@
 # Chunks, streaming and draw distance at quarter-metre blocks (proposed)
 
-Status: proposed, 2026-11-27. Owner's request: more efficient chunking and streaming, a shorter
+Status: partly built. Built 2026-11-28: paletted chunks, streaming by view (protocol 12), the far-field
+octree (`vox_core::octree`), far tiles on the server (`bins/vox-server/src/far.rs`), the client's far
+store and mesh rings, the 64-tree (`vox_core::tree64`) and the ray-march pass (behind a setting,
+off by default: [far-bench-2026-11-28.md](far-bench-2026-11-28.md)). Still open: the rest of §7 and
+§8 and the follow-ups under `vox-cti`. Proposed 2026-11-27. Owner's request: more efficient chunking and streaming, a shorter
 draw distance, and a comparison with Minecraft and other large voxel games.
 
 This builds on [block-scale.md](block-scale.md), which moved every world to 0.25 m blocks,
@@ -283,6 +287,8 @@ server and chunk keys:
 
 ### 5. Far terrain: a sparse voxel octree
 
+Exact node, API and wire shape: [far-field-octree.md](far-field-octree.md).
+
 Beyond full detail, the world is held as a sparse voxel octree. Each level halves the detail of
 the one below, so the levels are the coarse copies the rings need (the clipmap idea).
 
@@ -329,6 +335,8 @@ the one below, so the levels are the coarse copies the rings need (the clipmap i
   That waits for zones and the generator (world-scaling.md).
 
 ### 6. Ray-marching the far field (a prototype, desktop first)
+
+Exact node layout, buffer and traversal: [tree64.md](tree64.md).
 
 The same octree, traced per pixel on the GPU instead of meshed:
 

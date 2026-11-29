@@ -67,6 +67,7 @@ async fn main() {
         let seed = seed.map(PathBuf::from).unwrap_or_else(|| game.join(format!("levels/{id}.json")));
         let mut cfg = vox_server::Config::new(data_dir.join(format!("{id}.db")), palette.clone());
         cfg.block_size = vox_core::block_size(&blocks).unwrap_or_else(|e| panic!("{e}"));
+        cfg.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
         cfg.name = id.clone();
         cfg.seed = std::fs::read_to_string(&seed).ok();
         if cfg.seed.is_none() {
@@ -87,6 +88,7 @@ async fn main() {
         let secret = std::env::var("VOX_WORLD_SECRET").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| panic!("--instances needs VOX_WORLD_SECRET (the directory's)"));
         let mut base = vox_server::Config::new(":memory:", palette.clone());
         base.block_size = vox_core::block_size(&blocks).unwrap_or_else(|e| panic!("{e}"));
+        base.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
         vox_server::flags::apply(&mut base, &args).unwrap_or_else(|e| panic!("{e}"));
         vox_server::flags::listening(&mut base, &listen, true);
         let minutes = |k: &str, d: f64| arg(k).map_or(d, |v| v.parse().ok().filter(|m: &f64| m.is_finite() && *m >= 1.0).unwrap_or_else(|| panic!("{k} takes minutes, at least 1")));
@@ -111,6 +113,7 @@ async fn main() {
             let n = |s: &str| s.parse::<i32>().ok().filter(|n| *n > 0).unwrap_or_else(|| bad_atlas(a));
             let mut base = vox_server::Config::new(data_dir.join(format!("atlas-{name}.db")), palette.clone());
             base.block_size = vox_core::block_size(&blocks).unwrap_or_else(|e| panic!("{e}"));
+            base.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
             vox_server::flags::apply(&mut base, &args).unwrap_or_else(|e| panic!("{e}"));
             vox_server::flags::listening(&mut base, &listen, true);
             let snapshots = base.snapshots.is_some();

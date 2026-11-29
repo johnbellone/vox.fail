@@ -23,9 +23,12 @@ mod camera;
 mod chunks;
 mod commands;
 mod controls;
+mod far;
+mod far_rings;
 mod hud;
 mod link;
 mod receive;
+mod rings;
 #[cfg(target_arch = "wasm32")]
 mod web_link;
 
@@ -34,9 +37,12 @@ pub use camera::*;
 pub use chunks::*;
 pub use commands::*;
 pub use controls::*;
+pub use far::FarStore;
+pub use far_rings::{FarDraw, FarRing, FarStats, far_rings, hide_far_chunks};
 pub use hud::*;
 pub use link::*;
 pub use receive::*;
+pub use rings::{GRID_SIDE, RingGrid, RingKey, dirty_rings, fill, level_at, plan};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 // the browser's link keeps its own channels (the desktop's are vox-link's)
@@ -378,6 +384,11 @@ pub struct WorldClient {
     last_view: Option<ChunkKey>,
     /// the radius this world granted (from its welcome): chunks are dropped where it forgets them
     pub granted_radius: Option<u16>,
+    /// the far field's tiles (the coarser rings), kept until the memory budget is full
+    pub far: FarStore,
+    /// coarser rings to ask for, and kilobits a second of them (0 when the far field is off)
+    pub far_rings: u8,
+    pub far_budget_kbps: u32,
     /// what each doorway here shows about where it leads, as the world last said (by name)
     pub door_states: HashMap<String, vox_core::travel::DoorState>,
     /// the doorway asked to go through, while its answer is awaited
@@ -511,6 +522,9 @@ impl Default for WorldClient {
             stream_radius: stream_radius(crate::detail::Detail::default().view_m),
             last_view: None,
             granted_radius: None,
+            far: FarStore::default(),
+            far_rings: 0,
+            far_budget_kbps: 0,
             asked_door: None,
             yaw: 0.0,
             cam_yaw: 0.0,
@@ -648,6 +662,11 @@ impl WorldClient {
     /// This app's palette id for a server block id.
     fn local(&self, id: u16) -> u16 {
         if id == 0 { 0 } else { self.remap.get(id as usize).copied().unwrap_or(1) }
+    }
+
+    /// This app's palette id for a server block id (public for the far field's colour table).
+    pub fn local_id(&self, id: u16) -> u16 {
+        self.local(id)
     }
 
     /// The world's settings, once, when they've just arrived.
@@ -817,7 +836,7 @@ impl WorldClient {
         let at = self.arrival.as_ref().map_or(self.body.pos, |a| a.pos);
         let asked = if self.watch { WATCH_RADIUS } else { self.stream_radius };
         let radius = self.granted_radius.map_or(asked, |g| asked.min(g.max(1)));
-        vox_core::wire::View { centre: ChunkKey::of(at.map(|v| v.floor() as i32)), radius, rings: 0, budget_kbps: 0 }
+        vox_core::wire::View { centre: ChunkKey::of(at.map(|v| v.floor() as i32)), radius, rings: self.far_rings, budget_kbps: self.far_budget_kbps }
     }
 
     /// A new connection: the next view goes out before the hello, and the world there says what

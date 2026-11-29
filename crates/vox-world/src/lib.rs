@@ -28,6 +28,8 @@ pub mod detail;
 pub mod editor;
 pub mod emote;
 pub mod entities;
+pub mod far_march;
+pub mod far_tree;
 pub mod files;
 pub mod fluid;
 pub mod hud;

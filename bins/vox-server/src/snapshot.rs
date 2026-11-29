@@ -221,6 +221,8 @@ impl WorldState {
         let mut touched: HashSet<ChunkKey> = self.world.keys().into_iter().collect();
         touched.extend(world.keys());
         self.world = world;
+        // the far tiles were built from the old blocks: they are built again from the new ones
+        self.far.clear();
         for k in &touched {
             self.dirty.insert(*k);
             self.snap_changed.insert(zone_of(*k));

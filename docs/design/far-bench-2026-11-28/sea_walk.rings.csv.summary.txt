@@ -1,0 +1,11 @@
+label: sea_walk/rings
+frames: 500
+frame_ms: median 24.372 p95 51.543 max 1843.730
+gpu_main_opaque_ms: median 2.117 p95 3.058 max 3.753
+gpu_far_march_ms: median n/a p95 n/a max n/a
+gpu_main_transparent_ms: median 2.009 p95 3.295 max 3.744
+far_ms: median 8.238 p95 11.094 max 13.342
+frames over 16.7 ms: 411
+frames over 33.3 ms: 51
+far build_ms max: 0.000
+rss_kb max: 950544

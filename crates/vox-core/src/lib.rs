@@ -11,6 +11,7 @@
 //! - [`terrain`]: generated ground for an atlas (a big map of tiles), the same on every machine.
 //! - [`relief`]: the shallow dips in natural ground, from a seed, the same on every machine.
 //! - [`portal`]: doorways to other places: where they are and where going through takes you.
+//! - [`tree64`]: the far field's 4 × 4 × 4 tree for the GPU, built from the octree near the camera.
 //! - [`entity`]: the things placed in a world beside its blocks (doorways, spawns, settings).
 //! - [`rescale`]: converting a world saved at half-metre blocks to quarter-metre ones.
 //! - [`predict`]: a player's view of the world: confirmed blocks plus their own edits that
@@ -29,6 +30,7 @@ pub mod entity;
 pub mod level;
 pub mod moves;
 pub mod neighbour;
+pub mod octree;
 pub mod portal;
 pub mod predict;
 pub mod terrain;
@@ -36,6 +38,7 @@ pub mod travel;
 pub mod ray;
 pub mod relief;
 pub mod rescale;
+pub mod tree64;
 pub mod weather;
 pub mod wire;
 pub mod world;
