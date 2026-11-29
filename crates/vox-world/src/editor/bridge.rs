@@ -134,12 +134,16 @@ pub enum Event {
     /// a click on a doorway ghost the rules allow: where the doorway would be (its sill's middle),
     /// which way it faces and its size. The page makes the doorway (a Create) from its form.
     Spot { at: [f32; 3], axis: Axis, size: [f32; 2] },
-    /// who else is in the world
+    /// who else is in the world: the other players' names, sorted, at most 64 of them and 32
+    /// characters each, with no control characters (yourself are not listed; the page counts these)
     Here { players: Vec<String> },
     /// the preview of a node the editor is showing: how many blocks its recipe builds, null when
     /// it does not build (no valid recipe), and whether it is over the build cap (no ghost, and
     /// a Build is refused)
     NodePreview { node: u32, blocks: Option<u32>, too_big: bool },
+    /// the link to the world is up (the world has said Ready) or down (it dropped, or is
+    /// reconnecting). Sent when it changes, and once after the editor starts.
+    Link { up: bool },
 }
 
 /// Parses a command from the page. Refuses it over [`MAX_COMMAND_BYTES`] before reading it,
@@ -270,6 +274,7 @@ mod tests {
             Event::Here { players: vec!["Sam".into()] },
             Event::NodePreview { node: 4, blocks: Some(482), too_big: false },
             Event::NodePreview { node: 4, blocks: None, too_big: true },
+            Event::Link { up: false },
         ]
     }
 

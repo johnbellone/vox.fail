@@ -1714,11 +1714,13 @@ impl WorldState {
     /// and asks it. Without a directory, or when the question can't be queued, the edit is
     /// refused as unavailable.
     ///
-    /// A `Make` carries an idempotency key built from the world, the account, the connection
-    /// and the edit's id, so a retry of the same edit on the same connection is answered by the
-    /// directory without a second charge. A client that retries after `Unavailable` with a new
-    /// edit id (or after reconnecting) makes a new request, which the directory may charge
-    /// again. The editor reuses the id for a retry; any other client must do the same.
+    /// A `Make` carries an idempotency key built from the world, the account and the edit's id
+    /// (not the connection). The directory keeps the answer to a key for a day and gives it again
+    /// for a repeat, so a retry of the same edit is charged once, on whatever connection it comes.
+    /// So the id must name one purchase: a new purchase under an old id is answered with the old
+    /// portal. The editor keeps its ids unique across reconnects and page reloads (`editor`). A
+    /// client that retries with a new edit id makes a new request, which the directory may charge
+    /// again.
     fn hold_for_directory(&mut self, conn: u64, pending: Pending, account: u64, call: PortalCall, mut body: serde_json::Value) {
         let Some(tx) = self.players.get(&conn).map(|p| p.tx.clone()) else { return };
         let id = pending.id;
@@ -1727,7 +1729,7 @@ impl WorldState {
         }
         if call == PortalCall::Make {
             // one request id per edit: a repeat of the same request is answered, not charged again
-            body["idem"] = serde_json::json!(idem_key(&self.cfg.name, account, conn, id));
+            body["idem"] = serde_json::json!(idem_key(&self.cfg.name, account, id));
         }
         let asked = self.portals.as_ref().is_some_and(|asks| {
             asks.try_send(PortalAsk { conn: Some(conn), account, call, body }).is_ok()
@@ -1798,7 +1800,15 @@ impl WorldState {
                 };
                 // a rules fetch that came first has already placed this portal (its key is in
                 // the list the directory keeps): it is placed, so nothing more is answered
-                if self.entities.map.values().any(|(_, c)| matches!(c, Component::Portal(p) if p.key == Some(key))) {
+                // (a retry after a reconnect gets the same key: the portal is not placed again,
+                // but the sender is told the edit is done, or its page would wait for ever)
+                let existing = self.entities.map.iter().find_map(|(e, (seq, c))| {
+                    matches!(c, Component::Portal(p) if p.key == Some(key)).then_some((*e, *seq))
+                });
+                if let Some((entity, seq)) = existing {
+                    if !Self::send_to(&tx, &ToClient::EntityDone { id, entity, seq }) {
+                        self.leave(conn);
+                    }
                     return;
                 }
                 // judged as the builder proposed it (with no key, as a new portal must be), now
@@ -2717,15 +2727,35 @@ fn portal_refusal(call: PortalCall, status: u16) -> EntityWhy {
 }
 
 /// The directory's request id for a portal this world asks it to make: 32 hex characters
-/// from the world's name, the account, the connection and the edit id. Hashed because the
-/// directory accepts at most 64 characters of `[A-Za-z0-9._:-]` and a world's name can be long
-/// or hold other characters; two 64-bit FNV-1a hashes with different offsets make a collision
-/// between two requests practically impossible (and the directory also checks the world and
-/// account of a repeat).
-fn idem_key(world: &str, account: u64, conn: u64, id: u32) -> String {
-    let text = format!("{world}\u{0}{account}\u{0}{conn}\u{0}{id}");
+/// from the world's name, the account and the edit id. Hashed because the directory accepts at
+/// most 64 characters of `[A-Za-z0-9._:-]` and a world's name can be long or hold other
+/// characters; two 64-bit FNV-1a hashes with different offsets make a collision between two
+/// requests practically impossible (and the directory also checks the world and account of a
+/// repeat). The connection is not in it: a retry after a reconnect must be the same request.
+fn idem_key(world: &str, account: u64, id: u32) -> String {
+    let text = format!("{world}\u{0}{account}\u{0}{id}");
     let fnv = |offset: u64| text.bytes().fold(offset, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
     format!("{:016x}{:016x}", fnv(0xcbf2_9ce4_8422_2325), fnv(0x6c62_272e_07bb_0142))
+}
+
+#[cfg(test)]
+mod idem_tests {
+    use super::idem_key;
+
+    #[test]
+    fn idem_key_is_stable_for_one_purchase() {
+        // the same world, account and id give the same request id, whichever connection sends it
+        assert_eq!(idem_key("yard", 8, 3), idem_key("yard", 8, 3));
+        assert_eq!(idem_key("yard", 8, 3).len(), 32);
+    }
+
+    #[test]
+    fn idem_key_differs_by_id_account_and_world() {
+        let base = idem_key("yard", 8, 3);
+        assert_ne!(base, idem_key("yard", 8, 4));
+        assert_ne!(base, idem_key("yard", 9, 3));
+        assert_ne!(base, idem_key("void", 8, 3));
+    }
 }
 
 pub(super) fn within_reach(at: Option<[f32; 3]>, cell: [i32; 3]) -> bool {

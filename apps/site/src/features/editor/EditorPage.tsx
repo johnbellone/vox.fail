@@ -28,6 +28,9 @@ import {
   dropEdit,
   type Edits,
   kindOf,
+  nobody,
+  type Presence,
+  presenceOf,
   type PanelKind,
   propBytes,
   propNameOf,
@@ -61,7 +64,8 @@ export function EditorPage() {
   const [tool, setTool] = useState<Tool>("select");
   const [entities, setEntities] = useState<Entities>(cleared);
   const [selected, setSelected] = useState<number | null>(null);
-  const [here, setHere] = useState(0);
+  // who else is here, and whether the link to the world is up (see state.ts)
+  const [presence, setPresence] = useState<Presence>(nobody);
   /** what the client says the selected node would build */
   const [nodePreview, setNodePreview] = useState<NodePreview>();
   // the world's block names (from `ready`) and the one the page has chosen to paint with
@@ -163,7 +167,8 @@ export function EditorPage() {
           setSpot(undefined);
           break;
         case "here":
-          setHere(e.players.length);
+        case "link":
+          setPresence((prev) => presenceOf(prev, e));
           break;
         case "node_preview":
           setNodePreview({ node: e.node, blocks: e.blocks, tooBig: e.too_big });
@@ -353,7 +358,8 @@ export function EditorPage() {
         mode={canAdvanced ? mode : "basic"}
         onMode={changeMode}
         canAdvanced={canAdvanced}
-        here={here}
+        players={presence.players}
+        up={presence.up}
         onUndo={() => send({ type: "undo" })}
         onRedo={() => send({ type: "redo" })}
       />

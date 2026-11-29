@@ -1168,6 +1168,12 @@ impl WorldClient {
         v
     }
 
+    /// A test's other player, by number and name (no entity, no poses).
+    #[cfg(test)]
+    pub(crate) fn add_other_for_test(&mut self, player: u32, name: &str) {
+        self.others.insert(player, Other { name: name.into(), entity: None, stream: Stream::default(), places: VecDeque::new() });
+    }
+
     pub fn players(&self) -> Vec<String> {
         let mut v: Vec<String> = self.others.values().map(|o| o.name.clone()).collect();
         v.sort();

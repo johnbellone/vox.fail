@@ -194,11 +194,19 @@ struct Stand {
     slow_rules: Mutex<Option<Duration>>,
     /// how many refunds are answered with an error first
     refund_fails: Mutex<usize>,
+    /// the answer to each charged request, by its request id (`idem`): a repeat is answered with
+    /// it and charged nothing, as the directory answers a repeat from its record
+    answers: Mutex<HashMap<String, Value>>,
 }
 
 impl Stand {
     fn calls_to(&self, path: &str) -> Vec<Value> {
         self.calls.lock().unwrap().iter().filter(|(p, _)| p == path).map(|(_, b)| b.clone()).collect()
+    }
+
+    /// How many requests were charged (a repeat of one is not).
+    fn charges(&self) -> usize {
+        self.answers.lock().unwrap().len()
     }
 
     fn set_rules(&self, plots: Vec<Value>, portals: Vec<Value>) {
@@ -252,6 +260,11 @@ async fn directory(st: Arc<Stand>) -> String {
                             Some(6) => (StatusCode::PAYMENT_REQUIRED, Json(json!({ "error": "that takes 40 authority and you have 0" }))).into_response(),
                             Some(9) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                             account => {
+                                // a repeat of a charged request is answered as the first was
+                                let idem = body["idem"].as_str().map(String::from);
+                                if let Some(done) = idem.as_ref().and_then(|i| st.answers.lock().unwrap().get(i).cloned()) {
+                                    return Json(done).into_response();
+                                }
                                 // the first charge is key 100 (this call is already recorded, so count from 99)
                                 let key = 99 + st.calls_to("portal").len() as i64;
                                 if *st.on_make.lock().unwrap() {
@@ -265,7 +278,11 @@ async fn directory(st: Arc<Stand>) -> String {
                                 if account == Some(10) {
                                     tokio::time::sleep(Duration::from_millis(1500)).await;
                                 }
-                                Json(json!({ "key": key, "at": body["at"], "name": format!("yard ({key})") })).into_response()
+                                let answer = json!({ "key": key, "at": body["at"], "name": format!("yard ({key})") });
+                                if let Some(i) = idem {
+                                    st.answers.lock().unwrap().insert(i, answer.clone());
+                                }
+                                Json(answer).into_response()
                             }
                         }
                     }
@@ -396,6 +413,48 @@ async fn editor_portal_builder_is_charged_once_and_everyone_sees_it() {
         "the request id is 32 hex characters"
     );
     assert!(st.calls_to("portal/refund").is_empty(), "a placed portal is not refunded");
+}
+
+/// A builder's edit answered after the client has gone: the charge and the portal stand (the world
+/// placed it), but the client never read the answer. It reconnects and sends the same edit with the
+/// same id, as the page does. That is one charge, one portal, and the retry is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_portal_a_retry_after_a_reconnect_is_charged_once() {
+    let st = Arc::new(Stand::default());
+    st.set_rules(vec![plot(&[8])], vec![]);
+    // the directory's list has the charged row, as it does there (else the world drops the portal)
+    *st.on_make.lock().unwrap() = true;
+    let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
+    let mut watcher = join(&url, "Di", 7).await;
+    let put = ToServer::Put { id: 1, entity: None, expect: None, component: portal("door", [3.5, 0.0, 2.5], Dest::World { world: "yard".into() }, None) };
+
+    // the first connection: the portal is placed, then the client drops before reading the answer
+    let mut first = join(&url, "Cy", 8).await;
+    send(&mut first.ws, &pose([2.5, 0.0, 2.5])).await;
+    send(&mut first.ws, &put).await;
+    let placed = next_entities(&mut watcher.ws).await;
+    assert!(keyed(&placed, 100).is_some(), "the portal is placed");
+    drop(first);
+
+    // the player reconnects and sends the same edit with the same id
+    let mut again = join(&url, "Cy", 8).await;
+    let seen = again.entities.iter().filter(|c| matches!(&c.component, Some(Component::Portal(p)) if p.key == Some(100))).count();
+    assert_eq!(seen, 1, "the portal is in the world once");
+    send(&mut again.ws, &pose([2.5, 0.0, 2.5])).await;
+    send(&mut again.ws, &put).await;
+    let done = until(&mut again.ws, |m| match m {
+        ToClient::EntityDone { id, .. } => Some(id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(done, 1, "the retry is answered");
+
+    let asks = st.calls_to("portal");
+    assert_eq!(asks.len(), 2, "both requests reached the directory");
+    assert_eq!(asks[0]["idem"], asks[1]["idem"], "the same request id on both connections");
+    assert_eq!(st.charges(), 1, "the retry is answered from the directory's record, not charged again");
+    let more = quiet_for(&mut watcher.ws, Duration::from_millis(300)).await;
+    assert!(more.iter().all(|c| !matches!(c.component, Some(Component::Portal(_)))), "no second portal is placed");
 }
 
 #[tokio::test(flavor = "multi_thread")]

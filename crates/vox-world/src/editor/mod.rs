@@ -84,7 +84,10 @@ pub struct EditorState {
     pub selected: Option<u32>,
     /// an entity the camera should fly to; taken by the edit camera
     pub fly_to: Option<u32>,
-    /// the id of the next Put or Remove sent (0 is never used: it stands for "no command")
+    /// the id of the next Put or Remove sent. It starts at a random session base (see
+    /// [`session_base`]) and only counts up, across reconnects: the directory keys a portal
+    /// request by it, so a number is never given to a second purchase. 0 is never used (it
+    /// stands for "no command")
     pub next_id: u32,
     /// the author's own changes as undo steps, and the undo or redo on its way
     history: undo::History,
@@ -99,6 +102,11 @@ pub struct EditorState {
     snapshot_due: bool,
     /// edits sent with a `ref`, oldest first
     tracked: VecDeque<Tracked>,
+    /// the others in the world as the page was last told (None: not told since the last world)
+    present_sent: Option<Vec<String>>,
+    /// whether the page was last told the link is up (None: not told yet). Kept across worlds:
+    /// the link outlives a Welcome.
+    link_sent: Option<bool>,
     /// this frame's click captured the mouse (set by `client::controls`, which runs first):
     /// that click is not a pick. Cleared at the start of each frame's controls.
     pub pointer_claimed: bool,
@@ -116,6 +124,8 @@ impl EditorState {
         self.preview.clear();
         self.live = false;
         self.snapshot_due = false;
+        // the last world's players are gone; the page hears the new world's list (even when empty)
+        self.present_sent = None;
         // a block chosen in one world is not carried into another
         self.block = None;
         // a prop chosen in one world's catalogue is not carried into another
@@ -205,10 +215,10 @@ impl Plugin for EditorPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EditorInbox>()
             .init_resource::<EditorOutbox>()
-            .init_resource::<EditorState>()
+            .insert_resource(EditorState { next_id: session_base(), ..Default::default() })
             .init_resource::<camera::EditFly>()
             .init_resource::<gizmo::GizmoDrag>()
-            .add_systems(Update, (apply_commands, send_changes).chain().in_set(EditorSystems).after(receive))
+            .add_systems(Update, (apply_commands, send_changes, send_presence).chain().in_set(EditorSystems).after(receive))
             .add_systems(Update, camera::fly_to.after(EditorSystems).before(crate::client::controls))
             // after the controls, so the click that captures the mouse is known (pointer_claimed)
             // gizmos before the pick, so a press on a handle claims the click and is not a pick
@@ -219,10 +229,51 @@ impl Plugin for EditorPlugin {
     }
 }
 
+/// The first edit number of a page's session: a random 32-bit number rather than 1, so a page
+/// reloaded after a purchase does not number its edits as the last page did. The directory keys a
+/// portal request by the world, the account and this number, and answers a repeat with the first
+/// answer, so a new purchase under a used number would be given that old portal. Without random
+/// numbers the session starts at 1, as before.
+fn session_base() -> u32 {
+    let mut b = [0u8; 4];
+    match getrandom::fill(&mut b) {
+        Ok(()) => u32::from_le_bytes(b).max(1),
+        Err(e) => {
+            crate::note!("edit numbers start at 1: no random numbers ({e})");
+            1
+        }
+    }
+}
+
 /// The name as the page may hear it back in a refusal: no control characters, and at most 32
 /// characters, so a long or hostile name cannot fill the page's message.
 fn shown(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(32).collect()
+}
+
+/// Most names the page is told of in `Here`. A world holds a few dozen players (the audit's
+/// estimate); the cap keeps a hostile world from filling the page's message.
+const MAX_PRESENT: usize = 64;
+
+/// The others in the world as the page hears them: each name without control characters and at
+/// most 32 characters, empty names left out, sorted, and at most [`MAX_PRESENT`] of them (the
+/// first in order). Names come from the network, so none is trusted.
+pub(crate) fn present_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut v: Vec<String> = names.into_iter().map(shown).filter(|s| !s.is_empty()).collect();
+    v.sort();
+    v.truncate(MAX_PRESENT);
+    v
+}
+
+/// Who else is in `w`, as the page hears it (see [`present_names`]). Yourself are not listed.
+pub fn present(w: &WorldClient) -> Vec<String> {
+    present_names(w.others_named().iter().map(|(_, name)| name.as_str()))
+}
+
+/// The link's state to tell the page, when it is not what the page was last told (`told`, None
+/// when it has not been told). Nothing to say when it is the same.
+pub(crate) fn link_news(told: Option<bool>, up: bool) -> Option<bool> {
+    (told != Some(up)).then_some(up)
 }
 
 /// The server message a command makes, if it changes an entity: `Create`, `Set` or `Remove`,
@@ -440,6 +491,21 @@ fn undoable(command: &Command, before: &Option<Component>) -> bool {
     }
 }
 
+/// Tells the page who else is in the world and whether the link is up, each when it changed
+/// since the page was last told. The link is up once the world has said Ready (`linked`), and
+/// down when it drops or is reconnecting.
+fn send_presence(w: Res<WorldClient>, mut state: ResMut<EditorState>, mut outbox: ResMut<EditorOutbox>) {
+    let names = present(&w);
+    if state.present_sent.as_ref() != Some(&names) {
+        state.present_sent = Some(names.clone());
+        outbox.0.push(Event::Here { players: names });
+    }
+    if let Some(up) = link_news(state.link_sent, w.linked()) {
+        state.link_sent = Some(up);
+        outbox.0.push(Event::Link { up });
+    }
+}
+
 /// Sends the page the entities that changed since it last heard of them. Nothing goes before
 /// the world's Ready (every entity arrives before it), so the first report after it is the
 /// whole list, and it always goes, even when the world has no entities.
@@ -612,6 +678,16 @@ mod tests {
     }
 
     #[test]
+    fn editor_numbers_keep_counting_after_a_reset() {
+        // a new world (a Welcome, so a reconnect) keeps the count: an edit sent before it and its
+        // retry after it must not share a number with an edit sent after it
+        let mut st = EditorState { next_id: 40, ..Default::default() };
+        st.reset();
+        assert_eq!(st.fresh_id(), 40);
+        assert_eq!(st.fresh_id(), 41);
+    }
+
+    #[test]
     fn editor_reset_clears_the_selection_and_fly_to() {
         let mut st = EditorState { selected: Some(4), fly_to: Some(4), ..Default::default() };
         st.reset();
@@ -649,6 +725,50 @@ mod tests {
         // the cap counts characters after the controls are gone
         assert_eq!(shown(&format!("\u{1b}{}", "y".repeat(33))).chars().count(), 32);
         assert_eq!(shown("plain"), "plain");
+    }
+
+    #[test]
+    fn present_names_are_sorted_clean_and_capped() {
+        // sorted after cleaning; controls out, 32 characters each, empty ones left out
+        assert_eq!(present_names(["Sam", "Ann", "\u{7}", ""]), vec!["Ann".to_string(), "Sam".to_string()]);
+        let long = format!("{}\u{1b}", "z".repeat(40));
+        assert_eq!(present_names([long.as_str()]), vec!["z".repeat(32)]);
+        // at most 64 names: the first in order are kept, and the list is never longer
+        let many: Vec<String> = (0..100).map(|i| format!("p{i:03}")).collect();
+        let got = present_names(many.iter().map(String::as_str));
+        assert_eq!(got.len(), 64);
+        assert_eq!(got.first().map(String::as_str), Some("p000"));
+        assert_eq!(got.last().map(String::as_str), Some("p063"));
+        assert!(present_names(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn present_lists_the_others_of_the_client() {
+        let mut w = WorldClient::new(None, "me".into());
+        assert!(present(&w).is_empty());
+        w.add_other_for_test(7, "Sam");
+        w.add_other_for_test(3, "Ann\u{0}");
+        assert_eq!(present(&w), vec!["Ann".to_string(), "Sam".to_string()]);
+    }
+
+    #[test]
+    fn link_is_told_only_when_it_changes() {
+        // before anything is told, the first state is told, up or down
+        assert_eq!(link_news(None, true), Some(true));
+        assert_eq!(link_news(None, false), Some(false));
+        // then only a change is told
+        assert_eq!(link_news(Some(true), true), None);
+        assert_eq!(link_news(Some(true), false), Some(false));
+        assert_eq!(link_news(Some(false), false), None);
+        assert_eq!(link_news(Some(false), true), Some(true));
+    }
+
+    #[test]
+    fn reset_makes_the_next_players_list_go_to_the_page_and_keeps_the_link() {
+        let mut st = EditorState { present_sent: Some(vec!["Sam".into()]), link_sent: Some(true), ..Default::default() };
+        st.reset();
+        assert_eq!(st.present_sent, None);
+        assert_eq!(st.link_sent, Some(true));
     }
 
     #[test]

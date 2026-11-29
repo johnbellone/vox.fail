@@ -40,6 +40,52 @@ export function cleared(): Entities {
   return { rows: new Map(), gone: new Map() };
 }
 
+/** Most player names the page keeps (the client sends at most this many; the page checks again). */
+export const MAX_PLAYERS = 64;
+/** Most characters of a player's name the page shows (the client cuts names the same way). */
+export const MAX_NAME = 32;
+
+/** Who else is in the world, and whether the link to it is up. `up` is null until the client has
+ *  said (the header shows "connecting" until then). */
+export interface Presence {
+  players: string[];
+  up: boolean | null;
+}
+
+/** Nobody known yet, and the link not yet reported. */
+export function nobody(): Presence {
+  return { players: [], up: null };
+}
+
+/** A name as the page shows it: control characters out, at most 32 characters (by code point),
+ *  or "" when nothing is left. Names come from other players, so none is trusted. */
+export function shownName(name: string): string {
+  return [...name.replace(/\p{Cc}/gu, "")].slice(0, MAX_NAME).join("");
+}
+
+/** The others' names as the header lists them: each shown as `shownName` shows it, the empty ones
+ *  left out, sorted, and at most 64 of them. */
+export function playerNames(names: readonly string[]): string[] {
+  return names
+    .map(shownName)
+    .filter((n) => n !== "")
+    .sort()
+    .slice(0, MAX_PLAYERS);
+}
+
+/** The presence after an event: the list on `here`, the link on `link`. Any other event leaves
+ *  it as it was (the same object). */
+export function presenceOf(p: Presence, e: Event): Presence {
+  switch (e.type) {
+    case "here":
+      return { ...p, players: playerNames(e.players) };
+    case "link":
+      return { ...p, up: e.up };
+    default:
+      return p;
+  }
+}
+
 /** Applies a batch of changes. A change older than the row it would replace, or older than the
  *  removal of its entity, is dropped. */
 export function applyChanges(entities: Entities, changes: Change[]): Entities {

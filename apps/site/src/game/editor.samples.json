@@ -322,6 +322,10 @@
       "node": 4,
       "too_big": true,
       "type": "node_preview"
+    },
+    {
+      "type": "link",
+      "up": false
     }
   ]
 }

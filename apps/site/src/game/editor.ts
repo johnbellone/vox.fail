@@ -167,6 +167,8 @@ export type Event =
   | { type: "spot"; at: Vec3; axis: Axis; size: [number, number] }
   | { type: "prop_spot"; prop: string; at: [number, number, number]; yaw: number }
   | { type: "here"; players: string[] }
+  /** the link to the world is up (the world said Ready) or down (it dropped or is reconnecting) */
+  | { type: "link"; up: boolean }
   /** the selected node's preview: blocks its recipe builds (null: it does not build), and over the cap */
   | { type: "node_preview"; node: number; blocks: number | null; too_big: boolean };
 
@@ -545,6 +547,8 @@ export function readEvent(v: unknown): Event | null {
         : null;
     case "here":
       return has(v, ["players"]) && isStrs(v.players) ? { type: "here", players: v.players } : null;
+    case "link":
+      return has(v, ["up"]) && typeof v.up === "boolean" ? { type: "link", up: v.up } : null;
     case "node_preview":
       return has(v, ["node", "blocks", "too_big"]) && isU32(v.node) && isOpt(v.blocks, isU32) && typeof v.too_big === "boolean"
         ? { type: "node_preview", node: v.node, blocks: v.blocks, too_big: v.too_big }

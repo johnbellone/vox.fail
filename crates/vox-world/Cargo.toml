@@ -16,6 +16,8 @@ postcard.workspace = true
 png.workspace = true
 vox-voice.workspace = true
 avatar-voice.workspace = true
+# the editor's random session base for edit numbers (see editor::session_base)
+getrandom.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 vox-link.workspace = true
@@ -25,6 +27,8 @@ cpal = "0.17"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true
 js-sys.workspace = true
+# the browser's random numbers; tools/dev/build_web.sh sets getrandom_backend="wasm_js" for them
+getrandom = { workspace = true, features = ["wasm_js"] }
 web-sys = { workspace = true, features = ["WebSocket", "BinaryType", "MessageEvent", "CloseEvent", "Window", "Storage", "Location"] }
 
 [dev-dependencies]
