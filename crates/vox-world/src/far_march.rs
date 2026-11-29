@@ -1,10 +1,11 @@
 //! The far-march pass: draws the far field by walking its 64-tree in the fragment shader
 //! (`assets/shaders/far_march.wgsl`; the contract is `docs/design/far-march-pass.md`).
 //!
-//! The pass runs after the opaque meshes and before the transparent ones. It loads the depth
-//! they wrote and tests with reverse-Z `Greater`, so the plane shows wherever no mesh is
-//! nearer. Only cameras that carry [`FarMarch`] get it, and [`FarMarchPlugin`] adds that marker
-//! only when [`should_march`] says so. The main world fills [`FarMarchParams`] each frame, and
+//! The pass runs after the opaque meshes and before the transparent ones. It reads the depth
+//! they wrote (and writes none), so each sample of a pixel takes the plane only where no mesh is
+//! nearer; a pixel that every mesh covers is dropped before the march walks. Only multisampled
+//! cameras that carry [`FarMarch`] get it, and [`FarMarchPlugin`] adds that marker only when
+//! [`should_march`] says so. The main world fills [`FarMarchParams`] each frame, and
 //! the tree ([`FarTreeData`], `far_tree.rs`) is uploaded here when its generation changes. While
 //! the march draws the far field, the mesh rings are switched off ([`FarDraw`]).
 
@@ -20,7 +21,7 @@ use bevy::{
     ecs::{
         component::Component,
         entity::Entity,
-        query::{Has, With},
+        query::{Has, Or, With},
         resource::Resource,
         schedule::IntoScheduleConfigs,
         system::{Commands, Query, Res, ResMut},
@@ -35,7 +36,9 @@ use bevy::{
         extract_component::{ExtractComponent, ExtractComponentPlugin},
         extract_resource::ExtractResourcePlugin,
         render_resource::{
-            binding_types::{storage_buffer_read_only_sized, uniform_buffer},
+            binding_types::{
+                storage_buffer_read_only_sized, texture_depth_2d_multisampled, uniform_buffer,
+            },
             *,
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
@@ -50,8 +53,7 @@ use bevy::{
     utils::default,
 };
 
-use crate::KeyLight;
-use crate::WorldCamera;
+use crate::{FillLight, KeyLight, RimLight, WorldCamera};
 use crate::client::{FarDraw, WorldClient};
 use crate::detail::Detail;
 use crate::far_tree::{FarTreeData, FarTreePlugin};
@@ -91,7 +93,8 @@ pub struct FarMarchParams {
     pub sun: Vec4,
     /// rgb: the key light's colour times its illuminance
     pub sun_colour: Vec4,
-    /// rgb: ambient light, colour times brightness
+    /// rgb: ambient light, colour times brightness: the average of `ambient_sky` and
+    /// `ambient_ground` (the shader reads the two halves)
     pub ambient: Vec4,
     /// `DistanceFog.color` (linear rgba)
     pub fog_colour: Vec4,
@@ -104,6 +107,18 @@ pub struct FarMarchParams {
     pub fog_ext: Vec4,
     /// atmospheric inscattering (rgb)
     pub fog_ins: Vec4,
+    /// xyz: towards the second fog light (unit), the first fill light; w unused
+    pub fog_light2_dir: Vec4,
+    /// rgb: the second fog light's colour times its illuminance (as `sun_colour`)
+    pub fog_light2_colour: Vec4,
+    /// xyz: towards the third fog light (unit), the rim light; w unused
+    pub fog_light3_dir: Vec4,
+    /// rgb: the third fog light's colour times its illuminance
+    pub fog_light3_colour: Vec4,
+    /// rgb: the sky half of the hemisphere ambient (normals pointing up), see [`far_hemisphere`]
+    pub ambient_sky: Vec4,
+    /// rgb: the ground half of the hemisphere ambient (normals pointing down)
+    pub ambient_ground: Vec4,
 }
 
 /// Whether a camera draws the far march: the detail asks for the march and the far field, and the
@@ -136,6 +151,17 @@ pub fn footprint(fov_y: f32, height_px: f32, px: f32) -> f32 {
     px * 2.0 * (fov_y * 0.5).tan() / height_px
 }
 
+/// The distance (metres along the ray) of a mesh whose reverse-Z depth is `depth`, the twin of
+/// `mesh_distance` in `far_march.wgsl`. The view depth of a point is `near / depth` (infinite
+/// reverse-Z), and a ray at `cos_to_fwd` to the camera's forward reaches view depth z at t = z /
+/// cos. A cleared sample (depth 0) holds no mesh: `f32::MAX`, as the shader's `F32_MAX`.
+pub fn mesh_distance(depth: f32, near: f32, cos_to_fwd: f32) -> f32 {
+    if !(depth > 0.0 && cos_to_fwd > 0.0 && near > 0.0) {
+        return f32::MAX;
+    }
+    (near / (depth * cos_to_fwd)).min(f32::MAX)
+}
+
 /// The fog as the shader reads it: `(fog_params, fog_ext, fog_ins)`, mapped as bevy_pbr's
 /// `prepare_fog` maps it. `fog_params` is (mode, a, b, directional exponent): linear is (start,
 /// end), exponential and exponential squared the density, atmospheric the extinction and
@@ -166,6 +192,48 @@ fn linear_rgb(colour: impl Into<LinearRgba>, scale: f32) -> Vec3 {
     Vec3::new(c.red, c.green, c.blue) * scale
 }
 
+/// The march's ambient light: the scene's ambient rgb times the detail's `far_ambient`. The
+/// multiplier goes here, on the CPU, so the shader stays as it is.
+fn far_ambient_rgb(ambient: Vec4, far_ambient: f32) -> Vec4 {
+    ambient * far_ambient
+}
+
+/// The sky and ground multipliers on the scene's ambient. A plain heuristic, not measured against
+/// the mesh rings: the near meshes take a hemisphere environment light, and the march had one flat
+/// ambient, so the sky half is lifted and the ground half is not.
+const AMBIENT_SKY: f32 = 1.15;
+const AMBIENT_GROUND: f32 = 0.6;
+
+/// The march's hemisphere ambient as `(sky, ground)`: the scene's ambient rgb times the detail's
+/// `far_ambient`, times each side's multiplier. The shader blends the two by the hit normal's
+/// height.
+fn far_hemisphere(ambient: Vec4, far_ambient: f32) -> (Vec4, Vec4) {
+    let base = far_ambient_rgb(ambient, far_ambient);
+    (base * AMBIENT_SKY, base * AMBIENT_GROUND)
+}
+
+/// How many lights the fog's directional term sums: the key light and two more.
+pub const FOG_LIGHTS: usize = 3;
+
+/// Picks the lights the fog's directional term sums, from `(towards the light, colour times
+/// illuminance, is_key)` in query order. The first key light takes slot 0 (the sun); the other
+/// lights fill slots 1 and 2 in order, and any past that are left out. An unused slot is
+/// (up, black), which adds nothing to the fog.
+pub fn fog_light_slots(lights: &[(Vec3, Vec3, bool)]) -> [(Vec3, Vec3); FOG_LIGHTS] {
+    let mut slots = [(Vec3::Y, Vec3::ZERO); FOG_LIGHTS];
+    let key = lights.iter().position(|l| l.2);
+    let mut next = 1;
+    for (i, &(dir, colour, _)) in lights.iter().enumerate() {
+        if Some(i) == key {
+            slots[0] = (dir, colour);
+        } else if next < FOG_LIGHTS {
+            slots[next] = (dir, colour);
+            next += 1;
+        }
+    }
+    slots
+}
+
 /// What [`fill_far_params`] reads from a camera, and the params it writes.
 type FarFillCamera = (
     &'static GlobalTransform,
@@ -176,6 +244,21 @@ type FarFillCamera = (
     &'static mut FarMarchParams,
 );
 
+/// How far the march may reach (metres along the ray): the detail's `march_m`, held to the rings
+/// the march can read. The rings are the device's (`lod_rings`) or fewer when the world granted
+/// fewer, the same rings `WorldClient::view_now` asks for; so the march never reaches past what
+/// the far field holds.
+pub fn march_reach_m(march_m: f32, view_m: f32, lod_rings: u8, granted: Option<u8>) -> f32 {
+    let rings = lod_rings.min(granted.unwrap_or(lod_rings));
+    march_m.min(view_m * (1u32 << rings.min(8)) as f32)
+}
+
+/// What [`fill_far_params`] reads from each light the fog sums: the light, its transform, and
+/// whether it is the key light.
+type FogLight = (&'static DirectionalLight, &'static GlobalTransform, Has<KeyLight>);
+/// The lights that take part: the key, fill and rim lights.
+type FogLightFilter = Or<(With<KeyLight>, With<FillLight>, With<RimLight>)>;
+
 /// Writes the march's inputs into each camera's [`FarMarchParams`], in `PostUpdate` after the
 /// transforms, so the camera's place is this frame's. The params stay zero unless the march is on
 /// (the detail's `march` and `far`).
@@ -183,21 +266,24 @@ fn fill_far_params(
     detail: Option<Res<Detail>>,
     w: Res<WorldClient>,
     ambient: Option<Res<GlobalAmbientLight>>,
-    suns: Query<(&DirectionalLight, &GlobalTransform), With<KeyLight>>,
+    lights: Query<FogLight, FogLightFilter>,
     mut cams: Query<FarFillCamera, With<FarMarch>>,
 ) {
     let d = Detail::of(detail.as_deref());
     let on = d.march && d.far;
-    // The key light: towards it is the opposite of the light's travel direction. No key light
-    // means no sun.
-    let (sun, sun_colour) = match suns.iter().next() {
-        Some((light, tf)) => {
+    // The key light (the sun) and the fill and rim lights, for the fog's directional term.
+    // Towards a light is the opposite of its travel direction. No key light means no sun.
+    let fog_lights: Vec<(Vec3, Vec3, bool)> = lights
+        .iter()
+        .map(|(light, tf, key)| {
             let towards = -tf.forward().as_vec3();
-            (towards.extend(0.0), linear_rgb(light.color, light.illuminance).extend(0.0))
-        }
-        None => (Vec3::Y.extend(0.0), Vec4::ZERO),
-    };
-    let ambient_rgb = ambient.map_or(Vec4::ZERO, |a| linear_rgb(a.color, a.brightness).extend(0.0));
+            (towards, linear_rgb(light.color, light.illuminance), key)
+        })
+        .collect();
+    let slots = fog_light_slots(&fog_lights);
+    let (sun, sun_colour) = (slots[0].0.extend(0.0), slots[0].1.extend(0.0));
+    let scene_ambient = ambient.map_or(Vec4::ZERO, |a| linear_rgb(a.color, a.brightness).extend(0.0));
+    let (ambient_sky, ambient_ground) = far_hemisphere(scene_ambient, d.far_ambient);
     // The view's chunk and radius, as the rings use them (`WorldClient::view_now`).
     let view = w.view_now();
     let [cx, cy, cz] = view.centre.0;
@@ -229,7 +315,7 @@ fn fill_far_params(
             cam: IVec4::new(root[0], root[1], root[2], steps),
             cam_in_root: Vec4::new(inside[0], inside[1], inside[2], 0.0),
             march: Vec4::new(
-                d.march_m,
+                march_reach_m(d.march_m, f32::from(view.radius) * vox_core::CHUNK as f32 * vox_core::BLOCK_M, d.lod_rings, w.granted_rings()),
                 footprint(fov, height, d.footprint_px),
                 near,
                 exposure,
@@ -239,7 +325,7 @@ fn fill_far_params(
             fwd: tf.forward().as_vec3().extend(0.0),
             sun,
             sun_colour,
-            ambient: ambient_rgb,
+            ambient: (ambient_sky + ambient_ground) * 0.5,
             fog_colour: fog.map_or(Vec4::ZERO, |f| LinearRgba::from(f.color).to_vec4()),
             fog_dir: fog.map_or(Vec4::ZERO, |f| {
                 LinearRgba::from(f.directional_light_color).to_vec4()
@@ -247,20 +333,35 @@ fn fill_far_params(
             fog_params,
             fog_ext,
             fog_ins,
+            fog_light2_dir: slots[1].0.extend(0.0),
+            fog_light2_colour: slots[1].1.extend(0.0),
+            fog_light3_dir: slots[2].0.extend(0.0),
+            fog_light3_colour: slots[2].1.extend(0.0),
+            ambient_sky,
+            ambient_ground,
         };
     }
 }
 
-/// Adds the march's camera marker and params while [`should_march`] holds for the world camera,
-/// and takes them away when it stops holding.
+/// What [`toggle_far_march`] reads from the world camera: its entity, whether it has the march, HDR, and
+/// its multisampling.
+type ToggleCamera = (Entity, Has<FarMarch>, Has<Hdr>, Option<&'static Msaa>);
+
+/// Adds the march's camera marker and params while [`should_march`] holds for the world camera
+/// (and it is multisampled: the pass reads the multisampled depth), and takes them away when it
+/// stops holding.
+
 fn toggle_far_march(
     mut commands: Commands,
     detail: Option<Res<Detail>>,
-    cams: Query<(Entity, Has<FarMarch>, Has<Hdr>), With<WorldCamera>>,
+    cams: Query<ToggleCamera, With<WorldCamera>>,
 ) {
     let d = Detail::of(detail.as_deref());
-    for (cam, has, hdr) in &cams {
-        let want = should_march(d, hdr);
+    for (cam, has, hdr, msaa) in &cams {
+        // The pass reads the multisampled depth (binding 4), so it runs only on a multisampled
+        // camera. Bevy's default is 4 samples; a camera without the component gets that default.
+        let multisampled = msaa.is_none_or(|m| m.samples() > 1);
+        let want = should_march(d, hdr) && multisampled;
         if want && !has {
             commands.entity(cam).insert((FarMarch, FarMarchParams::default()));
         } else if !want && has {
@@ -410,7 +511,8 @@ struct FarMarchPipeline {
 fn init_far_march_pipeline(mut commands: Commands, asset_server: Res<AssetServer>) {
     let shader = asset_server.load("shaders/far_march.wgsl");
     commands.insert_resource(FarMarchPipeline {
-        // Group 0, bindings 0 to 3 in this order (the shader's declarations match).
+        // Group 0, bindings 0 to 4 in this order (the shader's declarations match). Binding 4 is
+        // the opaque pass's depth, read only: the pass is multisampled (see `toggle_far_march`).
         bind_group_layout: BindGroupLayoutDescriptor::new(
             "far_march_bind_group_layout",
             &BindGroupLayoutEntries::sequential(
@@ -420,6 +522,7 @@ fn init_far_march_pipeline(mut commands: Commands, asset_server: Res<AssetServer
                     uniform_buffer::<FarMarchParams>(true),
                     storage_buffer_read_only_sized(false, None),
                     storage_buffer_read_only_sized(false, None),
+                    texture_depth_2d_multisampled(),
                 ),
             ),
         ),
@@ -448,10 +551,11 @@ impl SpecializedRenderPipeline for FarMarchPipeline {
             },
             depth_stencil: Some(DepthStencilState {
                 format: key.depth_format,
-                // The shader writes its own depth. Reverse-Z: a larger value is nearer, so
-                // the plane is drawn only where it is nearer than what is already there.
-                depth_write_enabled: Some(true),
-                depth_compare: Some(CompareFunction::Greater),
+                // Read-only depth: the shader reads the mesh depth itself (binding 4) and
+                // decides per sample with the sample mask. The hardware test is off (`Always`),
+                // because the fullscreen triangle's own z (0) would fail reverse-Z `Greater`.
+                depth_write_enabled: Some(false),
+                depth_compare: Some(CompareFunction::Always),
                 stencil: StencilState {
                     front: StencilFaceState::IGNORE,
                     back: StencilFaceState::IGNORE,
@@ -510,11 +614,35 @@ fn prepare_far_march_pipelines(
     }
 }
 
-#[derive(Component)]
-struct FarMarchBindGroup(BindGroup);
+/// The buffers a [`FarMarchBindGroup`] was built from. A bind group names its buffers, not their
+/// contents: the tree is rewritten in place when it changes, so only a buffer that is re-created
+/// (grown, or new) gives a new id and needs a new group.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FarMarchBindIds {
+    view: BufferId,
+    params: BufferId,
+    words: BufferId,
+    colours: BufferId,
+    /// the view's depth texture (per view: a resize makes a new one)
+    depth: TextureViewId,
+}
 
-/// Builds the bind group for each view with [`FarMarch`]. A binding that is not there yet (the
-/// tree not uploaded, say) leaves the view without one, so the pass skips it.
+/// The view's bind group, and the buffers it was built from.
+#[derive(Component)]
+struct FarMarchBindGroup {
+    group: BindGroup,
+    ids: FarMarchBindIds,
+}
+
+/// Whether a view's bind group must be built again: there is none yet, or it was built from other
+/// buffers than the current ones.
+fn bind_group_needs_rebuild<T: PartialEq>(cached: Option<&T>, current: &T) -> bool {
+    cached != Some(current)
+}
+
+/// Builds the bind group for each view with [`FarMarch`], and only when its buffers changed. A
+/// binding that is not there yet (the tree not uploaded, say) leaves the view without one, so the
+/// pass skips it.
 // Eight inputs, one per binding and resource the group needs: a parameter struct would only
 // move them about.
 #[allow(clippy::too_many_arguments)]
@@ -526,26 +654,61 @@ fn prepare_far_march_bind_groups(
     tree: Res<FarTreeGpu>,
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
-    views: Query<Entity, With<FarMarch>>,
+    views: Query<(Entity, &ViewDepthStencilTexture, Option<&FarMarchBindGroup>), With<FarMarch>>,
 ) {
-    for entity in &views {
-        let (Some(view_binding), Some(params_binding), Some(words), Some(colours)) = (
-            view_uniforms.uniforms.binding(),
-            params.binding(),
-            tree.words.binding(),
-            tree.colours.binding(),
-        ) else {
-            commands.entity(entity).remove::<FarMarchBindGroup>();
+    let buffers = (
+        view_uniforms.uniforms.buffer(),
+        params.uniforms().buffer(),
+        tree.words.buffer(),
+        tree.colours.buffer(),
+    );
+    let (Some(view_binding), Some(params_binding)) = (view_uniforms.uniforms.binding(), params.binding()) else {
+        for (entity, _, cached) in &views {
+            if cached.is_some() {
+                commands.entity(entity).remove::<FarMarchBindGroup>();
+            }
+        }
+        return;
+    };
+    let (Some(view), Some(params_buf), Some(words), Some(colours)) = buffers else {
+        for (entity, _, cached) in &views {
+            if cached.is_some() {
+                commands.entity(entity).remove::<FarMarchBindGroup>();
+            }
+        }
+        return;
+    };
+    for (entity, depth, cached) in &views {
+        // The depth view is per view (a resize makes a new texture), so it is part of the key.
+        let Some(depth_view) = depth.attachment.depth_stencil_views().depth_only_view() else {
             continue;
         };
+        let ids = FarMarchBindIds {
+            view: view.id(),
+            params: params_buf.id(),
+            words: words.id(),
+            colours: colours.id(),
+            depth: depth_view.id(),
+        };
+        if !bind_group_needs_rebuild(cached.map(|c| &c.ids), &ids) {
+            continue;
+        }
         let bind_group = render_device.create_bind_group(
             "far_march_bind_group",
             &pipeline_cache.get_bind_group_layout(&pipeline.bind_group_layout),
-            &BindGroupEntries::sequential((view_binding, params_binding, words, colours)),
+            // The two uniforms are bound with their per-element size (`binding()`), not the whole
+            // buffer: they are read at a dynamic offset, which would overrun a whole-buffer binding.
+            &BindGroupEntries::sequential((
+                view_binding.clone(),
+                params_binding.clone(),
+                words.as_entire_binding(),
+                colours.as_entire_binding(),
+                depth_view,
+            )),
         );
         commands
             .entity(entity)
-            .insert(FarMarchBindGroup(bind_group));
+            .insert(FarMarchBindGroup { group: bind_group, ids });
     }
 }
 
@@ -588,7 +751,17 @@ fn far_march_pass(
     let diagnostics = diagnostics.as_deref();
 
     let color_attachments = [Some(target.get_color_attachment())];
-    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
+    // Read-only depth: no load or store ops. `get_attachment` would give ops, and a writable
+    // depth attachment cannot also be sampled (binding 4) in the same pass. CORE_3D_DEPTH_FORMAT
+    // has no stencil, so the depth-only view is also the attachment.
+    let Some(depth_view) = depth.attachment.depth_stencil_views().depth_only_view() else {
+        return;
+    };
+    let depth_stencil_attachment = Some(RenderPassDepthStencilAttachment {
+        view: depth_view,
+        depth_ops: None,
+        stencil_ops: None,
+    });
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("far_march_pass"),
@@ -610,7 +783,7 @@ fn far_march_pass(
     // Binding 0 (the view) and binding 1 (the params) are dynamic, in that order.
     render_pass.set_bind_group(
         0,
-        &bind_group.0,
+        &bind_group.group,
         &[view_uniform_offset.offset, params_index.index()],
     );
     render_pass.draw(0..3, 0..1);
@@ -659,7 +832,7 @@ mod tests {
     /// Group 0 holds the four bindings the Rust side builds: 0 the view, 1 the params, 2 the tree
     /// words, 3 the colours (docs/design/far-march-pass.md).
     #[test]
-    fn far_march_wgsl_has_four_group0_bindings() {
+    fn far_march_wgsl_has_five_group0_bindings() {
         let module = parse();
         let mut bindings: Vec<u32> = module
             .global_variables
@@ -669,7 +842,12 @@ mod tests {
             .map(|b| b.binding)
             .collect();
         bindings.sort_unstable();
-        assert_eq!(bindings, vec![0, 1, 2, 3]);
+        assert_eq!(bindings, vec![0, 1, 2, 3, 4]);
+        // The fifth is the opaque pass's depth, multisampled, as the Rust layout declares it.
+        assert!(
+            SOURCE.contains("@binding(4) var depth_tex: texture_depth_multisampled_2d"),
+            "binding 4 must be the multisampled depth"
+        );
     }
 
     /// MIRRORED from the WGSL `mask_bit_set` (far_march.wgsl): the same formula on u32 halves.
@@ -734,10 +912,96 @@ mod params_tests {
         }
     }
 
-    /// The uniform is 14 vec4s, 224 bytes, as the shader declares it.
+        /// The march reaches the detail's `march_m`, but no further than the rings it may read; a
+    /// world that grants fewer rings cuts it to those (128 m a ring, doubling).
     #[test]
-    fn params_uniform_is_224_bytes() {
-        assert_eq!(FarMarchParams::min_size().get(), 224);
+    fn march_reach_is_held_to_the_rings_granted() {
+        // desktop: 128 m, 3 rings, 1024 m asked: 128 * 2^3 = 1024
+        assert_eq!(march_reach_m(1024.0, 128.0, 3, None), 1024.0);
+        assert_eq!(march_reach_m(1024.0, 128.0, 3, Some(3)), 1024.0);
+        assert_eq!(march_reach_m(1024.0, 128.0, 3, Some(2)), 512.0, "two rings: 128 * 2^2");
+        assert_eq!(march_reach_m(1024.0, 128.0, 3, Some(0)), 128.0, "no rings: the first ring only");
+        // a world that grants more than the device asks for changes nothing
+        assert_eq!(march_reach_m(1024.0, 128.0, 3, Some(8)), 1024.0);
+        // the march's own length is kept when it is shorter
+        assert_eq!(march_reach_m(300.0, 128.0, 3, Some(2)), 300.0);
+        assert_eq!(march_reach_m(0.0, 128.0, 3, Some(3)), 0.0);
+    }
+
+    /// The uniform is 20 vec4s, 320 bytes, as the shader declares it.
+    #[test]
+    fn params_uniform_is_320_bytes() {
+        assert_eq!(FarMarchParams::min_size().get(), 320);
+    }
+
+    /// The key light (the first with `is_key`) is slot 0; the fill and rim lights follow in
+    /// order, whatever order the query gives them.
+    #[test]
+    fn fog_light_slots_put_the_key_first_then_the_others() {
+        let key = (Vec3::Y, Vec3::splat(2.0), true);
+        let fill = (Vec3::X, Vec3::splat(0.5), false);
+        let rim = (Vec3::Z, Vec3::splat(0.25), false);
+        assert_eq!(
+            fog_light_slots(&[fill, key, rim]),
+            [(Vec3::Y, Vec3::splat(2.0)), (Vec3::X, Vec3::splat(0.5)), (Vec3::Z, Vec3::splat(0.25))]
+        );
+    }
+
+    /// Only the key light: slot 0 holds it and the other slots add nothing, so the fog is what it
+    /// was before the fill and rim lights were summed.
+    #[test]
+    fn fog_light_slots_with_only_the_key_leave_the_rest_empty() {
+        let key = (Vec3::NEG_X, Vec3::splat(3.0), true);
+        assert_eq!(
+            fog_light_slots(&[key]),
+            [(Vec3::NEG_X, Vec3::splat(3.0)), (Vec3::Y, Vec3::ZERO), (Vec3::Y, Vec3::ZERO)]
+        );
+    }
+
+    /// With no key light the sun is empty, and a fill light still goes to slot 1.
+    #[test]
+    fn fog_light_slots_without_a_key_keep_slot_zero_empty() {
+        let fill = (Vec3::X, Vec3::splat(0.5), false);
+        assert_eq!(
+            fog_light_slots(&[fill]),
+            [(Vec3::Y, Vec3::ZERO), (Vec3::X, Vec3::splat(0.5)), (Vec3::Y, Vec3::ZERO)]
+        );
+        assert_eq!(fog_light_slots(&[]), [(Vec3::Y, Vec3::ZERO); FOG_LIGHTS]);
+    }
+
+    /// Lights past the three slots are left out; a second key light counts as an other.
+    #[test]
+    fn fog_light_slots_keep_three_and_skip_the_rest() {
+        let l = |x: f32, key: bool| (Vec3::splat(x), Vec3::splat(x + 0.5), key);
+        let slots = fog_light_slots(&[l(1.0, true), l(2.0, true), l(3.0, false), l(4.0, false)]);
+        assert_eq!(slots[0], (Vec3::splat(1.0), Vec3::splat(1.5)));
+        assert_eq!(slots[1], (Vec3::splat(2.0), Vec3::splat(2.5)));
+        assert_eq!(slots[2], (Vec3::splat(3.0), Vec3::splat(3.5)));
+    }
+
+    /// A bind group is built when there is none, kept while its buffers are the same, and built
+    /// again when any one of them is a new buffer.
+    #[test]
+    fn bind_group_is_rebuilt_only_when_a_buffer_changes() {
+        let ids = FarMarchBindIds {
+            view: BufferId::new(),
+            params: BufferId::new(),
+            words: BufferId::new(),
+            colours: BufferId::new(),
+            depth: TextureViewId::new(),
+        };
+        assert!(bind_group_needs_rebuild(None, &ids));
+        assert!(!bind_group_needs_rebuild(Some(&ids), &ids));
+        let fresh = [
+            FarMarchBindIds { view: BufferId::new(), ..ids },
+            FarMarchBindIds { params: BufferId::new(), ..ids },
+            FarMarchBindIds { words: BufferId::new(), ..ids },
+            FarMarchBindIds { colours: BufferId::new(), ..ids },
+            FarMarchBindIds { depth: TextureViewId::new(), ..ids },
+        ];
+        for next in &fresh {
+            assert!(bind_group_needs_rebuild(Some(&ids), next), "{next:?}");
+        }
     }
 
     #[test]
@@ -807,6 +1071,58 @@ mod params_tests {
         assert_eq!(footprint(0.0, 1000.0, 2.0), 0.0);
         assert_eq!(footprint(f32::NAN, 1000.0, 2.0), 0.0);
         assert_eq!(footprint(std::f32::consts::FRAC_PI_2, 1000.0, 0.0), 0.0);
+    }
+
+    /// The mesh distance is the point's distance along the ray: a point `t` metres out at angle
+    /// `cos` to the forward has view depth z = t * cos and reverse-Z depth near / z.
+    #[test]
+    fn mesh_distance_recovers_the_ray_distance() {
+        let near = 0.1;
+        for &(t, cos) in &[(10.0_f32, 1.0_f32), (10.0, 0.5), (250.0, 0.9), (0.5, 0.99)] {
+            let depth = near / (t * cos);
+            let back = mesh_distance(depth, near, cos);
+            assert!((back - t).abs() < t * 1e-4, "t {t} cos {cos} came back as {back}");
+        }
+    }
+
+    /// A cleared sample (depth 0), a ray behind the camera plane and a bad near plane hold no
+    /// mesh: `f32::MAX`, so the sample takes the plane at any distance.
+    #[test]
+    fn mesh_distance_is_max_without_a_mesh() {
+        assert_eq!(mesh_distance(0.0, 0.1, 1.0), f32::MAX);
+        assert_eq!(mesh_distance(0.02, 0.1, 0.0), f32::MAX);
+        assert_eq!(mesh_distance(f32::NAN, 0.1, 1.0), f32::MAX);
+        assert_eq!(mesh_distance(0.02, 0.0, 1.0), f32::MAX);
+        assert!(mesh_distance(1.0e-30, 0.1, 1.0) <= f32::MAX);
+    }
+
+    /// The WGSL twin has the same formula text, so a change in one shows up here.
+    #[test]
+    fn mesh_distance_is_mirrored_in_the_shader() {
+        let source = include_str!("../../../assets/shaders/far_march.wgsl");
+        assert!(source.contains("fn mesh_distance(depth: f32, near: f32, cos_to_fwd: f32) -> f32"));
+        assert!(source.contains("return min(near / (depth * cos_to_fwd), F32_MAX);"));
+    }
+
+    #[test]
+    fn far_ambient_scales_the_ambient_rgb() {
+        let ambient = Vec4::new(0.2, 0.4, 0.6, 0.0);
+        assert_eq!(far_ambient_rgb(ambient, 1.0), ambient);
+        assert_eq!(far_ambient_rgb(ambient, 2.0), Vec4::new(0.4, 0.8, 1.2, 0.0));
+        assert_eq!(far_ambient_rgb(ambient, 0.0), Vec4::ZERO);
+    }
+
+    /// The sky half is the ambient times 1.15 and the ground half times 0.6, both scaled by
+    /// `far_ambient`; the sky is brighter than the ground for any positive ambient.
+    #[test]
+    fn far_hemisphere_lifts_the_sky_and_dims_the_ground() {
+        let ambient = Vec4::new(0.2, 0.4, 0.6, 0.0);
+        let (sky, ground) = far_hemisphere(ambient, 1.0);
+        assert!((sky - ambient * 1.15).abs().max_element() < 1e-6, "sky {sky:?}");
+        assert!((ground - ambient * 0.6).abs().max_element() < 1e-6, "ground {ground:?}");
+        assert!((sky - ground).truncate().min_element() > 0.0, "every channel: sky above ground");
+        let (sky, ground) = far_hemisphere(ambient, 0.0);
+        assert_eq!((sky, ground), (Vec4::ZERO, Vec4::ZERO));
     }
 
     #[test]

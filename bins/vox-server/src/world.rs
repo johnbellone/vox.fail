@@ -541,6 +541,9 @@ impl WorldState {
             Some(i) => {
                 let mut s: serde_json::Value = serde_json::from_str(&self.settings_now()).unwrap_or_else(|_| serde_json::json!({}));
                 s["view_radius"] = serde_json::json!(i.radius());
+                // the world's rings, not the view's: a client's rings can change later (its far
+                // field is switched on), and what it was granted must still cover them
+                s["view_rings"] = serde_json::json!(self.limits().rings.min(vox_core::wire::MAX_VIEW_RINGS));
                 s.to_string()
             }
             None => self.settings_now(),

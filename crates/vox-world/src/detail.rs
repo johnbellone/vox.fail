@@ -22,7 +22,7 @@ pub enum Profile {
 }
 
 /// The setting names [`Detail::with_overrides`] accepts (`--far-<key>`, `VOX_FAR_<KEY>`).
-pub const OVERRIDE_KEYS: [&str; 9] = ["far", "march", "march_m", "march_steps", "footprint_px", "tree_mb", "far_depth", "far_kbps", "far_mb"];
+pub const OVERRIDE_KEYS: [&str; 11] = ["far", "view_m", "march", "march_m", "march_steps", "footprint_px", "tree_mb", "far_depth", "far_kbps", "far_mb", "far_ambient"];
 
 impl Profile {
     /// A profile by name (`desktop`, `browser`, `mobile`), as the page sends it.
@@ -59,6 +59,7 @@ impl Profile {
                 far_depth: 9,
                 far_kbps: 2000,
                 far_mb: 64,
+                far_ambient: 0.5,
             },
             Profile::Browser => Detail {
                 profile: self,
@@ -75,6 +76,7 @@ impl Profile {
                 far_depth: 8,
                 far_kbps: 768,
                 far_mb: 16,
+                far_ambient: 0.5,
             },
             Profile::Mobile => Detail {
                 profile: self,
@@ -91,6 +93,7 @@ impl Profile {
                 far_depth: 6,
                 far_kbps: 384,
                 far_mb: 8,
+                far_ambient: 0.5,
             },
         }
     }
@@ -127,6 +130,11 @@ pub struct Detail {
     pub far_kbps: u32,
     /// memory the client keeps for far tiles, MB
     pub far_mb: u32,
+    /// multiplies the march's ambient light (the scene's `GlobalAmbientLight`), so far shading
+    /// can be tuned against the near meshes; 1 is the scene's own ambient light
+    /// scales the march's ambient light; 0.5 by default (set against the sea at noon with the flat
+    /// ambient, before the sky/ground split: re-check it with `tools/dev/far_bench.sh` screenshots)
+    pub far_ambient: f32,
 }
 
 impl Default for Detail {
@@ -159,6 +167,7 @@ impl Detail {
             let value = value.trim();
             let set = match key.as_str() {
                 "far" => flag(value).map(|v| d.far = v),
+                "view_m" => float(value).map(|v| d.view_m = v),
                 "march" => flag(value).map(|v| {
                     d.march = v;
                     explicit_march = v;
@@ -170,6 +179,7 @@ impl Detail {
                 "far_depth" => whole(value).map(|v| d.far_depth = v),
                 "far_kbps" => whole(value).map(|v| d.far_kbps = v),
                 "far_mb" => whole(value).map(|v| d.far_mb = v),
+                "far_ambient" => float(value).map(|v| d.far_ambient = v),
                 _ => {
                     problems.push(format!("detail override {pair:?}: no setting called {key:?}; ignored"));
                     continue;
@@ -193,6 +203,12 @@ impl Detail {
         if !self.footprint_px.is_finite() {
             self.footprint_px = base.footprint_px;
         }
+        // full detail out to 16 m at least (a phone's floor) and no further than 256 m, the
+        // streaming radius the server and the mesh rings are sized for
+        if !self.view_m.is_finite() {
+            self.view_m = base.view_m;
+        }
+        self.view_m = self.view_m.clamp(16.0, 256.0);
         // the server only has far tiles out to full detail times 2^rings: farther is empty air
         let supplied = self.view_m * (1u32 << self.lod_rings.min(8)) as f32;
         self.march_m = self.march_m.clamp(0.0, 8192.0).min(supplied);
@@ -203,6 +219,8 @@ impl Detail {
         self.far_depth = self.far_depth.clamp(1, 9);
         self.far_kbps = self.far_kbps.clamp(16, 8000);
         self.far_mb = self.far_mb.clamp(1, 256);
+        // a NaN or infinity gets the profile's own value, as the other floats do
+        self.far_ambient = if self.far_ambient.is_finite() { self.far_ambient.clamp(0.0, 4.0) } else { base.far_ambient };
         // a phone marches only when asked for by name
         if self.profile == Profile::Mobile && !explicit_march {
             self.march = false;
@@ -383,6 +401,47 @@ mod tests {
         assert!(problems.is_empty());
         assert!(d.march);
         assert_eq!(d.march_m, 100.0);
+    }
+
+    #[test]
+    fn far_ambient_defaults_to_half_and_is_a_known_key() {
+        assert!(OVERRIDE_KEYS.contains(&"far_ambient"));
+        for profile in [Profile::Desktop, Profile::Browser, Profile::Mobile] {
+            assert_eq!(profile.detail().far_ambient, 0.5, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn far_ambient_override_parses_clamps_and_rejects_nan() {
+        let (d, problems) = Profile::Desktop.detail().with_overrides(&ov(&["far_ambient=0.5"]));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(d.far_ambient, 0.5);
+
+        let (d, _) = Profile::Browser.detail().with_overrides(&ov(&["far_ambient=9"]));
+        assert_eq!(d.far_ambient, 4.0);
+        let (d, _) = Profile::Browser.detail().with_overrides(&ov(&["far_ambient=-2"]));
+        assert_eq!(d.far_ambient, 0.0);
+
+        let (d, problems) = Profile::Mobile.detail().with_overrides(&ov(&["far_ambient=NaN"]));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(d.far_ambient, 0.5, "a NaN is ignored, so the profile's value stays");
+    }
+
+    #[test]
+    fn view_m_override_parses_clamps_and_rejects_nan() {
+        assert!(OVERRIDE_KEYS.contains(&"view_m"));
+        let (d, problems) = Profile::Desktop.detail().with_overrides(&ov(&["view_m=64"]));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(d.view_m, 64.0);
+
+        let (d, _) = Profile::Desktop.detail().with_overrides(&ov(&["view_m=4"]));
+        assert_eq!(d.view_m, 16.0);
+        let (d, _) = Profile::Desktop.detail().with_overrides(&ov(&["view_m=1e9"]));
+        assert_eq!(d.view_m, 256.0);
+
+        let (d, problems) = Profile::Browser.detail().with_overrides(&ov(&["view_m=NaN"]));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(d.view_m, Profile::Browser.detail().view_m, "a NaN is ignored, so the profile's value stays");
     }
 
     #[test]

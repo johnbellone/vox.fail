@@ -324,8 +324,12 @@ fn update_fps(diagnostics: Res<DiagnosticsStore>, mut q: Query<&mut Text, With<F
 }
 
 fn setup(mut commands: Commands, render: Res<WorldRender>) {
+    // The far-march pass samples the depth the meshes wrote (`far_march.rs`), so the depth texture
+    // needs TEXTURE_BINDING as well as the render attachment.
+    let depth_usages = bevy::render::render_resource::TextureUsages::RENDER_ATTACHMENT
+        | bevy::render::render_resource::TextureUsages::TEXTURE_BINDING;
     let mut cam = commands.spawn((
-        Camera3d::default(),
+        Camera3d { depth_texture_usages: depth_usages.into(), ..default() },
         WorldCamera,
         Tonemapping::TonyMcMapface,
         Transform::from_xyz(0.0, 6.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),

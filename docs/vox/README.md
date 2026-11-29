@@ -157,6 +157,7 @@ the world sends. `--detail desktop|browser|mobile` picks a profile. These tune i
 
 | flag | meaning | desktop / browser / mobile |
 | --- | --- | --- |
+| `--far-view_m <m>` | draw distance: full detail out to this far, 16 to 256 (the haze ends at the last ring) | 128 / 64 / 32 |
 | `--far-far 0\|1` | keep and draw far tiles | on / on / on |
 | `--far-march 0\|1` | ray-march the far field instead of the rings (needs HDR) | off / off / off |
 | `--far-march_m <m>` | farthest the march reaches (held to full detail x 2^rings) | 1024 / 512 / 0 |
@@ -166,6 +167,10 @@ the world sends. `--detail desktop|browser|mobile` picks a profile. These tune i
 | `--far-far_depth <1-9>` | finest far cell: 9 is 0.5 m, 6 is 4 m | 9 / 8 / 6 |
 | `--far-far_kbps <kbps>` | far tile budget | 2000 / 768 / 384 |
 | `--far-far_mb <mb>` | memory kept for far tiles | 64 / 16 / 8 |
+| `--far-far_ambient <0-4>` | scales the march's ambient light so far terrain matches the rings | 0.5 / 0.5 / 0.5 |
+
+The fog ends where the last ring ends (`view_m` x 2^rings, 1024 m on the desktop), or at 1.5 times
+`view_m` with the far field off, so the haze stops where the drawn terrain stops.
 
 The march is off everywhere because the rings measured cheaper on an integrated GPU; the numbers,
 how to repeat them (`tools/dev/far_bench.sh`) and what is not yet measured are in

@@ -114,6 +114,21 @@ async fn a_far_player_gets_nothing_from_the_other_side() {
     assert!(ann_saw.iter().any(|m| matches!(m, ToClient::Edits(e) if e.iter().any(|a| a.cell == [1, 0, 1]))), "{ann_saw:?}");
 }
 
+/// The welcome says what the world grants a streaming player: the radius and the rings (the
+/// world's own limits, whatever the view asked for), so the client can keep to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_welcome_grants_the_radius_and_rings() {
+    let (_s, url) = serve().await;
+    let (_ann, got) = join(&url, Some(View { rings: 1, ..HERE })).await;
+    let settings = got.iter().find_map(|m| match m {
+        ToClient::Welcome { settings, .. } => Some(settings.clone()),
+        _ => None,
+    });
+    let s: serde_json::Value = serde_json::from_str(&settings.expect("a welcome")).unwrap();
+    assert_eq!(s["view_radius"], 4, "32 m is 4 chunks");
+    assert_eq!(s["view_rings"], 3, "the world's limit (Config.view_rings), not the 1 asked for");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_nearest_chunk_comes_first_and_walking_brings_the_rest() {
     let (_s, url) = serve().await;

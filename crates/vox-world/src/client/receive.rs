@@ -70,6 +70,7 @@ pub fn receive(
                 // only what's near (docs/design/chunk-streaming.md §3)
                 if s == "Connected" {
                     w.granted_radius = None;
+                    w.granted_rings = None;
                     w.forget_view();
                     // a new connection may be another world: its far tiles are not these
                     w.far.clear();

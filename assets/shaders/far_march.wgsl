@@ -66,12 +66,27 @@ struct FarMarchParams {
     fog_params: vec4<f32>,
     fog_ext: vec4<f32>,
     fog_ins: vec4<f32>,
+    // xyz = towards the second fog light (the first fill light), w unused
+    fog_light2_dir: vec4<f32>,
+    // rgb = that light's colour times its illuminance
+    fog_light2_colour: vec4<f32>,
+    // xyz = towards the third fog light (the rim light), w unused
+    fog_light3_dir: vec4<f32>,
+    // rgb = that light's colour times its illuminance
+    fog_light3_colour: vec4<f32>,
+    // rgb = the sky half of the hemisphere ambient (used for normals pointing up)
+    ambient_sky: vec4<f32>,
+    // rgb = the ground half of the hemisphere ambient (used for normals pointing down)
+    ambient_ground: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<uniform> params: FarMarchParams;
 @group(0) @binding(2) var<storage, read> tree: array<u32>;
 @group(0) @binding(3) var<storage, read> colours: array<vec4<f32>>;
+// The opaque pass's depth, read and never written: each sample's mesh distance decides where the
+// plane shows. Multisampled, as the pass only runs on a multisampled camera (far_march.rs).
+@group(0) @binding(4) var depth_tex: texture_depth_multisampled_2d;
 
 // A root is 512 m; the root-local walk works in metres inside one root.
 const ROOT_F: f32 = 512.0;
@@ -170,11 +185,13 @@ struct VertexOutput {
 
 struct FragmentOutput {
     @location(0) color: vec4<f32>,
-    @builtin(frag_depth) depth: f32,
+    // The samples the colour goes to: a sample a mesh holds nearer keeps the mesh's colour.
+    @builtin(sample_mask) mask: u32,
 };
 
 // One triangle that covers the screen (the skybox's trick): vertices at (-1,-1), (3,-1), (-1,3).
-// It sits at z = 0, the far end of the reverse-Z depth range; the fragment writes its own depth.
+// It sits at z = 0. The pass's depth test is `Always` and it writes no depth, so the fragment
+// decides by itself which samples it covers (the sample mask).
 @vertex
 fn far_march_vertex(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let clip_position = vec2(
@@ -506,7 +523,7 @@ fn fix_component(u: f32) -> f32 {
 
 // The first solid block along dir from the camera (CPU: Tree64::cast_view). Camera and limits
 // come from `params`; the loop runs at most 512 times whatever max_steps says.
-fn cast_view(hdr: Header, dir: vec3<f32>) -> Found {
+fn cast_view(hdr: Header, dir: vec3<f32>, max_t: f32) -> Found {
     let miss = Found(false, 0.0, 0u, vec2<i32>(0));
     if !(is_finite(dir.x) && is_finite(dir.y) && is_finite(dir.z)) {
         return miss;
@@ -516,7 +533,6 @@ fn cast_view(hdr: Header, dir: vec3<f32>) -> Found {
         return miss;
     }
 
-    let max_t = params.march.x;
     if !(max_t >= 0.0) || !is_finite(max_t) {
         return miss;
     }
@@ -598,11 +614,21 @@ fn cast_view(hdr: Header, dir: vec3<f32>) -> Found {
 
 // Scatter and fog, as bevy_pbr's apply_fog (pbr_functions.wesl) with no shadows. `dist` is the
 // hit's distance in metres and `ray` the unit direction from the camera.
+// One light's share of the directional fog, as bevy_pbr's apply_fog takes it: the view ray's cosine
+// towards the light, raised to the exponent, times the light's colour. A light with no colour adds
+// nothing, so an unused slot is harmless.
+fn fog_scatter(ray: vec3<f32>, towards: vec3<f32>, colour: vec3<f32>) -> vec3<f32> {
+    return pow(max(dot(ray, towards), 0.0), params.fog_params.w) * colour;
+}
+
 fn far_fog(col: vec3<f32>, dist: f32, ray: vec3<f32>) -> vec3<f32> {
     var scattering = vec3<f32>(0.0);
     if params.fog_dir.a > 0.0 {
-        let s = pow(max(dot(ray, params.sun.xyz), 0.0), params.fog_params.w);
-        scattering = s * params.sun_colour.rgb * params.march.w;
+        // The key light (the sun), then the fill and rim lights; the sum is scaled by exposure.
+        scattering = fog_scatter(ray, params.sun.xyz, params.sun_colour.rgb)
+            + fog_scatter(ray, params.fog_light2_dir.xyz, params.fog_light2_colour.rgb)
+            + fog_scatter(ray, params.fog_light3_dir.xyz, params.fog_light3_colour.rgb);
+        scattering = scattering * params.march.w;
     }
     let base = params.fog_colour;
     var fog_rgb = base.rgb;
@@ -630,6 +656,20 @@ fn far_fog(col: vec3<f32>, dist: f32, ray: vec3<f32>) -> vec3<f32> {
     return col;
 }
 
+// The distance (metres along the ray) of a mesh whose reverse-Z depth is `depth`. Its view depth
+// is near / depth, and the ray reaches that depth at t = z / cos_to_fwd. A cleared sample (depth
+// 0) holds no mesh and is F32_MAX away. MIRRORED in far_march.rs (mesh_distance): keep them in step.
+fn mesh_distance(depth: f32, near: f32, cos_to_fwd: f32) -> f32 {
+    if !(depth > 0.0 && cos_to_fwd > 0.0 && near > 0.0) {
+        return F32_MAX;
+    }
+    return min(near / (depth * cos_to_fwd), F32_MAX);
+}
+
+fn sample_mesh_distance(pixel: vec2<i32>, s: u32, cos_to_fwd: f32) -> f32 {
+    return mesh_distance(textureLoad(depth_tex, pixel, i32(s)), view.clip_from_view[3][2], cos_to_fwd);
+}
+
 @fragment
 fn far_march_fragment(in: VertexOutput) -> FragmentOutput {
     let hdr = read_header();
@@ -644,7 +684,23 @@ fn far_march_fragment(in: VertexOutput) -> FragmentOutput {
     let view_dir = normalize(near_point.xyz / near_point.w);
     let dir = normalize((view.world_from_view * vec4(view_dir, 0.0)).xyz);
 
-    let found = cast_view(hdr, dir);
+    // The mesh distances of the pixel's samples. The march stops at the farthest of them: past
+    // that no sample takes the plane. A pixel whose meshes all stand nearer than t_min (where the
+    // exclusion hands over, so no hit is closer) is drawn by nothing, and is dropped before the walk.
+    let cos_to_fwd = dot(dir, params.fwd.xyz);
+    let pixel = vec2<i32>(in.position.xy);
+    let nsamp = min(textureNumSamples(depth_tex), 32u);
+    var reach = 0.0;
+    for (var s = 0u; s < nsamp; s++) {
+        reach = max(reach, sample_mesh_distance(pixel, s, cos_to_fwd));
+    }
+    let t_min_raw = params.cam_in_root.w;
+    let t_min = select(0.0, t_min_raw, is_finite(t_min_raw) && t_min_raw > 0.0);
+    if !(reach > t_min) {
+        discard;
+    }
+
+    let found = cast_view(hdr, dir, min(params.march.x, reach));
     if !found.hit {
         discard;
     }
@@ -663,12 +719,18 @@ fn far_march_fragment(in: VertexOutput) -> FragmentOutput {
         glow = c.a;
     }
 
+    // Key, fill and rim light, each a Lambert term. The slots point towards the light, as the
+    // fog's do, so N.L takes them as they are.
     let sun_term = params.sun_colour.rgb * (max(dot(normal, params.sun.xyz), 0.0) / PI);
-    let lit = (sun_term + params.ambient.rgb) * params.march.w;
+    let fill_rim = (params.fog_light2_colour.rgb * max(dot(normal, params.fog_light2_dir.xyz), 0.0)
+        + params.fog_light3_colour.rgb * max(dot(normal, params.fog_light3_dir.xyz), 0.0)) / PI;
+    // The hemisphere ambient: sky for normals pointing up, ground for normals pointing down.
+    let hemi = mix(params.ambient_ground.rgb, params.ambient_sky.rgb, normal.y * 0.5 + 0.5);
+    let lit = (sun_term + fill_rim + hemi) * params.march.w;
     var col = albedo * lit + albedo * glow;
     col = far_fog(col, found.t, dir);
 
-    // Depth as the rasteriser would write it for this point, so meshes and the plane agree.
+    // The depth check drops points nearer than the near plane, as the rasteriser would clip them.
     // With infinite reverse-Z, clip_from_view[3][2] is the near distance and the view-space depth
     // is dot(hit_rel, fwd).
     let hit_rel = found.t * dir;
@@ -677,5 +739,16 @@ fn far_march_fragment(in: VertexOutput) -> FragmentOutput {
         discard;
     }
 
-    return FragmentOutput(vec4<f32>(col, 1.0), depth);
+    // The plane takes a sample only where the hit is nearer than the mesh there.
+    var mask = 0u;
+    for (var s = 0u; s < nsamp; s++) {
+        if found.t < sample_mesh_distance(pixel, s, cos_to_fwd) {
+            mask = mask | (1u << s);
+        }
+    }
+    if mask == 0u {
+        discard;
+    }
+
+    return FragmentOutput(vec4<f32>(col, 1.0), mask);
 }

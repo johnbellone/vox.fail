@@ -313,6 +313,9 @@ pub struct WorldClient {
     block_size: f32,
     pub ready: bool,
     dirty: HashSet<ChunkKey>,
+    /// the order `remesh` meshes `dirty` in (kept here, not in a system's `Local`, so a reset
+    /// of `dirty` in `welcome` also resets it)
+    remesh: chunks::RemeshQueue,
     meshes: HashMap<ChunkKey, Entity>,
     /// `world:` commands from the control page
     pub cmds: Vec<String>,
@@ -384,6 +387,8 @@ pub struct WorldClient {
     last_view: Option<ChunkKey>,
     /// the radius this world granted (from its welcome): chunks are dropped where it forgets them
     pub granted_radius: Option<u16>,
+    /// the rings this world granted (from its welcome): the far field asks for no more
+    granted_rings: Option<u8>,
     /// the far field's tiles (the coarser rings), kept until the memory budget is full
     pub far: FarStore,
     /// coarser rings to ask for, and kilobits a second of them (0 when the far field is off)
@@ -479,6 +484,7 @@ impl Default for WorldClient {
             block_size: vox_core::BLOCK_M,
             ready: false,
             dirty: HashSet::new(),
+            remesh: chunks::RemeshQueue::default(),
             meshes: HashMap::new(),
             cmds: Vec::new(),
             hotbar: Vec::new(),
@@ -522,6 +528,7 @@ impl Default for WorldClient {
             stream_radius: stream_radius(crate::detail::Detail::default().view_m),
             last_view: None,
             granted_radius: None,
+            granted_rings: None,
             far: FarStore::default(),
             far_rings: 0,
             far_budget_kbps: 0,
@@ -836,7 +843,8 @@ impl WorldClient {
         let at = self.arrival.as_ref().map_or(self.body.pos, |a| a.pos);
         let asked = if self.watch { WATCH_RADIUS } else { self.stream_radius };
         let radius = self.granted_radius.map_or(asked, |g| asked.min(g.max(1)));
-        vox_core::wire::View { centre: ChunkKey::of(at.map(|v| v.floor() as i32)), radius, rings: self.far_rings, budget_kbps: self.far_budget_kbps }
+        let rings = self.granted_rings.map_or(self.far_rings, |g| self.far_rings.min(g));
+        vox_core::wire::View { centre: ChunkKey::of(at.map(|v| v.floor() as i32)), radius, rings, budget_kbps: self.far_budget_kbps }
     }
 
     /// A new connection: the next view goes out before the hello, and the world there says what
@@ -845,13 +853,21 @@ impl WorldClient {
         self.last_view = None;
     }
 
-    /// The world's welcome said what radius it grants (`view_radius` in its settings).
+    /// The world's welcome said what radius and rings it grants (`view_radius` and `view_rings`
+    /// in its settings). A world that says neither grants what the device asks for.
     pub fn grant(&mut self, settings: &serde_json::Value) {
         let g = settings["view_radius"].as_u64().map(|r| r.min(vox_core::wire::MAX_VIEW_RADIUS as u64) as u16);
-        if g != self.granted_radius {
+        let rings = settings["view_rings"].as_u64().map(|r| r.min(vox_core::wire::MAX_VIEW_RINGS as u64) as u8);
+        if g != self.granted_radius || rings != self.granted_rings {
             self.granted_radius = g;
+            self.granted_rings = rings;
             self.last_view = None;
         }
+    }
+
+    /// The rings this world granted, if it said (see [`WorldClient::grant`]).
+    pub fn granted_rings(&self) -> Option<u8> {
+        self.granted_rings
     }
 
     /// Streaming, each frame: once you are in a new chunk, the view to send the world (None while
@@ -1245,6 +1261,7 @@ impl WorldClient {
         self.vy = 0.0;
         self.ready = false;
         self.dirty.clear();
+        self.remesh.reset();
         self.lamp_id = self.block_id("lamp").unwrap_or(0);
         self.fire_id = self.block_id("fire").unwrap_or(0);
         self.lights.clear();
@@ -1519,6 +1536,25 @@ mod tests {
         assert_eq!(w.view_now().radius, 16, "never more than the device asks");
         w.grant(&serde_json::json!({}));
         assert_eq!(w.view_now().radius, 16, "a world that says nothing");
+    }
+
+    #[test]
+    fn a_world_that_grants_fewer_rings_is_asked_for_no_more() {
+        let mut w = WorldClient::default();
+        w.far_rings = 3;
+        assert_eq!(w.view_now().rings, 3);
+        w.grant(&serde_json::json!({ "view_rings": 1 }));
+        assert_eq!(w.granted_rings(), Some(1));
+        assert_eq!(w.view_now().rings, 1, "the grant is the most asked");
+        w.far_rings = 0;
+        assert_eq!(w.view_now().rings, 0, "a device with no far field asks for none");
+        w.far_rings = 3;
+        w.grant(&serde_json::json!({ "view_rings": 99 }));
+        assert_eq!(w.granted_rings(), Some(vox_core::wire::MAX_VIEW_RINGS), "clamped to what any world allows");
+        assert_eq!(w.view_now().rings, 3, "never more than the device asks");
+        w.grant(&serde_json::json!({}));
+        assert_eq!(w.granted_rings(), None, "a world that says nothing");
+        assert_eq!(w.view_now().rings, 3);
     }
 
     #[test]
