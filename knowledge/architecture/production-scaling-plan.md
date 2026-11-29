@@ -3,7 +3,7 @@ type: Design
 title: "Plan (proposed): Scaling vox.fail in Production"
 description: "Four steps in order (cap and protect, fix the pose fan-out in software, right-size the container, split services), with Cloudflare's prices and the three production-specific load problems found; nothing built or measured."
 tags: [architecture, design, proposed, scaling, cloudflare, operations, networking, costs]
-generated: { by: agent/mcp, at: "2026-11-29T04:06:30Z" }
+generated: { by: agent/cli, at: "2026-11-29T04:14:08Z" }
 status: draft
 stale_after: 2027-01-28
 ---
@@ -57,6 +57,30 @@ Rates: $0.0000025 a GiB-second of memory (billed while awake), $0.000020 a vCPU-
 - Worlds in shards: a Durable Object and container per group of worlds. A container tops out at 4 vCPU, about three busy worlds. `vox-6iq.5.13`.
 - What has to change: worlds reach the directory over an internal authenticated route, not localhost (`/api/world/*` stays refused from outside); a Litestream prefix per shard; neighbouring worlds on different hosts need the gateway links of `docs/design/gateway.md` (`vox-7jh.6`). Portal tickets already work across hosts.
 - Escape hatch: a world busy for hours every day belongs on a plain server with dedicated cores and bundled egress; the systemd units and Helm chart are still in `deploy/`. `vox-6iq.5.14`.
+
+## Cost and alternatives (added after the owner said cost is the constraint)
+Steps 3 and 4 are where the money goes; the cheaper path is to stop after step 2 and, when the small container is no longer enough, move the worlds to a flat-price server. Decision bead `vox-6iq.5.15`; the container-size, directory-split, shard and dedicated-server beads (`vox-6iq.5.11` to `.5.14`) now wait on it.
+
+Prices read from the providers' pages on 2026-11-28; the Cloudflare monthly figures are our arithmetic and include the $5 plan.
+
+| Option | A month | Outbound data |
+|---|---|---|
+| Cloudflare basic, awake all month | about $24 | 1 TB included, then $25 a TB |
+| Cloudflare standard-2, awake and busy all month | about $97 | same |
+| Hetzner shared server | from EUR 5.49 | bundled; allowance not confirmed |
+| Hetzner dedicated-vCPU server | from EUR 36.99 | same |
+| Fly.io shared 2 vCPU, 2 GB | $13.39 | $0.02 a GB |
+| Oracle ARM (A1), 2 cores and 12 GB | free | first 10 TB free, then $0.0085 a GB (North America, Europe, UK); $0.025 APAC, Japan, South America; $0.05 Middle East, Africa; inbound free |
+| Oracle ARM (A1), 4 cores and 24 GB | about $27 (at $0.01 an OCPU-hour, $0.0015 a GB-hour, after the free part) | same |
+| A machine the owner has, behind a tunnel | electricity | the uplink |
+
+- **Stay small on Cloudflare:** only the software steps; about $5 to $25 a month for a few dozen players at once.
+- **A flat-price server behind a Cloudflare Tunnel**, the site still on Cloudflare: the systemd units, tunnel config, image and Helm chart are still in `deploy/`. No per-message relay, no sleep-when-idle, Litestream to R2 kept as backup. The tunnel's terms were not confirmed. `vox-6iq.5.16`.
+- **Oracle's free ARM instance:** may be reclaimed after a week idle, and needs an ARM build not yet tried. `vox-6iq.5.17`.
+- **Owner-hosted worlds:** the only path where cost does not grow with players; needs a credential per host in place of the shared world secret, and the token audience. `vox-6iq.5.18`.
+- **Pose fan-out at the Durable Object:** outgoing messages there are not billed; contradicts `docs/design/gateway.md`; a spike. `vox-6iq.5.19`.
+- **Peer-to-peer poses and voice:** rejected (addresses exposed, moves unchecked, relay costs return). `vox-6iq.5.20`.
+- **A billing notification and a monthly cost note.** `vox-6iq.5.21`.
 
 ## Alongside
 Per-world numbers (players, watchers, bytes out, tick time) on the host's page and in the log, and health routes: without them there is no telling which step is needed next. `vox-6iq.5.10`, `.1.9`, `.1.10`.
