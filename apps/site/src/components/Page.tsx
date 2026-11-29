@@ -4,27 +4,29 @@ import { Anchor, Container, Group, Stack, Text, Title } from "@mantine/core";
 import type { ReactNode } from "react";
 import { Wordmark } from "./Wordmark";
 
-const PLACES: [string, string][] = [
-  ["/", "Home"],
-  ["/create", "Character"],
-  ["/inventory", "Inventory"],
-  ["/friends", "Friends and raids"],
-  ["/help", "Help"],
+// [where it goes, what it says, the path that marks it as the current page]
+const PLACES: [string, string, string][] = [
+  ["/", "Home", "/"],
+  ["/create", "Character", "/create"],
+  ["/inventory", "Inventory", "/inventory"],
+  ["/friends", "Friends and raids", "/friends"],
+  ["/edit", "Level editor", "/edit"],
+  ["/help", "Help", "/help"],
 ];
 
 export function Nav() {
   const here = typeof location === "undefined" ? "" : location.pathname;
   return (
     <Group component="nav" aria-label="Vox" gap="lg">
-      {PLACES.map(([href, label]) => (
+      {PLACES.map(([href, label, path]) => (
         <Anchor
           key={href}
           href={href}
           fw={700}
-          c={here === href ? "moon.9" : "moon.5"}
+          c={here === path ? "moon.9" : "moon.5"}
           underline="never"
-          aria-current={here === href ? "page" : undefined}
-          style={{ borderBottom: `2px solid ${here === href ? "var(--vox-gate)" : "transparent"}`, paddingBlock: 6 }}
+          aria-current={here === path ? "page" : undefined}
+          style={{ borderBottom: `2px solid ${here === path ? "var(--vox-gate)" : "transparent"}`, paddingBlock: 6 }}
         >
           {label}
         </Anchor>

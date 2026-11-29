@@ -43,6 +43,9 @@ export function SignedIn({ me, onSignOut, onChanged }: { me: Me; onSignOut: () =
         <Button component="a" href="/create" variant="default">
           Change your character
         </Button>
+        <Button component="a" href="/edit" variant="default">
+          Open the level editor
+        </Button>
       </Stack>
 
       <Group justify="center" gap="xl">
