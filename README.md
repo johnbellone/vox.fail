@@ -40,11 +40,17 @@ here and there. Generated land comes in nine kinds, from meadow and forest to de
 open sea, each with its own ground, plants, air and sounds. The stormy sea holds a steady 60
 frames a second on a laptop's built-in graphics in the desktop game.
 
+Trees have solid trunks, and their crowns and ground cover slow you. A fire block lights the wood
+beside it, fire spreads through leaves and logs and burns trees down to charred trunks, and rain
+puts it out. Snow settles on the ground, the leaves and the roofs, and icicles hang under snowy
+roof edges.
+
 ![A doorway among the floating islands](docs/screenshots/islands.png)
 
 **Small blocks, long views.** A block is a quarter of a metre, so builds can have detail. Near
 you the world is drawn block by block, out to 128 m on the desktop and 64 m in the browser.
-Beyond that a simpler copy of the land carries on into the distance.
+Beyond that a simpler copy of the land carries on into the distance, drawn as rings of coarser
+mesh (or, as an option that is off by default, ray-marched).
 
 **The server decides, and costs nothing when empty.** The server puts every edit in order. Your
 game shows your own edits at once using the same rules, and the server corrects a move that
@@ -82,8 +88,9 @@ is a visual-test reference, refreshed with `tools/test/visual_test.py --update`.
 
 ## Where it stands
 
-The latest tagged version is 0.1.2, and version 0.2 is in progress. Tagging a version builds the
-desktop game for Windows and Linux and deploys vox.fail.
+The latest tagged version is 0.1.2. Version 0.2.0 is ready to tag; its
+[release notes](docs/releases/0.2.0.md) list what changes for players, server runners and
+developers. Tagging a version builds the desktop game for Windows and Linux and deploys vox.fail.
 
 **What you can do today.** Walk through five worlds (the Void, the yard, the floating islands,
 the Dark Sea and orbit) and one dungeon (the Crypt). If you host worlds yourself you can also
@@ -179,6 +186,7 @@ contributors and AI agents, and where the project's long-term notes are kept, is
   by doorways, the far view, kinds of land, props, the editor, controls, hosting.
 - [docs/decisions](docs/decisions/README.md): decisions that are hard to undo, and why they were
   made.
+- [docs/releases](docs/releases): release notes, starting with [0.2.0](docs/releases/0.2.0.md).
 - [AGENTS.md](AGENTS.md): for contributors and AI agents: layout, commands, conventions.
 
 ## Sources

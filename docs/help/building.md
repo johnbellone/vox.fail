@@ -50,3 +50,7 @@ concrete, metal, tile, lamp, water, obsidian, basalt, magma, ash, crystal, fire,
 
 A **plot** is a square of 64 × 64 blocks (16 × 16 m). You claim one for 20 authority, and you
 can hold up to six in each world. Only you, or a group you share it with, can build on it.
+
+Fire is part of building too. A `fire` block lights the logs, planks, leaves and tree roots on its
+six faces, if you may build on them. Fire does not spread into a plot that the person who lit it
+may not build on, so a plot protects what you build in it. Builds outside plots can burn.

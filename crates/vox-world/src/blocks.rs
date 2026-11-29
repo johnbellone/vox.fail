@@ -1607,7 +1607,8 @@ mod mesh_equality_tests {
         let mut m = Meshes::default();
         let s = pal.size;
         // faces waiting to be merged: (face, slice) -> (u, v) across it -> (tile, shade)
-        let mut flat: HashMap<(usize, i32), HashMap<(i32, i32), ([f32; 4], f32)>> = HashMap::new();
+        type Flat = HashMap<(usize, i32), HashMap<(i32, i32), ([f32; 4], f32)>>;
+        let mut flat: Flat = HashMap::new();
         for (p, id) in cells {
             let Some(def) = pal.def(id) else { continue };
             if def.flame {
@@ -1792,8 +1793,8 @@ mod mesh_equality_tests {
             }
         }
         for merge in [true, false] {
-            let new = mesh_cells_with(cells.clone(), &at, |_| 0, &pal, &rects, merge, false);
-            let old = mesh_cells_reference(cells.clone(), &at, &pal, &rects, merge);
+            let new = mesh_cells_with(cells.clone(), at, |_| 0, &pal, &rects, merge, false);
+            let old = mesh_cells_reference(cells.clone(), at, &pal, &rects, merge);
             assert!(new.opaque.faces() > 1000 && new.glass.faces() > 0 && new.water.faces() > 0 && new.flame.faces() > 0);
             same_meshes(&new, &old, merge);
         }

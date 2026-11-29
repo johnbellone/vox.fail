@@ -350,7 +350,6 @@ type ToggleCamera = (Entity, Has<FarMarch>, Has<Hdr>, Option<&'static Msaa>);
 /// Adds the march's camera marker and params while [`should_march`] holds for the world camera
 /// (and it is multisampled: the pass reads the multisampled depth), and takes them away when it
 /// stops holding.
-
 fn toggle_far_march(
     mut commands: Commands,
     detail: Option<Res<Detail>>,

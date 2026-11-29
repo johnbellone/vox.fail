@@ -2798,7 +2798,7 @@ fn sun_for(set: &serde_json::Value) -> f32 {
 
 /// The weather a world runs with `climate`: none when its settings say "none" (no air to
 /// simulate or send), else the weather with the sun the settings give, the air settled before
-/// anyone arrives. The settling is `VOX_WEATHER_PRESTEP` seconds (default 120, at most 7200): a
+/// anyone arrives. The settling is `VOX_WEATHER_PRESTEP` seconds (default 120, at most 3600): a
 /// test knob, so a shot can start with the weather already in its state (`tools/dev/state_shots.sh`).
 fn weather_from(climate: Climate, set: &serde_json::Value, seed: u32) -> Option<Weather> {
     let airless = set.get("weather").and_then(|v| v.as_str()) == Some("none");

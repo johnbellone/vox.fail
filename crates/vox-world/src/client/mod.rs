@@ -1546,8 +1546,7 @@ mod tests {
 
     #[test]
     fn a_world_that_grants_fewer_rings_is_asked_for_no_more() {
-        let mut w = WorldClient::default();
-        w.far_rings = 3;
+        let mut w = WorldClient { far_rings: 3, ..Default::default() };
         assert_eq!(w.view_now().rings, 3);
         w.grant(&serde_json::json!({ "view_rings": 1 }));
         assert_eq!(w.granted_rings(), Some(1));

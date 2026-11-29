@@ -19,6 +19,13 @@ A Vox world is a shared block space that stays: what people build is kept.
 decides who hears each voice: players within that radius, and raid party members in the same
 world at any distance.
 
+**Fire and snow:** `--fire off|on` (default `on`) lets a placed `fire` block light the wood beside it
+and spread; `--fire-cap <1 to 4096>` (default 256) bounds how many burning cells spread in one tick;
+`--snow off|on` (default `on`) turns snow on or off. Fire's changes are logged as `fire`, and a
+snapshot restore undoes them. Fire can char and burn builds that no one has claimed, so claim plots
+to protect them. The state these keep is in a `chunk_state` table, made when the world opens. What
+changes for players and for running servers in 0.2 is in [the 0.2.0 release notes](../releases/0.2.0.md).
+
 ## Play Vox from a web page
 
 Players sign in on a web page, make their character there, and walk into the Void in the
@@ -191,7 +198,7 @@ These exist and are not covered above (`bins/vox-server/src/flags.rs`, `main.rs`
   undone. vox.fail runs `--no-snapshots`: there, Litestream's copy in R2 is the history.
 - **Testing and tools:** `--trust-moves` (positions taken unchecked; test and automation worlds),
   `--props <folder>` (default `data/props`), `--blocks <file>`, `--link-base <url>` (where
-  neighbouring worlds dial). `VOX_WEATHER_PRESTEP=<secs>` (default 120, at most 7200) is how long
+  neighbouring worlds dial). `VOX_WEATHER_PRESTEP=<secs>` (default 120, held to 0 to 3600) is how long
   the air is run before anyone arrives; a test knob for shots of a weather already under way.
 - **vox-host:** `--data <dir>` (default `.`); dungeon copies: `--instance-idle <minutes>` (5),
   `--instances-most <n>` (50), `--instance-players <n>` (8).
