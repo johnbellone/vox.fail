@@ -1,4 +1,27 @@
 ## 2026-11-29
+* **Update** [2026-11-29T04:14:08Z]: Updated concept `architecture/production-scaling-plan.md`. — Cost and alternatives: flat-price server, Oracle ARM prices, owner-hosted worlds; beads vox-6iq.5.15 to .5.21.
+* **Update** [2026-11-29T04:06:37Z]: Updated concept `status/project-audit-2026-11-28.md`. — Production scaling beads added (vox-6iq.5).
+* **Relate** [2026-11-29T04:06:37Z]: Linked `architecture/deployment.md` to `architecture/production-scaling-plan.md` (Proposed changes to the one-container deployment as players grow: caps, container size, splitting the directory and worlds.).
+* **Relate** [2026-11-29T04:06:37Z]: Linked `status/player-capacity-estimate.md` to `architecture/production-scaling-plan.md` (The four-step plan to raise these numbers on vox.fail, with costs.).
+* **Creation** [2026-11-29T04:06:30Z]: Documented concept `architecture/production-scaling-plan.md` (Plan (proposed): Scaling vox.fail in Production); set stale_after 2027-01-28. — Recommendations for scaling production after the capacity estimate; beads under vox-6iq.5.
+* **Relate** [2026-11-29T04:01:13Z]: Linked `project/game-mode-ideas.md` to `status/player-capacity-estimate.md` (The per-world player limit that bounds any mode gathering a crowd.).
+* **Relate** [2026-11-29T04:01:13Z]: Linked `status/project-audit-2026-11-28.md` to `project/game-mode-ideas.md` (Ten game modes that build on what only this project has, following the audit's gameplay findings.).
+* **Relate** [2026-11-29T04:01:13Z]: Linked `status/project-audit-2026-11-28.md` to `status/player-capacity-estimate.md` (How many players a world holds as built, and why pose relay is the limit.).
+* **Update** [2026-11-29T04:01:09Z]: Updated concept `status/project-audit-2026-11-28.md`. — GitHub issues #50 to #58 opened for the user-facing bugs; five more beads.
+* **Creation** [2026-11-29T03:59:24Z]: Documented concept `project/game-mode-ideas.md` (Game Modes Only This Project Could Do (Ideas, 2026-11-28)); set stale_after 2027-02-27. — Ideas from the audit follow-up; proposals only, nothing decided or built.
+* **Creation** [2026-11-29T03:59:24Z]: Documented concept `status/player-capacity-estimate.md` (Player Capacity: An Estimate from the Code (2026-11-28)); set stale_after 2027-01-28. — Capacity estimate from reading the pose relay and the hosting design; arithmetic, not measurement.
+* **Update** [2026-11-29T03:55:38Z]: Updated concept `status/project-audit-2026-11-28.md`. — Recorded the beads filed from the audit (epic vox-6iq, 61 beads).
+* **Relate** [2026-11-29T03:43:58Z]: Linked `status/project-audit-2026-11-28.md` to `architecture/controls-and-hud-design.md` (Health and inventory are designed there but not built; the audit ranks prop use and visits ahead of them.).
+* **Relate** [2026-11-29T03:43:58Z]: Linked `status/project-audit-2026-11-28.md` to `architecture/world-editor-design.md` (The editor as designed and built, which the audit's editor bugs and recommendations are measured against.).
+* **Relate** [2026-11-29T03:43:58Z]: Linked `status/project-audit-2026-11-28.md` to `status/render-hot-path.md` (The measured meshing and water costs the graphics findings build on.).
+* **Relate** [2026-11-29T03:43:58Z]: Linked `status/roadmap.md` to `status/project-audit-2026-11-28.md` (The 2026-11-28 audit's ranked recommendations for engineering practice, gameplay, graphics and the editor.).
+* **Creation** [2026-11-29T03:43:51Z]: Documented concept `status/project-audit-2026-11-28.md` (Project Audit (2026-11-28): Engineering Practice, Gameplay, Graphics and the Editor); set stale_after 2027-01-28. — Audit of the v0.2 branch by four read-only reviews plus a clippy run; findings and ranked recommendations, nothing changed in code.
+* **Relate** [2026-11-29T03:33:48Z]: Linked `technologies/bounding-volume-hierarchy.md` to `architecture/chunk-streaming-design.md` (Streaming interest and chunk grids are the uniform-grid alternative to a BVH for moving players.).
+* **Relate** [2026-11-29T03:33:48Z]: Linked `decisions/far-field-svo-and-raymarch.md` to `technologies/bounding-volume-hierarchy.md` (Why a BVH is not used for the far field, and the instancing option that would use one.).
+* **Relate** [2026-11-29T03:33:48Z]: Linked `technologies/bounding-volume-hierarchy.md` to `decisions/far-field-svo-and-raymarch.md` (The 64-tree already does a BVH's job for voxels; an instanced far field would add a BVH of placements above it.).
+* **Update** [2026-11-29T03:33:48Z]: Updated concept `technologies/bounding-volume-hierarchy.md`. — Fix the far-field cross-reference.
+* **Creation** [2026-11-29T03:33:34Z]: Documented concept `technologies/bounding-volume-hierarchy.md` (Bounding Volume Hierarchies: Where They Would and Would Not Help); set stale_after 2027-02-27. — Analysis of bounding volume hierarchies against the current code (2026-11-28); recommendations only, nothing adopted.
+* **Creation** [2026-11-29T03:18:11Z]: Documented concept `decisions/block-state-fire-snow-collision.md` (Decision: Block State, Plant Collision, Fire, Snow and Icicles for Release 0.2). — Design for release 0.2 (epic vox-q6h)
 * **Relate** [2026-11-29T00:16:18Z]: Linked `architecture/biomes-design.md` to `architecture/ground-relief-design.md` (the other part of generated ground).
 * **Update** [2026-11-29T00:16:15Z]: Updated concept `architecture/biomes-design.md`. — As built after the follow-ups
 * **Update** [2026-11-29T00:16:05Z]: Updated concept `architecture/biomes-design.md`. — Follow-ups built: painted biomes, ambience, rules

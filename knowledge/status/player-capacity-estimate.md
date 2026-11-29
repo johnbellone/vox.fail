@@ -1,0 +1,44 @@
+---
+type: Analysis
+title: "Player Capacity: An Estimate from the Code (2026-11-28)"
+description: "About 25 to 40 players a world on a full core as built, because every pose goes to every player; 150 to 300 with pose interest filtering; thousands across an atlas; nothing load-tested."
+tags: [status, analysis, scaling, performance, vox-server, networking]
+generated: { by: agent/mcp, at: "2026-11-29T04:06:37Z" }
+status: draft
+stale_after: 2027-01-28
+---
+
+# Player Capacity: An Estimate from the Code (2026-11-28)
+
+Arithmetic from the code, not a measurement. There is no load test in the repository; writing one (`vox-6iq.1.17`) comes before trusting any number here.
+
+## As built
+About **25 to 40 players in one world on a full core**, and about **10 to 20 across the whole live site** on the container the hosting design calls for.
+
+The configured cap is 100 a world (`max_players`, `bins/vox-server/src/lib.rs:178`), but pose relay runs out first. A pose is about 233 bytes, sent 30 times a second (`POSE_HZ`, `crates/vox-world/src/proto.rs:23`; about 7 KB/s a player, `proto.rs:330`). The server relays each accepted pose to every other player and watcher in the world with no distance filter (`broadcast`, `bins/vox-server/src/world.rs:390`, called from the `Pose` arm near `:2064`). Cost grows with the square of the player count, on the one thread that owns the world:
+
+| Players in one world | Each client receives | Server sends | Sends a second |
+|---|---|---|---|
+| 16 | 105 KB/s | 13 Mbit/s | 7,200 |
+| 30 | 203 KB/s | 49 Mbit/s | 26,100 |
+| 50 | 343 KB/s | 137 Mbit/s | 73,500 |
+| 100 | 693 KB/s | 554 Mbit/s | 297,000 |
+
+## Other limits, in the order they are likely to bite
+- **The production box:** a "basic" Cloudflare container (a quarter of a vCPU, 1 GiB) holds the directory and every running world (`docs/design/cloudflare-hosting.md:53`, `:187`).
+- **Join bursts:** each player's chunk stream defaults to 1 MB/s (`DEFAULT_KBPS`, `bins/vox-server/src/interest.rs`), so 30 arriving together ask for 30 MB/s.
+- **The browser:** each visible player is a rigged, animated model; 40 to 60 on screen is a guess at the client's limit, unmeasured.
+- **Voice** is not a limit: 8 KB/s a speaker, nearby only (16 m), though the audience is found by scanning every player for each packet.
+- **The directory** is not a limit: worlds report to it once a minute.
+
+## Where it could go
+- **150 to 300 a world on a core** with poses sent by interest: only to players within view, at a lower rate with distance (`vox-6iq.1.16`). Edits and chunks are already filtered this way (`interest.rs`).
+- **Thousands on one map:** an atlas is a grid of 256 m tiles, each its own world on its own thread, so a multi-core host spreads players across tiles. One crowded tile still has the per-world limit, and neighbours' border forwarding (ADR 0005, `docs/design/gateway.md`) adds cost per hop.
+
+## What would change these numbers
+A measured bot run (`vox-6iq.1.17`); a larger container; a smaller or delta-coded pose; a per-world thread budget in `vox-host`.
+
+Related: `status/project-audit-2026-11-28`, `architecture/chunk-streaming-design`, `architecture/world-scaling-design`.
+
+# Related Concepts
+- [Plan (proposed): Scaling vox.fail in Production](../architecture/production-scaling-plan.md): The four-step plan to raise these numbers on vox.fail, with costs.
