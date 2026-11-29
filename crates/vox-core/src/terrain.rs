@@ -195,6 +195,82 @@ pub fn fill(world: &mut World, t: &Tile, palette: &[String]) {
     }
 }
 
+/// Most columns one regrow may cover (a painting of 16 × 16 cells, 64 m a side): a regrow is
+/// one build, applied a batch a tick, and its undo is kept like a build's.
+pub const MAX_REGROW_COLUMNS: usize = 65_536;
+
+/// Why a painting's ground can't be regrown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegrowWhy {
+    /// it covers more than [`MAX_REGROW_COLUMNS`]
+    TooBig,
+    /// the world's palette has none of the biome's top blocks
+    NoBlocks,
+}
+
+/// Regrowing the ground under a painted biome (`docs/design/biomes.md`, *Regrow*): in each column
+/// the painting covers, the top block, if it is natural ground (any biome's `ground.top` or
+/// `ground.under`, by name in `palette`), becomes one of `biome`'s top blocks, picked per column
+/// by the same hash [`fill`] uses (`seed`, and `offset` the tile's place on the map in blocks, so
+/// an atlas tile regrows as it would have been generated). Anything else on top (water, a placed
+/// block of another kind, nothing) leaves the column as it is: painting a forest over a road
+/// doesn't dig the road up. Only the surface changes; what's under it stays. The changes come
+/// back as (cell, new block), only where the block differs, for the server to apply as a build.
+pub fn regrow(world: &World, paint: &crate::entity::BiomePaint, biome: crate::biome::BiomeId, palette: &[String], seed: u64, offset: [i32; 2]) -> Result<Vec<([i32; 3], u16)>, RegrowWhy> {
+    let c = crate::biome::CELL;
+    let columns = usize::from(paint.size[0]) * usize::from(paint.size[1]) * (c as usize) * (c as usize);
+    if columns > MAX_REGROW_COLUMNS {
+        return Err(RegrowWhy::TooBig);
+    }
+    let id = |name: &str| palette.iter().position(|n| n == name).map(|i| i as u16 + 1);
+    let table = crate::biome::table();
+    let tops: Vec<Option<u16>> = table.get(biome).ground.top.iter().map(|n| id(n)).collect();
+    if tops.iter().all(Option::is_none) {
+        return Err(RegrowWhy::NoBlocks);
+    }
+    let natural: Vec<u16> = table.biomes.iter().flat_map(|b| b.ground.top.iter().chain(std::iter::once(&b.ground.under))).filter_map(|n| id(n)).collect();
+    let b = world.bounds;
+    let (lo_x, lo_z) = (paint.at[0].saturating_mul(c), paint.at[1].saturating_mul(c));
+    let (hi_x, hi_z) = (lo_x.saturating_add(i32::from(paint.size[0]) * c), lo_z.saturating_add(i32::from(paint.size[1]) * c));
+    let mut out = Vec::new();
+    for x in lo_x.max(b.lo[0])..hi_x.min(b.hi[0]) {
+        for z in lo_z.max(b.lo[2])..hi_z.min(b.hi[2]) {
+            let Some((y, old)) = top_block(world, x, z) else { continue };
+            if !natural.contains(&old) {
+                continue;
+            }
+            let (ax, az) = (offset[0].wrapping_add(x), offset[1].wrapping_add(z));
+            let pick = (mix(seed ^ (ax as u64) << 32 ^ az as u64) % tops.len() as u64) as usize;
+            // a top block the palette lacks falls back to one it has
+            let Some(new) = tops[pick].or_else(|| tops.iter().flatten().next().copied()) else { continue };
+            if new != old {
+                out.push(([x, y, z], new));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The highest block in column `(x, z)` and its height, skipping empty chunks.
+fn top_block(world: &World, x: i32, z: i32) -> Option<(i32, u16)> {
+    let b = world.bounds;
+    let ch = crate::world::CHUNK;
+    let mut y = b.hi[1] - 1;
+    while y >= b.lo[1] {
+        if world.chunk(crate::world::ChunkKey::of([x, y, z])).is_none_or(|k| k.is_empty()) {
+            // down to the top of the chunk below
+            y = y.div_euclid(ch) * ch - 1;
+            continue;
+        }
+        let v = world.get([x, y, z]);
+        if v != 0 {
+            return Some((y, v));
+        }
+        y -= 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +358,43 @@ mod tests {
             let got = w.get([x, top, z]);
             assert_eq!(palette.get(usize::from(got).wrapping_sub(1)).map(String::as_str), Some(block), "{want} at {ax},{az}");
         }
+    }
+
+    #[test]
+    fn regrow_rewrites_natural_ground_only() {
+        use crate::entity::BiomePaint;
+        let palette: Vec<String> = ["grass", "dirt", "stone", "water", "sand", "planks"].map(String::from).to_vec();
+        let id = |n: &str| palette.iter().position(|p| p == n).unwrap() as u16 + 1;
+        let bounds = Bounds { lo: [0, 0, 0], hi: [64, 64, 64] };
+        let mut w = World::new(bounds, palette.len() as u16);
+        for x in 0..32 {
+            for z in 0..32 {
+                w.set([x, 9, z], id("dirt"));
+                w.set([x, 10, z], id("grass"));
+            }
+        }
+        // a hand-built floor, a pond and a hole stay as they are
+        w.set([1, 11, 1], id("planks"));
+        w.set([2, 11, 2], id("water"));
+        w.set([3, 10, 3], 0);
+        w.set([3, 9, 3], 0);
+        let desert = crate::biome::table().id("desert").unwrap();
+        let p = BiomePaint { at: [0, 0], size: [1, 1], biome: "desert".into() };
+        let got = regrow(&w, &p, desert, &palette, 0, [0, 0]).unwrap();
+        // 16 × 16 columns, less the three left as they are
+        assert_eq!(got.len(), 16 * 16 - 3);
+        assert!(got.iter().all(|&(c, b)| c[1] == 10 && b == id("sand") && c[0] < 16 && c[2] < 16));
+        for c in [[1, 10, 1], [2, 10, 2], [3, 10, 3]] {
+            assert!(!got.iter().any(|&(at, _)| at == c), "{c:?}");
+        }
+        // regrowing what's already there changes nothing; a too-big painting is refused
+        let meadow = crate::biome::table().id("meadow").unwrap();
+        let p2 = BiomePaint { at: [0, 0], size: [1, 1], biome: "meadow".into() };
+        assert!(regrow(&w, &p2, meadow, &palette, 0, [0, 0]).unwrap().is_empty());
+        let big = BiomePaint { at: [0, 0], size: [17, 16], biome: "desert".into() };
+        assert_eq!(regrow(&w, &big, desert, &palette, 0, [0, 0]), Err(RegrowWhy::TooBig));
+        // a palette without any of the biome's tops can't regrow it
+        let snow = crate::biome::table().id("tundra").unwrap();
+        assert_eq!(regrow(&w, &p, snow, &palette, 0, [0, 0]), Err(RegrowWhy::NoBlocks));
     }
 }

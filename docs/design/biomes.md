@@ -320,9 +320,59 @@ biome's colour, and its page has a Paint biome form and an inspector
 (`world.painted_biomes`). [Before and after](biomes/yard-painted-forest.jpg): the yard, and
 the yard with a 12 m forest painted in its corner.
 
-Not yet: collision with plants (you walk through them), ground cover (grass, flowers, ferns),
-"regrow ground" (painting never rewrites blocks), and the server knowing about plants at all
-(removal records).
+**Regrow ground** (`vox_core::terrain::regrow`): painting never rewrites blocks by itself, so
+a desert painted over a lawn kept its grass, and its cacti, which root only on the biome's own
+ground, never came. The painting's inspector now has a **Regrow ground** button. It sends the
+editor's ordinary `build` of the painting (no new message: `ToServer::Build` of a `BiomePaint`
+entity regrows instead of expanding a recipe). The server checks it as it checks a node's Build:
+editors only, the painting's middle in reach, one build per ten seconds. In every column the
+painting covers, the top block, if it is natural ground (any biome's `ground.top` or
+`ground.under`), becomes one of the painted biome's top blocks. Each column picks by the hash
+`terrain::fill` uses, with an atlas tile's seed and place, so a regrown tile matches what
+generation would have made. Placed blocks, water, empty columns and other people's plots are
+left as they are; only the surface changes. It is applied as a build (a batch a tick, every
+block an ordinary edit everyone sees) and undone like one. At most 16 × 16 cells (64 m a side,
+`MAX_REGROW_COLUMNS`) go at once; bigger paintings are refused as too big. The client now looks
+at the ground under shown plants again, a few each frame in turn, so a plant whose ground is
+dug out, built over or regrown goes, and the cell is tried again: after a regrow the new
+biome's plants come in within seconds.
+
+### Plant collision (recommended, not built)
+
+Today you walk through every plant: only the client grows them. What should stop you, and how:
+
+- **Solid:** trunks and thick limbs (wood, cactus), up to head height. That is what you'd walk
+  into, and it makes a forest something to find a way through.
+- **Not solid:** leaves, grass, flowers, ferns, seagrass, kelp and coral. Blocking on these
+  snags the player on things they can't see the edge of, and ground cover is everywhere. They
+  may bend away from you in the shader instead. Dense cover can slow you slightly, client
+  only, as a biome's walking speed is (it only slows, so the server's move checks need nothing).
+- **At block size, not voxel size:** the solid part of a plant is reduced to 0.25 m block cells
+  (a cell is solid when about a quarter of its 4 × 4 × 4 voxels are wood). Collision at
+  6.25 cm would be 64 times the cells and would catch on single voxels, and the body already
+  moves on the block grid.
+- **The same cells on both sides:** the server checks moves (`vox_core::moves`) and the client
+  predicts them (`vox_core::body`), so both must stop you at the same trunk. Both can derive the
+  cells without sending them. Placement is `biome::plant`, a hash. The root is the top block of
+  the column, which both have. The shape is `vox_art::grow`, which uses only exactly rounded
+  float operations so a seed grows the same plant natively and in wasm. The cells join the
+  blocked test next to the props', `body::with_props(blocks, &occupancy)`, as a per-zone
+  `Occupancy` of plant cells. They are recomputed for a zone when an edit there changes a
+  root, as props are by the cells a build changes.
+- **Cost:** at most one plant per 4 m cell, a handful of trunk cells each; the server grows only
+  the zones players are in, once, and keeps the cells. Growing is the expensive part, so the
+  solid cells could come from the plant's trunk alone (its first rods, before the crown) rather
+  than the whole grown shape.
+- **Hand-built worlds:** a painted area's plants are seeded from the world's name, which the
+  server knows, so painted forests collide too.
+- **Later, removal records:** felling a tree or clearing grass needs a per-zone list of removed
+  plant cells, kept with the zone and sent with its chunks, so both sides skip them.
+
+Order: trunk cells in `vox-core` used by prediction and the server's move checks (with a test
+that both sides get the same cells for a tile), then bending cover, then removal records.
+
+Not yet: plant collision (above), ground cover as its own pass (grass, flowers, ferns), and the
+server knowing about plants at all.
 
 ## Open questions
 
@@ -331,5 +381,6 @@ Not yet: collision with plants (you walk through them), ground cover (grass, flo
 - Whether the first set is right, and whether any biome should be rare and special (crystal
   fields, using `crystal` and `lumen`).
 - Whether plot builders may paint biomes at all, or only owners and editors.
-- Whether painting should be allowed to rewrite existing natural ground immediately rather than
-  waiting for "regrow ground".
+- Whether painting should also regrow automatically (today it's the editor's explicit Regrow
+  ground, so painting stays undoable without touching blocks), and whether regrow should also
+  rewrite the `under` layer (a dug hole in a regrown desert still shows dirt).
