@@ -78,6 +78,7 @@ pub enum Component {                   // closed set; each variant has a stable 
     Settings(Settings),                // "vox::Settings" v1: sky, time, weather, hotbar, relief, water, floor, cameras, edges
     Prop(Prop),                        // "vox::Prop" v1 (props.md)
     Node(Node),                        // "vox::Node" v1 (vox-graph)
+    BiomePaint(BiomePaint),            // "vox::BiomePaint" v1: a rectangle of 4 m cells given a biome (biomes.md)
 }
 
 pub struct Portal {

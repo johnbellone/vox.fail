@@ -101,6 +101,23 @@ export interface Node {
   seed: number;
 }
 
+/** The biomes a world may paint, by id (`data/biomes.json`, the order it lists them; a test
+ *  checks the two agree). */
+export const BIOME_IDS = ["meadow", "forest", "desert", "tundra", "swamp", "ash_wastes", "beach", "sea", "space"] as const;
+/** Most cells along one side of a painted biome (`MAX_PAINT_SIDE`): 64 cells of 4 m. */
+export const MAX_PAINT_SIDE = 64;
+/** How far from the origin a painted biome's corner may be, in cells (`MAX_PAINT_CELL`). */
+export const MAX_PAINT_CELL = 2 ** 24;
+
+/** A painted biome (`vox-core::entity::BiomePaint`): a rectangle of 4 m cells (`at`, its corner
+ *  with the lowest x and z; `size`, 1 to 64 cells each way) that is the named biome over whatever
+ *  the world's map says. The newest wins where paintings overlap. */
+export interface BiomePaint {
+  at: [number, number];
+  size: [number, number];
+  biome: string;
+}
+
 /** One entity's data (`vox-core::entity::Component`, externally tagged). */
 export type Component =
   | { Portal: Portal }
@@ -108,7 +125,8 @@ export type Component =
   | { Objective: Objective }
   | { Settings: Settings }
   | { Prop: Prop }
-  | { Node: Node };
+  | { Node: Node }
+  | { BiomePaint: BiomePaint };
 
 /** What the page asks the editor to do (`vox-world::editor::bridge::Command`). */
 export type Command =
@@ -296,7 +314,23 @@ function isNode(v: unknown): v is Node {
   return exact(v, NODE_KEYS) && nodeFieldsOk(v);
 }
 
-/** A component as a command carries it: exactly one of the five kinds, exactly its fields. */
+/** A painted biome's fields, each checked as the bridge does. */
+function biomePaintOk(v: Obj): v is Obj & BiomePaint {
+  const cell = (n: unknown) => Number.isInteger(n) && Math.abs(n as number) < MAX_PAINT_CELL;
+  const side = (n: unknown) => Number.isInteger(n) && (n as number) >= 1 && (n as number) <= MAX_PAINT_SIDE;
+  return (
+    Array.isArray(v.at) &&
+    v.at.length === 2 &&
+    v.at.every(cell) &&
+    Array.isArray(v.size) &&
+    v.size.length === 2 &&
+    v.size.every(side) &&
+    isStr(v.biome) &&
+    (BIOME_IDS as readonly string[]).includes(v.biome)
+  );
+}
+
+/** A component as a command carries it: exactly one of the kinds, exactly its fields. */
 export function isComponent(v: unknown): v is Component {
   const t = tagged(v);
   if (!t) return false;
@@ -314,6 +348,8 @@ export function isComponent(v: unknown): v is Component {
       return isProp(body);
     case "Node":
       return isNode(body);
+    case "BiomePaint":
+      return exact(body, ["at", "size", "biome"]) && biomePaintOk(body);
     default:
       return false;
   }
@@ -322,7 +358,7 @@ export function isComponent(v: unknown): v is Component {
 /** The tags a destination may have, in the order an event is read: the first present wins. */
 const DEST_TAGS = ["Here", "World", "Pair", "Dungeon", "Url"] as const;
 /** The tags a component may have, in the order an event is read: the first present wins. */
-const COMPONENT_TAGS = ["Portal", "Spawn", "Objective", "Settings", "Prop", "Node"] as const;
+const COMPONENT_TAGS = ["Portal", "Spawn", "Objective", "Settings", "Prop", "Node", "BiomePaint"] as const;
 
 /** Reads a destination from an event: the first known tag in `DEST_TAGS`, with only its known
  *  fields, or null when there is no known tag or that tag's body is malformed. */
@@ -386,6 +422,10 @@ export function readComponent(v: unknown): Component | null {
       const node = readNode(body);
       return node ? { Node: node } : null;
     }
+    case "BiomePaint":
+      return has(body, ["at", "size", "biome"]) && biomePaintOk(body)
+        ? { BiomePaint: { at: [body.at[0], body.at[1]], size: [body.size[0], body.size[1]], biome: body.biome } }
+        : null;
   }
 }
 

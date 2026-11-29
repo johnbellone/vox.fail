@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::entity::{Component, Dest, MAX_RADIUS};
+use crate::entity::{Component, Dest, MAX_PAINT_SIDE, MAX_RADIUS};
 use crate::world::{CHUNK, Cell, Chunk, ChunkKey};
 
 /// Half-metre blocks to [`crate::BLOCK_M`] blocks: each old block is this many new ones along
@@ -106,6 +106,11 @@ pub fn component(c: &Component, k: i32) -> Component {
         // 5 cm units, the same at any block size
         Component::Prop(_) => {}
         Component::Node(n) => n.at = n.at.map(|v| v.saturating_mul(k)),
+        // cells are a fixed number of blocks: the same ground is k times as many of them
+        Component::BiomePaint(b) => {
+            b.at = b.at.map(|v| v.saturating_mul(k));
+            b.size = b.size.map(|v| (i64::from(v) * i64::from(k)).clamp(1, i64::from(MAX_PAINT_SIDE)) as u16);
+        }
     }
     c
 }

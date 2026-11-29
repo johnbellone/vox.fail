@@ -317,6 +317,11 @@ pub(crate) fn position(c: &Component) -> Option<[f32; 3]> {
         Component::Objective(o) => Some(o.at),
         Component::Prop(p) => Some(p.at.map(|c| c as f32 / vox_core::entity::PROP_UNITS_PER_BLOCK as f32)),
         Component::Node(n) => Some(n.at.map(|c| c as f32)),
+        // a painted biome is kept in the zone of its middle
+        Component::BiomePaint(b) => {
+            let m = b.middle();
+            Some([m[0], 0.0, m[1]])
+        }
         Component::Settings(_) => None,
     }
 }

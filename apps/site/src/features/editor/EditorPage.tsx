@@ -15,6 +15,7 @@ import { EditorHeader, type Mode } from "./EditorHeader";
 import { EntityList } from "./EntityList";
 import { Inspector } from "./Inspector";
 import { chooseProp, useCatalogue } from "./PropCatalogue";
+import { NewBiomePaint } from "./BiomePaint";
 import { NewNode } from "./NewNode";
 import { NewPortal } from "./NewPortal";
 import { PlaceProp } from "./PlaceProp";
@@ -90,6 +91,9 @@ export function EditorPage() {
   // the Add node form, opened by its button with nothing selected (Advanced only)
   const [nodeOpen, setNodeOpen] = useState(false);
   const closeNode = useCallback(() => setNodeOpen(false), []);
+  // the Paint biome form, opened by its button with nothing selected (Advanced only)
+  const [biomeOpen, setBiomeOpen] = useState(false);
+  const closeBiome = useCallback(() => setBiomeOpen(false), []);
   // the worlds to lead to, and the player's keys to pair with (both for the portal forms)
   const worldList = useApi<Worlds>("/api/worlds");
   const inventory = useApi<Inventory>("/api/inventory");
@@ -311,13 +315,22 @@ export function EditorPage() {
     selectedRow !== undefined && kind in selectedRow.component ? (selectedRow as RowOf<K>) : rowOfKind(entities, kind);
   // the Add node form shows when a button opened it and nothing is selected
   const showNode = isAdvanced && nodeOpen && selectedKind === undefined;
+  const showBiome = isAdvanced && biomeOpen && !showNode && selectedKind === undefined;
   const spawnRow = panelRow("Spawn");
   const objectiveRow = panelRow("Objective");
   const settingsRow = panelRow("Settings");
   // a button opens its panel with nothing selected
   // the Add node form opens with nothing selected, in place of a button's panel
+  const openBiome = () => {
+    setPanelOpen(undefined);
+    setNodeOpen(false);
+    setBiomeOpen(true);
+    setSelected(null);
+    send({ type: "select", entity: null });
+  };
   const openNode = () => {
     setPanelOpen(undefined);
+    setBiomeOpen(false);
     setNodeOpen(true);
     setSelected(null);
     send({ type: "select", entity: null });
@@ -462,6 +475,17 @@ export function EditorPage() {
               />
             )}
           </Stack>
+        ) : showBiome ? (
+          <Stack gap="xs" p="sm" w={{ base: "100%", md: 280 }} style={{ flexShrink: 0 }}>
+            <NewBiomePaint
+              spot={spot?.spot}
+              edits={edits}
+              submit={submit}
+              retry={retry}
+              forget={forget}
+              onClose={closeBiome}
+            />
+          </Stack>
         ) : showNode ? (
           <Stack gap="xs" p="sm" w={{ base: "100%", md: 280 }} style={{ flexShrink: 0 }}>
             <NewNode
@@ -506,6 +530,9 @@ export function EditorPage() {
           )}
           <Button size="xs" variant="default" onClick={openNode}>
             Add node
+          </Button>
+          <Button size="xs" variant="default" onClick={openBiome}>
+            Paint biome
           </Button>
         </Group>
       )}

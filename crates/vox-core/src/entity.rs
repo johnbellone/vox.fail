@@ -212,6 +212,43 @@ impl Node {
     pub const VERSION: u16 = 1;
 }
 
+/// Most cells along one side of a painted biome: 64 cells of 4 m, 256 m (a tile's width).
+pub const MAX_PAINT_SIDE: u16 = 64;
+/// How far from the origin a painted biome's corner may be, in cells (so its blocks, sixteen
+/// to a cell, never overflow).
+pub const MAX_PAINT_CELL: i32 = 1 << 24;
+
+/// A painted biome (`docs/design/biomes.md`, *Painted biomes*): a rectangle of the world's
+/// 4 m cells (`biome::CELL` blocks each) that is the named biome, over whatever the world's map
+/// or its one biome says. Where painted biomes overlap, the later one (the higher entity id)
+/// wins. Painting changes the look, the weather where you stand, the sounds, the rules and
+/// the plants there; it never rewrites blocks.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BiomePaint {
+    /// the corner with the lowest x and z, in cells
+    pub at: [i32; 2],
+    /// how many cells along x and z: each 1 to [`MAX_PAINT_SIDE`]
+    pub size: [u16; 2],
+    /// the biome's id in `data/biomes.json` (`"forest"`)
+    pub biome: String,
+}
+
+impl BiomePaint {
+    pub const VERSION: u16 = 1;
+
+    /// Its middle, in blocks (on the ground plane).
+    pub fn middle(&self) -> [f32; 2] {
+        let c = crate::biome::CELL as f32;
+        [(self.at[0] as f32 + f32::from(self.size[0]) * 0.5) * c, (self.at[1] as f32 + f32::from(self.size[1]) * 0.5) * c]
+    }
+
+    /// Does it cover block column `(x, z)`?
+    pub fn covers(&self, x: i32, z: i32) -> bool {
+        let (cx, cz) = (x.div_euclid(crate::biome::CELL), z.div_euclid(crate::biome::CELL));
+        (self.at[0]..self.at[0] + i32::from(self.size[0])).contains(&cx) && (self.at[1]..self.at[1] + i32::from(self.size[1])).contains(&cz)
+    }
+}
+
 /// One entity's data. Never reorder or remove a variant; new ones go at the end.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Component {
@@ -221,6 +258,7 @@ pub enum Component {
     Settings(Settings),
     Prop(Prop),
     Node(Node),
+    BiomePaint(BiomePaint),
 }
 
 impl Component {
@@ -233,6 +271,7 @@ impl Component {
             Component::Settings(_) => "vox::Settings",
             Component::Prop(_) => "vox::Prop",
             Component::Node(_) => "vox::Node",
+            Component::BiomePaint(_) => "vox::BiomePaint",
         }
     }
 
@@ -245,6 +284,7 @@ impl Component {
             Component::Settings(_) => Settings::VERSION,
             Component::Prop(_) => Prop::VERSION,
             Component::Node(_) => Node::VERSION,
+            Component::BiomePaint(_) => BiomePaint::VERSION,
         }
     }
 
@@ -281,6 +321,10 @@ impl Component {
                 if let Some(r) = &mut n.recipe {
                     *r = strip_layout_control(r);
                 }
+            }
+            Component::BiomePaint(b) => {
+                b.biome = strip_control(&b.biome);
+                b.size = b.size.map(|s| s.clamp(1, MAX_PAINT_SIDE));
             }
             Component::Spawn(_) | Component::Settings(_) => {}
         }
@@ -362,6 +406,16 @@ impl Component {
                     Some(r) if r.chars().any(|c| c.is_control() && c != '\n' && c != '\t') => Err(EntityWhy::Invalid),
                     _ => Ok(()),
                 }
+            }
+            Component::BiomePaint(b) => {
+                text(&b.biome, MAX_ID)?;
+                if !b.size.iter().all(|s| (1..=MAX_PAINT_SIDE).contains(s)) {
+                    return Err(EntityWhy::TooBig);
+                }
+                if !b.at.iter().all(|c| c.abs() < MAX_PAINT_CELL) || crate::biome::table().id(&b.biome).is_none() {
+                    return Err(EntityWhy::Invalid);
+                }
+                Ok(())
             }
         }
     }

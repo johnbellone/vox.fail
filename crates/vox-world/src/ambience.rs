@@ -104,7 +104,7 @@ impl AssetLoader for LoopLoader {
 
 /// The weight of each biome's sound round the camera (out of 1), from the same nine samples
 /// as the look.
-pub fn weights(src: &biome::Source, x: i32, z: i32, ground: impl Fn(i32, i32) -> i32) -> Vec<(String, f32)> {
+pub fn weights(src: &biome::Lookup, x: i32, z: i32, ground: impl Fn(i32, i32) -> i32) -> Vec<(String, f32)> {
     let mut out: Vec<(String, f32)> = Vec::new();
     let mut total = 0.0;
     for i in -1..=1 {
@@ -112,7 +112,7 @@ pub fn weights(src: &biome::Source, x: i32, z: i32, ground: impl Fn(i32, i32) ->
             let (sx, sz) = (x.saturating_add(i * 64), z.saturating_add(j * 64));
             let k = if i == 0 && j == 0 { 4.0 } else { 1.0 };
             total += k;
-            if let Some(name) = &biome::table().get(src.at(sx, sz, ground(sx, sz))).sound {
+            if let Some(name) = src.at(sx, sz, ground(sx, sz)).and_then(|b| biome::table().get(b).sound.as_ref()) {
                 match out.iter_mut().find(|(n, _)| n == name) {
                     Some((_, w)) => *w += k,
                     None => out.push((name.clone(), k)),
@@ -148,12 +148,12 @@ pub fn update(
     mut sinks: Query<&mut AudioSink>,
     mut commands: Commands,
 ) {
-    let mut target: Vec<(String, f32)> = match (w.active(), w.biome_source) {
-        (true, Some(src)) => {
-            let [x, _, z] = w.body.pos.map(|v| v.floor() as i32);
-            weights(&src, x, z, |sx, sz| src.height(sx, sz).unwrap_or(vox_core::terrain::SEA + 40))
-        }
-        _ => Vec::new(),
+    let mut target: Vec<(String, f32)> = if w.active() && w.biomes.any() {
+        let [x, _, z] = w.body.pos.map(|v| v.floor() as i32);
+        let src = &w.biomes;
+        weights(src, x, z, |sx, sz| src.height(sx, sz).unwrap_or(vox_core::terrain::SEA + 40))
+    } else {
+        Vec::new()
     };
     // under water: only the sea's own sound comes through clearly
     let under = cams.single().ok().is_some_and(|t| {
@@ -224,9 +224,10 @@ mod tests {
     #[test]
     fn one_biome_is_all_its_own_sound_and_space_is_silent() {
         let t = biome::table();
-        let w = weights(&biome::Source::One(t.id("forest").unwrap()), 0, 0, |_, _| 40);
+        let one = |n: &str| biome::Lookup { source: Some(biome::Source::One(t.id(n).unwrap())), paint: vec![] };
+        let w = weights(&one("forest"), 0, 0, |_, _| 40);
         assert_eq!(w, vec![("birds".to_string(), 1.0)]);
-        assert!(weights(&biome::Source::One(t.id("space").unwrap()), 0, 0, |_, _| 40).is_empty());
+        assert!(weights(&one("space"), 0, 0, |_, _| 40).is_empty());
     }
 
     #[test]

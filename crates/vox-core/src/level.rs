@@ -48,8 +48,9 @@ pub fn settings(text: &str) -> String {
         .unwrap_or_else(|| "{}".into())
 }
 
-/// A level's entities: its doorways (`world.portals`), its objective (`world.objective`), and
-/// the rest of its `world` object as settings. There is no spawn: the server works one out
+/// A level's entities: its doorways (`world.portals`), its objective (`world.objective`), its
+/// painted biomes (`world.painted_biomes`: `{"at": [x, z], "size": [x, z], "biome": "forest"}`,
+/// in 4 m cells, oldest first), and the rest of its `world` object as settings. There is no spawn: the server works one out
 /// from the ground. Each component is tidied and then checked, so an error names the one that
 /// failed.
 pub fn entities(text: &str) -> Result<Vec<Component>, String> {
@@ -99,9 +100,28 @@ pub fn entities(text: &str) -> Result<Vec<Component>, String> {
         let radius = o.get("radius").and_then(|r| r.as_f64()).ok_or("the objective needs a radius")?;
         out.push(Component::Objective(Objective { name: name.to_string(), at, radius: radius as f32 }));
     }
+    if let Some(list) = world.and_then(|w| w.get("painted_biomes")).and_then(|p| p.as_array()) {
+        for (i, b) in list.iter().enumerate() {
+            let pair = |k: &str| -> Option<[i64; 2]> {
+                let a = b.get(k)?.as_array()?;
+                Some([a.first()?.as_i64()?, a.get(1)?.as_i64()?])
+            };
+            let (Some(at), Some(size), Some(biome)) = (pair("at"), pair("size"), b.get("biome").and_then(|x| x.as_str())) else {
+                return Err(format!("painted biome {}: it needs at, size and biome", i + 1));
+            };
+            let cell = |v: i64| i32::try_from(v).map_err(|_| format!("painted biome {}: a corner too far out", i + 1));
+            let side = |v: i64| u16::try_from(v.max(0)).unwrap_or(u16::MAX);
+            out.push(Component::BiomePaint(crate::entity::BiomePaint {
+                at: [cell(at[0])?, cell(at[1])?],
+                size: [side(size[0]), side(size[1])],
+                biome: biome.to_string(),
+            }));
+        }
+    }
     let mut json = world.and_then(|w| w.as_object()).cloned().unwrap_or_default();
     json.remove("portals");
     json.remove("objective");
+    json.remove("painted_biomes");
     out.push(Component::Settings(Settings { json: serde_json::to_string(&json).map_err(|e| e.to_string())? }));
     for c in &mut out {
         c.tidy();
@@ -480,6 +500,18 @@ mod tests {
         let all = entities(text).unwrap();
         let Component::Portal(p) = &all[0] else { panic!("a portal first") };
         assert_eq!(p.to, Dest::Dungeon { name: "crypt".into(), arrive: [0.0, 0.0, 1.0] });
+    }
+
+    #[test]
+    fn painted_biomes_come_from_the_level() {
+        let text = r#"{"world": {"biome": "meadow", "painted_biomes": [{"at": [-4, 2], "size": [8, 70], "biome": "forest"}]}}"#;
+        let all = entities(text).unwrap();
+        // tidied: a side over the cap is brought down to it
+        assert!(all.contains(&Component::BiomePaint(crate::entity::BiomePaint { at: [-4, 2], size: [8, 64], biome: "forest".into() })));
+        let Some(Component::Settings(s)) = all.iter().find(|c| matches!(c, Component::Settings(_))) else { panic!() };
+        assert!(!s.json.contains("painted_biomes") && s.json.contains("meadow"));
+        assert!(entities(r#"{"world": {"painted_biomes": [{"at": [0, 0], "size": [4, 4], "biome": "lava"}]}}"#).is_err());
+        assert!(entities(r#"{"world": {"painted_biomes": [{"at": [0, 0]}]}}"#).is_err());
     }
 
     #[test]

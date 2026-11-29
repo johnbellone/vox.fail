@@ -1,4 +1,5 @@
-//! Graph nodes in edit mode: every Node entity is drawn as a box outline of its footprint, and the
+//! Graph nodes in edit mode: every Node entity is drawn as a box outline of its footprint (and
+//! every painted biome as an outline of its rectangle, `paint_outlines`), and the
 //! selected node's preview, the blocks its recipe would build, is drawn as a translucent ghost.
 //!
 //! The preview is expanded here with the same code the server builds with
@@ -257,6 +258,37 @@ pub fn outlines(w: Res<WorldClient>, entities: Res<WorldEntities>, state: Res<Ed
         let side = n.size.map(f32::from);
         let centre = [0, 1, 2].map(|i| (n.at[i] as f32 + side[i] * 0.5) * size);
         gizmos.cube(Transform::from_translation(Vec3::from(centre)).with_scale(Vec3::from(side) * size), colour);
+    }
+}
+
+/// Draws every painted biome as an outline of its rectangle, at the height of your feet (it
+/// lies on the ground, whatever height that is), in its biome's colour; the selected one
+/// brighter, with posts at its corners.
+pub fn paint_outlines(w: Res<WorldClient>, entities: Res<WorldEntities>, state: Res<EditorState>, mut gizmos: Gizmos) {
+    if !w.active() || !w.ready {
+        return;
+    }
+    let size = w.block_size();
+    let y = (w.body.pos[1] + 0.2) * size;
+    let cell = vox_core::biome::CELL as f32 * size;
+    for (id, (_, c)) in &entities.map {
+        let Component::BiomePaint(b) = c else { continue };
+        let on = state.selected == Some(id.0);
+        let look = vox_core::biome::table().id(&b.biome).map(|i| vox_core::biome::table().get(i).look.fog).unwrap_or([1.0; 3]);
+        let colour = if on {
+            Color::srgba(1.0, 0.85, 0.3, 0.95)
+        } else {
+            Color::srgba((0.35 * look[0]).min(1.0), (0.75 * look[1]).min(1.0), (0.45 * look[2]).min(1.0), 0.8)
+        };
+        let (x0, z0) = (b.at[0] as f32 * cell, b.at[1] as f32 * cell);
+        let (x1, z1) = (x0 + f32::from(b.size[0]) * cell, z0 + f32::from(b.size[1]) * cell);
+        let corners = [Vec3::new(x0, y, z0), Vec3::new(x1, y, z0), Vec3::new(x1, y, z1), Vec3::new(x0, y, z1), Vec3::new(x0, y, z0)];
+        gizmos.linestrip(corners, colour);
+        if on {
+            for c in &corners[..4] {
+                gizmos.line(*c, *c + Vec3::Y * 3.0, colour);
+            }
+        }
     }
 }
 
