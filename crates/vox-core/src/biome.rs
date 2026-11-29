@@ -303,6 +303,48 @@ impl Source {
     }
 }
 
+/// A world's biomes as everyone sees them: where they come from ([`Source`]), with the painted
+/// biomes over it (`entity::BiomePaint`, in entity order: a later one wins where they overlap).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Lookup {
+    pub source: Option<Source>,
+    /// each painting's corner and size (cells) and its biome, oldest first
+    pub paint: Vec<([i32; 2], [u16; 2], BiomeId)>,
+}
+
+impl Lookup {
+    /// The painted biomes from a world's entities, oldest first. One naming a biome this build
+    /// doesn't know is left out.
+    pub fn set_paint<'a>(&mut self, paints: impl IntoIterator<Item = &'a crate::entity::BiomePaint>) {
+        self.paint = paints.into_iter().filter_map(|b| table().id(&b.biome).map(|id| (b.at, b.size, id))).collect();
+    }
+
+    /// Does the world have biomes anywhere (a source, or something painted)?
+    pub fn any(&self) -> bool {
+        self.source.is_some() || !self.paint.is_empty()
+    }
+
+    /// The painted biome covering column `(x, z)`, if any: the newest one there.
+    pub fn painted(&self, x: i32, z: i32) -> Option<BiomeId> {
+        let (cx, cz) = (x.div_euclid(CELL), z.div_euclid(CELL));
+        self.paint
+            .iter()
+            .rev()
+            .find(|(at, size, _)| (at[0]..at[0] + i32::from(size[0])).contains(&cx) && (at[1]..at[1] + i32::from(size[1])).contains(&cz))
+            .map(|(_, _, b)| *b)
+    }
+
+    /// The biome at column `(x, z)` whose ground is at `h`: painted, else the source's.
+    pub fn at(&self, x: i32, z: i32, h: i32) -> Option<BiomeId> {
+        self.painted(x, z).or_else(|| self.source.map(|s| s.at(x, z, h)))
+    }
+
+    /// The generated ground's height there, where the world has a map.
+    pub fn height(&self, x: i32, z: i32) -> Option<i32> {
+        self.source.and_then(|s| s.height(x, z))
+    }
+}
+
 /// A plant rooted in a 4 m cell: which species (`vox-art`'s name), where in the cell (blocks
 /// from its corner), and a seed to grow it from. Deterministic, so every client grows the same.
 #[derive(Debug, Clone, PartialEq)]
@@ -438,6 +480,31 @@ mod tests {
             let r = rules(b, Some(&t.get(b).ground.top[0]));
             assert!((0.2..=1.0).contains(&r.speed) && (0.1..=1.0).contains(&r.gravity));
         }
+    }
+
+    #[test]
+    fn paint_overrides_and_the_newest_wins() {
+        use crate::entity::{BiomePaint, Component};
+        let t = table();
+        let mut l = Lookup { source: Some(Source::One(t.id("meadow").unwrap())), paint: vec![] };
+        let desert = BiomePaint { at: [0, 0], size: [4, 4], biome: "desert".into() };
+        let snow = BiomePaint { at: [2, 2], size: [4, 4], biome: "tundra".into() };
+        l.set_paint([&desert, &snow]);
+        assert_eq!(l.at(5, 5, 40), t.id("desert"));
+        // cell (2, 2) is blocks 32..48: under both, the tundra (newer) wins
+        assert_eq!(l.at(40, 40, 40), t.id("tundra"));
+        assert_eq!(l.at(-1, 5, 40), t.id("meadow"));
+        assert!(Lookup::default().at(0, 0, 0).is_none());
+        // the entity's own checks
+        assert!(Component::BiomePaint(desert.clone()).validate().is_ok());
+        assert!(Component::BiomePaint(BiomePaint { biome: "lava sea".into(), ..desert.clone() }).validate().is_err());
+        assert!(Component::BiomePaint(BiomePaint { size: [0, 3], ..desert.clone() }).validate().is_err());
+        assert!(Component::BiomePaint(BiomePaint { size: [65, 3], ..desert.clone() }).validate().is_err());
+        assert!(Component::BiomePaint(BiomePaint { at: [i32::MAX, 0], ..desert.clone() }).validate().is_err());
+        assert!(desert.covers(63, 0) && !desert.covers(64, 0) && !desert.covers(-1, 0));
+        // rescaled to blocks half the size, the same ground is twice as many cells
+        let r = crate::rescale::component(&Component::BiomePaint(snow), 2);
+        assert_eq!(r, Component::BiomePaint(BiomePaint { at: [4, 4], size: [8, 8], biome: "tundra".into() }));
     }
 
     #[test]

@@ -209,7 +209,7 @@ impl Plugin for EditorPlugin {
             .add_systems(Update, gizmo::gizmo.after(EditorSystems).after(crate::client::controls).before(pick::select))
             .add_systems(Update, pick::select.after(EditorSystems).after(crate::client::controls))
             .add_systems(Update, ghost::ghost.after(EditorSystems).after(crate::client::controls))
-            .add_systems(Update, (node::outlines, node::node_preview).after(EditorSystems));
+            .add_systems(Update, (node::outlines, node::paint_outlines, node::node_preview).after(EditorSystems));
     }
 }
 

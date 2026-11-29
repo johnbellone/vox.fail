@@ -1,4 +1,4 @@
-# Biomes (phases 1, 2 and 4 built)
+# Biomes (built: map, ground, look, vegetation, painting, sound, rules)
 
 Areas of a world that differ from each other: a meadow, a pine forest, dunes, a snowfield, a
 swamp, ash wastes. A biome sets the ground, the plants on it, the air over it (sky, fog,
@@ -306,8 +306,23 @@ the sounds, and each loop fades towards its weight; under water everything but t
 muffled. They're WAV, read by `avatar_voice::wav` into an asset Bevy's audio plays (it decodes
 only Ogg as built), on the desktop and in the browser.
 
+**Painted biomes** (phase 3): a painted biome is an entity, `entity::BiomePaint`: a rectangle
+of 4 m cells (corner and size, each side 1 to 64 cells) and a biome id, rather than the
+per-zone grid sketched above, so placing, changing, moving, removing and undoing come from the
+entity machinery as they are. Where paintings overlap the newest wins
+(`biome::Lookup::painted`). The server's rules are the entities': owners and editors paint
+(Advanced), builders don't; the middle must be in reach, measured on the ground plane at the
+editor's height. Painting changes the look, the weather where you stand, the sounds, the rules
+and the plants there, never blocks; plants grow in a painted area of a hand-built world too
+(painting a forest is saying where trees go). The editor draws each one as an outline in its
+biome's colour, and its page has a Paint biome form and an inspector
+(`apps/site/src/features/editor/BiomePaint.tsx`). A level may list them too
+(`world.painted_biomes`). [Before and after](biomes/yard-painted-forest.jpg): the yard, and
+the yard with a 12 m forest painted in its corner.
+
 Not yet: collision with plants (you walk through them), ground cover (grass, flowers, ferns),
-painted biomes (phase 3, `vox-77m`),  and the server knowing about plants at all (removal records).
+"regrow ground" (painting never rewrites blocks), and the server knowing about plants at all
+(removal records).
 
 ## Open questions
 

@@ -165,6 +165,14 @@ fn cell_of(at: [f32; 3]) -> Cell {
 
 /// Is the cell within reach of the player's eyes? Measured from the middle of the cell.
 /// Without a known position nothing is in reach.
+/// Where a painted biome counts as placed: its middle, at the height of the editor's feet (it
+/// lies on the ground plane, so how high you fly over it doesn't put it out of reach).
+fn paint_cell(ctx: &Ctx, b: &crate::entity::BiomePaint) -> Cell {
+    let m = b.middle();
+    let y = ctx.at.map_or(0, |a| a[1].floor() as i32);
+    [m[0].floor() as i32, y, m[1].floor() as i32]
+}
+
 fn within_reach(at: Option<[f32; 3]>, cell: Cell) -> bool {
     let Some(at) = at else { return false };
     let eye = [at[0], at[1] + EYES, at[2]];
@@ -385,6 +393,7 @@ pub fn check_put(ctx: &Ctx, old: Option<&Component>, new: &Component) -> Result<
         Component::Objective(o) => Some(cell_of(o.at)),
         Component::Prop(p) => Some(prop_cell(p.at)),
         Component::Node(n) => Some(n.at),
+        Component::BiomePaint(b) => Some(paint_cell(ctx, b)),
         Component::Settings(_) => None,
     };
     if let Some(cell) = cell {
@@ -463,6 +472,7 @@ pub fn check_remove(ctx: &Ctx, old: &Component) -> Result<(), EntityWhy> {
         (Role::Editor, Component::Objective(o)) => Some(cell_of(o.at)),
         (Role::Editor, Component::Prop(p)) => Some(prop_cell(p.at)),
         (Role::Editor, Component::Node(n)) => Some(n.at),
+        (Role::Editor, Component::BiomePaint(b)) => Some(paint_cell(ctx, b)),
     };
     if let Some(cell) = cell {
         check_cell(ctx, cell)?;
@@ -734,6 +744,22 @@ mod tests {
             recipe: None,
             seed: 0,
         })
+    }
+
+    #[test]
+    fn editors_paint_biomes_in_reach_and_builders_dont() {
+        // 2 x 2 cells round the origin: its middle is block (0, 0)
+        let paint = |at: [i32; 2]| Component::BiomePaint(crate::entity::BiomePaint { at, size: [2, 2], biome: "desert".into() });
+        let plots = [plot(&[1])];
+        let builder = ctx(Role::Builder, Some(1), Some([0.5, 40.0, 0.5]), &plots, &floor);
+        assert_eq!(check_put(&builder, None, &paint([-1, -1])), Err(EntityWhy::NotYours));
+        assert_eq!(check_remove(&builder, &paint([-1, -1])), Err(EntityWhy::NotYours));
+        // an editor flying 10 m over it reaches it: it's measured on the ground plane at their height
+        let editor = ctx(Role::Editor, Some(1), Some([0.5, 40.0, 0.5]), &plots, &floor);
+        assert_eq!(check_put(&editor, None, &paint([-1, -1])), Ok(()));
+        assert_eq!(check_remove(&editor, &paint([-1, -1])), Ok(()));
+        assert_eq!(check_put(&editor, None, &paint([10, 0])), Err(EntityWhy::TooFar));
+        assert_eq!(check_put(&editor, None, &paint([40, 0])), Err(EntityWhy::Outside));
     }
 
     #[test]

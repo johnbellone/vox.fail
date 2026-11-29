@@ -1,9 +1,9 @@
 ---
 type: Design
-title: "Design (phases 1, 2 and 4 built): Biomes"
-description: "A seeded biome map (vox-core::biome, data/biomes.json) shapes and fills generated ground, tints the client's sky and haze and shifts its weather, and grows procedural plants at 6.25 cm on generated ground; painting, sound and rules are follow-ups."
+title: "Design (built): Biomes"
+description: "A seeded biome map (vox-core::biome, data/biomes.json) shapes and fills generated ground; painted biomes (BiomePaint entities) override it; the client tints sky and haze, shifts weather, grows procedural plants at 6.25 cm, plays CC0 ambience loops, and applies walking speed and gravity."
 tags: [design, biomes, terrain, generation, vegetation, weather]
-generated: { by: agent/cli, at: "2026-11-28T19:58:40Z" }
+generated: { by: agent/cli, at: "2026-11-29T00:16:18Z" }
 status: stable
 ---
 
@@ -17,9 +17,13 @@ docs/design/biomes.md is the design and its As built section the record.
 - The client blends nine samples round the camera, eased in; tints sky, haze and light, shifts the air (WorldClient::air). Under water the haze turns blue-green.
 - Plants are client-side objects grown by vox_art::grow at a quarter of a block: four variants a species, near at 6.25 cm, far at block size, none past 64 m (40 m in the browser). Not solid yet.
 
-# Follow-ups
+- Painted biomes are entities (BiomePaint: a rectangle of 4 m cells, one biome; the newest wins where they overlap), so placing, moving, removing and undoing are the entity machinery's; owners and editors paint, builders don't. They change look, weather, sound, rules and plants, never blocks; plants grow in painted areas of hand-built worlds too. Levels may list them (world.painted_biomes).
+- Ambience: six real CC0 loops from ESC-50 (credits in assets/sounds/README.md), weighed like the look, muffled under water; played through Bevy audio by a custom source, since Bevy here decodes only Ogg.
+- Rules: walking speed on a biome's natural ground and a gravity factor (space 0.35), applied by the client; the server's move budgets need nothing new (both only slow you; clamped).
 
-Painted biomes (vox-77m), ambience (vox-et6), walking speed and gravity (vox-p6w), plant collision and removal records, ground cover.
+# Not yet
+
+Plant collision and removal records on the server, ground cover, "regrow ground".
 
 # Related Concepts
 - [Design (phases 1-4 built): Ground Relief and Puddles](ground-relief-design.md): the other part of generated ground

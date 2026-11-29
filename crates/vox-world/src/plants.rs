@@ -3,9 +3,9 @@
 //! quarter of a block (6.25 cm), so a branch is thinner than a trunk and a crown has gaps.
 //!
 //! Which plant stands in which 4 m cell comes from the world's seed and the biome there
-//! (`vox_core::biome::plant`), so every client grows the same forest and nothing is sent. Only
-//! generated ground (an atlas) grows plants; a hand-built world gets its biome's look but no
-//! trees it didn't place. A plant
+//! (`vox_core::biome::plant`), so every client grows the same forest and nothing is sent.
+//! Generated ground (an atlas) grows plants, and so does a painted biome anywhere; elsewhere a
+//! hand-built world gets its biome's look but no trees its owner didn't ask for. A plant
 //! roots on the top solid block of its column, and only on its biome's natural ground (a placed
 //! block, water or air stops it), so building over a spot clears it.
 //!
@@ -177,6 +177,8 @@ type Meshes = (Option<Handle<Mesh>>, Option<Handle<Mesh>>);
 pub struct Plants {
     /// for each world, so a new world starts clean
     world: Option<String>,
+    /// the biomes the plants were placed by: painting starts them over
+    biomes: Option<biome::Lookup>,
     solid: Option<Handle<StandardMaterial>>,
     glow: Option<Handle<StandardMaterial>>,
     /// (species, variant, lod) -> its meshes (solid, glowing), built once
@@ -195,14 +197,14 @@ pub struct Plants {
 /// ground for its biome (and the column is loaded). Returns the block above it. The whole
 /// height of the world is looked down, so a plant far below you (seen from a hill, or from
 /// the air) still finds its ground.
-fn root(w: &WorldClient, src: &biome::Source, x: i32, z: i32) -> Option<(i32, biome::BiomeId)> {
+fn root(w: &WorldClient, src: &biome::Lookup, x: i32, z: i32) -> Option<(i32, biome::BiomeId)> {
     let b = w.view.confirmed.bounds;
     let (lo, mut y) = (b.lo[1], b.hi[1] - 1);
     while y > lo {
         let b = w.view.get([x, y, z]);
         if b != 0 && !w.is_liquid(b) {
             let h = src.height(x, z).unwrap_or(y);
-            let biome = src.at(x, z, h);
+            let biome = src.at(x, z, h)?;
             let t = biome::table().get(biome);
             let name = w.block_name(b);
             let natural = t.ground.top.iter().any(|n| n == name) || (biome::table().get(biome).id == "sea" && (name == "sand" || name == "gravel"));
@@ -228,7 +230,7 @@ pub fn update(
     let plants = &mut *plants;
     // a new world: clear everything (the meshes are per species, so they stay)
     let here = (w.active() && w.ready).then(|| w.world.clone());
-    if plants.world != here {
+    if plants.world != here || plants.biomes.as_ref() != Some(&w.biomes) {
         for (_, (e, _)) in plants.shown.drain() {
             commands.entity(e).try_despawn();
         }
@@ -236,10 +238,20 @@ pub fn update(
         plants.todo.clear();
         plants.centre = None;
         plants.world = here;
+        plants.biomes = Some(w.biomes.clone());
     }
-    // only generated ground grows plants: a hand-built world's grass is someone's lawn, and
-    // where trees go there is the owner's to say (painted biomes, later)
-    let (Some(src @ biome::Source::Map { seed, .. }), Some(_)) = (w.biome_source, plants.world.as_ref()) else { return };
+    // generated ground grows plants, and so does a painted biome anywhere: a hand-built
+    // world's grass is someone's lawn, and where trees go there is the owner's to say
+    let src = w.biomes.clone();
+    let seed = match src.source {
+        Some(biome::Source::Map { seed, .. }) => seed,
+        _ if !src.paint.is_empty() => w.world.bytes().fold(0xC0FF_EE00u64, |h, b| h.rotate_left(5) ^ u64::from(b)),
+        _ => return,
+    };
+    let generated = matches!(src.source, Some(biome::Source::Map { .. }));
+    if plants.world.is_none() {
+        return;
+    }
     let Ok(cam) = cams.single() else { return };
     let size = w.block_size();
     let me = cam.translation / size;
@@ -295,8 +307,13 @@ pub fn update(
         looked += 1;
         // which biome, and is there a plant in this cell?
         let (bx, bz) = (c[0] * biome::CELL, c[1] * biome::CELL);
-        let mid_h = src.height(bx + biome::CELL / 2, bz + biome::CELL / 2).unwrap_or(vox_core::terrain::SEA + 40);
-        let cell_biome = src.at(bx + biome::CELL / 2, bz + biome::CELL / 2, mid_h);
+        let (mx, mz) = (bx + biome::CELL / 2, bz + biome::CELL / 2);
+        let mid_h = src.height(mx, mz).unwrap_or(vox_core::terrain::SEA + 40);
+        let cell_biome = if generated { src.at(mx, mz, mid_h) } else { src.painted(mx, mz) };
+        let Some(cell_biome) = cell_biome else {
+            plants.empty.insert(*c, f32::INFINITY);
+            continue;
+        };
         let Some(rooted) = biome::plant(seed, cell_biome, c[0], c[1]) else {
             plants.empty.insert(*c, f32::INFINITY);
             continue;

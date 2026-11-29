@@ -46,6 +46,11 @@ pub fn fly_target(component: &Component) -> Option<[f32; 3]> {
         Component::Node(n) => (n.at.map(|c| c as f32), 0.0),
         // a prop's position is in units of a tenth of a block; its facing is in 15 degree steps
         Component::Prop(p) => (p.at.map(|c| c as f32 / PROP_UNITS_PER_BLOCK as f32), p.yaw as f32 * 15.0),
+        // a painted biome lies on the ground: its middle, from a height that sees most of it
+        Component::BiomePaint(b) => {
+            let m = b.middle();
+            ([m[0], vox_core::in_blocks(16.0), m[1]], 0.0)
+        }
         Component::Settings(_) => return None,
     };
     let yaw = yaw_deg.to_radians();

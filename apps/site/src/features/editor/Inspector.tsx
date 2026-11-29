@@ -4,6 +4,7 @@
 import { Code, Stack, Text } from "@mantine/core";
 import type { Item, WorldEntry } from "../../api/types";
 import type { Command, NodePreview } from "../../game/editor";
+import { BiomePaintInspector } from "./BiomePaint";
 import { NodeInspector } from "./NodeInspector";
 import { PortalInspector } from "./PortalInspector";
 import { PropInspector } from "./PropInspector";
@@ -67,6 +68,17 @@ export function Inspector({ row, nodePreview, catalogue, advanced, worlds, items
           node={row.component.Node}
           blocks={nodePreview?.node === row.entity ? (nodePreview.blocks ?? undefined) : undefined}
           tooBig={nodePreview?.node === row.entity && nodePreview.tooBig}
+          edits={edits}
+          submit={submit}
+          retry={retry}
+          forget={forget}
+        />
+      ) : row && "BiomePaint" in row.component && advanced ? (
+        <BiomePaintInspector
+          key={row.entity}
+          entity={row.entity}
+          seq={row.seq}
+          paint={row.component.BiomePaint}
           edits={edits}
           submit={submit}
           retry={retry}

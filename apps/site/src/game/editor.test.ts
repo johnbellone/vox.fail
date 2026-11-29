@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Component, type Event, isCommand, isEvent, onEvent, readEvent } from "./editor";
+import { BIOME_IDS, type Component, type Event, isCommand, isComponent, isEvent, onEvent, readComponent, readEvent } from "./editor";
 
 const samples = JSON.parse(readFileSync(new URL("./editor.samples.json", import.meta.url), "utf8")) as {
   commands: unknown[];
@@ -416,6 +416,31 @@ describe("no raw HTML in the editor", () => {
       expect(rawHtmlHits(dir).map((p) => basename(p))).toEqual(["bad.tsx"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("painted biomes", () => {
+  test("the page's biomes are data/biomes.json's, in its order", () => {
+    const data = JSON.parse(readFileSync(new URL("../../../../data/biomes.json", import.meta.url), "utf8")) as {
+      biomes: { id: string }[];
+    };
+    expect([...BIOME_IDS] as string[]).toEqual(data.biomes.map((b) => b.id));
+  });
+
+  test("a painting is checked as the bridge checks it", () => {
+    const good = { BiomePaint: { at: [-8, 3], size: [16, 64], biome: "tundra" } };
+    expect(isComponent(good)).toBe(true);
+    expect(readComponent(good)).toEqual(good as Component);
+    for (const bad of [
+      { BiomePaint: { at: [0, 0], size: [0, 4], biome: "forest" } },
+      { BiomePaint: { at: [0, 0], size: [4, 65], biome: "forest" } },
+      { BiomePaint: { at: [2 ** 24, 0], size: [4, 4], biome: "forest" } },
+      { BiomePaint: { at: [0, 0], size: [4, 4], biome: "lava" } },
+      { BiomePaint: { at: [0.5, 0], size: [4, 4], biome: "forest" } },
+      { BiomePaint: { at: [0, 0], size: [4, 4], biome: "forest", extra: 1 } },
+    ]) {
+      expect(isComponent(bad)).toBe(false);
     }
   });
 });
