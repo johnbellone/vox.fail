@@ -158,6 +158,8 @@ impl Directory {
                 report_every: cfg.report_every,
                 instance_host: cfg.instance_host.map(|h| h.trim_end_matches('/').to_string()),
                 atlases: cfg.atlases,
+                reports: cfg.reports.filter(|r| !r.token.trim().is_empty()),
+                sent: Mutex::new(reports::Limiter::default()),
                 tries: Mutex::new(HashMap::new()),
                 hashing: tokio::sync::Semaphore::new(HASHING_AT_ONCE),
                 dummy: Argon2::default()
@@ -240,6 +242,7 @@ impl Directory {
             .route("/api/token", post(token))
             .route("/api/worlds", get(worlds))
             .route("/api/key", get(key))
+            .route("/api/report", post(reports::report))
             .route("/api/wallet", get(game::wallet))
             .route("/api/send", post(game::send))
             .route("/api/inventory", get(game::inventory))

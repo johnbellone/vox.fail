@@ -1,8 +1,10 @@
 // The page vox.fail shows while its server is offline (src/worker.ts serves it): what Vox is and
 // what the worlds look like, and that it's away for now. It asks the directory for nothing, since
-// there is no directory to ask.
+// there is no directory to ask (the shell's Report / Suggest form would only be told so, and
+// offers GitHub instead; the link here goes straight there).
 
-import { Button, Card, Container, Image, Paper, SimpleGrid, Stack, Text, Title } from "@mantine/core";
+import { Anchor, Button, Card, Container, Image, Paper, SimpleGrid, Stack, Text, Title } from "@mantine/core";
+import { ISSUES_URL } from "../../site/src/components/ReportDialog";
 import { mount } from "../../site/src/components/Shell";
 import { Pitch } from "../../site/src/features/home/Pitch";
 import { backTo } from "./back";
@@ -33,6 +35,13 @@ function OfflinePage() {
             <Button variant="light" onClick={() => location.assign(backTo(location.search, location.origin))}>
               Try again
             </Button>
+            <Text fz="sm" c="moon.5">
+              Been offline a long time, or something else wrong?{" "}
+              <Anchor href={ISSUES_URL} target="_blank" rel="noopener noreferrer">
+                Tell us on GitHub
+              </Anchor>
+              .
+            </Text>
           </Stack>
         </Paper>
       </SimpleGrid>

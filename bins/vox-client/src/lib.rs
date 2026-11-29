@@ -186,7 +186,7 @@ pub fn app(start: Start, assets: String) -> App {
         (world::send_pose, world::apply_others).chain().before(bevy::transform::TransformSystems::Propagate),
     );
     #[cfg(target_arch = "wasm32")]
-    app.add_systems(Update, web::fetch_wanted);
+    app.add_systems(Update, (web::fetch_wanted, web::remember_position.after(world::controls)));
     // the editor talks to a page, so it exists only in the browser: its commands come in before
     // the editor acts, its events go out after it
     #[cfg(target_arch = "wasm32")]
@@ -544,6 +544,16 @@ fn report(w: Res<world::WorldClient>, mut said: Local<String>, mut done: Local<b
     }
 }
 
+/// Where the player stands, for the page's bug reports: `{"x":…,"y":…,"z":…}` in blocks, one
+/// decimal, or empty before they're in a world (or if the position isn't a real number).
+#[cfg(any(target_arch = "wasm32", test))]
+fn position_json(ready: bool, pos: [f32; 3]) -> String {
+    if !ready || !pos.iter().all(|v| v.is_finite()) {
+        return String::new();
+    }
+    format!("{{\"x\":{:.1},\"y\":{:.1},\"z\":{:.1}}}", pos[0], pos[1], pos[2])
+}
+
 /// Most editor commands queued between two frames.
 #[cfg(any(target_arch = "wasm32", test))]
 const MAX_QUEUED: usize = 256;
@@ -617,6 +627,21 @@ mod web {
         static UNHEARD: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
         /// events are being handed to the page now (a handler that calls back must not reorder)
         static HANDING: Cell<bool> = const { Cell::new(false) };
+        /// where the player stood last frame, as `position()` gives it (see `position_json`)
+        static POSITION: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
+    /// Keeps the player's position for `position()`, each frame (a few dozen bytes).
+    pub fn remember_position(w: bevy::prelude::Res<super::world::WorldClient>) {
+        let now = super::position_json(w.ready, w.body.pos);
+        POSITION.with(|p| *p.borrow_mut() = now);
+    }
+
+    /// Where the player stands, for the page's bug reports: `{"x":…,"y":…,"z":…}` in blocks, or
+    /// an empty string before they're in a world.
+    #[wasm_bindgen]
+    pub fn position() -> String {
+        POSITION.with(|p| p.borrow().clone())
     }
 
     /// Most events kept for a page that has not installed `vox_editor` yet; the oldest go first.
@@ -757,6 +782,14 @@ mod web {
 mod tests {
     use super::*;
     use vox_core::auth::{self, Character, Claims};
+
+    #[test]
+    fn position_for_reports() {
+        assert_eq!(position_json(true, [12.34, -5.0, 1000.06]), r#"{"x":12.3,"y":-5.0,"z":1000.1}"#);
+        assert_eq!(position_json(false, [1.0, 2.0, 3.0]), "");
+        assert_eq!(position_json(true, [f32::NAN, 0.0, 0.0]), "");
+        assert_eq!(position_json(true, [f32::INFINITY, 0.0, 0.0]), "");
+    }
 
     #[test]
     fn the_editor_queue_is_capped_by_count_and_bytes() {

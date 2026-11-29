@@ -87,3 +87,13 @@ virtual camera.
 Your operating system may show that as a microphone indicator.
 
 **Fix:** turn voice off with **Enable voice** on the Voice screen.
+
+## Something else is wrong, or you have an idea
+
+**Fix:** press **Report / Suggest** in the bottom right corner of any page (in the game, press
+Esc first to free the mouse). Choose **Something's wrong**, **An idea**, **A new avatar** or
+**A new prop**, and fill it in. You do not need a GitHub account: it becomes an issue on the
+project's GitHub, and you get its link to follow it there. **Show what else is sent** lists the
+details that go with it (the page, your browser, the world and where you stand in it, recent
+errors). Your name goes with it only if you are signed in and leave **Include my name** ticked. Issues are public, so do not put
+passwords or anything private in a report.

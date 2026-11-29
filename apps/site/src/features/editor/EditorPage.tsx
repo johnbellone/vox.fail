@@ -9,6 +9,7 @@ import { api, ApiError, messageOf, post, worldUrl } from "../../api/client";
 import { useApi } from "../../api/hooks";
 import type { Inventory, Me, Token, WorldEntry, Worlds } from "../../api/types";
 import { loadClient, webgpuProblem } from "../../game/wasm";
+import { setPageContext } from "../../report/context";
 import { type Command, type NodePreview, type Tool, onEvent, sendCommand } from "../../game/editor";
 import { chooseBlock } from "./BlockPalette";
 import { EditorHeader, type Mode } from "./EditorHeader";
@@ -202,6 +203,7 @@ export function EditorPage() {
       if (!found) throw new Error(want ? `there is no world called ${want}` : "there is no world to edit");
       if (cancelled) return;
       setWorld(found);
+      setPageContext({ world: `${found.name} (${found.id}), editing` });
       document.title = `Edit ${found.name} · Vox`;
       void checkAdvanced(found.id);
       // as the play page does: before megabytes of client, can this browser draw it at all?

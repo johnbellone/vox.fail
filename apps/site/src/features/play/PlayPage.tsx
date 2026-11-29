@@ -9,6 +9,7 @@ import type { Me, Token } from "../../api/types";
 import { Problem } from "../../components/Problem";
 import { Wordmark } from "../../components/Wordmark";
 import { loadClient, webgpuProblem } from "../../game/wasm";
+import { setPageContext } from "../../report/context";
 
 const STAGES = 5;
 // how long the client may take from starting to showing the world before we say it didn't
@@ -51,6 +52,7 @@ export function PlayPage() {
       const world = t.worlds.find((w) => w.name === want) ?? t.worlds[0];
       if (!world) throw new Error("there are no worlds to go to yet");
       document.title = `${world.name} · Vox`;
+      setPageContext({ world: world.id ? `${world.name} (${world.id})` : world.name });
       // before megabytes of client: can this browser draw it at all?
       const why = await webgpuProblem();
       if (why) throw new Error(why);

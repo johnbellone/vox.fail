@@ -2,6 +2,9 @@
 * **Creation** [2026-11-29T20:02:57Z]: Documented concept `status/release-0-2.md` (Release 0.2.0 status (ready to tag)); set stale_after 2027-01-28. — Release 0.2.0 status concept
 * **Update** [2026-11-29T20:02:29Z]: Updated concept `status/current-state.md`. — noop
 * **Update** [2026-11-29T20:02:29Z]: Updated concept `decisions/block-state-fire-snow-collision.md`. — Release 0.2.0 shipped: facts brought up to the final implementation, status stable
+* **Update** [2026-11-29T04:57:12Z]: Updated concept `decisions/alpha-reports-to-github.md`. — reports carry the player's position from the browser client
+* **Update** [2026-11-29T02:21:07Z]: Updated concept `decisions/alpha-reports-to-github.md`. — link related concepts
+* **Creation** [2026-11-29T02:20:54Z]: Documented concept `decisions/alpha-reports-to-github.md` (Closed alpha banner and reports filed as GitHub issues). — Alpha banner and report form (bead vox-34v)
 * **Update** [2026-11-29T04:28:15Z]: Updated concept `status/documentation-drift.md`. — Docs sync of 2026-11-28 (bead vox-2yb): what was fixed, and what is still unchecked.
 * **Update** [2026-11-29T04:14:08Z]: Updated concept `architecture/production-scaling-plan.md`. — Cost and alternatives: flat-price server, Oracle ARM prices, owner-hosted worlds; beads vox-6iq.5.15 to .5.21.
 * **Update** [2026-11-29T04:06:37Z]: Updated concept `status/project-audit-2026-11-28.md`. — Production scaling beads added (vox-6iq.5).

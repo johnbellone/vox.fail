@@ -40,11 +40,20 @@ browser ──► Worker vox-edge (vox.fail/*, apps/edge)
      - `VOX_WORLD_SECRET`;
      - Litestream's two R2 keys.
 3. **The sign-in sites:** run the script again with their secrets in the environment:
-   `VOX_DISCORD_CLIENT_ID=… VOX_DISCORD_CLIENT_SECRET=… VOX_STEAM_KEY=… deploy/cloudflare-setup.sh`.
+   `VOX_DISCORD_CLIENT_ID=… VOX_DISCORD_CLIENT_SECRET=… VOX_STEAM_KEY=… VOX_GITHUB_TOKEN=… deploy/cloudflare-setup.sh`.
    - **Discord:** discord.com/developers/applications → New Application → OAuth2, with the
      redirect `https://vox.fail/auth/discord/return`. Only the `identify` scope is asked for.
    - **Steam:** nothing to register. A Steam Web API key (steamcommunity.com/dev/apikey) lets
      new accounts take their Steam name.
+   - **Reports to GitHub:** the site's Report / Suggest form (every page, and the closed alpha's
+     banner) files issues on johnbellone/vox.fail for people without a GitHub account. Make a
+     fine-grained token (github.com/settings/personal-access-tokens → only that repository →
+     Issues: read and write; nothing else) and pass it as `VOX_GITHUB_TOKEN=…`. Make the labels
+     `alpha`, `bug`, `enhancement`, `avatar` and `prop` in the repository first (an issue is
+     filed without labels if they're missing). Without the token the form says reports are off.
+     Reports are limited to 3 an hour (10 a day) per guest address; signed in, 5 an hour (20 a
+     day) per account and 10 an hour (30 a day) per address; and 60 an hour (200 a day) in all
+     (`bins/vox-directory/src/reports.rs`).
 4. **GitHub:** the `production` environment holds `CLOUDFLARE_API_TOKEN` and
    `CLOUDFLARE_ACCOUNT_ID`, and only `main` and `v*` tags may use it. The token, "vox-edge CI",
    has Workers Scripts, Workers Containers and Cloudchamber Write on the account, and Workers
