@@ -33,6 +33,8 @@ mod rescale;
 // the fire rules and the scheduler's core (docs/design/block-state.md §3 and §4), run by the world
 // thread (`world::sim_step`)
 mod sim;
+// snow on the tops of blocks and plants (docs/design/block-state.md §2), read by the world's sim tick
+mod snow;
 mod snapshot;
 mod world;
 #[allow(unused_imports)]
@@ -175,6 +177,9 @@ pub struct Config {
     pub fire: bool,
     /// most burning cells that spread in one tick; the rest wait their turn (`sim::Fire::step`)
     pub fire_cap: usize,
+    /// snow (docs/design/block-state.md §2): cold snowfall builds up on exposed tops and warm air or
+    /// a gust takes it off. Off: no snow is made or melted. A world with no weather has none.
+    pub snow: bool,
     /// `data/blocks.json`'s text, for the burn rules (`sim::Rules`). None: the built-in defaults.
     pub blocks_json: Option<String>,
 }
@@ -216,6 +221,7 @@ impl Config {
             link_hosted: false,
             fire: true,
             fire_cap: 256,
+            snow: true,
             blocks_json: None,
         }
     }
@@ -728,6 +734,10 @@ struct WorldState {
     sim_env_override: Option<sim::Env>,
     /// the tick a problem was last logged at (fire's refusals are logged at most every 120 ticks)
     sim_logged_at: u64,
+    /// the snow sweep (snow.rs): the chunks it reads next, so every chunk is read in turn
+    snow: snow::SnowSweep,
+    /// the tick snow's refusals were last logged at (every 120 ticks, as fire's)
+    snow_logged_at: u64,
 }
 
 /// A place in a world to reach: a dungeon's objective.

@@ -165,17 +165,30 @@ Block data `"burn": { "ticks": N, "spread": 0..255, "leaves": "char" | "air" }` 
   keep the block and gain `Char = 255`, a grown plant's root gets `PlantChar` and the client
   draws it burnt and stops colliding with its trunk. A block placed into a burning cell clears it
   (the invariant).
-- **Ground snow (field):** per column, in the weather keyframe: `+` when `Env.snowing` and
-  temperature <= 0.5 C and the column is exposed, `-` when warm, in 1/16 block steps to 16.
+- **Ground snow (field):** per column, in the weather keyframe, as a cover from 0 to 1: `+` when the
+  lowest layer's air is at or below 0.5 C and rain falls faster than 0.05 mm/h (`weather.rs`,
+  `snowpack`), `-` when warmer than 0.5 C.
   Drawn by `block.wesl` on exposed top faces (a mesher-computed sky-exposed bit) scaled by the
   block's `snow_hold` (glass 0).
-- **Snow on leaves (state):** a leaf block or plant root with `snow_hold` gains `Snow` from the same
-  rule, and loses it when warm or when wind gusts >= 60 dm/s with a roll below 40; the snow that
+- **Snow on leaves (state):** a leaf block, or the ground under a tree's or snag's root (`snow.rs`,
+  `snow_plant`), with `snow_hold` gains `Snow` only where `Env.snowing`: rain of at least 0.3 mm/h at
+  0.5 C or colder (`sim::Env::from_air`). The ground field needs only 0.05 mm/h, so light snow
+  whitens the ground before it whitens the leaves. Each tick, an exposed top gains a sixteenth on a
+  roll below 90 (of 256); air above 0.5 C takes a sixteenth off on a roll below 120, exposed or not,
+  so a thaw melts a roof's snow too; a gust of >= 60 dm/s takes all of it off an exposed top on a roll
+  below 40. A burning cell holds none, and a `Snow` state on a block that holds none is cleared.
+  The sweep reads four chunks a tick, and a chunk's read covers every tick since its last read. The
+  rolls for those ticks are counted in expectation, not made one by one, so a chunk's rates do not
+  depend on how many chunks the world has. A chunk's first read covers one tick. No cap is needed:
+  a read costs the same over any gap, and the gap is about the chunk count over four. The snow that
   falls adds to the ground column's field below. The client adds a small particle puff when a
   `Snow` state disappears while visible.
-- **Icicles (client):** under an exposed roof edge (a solid cell with an exposed top, air below and
-  solid or air beside) when the column's snow is above 4/16 and the keyframe temperature is within
-  -6..2 C, a cell hash gives each edge cell a length 0..=8 quarter-metre steps; none above 4 C.
+- **Icicles (client):** an icicle hangs in an air cell directly under a solid cell whose top is
+  exposed, and only where at least one of its four horizontal neighbours is air (a sealed cavity
+  gets none). It needs the column's snow at 4/16 or more (250 of 1000) and the keyframe temperature
+  between -6 and 2 C. A cell hash gives each edge cell a base length of 0..=8 quarter-metre steps,
+  and about one edge in three is a gap. From -2 C the length tapers, reaching none at 2 C; colder air
+  never makes it shorter (`vox-core::icicle`).
 
 ## 5. Drawing (`vox-world`)
 

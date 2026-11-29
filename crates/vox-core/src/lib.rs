@@ -28,6 +28,7 @@ pub mod body;
 pub mod edit;
 pub mod entitle;
 pub mod entity;
+pub mod icicle;
 pub mod level;
 pub mod moves;
 pub mod neighbour;

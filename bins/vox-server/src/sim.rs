@@ -23,6 +23,8 @@ pub const MAX_BURN_TICKS: u16 = 1920;
 /// Most cells that may burn at once in one world. Ignition and spread refuse a new fire at this
 /// count, which bounds the burning set and so its memory; `fire_cap` bounds the work per tick.
 pub const MAX_BURNING: usize = 16_384;
+/// A whole block's depth of snow, in 1/16 of a block: the most any block holds (`snow_hold`).
+const SNOW_LAYER: u8 = 16;
 
 /// The six faces, then the four above-diagonals: the cells fire can reach from a burning cell.
 const REACH: [[i32; 3]; 10] = [
@@ -84,8 +86,9 @@ impl Env {
 
     /// The Env for air values: °C, relative humidity as 0 to 1, wind in m/s as (x, y, z), rain in
     /// mm/h. Each value is rounded and clamped. A NaN takes the dry value for its field, so one
-    /// bad reading does not change the others. `snowing` is always false: [`Air`] does not carry
-    /// it, so the caller sets it.
+    /// bad reading does not change the others. `snowing` is true when rain reaches the ground at
+    /// 0.5 C or colder (rain that falls as snow); [`Air`] has no snow of its own, so this is the
+    /// one place it is worked out. A NaN is never snowing.
     ///
     /// [`Air`]: vox_core::weather::Air
     pub fn from_air(temperature_c: f32, humidity01: f32, wind_ms: [f32; 3], rain_mmh: f32) -> Env {
@@ -100,7 +103,8 @@ impl Env {
         let wind = |v: f32| if v.is_nan() { 0 } else { (v * 10.0).round() as i16 };
         let rain_tenths = if rain_mmh.is_nan() { 0 } else { (rain_mmh * 10.0).round().max(0.0) as u16 };
         // wind_ms is (x, y, z) and fire only uses the ground plane
-        Env { temp_dc, humidity, wind_dms: [wind(wind_ms[0]), wind(wind_ms[2])], rain_tenths, snowing: false }
+        let snowing = rain_mmh >= 0.3 && temperature_c <= 0.5;
+        Env { temp_dc, humidity, wind_dms: [wind(wind_ms[0]), wind(wind_ms[2])], rain_tenths, snowing }
     }
 }
 
@@ -133,6 +137,8 @@ pub struct Rules {
     skip_root: Vec<bool>,
     /// the hearth: its id, 0 when the palette has none. It never burns or spreads.
     pub fire_block: u16,
+    /// index = block id: how much snow the block's top holds, in 1/16 of a block (0: none)
+    snow: Vec<u8>,
 }
 
 impl Rules {
@@ -157,6 +163,7 @@ impl Rules {
         let mut water = vec![false; palette.len() + 1];
         let mut skip_root = vec![false; palette.len() + 1];
         let mut fire_block = 0;
+        let mut snow = vec![0u8; palette.len() + 1];
         for (i, name) in palette.iter().enumerate() {
             let id = i + 1;
             let entry = by_name.get(name.as_str()).copied();
@@ -173,12 +180,13 @@ impl Rules {
             // clients place the same plants
             let flame = entry.and_then(|e| e.get("flame")).and_then(|f| f.as_bool()).unwrap_or(false);
             skip_root[id] = water[id] || flame;
+            snow[id] = entry.and_then(|e| e.get("snow_hold")).and_then(parse_snow_hold).unwrap_or(0);
             if name == "fire" {
                 fire_block = id as u16;
                 burn[id] = None;
             }
         }
-        Rules { burn, water, skip_root, fire_block }
+        Rules { burn, water, skip_root, fire_block, snow }
     }
 
     /// How block `block` burns; `None` when it doesn't (air, stone, the hearth, anything unknown).
@@ -189,6 +197,12 @@ impl Rules {
     /// Is `block` water? Water next to a block stops fire from reaching it.
     pub fn is_water(&self, block: u16) -> bool {
         self.water.get(usize::from(block)).copied().unwrap_or(false)
+    }
+
+    /// How much snow block `block` holds on its top, in 1/16 of a block (0 for none: air, and
+    /// every block `data/blocks.json` gives no `snow_hold`).
+    pub fn snow_hold(&self, block: u16) -> u8 {
+        self.snow.get(usize::from(block)).copied().unwrap_or(0)
     }
 
     /// The blocks a plant's root scan passes over: liquid and flame, as the clients' `top_root`
@@ -212,6 +226,12 @@ fn parse_burn(b: &serde_json::Value) -> Option<Burn> {
         _ => return None,
     };
     Some(Burn { ticks, spread, leaves })
+}
+
+/// A `snow_hold` from `data/blocks.json`: 0 to a whole block. Anything else is no hold at all.
+fn parse_snow_hold(v: &serde_json::Value) -> Option<u8> {
+    let n = u8::try_from(v.as_u64()?).ok()?;
+    (n <= SNOW_LAYER).then_some(n)
 }
 
 /// The burn of the blocks the world is built from, used when the palette file gives none.
@@ -804,7 +824,7 @@ mod tests {
     fn env_from_air_clamps_and_takes_dry_for_nan() {
         assert_eq!(
             Env::from_air(-40.0, 0.5, [3.0, 9.0, -2.0], 2.5),
-            Env { temp_dc: -400, humidity: 50, wind_dms: [30, -20], rain_tenths: 25, snowing: false }
+            Env { temp_dc: -400, humidity: 50, wind_dms: [30, -20], rain_tenths: 25, snowing: true }
         );
         assert_eq!(Env::from_air(f32::NAN, f32::NAN, [f32::NAN, 0.0, f32::NAN], f32::NAN), Env::dry());
         let e = Env::from_air(1.0e6, 3.0, [0.0, 0.0, 1.0e6], -4.0);
@@ -812,6 +832,25 @@ mod tests {
         assert_eq!(e.humidity, 100);
         assert_eq!(e.wind_dms, [0, i16::MAX]);
         assert_eq!(e.rain_tenths, 0);
+        // rain that is too light, or falls on warm air, is not snow
+        assert!(!Env::from_air(-5.0, 0.5, [0.0; 3], 0.2).snowing);
+        assert!(!Env::from_air(5.0, 0.5, [0.0; 3], 2.5).snowing);
+        assert!(Env::from_air(0.5, 0.5, [0.0; 3], 0.3).snowing);
+    }
+
+    #[test]
+    fn snow_holds_come_from_the_palette() {
+        let rules = rules();
+        assert_eq!(rules.snow_hold(id("leaves")), 10);
+        // snow is a state on leaves (and plant roots) only: ground snow is the weather's field
+        assert_eq!(rules.snow_hold(id("log")), 0);
+        assert_eq!(rules.snow_hold(id("stone")), 0);
+        assert_eq!(rules.snow_hold(id("glass")), 0, "a block with no hold listed holds none");
+        assert_eq!(rules.snow_hold(0), 0, "air holds none");
+        assert_eq!(Rules::from_palette(&palette(), None).snow_hold(id("leaves")), 0, "no file, no holds");
+        // a hold past a whole block is refused, not clamped
+        let over = r#"{"blocks": [{"name": "x", "snow_hold": 17}]}"#;
+        assert_eq!(Rules::from_palette(&["x".to_string()], Some(over)).snow_hold(1), 0);
     }
 
     #[test]

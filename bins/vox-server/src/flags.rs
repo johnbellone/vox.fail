@@ -9,8 +9,8 @@
 //! its `--listen`, see [`listening`]). Snapshots go next to the world's database (`<db>.snapshots/`) unless turned off or the world is in
 //! memory.
 //!
-//! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3) are here too,
-//! so `vox-host` takes them for every world it runs.
+//! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3) and `--snow off|on`
+//! (snow, §2) are here too, so `vox-host` takes them for every world it runs.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -96,6 +96,11 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
             .filter(|n| (1..=FIRE_CAP_MAX).contains(n))
             .ok_or_else(|| format!("--fire-cap takes a number of cells from 1 to {FIRE_CAP_MAX}, not {n}"))?;
     }
+    match arg("--snow").as_deref() {
+        None | Some("on") => cfg.snow = true,
+        Some("off") => cfg.snow = false,
+        Some(other) => return Err(format!("--snow takes off or on, not {other}")),
+    }
     Ok(())
 }
 
@@ -161,7 +166,12 @@ mod tests {
         apply(&mut c, &args("x --fire on --fire-cap 1")).unwrap();
         assert!(c.fire);
         assert_eq!(c.fire_cap, 1);
-        for bad in ["x --fire maybe", "x --fire-cap 0", "x --fire-cap 4097", "x --fire-cap many"] {
+        assert!(c.snow);
+        apply(&mut c, &args("x --snow off")).unwrap();
+        assert!(!c.snow);
+        apply(&mut c, &args("x --snow on")).unwrap();
+        assert!(c.snow);
+        for bad in ["x --fire maybe", "x --fire-cap 0", "x --fire-cap 4097", "x --fire-cap many", "x --snow maybe"] {
             let mut c = Config::new("a.db", vec![]);
             assert!(apply(&mut c, &args(bad)).is_err(), "{bad} was taken");
         }

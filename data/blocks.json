@@ -11,7 +11,7 @@
     { "name": "sand", "top": "sand", "roughness": 0.97, "bump": 0.5, "relief": 0.6, "soak": 0.8 },
     { "name": "gravel", "top": "gravel", "roughness": 0.9, "bump": 1.4, "relief": 0.6, "soak": 0.8 },
     { "name": "snow", "top": "snow", "side": "snow_side", "bottom": "dirt", "side_covered": "dirt", "roughness": 0.55, "bump": 0.6, "relief": 0.8, "soak": 0.9 },
-    { "name": "leaves", "top": "leaves", "roughness": 0.75, "bump": 1.2, "burn": { "ticks": 24, "spread": 140, "leaves": "air" } },
+    { "name": "leaves", "snow_hold": 10, "top": "leaves", "roughness": 0.75, "bump": 1.2, "burn": { "ticks": 24, "spread": 140, "leaves": "air" } },
     { "name": "glass", "top": "glass", "roughness": 0.05, "bump": 0.3, "glass": true },
     { "name": "concrete", "top": "concrete", "roughness": 0.9, "bump": 0.6 },
     { "name": "metal", "top": "metal", "roughness": 0.35, "metallic": 0.9, "bump": 0.7 },
