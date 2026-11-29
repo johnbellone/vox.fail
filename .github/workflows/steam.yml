@@ -9,6 +9,10 @@ name: Steam
 # Each depot is the client and the files it looks for beside it (bins/vox-client/src/main.rs,
 # find_root): vox-client(.exe), assets/ and data/.
 #
+# Every v* tag also attaches both builds to its GitHub release (the release job), whatever happens
+# with Steam: Actions artifacts expire, release files don't. A manual run keeps them as
+# artifacts only.
+#
 # The upload job runs only when the repository variable STEAM_APP_ID is set, so the builds can
 # run (and their artifacts be tried) before the Steamworks app exists. The variables
 # (STEAM_APP_ID, STEAM_DEPOT_WINDOWS, STEAM_DEPOT_LINUX, optional STEAM_BRANCH) are the
@@ -55,6 +59,8 @@ jobs:
         with:
           name: vox-client-windows
           path: steam/windows/
+          if-no-files-found: error
+          retention-days: 90
 
   linux:
     runs-on: ubuntu-24.04
@@ -96,6 +102,51 @@ jobs:
         with:
           name: vox-client-linux
           path: vox-client-linux.tar
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    # independent of the Steam upload, so a Steam problem never costs a release its files
+    needs: [windows, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vox-client-windows
+          path: steam/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: vox-client-linux
+      - name: Pack the downloads
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[A-Za-z0-9._-]+$ ]] || { echo "odd tag: $TAG"; exit 1; }
+          tar -C steam -xf vox-client-linux.tar
+          test -x steam/linux/vox-client && test -f steam/windows/vox-client.exe
+          mkdir out
+          # each unpacks to one folder holding the client, assets/ and data/
+          mv steam/windows "steam/vox-client-$TAG-windows"
+          mv steam/linux "steam/vox-client-$TAG-linux"
+          (cd steam && zip -qr "../out/vox-client-$TAG-windows-x64.zip" "vox-client-$TAG-windows")
+          tar -C steam -czf "out/vox-client-$TAG-linux-x64.tar.gz" "vox-client-$TAG-linux"
+          (cd out && sha256sum vox-client-* > "vox-client-$TAG-SHA256SUMS.txt" && cat "vox-client-$TAG-SHA256SUMS.txt")
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # windows.yml (Block Avatar) may make the same tag's release at the same moment:
+          # make it if it's missing, and if that fails because the other got there first, go on
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --verify-tag --title "$TAG" --notes "" \
+            || gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" out/* --clobber
 
   upload:
     needs: [windows, linux]
