@@ -2,10 +2,14 @@
 // Paint biome button, and the inspector for a selected one. A painted biome is a rectangle of 4 m
 // cells that is the chosen biome, over whatever the world's map says: its look, weather, sounds,
 // rules and plants change there; its blocks don't. Apply sends one `create` or `set` with a fresh
-// ref, Remove one `remove`, followed as the node forms follow theirs.
+// ref, Remove one `remove`, followed as the node forms follow theirs. Regrow ground is the one
+// thing that changes blocks: a `build` of the painting, which the server turns into rewriting the
+// natural ground's top blocks under it as the biome's own (a build like a node's, undone the same
+// way); a refusal comes back on the page's refusal line.
 import { Alert, Button, Group, Select, Stack, Text, TextInput } from "@mantine/core";
 import { useEffect, useMemo, useState } from "react";
-import { BIOME_IDS, type BiomePaint, type Command, MAX_PAINT_SIDE } from "../../game/editor";
+import { messageOf } from "../../api/client";
+import { BIOME_IDS, type BiomePaint, type Command, MAX_PAINT_SIDE, sendCommand } from "../../game/editor";
 import { EditNotice, type Submit, useAdoptSaved, useEditFollow } from "./follow";
 import {
   type BiomeForm,
@@ -151,6 +155,16 @@ export function BiomePaintInspector({ entity, seq, paint, edits, submit, retry, 
     follow.start((ref) => setEntity(entity, { BiomePaint: next }, expectSeq, ref));
   };
   const remove = () => follow.start((ref) => removeEntity(entity, expectSeq, ref));
+  const [regrowProblem, setRegrowProblem] = useState<string>();
+  // regrows the ground under the painting as the server holds it
+  const regrow = () => {
+    setRegrowProblem(undefined);
+    try {
+      sendCommand({ type: "build", node: entity });
+    } catch (err) {
+      setRegrowProblem(messageOf(err));
+    }
+  };
   const reload = () => {
     follow.clear();
     setForm(biomeFormOf(paint));
@@ -170,15 +184,27 @@ export function BiomePaintInspector({ entity, seq, paint, edits, submit, retry, 
           {follow.problem}
         </Alert>
       )}
+      {regrowProblem && (
+        <Alert color="ember" role="alert">
+          {regrowProblem}
+        </Alert>
+      )}
       <EditNotice edits={edits} pending={follow.pending} retry={retry} reload={reload} />
       <Group gap="xs">
         <Button size="sm" onClick={apply} disabled={busy}>
           {busy ? "Sending…" : "Apply"}
         </Button>
+        <Button size="sm" variant="default" onClick={regrow} disabled={busy}>
+          Regrow ground
+        </Button>
         <Button size="sm" variant="default" color="ember" onClick={remove} disabled={busy}>
           Remove
         </Button>
       </Group>
+      <Text size="xs" c="dimmed">
+        Regrow ground makes the natural ground under the painting this biome's own (up to 16 × 16 cells;
+        placed blocks, water and plots stay). Apply your changes first.
+      </Text>
     </Stack>
   );
 }

@@ -1659,6 +1659,9 @@ impl WorldState {
     /// (`Invalid`, or `TooBig` over the cap), and every cell must be inside the world and outside
     /// other people's plots.
     fn expand_node(&self, node: EntityId, account: Option<u64>) -> Result<Vec<([i32; 3], u16)>, EntityWhy> {
+        if let Some((_, Component::BiomePaint(b))) = self.entities.map.get(&node) {
+            return self.expand_regrow(b, account);
+        }
         let Some((_, Component::Node(n))) = self.entities.map.get(&node) else { return Err(EntityWhy::Changed) };
         let Some((palette, ids)) = &self.build_palette else { return Err(EntityWhy::Unavailable) };
         let graph = vox_graph::entity::from_entity(node.0, n).map_err(|_| EntityWhy::Invalid)?;
@@ -1678,6 +1681,24 @@ impl WorldState {
             blocks.push((at, block));
         }
         Ok(blocks)
+    }
+
+    /// A painted biome's regrow, as a build's blocks (`terrain::regrow`): its natural ground's
+    /// top blocks made the biome's own, an atlas tile picking them as its generation would.
+    /// Refused as `Invalid` for a biome the table doesn't know, `TooBig` over
+    /// `MAX_REGROW_COLUMNS`, `Unavailable` when the palette has none of its top blocks; columns in
+    /// other people's plots are left as they are, as a plot's builders own its ground.
+    fn expand_regrow(&self, b: &vox_core::entity::BiomePaint, account: Option<u64>) -> Result<Vec<([i32; 3], u16)>, EntityWhy> {
+        let biome = vox_core::biome::table().id(&b.biome).ok_or(EntityWhy::Invalid)?;
+        let (seed, offset) = match &self.cfg.tile {
+            Some(t) => (t.seed, [t.at[0].saturating_mul(vox_core::terrain::TILE), t.at[1].saturating_mul(vox_core::terrain::TILE)]),
+            None => (0, [0, 0]),
+        };
+        let cells = vox_core::terrain::regrow(&self.world, b, biome, &self.cfg.palette, seed, offset).map_err(|why| match why {
+            vox_core::terrain::RegrowWhy::TooBig => EntityWhy::TooBig,
+            vox_core::terrain::RegrowWhy::NoBlocks => EntityWhy::Unavailable,
+        })?;
+        Ok(cells.into_iter().filter(|&(at, _)| !self.plots.iter().any(|pl| pl.holds(at) && !account.is_some_and(|a| pl.builders.contains(&a)))).collect())
     }
 
     /// Applies the next batch of the first queued build, once a tick: up to `BUILD_PER_TICK`
@@ -1868,6 +1889,16 @@ impl WorldState {
                     None => return Err(EntityWhy::Changed),
                     Some((_, Component::Node(n))) if within_reach(at, n.at) => {}
                     Some((_, Component::Node(_))) => return Err(EntityWhy::TooFar),
+                    // building a painted biome regrows the natural ground under it
+                    // (`terrain::regrow`); its middle is measured at the editor's height, as
+                    // placing it was (`edit::paint_cell`)
+                    Some((_, Component::BiomePaint(b))) => {
+                        let m = b.middle();
+                        let y = at.map_or(0, |a| a[1].floor() as i32);
+                        if !within_reach(at, [m[0].floor() as i32, y, m[1].floor() as i32]) {
+                            return Err(EntityWhy::TooFar);
+                        }
+                    }
                     Some(_) => return Err(EntityWhy::Invalid),
                 }
                 if self.last_build.is_some_and(|t| t.elapsed() < BUILD_EVERY) {

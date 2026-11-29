@@ -1,7 +1,8 @@
 //! Building a node over real WebSockets (docs/design/world-editor.md, "Graph nodes in the
 //! editor" and "Security"): an editor's build lands for everyone as ordinary edits, a builder may
 //! not build, a recipe over the cap is refused, one build starts per ten seconds, another player's
-//! edit lands while a big build is still going, and the edit log holds the built blocks.
+//! edit lands while a big build is still going, and the edit log holds the built blocks. Building
+//! a painted biome regrows the natural ground under it (docs/design/biomes.md, *Regrow*).
 
 use std::{
     collections::HashMap,
@@ -15,7 +16,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 use vox_core::{
     Chunk, ChunkKey,
     auth::{self, Character, Claims, SigningKey},
-    entity::{Component, EntityId, EntityWhy, Node},
+    entity::{BiomePaint, Component, EntityId, EntityWhy, Node},
     wire::{self, EntityChange, PROTOCOL, ToClient, ToServer},
 };
 use vox_server::{Config, Server};
@@ -508,4 +509,39 @@ async fn editor_unbuild_another_players_edit_lands_while_it_goes_on() {
         "the edit (seq {edit_seq}) falls within the undo ({built_seq}..{done_seq})"
     );
     assert_eq!(seen.solid_in([0, 0, 0], CUBE_SIZE), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_build_a_painted_biome_regrows_its_ground_and_undoes() {
+    let mut cfg = config(&directory().await);
+    // palette ids: grass 1, stone 2, planks 3, sand 4
+    cfg.palette = ["grass", "stone", "planks", "sand"].map(String::from).to_vec();
+    let (_server, url) = serve(cfg).await;
+    let mut ed = join(&url, "Ed", token(7, "Ed")).await;
+    let mut builder = join(&url, "Bo", token(8, "Bo")).await;
+    send(&mut ed, &pose([0.5, 0.0, 0.5])).await;
+    send(&mut builder, &pose([0.5, 0.0, 0.5])).await;
+    // a plank laid on the grass is a placed block: the regrow leaves it
+    send(&mut ed, &ToServer::Edit { id: 1, cell: [2, 0, 2], block: 3 }).await;
+    // 2 x 2 cells round the origin: blocks -16..16, over the level's 17 x 17 grass floor
+    let paint = place_node(&mut ed, 2, Component::BiomePaint(BiomePaint { at: [-1, -1], size: [2, 2], biome: "desert".into() })).await;
+
+    // a builder may not regrow it
+    send(&mut builder, &ToServer::Build { id: 1, node: paint }).await;
+    let mut seen_b = Seen::default();
+    assert_eq!(until_answer(&mut builder, &mut seen_b, 1).await, ToClient::EntityRefused { id: 1, why: EntityWhy::NotYours });
+
+    send(&mut ed, &ToServer::Build { id: 3, node: paint }).await;
+    let mut seen = Seen::default();
+    assert!(matches!(until_answer(&mut ed, &mut seen, 3).await, ToClient::EntityDone { entity, .. } if entity == paint));
+    for c in [[0, -1, 0], [-8, -1, -8], [8, -1, 8], [2, -1, 3]] {
+        assert_eq!(seen.at(c), 4, "{c:?} is sand");
+    }
+    assert!(!seen.edits.contains_key(&[2, -1, 2]), "under the plank is left as grass");
+
+    // and it's a build like any other: its undo puts the grass back
+    send(&mut ed, &ToServer::Unbuild { id: 4, build: 3 }).await;
+    assert!(matches!(until_answer(&mut ed, &mut seen, 4).await, ToClient::EntityDone { id: 4, .. }));
+    assert_eq!(next_notice(&mut ed, &mut seen).await, "Undid the build: 288 blocks back; 0 changed since were left");
+    assert_eq!(seen.at([0, -1, 0]), 1);
 }

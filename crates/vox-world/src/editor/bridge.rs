@@ -81,7 +81,7 @@ pub enum Command {
     Undo {},
     /// redo the change undo took back
     Redo {},
-    /// build a node
+    /// build a node; of a painted biome, regrow the natural ground under it (`terrain::regrow`)
     Build { node: u32 },
 }
 
