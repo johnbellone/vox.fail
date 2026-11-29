@@ -6,11 +6,11 @@
 // refusal of it (say, TooBig, with the reason) comes back on the page's refusal line.
 
 import { Alert, Button, Group, Select, Stack, Text, Textarea, TextInput } from "@mantine/core";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { messageOf } from "../../api/client";
 import { type Node, sendCommand } from "../../game/editor";
 import { TripleFields } from "./SpawnObjective";
-import { EditNotice, type Submit, useAdoptSaved, useEditFollow } from "./follow";
+import { EditNotice, MovedNotice, type Submit, useEditFollow, useFollowEntity } from "./follow";
 import { type Edits, type NodeForm, nodeFormOf, nodeOf, removeEntity, setEntity } from "./state";
 
 /** How far a node may be refined, 0 to 4, as select options. */
@@ -39,17 +39,18 @@ interface Props {
 
 export function NodeInspector({ entity, seq, node, blocks, tooBig, edits, submit, retry, forget }: Props) {
   const [form, setForm] = useState<NodeForm>(() => nodeFormOf(node));
-  // the seq this form expects: what Apply and Remove send (see PropInspector)
+  // the seq this form expects: what Apply and Remove send (see PropInspector). A form with no edits
+  // of its own follows the node when it changes underneath (useFollowEntity).
   const [expectSeq, setExpectSeq] = useState<number>(seq);
   const follow = useEditFollow(edits, submit, forget);
-  const current = useMemo(() => ({ seq }), [seq]);
-  useAdoptSaved(current, expectSeq, follow.doneTick, (r) => setExpectSeq(r.seq));
+  const sync = useFollowEntity({ seq, value: node, toForm: nodeFormOf, form, setForm, expectSeq, setExpectSeq, doneTick: follow.doneTick });
   const [buildProblem, setBuildProblem] = useState<string>();
 
   const apply = () => {
     const built = nodeOf(form, node.parent);
     if (!built.ok) return follow.setProblem(built.error);
     const next = built.value;
+    sync.noteSent(form, next);
     follow.start((ref) => setEntity(entity, { Node: next }, expectSeq, ref));
   };
 
@@ -70,6 +71,7 @@ export function NodeInspector({ entity, seq, node, blocks, tooBig, edits, submit
     follow.clear();
     setForm(nodeFormOf(node));
     setExpectSeq(seq);
+    sync.synced(nodeFormOf(node));
   };
 
   const busy = follow.busy;
@@ -146,6 +148,7 @@ export function NodeInspector({ entity, seq, node, blocks, tooBig, edits, submit
           {buildProblem}
         </Alert>
       )}
+      <MovedNotice moved={sync.moved} reload={reload} />
       <EditNotice edits={edits} pending={follow.pending} retry={retry} reload={reload} />
       <Group gap="xs">
         <Button size="sm" onClick={apply} disabled={busy}>

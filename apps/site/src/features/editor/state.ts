@@ -425,6 +425,55 @@ export function reloaded(portal: Portal, seq: number): { form: PortalForm; expec
   return { form: portalFormOf(portal), expect: seq };
 }
 
+// ---- Following an entity ---------------------------------------------------------------------
+// An inspector's form is built from the entity's value when it opens. The entity can change
+// underneath it (a drag with the handles, another editor): then a form with no edits of its own
+// takes the new value and seq, and a form with edits keeps them and asks for a Reload. The seq of
+// the form's own Apply is taken without the form's text (the author keeps what they typed).
+
+/** Whether two forms (or other plain values) hold the same fields, key by key. `rounded` also
+ *  takes a number that is the other one rounded to a 32-bit float: the server keeps a portal's
+ *  position, size and turn as f32, so the value it sends back is that rounding of what was sent. */
+export function sameValue(a: unknown, b: unknown, rounded = false): boolean {
+  if (a === b) return true;
+  if (rounded && typeof a === "number" && typeof b === "number") return Math.fround(a) === b;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((x, i) => sameValue(x, b[i], rounded));
+  }
+  if (typeof a === "object" && a !== null && typeof b === "object" && b !== null && !Array.isArray(a) && !Array.isArray(b)) {
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    return (
+      ka.length === kb.length &&
+      ka.every((k) => k in b && sameValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], rounded))
+    );
+  }
+  return false;
+}
+
+/** What a form does when its entity's seq changes. `keep`: nothing to do (the form already holds
+ *  this seq). `adopt`: take `expect` as the seq to send; `form` (when given) replaces the fields.
+ *  `conflict`: the entity changed under edits the form holds; keep both and ask for a Reload. */
+export type Follow<F> = { action: "keep" } | { action: "adopt"; expect: number; form?: F } | { action: "conflict" };
+
+/** Decides how a form follows its entity. `form` is what the author has, `base` the form of the
+ *  value the form was last in step with, `fresh` the form of the entity's value now, `seq` the
+ *  entity's seq now and `expectSeq` the seq the form sends. `own` is true when the change is the
+ *  form's own Apply coming back. */
+export function followState<F>(i: {
+  form: F;
+  base: F;
+  fresh: F;
+  seq: number;
+  expectSeq: number;
+  own: boolean;
+}): Follow<F> {
+  if (i.seq === i.expectSeq) return { action: "keep" };
+  if (i.own) return { action: "adopt", expect: i.seq };
+  if (!sameValue(i.form, i.base)) return { action: "conflict" };
+  return { action: "adopt", expect: i.seq, form: i.fresh };
+}
+
 /** The line a refused edit shows: a Changed refusal asks for a reload; any other shows the
  *  client's text. */
 export function refusalLine(e: Edit): string {

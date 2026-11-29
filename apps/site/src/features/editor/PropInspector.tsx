@@ -3,13 +3,14 @@
 // change made since then is refused as Changed, not overwritten) and a fresh ref. The form follows
 // its own ref, as the portal inspector does: it closes nothing, but shows the client's reason when
 // a change is refused. A Changed refusal offers a Reload, which takes the prop as it now is.
-// The server decides who may change a prop (a Basic editor only in their own plot); its refusal
-// is shown as it comes.
+// A form with no edits of its own follows the prop when it changes underneath, as the portal's does;
+// one with edits keeps them and offers a Reload. The server decides who may change a prop (a Basic
+// editor only in their own plot); its refusal is shown as it comes.
 
 import { Alert, Button, Group, Select, Stack, Text, TextInput } from "@mantine/core";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import type { Prop } from "../../game/editor";
-import { EditNotice, type Submit, useAdoptSaved, useEditFollow } from "./follow";
+import { EditNotice, MovedNotice, type Submit, useEditFollow, useFollowEntity } from "./follow";
 import { type Edits, propFormOf, type PropForm, propOf, removeEntity, setEntity } from "./state";
 
 /** The codes a look or a state can take (0 to 7), as select options. */
@@ -33,16 +34,17 @@ export function PropInspector({ entity, seq, prop, name, advanced, edits, submit
   const [form, setForm] = useState<PropForm>(() => propFormOf(prop));
   // the seq this form expects: what Apply and Remove send, so a change made since is refused as
   // Changed rather than overwritten. After this form's own Apply or Remove goes through, it takes
-  // the seq the prop now has (useAdoptSaved).
+  // the seq the prop now has. A form with no edits of its own follows the prop when it changes
+  // underneath (useFollowEntity).
   const [expectSeq, setExpectSeq] = useState<number>(seq);
   const follow = useEditFollow(edits, submit, forget);
-  const current = useMemo(() => ({ seq }), [seq]);
-  useAdoptSaved(current, expectSeq, follow.doneTick, (r) => setExpectSeq(r.seq));
+  const sync = useFollowEntity({ seq, value: prop, toForm: propFormOf, form, setForm, expectSeq, setExpectSeq, doneTick: follow.doneTick });
 
   const apply = () => {
     const built = propOf(form, prop, advanced);
     if (!built.ok) return follow.setProblem(built.error);
     const next = built.value;
+    sync.noteSent(form, next);
     follow.start((ref) => setEntity(entity, { Prop: next }, expectSeq, ref));
   };
 
@@ -53,6 +55,7 @@ export function PropInspector({ entity, seq, prop, name, advanced, edits, submit
     follow.clear();
     setForm(propFormOf(prop));
     setExpectSeq(seq);
+    sync.synced(propFormOf(prop));
   };
 
   const busy = follow.busy;
@@ -104,6 +107,7 @@ export function PropInspector({ entity, seq, prop, name, advanced, edits, submit
           {follow.problem}
         </Alert>
       )}
+      <MovedNotice moved={sync.moved} reload={reload} />
       <EditNotice edits={edits} pending={follow.pending} retry={retry} reload={reload} />
       <Group gap="xs">
         <Button size="sm" onClick={apply} disabled={busy}>

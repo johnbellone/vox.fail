@@ -331,6 +331,14 @@ pub(crate) struct KeptBuild {
 /// blocks, so this bounds what one connection holds.
 pub(crate) const KEPT_BUILDS: usize = 8;
 
+/// Signed-in accounts whose kept builds are kept after they leave (`WorldState::kept_away`), at
+/// most this many; the one that left longest ago goes first.
+pub(crate) const KEPT_ACCOUNTS: usize = 1024;
+
+/// Cells all of those kept builds may hold together. Each is 16 bytes, so this is about 32 MB:
+/// without it, `KEPT_ACCOUNTS` builds of `KEPT_BUILDS` blocks of 32,768 would be gigabytes.
+pub(crate) const KEPT_CELLS_AWAY: usize = 1 << 21;
+
 /// An edit held while the directory answers, with the request id to refuse it under, and the
 /// role it is judged as. A held edit for advanced rights (`editor_answer`) has no role yet: the
 /// directory's answer sets it, so the placeholder there is never read.
@@ -580,7 +588,8 @@ struct Player {
     edits: Bucket,
     /// the entity edit held while the directory answers on advanced rights (one at a time)
     pending: Option<Pending>,
-    /// their last finished builds, oldest first, for `ToServer::Unbuild` (dropped with them)
+    /// their last finished builds, oldest first, for `ToServer::Unbuild` (kept for their account
+    /// when they leave, see `WorldState::kept_away`)
     kept: VecDeque<KeptBuild>,
     /// what each doorway near them shows, as last sent to them (by portal name)
     doors: HashMap<String, vox_core::travel::DoorState>,
@@ -708,6 +717,10 @@ struct WorldState {
     /// when the last build was started (one per ten seconds per world; a build that is refused
     /// after expansion still counts, so the expansion itself is limited too)
     last_build: Option<Instant>,
+    /// the kept builds of signed-in players who have left, by account, so that a reconnect can undo
+    /// them (`kept_away_order` lists the accounts, the one that left longest ago first)
+    kept_away: HashMap<u64, VecDeque<KeptBuild>>,
+    kept_away_order: VecDeque<u64>,
     /// the settings moved on from what `meta('settings')` holds, so the next flush writes them
     /// (a flush with nothing else dirty would otherwise skip them)
     settings_unsaved: bool,

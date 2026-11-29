@@ -230,15 +230,21 @@ async fn read_until(ws: &mut Ws, seen: &mut Seen, done: impl Fn(&Seen) -> bool) 
 
 /// Joins as `name` (with `token`) and reads the world as it is sent, up to Ready.
 async fn join(url: &str, name: &str, token: String) -> Ws {
+    join_seen(url, name, token, &mut Seen::default()).await
+}
+
+/// As `join`, folding the blocks sent on the way in (whole chunks too) into `seen`.
+async fn join_seen(url: &str, name: &str, token: String, seen: &mut Seen) -> Ws {
     let (mut ws, _) = connect_async(url).await.unwrap();
     send(&mut ws, &ToServer::Hello { protocol: PROTOCOL, name: name.into(), avatar: vec![], token: Some(token) }).await;
     loop {
         let m = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("timed out").expect("closed").expect("socket error");
         let Message::Binary(b) = m else { continue };
-        match wire::decode::<ToClient>(&b).unwrap() {
+        let m = wire::decode::<ToClient>(&b).unwrap();
+        match &m {
             ToClient::Ready => break,
             ToClient::Bye { why } => panic!("refused: {why}"),
-            _ => {}
+            _ => seen.fold(&m),
         }
     }
     ws
@@ -544,4 +550,74 @@ async fn editor_build_a_painted_biome_regrows_its_ground_and_undoes() {
     assert!(matches!(until_answer(&mut ed, &mut seen, 4).await, ToClient::EntityDone { id: 4, .. }));
     assert_eq!(next_notice(&mut ed, &mut seen).await, "Undid the build: 288 blocks back; 0 changed since were left");
     assert_eq!(seen.at([0, -1, 0]), 1);
+}
+
+/// A line of three planks, from the footprint's corner along x (the recipe is in its footprint).
+const LINE: &str = r#"{ "version": 1, "scale": "world", "seed": 1, "size": [3, 1, 1],
+    "ops": [ { "box": { "from": [0, 0, 0], "to": [2, 0, 0], "mat": "planks", "tone": 0, "hollow": false } } ] }"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_unbuild_of_an_earlier_build_leaves_the_cells_a_later_build_relied_on() {
+    let (_server, url) = serve(config(&directory().await)).await;
+    let mut ed = join(&url, "Ed", token(7, "Ed")).await;
+    send(&mut ed, &pose([0.5, 0.0, 0.5])).await;
+    // the second line starts one cell along, so cells 1 and 2 are in both builds
+    let first = place_node(&mut ed, 1, node("wall", [0, 0, 0], [3, 1, 1], LINE.into())).await;
+    let second = place_node(&mut ed, 2, node("wall", [1, 0, 0], [3, 1, 1], LINE.into())).await;
+    let mut seen = Seen::default();
+    send(&mut ed, &ToServer::Build { id: 3, node: first }).await;
+    let answer = until_answer(&mut ed, &mut seen, 3).await;
+    assert!(matches!(answer, ToClient::EntityDone { .. }), "{answer:?}");
+    let planks = seen.at([0, 0, 0]);
+    assert_ne!(planks, 0, "the first build put planks at cell 0");
+    // one build starts per ten seconds in a world (`BUILD_EVERY`)
+    tokio::time::sleep(Duration::from_millis(10_100)).await;
+    send(&mut ed, &ToServer::Build { id: 4, node: second }).await;
+    assert!(matches!(until_answer(&mut ed, &mut seen, 4).await, ToClient::EntityDone { .. }));
+
+    // undoing the first build puts back only its own cell; the two the second build found right stay
+    send(&mut ed, &ToServer::Unbuild { id: 5, build: 3 }).await;
+    assert!(matches!(until_answer(&mut ed, &mut seen, 5).await, ToClient::EntityDone { id: 5, .. }));
+    assert_eq!(next_notice(&mut ed, &mut seen).await, "Undid the build: 1 blocks back; 0 changed since were left");
+    let mut look = Seen::default();
+    let _viewer = join_seen(&url, "Vi", token(8, "Vi"), &mut look).await;
+    assert_eq!(look.at([0, 0, 0]), 0, "cell 0 is back to what it was");
+    assert_eq!(look.at([1, 0, 0]), planks, "cell 1 stays: the second build relied on it");
+    assert_eq!(look.at([2, 0, 0]), planks, "cell 2 stays: the second build relied on it");
+    assert_eq!(look.at([3, 0, 0]), planks, "cell 3 is the second build's own and stays");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_unbuild_after_a_reconnect_restores_the_builders_build() {
+    let (_server, url) = serve(config(&directory().await)).await;
+    let mut viewer = join(&url, "Vi", token(8, "Vi")).await;
+    let mut ed = join(&url, "Ed", token(7, "Ed")).await;
+    send(&mut ed, &pose([0.5, 0.0, 0.5])).await;
+    let house = place_node(&mut ed, 1, node("house", HOUSE_AT, HOUSE_SIZE, HOUSE.into())).await;
+    send(&mut ed, &ToServer::Build { id: 2, node: house }).await;
+    let mut seen = Seen::default();
+    assert!(matches!(until_answer(&mut ed, &mut seen, 2).await, ToClient::EntityDone { .. }));
+    assert_eq!(seen.solid_in(HOUSE_AT, HOUSE_SIZE), HOUSE_BLOCKS);
+
+    // the builder leaves; the viewer hears `Left` before the builder joins again
+    drop(ed);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let m = viewer.next().await.expect("closed").expect("socket error");
+            if let Message::Binary(b) = m
+                && let ToClient::Left { .. } = wire::decode::<ToClient>(&b).unwrap()
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the builder's leaving was not seen");
+
+    let mut ed = join(&url, "Ed", token(7, "Ed")).await;
+    send(&mut ed, &ToServer::Unbuild { id: 3, build: 2 }).await;
+    let mut seen = Seen::default();
+    assert!(matches!(until_answer(&mut ed, &mut seen, 3).await, ToClient::EntityDone { id: 3, .. }));
+    assert_eq!(next_notice(&mut ed, &mut seen).await, format!("Undid the build: {HOUSE_BLOCKS} blocks back; 0 changed since were left"));
+    assert_eq!(seen.solid_in(HOUSE_AT, HOUSE_SIZE), 0, "every block is back to what it was");
 }

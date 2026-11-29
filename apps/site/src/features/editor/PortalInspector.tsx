@@ -2,14 +2,16 @@
 // change is one `set` or `remove` with the seq the form OPENED at (so a change made since then is
 // refused as Changed, not overwritten) and a fresh ref. The form follows its own ref: it closes
 // when that edit is done, and shows the client's reason when it is refused. A Changed refusal
-// offers a Reload, which takes the portal as it now is and the seq it now has. The destination
-// fields are shared with the new-portal form.
+// offers a Reload, which takes the portal as it now is and the seq it now has. A form with no edits
+// of its own follows the portal when it changes underneath (a drag, another editor); one with edits
+// keeps them and says it changed, with a Reload (useFollowEntity). The destination fields are shared
+// with the new-portal form.
 
 import { Alert, Button, Group, Select, Stack, Text, TextInput } from "@mantine/core";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import type { Item, WorldEntry } from "../../api/types";
 import type { Portal } from "../../game/editor";
-import { EditNotice, type Submit, useAdoptSaved, useEditFollow } from "./follow";
+import { EditNotice, MovedNotice, type Submit, useEditFollow, useFollowEntity } from "./follow";
 import {
   BASIC_SIZE_HINT,
   destKinds,
@@ -302,17 +304,18 @@ export function PortalInspector({ entity, seq, portal, advanced, worlds, items, 
   const [form, setForm] = useState<PortalForm>(() => portalFormOf(portal));
   // the seq this form expects (the form is remounted per entity, by its key): what Apply and
   // Remove send, so a change made since is refused as Changed rather than overwritten. After this
-  // form's own Apply or Remove goes through, it takes the seq the portal now has (useAdoptSaved).
+  // form's own Apply or Remove goes through, it takes the seq the portal now has. A form with no
+  // edits of its own follows the portal when it changes underneath (useFollowEntity).
   const [expectSeq, setExpectSeq] = useState<number>(seq);
   const follow = useEditFollow(edits, submit, forget);
-  const current = useMemo(() => ({ seq }), [seq]);
-  useAdoptSaved(current, expectSeq, follow.doneTick, (r) => setExpectSeq(r.seq));
+  const sync = useFollowEntity({ seq, value: portal, toForm: portalFormOf, form, setForm, expectSeq, setExpectSeq, doneTick: follow.doneTick });
   const keys = portalKeys(items, portal.key);
 
   const apply = () => {
     const built = portalOf(form, { level: portal.level, key: portal.key, yaw: portal.yaw }, advanced);
     if (!built.ok) return follow.setProblem(built.error);
     const portalNow = built.value;
+    sync.noteSent(form, portalNow);
     follow.start((ref) => setPortal(entity, portalNow, expectSeq, ref));
   };
 
@@ -324,6 +327,7 @@ export function PortalInspector({ entity, seq, portal, advanced, worlds, items, 
     const next = reloaded(portal, seq);
     setForm(next.form);
     setExpectSeq(next.expect);
+    sync.synced(next.form);
   };
 
   const busy = follow.busy;
@@ -361,6 +365,7 @@ export function PortalInspector({ entity, seq, portal, advanced, worlds, items, 
           {follow.problem}
         </Alert>
       )}
+      <MovedNotice moved={sync.moved} reload={reload} />
       <EditNotice edits={edits} pending={follow.pending} retry={retry} reload={reload} />
       {rights.editable && (
         <Group gap="xs">

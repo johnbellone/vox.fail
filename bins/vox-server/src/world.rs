@@ -279,6 +279,8 @@ impl WorldState {
             build_palette,
             builds: VecDeque::new(),
             last_build: None,
+            kept_away: HashMap::new(),
+            kept_away_order: VecDeque::new(),
             plan: None,
             plan_at: Instant::now(),
             fire,
@@ -783,7 +785,12 @@ impl WorldState {
         }
         let voice = Bucket::new(MAX_VOICE_PER_SECOND, VOICE_BURST);
         let edits = Bucket::new(EDIT_RATE, EDIT_RATE);
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, placed: 0, edits, pending: None, kept: VecDeque::new(), doors: HashMap::new(), interest, far });
+        // the builds this account kept before it left, if it is signed in and left with some
+        let kept = match account {
+            Some(a) => self.take_away(a),
+            None => VecDeque::new(),
+        };
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, placed: 0, edits, pending: None, kept, doors: HashMap::new(), interest, far });
     }
 
     /// Send `conn` on to `url`, arriving at `arrive` moving as `motion` (both in the arriving
@@ -1037,8 +1044,16 @@ impl WorldState {
         self.watchers.remove(&conn);
         self.watcher_interest.remove(&conn);
         self.watcher_far.remove(&conn);
-        if let Some(p) = self.players.remove(&conn) {
+        if let Some(mut p) = self.players.remove(&conn) {
             eprintln!("{} left ({} here)", p.name, self.players.len());
+            // a signed-in player's kept builds wait for their account: a reconnect can undo them
+            if let Some(account) = p.account {
+                let mut list = self.take_away(account);
+                for k in std::mem::take(&mut p.kept) {
+                    Self::put_kept(&mut list, k);
+                }
+                self.keep_away(account, list);
+            }
             self.broadcast(&ToClient::Left { player: p.id }, None);
         }
     }
@@ -2082,6 +2097,97 @@ impl WorldState {
         true
     }
 
+    /// Keeps a finished build for its builder's undo (`ToServer::Unbuild`): on their connection,
+    /// while they are here. Builds go on when their builder leaves, so one that finishes after that
+    /// is kept for the account instead, and so is one whose builder has come back on another
+    /// connection meanwhile (the account's builds are on that one by then).
+    fn keep_build(&mut self, conn: u64, account: Option<u64>, kept: KeptBuild) {
+        let here = if self.players.contains_key(&conn) {
+            Some(conn)
+        } else {
+            account.and_then(|a| self.players.iter().find(|(_, p)| p.account == Some(a)).map(|(c, _)| *c))
+        };
+        if let Some(p) = here.and_then(|c| self.players.get_mut(&c)) {
+            Self::put_kept(&mut p.kept, kept);
+        } else if let Some(a) = account {
+            let mut list = self.take_away(a);
+            Self::put_kept(&mut list, kept);
+            self.keep_away(a, list);
+        }
+    }
+
+    /// Adds a finished build to a player's kept list: once per build number, and at most
+    /// `KEPT_BUILDS`, the oldest dropped first.
+    fn put_kept(list: &mut VecDeque<KeptBuild>, kept: KeptBuild) {
+        list.retain(|k| k.build != kept.build);
+        list.push_back(kept);
+        while list.len() > KEPT_BUILDS {
+            list.pop_front();
+        }
+    }
+
+    /// Takes the builds kept for an account that left (none if it has none).
+    fn take_away(&mut self, account: u64) -> VecDeque<KeptBuild> {
+        self.kept_away_order.retain(|&a| a != account);
+        self.kept_away.remove(&account).unwrap_or_default()
+    }
+
+    /// Keeps an account's builds after it left. The accounts are bounded (`KEPT_ACCOUNTS`) and so
+    /// are the cells they hold together (`KEPT_CELLS_AWAY`); the account that left longest ago
+    /// goes first. The newest account is never the one dropped.
+    fn keep_away(&mut self, account: u64, list: VecDeque<KeptBuild>) {
+        if list.is_empty() {
+            return;
+        }
+        self.kept_away.insert(account, list);
+        self.kept_away_order.push_back(account);
+        while self.kept_away_order.len() > 1 && (self.kept_away_order.len() > KEPT_ACCOUNTS || self.kept_away_cells() > KEPT_CELLS_AWAY) {
+            let Some(old) = self.kept_away_order.pop_front() else { break };
+            self.kept_away.remove(&old);
+        }
+    }
+
+    /// How many cells the builds kept for accounts that left hold, in all.
+    fn kept_away_cells(&self) -> usize {
+        self.kept_away.values().flatten().map(|k| k.changed.len()).sum()
+    }
+
+    /// A build found these cells already holding the block it would put there, so it relies on
+    /// them: they come out of every kept build (of every player, and of the accounts that left),
+    /// so undoing the earlier build leaves them. A queued undo that has not reached them yet loses
+    /// them as well, each counted as left, as a cell changed since is. A build with nothing left
+    /// to undo is no longer kept.
+    fn rely_on(&mut self, cells: &HashSet<[i32; 3]>) {
+        for p in self.players.values_mut() {
+            Self::forget_cells(&mut p.kept, cells);
+        }
+        for list in self.kept_away.values_mut() {
+            Self::forget_cells(list, cells);
+        }
+        for job in self.builds.iter_mut() {
+            let Some(u) = job.undo.as_mut() else { continue };
+            let mut blocks = VecDeque::with_capacity(job.blocks.len());
+            let mut expect = VecDeque::with_capacity(u.expect.len());
+            for ((cell, old), want) in job.blocks.drain(..).zip(u.expect.drain(..)) {
+                if cells.contains(&cell) {
+                    u.left += 1;
+                } else {
+                    blocks.push_back((cell, old));
+                    expect.push_back(want);
+                }
+            }
+            job.blocks = blocks;
+            u.expect = expect;
+        }
+    }
+
+    fn forget_cells(list: &mut VecDeque<KeptBuild>, cells: &HashSet<[i32; 3]>) {
+        for k in list.iter_mut() {
+            k.changed.retain(|(c, _, _)| !cells.contains(c));
+        }
+        list.retain(|k| !k.changed.is_empty());
+    }
+
     /// A player's `Unbuild`: queues the undo of one of their kept builds (`KeptBuild`), applied
     /// by `build_step` like a build. Refused as `TooFast` over their edit rate, as `Unavailable`
     /// while one of their builds or undos is still running, and as `Changed` when no such build
@@ -2194,6 +2300,8 @@ impl WorldState {
         let mut per_chunk: HashMap<ChunkKey, usize> = HashMap::new();
         // cells that held a block and now hold another: props may have lost what they stood on
         let mut changed_cells: Vec<[i32; 3]> = Vec::new();
+        // cells this build found already holding the block it would put there (see `rely_on`)
+        let mut relied: HashSet<[i32; 3]> = HashSet::new();
         while made.len() < BUILD_PER_TICK {
             let Some((cell, block)) = job.blocks.pop_front() else { break };
             // an undo puts the old block back only where the cell still holds what the build put
@@ -2217,7 +2325,15 @@ impl WorldState {
                 continue;
             }
             // a block already there is no change, as an ordinary edit refuses it
-            let Ok(old) = self.world.edit(cell, block) else { continue };
+            let old = match self.world.edit(cell, block) {
+                Ok(old) => old,
+                Err(why) => {
+                    if why == Why::NoChange && job.undo.is_none() {
+                        relied.insert(cell);
+                    }
+                    continue;
+                }
+            };
             self.flora.invalidate_column(cell[0], cell[2]);
             match job.undo.as_mut() {
                 Some(u) => u.restored += 1,
@@ -2235,6 +2351,9 @@ impl WorldState {
             self.snap_changed.insert(vox_format::zone_of(key));
             *per_chunk.entry(key).or_default() += 1;
             made.push((self.seq, cell, block));
+        }
+        if !relied.is_empty() {
+            self.rely_on(&relied);
         }
         if let Some(&(seq, _, _)) = made.last() {
             job.last_seq = seq;
@@ -2261,16 +2380,9 @@ impl WorldState {
         }
         if job.blocks.is_empty() {
             // a build that changed nothing has nothing to undo, and would take a kept slot
-            if job.undo.is_none()
-                && !job.changed.is_empty()
-                && let Some(p) = self.players.get_mut(&job.conn)
-            {
-                // kept for the builder's undo, as long as they are here
-                p.kept.retain(|k| k.build != job.id);
-                p.kept.push_back(KeptBuild { build: job.id, changed: std::mem::take(&mut job.changed) });
-                while p.kept.len() > KEPT_BUILDS {
-                    p.kept.pop_front();
-                }
+            if job.undo.is_none() && !job.changed.is_empty() {
+                let kept = KeptBuild { build: job.id, changed: std::mem::take(&mut job.changed) };
+                self.keep_build(job.conn, job.account, kept);
             }
             if let Some(tx) = self.players.get(&job.conn).map(|p| p.tx.clone()) {
                 let done = ToClient::EntityDone { id: job.id, entity: job.node, seq: job.last_seq };

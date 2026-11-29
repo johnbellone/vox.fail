@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import type { Change, Component, Prop } from "../../game/editor";
 import type { Dest, Event, Portal } from "../../game/editor";
 import { isCommand, readEvent } from "../../game/editor";
-import { nobody, playerNames, presenceOf, shownName } from "./state";
+import { followState, nobody, playerNames, presenceOf, sameValue, shownName } from "./state";
 import type { Node } from "../../game/editor";
 import { biomeFormOf, biomeName, biomePaintOf, newBiomeFormOf, newNodeFormOf, nodeFormOf, nodeOf, recipeProblem } from "./state";
 import type { Item } from "../../api/types";
@@ -848,3 +848,43 @@ describe("presence", () => {
   });
 });
 
+
+// A form that follows its entity: a clean form adopts a new value and seq, a form with edits keeps
+// them and reports a conflict, and the seq of an own Apply is adopted without taking the form.
+describe("followState", () => {
+  const base = { name: "a", x: "1" };
+  const fresh = { name: "b", x: "2" };
+
+  test("a clean form adopts the new value and seq", () => {
+    const r = followState({ form: { ...base }, base, fresh, seq: 9, expectSeq: 7, own: false });
+    expect(r).toEqual({ action: "adopt", expect: 9, form: fresh });
+  });
+
+  test("a form with unsaved edits keeps them and reports a conflict", () => {
+    const form = { name: "mine", x: "1" };
+    const r = followState({ form, base, fresh, seq: 9, expectSeq: 7, own: false });
+    expect(r).toEqual({ action: "conflict" });
+  });
+
+  test("an own Apply that completed adopts the seq only, keeping the form's edits", () => {
+    const form = { name: "mine", x: "1" };
+    const r = followState({ form, base, fresh, seq: 9, expectSeq: 7, own: true });
+    expect(r).toEqual({ action: "adopt", expect: 9 });
+  });
+
+  test("the same seq keeps the form, clean or not", () => {
+    expect(followState({ form: { ...base }, base, fresh, seq: 7, expectSeq: 7, own: false })).toEqual({ action: "keep" });
+    const form = { name: "mine", x: "1" };
+    expect(followState({ form, base, fresh, seq: 7, expectSeq: 7, own: false })).toEqual({ action: "keep" });
+  });
+});
+
+describe("sameValue", () => {
+  test("a value the server rounded to 32-bit floats matches when asked to", () => {
+    const sent = { at: [1.1, 2, 3] };
+    const back = { at: [Math.fround(1.1), 2, 3] };
+    expect(sameValue(sent, back, true)).toBe(true);
+    expect(sameValue(sent, back)).toBe(false);
+    expect(sameValue(sent, { at: [1.2, 2, 3] }, true)).toBe(false);
+  });
+});
