@@ -22,6 +22,9 @@ mod connection;
 pub mod doors;
 mod entities;
 pub mod flags;
+// the world's grown plants (vox_core::plants) as the server sees them: where each one stands and
+// which blocks it fills. Only fire reads them (sim.rs and the world's fire steps)
+mod flora;
 mod far;
 mod interest;
 mod neighbours;
@@ -710,6 +713,8 @@ struct WorldState {
     /// and blocks.json, read once at open)
     fire: sim::Fire,
     rules: sim::Rules,
+    /// the grown plants of this world (flora.rs), rebuilt with the settings and the biome paints
+    flora: flora::Flora,
     /// the sim tick: one per `sim::TICK_MS`, kept in `meta` as `sim_tick` (the `Burning` states'
     /// end ticks are compared against it, so the two are saved together)
     sim_tick: u64,

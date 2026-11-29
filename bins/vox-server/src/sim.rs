@@ -8,7 +8,9 @@
 //! (floats only come in at [`Env::from_air`]).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
+use vox_art::grow::Species;
 use vox_core::state::Kind;
 use vox_core::world::{Cell, ChunkKey, World};
 
@@ -127,6 +129,8 @@ pub struct Rules {
     burn: Vec<Option<Burn>>,
     /// index = block id
     water: Vec<bool>,
+    /// index = block id: liquid or flame (see `root_skips`)
+    skip_root: Vec<bool>,
     /// the hearth: its id, 0 when the palette has none. It never burns or spreads.
     pub fire_block: u16,
 }
@@ -151,6 +155,7 @@ impl Rules {
         }
         let mut burn = vec![None; palette.len() + 1];
         let mut water = vec![false; palette.len() + 1];
+        let mut skip_root = vec![false; palette.len() + 1];
         let mut fire_block = 0;
         for (i, name) in palette.iter().enumerate() {
             let id = i + 1;
@@ -164,12 +169,16 @@ impl Rules {
                 Some(e) => e.get("liquid").and_then(|l| l.as_bool()).unwrap_or(false),
                 None => name == "water",
             };
+            // flame is read as the clients read it (`flame` in blocks.json), so the server and the
+            // clients place the same plants
+            let flame = entry.and_then(|e| e.get("flame")).and_then(|f| f.as_bool()).unwrap_or(false);
+            skip_root[id] = water[id] || flame;
             if name == "fire" {
                 fire_block = id as u16;
                 burn[id] = None;
             }
         }
-        Rules { burn, water, fire_block }
+        Rules { burn, water, skip_root, fire_block }
     }
 
     /// How block `block` burns; `None` when it doesn't (air, stone, the hearth, anything unknown).
@@ -180,6 +189,13 @@ impl Rules {
     /// Is `block` water? Water next to a block stops fire from reaching it.
     pub fn is_water(&self, block: u16) -> bool {
         self.water.get(usize::from(block)).copied().unwrap_or(false)
+    }
+
+    /// The blocks a plant's root scan passes over: liquid and flame, as the clients' `top_root`
+    /// passes them. A fire block on the ground does not take a plant away. Air is never passed
+    /// over. Every flora call takes this one closure, so the server places the plants the clients draw.
+    pub fn root_skips(&self) -> impl Fn(u16) -> bool + '_ {
+        move |block| self.skip_root.get(usize::from(block)).copied().unwrap_or(false)
     }
 }
 
@@ -220,13 +236,34 @@ pub enum Change {
     Block { cell: Cell, block: u16 },
     /// remove the `Burning` state only
     Clear { cell: Cell },
+    /// the char at a grown plant's anchor (the ground block under its root): 255 when it burns out,
+    /// 128 when rain puts it out
+    PlantChar { cell: Cell, value: u8 },
 }
 
-/// The fires in a world. `burning` maps each cell to the account that lit it (`None` for fire
-/// lit by nobody in particular), and the world holds the end tick of each.
+/// How a grown plant burns, by its species. Trees burn longest and spread furthest; a snag (a dead
+/// tree) burns hot and short; shrubs and ground cover burn fast and spread little. Cacti, seaweed,
+/// coral, crystals and glow bulbs do not burn (`None`).
+pub fn plant_burn(species: Species) -> Option<Burn> {
+    let tree = Burn { ticks: 120, spread: 100, leaves: Leaves::Char };
+    match species {
+        Species::Oak | Species::Birch | Species::Acacia | Species::SwampTree | Species::AutumnMaple | Species::Pine | Species::SnowPine | Species::Palm => {
+            Some(tree)
+        }
+        Species::Snag => Some(Burn { ticks: 80, spread: 90, leaves: Leaves::Char }),
+        Species::Shrub => Some(Burn { ticks: 40, spread: 120, leaves: Leaves::Char }),
+        Species::GrassTuft | Species::Flower | Species::Fern | Species::BeachGrass => Some(Burn { ticks: 20, spread: 160, leaves: Leaves::Char }),
+        Species::Cactus | Species::Kelp | Species::Coral | Species::Seagrass | Species::CrystalSpire | Species::GlowBulb => None,
+    }
+}
+
+/// The fires in a world. `burning` maps each block cell to the account that lit it (`None` for
+/// fire lit by nobody in particular); `plants` does the same for grown plants, keyed by anchor.
+/// The world holds the end tick of each.
 #[derive(Clone, Debug, Default)]
 pub struct Fire {
     burning: BTreeMap<Cell, Option<u64>>,
+    plants: BTreeMap<Cell, Option<u64>>,
 }
 
 /// Whether a stored `Burning` value has passed by `tick`: the wrapping difference is at most 0.
@@ -291,19 +328,26 @@ impl Fire {
         self.burning.insert(cell, account);
     }
 
-    /// Stop tracking `cell`. The caller clears its state.
+    /// Stop tracking `cell` (a block, or a plant's anchor). The caller clears its state.
     pub fn forget(&mut self, cell: Cell) {
         self.burning.remove(&cell);
+        self.plants.remove(&cell);
     }
 
-    /// How many cells are burning (the tests count them; the server only asks `is_empty`).
+    /// How many things are burning, blocks and plants (the tests count them; the server only asks
+    /// `is_empty`).
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.burning.len()
+        self.total()
+    }
+
+    /// The burning blocks and plants, together: what [`MAX_BURNING`] bounds.
+    fn total(&self) -> usize {
+        self.burning.len() + self.plants.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.burning.is_empty()
+        self.burning.is_empty() && self.plants.is_empty()
     }
 
     /// Is `cell` burning?
@@ -315,7 +359,7 @@ impl Fire {
     /// Light `cell` if it holds a burnable block that isn't burning. Returns the change to apply,
     /// and records the fire. Refused when the burning set is full (`MAX_BURNING`).
     pub fn ignite(&mut self, cell: Cell, account: Option<u64>, world: &World, rules: &Rules, tick: u64, seed: u32) -> Option<Change> {
-        if self.burning.contains_key(&cell) || self.burning.len() >= MAX_BURNING {
+        if self.burning.contains_key(&cell) || self.total() >= MAX_BURNING {
             return None;
         }
         let burn = burnable(world, rules, cell)?;
@@ -323,15 +367,22 @@ impl Fire {
         Some(Change::Burning { cell, value: ignition_value(tick, burn, seed, cell) })
     }
 
-    /// One tick of fire. Every decision reads the world and the burning set as they were at the
+    /// One tick of fire. Every decision reads the world and the burning sets as they were at the
     /// start of the tick, so the order cells are looked at does not change the result; the
     /// changes are returned in a fixed order (burnouts, rain, new fires), each in cell order.
     ///
+    /// A grown plant burns like a block, keyed by its anchor (the ground block under its root).
+    /// `plants_near(cell)` gives the plants with a block cell within one of `cell` (with their
+    /// burn; `None` for one that does not burn). `plant_cells(anchor)` gives a burning plant's burn
+    /// and its block cells in cell order, or `None` when there is no such plant now. A plant ends as
+    /// `PlantChar` 255 on its anchor, and rain puts it out as 128.
+    ///
     /// `env` gives the weather of a chunk (asked once per chunk per call). `exposed` says whether
     /// rain can reach a cell (see [`exposed_in`]); it is asked only when it rains, and only for the
-    /// burning cells that roll this tick. At most `cap` burning cells roll per tick. Burnouts are
-    /// not capped: every fire ends at its end tick. `may_burn(cell, igniter)` is the plot check:
-    /// fire never enters a cell its igniter cannot build in.
+    /// burning cells that roll this tick. At most `cap` burning things roll per tick: the blocks
+    /// first, then the plants, in one rotating window. Burnouts are not capped: every fire ends at
+    /// its end tick. `may_burn(cell, igniter)` is the plot check: fire never enters a cell its
+    /// igniter cannot build in (a plant is checked at its anchor).
     ///
     /// Cost: the first two phases visit every burning cell, so a tick costs O(burning) whatever
     /// `cap` is; only the spread (phase 3) is capped.
@@ -346,9 +397,12 @@ impl Fire {
         env: &mut dyn FnMut(ChunkKey) -> Env,
         exposed: &mut dyn FnMut(Cell) -> bool,
         may_burn: &dyn Fn(Cell, Option<u64>) -> bool,
+        plants_near: &mut dyn FnMut(Cell) -> Vec<(Cell, Option<Burn>)>,
+        plant_cells: &mut dyn FnMut(Cell) -> Option<(Burn, Arc<[Cell]>)>,
     ) -> Vec<Change> {
         // 1. Cells the world no longer holds as burning (cleared or replaced) are dropped without
-        //    a change; the rest are sorted into still burning and ended. (Phases 1 and 2 are O(burning).)
+        //    a change; the rest are sorted into still burning and ended. Plants are the same, keyed
+        //    by anchor: an anchor whose state is gone (an edit clears it) is dropped.
         let mut dropped = Vec::new();
         let mut lit: Vec<(Cell, Burn, bool)> = Vec::new();
         for &cell in self.burning.keys() {
@@ -361,10 +415,22 @@ impl Fire {
         for cell in dropped {
             self.burning.remove(&cell);
         }
+        let mut plant_lit: Vec<(Cell, bool)> = Vec::new();
+        let mut plant_dropped = Vec::new();
+        for &anchor in self.plants.keys() {
+            match world.state(anchor, Kind::Burning) {
+                0 => plant_dropped.push(anchor),
+                value => plant_lit.push((anchor, ended(value, tick))),
+            }
+        }
+        for anchor in plant_dropped {
+            self.plants.remove(&anchor);
+        }
 
         // 2. Burnouts, for every cell whose end has passed.
         let mut out = Vec::new();
         let mut ended_cells = Vec::new();
+        let mut ended_plants = Vec::new();
         let mut spreading: Vec<(Cell, Burn)> = Vec::new();
         for &(cell, burn, done) in &lit {
             if !done {
@@ -380,10 +446,22 @@ impl Fire {
                 }
             }
         }
+        let mut plant_spreading: Vec<Cell> = Vec::new();
+        for &(anchor, done) in &plant_lit {
+            if !done {
+                plant_spreading.push(anchor);
+                continue;
+            }
+            ended_plants.push(anchor);
+            out.push(Change::Clear { cell: anchor });
+            out.push(Change::PlantChar { cell: anchor, value: 255 });
+        }
 
-        // 3. Spread and rain, for at most `cap` cells, rotating through the sorted list so every
-        //    burning cell gets its turn. The window is picked before anything is decided.
-        let n = spreading.len();
+        // 3. Spread and rain, for at most `cap` burning things, rotating through the list (the
+        //    blocks, then the plants) so every one gets its turn. The window is picked before
+        //    anything is decided.
+        let blocks = spreading.len();
+        let n = blocks + plant_spreading.len();
         let mut picked: Vec<usize> = if n <= cap {
             (0..n).collect()
         } else {
@@ -394,75 +472,196 @@ impl Fire {
 
         let mut env_cache: HashMap<ChunkKey, Env> = HashMap::new();
         let mut rained = Vec::new();
+        let mut rained_plants = Vec::new();
         let mut rain_changes = Vec::new();
-        // cell -> (igniter, value): fires that start this tick, applied together at the end
-        let mut kindled: BTreeMap<Cell, (Option<u64>, u16)> = BTreeMap::new();
+        // the fires that start this tick, applied together at the end
+        let mut kindled = Kindled::default();
+        let dice = Dice { world, rules, seed, tick, may_burn };
         for &i in &picked {
-            let (cell, burn) = spreading[i];
-            let account = self.burning.get(&cell).copied().flatten();
-            let key = ChunkKey::of(cell);
-            let e = *env_cache.entry(key).or_insert_with(|| env(key));
+            if i < blocks {
+                let (cell, burn) = spreading[i];
+                let account = self.burning.get(&cell).copied().flatten();
+                let key = ChunkKey::of(cell);
+                let e = *env_cache.entry(key).or_insert_with(|| env(key));
 
-            // the column scan happens only when it rains: dry weather never asks `exposed`
-            if e.rain_tenths >= 5 && exposed(cell) && roll(seed, tick, cell, 2) < 80 {
-                rained.push(cell);
-                rain_changes.push(Change::Clear { cell });
-                rain_changes.push(Change::Char { cell, value: 128 });
-                continue;
-            }
-
-            let f = temp_factor(e.temp_dc);
-            // h = 1 + humidity/50, kept as (50 + humidity) and divided in at the end
-            let humid = 50 + u64::from(e.humidity.min(100));
-            let mut lit_now = 0;
-            // the reach starts at a rolled entry and wraps through all of them, so the cut at two
-            // ignitions falls on no direction in particular
-            let start = usize::from(roll(seed, tick, cell, 13)) % REACH.len();
-            for j in 0..REACH.len() {
-                let k = (start + j) % REACH.len();
-                let d = REACH[k];
-                // the burning set is full: no new fire (kindled ones count too)
-                if lit_now == 2 || self.burning.len() + kindled.len() >= MAX_BURNING {
-                    break;
-                }
-                let nb = offset(cell, d);
-                if self.burning.contains_key(&nb) || kindled.contains_key(&nb) {
+                // the column scan happens only when it rains: dry weather never asks `exposed`
+                if e.rain_tenths >= 5 && exposed(cell) && roll(seed, tick, cell, 2) < 80 {
+                    rained.push(cell);
+                    rain_changes.push(Change::Clear { cell });
+                    rain_changes.push(Change::Char { cell, value: 128 });
                     continue;
                 }
-                let Some(nb_burn) = burnable(world, rules, nb) else {
+                self.spread_from(&dice, &mut kindled, plants_near, &[cell], burn.spread, account, e);
+            } else {
+                let anchor = plant_spreading[i - blocks];
+                let key = ChunkKey::of(anchor);
+                let e = *env_cache.entry(key).or_insert_with(|| env(key));
+
+                // rain reaches the root, the cell above the anchor
+                if e.rain_tenths >= 5 && exposed(offset(anchor, [0, 1, 0])) && roll(seed, tick, anchor, 2) < 80 {
+                    rained_plants.push(anchor);
+                    rain_changes.push(Change::Clear { cell: anchor });
+                    rain_changes.push(Change::PlantChar { cell: anchor, value: 128 });
+                    continue;
+                }
+                let Some((burn, cells)) = plant_cells(anchor) else {
                     continue;
                 };
-                // a water block next to the neighbour sets its spread to 0
-                if FACES.iter().any(|face| rules.is_water(world.get(offset(nb, *face)))) {
+                if cells.is_empty() {
                     continue;
                 }
-                if !may_burn(nb, account) {
-                    continue;
-                }
-                let g = wind_factor(e.wind_dms, d[0], d[2]);
-                // chance out of 255: spread * f/16 * g/16 / ((50 + humidity)/50)
-                let chance = (u64::from(burn.spread) * f * g * 50 / (256 * humid)).min(255);
-                // salts 3..=12, one per reach entry, so each neighbour rolls its own dice
-                if u64::from(roll(seed, tick, nb, 3 + k as u8)) < chance {
-                    kindled.insert(nb, (account, ignition_value(tick, nb_burn, seed, nb)));
-                    lit_now += 1;
-                }
+                let account = self.plants.get(&anchor).copied().flatten();
+                // six of its cells at most, picked by roll: a crown is thousands of cells, and a
+                // plant's spread is no stronger for more of them
+                let origins: Vec<Cell> = (0..cells.len().min(6))
+                    .map(|k| cells[usize::from(roll(seed, tick, anchor, 20 + k as u8)) % cells.len()])
+                    .collect();
+                self.spread_from(&dice, &mut kindled, plants_near, &origins, burn.spread, account, e);
             }
         }
 
-        // 4. Apply: the fires that rained out or ended leave the burning set, the new ones join it.
+        // 4. Apply: the fires that rained out or ended leave the burning sets, the new ones join.
         out.extend(rain_changes);
-        for (&cell, &(_, value)) in &kindled {
+        for (&cell, &(_, value)) in kindled.blocks.iter().chain(kindled.plants.iter()) {
             out.push(Change::Burning { cell, value });
         }
         for cell in ended_cells.iter().chain(rained.iter()) {
             self.burning.remove(cell);
         }
-        for (&cell, &(account, _)) in &kindled {
+        for anchor in ended_plants.iter().chain(rained_plants.iter()) {
+            self.plants.remove(anchor);
+        }
+        for (&cell, &(account, _)) in &kindled.blocks {
             self.burning.insert(cell, account);
+        }
+        for (&cell, &(account, _)) in &kindled.plants {
+            self.plants.insert(cell, account);
         }
         out
     }
+
+    /// The spread from one burning source: a block (`origins` is its cell) or a plant (`origins`
+    /// are six of its cells). Each origin tries its reach in a rolled order and wraps through all
+    /// ten, as it always has; the source lights at most two fires in all, counted over its origins.
+    /// `spread` is the source's own spread. A block that catches takes that chance; a plant that
+    /// catches takes its own spread (the plant's `Burn` from `plants_near`).
+    #[allow(clippy::too_many_arguments)]
+    fn spread_from(
+        &self,
+        dice: &Dice,
+        kindled: &mut Kindled,
+        plants_near: &mut dyn FnMut(Cell) -> Vec<(Cell, Option<Burn>)>,
+        origins: &[Cell],
+        spread: u8,
+        account: Option<u64>,
+        e: Env,
+    ) {
+        let f = temp_factor(e.temp_dc);
+        // h = 1 + humidity/50, kept as (50 + humidity) and divided in at the end
+        let humid = 50 + u64::from(e.humidity.min(100));
+        let mut lit_now = 0;
+        'origins: for &origin in origins {
+            let start = usize::from(roll(dice.seed, dice.tick, origin, 13)) % REACH.len();
+            for j in 0..REACH.len() {
+                let k = (start + j) % REACH.len();
+                let d = REACH[k];
+                // the burning set is full: no new fire (kindled ones count too)
+                if lit_now == 2 || self.total() + kindled.total() >= MAX_BURNING {
+                    break 'origins;
+                }
+                let nb = offset(origin, d);
+                // salts 3..=12, one per reach entry, so each neighbour rolls its own dice
+                let salt = 3 + k as u8;
+                let g = wind_factor(e.wind_dms, d[0], d[2]);
+                // chance out of 255: spread * f/16 * g/16 / ((50 + humidity)/50)
+                let chance = |s: u8| (u64::from(s) * f * g * 50 / (256 * humid)).min(255);
+
+                if !self.burning.contains_key(&nb)
+                    && !kindled.blocks.contains_key(&nb)
+                    && let Some(nb_burn) = burnable(dice.world, dice.rules, nb)
+                    && !water_next_to(dice.world, dice.rules, nb)
+                    && (dice.may_burn)(nb, account)
+                    && u64::from(roll(dice.seed, dice.tick, nb, salt)) < chance(spread)
+                {
+                    kindled.blocks.insert(nb, (account, ignition_value(dice.tick, nb_burn, dice.seed, nb)));
+                    lit_now += 1;
+                }
+
+                for (anchor, plant_burn) in plants_near(nb) {
+                    let Some(pb) = plant_burn else { continue };
+                    // the cap is checked again for each plant: a block may have taken the last place
+                    if lit_now == 2 || self.total() + kindled.total() >= MAX_BURNING {
+                        break;
+                    }
+                    // a plant already burning or charred is not ignitable
+                    if self.plants.contains_key(&anchor)
+                        || kindled.plants.contains_key(&anchor)
+                        || dice.world.state(anchor, Kind::Burning) != 0
+                        || dice.world.state(anchor, Kind::PlantChar) != 0
+                    {
+                        continue;
+                    }
+                    if water_next_to(dice.world, dice.rules, anchor) || !(dice.may_burn)(anchor, account) {
+                        continue;
+                    }
+                    if u64::from(roll(dice.seed, dice.tick, anchor, salt)) < chance(pb.spread) {
+                        kindled.plants.insert(anchor, (account, ignition_value(dice.tick, pb, dice.seed, anchor)));
+                        lit_now += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Light the grown plant whose anchor is `anchor`, lit by `account`, as a fire that burns for
+    /// `burn` (see [`plant_burn`]). Returns the change to apply. Refused when it is already
+    /// burning, charred (`PlantChar` above 0), or the set is full.
+    pub fn ignite_plant(&mut self, anchor: Cell, account: Option<u64>, world: &World, burn: Burn, tick: u64, seed: u32) -> Option<Change> {
+        if self.plants.contains_key(&anchor)
+            || self.total() >= MAX_BURNING
+            || world.get(anchor) == 0
+            || world.state(anchor, Kind::PlantChar) != 0
+            || world.state(anchor, Kind::Burning) != 0
+        {
+            return None;
+        }
+        self.plants.insert(anchor, account);
+        Some(Change::Burning { cell: anchor, value: ignition_value(tick, burn, seed, anchor) })
+    }
+
+    /// Record the plant at `anchor` as burning, lit by `account`, without changing the world. Used
+    /// when a world loads: its `Burning` state on a plant's anchor is the fire, and it is woken here.
+    pub fn wake_plant(&mut self, anchor: Cell, account: Option<u64>) {
+        self.plants.insert(anchor, account);
+    }
+}
+
+/// What one tick's spread reads: the world, the rules, the tick's dice and the plot check.
+struct Dice<'a> {
+    world: &'a World,
+    rules: &'a Rules,
+    seed: u32,
+    tick: u64,
+    may_burn: &'a dyn Fn(Cell, Option<u64>) -> bool,
+}
+
+/// The fires one tick starts, by cell: the igniter's account and the stored end value. Blocks and
+/// plants are kept apart: they are different maps in [`Fire`].
+#[derive(Default)]
+struct Kindled {
+    blocks: BTreeMap<Cell, (Option<u64>, u16)>,
+    plants: BTreeMap<Cell, (Option<u64>, u16)>,
+}
+
+impl Kindled {
+    fn total(&self) -> usize {
+        self.blocks.len() + self.plants.len()
+    }
+}
+
+/// Is a water block on a face of `cell`? Water next to a cell sets its spread to 0.
+fn water_next_to(world: &World, rules: &Rules, cell: Cell) -> bool {
+    FACES.iter().any(|face| rules.is_water(world.get(offset(cell, *face))))
 }
 
 /// Whether rain can reach `cell`: true when no solid block is above it in its column, up to the
@@ -521,6 +720,7 @@ mod tests {
                     Ok(())
                 }
                 Change::Clear { cell } => world.set_state(cell, Kind::Burning, 0),
+                Change::PlantChar { cell, value } => world.set_state(cell, Kind::PlantChar, u16::from(value)),
             };
             if made.is_err() {
                 refused += 1;
@@ -541,7 +741,7 @@ mod tests {
         exposed: &dyn Fn(Cell) -> bool,
         may_burn: &dyn Fn(Cell, Option<u64>) -> bool,
     ) -> Vec<Change> {
-        let changes = fire.step(world, rules, tick, seed, 256, &mut |_: ChunkKey| env, &mut |c: Cell| exposed(c), may_burn);
+        let changes = fire.step(world, rules, tick, seed, 256, &mut |_: ChunkKey| env, &mut |c: Cell| exposed(c), may_burn, &mut |_: Cell| Vec::new(), &mut |_: Cell| None);
         apply(world, &changes);
         changes
     }
@@ -805,7 +1005,7 @@ mod tests {
                     false
                 };
                 let mut env = |_: ChunkKey| Env::dry();
-                fire.step(&world, &rules, tick, SEED, 16, &mut env, &mut exposed, &allow)
+                fire.step(&world, &rules, tick, SEED, 16, &mut env, &mut exposed, &allow, &mut |_: Cell| Vec::new(), &mut |_: Cell| None)
             };
             assert!(looked <= 16, "tick {tick}: {looked} cells looked at");
             assert!(changes.iter().all(|c| !matches!(c, Change::Burning { .. })), "tick {tick}: new fire");
@@ -836,7 +1036,7 @@ mod tests {
                     true
                 };
                 let mut env = |_: ChunkKey| raining;
-                fire.step(&world, &rules, tick, SEED, 16, &mut env, &mut exposed, &allow)
+                fire.step(&world, &rules, tick, SEED, 16, &mut env, &mut exposed, &allow, &mut |_: Cell| Vec::new(), &mut |_: Cell| None)
             };
             assert!(looked <= 16, "tick {tick}: {looked} cells looked at");
             let put_out = changes.iter().filter(|c| matches!(c, Change::Char { value: 128, .. })).count();
@@ -926,10 +1126,28 @@ mod tests {
         h
     }
 
-    /// Three fires in the forest, `ticks` ticks of weather. Returns the world's bytes, how many
-    /// changes were made, and how many state changes the world refused (its chunk cap).
-    fn run_forest(ticks: u64) -> (Vec<u8>, usize, usize) {
+    /// Twelve fake plants under the forest: each on stone at y 3 with three blocks of cell above
+    /// it, oaks and shrubs by turns. The stone is not forest, so a plant's anchor never burns as a
+    /// block.
+    fn forest_plants(world: &mut World) -> Fake {
+        let mut plants = Vec::new();
+        for i in 0..12 {
+            let anchor = [2 + 3 * i, 3, 5];
+            ground(world, anchor);
+            let burn = if i % 2 == 0 { plant_burn(Species::Oak) } else { plant_burn(Species::Shrub) };
+            plants.push((anchor, burn, column_above(anchor, 3)));
+        }
+        Fake { plants }
+    }
+
+    /// Three fires in the forest, `ticks` ticks of weather. With `plants`, the twelve fake plants
+    /// stand under the forest too; without, the plant closures are empty (no plant at all) and the
+    /// world is the blocks alone. Returns the world's bytes, how many changes were made, how many
+    /// state changes the world refused (its chunk cap), and how many of the fake plants ended
+    /// charred.
+    fn run_forest(ticks: u64, plants: bool) -> (Vec<u8>, usize, usize, usize) {
         let (mut world, rules) = forest();
+        let fake = if plants { forest_plants(&mut world) } else { Fake { plants: Vec::new() } };
         let mut fire = Fire::new();
         let mut refused = 0;
         for c in solid_cells(&world).into_iter().take(3) {
@@ -942,31 +1160,49 @@ mod tests {
                 let mut cache = HashMap::new();
                 let mut exposed = |c: Cell| exposed_in(&world, c, &mut cache);
                 let mut env = |_: ChunkKey| weather(tick);
-                fire.step(&world, &rules, tick, SEED, 256, &mut env, &mut exposed, &allow)
+                fire.step(&world, &rules, tick, SEED, 256, &mut env, &mut exposed, &allow, &mut |c: Cell| fake.near(c), &mut |a: Cell| fake.cells(a))
             };
             refused += apply(&mut world, &changes);
             changed += changes.len();
         }
-        (encode_world(&world), changed, refused)
+        let charred = fake.plants.iter().filter(|(a, _, _)| world.state(*a, Kind::PlantChar) > 0).count();
+        (encode_world(&world), changed, refused, charred)
     }
 
     #[test]
-    fn a_600_tick_forest_fire_is_deterministic() {
-        let (a, changed_a, refused_a) = run_forest(600);
-        let (b, changed_b, refused_b) = run_forest(600);
+    fn a_600_tick_forest_fire_without_plants_is_deterministic() {
+        let (a, changed_a, refused_a, _) = run_forest(600, false);
+        let (b, changed_b, refused_b, _) = run_forest(600, false);
         assert_eq!(a, b, "two runs from scratch differ");
         assert_eq!((changed_a, refused_a), (changed_b, refused_b));
         assert!(changed_a > 100, "the fire did little: {changed_a} changes");
         let h = fnv1a(&a);
-        eprintln!("600-tick forest: {} bytes, {changed_a} changes, {refused_a} refused, fnv1a {h:#018x}", a.len());
+        eprintln!("600-tick forest, blocks only: {} bytes, {changed_a} changes, {refused_a} refused, fnv1a {h:#018x}", a.len());
+        assert_eq!(h, GOLDEN_FOREST_600_BLOCKS);
+    }
+
+    #[test]
+    fn a_600_tick_forest_fire_is_deterministic() {
+        let (a, changed_a, refused_a, charred_a) = run_forest(600, true);
+        let (b, changed_b, refused_b, charred_b) = run_forest(600, true);
+        assert_eq!(a, b, "two runs from scratch differ");
+        assert_eq!((changed_a, refused_a, charred_a), (changed_b, refused_b, charred_b));
+        assert!(changed_a > 100, "the fire did little: {changed_a} changes");
+        assert!(charred_a > 0, "no fake plant burnt in the forest fire");
+        let h = fnv1a(&a);
+        eprintln!("600-tick forest: {} bytes, {changed_a} changes, {refused_a} refused, {charred_a} plants charred, fnv1a {h:#018x}", a.len());
         assert_eq!(h, GOLDEN_FOREST_600);
     }
 
-    /// The FNV-1a of the forest world after 600 ticks of `weather` and three fires (see
-    /// `run_forest`). It pins the whole rule set at once: the rolls and their salts, the reach's
-    /// rotation, the wind, the temperature and humidity factors, the rain, the cap and the char
-    /// rule. Recompute it only when one of those changes on purpose.
-    const GOLDEN_FOREST_600: u64 = 0xa5a14d177e63ee41;
+    /// The FNV-1a of the forest world after 600 ticks of `weather` and three fires, with no plants
+    /// (see `run_forest`). It pins the block rules at once: the rolls and their salts, the reach's
+    /// rotation, the wind, the temperature and humidity factors, the rain, the cap and the char rule.
+    /// Recompute it only when one of those changes on purpose.
+    const GOLDEN_FOREST_600_BLOCKS: u64 = 0xa5a14d177e63ee41;
+
+    /// The FNV-1a of the same forest with twelve fake plants under it (see `run_forest`): the block
+    /// rules above, and the plants' spread too. Recompute it only when one of those changes on purpose.
+    const GOLDEN_FOREST_600: u64 = 0xfcf1771082011406;
 
     #[test]
     fn one_step_over_a_big_fire_is_quick() {
@@ -981,7 +1217,7 @@ mod tests {
         let mut exposed = |c: Cell| exposed_in(&world, c, &mut cache);
         let mut env = |_: ChunkKey| Env::dry();
         let started = std::time::Instant::now();
-        let changes = fire.step(&world, &rules, 1, SEED, 256, &mut env, &mut exposed, &allow);
+        let changes = fire.step(&world, &rules, 1, SEED, 256, &mut env, &mut exposed, &allow, &mut |_: Cell| Vec::new(), &mut |_: Cell| None);
         let took = started.elapsed();
         eprintln!("one step, 256 burning cells, {} blocks: {took:?} ({} changes)", world.count(), changes.len());
         let limit = Duration::from_millis(if cfg!(debug_assertions) { 500 } else { 50 });
@@ -1022,7 +1258,7 @@ mod tests {
         // spread is refused at the cap: the plank beside the plane is not lit by it
         let (mut world, mut fire) = full_plane();
         world.set(edge, id("planks"));
-        let changes = fire.step(&world, &rules, 1, SEED, MAX_BURNING, &mut |_: ChunkKey| Env::dry(), &mut |_: Cell| false, &allow);
+        let changes = fire.step(&world, &rules, 1, SEED, MAX_BURNING, &mut |_: ChunkKey| Env::dry(), &mut |_: Cell| false, &allow, &mut |_: Cell| Vec::new(), &mut |_: Cell| None);
         assert!(changes.iter().all(|c| !matches!(c, Change::Burning { .. })), "spread past the cap: {changes:?}");
         assert_eq!(fire.len(), MAX_BURNING);
 
@@ -1032,7 +1268,7 @@ mod tests {
             let (mut world, mut fire) = full_plane();
             world.set(edge, id("planks"));
             fire.forget([0, 10, 0]);
-            let changes = fire.step(&world, &rules, 1, seed, MAX_BURNING, &mut |_: ChunkKey| Env::dry(), &mut |_: Cell| false, &allow);
+            let changes = fire.step(&world, &rules, 1, seed, MAX_BURNING, &mut |_: ChunkKey| Env::dry(), &mut |_: Cell| false, &allow, &mut |_: Cell| Vec::new(), &mut |_: Cell| None);
             caught += changes.iter().filter(|c| matches!(c, Change::Burning { cell, .. } if *cell == edge)).count();
         }
         assert!(caught > 0, "the control never caught: the cap test proves nothing");
@@ -1063,7 +1299,7 @@ mod tests {
                     false
                 };
                 let mut env = |_: ChunkKey| rain;
-                let changes = fire.step(&world, &rules, tick, SEED, cap, &mut env, &mut exposed, &allow);
+                let changes = fire.step(&world, &rules, tick, SEED, cap, &mut env, &mut exposed, &allow, &mut |_: Cell| Vec::new(), &mut |_: Cell| None);
                 assert!(looked.len() <= cap, "tick {tick}: {} cells rolled", looked.len());
                 seen.extend(looked);
                 changes
@@ -1098,7 +1334,7 @@ mod tests {
         let last = ends.iter().map(|&(_, e)| e).max().unwrap();
         let mut ended: HashMap<Cell, u64> = HashMap::new();
         for tick in 65_531..=last + 1 {
-            let changes = fire.step(&world, &rules, tick, SEED, 256, &mut |_: ChunkKey| Env::dry(), &mut |_: Cell| false, &allow);
+            let changes = fire.step(&world, &rules, tick, SEED, 256, &mut |_: ChunkKey| Env::dry(), &mut |_: Cell| false, &allow, &mut |_: Cell| Vec::new(), &mut |_: Cell| None);
             for ch in &changes {
                 if let Change::Char { cell, value: 255 } = ch {
                     ended.insert(*cell, tick);
@@ -1110,5 +1346,266 @@ mod tests {
             assert_eq!(ended.get(&c), Some(&end), "{c:?} did not end on its tick");
         }
         assert!(fire.is_empty());
+    }
+
+    /// Fake plants for the tests: each is an anchor, its burn and its block cells. The two
+    /// callbacks read them as `flora` reads the real plants.
+    struct Fake {
+        plants: Vec<(Cell, Option<Burn>, Vec<Cell>)>,
+    }
+
+    impl Fake {
+        fn near(&self, c: Cell) -> Vec<(Cell, Option<Burn>)> {
+            self.plants
+                .iter()
+                .filter(|(_, _, cells)| cells.iter().any(|p| (0..3).all(|i| (p[i] - c[i]).abs() <= 1)))
+                .map(|(a, b, _)| (*a, *b))
+                .collect()
+        }
+
+        fn cells(&self, a: Cell) -> Option<(Burn, Arc<[Cell]>)> {
+            let (_, burn, cells) = self.plants.iter().find(|(x, _, _)| *x == a)?;
+            Some(((*burn)?, Arc::from(cells.as_slice())))
+        }
+    }
+
+    /// One tick with fake plants, decided then applied. `exposed` and `may` are as in `tick_once`.
+    #[allow(clippy::too_many_arguments)]
+    fn tick_plants(
+        world: &mut World,
+        fire: &mut Fire,
+        rules: &Rules,
+        tick: u64,
+        env: Env,
+        exposed: &dyn Fn(Cell) -> bool,
+        may: &dyn Fn(Cell, Option<u64>) -> bool,
+        fake: &Fake,
+    ) -> Vec<Change> {
+        let changes = fire.step(
+            world,
+            rules,
+            tick,
+            SEED,
+            256,
+            &mut |_: ChunkKey| env,
+            &mut |c: Cell| exposed(c),
+            may,
+            &mut |c: Cell| fake.near(c),
+            &mut |a: Cell| fake.cells(a),
+        );
+        apply(world, &changes);
+        changes
+    }
+
+    /// An oak's burn, the one most tests light.
+    fn oak() -> Burn {
+        plant_burn(Species::Oak).unwrap()
+    }
+
+    /// The ground under a plant's root: a stone block, which does not burn.
+    fn ground(world: &mut World, anchor: Cell) {
+        world.set(anchor, id("stone"));
+    }
+
+    /// The block cells of a plant `height` blocks tall on `anchor`'s column, from the root up.
+    fn column_above(anchor: Cell, height: i32) -> Vec<Cell> {
+        (1..=height).map(|dy| [anchor[0], anchor[1] + dy, anchor[2]]).collect()
+    }
+
+    #[test]
+    fn a_tree_next_to_a_burning_log_catches() {
+        let rules = rules();
+        let mut world = new_world();
+        let anchor = [2, 9, 0];
+        ground(&mut world, anchor);
+        let fake = Fake { plants: vec![(anchor, Some(oak()), column_above(anchor, 3))] };
+        world.set([0, 10, 0], id("log"));
+        let mut fire = Fire::new();
+        let lit = fire.ignite([0, 10, 0], None, &world, &rules, 0, SEED).unwrap();
+        apply(&mut world, &[lit]);
+        let mut caught = None;
+        for tick in 1..=120 {
+            tick_plants(&mut world, &mut fire, &rules, tick, Env::dry(), &|_: Cell| true, &allow, &fake);
+            if world.state(anchor, Kind::Burning) != 0 {
+                caught = Some(tick);
+                break;
+            }
+        }
+        assert!(caught.is_some(), "the tree did not catch from the log in 120 ticks");
+        assert!(fire.plants.contains_key(&anchor));
+    }
+
+    #[test]
+    fn two_neighbouring_trees_pass_fire() {
+        let rules = rules();
+        let mut world = new_world();
+        let (a, b) = ([2, 9, 0], [6, 9, 0]);
+        ground(&mut world, a);
+        ground(&mut world, b);
+        // a's crown is at x 2 and b's at x 4: one air cell between them, within a block of both
+        let fake = Fake { plants: vec![(a, Some(oak()), column_above(a, 3)), (b, Some(oak()), vec![[4, 10, 0], [4, 11, 0], [4, 12, 0]])] };
+        let mut fire = Fire::new();
+        let lit = fire.ignite_plant(a, None, &world, oak(), 0, SEED).unwrap();
+        apply(&mut world, &[lit]);
+        let mut reached = None;
+        for tick in 1..=120 {
+            tick_plants(&mut world, &mut fire, &rules, tick, Env::dry(), &|_: Cell| true, &allow, &fake);
+            if world.state(b, Kind::Burning) != 0 {
+                reached = Some(tick);
+                break;
+            }
+        }
+        assert!(reached.is_some(), "the neighbouring tree did not catch in 120 ticks");
+    }
+
+    #[test]
+    fn a_burnt_out_plant_leaves_plant_char_on_its_anchor() {
+        let rules = rules();
+        let mut world = new_world();
+        let anchor = [2, 9, 0];
+        ground(&mut world, anchor);
+        let fake = Fake { plants: vec![(anchor, Some(oak()), column_above(anchor, 3))] };
+        let mut fire = Fire::new();
+        let lit = fire.ignite_plant(anchor, None, &world, oak(), 0, SEED).unwrap();
+        apply(&mut world, &[lit]);
+        let mut out_at = None;
+        for tick in 1..=200 {
+            let changes = tick_plants(&mut world, &mut fire, &rules, tick, Env::dry(), &|_: Cell| true, &allow, &fake);
+            if changes.contains(&Change::PlantChar { cell: anchor, value: 255 }) {
+                out_at = Some(tick);
+                break;
+            }
+        }
+        let out_at = out_at.expect("not burnt out in 200 ticks");
+        assert!((120..=150).contains(&out_at), "burnt out at {out_at}");
+        assert_eq!(world.state(anchor, Kind::PlantChar), 255);
+        assert_eq!(world.state(anchor, Kind::Burning), 0);
+        assert!(fire.is_empty());
+    }
+
+    #[test]
+    fn rain_puts_out_an_exposed_plant_and_not_a_covered_one() {
+        let rules = rules();
+        let rain = Env { rain_tenths: 50, ..Env::dry() };
+        let anchor = [2, 9, 0];
+        for exposed_now in [true, false] {
+            let mut world = new_world();
+            ground(&mut world, anchor);
+            let fake = Fake { plants: vec![(anchor, Some(oak()), column_above(anchor, 3))] };
+            let mut fire = Fire::new();
+            let lit = fire.ignite_plant(anchor, None, &world, oak(), 0, SEED).unwrap();
+            apply(&mut world, &[lit]);
+            let mut out = false;
+            for tick in 1..=60 {
+                let changes = tick_plants(&mut world, &mut fire, &rules, tick, rain, &|_: Cell| exposed_now, &allow, &fake);
+                if changes.contains(&Change::PlantChar { cell: anchor, value: 128 }) {
+                    out = true;
+                    break;
+                }
+            }
+            assert_eq!(out, exposed_now, "exposed {exposed_now}");
+            if exposed_now {
+                assert_eq!(world.state(anchor, Kind::PlantChar), 128);
+                assert_eq!(world.state(anchor, Kind::Burning), 0);
+                assert!(fire.is_empty());
+            } else {
+                assert!(fire.plants.contains_key(&anchor), "a covered plant went out");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plot_never_lights_a_plant() {
+        let rules = rules();
+        let mut world = new_world();
+        let anchor = [2, 9, 0];
+        ground(&mut world, anchor);
+        let fake = Fake { plants: vec![(anchor, Some(oak()), column_above(anchor, 3))] };
+        world.set([0, 10, 0], id("log"));
+        let mut fire = Fire::new();
+        let lit = fire.ignite([0, 10, 0], None, &world, &rules, 0, SEED).unwrap();
+        apply(&mut world, &[lit]);
+        // the plot holds the plant's anchor but not the log beside it
+        let keep_out = |c: Cell, _: Option<u64>| c != anchor;
+        for tick in 1..=200 {
+            tick_plants(&mut world, &mut fire, &rules, tick, Env::dry(), &|_: Cell| true, &keep_out, &fake);
+            assert_eq!(world.state(anchor, Kind::Burning), 0, "tick {tick}: the plot's plant caught");
+        }
+        assert!(!fire.plants.contains_key(&anchor));
+    }
+
+    #[test]
+    fn a_charred_plant_does_not_catch_again() {
+        let rules = rules();
+        let mut world = new_world();
+        let anchor = [2, 9, 0];
+        ground(&mut world, anchor);
+        world.set_state(anchor, Kind::PlantChar, 255).unwrap();
+        let fake = Fake { plants: vec![(anchor, Some(oak()), column_above(anchor, 3))] };
+        let mut fire = Fire::new();
+        assert!(fire.ignite_plant(anchor, None, &world, oak(), 0, SEED).is_none(), "lit by ignite_plant");
+        world.set([0, 10, 0], id("log"));
+        let lit = fire.ignite([0, 10, 0], None, &world, &rules, 0, SEED).unwrap();
+        apply(&mut world, &[lit]);
+        for tick in 1..=200 {
+            let changes = tick_plants(&mut world, &mut fire, &rules, tick, Env::dry(), &|_: Cell| true, &allow, &fake);
+            assert!(!changes.iter().any(|c| matches!(c, Change::Burning { cell, .. } if *cell == anchor)), "tick {tick}: lit");
+        }
+        assert_eq!(world.state(anchor, Kind::PlantChar), 255);
+    }
+
+    #[test]
+    fn the_root_scan_passes_over_liquid_and_flame() {
+        let rules = rules();
+        let skips = rules.root_skips();
+        assert!(skips(id("water")), "water is not passed over");
+        assert!(skips(id("fire")), "fire is not passed over");
+        assert!(!skips(id("stone")) && !skips(id("grass")), "ground is passed over");
+        assert!(!skips(0), "air is passed over");
+    }
+
+    #[test]
+    fn a_block_and_a_plant_in_one_reach_do_not_pass_the_cap() {
+        let rules = rules();
+        let burn = Burn { ticks: 120, spread: 255, leaves: Leaves::Char };
+        let mut caught = 0;
+        for seed in 1..=32 {
+            // the plane is one short of the cap, and an oak-like plant (spread 255) and a planks block
+            // are both the candidates of one burning plank's reach (the same entry, so the same step
+            // of the reach): one may light, not both
+            let (mut world, mut fire) = full_plane();
+            // two holes in the plane, made air: a planks hole would be a candidate of its neighbours
+            for c in [[0, 10, 0], [1, 10, 0]] {
+                world.set(c, 0);
+                fire.forget(c);
+            }
+            let origin = [500, 10, 500];
+            let block = [501, 10, 500];
+            let anchor = [502, 10, 500];
+            world.set(origin, id("planks"));
+            world.set_state(origin, Kind::Burning, 1000).unwrap();
+            fire.wake(origin, None);
+            world.set(block, id("planks"));
+            ground(&mut world, anchor);
+            let fake = Fake { plants: vec![(anchor, Some(burn), vec![[502, 11, 500]])] };
+            assert_eq!(fire.len(), MAX_BURNING - 1);
+            let changes = fire.step(
+                &world,
+                &rules,
+                1,
+                seed,
+                MAX_BURNING,
+                &mut |_: ChunkKey| Env::dry(),
+                &mut |_: Cell| false,
+                &allow,
+                &mut |c: Cell| fake.near(c),
+                &mut |a: Cell| fake.cells(a),
+            );
+            let new = changes.iter().filter(|c| matches!(c, Change::Burning { .. })).count();
+            assert!(new <= 1, "seed {seed}: {new} fires started in the last place: {changes:?}");
+            assert!(fire.len() <= MAX_BURNING, "seed {seed}: {} burning", fire.len());
+            caught += new;
+        }
+        assert!(caught > 0, "nothing caught in 32 seeds: the cap test proves nothing");
     }
 }

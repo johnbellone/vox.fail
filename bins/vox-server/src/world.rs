@@ -4,6 +4,7 @@
 #[allow(unused_imports)]
 use super::*;
 use crate::entities::{self, Entities};
+use crate::flora;
 use crate::neighbours;
 use crate::props;
 use crate::sim;
@@ -207,13 +208,23 @@ impl WorldState {
                 }
             }
         }
+        let mut flora = flora::Flora::new();
+        build_flora(&mut flora, &ents, &cfg.name);
         let mut fire = sim::Fire::new();
         let mut state_dirty = HashSet::new();
-        for cell in burning {
-            if cfg.fire {
-                fire.wake(cell, None);
-            } else if world.set_state(cell, Kind::Burning, 0).is_ok() {
-                state_dirty.insert(ChunkKey::of(cell));
+        {
+            // (a block scope: the closure borrows `rules`, which moves into the state below)
+            let skips = rules.root_skips();
+            for cell in burning {
+                // a block that burns wakes as a block; a Burning state on a plant's anchor (the ground
+                // under its root, which has no burn rule) wakes as a plant. Anything else is stale.
+                if cfg.fire && rules.burn(world.get(cell)).is_some() {
+                    fire.wake(cell, None);
+                } else if cfg.fire && flora.plant_at_anchor(cell, &world, &cfg.palette, &skips).is_some() {
+                    fire.wake_plant(cell, None);
+                } else if world.set_state(cell, Kind::Burning, 0).is_ok() {
+                    state_dirty.insert(ChunkKey::of(cell));
+                }
             }
         }
         let mut s = WorldState {
@@ -271,6 +282,7 @@ impl WorldState {
             plan_at: Instant::now(),
             fire,
             rules,
+            flora,
             sim_tick,
             sim_at: Instant::now(),
             sim_seed,
@@ -585,6 +597,9 @@ impl WorldState {
     /// restarts the weather, a floor change moves the ground, and nothing else touches the
     /// running simulation.
     pub(super) fn refresh_from_entities(&mut self) {
+        // the plants follow the settings and the paints; snapshot restore comes here too, after the
+        // blocks it replaced, which clears the plant cache with them
+        build_flora(&mut self.flora, &self.entities, &self.cfg.name);
         let objective = objective_of(&self.entities);
         if objective != self.objective {
             // a new place to reach is reached afresh
@@ -1158,7 +1173,35 @@ impl WorldState {
             let mut exposed = |c: [i32; 3]| sim::exposed_in(world, c, expose);
             let plots = &self.plots;
             let may = |c: [i32; 3], account: Option<u64>| may_burn(plots, c, account);
-            self.fire.step(world, &self.rules, tick, self.sim_seed, self.cfg.fire_cap, &mut env, &mut exposed, &may)
+            // the two plant closures share the flora cache, so the cell is borrowed for both. A
+            // tick's answer for a cell is kept for the rest of the tick: the world does not change
+            // while the tick decides (its changes are applied after).
+            let flora = std::cell::RefCell::new(&mut self.flora);
+            let palette = &self.cfg.palette;
+            let skips = self.rules.root_skips();
+            type Near = Vec<([i32; 3], Option<sim::Burn>)>;
+            let mut near_memo: HashMap<[i32; 3], Near> = HashMap::new();
+            let mut plants_near = |c: [i32; 3]| -> Near {
+                if let Some(v) = near_memo.get(&c) {
+                    return v.clone();
+                }
+                let anchors = flora.borrow_mut().plants_touching(c, world, palette, &skips);
+                let v: Near = anchors
+                    .into_iter()
+                    .map(|a| {
+                        let burn = flora.borrow_mut().plant_at_anchor(a, world, palette, &skips).and_then(|p| sim::plant_burn(p.species));
+                        (a, burn)
+                    })
+                    .collect();
+                near_memo.insert(c, v.clone());
+                v
+            };
+            let mut plant_cells = |a: [i32; 3]| -> Option<(sim::Burn, std::sync::Arc<[[i32; 3]]>)> {
+                let mut f = flora.borrow_mut();
+                let p = f.plant_at_anchor(a, world, palette, &skips)?;
+                Some((sim::plant_burn(p.species)?, p.cells.clone()))
+            };
+            self.fire.step(world, &self.rules, tick, self.sim_seed, self.cfg.fire_cap, &mut env, &mut exposed, &may, &mut plants_near, &mut plant_cells)
         };
         let mut applied = Vec::new();
         let mut burnt = Vec::new();
@@ -1179,6 +1222,11 @@ impl WorldState {
                         refused += 1;
                     }
                 }
+                sim::Change::PlantChar { cell, value } => {
+                    if !self.set_cell_state(cell, Kind::PlantChar, u16::from(value)) {
+                        refused += 1;
+                    }
+                }
                 sim::Change::Clear { cell } => {
                     self.set_cell_state(cell, Kind::Burning, 0);
                 }
@@ -1188,6 +1236,7 @@ impl WorldState {
                         refused += 1;
                         continue;
                     };
+                    self.flora.invalidate_column(cell[0], cell[2]);
                     self.seq += 1;
                     self.log.push((self.seq, now_unix(), "fire".into(), None, cell, old, block));
                     self.dirty.insert(key);
@@ -1238,6 +1287,28 @@ impl WorldState {
                 continue;
             }
             let Some(sim::Change::Burning { cell: at, value }) = self.fire.ignite(nb, account, &self.world, &self.rules, self.sim_tick, self.sim_seed) else {
+                continue;
+            };
+            if !self.set_cell_state(at, Kind::Burning, value) {
+                self.fire.forget(at);
+            }
+        }
+        // the grown plants that touch the fire block light too, at their anchors (the plot rule is
+        // checked there, and a charred plant does not catch: `ignite_plant` refuses it)
+        let anchors = {
+            let skips = self.rules.root_skips();
+            self.flora.plants_touching(cell, &self.world, &self.cfg.palette, &skips)
+        };
+        for anchor in anchors {
+            if !may_burn(&self.plots, anchor, account) {
+                continue;
+            }
+            let burn = {
+                let skips = self.rules.root_skips();
+                self.flora.plant_at_anchor(anchor, &self.world, &self.cfg.palette, &skips).and_then(|p| sim::plant_burn(p.species))
+            };
+            let Some(burn) = burn else { continue };
+            let Some(sim::Change::Burning { cell: at, value }) = self.fire.ignite_plant(anchor, account, &self.world, burn, self.sim_tick, self.sim_seed) else {
                 continue;
             };
             if !self.set_cell_state(at, Kind::Burning, value) {
@@ -1760,7 +1831,9 @@ impl WorldState {
                 }
                 let mut zones = vec![entities::zone_key(&component)];
                 zones.extend(old.as_ref().map(entities::zone_key));
-                let touched = is_objective_or_settings(&component) || old.as_ref().is_some_and(is_objective_or_settings);
+                let touched = is_objective_or_settings(&component)
+                    || is_biome_paint(&component)
+                    || old.as_ref().is_some_and(|c| is_objective_or_settings(c) || is_biome_paint(c));
                 (EntityChange { seq, entity: eid, component: Some(component) }, zones, touched)
             }
             Edit::Build { node } => return self.start_build(conn, id, node),
@@ -1774,7 +1847,8 @@ impl WorldState {
                     vacated = self.props.cells(q);
                 }
                 keyed = matches!(old, Component::Portal(ref p) if p.key.is_some());
-                (EntityChange { seq, entity, component: None }, vec![entities::zone_key(&old)], is_objective_or_settings(&old))
+                let touched = is_objective_or_settings(&old) || is_biome_paint(&old);
+                (EntityChange { seq, entity, component: None }, vec![entities::zone_key(&old)], touched)
             }
         };
         self.seq = seq;
@@ -2085,6 +2159,7 @@ impl WorldState {
             }
             // a block already there is no change, as an ordinary edit refuses it
             let Ok(old) = self.world.edit(cell, block) else { continue };
+            self.flora.invalidate_column(cell[0], cell[2]);
             match job.undo.as_mut() {
                 Some(u) => u.restored += 1,
                 None => job.changed.push((cell, old, block)),
@@ -2484,6 +2559,7 @@ impl WorldState {
                         }
                     }
                     Ok(old) => {
+                        self.flora.invalidate_column(cell[0], cell[2]);
                         if block != 0 {
                             p.placed = p.placed.saturating_add(1);
                         }
@@ -2717,6 +2793,21 @@ fn cell_at(k: ChunkKey, idx: u16) -> [i32; 3] {
     let o = k.origin();
     let c = vox_core::world::CHUNK;
     [o[0] + i % c, o[1] + i / (c * c), o[2] + (i / c) % c]
+}
+
+/// Rebuilds the world's plants from its settings and its painted biomes. The entities are the
+/// source of truth, as for the other settings; the plants are placed again on their next ask.
+fn build_flora(flora: &mut flora::Flora, ents: &Entities, world_name: &str) {
+    let paints = ents.map.values().filter_map(|(_, c)| match c {
+        Component::BiomePaint(b) => Some(b),
+        _ => None,
+    });
+    flora.rebuild(&settings_of(ents), world_name, paints);
+}
+
+/// A biome paint: the plants it grows depend on it (see `build_flora`).
+fn is_biome_paint(c: &Component) -> bool {
+    matches!(c, Component::BiomePaint(_))
 }
 
 /// The Settings entity's JSON (`{}` when there is none), read as `settings_now` reads it.
@@ -3165,6 +3256,7 @@ mod fire_tests {
     //! rain) with `sim_env_override`, so a test does not depend on the weather's floats.
 
     use super::*;
+    use std::time::Duration;
     use vox_core::state::Kind;
 
     const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
@@ -3202,7 +3294,152 @@ mod fire_tests {
     /// A block at `cell`, put as an edit would (the chunk is dirty).
     fn put(s: &mut WorldState, cell: [i32; 3], block: u16) {
         s.world.set(cell, block);
+        s.flora.invalidate_column(cell[0], cell[2]);
         s.dirty.insert(ChunkKey::of(cell));
+    }
+
+    /// A forest world for the plant tests: the Settings entity names the forest biome, a biome
+    /// paint makes it forest over x and z -20..20 (a plant's seed needs a paint), and a grass floor
+    /// at y 10 covers the same area, so plants root on it.
+    fn forest_world(db: &str) -> WorldState {
+        forest_of(db, 20)
+    }
+
+    /// As `forest_world`, over x and z `-r..r` blocks.
+    fn forest_of(db: &str, r: i32) -> WorldState {
+        let mut s = open(db);
+        let grass = id(&s, "grass");
+        for x in -r..r {
+            for z in -r..r {
+                put(&mut s, [x, 10, z], grass);
+            }
+        }
+        let settings = Component::Settings(Settings { json: r#"{"biome":"forest"}"#.into() });
+        let side = u16::try_from(2 * r).expect("a paint's size");
+        let paint = Component::BiomePaint(vox_core::entity::BiomePaint { at: [-r, -r], size: [side, side], biome: "forest".into() });
+        let seq = s.seq + 1;
+        s.entities.put(seq, 0, "unit".into(), None, None, settings).expect("a settings entity");
+        s.entities.put(seq + 1, 0, "unit".into(), None, None, paint).expect("a biome paint");
+        s.seq = seq + 1;
+        s.refresh_from_entities();
+        s
+    }
+
+    /// The first plant the forest grows near the origin.
+    fn first_plant(s: &mut WorldState) -> flora::Plant {
+        for cx in -5..5 {
+            for cz in -5..5 {
+                let skips = s.rules.root_skips();
+                if let Some(p) = s.flora.at_cell([cx, cz], &s.world, &s.cfg.palette, &skips).cloned() {
+                    return p;
+                }
+            }
+        }
+        panic!("no plant near the origin");
+    }
+
+    /// A fire block placed beside the plant's first cell, lit by an igniter. Returns the plant's
+    /// anchor and the fire's cell.
+    fn light_beside(s: &mut WorldState, p: &flora::Plant) -> ([i32; 3], [i32; 3]) {
+        let fire_cell = [p.cells[0][0] + 1, p.cells[0][1], p.cells[0][2]];
+        let fire = id(s, "fire");
+        put(s, fire_cell, fire);
+        s.ignite_around(fire_cell, Some(7));
+        (p.anchor, fire_cell)
+    }
+
+    #[test]
+    fn a_fire_beside_a_plant_burns_it_to_char_on_its_anchor() {
+        let path = db("plant-burns");
+        let mut s = forest_world(&path);
+        let p = first_plant(&mut s);
+        let (anchor, _) = light_beside(&mut s, &p);
+        assert_ne!(s.world.state(anchor, Kind::Burning), 0, "the plant beside the fire did not light");
+        s.sim_run(200);
+        assert_eq!(s.world.state(anchor, Kind::PlantChar), 255, "the plant did not burn out");
+        assert_eq!(s.world.state(anchor, Kind::Burning), 0);
+        assert!(s.fire.is_empty());
+    }
+
+    #[test]
+    fn a_plant_fire_survives_a_reopen() {
+        let path = db("plant-reopen");
+        let (anchor, value);
+        {
+            let mut s = forest_world(&path);
+            let p = first_plant(&mut s);
+            let (a, _) = light_beside(&mut s, &p);
+            s.sim_run(10);
+            anchor = a;
+            value = s.world.state(a, Kind::Burning);
+            assert_ne!(value, 0);
+            s.flush().unwrap();
+        }
+        let mut s = open(&path);
+        assert_eq!(s.world.state(anchor, Kind::Burning), value, "the plant's fire was not kept");
+        assert!(!s.fire.is_empty(), "the burning plant was not woken");
+        s.sim_run(200);
+        assert_eq!(s.world.state(anchor, Kind::PlantChar), 255, "the woken plant did not burn out");
+    }
+
+    #[test]
+    fn a_fire_block_on_a_plant_root_keeps_the_plant() {
+        let path = db("plant-root-fire");
+        let mut s = forest_world(&path);
+        let p = first_plant(&mut s);
+        // the fire block takes the root's own cell: a root scan passes over it, as the clients do
+        let root = [p.anchor[0], p.anchor[1] + 1, p.anchor[2]];
+        let fire = id(&s, "fire");
+        put(&mut s, root, fire);
+        let skips = s.rules.root_skips();
+        assert_eq!(s.flora.plant_at_anchor(p.anchor, &s.world, &s.cfg.palette, &skips).cloned(), Some(p), "the plant went under a fire block");
+    }
+
+    /// Timing: one tick over 256 burning plants (the forest's first 256 in a 40 x 40 cell area, or
+    /// all of them when there are fewer), with the real flora. The limit is loose for a debug build.
+    #[test]
+    fn a_step_over_a_forest_of_burning_plants_is_quick() {
+        let path = db("plant-timing");
+        // a forest over 640 x 640 blocks: the 40 x 40 cells of the area are all inside it
+        let mut s = forest_of(&path, 320);
+        let mut found = Vec::new();
+        for cx in -20..20 {
+            for cz in -20..20 {
+                let skips = s.rules.root_skips();
+                if let Some(p) = s.flora.at_cell([cx, cz], &s.world, &s.cfg.palette, &skips).cloned() {
+                    found.push((p.anchor, p.species));
+                }
+            }
+        }
+        let burning = found.iter().filter(|(_, sp)| sim::plant_burn(*sp).is_some()).count().min(256);
+        assert!(burning > 0, "no plant in the area");
+        for &(anchor, species) in found.iter().filter(|(_, sp)| sim::plant_burn(*sp).is_some()).take(burning) {
+            let burn = sim::plant_burn(species).unwrap();
+            let Some(sim::Change::Burning { cell, value }) = s.fire.ignite_plant(anchor, None, &s.world, burn, s.sim_tick, s.sim_seed) else {
+                panic!("the plant at {anchor:?} did not light");
+            };
+            assert!(s.set_cell_state(cell, Kind::Burning, value), "{cell:?} refused");
+        }
+        let started = Instant::now();
+        s.sim_run(1);
+        let took = started.elapsed();
+        eprintln!("one step, {burning} burning plants of {} in the area: {took:?} ({} burning after)", found.len(), s.fire.len());
+        let limit = Duration::from_millis(if cfg!(debug_assertions) { 1500 } else { 100 });
+        assert!(s.fire.len() >= burning, "the fire went out in one tick");
+        assert!(took < limit, "one step over {burning} burning plants took {took:?}");
+    }
+
+    #[test]
+    fn a_charred_plant_does_not_light_again() {
+        let path = db("plant-charred");
+        let mut s = forest_world(&path);
+        let p = first_plant(&mut s);
+        let (anchor, fire_cell) = light_beside(&mut s, &p);
+        s.sim_run(200);
+        assert_eq!(s.world.state(anchor, Kind::PlantChar), 255);
+        s.ignite_around(fire_cell, Some(7));
+        assert_eq!(s.world.state(anchor, Kind::Burning), 0, "a charred plant caught again");
+        assert!(s.fire.is_empty());
     }
 
     #[test]

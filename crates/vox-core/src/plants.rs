@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use vox_art::grow::{Mat, Plant, Species};
 
+use crate::world::Bounds;
 use crate::{Cell, biome, terrain, whole_blocks};
 
 /// Variants grown per species (every plant of a species looks like one of these).
@@ -84,6 +85,37 @@ pub fn place_cell(src: &biome::Lookup, seed: u64, cell: [i32; 2], root: &impl Fn
         return None;
     }
     Some(Placed { cell, species: sp, root: [x, y, z], variant: rooted.seed % VARIANTS, turn: ((rooted.seed >> 20) % 4) as u8 })
+}
+
+/// The root a plant gets in column `(x, z)` of `biome`: the block above the top solid, non-liquid
+/// block there, if that block is natural ground for `biome`. The whole height of the world is
+/// looked down, so a plant far below you (seen from a hill, or from the air) still finds its
+/// ground. `None` where the column isn't loaded or isn't natural ground.
+///
+/// The client and the server both call this, with their own blocks (`get`), liquids (`liquid`)
+/// and block names (`name`, of an id). Natural ground is the biome's `ground.top`, and sand or
+/// gravel under the sea.
+pub fn natural_root(
+    get: &impl Fn(Cell) -> u16,
+    liquid: &impl Fn(u16) -> bool,
+    name: &impl Fn(u16) -> String,
+    bounds: Bounds,
+    x: i32,
+    z: i32,
+    biome: biome::BiomeId,
+) -> Option<i32> {
+    let (lo, hi) = (bounds.lo[1], bounds.hi[1]);
+    // exclusive of `lo`: a column is at most the bounds' height, so a scan costs that much at most
+    for y in (lo.saturating_add(1)..hi).rev() {
+        let b = get([x, y, z]);
+        if b != 0 && !liquid(b) {
+            let t = biome::table().get(biome);
+            let name = name(b);
+            let natural = t.ground.top.contains(&name) || (t.id == "sea" && (name == "sand" || name == "gravel"));
+            return natural.then_some(y + 1);
+        }
+    }
+    None
 }
 
 /// The plant to grow for a placed one: its species, from its variant's seed. The turn is not
@@ -404,6 +436,53 @@ mod tests {
             assert_eq!(ct, want, "turn {turn}");
         }
         assert!(c0.values().any(|p| *p == Part::Trunk));
+    }
+
+    /// Block names by id for the fake columns below (0 is air).
+    const NAMES: [&str; 6] = ["air", "grass", "stone", "water", "sand", "gravel"];
+
+    fn name(b: u16) -> String {
+        NAMES[usize::from(b)].to_string()
+    }
+
+    fn wet(b: u16) -> bool {
+        b == 3
+    }
+
+    /// The root of column (0, 0) of `bounds` when it holds `blocks` (`(y, id)`), air elsewhere.
+    fn root_of(blocks: &[(i32, u16)], bounds: Bounds, biome: biome::BiomeId) -> Option<i32> {
+        let get = |c: Cell| blocks.iter().find(|(y, _)| *y == c[1]).map_or(0, |(_, b)| *b);
+        natural_root(&get, &wet, &name, bounds, 0, 0, biome)
+    }
+
+    #[test]
+    fn natural_root_is_the_block_above_the_top_solid_natural_block() {
+        let forest = biome::table().id("forest").unwrap();
+        let desert = biome::table().id("desert").unwrap();
+        let sea = biome::table().id("sea").unwrap();
+        let b = Bounds { lo: [0, 0, 0], hi: [1, 10, 1] };
+        // grass with air above: the root is the block above the grass
+        assert_eq!(root_of(&[(3, 1)], b, forest), Some(4));
+        // water over the grass is skipped, so the root is still above the grass
+        assert_eq!(root_of(&[(3, 1), (5, 3)], b, forest), Some(4));
+        // stone is not a forest's ground; sand is a desert's
+        assert_eq!(root_of(&[(3, 2)], b, forest), None);
+        assert_eq!(root_of(&[(3, 4)], b, desert), Some(4));
+        assert_eq!(root_of(&[(3, 4)], b, forest), None);
+        // the sea takes sand and gravel under its water, and nothing else
+        assert_eq!(root_of(&[(2, 4), (4, 3)], b, sea), Some(3));
+        assert_eq!(root_of(&[(2, 5)], b, sea), Some(3));
+        assert_eq!(root_of(&[(2, 5)], b, forest), None);
+        assert_eq!(root_of(&[(2, 2)], b, sea), None);
+        // only water, or nothing at all: no root
+        assert_eq!(root_of(&[(3, 3)], b, forest), None);
+        assert_eq!(root_of(&[], b, forest), None);
+        // the scan stops at the bounds' bottom: ground at `lo` itself is not looked at
+        assert_eq!(root_of(&[(0, 1)], b, forest), None);
+        // ...and the column's top is the bounds' top, exclusive
+        let tall = Bounds { lo: [0, 0, 0], hi: [1, 3, 1] };
+        assert_eq!(root_of(&[(2, 1)], tall, forest), Some(3));
+        assert_eq!(root_of(&[(3, 1)], tall, forest), None);
     }
 
     #[test]

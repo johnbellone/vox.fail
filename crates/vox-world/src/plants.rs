@@ -317,19 +317,15 @@ pub struct Plants {
 /// height of the world is looked down, so a plant far below you (seen from a hill, or from the
 /// air) still finds its ground. `None` where the column isn't loaded or isn't natural ground.
 fn top_root(w: &WorldClient, x: i32, z: i32, biome: biome::BiomeId) -> Option<i32> {
-    let b = w.view.confirmed.bounds;
-    let (lo, mut y) = (b.lo[1], b.hi[1] - 1);
-    while y > lo {
-        let b = w.view.get([x, y, z]);
-        if b != 0 && !w.is_liquid(b) {
-            let t = biome::table().get(biome);
-            let name = w.block_name(b);
-            let natural = t.ground.top.iter().any(|n| n == name) || (t.id == "sea" && (name == "sand" || name == "gravel"));
-            return natural.then_some(y + 1);
-        }
-        y -= 1;
-    }
-    None
+    shared::natural_root(
+        &|c| w.view.get(c),
+        &|b| w.is_liquid(b),
+        &|b| w.block_name(b).to_string(),
+        w.view.confirmed.bounds,
+        x,
+        z,
+        biome,
+    )
 }
 
 /// The plant that roots in 4 m cell `cell` now, if there is one (`vox_core::plants::place_cell`,
