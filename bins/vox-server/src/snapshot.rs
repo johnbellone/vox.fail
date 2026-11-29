@@ -220,7 +220,13 @@ impl WorldState {
         // every chunk that was or is now: rewritten (or removed) on the next flush
         let mut touched: HashSet<ChunkKey> = self.world.keys().into_iter().collect();
         touched.extend(world.keys());
+        // States are not in snapshots: fire and weather re-derive them, so a restore clears them.
+        // The chunks that held any (in the world being left) get their rows removed by the next
+        // flush; the new world has none in memory.
+        let stateful = self.world.state_chunks();
         self.world = world;
+        self.state_dirty.extend(stateful);
+        self.pending_states.clear();
         // the far tiles were built from the old blocks: they are built again from the new ones
         self.far.clear();
         for k in &touched {
@@ -238,6 +244,10 @@ impl WorldState {
         }
         // the objective and the settings come from the entities, which may now be the old ones
         self.refresh_from_entities();
+        // and the table is emptied in the flush below, in the same transaction as the blocks: a
+        // row whose blob didn't read at open was never in memory, and the flag clears only once the
+        // flush has committed
+        self.clear_state_table = true;
         self.flush()?;
         self.snapshot()?;
         let what = match (until, has_entities) {

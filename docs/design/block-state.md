@@ -75,25 +75,40 @@ pub enum Kind { Burning = 1, Char = 2, Snow = 3, PlantChar = 4 }   // u8; new ki
 `World { states: HashMap<ChunkKey, ChunkStates> }`; cell index is `y*1024+z*32+x` as `world::index`.
 Capped at `MAX_STATES_PER_CHUNK = 4096`. Absent state costs nothing.
 
-- Values: `Burning` = the **absolute tick** the fire ends; `Char` = 1..=255 (how burnt); `Snow` = depth
-  in 1/16 blocks up to the block's `snow_hold`; `PlantChar` = 1..=255 on a plant's **root cell**.
+- Values: `Char` = 1..=255 (how burnt); `Snow` = depth in 1/16 blocks up to the block's `snow_hold`.
+  `Burning` = the fire's end tick **mod 2^16**, read with a wrapping difference: a cell is burning at
+  tick `now` while `(end.wrapping_sub(now) as i16) > 0`. The stored value is never 0 (0 means no
+  state), so an end that is 0 mod 2^16 is stored as 1 (one tick late). A fire lasts at most 16
+  minutes (1920 sim ticks of 500 ms), far under the 32768-tick half range, so the difference cannot
+  wrap the wrong way. The sim tick is kept in `meta` as `sim_tick`, written in the same flush
+  transaction as the states. (Design: the server has no sim tick yet.)
+- `PlantChar`, and a plant's `Snow`, sit on the **ground block under the plant's root** (root y - 1),
+  not on the root: the root is the first free block above the ground, which is air.
+- **Non-air only:** a state exists only on a non-air block. `set_cell_state` (server) refuses an air
+  cell and a set that changes nothing. Ground-block states ride in the chunk that holds that block,
+  which the join and streaming paths send with its `Chunk`.
 - **Invariant:** a change of a cell's block id clears every state at that cell, in vox-core
   `World::set` (so server edits, fire's own edits and client-predicted edits agree, with no message).
   `World::drop_chunks` and `predict::View::chunk` drop or replace the chunk's states.
 - **Wire (protocol 13, with the snow field):** `ToClient::Chunk` resets that chunk's states;
   `ToClient::ChunkState { key, data }` immediately follows every `Chunk` that has states, at all three
   chunk-sending sites (join, `broadcast_chunk`, `stream_step`); `ToClient::State(Vec<StateChange
-  { cell, kind, value }>)` updates once per sim tick, per player, filtered like edits
-  (`Interest::wants_edit` / `holds`); watchers and portal echoes get the same. Caps on decode: data
+  { cell, kind, value }>)` is sent once per tick, per player, filtered like edits
+  (`Interest::wants_edit` / `holds`); watchers get the same. Changes are **coalesced** by
+  `(cell, kind)` (a key queued twice goes out once), each carries the state's value at send time (0
+  when a block change cleared it since), and at most **2048 keys a tick** go out world-wide
+  (`STATE_PER_TICK`), in cell order; the rest wait for the next tick. Caps on decode: data
   <= 64 KiB, count <= the cap, unknown kind skipped, value 0 rejected in a blob. Fire's own block
   changes (leaves to air, planks to char) are ordinary `Applied` edits with a seq and a **reserved
-  player id** no real player has (clients do not treat them as their own confirmations), logged
-  as "fire". The `Keyframe` also gains `snow: Vec<u8>` per column (below). Old protocols are
+  player id**, `wire::FIRE_PLAYER` (`u32::MAX - 1`; `u32::MAX` is the watchers' number), that no
+  real player has (clients do not treat them as their own confirmations), logged as "fire". The `Keyframe` also gains `snow: Vec<u16>` per column (below): thousandths of a block-depth, 0 to 1000. Old protocols are
   refused by the version check, so the server, the site's wasm and the desktop clients ship
   together for 0.2.
 - **Persistence:** `chunk_state(x, y, z, data BLOB)` beside `chunks` in `flush` (parameterised SQL,
-  `IF NOT EXISTS`, an empty blob deletes the row). A snapshot restore clears it (table and memory)
-  in the same transaction; states are re-derived by fire and weather.
+  `IF NOT EXISTS`, an empty blob deletes the row). A snapshot restore clears the table and memory:
+  it sets a flag that the next `flush` acts on inside its transaction (the table is emptied first,
+  and the flag clears only after the commit). States are re-derived by fire and weather. On open, a
+  row for a chunk with no blocks is left out (logged), and its row stays.
 - Far tiles carry no state in 0.2 (distant char and snow are a follow-up bead).
 
 ## 3. The scheduler (`bins/vox-server/src/sim.rs`)

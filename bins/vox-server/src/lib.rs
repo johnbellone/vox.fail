@@ -37,7 +37,7 @@ pub use neighbours::Neighbour;
 pub use snapshot::{Restore, SnapStore, list_snapshots, restore};
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -609,6 +609,15 @@ struct WorldState {
     /// when queued chunks were last sent
     streamed_at: Instant,
     dirty: HashSet<ChunkKey>,
+    /// chunks whose per-block states changed and are not written yet (a block change marks its
+    /// chunk in `dirty`, which also rewrites its states)
+    state_dirty: HashSet<ChunkKey>,
+    /// state changes made since the last tick, as (cell, kind) keys: a key queued twice is sent
+    /// once, at the value the state has when it is sent (`broadcast_states`)
+    pending_states: BTreeSet<(vox_core::world::Cell, u8)>,
+    /// the `chunk_state` table is emptied by the next flush (a snapshot restore asks for it; the
+    /// flag clears only once that flush has committed)
+    clear_state_table: bool,
     /// edits not written yet
     log: Vec<BlockEdit>,
     spawn: [f32; 3],

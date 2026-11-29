@@ -14,6 +14,18 @@ impl WorldClient {
     }
 }
 
+/// Apply the server's state changes to the confirmed world. A change is kept only when its cell is
+/// inside the world and its chunk is held: a state for a chunk this client doesn't hold has nothing
+/// to sit on, and the chunk's own states come with the chunk when it arrives.
+fn apply_state_changes(view: &mut View, changes: &[vox_core::state::StateChange]) {
+    for ch in changes {
+        if !view.confirmed.bounds.contains(ch.cell) || view.confirmed.chunk(ChunkKey::of(ch.cell)).is_none() {
+            continue;
+        }
+        view.confirmed.apply_state_change(ch);
+    }
+}
+
 /// Connect, and take in what the server sends.
 #[allow(clippy::too_many_arguments)]
 pub fn receive(
@@ -27,6 +39,7 @@ pub fn receive(
     mut commands: Commands,
     detail: Option<Res<crate::detail::Detail>>,
     mut far_note_at: Local<f64>,
+    mut state_note_at: Local<f64>,
 ) {
     // how far this device sees (its profile can change: the page picks one for a phone)
     let d = crate::detail::Detail::of(detail.as_deref());
@@ -299,6 +312,27 @@ pub fn receive(
                             }
                         }
                     }
+                    // per-block state (protocol 13): the chunk's states come right after its chunk
+                    // (which clears them); changes apply to the confirmed world. A blob that doesn't
+                    // read is logged and left out, as a bad chunk is.
+                    ToClient::ChunkState { key, data } => match vox_core::state::ChunkStates::decode(&data) {
+                        Ok(s) => w.view.chunk_state(key, s),
+                        // a bad blob from the server is the server's doing: said once in a while, as
+                        // a bad far tile is (the same five seconds)
+                        Err(e) => {
+                            if now - *state_note_at >= 5.0 {
+                                *state_note_at = now;
+                                crate::note!("[world] bad chunk state {key:?}: {e}");
+                            }
+                        }
+                    },
+                    ToClient::State(changes) => {
+                        if vox_core::wire::sane_changes(&changes) {
+                            apply_state_changes(&mut w.view, &changes);
+                        } else {
+                            crate::note!("[world] {} state changes refused: over the cap", changes.len());
+                        }
+                    }
                     // world entities (protocol 9); the portals are drawn from them in portals.rs
                     ToClient::Entities(changes) => {
                         entities.apply(&changes);
@@ -355,5 +389,44 @@ pub fn receive(
         && let Some(v) = w.stream()
     {
         w.send(&ToServer::View(v));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_state_changes;
+    use vox_core::predict::View;
+    use vox_core::state::{Kind, StateChange};
+    use vox_core::world::{Bounds, ChunkKey, World};
+
+    fn change(cell: [i32; 3], value: u16) -> StateChange {
+        StateChange { cell, kind: Kind::Char as u8, value }
+    }
+
+    #[test]
+    fn a_state_is_kept_only_in_a_held_chunk_inside_the_world() {
+        let mut view = View::new(World::new(Bounds::default(), 4));
+        // a block in a held chunk, a cell in a chunk this client doesn't hold, and a held
+        // chunk's cell outside the world (the bounds are the server's to say, not the chunk's)
+        let held = [1, 1, 1];
+        let unheld = [100, 1, 1];
+        let outside = [600, 1, 1];
+        view.confirmed.set(held, 2);
+        view.confirmed.set(outside, 2);
+        assert!(Bounds::default().contains(held) && !Bounds::default().contains(outside));
+        apply_state_changes(&mut view, &[change(held, 5), change(unheld, 5), change(outside, 5)]);
+        assert_eq!(view.confirmed.state(held, Kind::Char), 5);
+        assert!(view.confirmed.states(ChunkKey::of(unheld)).is_none(), "nothing kept for an unheld chunk");
+        assert_eq!(view.confirmed.state(outside, Kind::Char), 0, "nothing kept outside the world");
+    }
+
+    #[test]
+    fn a_zero_clears_a_held_state() {
+        let mut view = View::new(World::new(Bounds::default(), 4));
+        let c = [1, 1, 1];
+        view.confirmed.set(c, 2);
+        apply_state_changes(&mut view, &[change(c, 5)]);
+        apply_state_changes(&mut view, &[change(c, 0)]);
+        assert_eq!(view.confirmed.state(c, Kind::Char), 0);
     }
 }

@@ -9,6 +9,7 @@ use crate::props;
 use vox_core::edit::{self, Ctx, EYES, PlotArea, REACH, Role};
 use vox_core::entity::{Axis, Component, Dest, EntityWhy, Portal, Prop, Settings, Spawn, prop_cell};
 use vox_core::portal::Door;
+use vox_core::state::{ChunkStates, Kind, StateChange};
 use vox_core::travel::{DoorState, Frame, Motion};
 
 /// How often doorways are checked for the players near them.
@@ -38,6 +39,11 @@ const BUILD_PER_TICK: usize = 4_096;
 const BULK_CHUNK: usize = 256;
 /// How often the world works out its neighbours again (portals and settings change).
 const PLAN_EVERY: Duration = Duration::from_secs(2);
+/// Most state changes sent in one tick, world-wide (`broadcast_states`). The rest wait for the
+/// next tick, in cell order, so a fire that changes many cells at once spreads over a few ticks
+/// instead of one big message. Under the wire's cap (`wire::MAX_STATE_CHANGES`), so a tick is
+/// one `State` per player.
+const STATE_PER_TICK: usize = 2048;
 
 impl WorldState {
     pub(super) fn open(mut cfg: Config) -> Result<WorldState, String> {
@@ -48,6 +54,7 @@ impl WorldState {
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS chunks(x INTEGER, y INTEGER, z INTEGER, version INTEGER NOT NULL,
                  data BLOB NOT NULL, PRIMARY KEY(x, y, z));
+             CREATE TABLE IF NOT EXISTS chunk_state(x INTEGER, y INTEGER, z INTEGER, data BLOB NOT NULL, PRIMARY KEY(x, y, z));
              CREATE TABLE IF NOT EXISTS edits(seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, player TEXT NOT NULL,
                  account INTEGER, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL, old INTEGER NOT NULL, new INTEGER NOT NULL);",
         )
@@ -113,6 +120,27 @@ impl WorldState {
                 world.put_chunk(k, Chunk::decode(&data, version)?);
             }
         }
+        // states after the chunks: a chunk put clears its states. A row that doesn't read is
+        // logged and left out (it stays in the table), and the open goes on.
+        {
+            let mut q = db.prepare("SELECT x, y, z, data FROM chunk_state").map_err(e)?;
+            let rows = q
+                .query_map([], |r| Ok((ChunkKey([r.get(0)?, r.get(1)?, r.get(2)?]), r.get::<_, Vec<u8>>(3)?)))
+                .map_err(e)?;
+            for row in rows {
+                let (k, data) = row.map_err(e)?;
+                // states sit on blocks: a row for a chunk with no blocks has nothing to sit on
+                // (its row stays; a later change to that chunk rewrites it)
+                if world.chunk(k).is_none() {
+                    eprintln!("{}: chunk {:?} has states but no blocks: left out", cfg.name, k.0);
+                    continue;
+                }
+                match ChunkStates::decode(&data) {
+                    Ok(s) => world.put_states(k, s),
+                    Err(err) => eprintln!("{}: chunk {:?} has a bad state blob ({err}): left out", cfg.name, k.0),
+                }
+            }
+        }
         let spawn = match world.ground(0, 0, cfg.bounds.hi[1] - 1) {
             Some(y) => [0.5, y as f32, 0.5],
             None => [0.5, 0.0, 0.5],
@@ -159,6 +187,9 @@ impl WorldState {
             encoded: std::cell::RefCell::new(HashMap::new()),
             streamed_at: Instant::now(),
             dirty,
+            state_dirty: HashSet::new(),
+            pending_states: BTreeSet::new(),
+            clear_state_table: false,
             log: Vec::new(),
             spawn,
             settings,
@@ -241,6 +272,7 @@ impl WorldState {
                         self.save();
                     }
                     self.build_step();
+                    self.broadcast_states();
                     self.stream_step();
                     if self.doors_at.elapsed() >= DOOR_CHECK {
                         self.doors_at = Instant::now();
@@ -332,14 +364,19 @@ impl WorldState {
         }
     }
 
-    /// Write changed chunks and the edit log in one transaction.
+    /// Write changed chunks, their states, the edit log and the meta rows in one transaction.
     pub(super) fn flush(&mut self) -> Result<(), String> {
         self.last_flush = Instant::now();
-        if self.dirty.is_empty() && self.log.is_empty() && !self.entities.changed() && !self.settings_unsaved && self.seq > 0 {
+        if self.dirty.is_empty() && self.state_dirty.is_empty() && self.log.is_empty() && !self.entities.changed() && !self.settings_unsaved && !self.clear_state_table && self.seq > 0 {
             return Ok(());
         }
         let e = |e: rusqlite::Error| e.to_string();
         let t = self.db.transaction().map_err(e)?;
+        // a restore empties the table first, in this transaction; the rows below (for the chunks
+        // that still hold states) are written after it
+        if self.clear_state_table {
+            t.execute("DELETE FROM chunk_state", []).map_err(e)?;
+        }
         for &k in self.dirty.iter() {
             match self.world.chunk(k) {
                 Some(c) if !c.is_empty() => {
@@ -351,6 +388,24 @@ impl WorldState {
                 }
                 _ => {
                     t.execute("DELETE FROM chunks WHERE x = ?1 AND y = ?2 AND z = ?3", params![k.0[0], k.0[1], k.0[2]])
+                        .map_err(e)?;
+                }
+            }
+        }
+        // a chunk whose blocks changed is looked at too: a block change clears its states, so its
+        // row may have to go. A chunk with no states has no row.
+        let state_keys: HashSet<ChunkKey> = self.dirty.union(&self.state_dirty).copied().collect();
+        for &k in state_keys.iter() {
+            match self.world.states(k).filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    t.execute(
+                        "INSERT OR REPLACE INTO chunk_state(x, y, z, data) VALUES (?1, ?2, ?3, ?4)",
+                        params![k.0[0], k.0[1], k.0[2], s.encode()],
+                    )
+                    .map_err(e)?;
+                }
+                None => {
+                    t.execute("DELETE FROM chunk_state WHERE x = ?1 AND y = ?2 AND z = ?3", params![k.0[0], k.0[1], k.0[2]])
                         .map_err(e)?;
                 }
             }
@@ -371,6 +426,8 @@ impl WorldState {
         t.commit().map_err(e)?;
         // forget what was written only now: a failed write keeps it for the next flush
         self.dirty.clear();
+        self.state_dirty.clear();
+        self.clear_state_table = false;
         self.log.clear();
         self.entities.written();
         self.settings_unsaved = false;
@@ -570,7 +627,9 @@ impl WorldState {
         };
         for k in keys {
             if let Some(m) = self.chunk_message(k) {
-                ok &= Self::send_to(tx, &m);
+                // a chunk's states come right after it (protocol 13)
+                let states = self.chunk_state_message(k);
+                ok &= Self::send_chunk(tx, &m, states.as_ref());
             }
         }
         for batch in entities::batches(self.entities.all_from(from)) {
@@ -933,6 +992,18 @@ impl WorldState {
         Some(ToClient::Chunk { key, version: c.version, data })
     }
 
+    /// A chunk's states as a message, sent right after its `Chunk` when it has any (protocol 13).
+    /// Not cached: a chunk has few states, and they change far less often than its blocks.
+    fn chunk_state_message(&self, key: ChunkKey) -> Option<ToClient> {
+        let s = self.world.states(key).filter(|s| !s.is_empty())?;
+        Some(ToClient::ChunkState { key, data: s.encode() })
+    }
+
+    /// A chunk to one player, then its states if it has any. False if the player is gone.
+    fn send_chunk(tx: &mpsc::Sender<Message>, m: &ToClient, states: Option<&ToClient>) -> bool {
+        Self::send_to(tx, m) && states.is_none_or(|s| Self::send_to(tx, s))
+    }
+
     /// Edits to everyone who sees them: everything to those who don't stream by view, and to
     /// those who do, the edits in chunks within their view (not in one still queued, which will
     /// carry them).
@@ -966,9 +1037,93 @@ impl WorldState {
         }
     }
 
+    /// Set a cell's state (fire's burning, char, snow, a plant's char) and queue the change for
+    /// the players who see its chunk. False, with nothing changed, when the value is already that,
+    /// when the cell is air, or when the chunk is full (see `ChunkStates::set`).
+    ///
+    /// Rule: states exist only on non-air blocks. A plant's char and its snow sit on the ground
+    /// block under the plant's root, never on the air above it (docs/design/block-state.md §2).
+    // the fire rules (docs/design/block-state.md §3) are the first caller; until they land, only
+    // the tests set states
+    #[allow(dead_code)]
+    pub(super) fn set_cell_state(&mut self, c: vox_core::world::Cell, kind: Kind, value: u16) -> bool {
+        if self.world.get(c) == 0 || self.world.state(c, kind) == value {
+            return false;
+        }
+        if self.world.set_state(c, kind, value).is_err() {
+            return false;
+        }
+        self.state_dirty.insert(ChunkKey::of(c));
+        // a key queued twice stays one key: the tick sends the value the state has then
+        self.pending_states.insert((c, kind as u8));
+        true
+    }
+
+    /// The queued state changes, once per tick, to each player and watcher who sees the chunk each
+    /// change is in: the same test as edits (`Interest::wants_edit`), and everyone without a view.
+    /// Each change carries the state's value now, so a state a block change cleared since it was
+    /// queued goes out as 0. At most `STATE_PER_TICK` keys a tick, in cell order. Nothing is sent
+    /// when nothing is queued.
+    pub(super) fn broadcast_states(&mut self) {
+        if self.pending_states.is_empty() {
+            return;
+        }
+        let keys: Vec<(vox_core::world::Cell, u8)> = self.pending_states.iter().take(STATE_PER_TICK).copied().collect();
+        for key in &keys {
+            self.pending_states.remove(key);
+        }
+        let changes: Vec<StateChange> = keys
+            .iter()
+            .filter_map(|&(cell, kind)| {
+                let kind = Kind::from_u8(kind)?;
+                Some(StateChange { cell, kind: kind as u8, value: self.world.state(cell, kind) })
+            })
+            .collect();
+        let for_view = |i: &mut Interest, changes: &[StateChange]| -> Vec<StateChange> {
+            let mut out = Vec::new();
+            for ch in changes {
+                let k = ChunkKey::of(ch.cell);
+                if i.wants_edit(k) {
+                    i.mark_sent(k);
+                    out.push(*ch);
+                }
+            }
+            out
+        };
+        let mut gone = Vec::new();
+        for (conn, p) in self.players.iter_mut() {
+            let mine = match p.interest.as_mut() {
+                None => changes.clone(),
+                Some(i) => for_view(i, &changes),
+            };
+            if !mine.is_empty() && !Self::send_states(&p.tx, &mine) {
+                gone.push(*conn);
+            }
+        }
+        for (conn, tx) in &self.watchers {
+            let mine = match self.watcher_interest.get_mut(conn) {
+                None => changes.clone(),
+                Some(i) => for_view(i, &changes),
+            };
+            if !mine.is_empty() && !Self::send_states(tx, &mine) {
+                gone.push(*conn);
+            }
+        }
+        for conn in gone {
+            self.leave(conn);
+        }
+    }
+
+    /// `changes` as `ToClient::State` messages, each at most the wire's cap. False if the player
+    /// can't be sent them.
+    fn send_states(tx: &mpsc::Sender<Message>, changes: &[StateChange]) -> bool {
+        changes.chunks(wire::MAX_STATE_CHANGES).all(|part| Self::send_to(tx, &ToClient::State(part.to_vec())))
+    }
+
     /// A whole chunk again (after a big build) to everyone who sees it.
     fn broadcast_chunk(&mut self, key: ChunkKey) {
         let Some(m) = self.chunk_message(key) else { return };
+        let states = self.chunk_state_message(key);
         let mut gone = Vec::new();
         for (conn, p) in self.players.iter_mut() {
             let wanted = p.interest.as_mut().is_none_or(|i| {
@@ -978,7 +1133,7 @@ impl WorldState {
                 }
                 w
             });
-            if wanted && !Self::send_to(&p.tx, &m) {
+            if wanted && !Self::send_chunk(&p.tx, &m, states.as_ref()) {
                 gone.push(*conn);
             }
         }
@@ -990,7 +1145,7 @@ impl WorldState {
                 }
                 w
             });
-            if wanted && !Self::send_to(tx, &m) {
+            if wanted && !Self::send_chunk(tx, &m, states.as_ref()) {
                 gone.push(*conn);
             }
         }
@@ -1036,8 +1191,9 @@ impl WorldState {
         let mut gone = Vec::new();
         for (tx, conn, keys) in out {
             for k in keys {
+                let states = self.chunk_state_message(k);
                 if let Some(m) = self.chunk_message(k)
-                    && !Self::send_to(&tx, &m)
+                    && !Self::send_chunk(&tx, &m, states.as_ref())
                 {
                     gone.push(conn);
                     break;
@@ -2533,5 +2689,246 @@ mod voice_tests {
         let s = who(1, [0.0, 0.0, 0.0], Some(100));
         let others = [who(2, [0.0, 0.0, 0.0], Some(100))];
         assert!(voice_audience(&s, &others, 32.0, &p, 7).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    //! Block state on the world thread without a socket: what joining players are sent, what a
+    //! tick sends, and what is written to and read from the database.
+
+    use super::*;
+    use vox_core::state::Kind;
+    use vox_core::wire::View;
+
+    /// A database file of its own for one test.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-state-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    fn open(db: &str) -> WorldState {
+        let mut c = Config::new(db, vec!["grass".into(), "stone".into()]);
+        c.name = "unit".into();
+        WorldState::open(c).unwrap()
+    }
+
+    /// Everything waiting in a player's channel, decoded.
+    fn drain(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                out.push(wire::decode(&b).unwrap());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_state_reads_back_after_a_reopen() {
+        let path = db("reopen");
+        let c = [1, -1, 1];
+        {
+            let mut s = open(&path);
+            stone(&mut s, &[c]);
+            assert!(s.set_cell_state(c, Kind::Char, 5));
+            s.flush().unwrap();
+        }
+        let s = open(&path);
+        assert_eq!(s.world.state(c, Kind::Char), 5);
+        assert_eq!(s.world.state_chunks(), vec![ChunkKey::of(c)]);
+    }
+
+    #[test]
+    fn a_block_change_clears_its_states_and_their_row() {
+        let path = db("clear");
+        let c = [1, -1, 1];
+        let mut s = open(&path);
+        stone(&mut s, &[c]);
+        assert!(s.set_cell_state(c, Kind::Char, 5));
+        s.flush().unwrap();
+        // what an accepted edit does: World::set clears the cell's states, and the chunk is dirty
+        s.world.set(c, 2);
+        s.dirty.insert(ChunkKey::of(c));
+        assert_eq!(s.world.state(c, Kind::Char), 0);
+        s.flush().unwrap();
+        drop(s);
+        let s = open(&path);
+        assert!(s.world.state_chunks().is_empty(), "the row went with the block change");
+    }
+
+    #[test]
+    fn a_state_change_reaches_each_player_once_and_not_one_who_cannot_see_it() {
+        let path = db("broadcast");
+        let mut s = open(&path);
+        let (tx_all, mut rx_all) = mpsc::channel(64);
+        s.join(1, tx_all, PROTOCOL, "All".into(), vec![], None, None, None);
+        // a view standing over the cell's chunk, and one a hundred chunks away
+        let view = View { centre: ChunkKey([0, 0, 0]), radius: 2, rings: 0, budget_kbps: 0 };
+        let (tx_near, mut rx_near) = mpsc::channel(64);
+        s.join(2, tx_near, PROTOCOL, "Near".into(), vec![], None, Some([1.0, -1.0, 1.0]), Some(view));
+        let (tx_far, mut rx_far) = mpsc::channel(64);
+        s.join(3, tx_far, PROTOCOL, "Far".into(), vec![], None, Some([3200.0, 0.0, 3200.0]), Some(view));
+        drain(&mut rx_all);
+        drain(&mut rx_near);
+        drain(&mut rx_far);
+
+        let c = [1, -1, 1];
+        let change = StateChange { cell: c, kind: Kind::Char as u8, value: 5 };
+        stone(&mut s, &[c]);
+        assert!(s.set_cell_state(c, Kind::Char, 5));
+        assert!(drain(&mut rx_all).is_empty(), "nothing is sent until the tick");
+        s.broadcast_states();
+        assert_eq!(drain(&mut rx_all), vec![ToClient::State(vec![change])]);
+        assert_eq!(drain(&mut rx_near), vec![ToClient::State(vec![change])]);
+        assert!(drain(&mut rx_far).is_empty(), "a player whose view is far off is not sent it");
+        // a tick with nothing new sends nothing
+        s.broadcast_states();
+        assert!(drain(&mut rx_all).is_empty());
+        assert!(drain(&mut rx_near).is_empty());
+    }
+
+    /// The changes in some `State` messages, in order; any other message is a failure.
+    fn states_in(msgs: &[ToClient]) -> Vec<StateChange> {
+        msgs.iter()
+            .flat_map(|m| match m {
+                ToClient::State(v) => v.clone(),
+                m => panic!("{m:?}"),
+            })
+            .collect()
+    }
+
+    /// A block at each cell, so a state can go on it (states are on non-air blocks only).
+    fn stone(s: &mut WorldState, cells: &[[i32; 3]]) {
+        for &c in cells {
+            s.world.set(c, 1);
+            s.dirty.insert(ChunkKey::of(c));
+        }
+    }
+
+    #[test]
+    fn a_block_change_before_the_tick_sends_the_state_as_cleared() {
+        let path = db("cleared-first");
+        let c = [1, -1, 1];
+        let mut s = open(&path);
+        stone(&mut s, &[c]);
+        assert!(s.set_cell_state(c, Kind::Char, 5));
+        // the block changes before the tick: World::set clears the cell's states
+        s.world.set(c, 2);
+        s.dirty.insert(ChunkKey::of(c));
+        let (tx, mut rx) = mpsc::channel(64);
+        s.join(1, tx, PROTOCOL, "All".into(), vec![], None, None, None);
+        drain(&mut rx);
+        s.broadcast_states();
+        let msgs = drain(&mut rx);
+        let want = StateChange { cell: c, kind: Kind::Char as u8, value: 0 };
+        assert_eq!(msgs, vec![ToClient::State(vec![want])], "sent at the value now, which is 0");
+        // a client that holds the chunk reads 0 after it
+        let mut view = vox_core::predict::View::default();
+        view.confirmed.set(c, 2);
+        view.state_changes(&states_in(&msgs));
+        assert_eq!(view.confirmed.state(c, Kind::Char), 0);
+    }
+
+    #[test]
+    fn a_tick_over_the_budget_sends_the_rest_on_the_next_tick() {
+        let path = db("budget");
+        let mut s = open(&path);
+        let (tx, mut rx) = mpsc::channel(64);
+        s.join(1, tx, PROTOCOL, "All".into(), vec![], None, None, None);
+        drain(&mut rx);
+        let n = STATE_PER_TICK as i32 + 10;
+        let cells: Vec<[i32; 3]> = (0..n).map(|i| [i % 1024, -1, i / 1024]).collect();
+        stone(&mut s, &cells);
+        for &c in &cells {
+            assert!(s.set_cell_state(c, Kind::Snow, 1));
+        }
+        s.broadcast_states();
+        let first = states_in(&drain(&mut rx));
+        assert_eq!(first.len(), STATE_PER_TICK, "the first tick takes its budget");
+        s.broadcast_states();
+        let second = states_in(&drain(&mut rx));
+        assert_eq!(second.len(), 10, "the rest go on the next tick");
+        s.broadcast_states();
+        assert!(drain(&mut rx).is_empty(), "then nothing is left");
+        // in cell order, each once: the first tick has the lowest cells
+        let mut sorted = cells.clone();
+        sorted.sort();
+        let mut got: Vec<[i32; 3]> = first.iter().chain(&second).map(|ch| ch.cell).collect();
+        assert_eq!(first.iter().map(|ch| ch.cell).collect::<Vec<_>>(), sorted[..STATE_PER_TICK].to_vec());
+        got.sort();
+        assert_eq!(got, sorted);
+    }
+
+    #[test]
+    fn a_state_on_air_is_refused() {
+        let path = db("air");
+        let c = [1, -1, 1];
+        let mut s = open(&path);
+        assert!(!s.set_cell_state(c, Kind::Char, 5), "no block there: air");
+        assert_eq!(s.world.state(c, Kind::Char), 0);
+        assert!(s.pending_states.is_empty());
+        assert!(s.state_dirty.is_empty());
+        stone(&mut s, &[c]);
+        assert!(s.set_cell_state(c, Kind::Char, 5), "a block there takes it");
+    }
+
+    #[test]
+    fn a_no_op_set_is_refused_and_queues_nothing() {
+        let path = db("noop");
+        let c = [1, -1, 1];
+        let mut s = open(&path);
+        stone(&mut s, &[c]);
+        assert!(s.set_cell_state(c, Kind::Char, 5));
+        let (tx, mut rx) = mpsc::channel(64);
+        s.join(1, tx, PROTOCOL, "All".into(), vec![], None, None, None);
+        drain(&mut rx);
+        // the first set goes out on the tick; then the queue is empty
+        s.broadcast_states();
+        assert_eq!(drain(&mut rx).len(), 1);
+        assert!(!s.set_cell_state(c, Kind::Char, 5), "the same value again");
+        assert!(s.pending_states.is_empty(), "nothing queued");
+        // a second value before the tick is one key, sent once at the value then
+        assert!(s.set_cell_state(c, Kind::Char, 6));
+        assert!(s.set_cell_state(c, Kind::Char, 7));
+        assert_eq!(s.pending_states.len(), 1);
+        s.broadcast_states();
+        assert_eq!(states_in(&drain(&mut rx)), vec![StateChange { cell: c, kind: Kind::Char as u8, value: 7 }]);
+    }
+
+    #[test]
+    fn a_restore_clears_the_table_in_the_flush_that_commits_it() {
+        let path = db("restore-flag");
+        let c = [1, -1, 1];
+        {
+            let mut s = open(&path);
+            stone(&mut s, &[c]);
+            assert!(s.set_cell_state(c, Kind::Char, 5));
+            s.flush().unwrap();
+        }
+        let mut s = open(&path);
+        assert_eq!(s.world.state(c, Kind::Char), 5);
+        // what a restore asks for: the table goes in the next flush, with nothing else changed
+        s.clear_state_table = true;
+        s.flush().unwrap();
+        assert!(!s.clear_state_table, "cleared once the flush committed");
+        let rows: i64 = s.db.query_row("SELECT COUNT(*) FROM chunk_state", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "the rows went with the flush");
+    }
+
+    #[test]
+    fn a_state_row_for_a_chunk_with_no_blocks_is_left_out_on_open() {
+        let path = db("orphan");
+        drop(open(&path));
+        let mut st = ChunkStates::new();
+        st.set(0, Kind::Char, 3).unwrap();
+        let c = Connection::open(&path).unwrap();
+        c.execute("INSERT OR REPLACE INTO chunk_state(x, y, z, data) VALUES (9, 9, 9, ?1)", [st.encode()]).unwrap();
+        drop(c);
+        let s = open(&path);
+        assert!(s.world.state_chunks().is_empty(), "no chunk, so nothing to put the state on");
     }
 }

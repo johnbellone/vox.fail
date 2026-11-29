@@ -728,6 +728,7 @@ impl Weather {
             fields,
             rain: self.rain.iter().map(|r| q8(r.sqrt(), 0.0, 20.0)).collect(),
             ground: self.ground.iter().map(|g| q8(*g, 0.0, 1.0)).collect(),
+            snow: Vec::new(),
         }
     }
 
@@ -738,6 +739,10 @@ impl Weather {
         let len = n[0].checked_mul(n[1]).and_then(|v| v.checked_mul(n[2])).ok_or_else(bad)?;
         let rain = n[0].checked_mul(n[2]).ok_or_else(bad)?;
         if len == 0 || len > 1 << 20 || k.fields.len() != len * 7 || k.rain.len() != rain || k.ground.len() != rain {
+            return Err(bad());
+        }
+        // snow is one value a column, or none (protocol 13); weather itself does not keep it
+        if !k.snow.is_empty() && k.snow.len() != rain {
             return Err(bad());
         }
         let mut w = Weather::with_grid(k.climate.sane(), k.seed, n, k.cell, k.origin);
@@ -774,6 +779,9 @@ pub struct Keyframe {
     pub rain: Vec<u16>,
     /// how full the ground's dips are per column, 0-1 (protocol 8)
     pub ground: Vec<u16>,
+    /// snow cover per column in thousandths of a block-depth, 0-1000; empty when there is none
+    /// (protocol 13). The server sends none yet.
+    pub snow: Vec<u16>,
 }
 
 #[cfg(test)]
@@ -913,6 +921,15 @@ mod tests {
         let mut bad = k.clone();
         bad.fields.pop();
         assert!(Weather::from_keyframe(&bad).is_err());
+        // snow goes round the wire, one value a column (or none)
+        let mut with_snow = k.clone();
+        with_snow.snow = vec![1000; with_snow.rain.len()];
+        let back: Keyframe = crate::wire::decode(&crate::wire::encode(&with_snow)).unwrap();
+        assert_eq!(back, with_snow);
+        assert!(Weather::from_keyframe(&back).is_ok());
+        let mut short = k.clone();
+        short.snow = vec![1000; 3];
+        assert!(Weather::from_keyframe(&short).is_err());
         let mut bad = k.clone();
         bad.ground.pop();
         assert!(Weather::from_keyframe(&bad).is_err(), "the ground water must cover every column");

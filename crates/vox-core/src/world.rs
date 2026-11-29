@@ -1,5 +1,6 @@
 //! Blocks in chunks, and the checks an edit has to pass.
 
+use crate::state::{ChunkStates, Kind, StateChange, StateError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -40,7 +41,8 @@ impl ChunkKey {
     }
 }
 
-fn index(c: Cell) -> usize {
+/// A cell's place in its chunk: `y*1024 + z*32 + x`, below 32768.
+pub(crate) fn index(c: Cell) -> usize {
     let l = |v: i32| v.rem_euclid(CHUNK) as usize;
     (l(c[1]) * CHUNK as usize + l(c[2])) * CHUNK as usize + l(c[0])
 }
@@ -355,11 +357,13 @@ pub struct World {
     /// how many block kinds there are (ids 1..=kinds)
     pub kinds: u16,
     chunks: HashMap<ChunkKey, Chunk>,
+    /// per-block state, by chunk; a chunk with none has no entry (see [`crate::state`])
+    states: HashMap<ChunkKey, ChunkStates>,
 }
 
 impl World {
     pub fn new(bounds: Bounds, kinds: u16) -> Self {
-        World { bounds, kinds, chunks: HashMap::new() }
+        World { bounds, kinds, chunks: HashMap::new(), states: HashMap::new() }
     }
     pub fn get(&self, c: Cell) -> u16 {
         self.chunks.get(&ChunkKey::of(c)).map_or(0, |ch| ch.get(c))
@@ -367,13 +371,78 @@ impl World {
     pub fn solid(&self, c: Cell) -> bool {
         self.get(c) != 0
     }
-    /// Set a block without any checks; returns the old one.
+    /// Set a block without any checks; returns the old one. A change of the block clears every
+    /// state at that cell (a new block has none of the old one's fire, char or snow); setting the
+    /// block it already is changes nothing.
     pub fn set(&mut self, c: Cell, b: u16) -> u16 {
         let k = ChunkKey::of(c);
         if b == 0 && !self.chunks.contains_key(&k) {
             return 0;
         }
-        self.chunks.entry(k).or_default().set(c, b)
+        let old = self.chunks.entry(k).or_default().set(c, b);
+        if old != b {
+            self.clear_states_at(c);
+        }
+        old
+    }
+    /// Remove every state at cell `c`, and the chunk's entry if that leaves it empty.
+    fn clear_states_at(&mut self, c: Cell) {
+        // most worlds hold no state at all; this keeps every block change off the hash lookup
+        if self.states.is_empty() {
+            return;
+        }
+        let k = ChunkKey::of(c);
+        if let Some(s) = self.states.get_mut(&k) {
+            s.clear_cell(index(c) as u16);
+            if s.is_empty() {
+                self.states.remove(&k);
+            }
+        }
+    }
+    /// The state of `kind` at `c`; 0 when there is none.
+    pub fn state(&self, c: Cell, kind: Kind) -> u16 {
+        self.states.get(&ChunkKey::of(c)).map_or(0, |s| s.get(index(c) as u16, kind))
+    }
+    /// Set the state of `kind` at `c`; 0 removes it. Refused only past the chunk's cap or a cell
+    /// that isn't in its chunk (see [`StateError`]).
+    pub fn set_state(&mut self, c: Cell, kind: Kind, value: u16) -> Result<(), StateError> {
+        let k = ChunkKey::of(c);
+        if value == 0 && !self.states.contains_key(&k) {
+            return Ok(());
+        }
+        let s = self.states.entry(k).or_default();
+        let r = s.set(index(c) as u16, kind, value);
+        if s.is_empty() {
+            self.states.remove(&k);
+        }
+        r
+    }
+    /// The states of chunk `k`, if it has any.
+    pub fn states(&self, k: ChunkKey) -> Option<&ChunkStates> {
+        self.states.get(&k)
+    }
+    /// Replace the states of chunk `k` (what came with its chunk, or was read from storage). Empty
+    /// removes them.
+    pub fn put_states(&mut self, k: ChunkKey, s: ChunkStates) {
+        if s.is_empty() {
+            self.states.remove(&k);
+        } else {
+            self.states.insert(k, s);
+        }
+    }
+    /// Apply one change from the wire. False when its kind is one this build doesn't know, or the
+    /// chunk is full (nothing is changed then).
+    pub fn apply_state_change(&mut self, ch: &StateChange) -> bool {
+        match Kind::from_u8(ch.kind) {
+            Some(kind) => self.set_state(ch.cell, kind, ch.value).is_ok(),
+            None => false,
+        }
+    }
+    /// The chunks that hold any state, sorted.
+    pub fn state_chunks(&self) -> Vec<ChunkKey> {
+        let mut v: Vec<ChunkKey> = self.states.keys().copied().collect();
+        v.sort();
+        v
     }
     /// The checks on an edit, without making it: returns the block that's there now.
     pub fn check(&self, c: Cell, b: u16) -> Result<u16, Why> {
@@ -398,15 +467,26 @@ impl World {
     pub fn chunk(&self, k: ChunkKey) -> Option<&Chunk> {
         self.chunks.get(&k)
     }
-    /// Put a whole chunk in (one that arrived over the network or from storage).
+    /// Put a whole chunk in (one that arrived over the network or from storage). Its states go
+    /// too: a new chunk has none until its states are put with [`World::put_states`].
     pub fn put_chunk(&mut self, k: ChunkKey, c: Chunk) {
         self.chunks.insert(k, c);
+        self.states.remove(&k);
     }
-    /// Forget every chunk `keep` says no to (streaming drops what is far off); returns their keys.
+    /// Forget every chunk `keep` says no to (streaming drops what is far off), with its states;
+    /// returns the keys of the chunks dropped, sorted.
     pub fn drop_chunks(&mut self, mut keep: impl FnMut(ChunkKey) -> bool) -> Vec<ChunkKey> {
-        let gone: Vec<ChunkKey> = self.chunks.keys().copied().filter(|k| !keep(*k)).collect();
-        for k in &gone {
-            self.chunks.remove(k);
+        let mut keys: Vec<ChunkKey> = self.chunks.keys().chain(self.states.keys()).copied().collect();
+        keys.sort();
+        keys.dedup();
+        let mut gone = Vec::new();
+        for k in keys {
+            if !keep(k) {
+                self.states.remove(&k);
+                if self.chunks.remove(&k).is_some() {
+                    gone.push(k);
+                }
+            }
         }
         gone
     }
@@ -699,5 +779,104 @@ mod tests {
         // a long pause refills only to the burst
         let ok = (0..30).filter(|_| b.take(100.0)).count();
         assert_eq!(ok, 20);
+    }
+
+    #[test]
+    fn a_changed_block_clears_its_states_and_an_unchanged_one_keeps_them() {
+        use crate::state::Kind;
+        let mut w = World::new(Bounds::default(), 9);
+        let c = [1, 2, 3];
+        w.set(c, 2);
+        w.set(c, 2);
+        w.set([4, 2, 3], 2);
+        w.set_state(c, Kind::Char, 5).unwrap();
+        w.set_state([4, 2, 3], Kind::Snow, 3).unwrap();
+        assert_eq!(w.state(c, Kind::Char), 5);
+        // the same block again: nothing changes, the state stays
+        assert_eq!(w.set(c, 2), 2);
+        assert_eq!(w.edit(c, 2), Err(Why::NoChange));
+        assert_eq!(w.state(c, Kind::Char), 5);
+        // a different block: that cell's states go, a neighbour's stay, and the chunk keeps its entry
+        w.set(c, 3);
+        assert_eq!(w.state(c, Kind::Char), 0);
+        assert_eq!(w.state([4, 2, 3], Kind::Snow), 3);
+        // through edit() too, and clearing the last state drops the chunk's entry
+        w.edit([4, 2, 3], 5).unwrap();
+        assert_eq!(w.state([4, 2, 3], Kind::Snow), 0);
+        assert!(w.states(ChunkKey::of(c)).is_none());
+        assert!(w.state_chunks().is_empty());
+    }
+
+    #[test]
+    fn a_state_is_read_back_and_removed_through_its_cell() {
+        use crate::state::Kind;
+        let mut w = World::new(Bounds::default(), 9);
+        w.set_state([-1, -1, -1], Kind::Burning, 700).unwrap();
+        assert_eq!(w.state([-1, -1, -1], Kind::Burning), 700);
+        assert_eq!(w.state([31, 31, 31], Kind::Burning), 0, "the same index, the next chunk");
+        assert_eq!(w.state_chunks(), vec![ChunkKey::of([-1, -1, -1])]);
+        w.set_state([-1, -1, -1], Kind::Burning, 0).unwrap();
+        assert!(w.states(ChunkKey::of([-1, -1, -1])).is_none());
+        // removing a state where none is costs nothing and leaves nothing
+        w.set_state([5, 5, 5], Kind::Char, 0).unwrap();
+        assert!(w.state_chunks().is_empty());
+    }
+
+    #[test]
+    fn put_chunk_resets_its_states_and_put_states_brings_them_back() {
+        use crate::state::{ChunkStates, Kind};
+        let mut w = World::new(Bounds::default(), 9);
+        let k = ChunkKey::of([0, 0, 0]);
+        w.set_state([1, 1, 1], Kind::Char, 9).unwrap();
+        w.put_chunk(k, Chunk::default());
+        assert_eq!(w.state([1, 1, 1], Kind::Char), 0);
+        let mut s = ChunkStates::new();
+        s.set(index([1, 1, 1]) as u16, Kind::Char, 9).unwrap();
+        w.put_states(k, s.clone());
+        assert_eq!(w.states(k), Some(&s));
+        assert_eq!(w.state([1, 1, 1], Kind::Char), 9);
+        // empty removes them
+        w.put_states(k, ChunkStates::new());
+        assert!(w.states(k).is_none());
+    }
+
+    #[test]
+    fn drop_chunks_drops_their_states_too() {
+        use crate::state::Kind;
+        let mut w = World::new(Bounds::default(), 9);
+        let a = [0, 0, 0];
+        let b = [40, 0, 0];
+        w.set(a, 2);
+        w.set(b, 2);
+        w.set_state(a, Kind::Char, 1).unwrap();
+        w.set_state(b, Kind::Char, 2).unwrap();
+        // a chunk with states and no blocks goes too
+        w.set_state([100, 0, 0], Kind::Snow, 4).unwrap();
+        let gone = w.drop_chunks(|k| k == ChunkKey::of(b));
+        assert_eq!(gone, vec![ChunkKey::of(a)], "the chunks dropped (states-only ones are not blocks)");
+        assert_eq!(w.state(a, Kind::Char), 0);
+        assert_eq!(w.state(b, Kind::Char), 2);
+        assert_eq!(w.state([100, 0, 0], Kind::Snow), 0);
+        assert_eq!(w.state_chunks(), vec![ChunkKey::of(b)]);
+    }
+
+    #[test]
+    fn a_change_from_the_wire_applies_or_is_refused() {
+        use crate::state::{Kind, StateChange, MAX_STATES_PER_CHUNK};
+        let mut w = World::new(Bounds::default(), 9);
+        let ch = StateChange { cell: [2, 2, 2], kind: 2, value: 6 };
+        assert!(w.apply_state_change(&ch));
+        assert_eq!(w.state([2, 2, 2], Kind::Char), 6);
+        assert!(!w.apply_state_change(&StateChange { kind: 77, ..ch }), "an unknown kind");
+        assert_eq!(w.state([2, 2, 2], Kind::Char), 6, "and nothing changed");
+        assert!(w.apply_state_change(&StateChange { value: 0, ..ch }));
+        assert_eq!(w.state([2, 2, 2], Kind::Char), 0);
+        // a full chunk refuses a new cell
+        for i in 0..MAX_STATES_PER_CHUNK {
+            let cell = [(i % 32) as i32, ((i / 32) % 32) as i32, (i / 1024) as i32];
+            assert!(w.apply_state_change(&StateChange { cell, kind: 3, value: 1 }));
+        }
+        assert!(!w.apply_state_change(&StateChange { cell: [31, 31, 31], kind: 3, value: 1 }));
+        assert_eq!(w.states(ChunkKey([0; 3])).map(|s| s.len()), Some(MAX_STATES_PER_CHUNK));
     }
 }
