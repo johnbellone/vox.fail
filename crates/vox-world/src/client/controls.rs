@@ -1,12 +1,53 @@
 //! Walking, looking and building from the input actions.
 
 use super::*;
-use vox_core::body::{Occupancy, with_props};
+use vox_core::body::{Body, Occupancy, PLAYER_HALF, push_apart, with_props};
+use vox_core::world::Cell;
 
 /// Vertical speed after one step of gravity, in blocks a second, never falling faster than
 /// `vox_core::moves::TERMINAL_FALL` (the server refuses falls faster than MAX_FALL).
 fn fall_step(vy: f32, gravity: f32, dt: f32, size: f32) -> f32 {
     (vy - GRAVITY * gravity / size * dt).max(-vox_core::moves::TERMINAL_FALL / size)
+}
+
+/// The optional resources the walk reads: the wheels, the prop cells and the plant cells.
+type Overlay<'w> = (Option<Res<'w, crate::wheel::Wheels>>, Option<Res<'w, crate::props::PropOccupancy>>, Option<Res<'w, crate::plants::PlantCells>>);
+
+/// The most a player is pushed by the others, in blocks a second (1 m/s), and the overlap it
+/// takes before the push starts (a dead zone of 0.1 m, so players can stand close).
+const PUSH_MAX: f32 = vox_core::in_blocks(1.0);
+const PUSH_DEAD_ZONE: f32 = vox_core::in_blocks(0.1);
+/// Players farther apart than this are not looked at for a push, in blocks (3 m).
+const PUSH_REACH: f32 = vox_core::in_blocks(3.0);
+
+/// What a walking body is stopped by: the blocks, the props and the plants' trunks. A body that
+/// starts inside a trunk (after a spawn or a portal) can walk out of it (`Body::escaping`). Only
+/// a trunk that is not a real block is soft: a block is never opened, even where a trunk is too.
+fn walk_solid<'a, B: Fn(Cell) -> bool + Copy + 'a>(body: &Body, blocks: B, props: &'a Occupancy, trunks: &'a Occupancy) -> impl Fn(Cell) -> bool + use<'a, B> {
+    let solid = move |c: Cell| with_props(blocks, props)(c) || trunks.contains(c);
+    body.escaping(solid, move |c| trunks.contains(c) && !blocks(c))
+}
+
+/// The push (blocks a second, horizontal) the other players give `me` (id `my_id`): each one's
+/// `push_apart`, summed and capped at [`PUSH_MAX`]. Positions are in blocks. The lower id breaks
+/// a tie when two stand on the same spot, so they part instead of moving together.
+fn push_from_others(me: [f32; 3], my_id: u32, others: &[(u32, [f32; 3])]) -> [f32; 2] {
+    let mut sum = [0.0f32; 2];
+    for &(id, o) in others {
+        // the cheap test first: nobody farther than 3 m away is looked at
+        let (dx, dz) = (o[0] - me[0], o[2] - me[2]);
+        if dx * dx + dz * dz > PUSH_REACH * PUSH_REACH {
+            continue;
+        }
+        let [px, pz] = push_apart(me, o, 2.0 * PLAYER_HALF, PUSH_DEAD_ZONE, PUSH_MAX, my_id < id);
+        sum[0] += px;
+        sum[1] += pz;
+    }
+    let n = sum[0].hypot(sum[1]);
+    if n > PUSH_MAX {
+        sum = sum.map(|v| v * PUSH_MAX / n);
+    }
+    sum
 }
 
 /// Walking, flying, looking, choosing and building.
@@ -34,12 +75,12 @@ pub fn controls(
     mut walkers: Query<&mut Transform, With<Walker>>,
     mut shown: Query<&mut Visibility>,
     mut repeat: Local<BuildRepeat>,
-    // the wheels (if they are in) and the prop cells that block walking (if props are in); one
-    // parameter, to stay within Bevy's sixteen
-    overlay: (Option<Res<crate::wheel::Wheels>>, Option<Res<crate::props::PropOccupancy>>),
+    // the wheels (if they are in), the prop cells that block walking (if props are in) and the
+    // plants' cells (if plants are in); one parameter, to stay within Bevy's sixteen
+    overlay: Overlay<'_>,
     mut editor: Option<ResMut<crate::editor::EditorState>>,
 ) {
-    let (wheels, props) = overlay;
+    let (wheels, props, plant_cells) = overlay;
     // a wheel open has the mouse and the right stick, and you stand still while you choose
     let wheel_open = wheels.as_ref().is_some_and(|q| q.is_open());
     // in the emote wheel the left stick looks round, to aim at what to lock on to (the right
@@ -90,6 +131,10 @@ pub fn controls(
     // no props in the world (or none loaded): the blocks alone stop the body
     let no_props = Occupancy::default();
     let occupancy = props.as_ref().map_or(&no_props, |p| &p.0);
+    // plant trunks block like props; a crown or the ground cover slows you (`plants::PlantCells`)
+    let no_trunks = Occupancy::default();
+    let trunks = plant_cells.as_ref().map_or(&no_trunks, |p| &p.trunks);
+    let slow_at = |c: Cell| plant_cells.as_ref().map_or(1.0, |p| p.slow_at(c));
     if actions.just_pressed(A::View) {
         w.cam_mode = w.cam_mode.next();
         let s = w.cam_mode.label();
@@ -314,8 +359,19 @@ pub fn controls(
     let dt = frame / steps as f32;
     let mut jump = jump;
     let before = w.body.pos;
+    // a walk is slowed where the body stands in a crown or cover (not while flying, which passes
+    // through them)
+    let slow = if w.fly { 1.0 } else { w.body.slow(slow_at) };
+    // players push apart: a velocity from the others' places, so solid cells and step-up still
+    // hold (not while flying or editing, which pass through)
+    let push = if w.fly || edit {
+        [0.0; 2]
+    } else {
+        let others: Vec<(u32, [f32; 3])> = w.others_at().into_iter().map(|(id, p)| (id, p.to_array())).collect();
+        push_from_others(w.body.pos, w.you.unwrap_or(u32::MAX), &others)
+    };
     for _ in 0..steps {
-        let mut vel = dir * speed;
+        let mut vel = dir * speed * slow + Vec3::new(push[0], 0.0, push[1]);
         if w.fly {
             vel.y = (up as i32 - down as i32) as f32 * fly_speed / size;
         } else {
@@ -330,14 +386,18 @@ pub fn controls(
         let mut body = w.body;
         let contact = {
             let wr: &WorldClient = &w;
-            body.travel(with_props(|c| wr.stands_on(c), occupancy), (vel * dt).to_array(), step)
+            let solid = walk_solid(&body, |c| wr.stands_on(c), occupancy, trunks);
+            body.travel(solid, (vel * dt).to_array(), step)
         };
         w.body = body;
         if contact.hit[1] {
             w.vy = 0.0;
         }
-        w.grounded = !w.fly
-            && (contact.ground || (w.vy <= 0.0 && w.body.on_ground(with_props(|c| w.stands_on(c), occupancy))));
+        // the ground is what the body would be stopped by: a trunk it starts inside is not ground
+        w.grounded = !w.fly && {
+            let wr: &WorldClient = &w;
+            contact.ground || (w.vy <= 0.0 && wr.body.on_ground(walk_solid(&wr.body, |c| wr.stands_on(c), occupancy, trunks)))
+        };
     }
     // how fast we really moved, for a crossing to carry on
     if frame > 0.0 {
@@ -518,6 +578,45 @@ impl BuildRepeat {
 mod tests {
     use super::*;
     use crate::editor::bridge::Tool;
+    use vox_core::body::PLAYER_HEIGHT;
+
+    #[test]
+    fn a_trunk_stops_a_walker_and_a_body_inside_one_walks_out() {
+        let no_props = Occupancy::default();
+        let mut trunks = Occupancy::default();
+        trunks.extend([[6, 10, 5]]);
+        let open = |_: Cell| false;
+        // from the west, walking east: the trunk's west face stops the box at x = 6 - half width
+        let mut b = Body { pos: [2.5, 10.0, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        let solid = walk_solid(&b, open, &no_props, &trunks);
+        b.travel(solid, [5.0, 0.0, 0.0], 0.0);
+        assert!((b.pos[0] - (6.0 - PLAYER_HALF)).abs() < 0.05, "{:?}", b.pos);
+        // a body already inside the trunk (after a portal, say) walks out of it to the west
+        let mut inside = Body { pos: [6.5, 10.0, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        let solid = walk_solid(&inside, open, &no_props, &trunks);
+        inside.travel(solid, [-2.0, 0.0, 0.0], 0.0);
+        assert!(inside.pos[0] < 5.0, "{:?}", inside.pos);
+    }
+
+    #[test]
+    fn players_push_apart_softly_and_far_ones_not_at_all() {
+        let me = [10.0, 0.0, 10.0];
+        // half a block apart (a player is 2.4 blocks across): pushed away, along -x; and back
+        let p = push_from_others(me, 1, &[(2, [10.5, 0.0, 10.0])]);
+        assert!(p[0] < 0.0 && p[1].abs() < 1e-6, "{p:?}");
+        let q = push_from_others([10.5, 0.0, 10.0], 2, &[(1, me)]);
+        assert!(q[0] > 0.0 && q[1].abs() < 1e-6, "{q:?}");
+        // 30 blocks (7.5 m) away: nothing
+        assert_eq!(push_from_others(me, 1, &[(2, [40.0, 0.0, 10.0])]), [0.0, 0.0]);
+        // three on one side: the sum is capped at PUSH_MAX
+        let crowd = [(2, [10.5, 0.0, 10.0]), (3, [10.5, 0.0, 10.2]), (4, [10.5, 0.0, 9.8])];
+        let s = push_from_others(me, 1, &crowd);
+        assert!(s[0] < 0.0 && (s[0].hypot(s[1]) - PUSH_MAX).abs() < 1e-4, "{s:?}");
+        // on the same spot: the lower id goes to -x, the higher to +x, so they part
+        let low = push_from_others(me, 1, &[(2, me)]);
+        let high = push_from_others(me, 2, &[(1, me)]);
+        assert!(low[0] < 0.0 && high[0] > 0.0 && (low[0] + high[0]).abs() < 1e-6, "{low:?} {high:?}");
+    }
 
     #[test]
     fn editor_blocks_tool_places_the_chosen_block() {

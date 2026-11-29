@@ -9,26 +9,28 @@
 //! roots on the top solid block of its column, and only on its biome's natural ground (a placed
 //! block, water or air stops it), so building over a spot clears it.
 //!
-//! Plants are seen, not touched, for now: you walk through them (collision is a later step).
+//! Trunks are solid, and crowns and ground cover slow you (`PlantCells`; the walk is in
+//! `client/controls.rs`). Only plants drawn at plant size have cells: far ones are seen, not touched.
 //! To keep the cost down, each species grows a few shared variants and every plant of that
 //! species uses one of them; plants near you are drawn at plant size, those further off at
 //! block size (about a tenth of the mesh), and none beyond the draw radius. Meshes are built a
 //! few a frame, nearest first. Ground cover (grass, flowers, ferns) isn't drawn yet.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bevy::{
     asset::RenderAssetUsages,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
 };
-use vox_art::grow::{Mat, Plant, Species, VOXEL_M};
+use vox_art::grow::{Mat, Plant, VOXEL_M};
+use vox_core::body::Occupancy;
 use vox_core::biome;
+use vox_core::plants::{self as shared, Part, Placed};
+use vox_core::world::Cell;
 
 use crate::client::WorldClient;
 
-/// Variants grown per species (every plant of a species looks like one of these).
-const VARIANTS: u64 = 4;
 /// Plants nearer than this are drawn at plant size, m.
 const NEAR_M: f32 = 18.0;
 /// No plants beyond this, m (less in the browser, which has less to spare).
@@ -43,16 +45,17 @@ const ROOTS_PER_FRAME: usize = 120;
 /// Shown plants whose ground is looked at again per frame, in turn: a plant whose block is dug
 /// out, built over or regrown to another biome's ground goes, so none is left floating.
 const RECHECKS_PER_FRAME: usize = 40;
+/// Plant cells shown per frame, about: each costs a map entry and set inserts, and a big crown is
+/// thousands of them. Once a frame has shown this many, the rest wait for the next frame (the
+/// plant that goes over the line is still shown whole).
+const CELLS_PER_FRAME: usize = 4000;
+/// Cached offsets before the cache starts over: a few hundred keys, each a whole plant's cells.
+const OFFSETS_MAX: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Lod {
     Near,
     Far,
-}
-
-/// A species by its name in `data/biomes.json`.
-fn species(name: &str) -> Option<Species> {
-    Species::ALL.iter().copied().find(|s| s.name() == name)
 }
 
 /// One plant's colours (linear), by material.
@@ -175,6 +178,115 @@ pub fn mesh(plant: &Plant, size: f32) -> (Option<Mesh>, Option<Mesh>) {
 /// A variant's meshes: its ordinary voxels, and the ones that glow.
 type Meshes = (Option<Handle<Mesh>>, Option<Handle<Mesh>>);
 
+/// Crown cells slow you to this share of your speed, and cover cells to the next (`Body::slow`).
+const CROWN_SLOW: f32 = 0.45;
+const COVER_SLOW: f32 = 0.7;
+
+/// The block cells of the plants on screen (`docs/design/block-state.md`, section 1). Trunks
+/// block like props; crowns and cover only slow you. Only plants drawn at plant size have cells:
+/// far plants are drawn at block size, and nobody walks there.
+#[derive(Resource, Default)]
+pub struct PlantCells {
+    /// trunk cells: solid, beside the blocks and props (`client/controls.rs`)
+    pub trunks: Occupancy,
+    /// crown and cover cells, each with its part (where plants touch, the crown counts)
+    pub soft: BTreeMap<Cell, Part>,
+    /// the cells each plant on screen holds, by its root's 4 m cell
+    held: HashMap<[i32; 2], Vec<(Cell, Part)>>,
+    /// the parts of every plant holding each cell (plants can touch)
+    parts: HashMap<Cell, Vec<Part>>,
+}
+
+impl PlantCells {
+    /// The plant rooted in 4 m cell `cell`, at block `root`, holds these cells now. `offsets` are
+    /// its cells relative to the root block (see [`offsets_of`]).
+    fn show(&mut self, cell: [i32; 2], root: [i32; 3], offsets: &[(Cell, Part)]) {
+        // a plant shown again in the same cell replaces the one it held
+        self.forget(cell);
+        let mut mine = Vec::with_capacity(offsets.len());
+        for &(o, part) in offsets {
+            let Some(c) = offset(root, o) else { continue };
+            mine.push((c, part));
+            self.parts.entry(c).or_default().push(part);
+            self.settle(c);
+        }
+        self.held.insert(cell, mine);
+    }
+
+    /// The plant in 4 m cell `cell` is gone (despawned, out of range, or drawn at block size):
+    /// its cells go, except those another plant still holds.
+    fn forget(&mut self, cell: [i32; 2]) {
+        let Some(mine) = self.held.remove(&cell) else { return };
+        for (c, part) in mine {
+            let empty = match self.parts.get_mut(&c) {
+                Some(list) => {
+                    if let Some(i) = list.iter().position(|p| *p == part) {
+                        list.swap_remove(i);
+                    }
+                    list.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                self.parts.remove(&c);
+            }
+            self.settle(c);
+        }
+    }
+
+    /// Makes `trunks` and `soft` agree with the parts that hold cell `c`.
+    fn settle(&mut self, c: Cell) {
+        let parts: &[Part] = match self.parts.get(&c) {
+            Some(v) => v.as_slice(),
+            None => &[],
+        };
+        if parts.contains(&Part::Trunk) {
+            self.trunks.extend([c]);
+        } else {
+            self.trunks.remove_all([c]);
+        }
+        match parts.iter().filter(|p| **p != Part::Trunk).min() {
+            Some(p) => {
+                self.soft.insert(c, *p);
+            }
+            None => {
+                self.soft.remove(&c);
+            }
+        }
+    }
+
+    /// The speed factor of cell `c`: 0.45 in a crown, 0.7 in cover, 1 on open ground.
+    pub fn slow_at(&self, c: Cell) -> f32 {
+        match self.soft.get(&c) {
+            Some(Part::Crown) => CROWN_SLOW,
+            Some(Part::Cover) => COVER_SLOW,
+            _ => 1.0,
+        }
+    }
+}
+
+/// `o` added to `root` (the block a plant roots at), or `None` past the range of a block coordinate.
+fn offset(root: [i32; 3], o: Cell) -> Option<Cell> {
+    Some([root[0].checked_add(o[0])?, root[1].checked_add(o[1])?, root[2].checked_add(o[2])?])
+}
+
+/// A plant's cells relative to its root block, by species, variant and turn ([`offsets_of`]).
+type Offsets = HashMap<(u8, u64, u8), Vec<(Cell, Part)>>;
+
+/// A plant's cells relative to its root block, for its species, variant and turn. Grown once per
+/// key, so a plant that comes back into range costs a lookup.
+fn offsets_of<'a>(cache: &'a mut Offsets, p: &Placed) -> &'a [(Cell, Part)] {
+    // the cache is only a saving: over the limit it starts again, which keeps its memory bounded
+    if cache.len() > OFFSETS_MAX {
+        cache.clear();
+    }
+    cache.entry((p.species as u8, p.variant, p.turn)).or_insert_with(|| {
+        // grown at the origin: `cells` only shifts with the root, so these are offsets
+        let origin = Placed { root: [0, 0, 0], ..*p };
+        shared::cells(&origin, &shared::grow(&origin)).into_iter().collect()
+    })
+}
+
 /// The plants round you, their shared meshes, and what's waiting to be built.
 #[derive(Resource, Default)]
 pub struct Plants {
@@ -196,28 +308,34 @@ pub struct Plants {
     centre: Option<[i32; 2]>,
     /// cells to look at, nearest first
     todo: Vec<[i32; 2]>,
+    /// each species' variant's cells relative to its root, by turn ([`offsets_of`])
+    offsets: Offsets,
 }
 
-/// Where a plant roots in column `(x, z)`: the top solid, non-liquid block, if that's natural
-/// ground for its biome (and the column is loaded). Returns the block above it. The whole
-/// height of the world is looked down, so a plant far below you (seen from a hill, or from
-/// the air) still finds its ground.
-fn root(w: &WorldClient, src: &biome::Lookup, x: i32, z: i32) -> Option<(i32, biome::BiomeId)> {
+/// The height a plant roots at in column `(x, z)`: the block above the top solid, non-liquid
+/// block there, if that block is natural ground for `biome` (the column's own biome). The whole
+/// height of the world is looked down, so a plant far below you (seen from a hill, or from the
+/// air) still finds its ground. `None` where the column isn't loaded or isn't natural ground.
+fn top_root(w: &WorldClient, x: i32, z: i32, biome: biome::BiomeId) -> Option<i32> {
     let b = w.view.confirmed.bounds;
     let (lo, mut y) = (b.lo[1], b.hi[1] - 1);
     while y > lo {
         let b = w.view.get([x, y, z]);
         if b != 0 && !w.is_liquid(b) {
-            let h = src.height(x, z).unwrap_or(y);
-            let biome = src.at(x, z, h)?;
             let t = biome::table().get(biome);
             let name = w.block_name(b);
-            let natural = t.ground.top.iter().any(|n| n == name) || (biome::table().get(biome).id == "sea" && (name == "sand" || name == "gravel"));
-            return natural.then_some((y + 1, biome));
+            let natural = t.ground.top.iter().any(|n| n == name) || (t.id == "sea" && (name == "sand" || name == "gravel"));
+            return natural.then_some(y + 1);
         }
         y -= 1;
     }
     None
+}
+
+/// The plant that roots in 4 m cell `cell` now, if there is one (`vox_core::plants::place_cell`,
+/// with the ground from [`top_root`]).
+fn placed_at(w: &WorldClient, src: &biome::Lookup, seed: u64, cell: [i32; 2]) -> Option<Placed> {
+    shared::place_cell(src, seed, cell, &|x: i32, z: i32, b: biome::BiomeId| top_root(w, x, z, b))
 }
 
 /// Every frame in a world: work out which cells want a plant, grow and mesh a few, show them
@@ -230,6 +348,7 @@ pub fn update(
     cams: Query<&Transform, With<crate::WorldCamera>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
+    mut plant_cells: ResMut<PlantCells>,
     mut commands: Commands,
 ) {
     let plants = &mut *plants;
@@ -239,6 +358,7 @@ pub fn update(
         for (_, (e, _, _)) in plants.shown.drain() {
             commands.entity(e).try_despawn();
         }
+        *plant_cells = PlantCells::default();
         plants.empty.clear();
         plants.todo.clear();
         plants.centre = None;
@@ -248,12 +368,7 @@ pub fn update(
     // generated ground grows plants, and so does a painted biome anywhere: a hand-built
     // world's grass is someone's lawn, and where trees go there is the owner's to say
     let src = w.biomes.clone();
-    let seed = match src.source {
-        Some(biome::Source::Map { seed, .. }) => seed,
-        _ if !src.paint.is_empty() => w.world.bytes().fold(0xC0FF_EE00u64, |h, b| h.rotate_left(5) ^ u64::from(b)),
-        _ => return,
-    };
-    let generated = matches!(src.source, Some(biome::Source::Map { .. }));
+    let Some(seed) = shared::placement_seed(&src, &w.world) else { return };
     if plants.world.is_none() {
         return;
     }
@@ -286,6 +401,7 @@ pub fn update(
             let k = keep.contains(c);
             if !k {
                 commands.entity(*e).try_despawn();
+                plant_cells.forget(*c);
             }
             k
         });
@@ -299,19 +415,21 @@ pub fn update(
     }
     for _ in 0..RECHECKS_PER_FRAME {
         let Some(c) = plants.recheck.pop() else { break };
-        let Some(&(e, _, [x, y, z])) = plants.shown.get(&c) else { continue };
-        if root(&w, &src, x, z).map(|(h, _)| h) != Some(y) {
+        let Some(&(e, _, at)) = plants.shown.get(&c) else { continue };
+        if placed_at(&w, &src, seed, c).map(|p| p.root) != Some(at) {
             commands.entity(e).try_despawn();
             plants.shown.remove(&c);
+            plant_cells.forget(c);
             // looked at again soon: its ground may have been made good for another plant
             plants.empty.insert(c, now);
         }
     }
     let mut built = 0;
     let mut looked = 0;
+    let mut cells = 0;
     let todo = std::mem::take(&mut plants.todo);
     for c in &todo {
-        if looked >= ROOTS_PER_FRAME || built >= BUILD_PER_FRAME {
+        if looked >= ROOTS_PER_FRAME || built >= BUILD_PER_FRAME || cells >= CELLS_PER_FRAME {
             break;
         }
         let d = ((c[0] - centre[0]).pow(2) + (c[1] - centre[1]).pow(2)) as f32 * cell_m * cell_m;
@@ -324,47 +442,25 @@ pub fn update(
             continue;
         }
         looked += 1;
-        // which biome, and is there a plant in this cell?
-        let (bx, bz) = (c[0] * biome::CELL, c[1] * biome::CELL);
-        let (mx, mz) = (bx + biome::CELL / 2, bz + biome::CELL / 2);
-        let mid_h = src.height(mx, mz).unwrap_or(vox_core::terrain::SEA + 40);
-        let cell_biome = if generated { src.at(mx, mz, mid_h) } else { src.painted(mx, mz) };
-        let Some(cell_biome) = cell_biome else {
-            plants.empty.insert(*c, f32::INFINITY);
+        // which plant, if any, roots in this cell: the biome, the species, the ground and the
+        // sea's depth are decided by vox_core::plants, so every client agrees
+        let missing = std::cell::Cell::new(false);
+        let ground = |x: i32, z: i32, b: biome::BiomeId| {
+            let y = top_root(&w, x, z, b);
+            missing.set(y.is_none());
+            y
+        };
+        let Some(p) = shared::place_cell(&src, seed, *c, &ground) else {
+            // no ground loaded there yet: looked at again soon; otherwise there is no plant here
+            plants.empty.insert(*c, if missing.get() { now } else { f32::INFINITY });
             continue;
         };
-        let Some(rooted) = biome::plant(seed, cell_biome, c[0], c[1]) else {
-            plants.empty.insert(*c, f32::INFINITY);
-            continue;
-        };
-        let Some(sp) = species(&rooted.species) else {
-            plants.empty.insert(*c, f32::INFINITY);
-            continue;
-        };
-        let (x, z) = (bx + rooted.at[0], bz + rooted.at[1]);
-        let Some((y, _)) = root(&w, &src, x, z) else {
-            plants.empty.insert(*c, now);
-            continue;
-        };
-        // sea plants need water over them: kelp stands up to 6 m tall, so it needs 5 m of sea;
-        // coral a metre
-        let depth = vox_core::terrain::SEA + 1 - y;
-        let need = match sp {
-            Species::Kelp => vox_core::whole_blocks(5.0),
-            Species::Coral | Species::Seagrass => vox_core::whole_blocks(1.0),
-            _ => 0,
-        };
-        if need > 0 && depth < need {
-            plants.empty.insert(*c, f32::INFINITY);
-            continue;
-        }
-        let variant = rooted.seed % VARIANTS;
-        let key = (sp as u8, variant, lod);
+        let key = (p.species as u8, p.variant, lod);
         let (ms, mg) = plants
             .meshes
             .entry(key)
             .or_insert_with(|| {
-                let grown = sp.grow(variant.wrapping_mul(0x9E37_79B9) ^ sp as u64);
+                let grown = shared::grow(&p);
                 let m = match lod {
                     Lod::Near => mesh(&grown, VOXEL_M),
                     Lod::Far => mesh(&coarse(&grown, (BLOCK_M / VOXEL_M).round() as i32), BLOCK_M),
@@ -374,10 +470,11 @@ pub fn update(
             })
             .clone();
         // turned by the seed, so a stand of one variant doesn't all face the same way
-        let turn = (rooted.seed >> 20) % 4;
+        let [x, y, z] = p.root;
         let at = Vec3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5) * size;
+        let turn = p.turn as f32;
         let e = commands
-            .spawn((Transform::from_translation(at).with_rotation(Quat::from_rotation_y(turn as f32 * std::f32::consts::FRAC_PI_2)), Visibility::Visible, Name::new("plant")))
+            .spawn((Transform::from_translation(at).with_rotation(Quat::from_rotation_y(turn * std::f32::consts::FRAC_PI_2)), Visibility::Visible, Name::new("plant")))
             .with_children(|p| {
                 if let Some(m) = ms {
                     p.spawn((Mesh3d(m), MeshMaterial3d(solid.clone()), crate::NoBevel));
@@ -387,7 +484,15 @@ pub fn update(
                 }
             })
             .id();
-        if let Some((old, _, _)) = plants.shown.insert(*c, (e, lod, [x, y, z])) {
+        // only a plant drawn at plant size has cells to walk against; the one it replaces (if
+        // any) gives up its cells whatever its size was
+        plant_cells.forget(*c);
+        if lod == Lod::Near {
+            let offs = offsets_of(&mut plants.offsets, &p);
+            cells += offs.len();
+            plant_cells.show(*c, p.root, offs);
+        }
+        if let Some((old, _, _)) = plants.shown.insert(*c, (e, lod, p.root)) {
             commands.entity(old).try_despawn();
         }
     }
@@ -401,20 +506,95 @@ pub struct PlantsPlugin;
 
 impl Plugin for PlantsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Plants>().add_systems(Update, update);
+        app.init_resource::<Plants>().init_resource::<PlantCells>().add_systems(Update, update);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vox_art::grow::Species;
+    use vox_core::body::{Body, PLAYER_HALF, PLAYER_HEIGHT};
 
     #[test]
     fn every_species_a_biome_names_can_grow() {
         for b in &biome::table().biomes {
             for (name, _) in b.plants.iter().chain(&b.cover) {
-                assert!(species(name).is_some(), "{}: no species {name}", b.id);
+                assert!(shared::species(name).is_some(), "{}: no species {name}", b.id);
             }
+        }
+    }
+
+    /// The shared growing is the one the client always drew (the same seed fold), so the
+    /// meshes and the cells agree with what was there before.
+    #[test]
+    fn the_shared_grow_is_the_one_drawn() {
+        for sp in Species::ALL.iter().copied().step_by(4) {
+            for variant in 0..shared::VARIANTS {
+                let p = Placed { cell: [0, 0], species: sp, root: [0, 0, 0], variant, turn: 0 };
+                let drawn = sp.grow(variant.wrapping_mul(0x9E37_79B9) ^ sp as u64);
+                assert_eq!(shared::grow(&p).voxels, drawn.voxels, "{sp:?} variant {variant}");
+            }
+        }
+    }
+
+    /// An oak's cells relative to its root block (what a shown oak holds).
+    fn oak_offsets() -> Vec<(Cell, Part)> {
+        let p = Placed { cell: [0, 0], species: Species::Oak, root: [0, 0, 0], variant: 0, turn: 0 };
+        shared::cells(&p, &shared::grow(&p)).into_iter().collect()
+    }
+
+    #[test]
+    fn a_shown_plant_holds_its_trunk_until_it_is_forgotten() {
+        let root = [100, 100, 100];
+        let offsets = oak_offsets();
+        let trunks: Vec<Cell> = offsets.iter().filter(|(_, p)| *p == Part::Trunk).map(|(c, _)| [c[0] + 100, c[1] + 100, c[2] + 100]).collect();
+        assert!(!trunks.is_empty());
+        let mut pc = PlantCells::default();
+        pc.show([6, 6], root, &offsets);
+        assert!(trunks.iter().all(|c| pc.trunks.contains(*c)));
+        assert!(!pc.soft.is_empty());
+        pc.forget([6, 6]);
+        assert!(pc.trunks.is_empty());
+        assert!(pc.soft.is_empty());
+    }
+
+    /// Two plants that hold the same cells: forgetting one keeps the cells the other still holds.
+    #[test]
+    fn a_cell_stays_while_another_plant_holds_it() {
+        let offsets = oak_offsets();
+        let mut pc = PlantCells::default();
+        pc.show([6, 6], [100, 100, 100], &offsets);
+        pc.show([7, 6], [100, 100, 100], &offsets);
+        let before = pc.trunks.len();
+        assert!(before > 0);
+        pc.forget([6, 6]);
+        assert_eq!(pc.trunks.len(), before);
+        pc.forget([7, 6]);
+        assert!(pc.trunks.is_empty() && pc.soft.is_empty());
+    }
+
+    #[test]
+    fn a_crown_slows_more_than_cover_and_open_ground_not_at_all() {
+        let mut pc = PlantCells::default();
+        pc.show([0, 0], [0, 0, 0], &[([5, 10, 5], Part::Crown), ([9, 10, 9], Part::Cover)]);
+        assert_eq!(pc.slow_at([5, 10, 5]), CROWN_SLOW);
+        assert_eq!(pc.slow_at([9, 10, 9]), COVER_SLOW);
+        assert_eq!(pc.slow_at([0, 10, 0]), 1.0);
+        let body = Body { pos: [5.5, 10.0, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        assert_eq!(body.slow(|c| pc.slow_at(c)), CROWN_SLOW);
+        let away = Body { pos: [30.0, 10.0, 30.0], ..body };
+        assert_eq!(away.slow(|c| pc.slow_at(c)), 1.0);
+    }
+
+    /// The offsets cache starts over past its limit, so it cannot grow without end.
+    #[test]
+    fn the_offsets_cache_is_bounded() {
+        let mut cache = Offsets::new();
+        for variant in 0..(OFFSETS_MAX as u64 + 20) {
+            let p = Placed { cell: [0, 0], species: Species::Shrub, root: [0; 3], variant, turn: 0 };
+            let _ = offsets_of(&mut cache, &p);
+            assert!(cache.len() <= OFFSETS_MAX + 1, "{}", cache.len());
         }
     }
 

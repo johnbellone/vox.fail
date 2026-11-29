@@ -73,12 +73,12 @@ Two products share one Cargo workspace:
 | `.github/workflows/` | | CI: `edge.yml` (site build, Worker tests), `visual.yml`, `avatar-review.yml`, `avatar-request.yml` on pull requests; `release.yml`, `steam.yml`, `windows.yml` on `v*` tags. **No workflow runs `cargo test --workspace` on a pull request** (bead `vox-6iq.1.1`). |
 | `package.json` | | The Bun workspace (`apps/*`). |
 
-Dependency direction: `vox-art` depends on nothing of ours; `vox-format` and `vox-graph` use
-`vox-core` and `vox-art`; `vox-core` <- `vox-world` <- `vox-client` and `block_avatar`
+Dependency direction: `vox-art` depends on nothing of ours (not `vox-core`: no cycle); `vox-format` and `vox-graph` use
+`vox-core` and `vox-art`; `vox-core` uses `vox-art` (the shapes of grown plants are part of the rules the server and clients share: `plants`, `sweep`); `vox-core` <- `vox-world` <- `vox-client` and `block_avatar`
 (`vox-world` also uses `vox-format`, `vox-art`, `vox-graph`, `vox-voice`, `avatar-voice` and, native
 only, `vox-link`); `vox-server` uses `vox-core`, `vox-format`, `vox-link` and, for props and Build,
 `vox-art` and `vox-graph`; `vox-directory` depends on
-`vox-core` only. None of the shared crates but `vox-world` depends on Bevy.
+`vox-core` (and through it `vox-art`). None of the shared crates but `vox-world` depends on Bevy.
 Keep it that way: rules go in `vox-core`, rendering in `vox-world`. Rust libraries live in
 `crates/`, Rust programs in `bins/`, Bun web apps in `apps/`.
 

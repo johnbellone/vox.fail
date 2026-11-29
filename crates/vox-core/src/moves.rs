@@ -212,6 +212,25 @@ mod tests {
         }
     }
 
+    /// The verdicts for a walk, a teleport, a fall and a climb, pinned: collision changes must
+    /// never change what the server accepts (block-state.md §1).
+    #[test]
+    fn the_verdicts_are_pinned() {
+        let start = [10.0, 0.0, 0.0];
+        // (where to, seconds after the start, accepted)
+        let cases: [([f32; 3], f64, bool); 4] = [
+            ([10.0 + crate::in_blocks(6.0), 0.0, 0.0], 1.0, true),
+            ([10.0 + crate::in_blocks(30.0), 0.0, 0.0], 1.0, false),
+            ([10.0, -crate::in_blocks(50.0), 0.0], 1.0, true),
+            ([10.0, crate::in_blocks(20.0), 0.0], 1.0, false),
+        ];
+        for (to, secs, ok) in cases {
+            let mut m = Moves::default();
+            m.start(start, 100.0);
+            assert_eq!(m.check(to, 100.0 + secs, B, SPAWN).is_ok(), ok, "{to:?}");
+        }
+    }
+
     #[test]
     fn terminal_fall_is_under_the_check() {
         assert!(TERMINAL_FALL < MAX_FALL);

@@ -41,7 +41,7 @@ the awake-only scheduler) and on the plant-collision recommendation in
 - **State lives at world level**, not inside `Chunk`, so paletted storage, the encode cache,
   the octree and rescale stay untouched.
 
-## 1. Collision (`vox_core::solidity`, `vox_core::sweep`)
+## 1. Collision (`vox_core::plants`, `vox_core::sweep`)
 
 The server needs no collision change: it never tests solidity; `Moves::check` is a distance
 budget, and reach, plots and doors use the checked position. Every rule here only blocks or
@@ -50,8 +50,8 @@ gains nothing. A test pins that `Moves::check` still accepts and refuses what it
 
 - **Grown plants.** Both sides derive the plant list for a zone from `biome::plant` (placement hash)
   and `vox_art::grow` (shape): the server needs it for burning, the client for drawing and walking.
-  A pure `vox_core::solidity::plant_cells(plant) -> Vec<(Cell, PlantPart)>` (or its home next to
-  `grow`) cuts the plant to 0.25 m cells; `PlantPart` is `Trunk` (solid, up to head height) or
+  A pure `vox_core::plants::cells(placed, plant) -> BTreeMap<Cell, Part>` (or its home next to
+  `grow`) cuts the plant to 0.25 m cells; `Part` is `Trunk` (solid, up to head height) or
   `Crown`/`Cover` (slows). Trunk cells go into `body::Occupancy` beside `with_props` in
   `client/controls.rs`; `Body::slow(&self, overlap: impl Fn(Cell) -> f32) -> f32` gives the speed
   factor from the crown/cover cells the box overlaps (0.45 for crown, 0.7 for cover), and the walk
