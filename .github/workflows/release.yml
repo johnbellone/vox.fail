@@ -46,6 +46,10 @@ jobs:
           file: deploy/docker/Dockerfile
           load: true
           tags: vox:release
+          # the site lists this release's desktop builds (deploy/docker/Dockerfile); a manual
+          # run from a branch lists none
+          build-args: |
+            VOX_VERSION=${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Take the site, assets and data out of the image

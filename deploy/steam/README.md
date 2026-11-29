@@ -14,6 +14,11 @@ data/
 tag `release.yml` puts live on vox.fail, so the Steam client always matches the servers. It
 uploads them to a test branch (`beta`). Setting a build live for players is done by hand.
 
+Every `v*` tag also attaches both builds to its GitHub release, whether or not the Steam upload
+works: `vox-client-<tag>-windows-x64.zip`, `vox-client-<tag>-linux-x64.tar.gz` and their
+`SHA256SUMS`. Each unpacks to one folder holding the client, `assets/` and `data/`. They are
+also kept as the run's artifacts (`vox-client-windows`, `vox-client-linux`) for 90 days.
+
 Block Avatar is a separate program and is not part of this app.
 
 ## Setting it up (once)
@@ -71,7 +76,8 @@ branch (Actions → Steam → Run workflow) does the same: only tags upload.
 
 ## Releasing
 
-1. Tag a version (`v0.2.0`). `release.yml` deploys vox.fail; `steam.yml` uploads the client to
+1. Update the README and `knowledge/` first ([Releasing](../README.md#releasing)), then tag a
+   version (`v0.2.0`). `release.yml` deploys vox.fail; `steam.yml` uploads the client to
    `beta`.
 2. In the Steam client: the game's Properties → Betas → `beta`. Play it on Windows, Linux and
    a Steam Deck.

@@ -42,7 +42,8 @@ browser, or download the desktop client.
 **Desktop instead:** copy your launch code on the start page and run
 `vox-client --token <code>` (`--world ws://host:7780/ws` for another server). The code
 lasts a day. List downloads on the page with
-`--download "Windows=https://…/vox-client.zip"`.
+`--download "Windows=https://…/vox-client.zip"`. On vox.fail each release's image lists that
+release's own builds (`VOX_VERSION` in `deploy/docker/Dockerfile`).
 
 Worlds on the page come from `--world "The Void=:7780"` (repeatable; `:7780` is the page's own
 host, that port; `/w/7780/ws` a path on it).
