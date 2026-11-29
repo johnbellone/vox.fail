@@ -1,0 +1,179 @@
+# Block state, collision, fire, snow and icicles (release 0.2)
+
+Status: design for goal `mx19h17g-j2m6ul`, 2026-11-29, revised after the opus oracle review
+(its changes are all adopted; the one that departs from the goal's wording is marked **owner veto**). Builds on ADR 0001
+(`docs/decisions/0001-simulation-in-the-voxel-octree.md`, decision 3: sparse per-block state and
+the awake-only scheduler) and on the plant-collision recommendation in
+[biomes.md](biomes.md). Beads: epic `vox-v02`, with `vox-1lp.2`, `.3`, `.5` as its base.
+
+## What is in 0.2 and what waits (triage)
+
+| bead | 0.2 | note |
+| --- | --- | --- |
+| `vox-cti.9` `.10` | in | draw-distance setting, matched fog; `.10` is the review of streaming |
+| `vox-cti.28` `.30` `.31` `.32` | in | water faces, entities for far chunks, remesh queue, remap fold |
+| `vox-cti.29` (with `.15`) | in, narrowed | speed up `mesh_cells` (no per-chunk nested hash maps); `.15`'s binary-greedy benchmark is its first step; a full rewrite only if it wins by 3x |
+| `vox-cti.33` | in | depth early-out for the march; half-resolution march deferred |
+| `vox-cti.35` `.36` `.37` `.38` `.39` `.40` `.41` `.42` | in | far-march follow-ups |
+| `vox-cti.34` | deferred to 0.3 | per-root slab uploads: the march is off by default; revisit if `.33` makes it default |
+| `vox-cti.16` `.17` | deferred to 0.3 | off-thread meshing and cave culling need the measurements `.28`/`.29`/`.30` produce first |
+| `vox-cti.1` | deferred | needs Chrome numbers: owner step |
+| `vox-1lp.2` `.3` `.5` | in | block state, awake-only scheduler, weather leaves wetness and snow |
+| `vox-1lp.4` | in | review of the state work |
+| `vox-1lp.1` `.6` `.10` `.11` | deferred to 0.3 | octree summaries and sampling index: 0.2 uses a plain awake list, which `.1`/`.10` can replace behind the same scheduler interface |
+| `vox-1lp.7` `.8` `.9` | deferred | gravity setting, voxel objects, structural collapse: own ADRs |
+
+## Decisions the review settled
+
+- **Owner veto, snow and icicles.** The goal says each is "a state kind". Per-block snow does not
+  scale (every exposed top during a snowfall is a state, and the Void's floor is a shader, not
+  blocks). So: **ground snow is a per-column weather field** (like the ground water already in the
+  keyframe); **`Snow` is a per-block state kind only on leaf blocks and plant roots** (where it
+  can fall off, which is what was asked); **icicles are derived on the client** in the mesher from
+  roof-edge geometry, column snow and the temperature band, with no server state. If the owner wants
+  per-block snow everywhere, this is the line to change.
+- **Leaf blocks stay solid and standable.** "Colliding with foliage" means: *grown* plants (the
+  biomes' trees, which today you walk straight through) get solid trunks; their canopy and ground
+  cover only slow you.
+- **`fire` blocks are inert hearths** (the sea pier has 10 and the islands 193, decoratively). Only
+  the `Burning` state spreads. Ignition is an explicit act with build rights.
+- **No `Wet` state kind** (the weather's ground-water field and the wet shading already exist).
+- **State lives at world level**, not inside `Chunk`, so paletted storage, the encode cache,
+  the octree and rescale stay untouched.
+
+## 1. Collision (`vox_core::solidity`, `vox_core::sweep`)
+
+The server needs no collision change: it never tests solidity; `Moves::check` is a distance
+budget, and reach, plots and doors use the checked position. Every rule here only blocks or
+slows, and a push adds at most 1 m/s to a 6 m/s run under the 11 m/s cap, so a modified client
+gains nothing. A test pins that `Moves::check` still accepts and refuses what it did.
+
+- **Grown plants.** Both sides derive the plant list for a zone from `biome::plant` (placement hash)
+  and `vox_art::grow` (shape): the server needs it for burning, the client for drawing and walking.
+  A pure `vox_core::solidity::plant_cells(plant) -> Vec<(Cell, PlantPart)>` (or its home next to
+  `grow`) cuts the plant to 0.25 m cells; `PlantPart` is `Trunk` (solid, up to head height) or
+  `Crown`/`Cover` (slows). Trunk cells go into `body::Occupancy` beside `with_props` in
+  `client/controls.rs`; `Body::slow(&self, overlap: impl Fn(Cell) -> f32) -> f32` gives the speed
+  factor from the crown/cover cells the box overlaps (0.45 for crown, 0.7 for cover), and the walk
+  multiplies by it. **Escape rule:** a body already overlapping a solid plant cell after a
+  spawn, teleport or portal arrival is not blocked by that cell until it has left it (tested).
+- **Data flag** `"foliage": <0..1>` on a block (speed factor) is read but set on no block in 0.2.
+- **Props** already block through `Occupancy`: covered by a walk-through test.
+- **Players against players**: a client-side nudge only: using the other player's latest received
+  place, when boxes overlap by more than 0.1 m (dead zone) it adds a velocity of at most 1 m/s away
+  from them, routed through `Body::travel` so solid cells and step-up are respected; off while
+  flying or driving (ADR 0006). A velocity, not a constraint, so nobody is trapped.
+- `sweep::sweep_box(from, to, half, solid) -> Option<Hit { t, normal, cell }>`: low priority; tested
+  against brute-force stepping.
+
+## 2. Per-block state (`vox_core::state`)
+
+```rust
+pub enum Kind { Burning = 1, Char = 2, Snow = 3, PlantChar = 4 }   // u8; new kinds go last
+```
+`ChunkStates` = `BTreeMap<(u16 cell_index, u8 kind), u16 value>` (value 0 removes), held in
+`World { states: HashMap<ChunkKey, ChunkStates> }`; cell index is `y*1024+z*32+x` as `world::index`.
+Capped at `MAX_STATES_PER_CHUNK = 4096`. Absent state costs nothing.
+
+- Values: `Burning` = the **absolute tick** the fire ends; `Char` = 1..=255 (how burnt); `Snow` = depth
+  in 1/16 blocks up to the block's `snow_hold`; `PlantChar` = 1..=255 on a plant's **root cell**.
+- **Invariant:** a change of a cell's block id clears every state at that cell, in vox-core
+  `World::set` (so server edits, fire's own edits and client-predicted edits agree, with no message).
+  `World::drop_chunks` and `predict::View::chunk` drop or replace the chunk's states.
+- **Wire (protocol 13, with the snow field):** `ToClient::Chunk` resets that chunk's states;
+  `ToClient::ChunkState { key, data }` immediately follows every `Chunk` that has states, at all three
+  chunk-sending sites (join, `broadcast_chunk`, `stream_step`); `ToClient::State(Vec<StateChange
+  { cell, kind, value }>)` updates once per sim tick, per player, filtered like edits
+  (`Interest::wants_edit` / `holds`); watchers and portal echoes get the same. Caps on decode: data
+  <= 64 KiB, count <= the cap, unknown kind skipped, value 0 rejected in a blob. Fire's own block
+  changes (leaves to air, planks to char) are ordinary `Applied` edits with a seq and a **reserved
+  player id** no real player has (clients do not treat them as their own confirmations), logged
+  as "fire". The `Keyframe` also gains `snow: Vec<u8>` per column (below). Old protocols are
+  refused by the version check, so the server, the site's wasm and the desktop clients ship
+  together for 0.2.
+- **Persistence:** `chunk_state(x, y, z, data BLOB)` beside `chunks` in `flush` (parameterised SQL,
+  `IF NOT EXISTS`, an empty blob deletes the row). A snapshot restore clears it (table and memory)
+  in the same transaction; states are re-derived by fire and weather.
+- Far tiles carry no state in 0.2 (distant char and snow are a follow-up bead).
+
+## 3. The scheduler (`bins/vox-server/src/sim.rs`)
+
+- A sim tick every 500 ms (`sim_tick: u64`). The wall clock only decides *when* `step(tick)` runs;
+  every rule uses `tick` and `roll(seed, tick, cell, salt) -> u8` (a splitmix of the world-name
+  hash, tick, cell and salt, top byte). No wall clock, no RNG, no float in a rule.
+- **Env** is quantised integers per chunk per tick, from `Weather::air` at the chunk centre:
+  temperature in tenths of a degree, humidity percent, wind in dm/s (x, z), rain in tenths of mm/h,
+  `snowing`. A world with no air (orbit, `weather: none`) gets a constant dry Env, so fire
+  burns out there without spreading. Tests inject Env sequences.
+- **Fire**: all `Burning` cells are stepped every tick (at most `fire_cap`, default 256, so at most
+  ~2.5k neighbour checks), **double-buffered**: changes are computed from the start-of-tick state in
+  cell order and then applied, so there is no directional bias and the cost is bounded without a
+  cursor. On load only `Burning` cells are woken. `--fire off|on` (default on), `--fire-cap N`.
+- **Exposure** (can rain or snow reach this cell): a lazily cached per-(x, z) highest solid y from
+  held chunks, invalidated by edits in that column; unloaded above counts as exposed.
+
+## 4. Rules
+
+Block data `"burn": { "ticks": N, "spread": 0..255, "leaves": "char" | "air" }` and
+`"snow_hold": 0..16`. Flammable: `leaves`, `log`, `planks`, plant roots (species data); not `fire`
+(a hearth), `snow`, `ash`, stone, metal.
+
+- **Ignition:** an explicit act only: placing a `fire` block against a flammable face (the existing
+  edit path; needs build rights at that cell, so `Why::Claimed` applies), or `ignite(cell)` for a
+  future tool or lightning. The `fire` block itself never spreads or expires.
+- **Spread** each tick, for each burning cell: 6 neighbours plus the 4 above-diagonals; a flammable,
+  unburning neighbour ignites when `roll < min(255, spread * f(temp) * g(wind) / h(humidity))`,
+  at most 2 ignitions per burning cell per tick; `f` is 0.5 at -10 C rising to 1.5 at 35 C, `g` is
+  1.5 downwind, 1.0 sideways, 0.6 upwind, `h` is `1 + humidity/50`. A water block next to the
+  neighbour sets its spread to 0. **Fire never spreads into a plot its igniter cannot build in**
+  (the ignition records its account; the plot check is the edit check's).
+- **Rain** puts a fire out only when the cell is exposed and `Env.rain >= 5`: a roll below 80 each
+  tick removes the state and adds `Char`.
+- **End:** at the end tick `leaves: "air"` removes the block (an ordinary edit), logs and planks
+  keep the block and gain `Char = 255`, a grown plant's root gets `PlantChar` and the client
+  draws it burnt and stops colliding with its trunk. A block placed into a burning cell clears it
+  (the invariant).
+- **Ground snow (field):** per column, in the weather keyframe: `+` when `Env.snowing` and
+  temperature <= 0.5 C and the column is exposed, `-` when warm, in 1/16 block steps to 16.
+  Drawn by `block.wesl` on exposed top faces (a mesher-computed sky-exposed bit) scaled by the
+  block's `snow_hold` (glass 0).
+- **Snow on leaves (state):** a leaf block or plant root with `snow_hold` gains `Snow` from the same
+  rule, and loses it when warm or when wind gusts >= 60 dm/s with a roll below 40; the snow that
+  falls adds to the ground column's field below. The client adds a small particle puff when a
+  `Snow` state disappears while visible.
+- **Icicles (client):** under an exposed roof edge (a solid cell with an exposed top, air below and
+  solid or air beside) when the column's snow is above 4/16 and the keyframe temperature is within
+  -6..2 C, a cell hash gives each edge cell a length 0..=8 quarter-metre steps; none above 4 C.
+
+## 5. Drawing (`vox-world`)
+
+- **Mood bits** in the packed vertex `face` u32 (bits 28-31 are free): 2 bits char (0, then thirds of
+  1..=255), 1 bit sky-exposed top, 1 spare. `block_vertex.wesl` passes them in `color.g/b/a`
+  (today it writes `color = (shade, shade, shade, 1)` and `block.wesl` multiplies by
+  `in.color`: change that to `vec4(in.color.rrr, 1)`). `mesh_cells` takes a `mood(cell) -> u8`
+  closure beside `get`, and mood joins the merge key. `block.wesl` darkens and soots by char (and
+  kills glow), whitens exposed tops by the column snow field times the block's `snow_hold`, with a
+  noisy edge. Unpacked materials (glass, water) ignore mood.
+- **Flames:** a per-chunk **fire overlay** entity (flame quads for `Burning` cells), rebuilt from
+  state without remeshing the opaque mesh; `Burning` cells also enter `w.lights` as `LightKind::Fire`.
+  The opaque mesh remeshes only when `Char` is first set (about once per cell). State messages
+  coalesce into the existing `dirty` set and budget.
+- **Icicles:** a small mesh per chunk (`ChunkIcicles`) built with the chunk's remesh from the
+  derivation above; none for chunks without eligible edges.
+- Screenshots of a burning tree, burnt ground, snowy leaves, snow on the ground and icicles on the
+  real GPU are part of the acceptance and are judged by looking at them.
+
+## 6. Order of work, determinism, cuts
+
+1. **Spike A, plant identity:** the server lists a chunk's grown plants (root cell, species,
+   flammability) and a test shows it matches the client's `plants.rs` exactly (paints, regrow,
+   atlas included). Burning trees, `PlantChar` and trunk collision depend on it.
+2. **Spike B, mood bits:** vertex to `color.gba` to `block.wesl`, shown on a real-GPU screenshot.
+3. Collision (trunks, crown/cover slow, escape rule), then the state table, invariant, wire 13 and
+   persistence, then fire, then the snow field, then drawing, then push-apart last.
+4. The `vox-cti` follow-ups run first (they touch `blocks.rs` and `mesh_cells`, which the mood
+   bits also touch): sequence them before spike B.
+- **Determinism:** the same seed and the same injected Env sequence give identical `ChunkStates`
+  and block bytes after 600 ticks (a test compares encodings); a restart continues identically.
+- **Cut or deferred from 0.2:** the `Wet` kind, char decay and regrowth, state in far tiles, the
+  swept-box helper beyond its tests, damage to players.
