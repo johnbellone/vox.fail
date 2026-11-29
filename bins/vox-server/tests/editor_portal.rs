@@ -331,7 +331,9 @@ async fn directory(st: Arc<Stand>) -> String {
             post({
                 let st = st.clone();
                 move |Json(body): Json<Value>| {
-                    st.calls.lock().unwrap().push(("portal/remove".into(), body));
+                    st.calls.lock().unwrap().push(("portal/remove".into(), body.clone()));
+                    // the row goes from the directory's list with the portal, as it does there
+                    st.rules.lock().unwrap()["portals"].as_array_mut().unwrap().retain(|r| r["key"] != body["key"]);
                     async { Json(json!({ "removed": true })) }
                 }
             }),
@@ -612,6 +614,41 @@ async fn editor_portal_remove_of_a_keyed_portal_waits_for_the_directory() {
     let gone = next_entities(&mut a.ws).await;
     assert_eq!(gone, vec![EntityChange { seq: gone[0].seq, entity: c.entity, component: None }]);
     assert_eq!(st.calls_to("portal/remove"), vec![json!({ "key": 42, "world": "test", "account": 8 })]);
+}
+
+/// Undo of a placed Basic portal (a Remove of its keyed portal), then redo (a Create of the same
+/// component, key and all). A new portal must carry no key (`vox-core::edit::check_put`), so the
+/// redo is refused before any charge is asked: net Authority is one charge, and the removal
+/// refunds nothing (`remove_portal` in the directory).
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_portal_redo_after_undo_is_charged_once_net() {
+    let st = Arc::new(Stand::default());
+    st.set_rules(vec![plot(&[8])], vec![]);
+    *st.on_make.lock().unwrap() = true;
+    let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
+    let mut a = join(&url, "Cy", 8).await;
+    send(&mut a.ws, &pose([2.5, 0.0, 2.5])).await;
+
+    // place: charged once, placed with the directory's key
+    send(&mut a.ws, &ToServer::Put { id: 1, entity: None, expect: None, component: portal("door", [3.5, 0.0, 2.5], Dest::World { world: "yard".into() }, None) }).await;
+    let made = next_entities(&mut a.ws).await;
+    let placed = portal_of(&made[0]).clone();
+    assert_eq!(placed.key, Some(100));
+
+    // undo: the keyed portal is removed through the directory
+    send(&mut a.ws, &ToServer::Remove { id: 2, entity: made[0].entity, expect: Some(made[0].seq) }).await;
+    let gone = next_entities(&mut a.ws).await;
+    assert_eq!(gone, vec![EntityChange { seq: gone[0].seq, entity: made[0].entity, component: None }]);
+    assert_eq!(st.calls_to("portal/remove"), vec![json!({ "key": 100, "world": "test", "account": 8 })]);
+
+    // redo: a Create of the same component, as the editor sends it (its key kept)
+    send(&mut a.ws, &ToServer::Put { id: 3, entity: None, expect: None, component: Component::Portal(placed) }).await;
+    assert_eq!(next_refusal(&mut a.ws).await, (3, EntityWhy::NotYours));
+    assert!(quiet_for(&mut a.ws, Duration::from_millis(300)).await.is_empty(), "nothing was placed");
+
+    let charges = st.calls_to("portal").len();
+    let refunds = st.calls_to("portal/refund").len();
+    assert_eq!(charges - refunds, 1, "one net charge for one portal: {charges} charges, {refunds} refunds");
 }
 
 #[tokio::test(flavor = "multi_thread")]
