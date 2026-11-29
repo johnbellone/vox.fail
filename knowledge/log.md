@@ -1,4 +1,10 @@
 ## 2026-11-29
+* **Relate** [2026-11-29T04:01:13Z]: Linked `project/game-mode-ideas.md` to `status/player-capacity-estimate.md` (The per-world player limit that bounds any mode gathering a crowd.).
+* **Relate** [2026-11-29T04:01:13Z]: Linked `status/project-audit-2026-11-28.md` to `project/game-mode-ideas.md` (Ten game modes that build on what only this project has, following the audit's gameplay findings.).
+* **Relate** [2026-11-29T04:01:13Z]: Linked `status/project-audit-2026-11-28.md` to `status/player-capacity-estimate.md` (How many players a world holds as built, and why pose relay is the limit.).
+* **Update** [2026-11-29T04:01:09Z]: Updated concept `status/project-audit-2026-11-28.md`. — GitHub issues #50 to #58 opened for the user-facing bugs; five more beads.
+* **Creation** [2026-11-29T03:59:24Z]: Documented concept `project/game-mode-ideas.md` (Game Modes Only This Project Could Do (Ideas, 2026-11-28)); set stale_after 2027-02-27. — Ideas from the audit follow-up; proposals only, nothing decided or built.
+* **Creation** [2026-11-29T03:59:24Z]: Documented concept `status/player-capacity-estimate.md` (Player Capacity: An Estimate from the Code (2026-11-28)); set stale_after 2027-01-28. — Capacity estimate from reading the pose relay and the hosting design; arithmetic, not measurement.
 * **Update** [2026-11-29T03:55:38Z]: Updated concept `status/project-audit-2026-11-28.md`. — Recorded the beads filed from the audit (epic vox-6iq, 61 beads).
 * **Relate** [2026-11-29T03:43:58Z]: Linked `status/project-audit-2026-11-28.md` to `architecture/controls-and-hud-design.md` (Health and inventory are designed there but not built; the audit ranks prop use and visits ahead of them.).
 * **Relate** [2026-11-29T03:43:58Z]: Linked `status/project-audit-2026-11-28.md` to `architecture/world-editor-design.md` (The editor as designed and built, which the audit's editor bugs and recommendations are measured against.).

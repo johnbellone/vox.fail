@@ -3,7 +3,7 @@ type: Analysis
 title: "Project Audit (2026-11-28): Engineering Practice, Gameplay, Graphics and the Editor"
 description: "A code-read audit of the v0.2 branch: no Rust gate on pull requests, a creative builder with no game layer yet, flat lighting and far-texture shimmer, and an editor with sound server checks but real bugs and no block operations; with ranked recommendations."
 tags: [status, audit, analysis, engineering, ci, gameplay, rendering, editor, recommendations]
-generated: { by: agent/mcp, at: "2026-11-29T03:55:38Z" }
+generated: { by: agent/mcp, at: "2026-11-29T04:01:13Z" }
 status: draft
 stale_after: 2027-01-28
 ---
@@ -13,7 +13,7 @@ stale_after: 2027-01-28
 Branch `v0.2` at `5651e13`, with uncommitted far-field and block-state work in the tree. Method: four read-only reviews (graphics, editor, gameplay, engineering practice) reading code and design documents, plus one `cargo clippy --workspace --all-targets` run. Nothing was built for timing, played or profiled, so costs are read from code unless a number is quoted from the repository's own measurements. Items marked **(checked)** were re-read by the lead; the rest rest on one reviewer's reading and its `path:line`. Line numbers will drift.
 
 ## The work (beads)
-Filed 2026-11-28 as epic `vox-6iq` (61 beads, label `audit-2026-11-28`): `vox-6iq.1` engineering practice (15), `vox-6iq.2` gameplay (10), `vox-6iq.3` graphics (15), `vox-6iq.4` editor (16). Start with the P1s: the pull-request gate (`vox-6iq.1.1` to `.1.3`), the authority farm (`vox-6iq.2.1`), and the editor's portal-limit, undo and charge bugs (`vox-6iq.4.1` to `.4.4`). Beads titled "Design:" end in a design document and child beads, not code. The user-facing bugs still need GitHub issues; none were opened when the beads were filed.
+Filed 2026-11-28 as epic `vox-6iq` (61 beads, label `audit-2026-11-28`): `vox-6iq.1` engineering practice (15), `vox-6iq.2` gameplay (10), `vox-6iq.3` graphics (15), `vox-6iq.4` editor (16). Start with the P1s: the pull-request gate (`vox-6iq.1.1` to `.1.3`), the authority farm (`vox-6iq.2.1`), and the editor's portal-limit, undo and charge bugs (`vox-6iq.4.1` to `.4.4`). Beads titled "Design:" end in a design document and child beads, not code. The user-facing bugs have GitHub issues #50 to #58 (the authority farm #50; editor portal limits #51, undo wedge #52, redo charge #53, retry charge #54, Build undo #55, presence #56, stale forms #57; water swell #58), each on its bead as `gh-<n>`. Added afterwards: pose interest and a bot load test (`vox-6iq.1.16` to `.1.18`, see `status/player-capacity-estimate`) and two game-mode designs (`vox-6iq.2.11`, `.2.12`, see `project/game-mode-ideas`); 66 beads in all.
 
 ## Verdict in four lines
 - **Engineering:** the code is careful (panic-free server paths, capped decoders, parameterised SQL); the process around it is not: no pull request runs the Rust tests, and a tag deploys to production untested.
@@ -111,3 +111,5 @@ Related: `status/render-hot-path`, `status/roadmap`, `status/risks-and-open-issu
 - [Render Hot Path: Measured Meshing Costs and Follow-ups (2026-11-27)](render-hot-path.md): The measured meshing and water costs the graphics findings build on.
 - [Design (proposed): The World Editor on the Web](../architecture/world-editor-design.md): The editor as designed and built, which the audit's editor bugs and recommendations are measured against.
 - [Design (phases 1-4 built): Block-Game Controls, HUD and Menus](../architecture/controls-and-hud-design.md): Health and inventory are designed there but not built; the audit ranks prop use and visits ahead of them.
+- [Player Capacity: An Estimate from the Code (2026-11-28)](player-capacity-estimate.md): How many players a world holds as built, and why pose relay is the limit.
+- [Game Modes Only This Project Could Do (Ideas, 2026-11-28)](../project/game-mode-ideas.md): Ten game modes that build on what only this project has, following the audit's gameplay findings.
