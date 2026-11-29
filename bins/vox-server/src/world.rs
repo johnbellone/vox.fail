@@ -407,7 +407,7 @@ impl WorldState {
                     }
                 }
                 Event::Editor { conn, account, editor } => self.editor_answer(conn, account, editor),
-                Event::Portal { conn, account, call, status, body } => self.portal_answer(conn, account, call, status, body),
+                Event::Portal { conn, account, id, call, status, body } => self.portal_answer(conn, account, id, call, status, body),
                 Event::Shutdown => break,
             }
         }
@@ -1729,13 +1729,12 @@ impl WorldState {
     /// and asks it. Without a directory, or when the question can't be queued, the edit is
     /// refused as unavailable.
     ///
-    /// A `Make` carries an idempotency key built from the world, the account and the edit's id
-    /// (not the connection). The directory keeps the answer to a key for a day and gives it again
-    /// for a repeat, so a retry of the same edit is charged once, on whatever connection it comes.
-    /// So the id must name one purchase: a new purchase under an old id is answered with the old
-    /// portal. The editor keeps its ids unique across reconnects and page reloads (`editor`). A
-    /// client that retries with a new edit id makes a new request, which the directory may charge
-    /// again.
+    /// A `Make` carries an idempotency key built from the world, the account, the edit's id and
+    /// its body (not the connection). The directory keeps the answer to a key for a day and gives
+    /// it again for a repeat, so a retry of the same edit is charged once, on whatever connection
+    /// it comes. The editor keeps its ids unique across reconnects and page reloads (`editor`). A
+    /// client that retries with a new edit id, or the same id for another place, makes a new
+    /// request, which the directory may charge again.
     fn hold_for_directory(&mut self, conn: u64, pending: Pending, account: u64, call: PortalCall, mut body: serde_json::Value) {
         let Some(tx) = self.players.get(&conn).map(|p| p.tx.clone()) else { return };
         let id = pending.id;
@@ -1743,11 +1742,13 @@ impl WorldState {
             return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
         }
         if call == PortalCall::Make {
-            // one request id per edit: a repeat of the same request is answered, not charged again
-            body["idem"] = serde_json::json!(idem_key(&self.cfg.name, account, id));
+            // one request id per purchase: a repeat of the same request is answered, not charged
+            // again, and a different request under the same edit id is a new one
+            let key = idem_key(&self.cfg.name, account, id, &body);
+            body["idem"] = serde_json::json!(key);
         }
         let asked = self.portals.as_ref().is_some_and(|asks| {
-            asks.try_send(PortalAsk { conn: Some(conn), account, call, body }).is_ok()
+            asks.try_send(PortalAsk { conn: Some(conn), account, id, call, body }).is_ok()
         });
         if !asked {
             return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
@@ -1768,7 +1769,7 @@ impl WorldState {
 
     fn ask_refund(&self, account: u64, key: i64) -> bool {
         self.portals.as_ref().is_some_and(|asks| {
-            asks.try_send(PortalAsk { conn: None, account, call: PortalCall::Refund, body: serde_json::json!({ "key": key }) }).is_ok()
+            asks.try_send(PortalAsk { conn: None, account, id: 0, call: PortalCall::Refund, body: serde_json::json!({ "key": key }) }).is_ok()
         })
     }
 
@@ -1788,11 +1789,18 @@ impl WorldState {
     /// refused call) refuse the edit. A new portal the directory made is judged again as it
     /// stands now, and placed with its key (or refunded, when the rules no longer allow it). A
     /// moved keyed portal is then given its destination, if that changed, or is made here.
-    fn portal_answer(&mut self, conn: u64, account: u64, call: PortalCall, status: Option<u16>, body: serde_json::Value) {
+    fn portal_answer(&mut self, conn: u64, account: u64, id: u32, call: PortalCall, status: Option<u16>, body: serde_json::Value) {
         let Some(p) = self.players.get_mut(&conn) else {
-            // they left while the directory answered: a portal it made is given back, not placed
+            // they left while the directory answered: a portal it made is given back, unless the
+            // charge is in use. A portal already placed under its key is kept (the retry that
+            // reached the directory first placed it), and so is one whose edit still waits for its
+            // own answer on another connection of the account: that answer places it, or refunds it
             if let (PortalCall::Make, Some(200), Some(key)) = (call, status, body["key"].as_i64()) {
-                self.refund_portal(account, key);
+                let placed = self.entities.map.values().any(|(_, c)| matches!(c, Component::Portal(p) if p.key == Some(key)));
+                let waiting = self.players.values().any(|p| p.account == Some(account) && p.pending.as_ref().is_some_and(|q| q.id == id));
+                if !placed && !waiting {
+                    self.refund_portal(account, key);
+                }
             }
             return;
         };
@@ -2132,14 +2140,20 @@ impl WorldState {
         self.kept_away.remove(&account).unwrap_or_default()
     }
 
-    /// Keeps an account's builds after it left. The accounts are bounded (`KEPT_ACCOUNTS`) and so
-    /// are the cells they hold together (`KEPT_CELLS_AWAY`); the account that left longest ago
-    /// goes first. The newest account is never the one dropped.
+    /// Keeps an account's builds after it left. Two connections of one account can leave one after
+    /// the other, so the builds are merged with those already kept (as a player's own list is, by
+    /// `put_kept`: at most `KEPT_BUILDS`, the oldest dropped), not replaced. The accounts are
+    /// bounded (`KEPT_ACCOUNTS`) and so are the cells they hold together (`KEPT_CELLS_AWAY`); the
+    /// account that left longest ago goes first. The newest account is never the one dropped.
     fn keep_away(&mut self, account: u64, list: VecDeque<KeptBuild>) {
         if list.is_empty() {
             return;
         }
-        self.kept_away.insert(account, list);
+        let mut all = self.take_away(account);
+        for k in list {
+            Self::put_kept(&mut all, k);
+        }
+        self.kept_away.insert(account, all);
         self.kept_away_order.push_back(account);
         while self.kept_away_order.len() > 1 && (self.kept_away_order.len() > KEPT_ACCOUNTS || self.kept_away_cells() > KEPT_CELLS_AWAY) {
             let Some(old) = self.kept_away_order.pop_front() else { break };
@@ -2161,9 +2175,12 @@ impl WorldState {
         for p in self.players.values_mut() {
             Self::forget_cells(&mut p.kept, cells);
         }
-        for list in self.kept_away.values_mut() {
+        // an account left with no build to undo is forgotten, so it does not hold a place in the order
+        self.kept_away.retain(|_, list| {
             Self::forget_cells(list, cells);
-        }
+            !list.is_empty()
+        });
+        self.kept_away_order.retain(|a| self.kept_away.contains_key(a));
         for job in self.builds.iter_mut() {
             let Some(u) = job.undo.as_mut() else { continue };
             let mut blocks = VecDeque::with_capacity(job.blocks.len());
@@ -2362,7 +2379,7 @@ impl WorldState {
         let applied: Vec<Applied> = made
             .iter()
             .filter(|(_, cell, _)| !bulk.contains(&ChunkKey::of(*cell)))
-            // Id 0 is never a client's edit number (the client counts from 1), so a builder's
+            // Id 0 is never a client's edit number (the client's `fresh_id` never returns 0), so a builder's
             // predicted edits, which the client drops by matching id, are not dropped by a build.
             .map(|&(seq, cell, block)| Applied { seq, player: job.player, id: 0, cell, block })
             .collect();
@@ -2828,24 +2845,30 @@ fn axis_name(a: Axis) -> &'static str {
 }
 
 /// What a refused directory call says to the player: not enough Authority (the directory's 402)
-/// is `CantAfford`, a portal not theirs or gone (403, 404) is `NotYours`, anything else
-/// `Unavailable`.
+/// is `CantAfford`, a portal not theirs or gone (403, 404) is `NotYours`, a request whose portal
+/// was refunded (409, for a repeat of a `Make`) is `Changed`: the directory will not make it again,
+/// so the player must not retry it. Anything else is `Unavailable`.
 fn portal_refusal(call: PortalCall, status: u16) -> EntityWhy {
     match status {
         402 if call == PortalCall::Make => EntityWhy::CantAfford,
+        409 if call == PortalCall::Make => EntityWhy::Changed,
         403 | 404 => EntityWhy::NotYours,
         _ => EntityWhy::Unavailable,
     }
 }
 
 /// The directory's request id for a portal this world asks it to make: 32 hex characters
-/// from the world's name, the account and the edit id. Hashed because the directory accepts at
-/// most 64 characters of `[A-Za-z0-9._:-]` and a world's name can be long or hold other
-/// characters; two 64-bit FNV-1a hashes with different offsets make a collision between two
-/// requests practically impossible (and the directory also checks the world and account of a
-/// repeat). The connection is not in it: a retry after a reconnect must be the same request.
-fn idem_key(world: &str, account: u64, id: u32) -> String {
-    let text = format!("{world}\u{0}{account}\u{0}{id}");
+/// from the world's name, the account, the edit id and the request's body (the canonical JSON of
+/// the `Make`, whose object keys serde_json sorts). Hashed because the directory accepts at most
+/// 64 characters of `[A-Za-z0-9._:-]` and a world's name can be long or hold other characters;
+/// two 64-bit FNV-1a hashes with different offsets make a collision between two requests
+/// practically impossible (and the directory also checks the world and account of a repeat).
+/// The body is in it because the directory answers a repeat with the first portal, whatever the
+/// repeat asks: the same id with another place is another purchase, so it needs its own id. The
+/// connection is not in it: a retry after a reconnect resends the same body, so it is the same
+/// request.
+fn idem_key(world: &str, account: u64, id: u32, body: &serde_json::Value) -> String {
+    let text = format!("{world}\u{0}{account}\u{0}{id}\u{0}{body}");
     let fnv = |offset: u64| text.bytes().fold(offset, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
     format!("{:016x}{:016x}", fnv(0xcbf2_9ce4_8422_2325), fnv(0x6c62_272e_07bb_0142))
 }
@@ -2853,20 +2876,106 @@ fn idem_key(world: &str, account: u64, id: u32) -> String {
 #[cfg(test)]
 mod idem_tests {
     use super::idem_key;
+    use serde_json::json;
 
-    #[test]
-    fn idem_key_is_stable_for_one_purchase() {
-        // the same world, account and id give the same request id, whichever connection sends it
-        assert_eq!(idem_key("yard", 8, 3), idem_key("yard", 8, 3));
-        assert_eq!(idem_key("yard", 8, 3).len(), 32);
+    /// A `Make` body (as `make_body` builds it) with its place set to `x`.
+    fn body(x: f64) -> serde_json::Value {
+        json!({ "at": [x, 0.0, 2.5], "axis": "x", "size": [1.0, 2.0], "yaw": 0, "to": "yard" })
     }
 
     #[test]
-    fn idem_key_differs_by_id_account_and_world() {
-        let base = idem_key("yard", 8, 3);
-        assert_ne!(base, idem_key("yard", 8, 4));
-        assert_ne!(base, idem_key("yard", 9, 3));
-        assert_ne!(base, idem_key("void", 8, 3));
+    fn idem_key_is_stable_for_one_purchase() {
+        // the same world, account, id and body give the same request id, whichever connection sends it
+        assert_eq!(idem_key("yard", 8, 3, &body(1.5)), idem_key("yard", 8, 3, &body(1.5)));
+        let key = idem_key("yard", 8, 3, &body(1.5));
+        assert_eq!(key.len(), 32);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn idem_key_is_the_same_whatever_order_the_body_was_built_in() {
+        // serde_json keeps object keys sorted (no preserve_order), so the body's text is canonical
+        let a = json!({ "at": 1, "yaw": 2 });
+        let b = json!({ "yaw": 2, "at": 1 });
+        assert_eq!(idem_key("yard", 8, 3, &a), idem_key("yard", 8, 3, &b));
+    }
+
+    #[test]
+    fn idem_key_differs_by_id_account_world_and_body() {
+        let base = idem_key("yard", 8, 3, &body(1.5));
+        assert_ne!(base, idem_key("yard", 8, 4, &body(1.5)));
+        assert_ne!(base, idem_key("yard", 9, 3, &body(1.5)));
+        assert_ne!(base, idem_key("void", 8, 3, &body(1.5)));
+        // the same edit id with another place is another request, not the first portal again
+        assert_ne!(base, idem_key("yard", 8, 3, &body(2.5)));
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    //! The builds kept for accounts that left: merged when a second connection of the account
+    //! leaves, capped per player, and forgotten once no build of theirs is left to undo. Only the
+    //! lists are checked here, without a socket.
+
+    use super::*;
+
+    fn open(name: &str) -> WorldState {
+        let dir = std::env::temp_dir().join(format!("vox-kept-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        let mut c = Config::new(p.to_str().unwrap(), vec!["grass".into()]);
+        c.name = "unit".into();
+        WorldState::open(c).unwrap()
+    }
+
+    /// A finished build that changed one cell at each `x` of `xs` (on the floor, at z 0).
+    fn build(n: u32, xs: std::ops::Range<i32>) -> KeptBuild {
+        KeptBuild { build: n, changed: xs.map(|x| ([x, 0, 0], 0u16, 1u16)).collect() }
+    }
+
+    /// The build numbers kept for an account, oldest first.
+    fn ids(w: &WorldState, account: u64) -> Vec<u32> {
+        w.kept_away.get(&account).map(|l| l.iter().map(|k| k.build).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn kept_away_a_second_connection_of_an_account_adds_to_its_builds() {
+        let mut w = open("merge");
+        w.keep_away(5, VecDeque::from([build(1, 0..2)]));
+        w.keep_away(5, VecDeque::from([build(2, 10..12)]));
+        assert_eq!(ids(&w, 5), vec![1, 2], "the first connection's build is not replaced");
+        assert_eq!(w.kept_away_order.iter().filter(|&&a| a == 5).count(), 1, "the account is listed once");
+    }
+
+    #[test]
+    fn kept_away_a_merge_keeps_the_per_player_cap() {
+        let mut w = open("cap");
+        w.keep_away(5, (1..=5).map(|n| build(n, 0..1)).collect());
+        w.keep_away(5, (6..=10).map(|n| build(n, 0..1)).collect());
+        // at most KEPT_BUILDS of them, the oldest dropped first
+        assert_eq!(ids(&w, 5), (3..=10).collect::<Vec<_>>());
+        assert_eq!(ids(&w, 5).len(), KEPT_BUILDS);
+    }
+
+    #[test]
+    fn kept_away_an_empty_list_keeps_what_is_kept() {
+        let mut w = open("empty-merge");
+        w.keep_away(5, VecDeque::from([build(1, 0..2)]));
+        w.keep_away(5, VecDeque::new());
+        assert_eq!(ids(&w, 5), vec![1]);
+    }
+
+    #[test]
+    fn kept_away_an_account_with_no_build_left_to_undo_is_forgotten() {
+        let mut w = open("emptied");
+        w.keep_away(5, VecDeque::from([build(1, 0..2)]));
+        w.keep_away(6, VecDeque::from([build(2, 10..12)]));
+        // another build relies on account 5's two cells: its only build has nothing left to undo
+        w.rely_on(&HashSet::from([[0, 0, 0], [1, 0, 0]]));
+        assert!(!w.kept_away.contains_key(&5), "the emptied list is removed");
+        assert_eq!(w.kept_away_order.iter().copied().collect::<Vec<_>>(), vec![6], "and leaves the order");
+        assert_eq!(ids(&w, 6), vec![2], "the other account keeps its build");
     }
 }
 

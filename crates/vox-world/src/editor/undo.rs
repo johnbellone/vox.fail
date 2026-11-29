@@ -105,19 +105,22 @@ pub enum Refusal {
 }
 
 /// Whether an undo or redo refused for `why` may succeed if it is tried again. TooFast,
-/// Unavailable and CantAfford clear with time, a retry or money. Changed does not: the step's
-/// seq is stale, so the same change is refused again. The others name a state that stays as it
-/// is (not the author's, in the way, a value not allowed, nothing to see there), so a step left
-/// on top would never clear.
+/// Unavailable and CantAfford clear with time, a retry or money. TooFar clears when the author
+/// walks closer, and Blocked when the way is cleared: both are things the author does next, so
+/// the step stays on top. Changed does not: the step's seq is stale, so the same change is
+/// refused again. The others name a state that stays as it is (not the author's, a value not
+/// allowed, nothing to see there), so a step left on top would never clear.
 pub fn may_pass_later(why: EntityWhy) -> bool {
     match why {
-        EntityWhy::TooFast | EntityWhy::Unavailable | EntityWhy::CantAfford => true,
+        EntityWhy::TooFast
+        | EntityWhy::Unavailable
+        | EntityWhy::CantAfford
+        | EntityWhy::TooFar
+        | EntityWhy::Blocked => true,
         EntityWhy::NotYours
         | EntityWhy::Outside
-        | EntityWhy::TooFar
         | EntityWhy::TooMany
         | EntityWhy::TooBig
-        | EntityWhy::Blocked
         | EntityWhy::BadDest
         | EntityWhy::NoSuchProp
         | EntityWhy::Changed
@@ -388,7 +391,7 @@ mod tests {
 
     #[test]
     fn editor_undo_a_transient_refusal_keeps_the_step_on_top() {
-        for why in [EntityWhy::TooFast, EntityWhy::Unavailable, EntityWhy::CantAfford] {
+        for why in [EntityWhy::TooFast, EntityWhy::Unavailable, EntityWhy::CantAfford, EntityWhy::TooFar, EntityWhy::Blocked] {
             let mut h = History::default();
             h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
             h.done(1, EntityId(4), 5);
@@ -449,10 +452,10 @@ mod tests {
         let table: [(EntityWhy, bool); 14] = [
             (EntityWhy::NotYours, false),
             (EntityWhy::Outside, false),
-            (EntityWhy::TooFar, false),
+            (EntityWhy::TooFar, true),
             (EntityWhy::TooMany, false),
             (EntityWhy::TooBig, false),
-            (EntityWhy::Blocked, false),
+            (EntityWhy::Blocked, true),
             (EntityWhy::BadDest, false),
             (EntityWhy::NoSuchProp, false),
             (EntityWhy::CantAfford, true),
@@ -474,7 +477,7 @@ mod tests {
         h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
         h.done(1, EntityId(4), 5);
         assert!(h.take(2, true).is_some());
-        assert_eq!(h.refused(2, EntityWhy::Blocked), Refusal::Dropped { undo: true });
+        assert_eq!(h.refused(2, EntityWhy::NotYours), Refusal::Dropped { undo: true });
         assert_eq!(h.refused(9, EntityWhy::Blocked), Refusal::NoStep);
         h.sent_own(3, Some(at(1.0)), Some(at(2.0)));
         h.done(3, EntityId(4), 6);

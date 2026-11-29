@@ -28,6 +28,7 @@ pub mod undo;
 use std::collections::{BTreeMap, VecDeque};
 
 use bevy::prelude::*;
+use crate::client::HAND_REQUESTS;
 use vox_core::entity::{Component, EntityId, EntityWhy};
 use vox_core::wire::ToServer;
 
@@ -84,11 +85,13 @@ pub struct EditorState {
     pub selected: Option<u32>,
     /// an entity the camera should fly to; taken by the edit camera
     pub fly_to: Option<u32>,
-    /// the id of the next Put or Remove sent. It starts at a random session base (see
-    /// [`session_base`]) and only counts up, across reconnects: the directory keys a portal
-    /// request by it, so a number is never given to a second purchase. 0 is never used (it
-    /// stands for "no command")
+    /// the id of the next Put or Remove sent. It starts at the session base (see
+    /// [`session_base`]) and counts up, across reconnects: the directory keys a portal request by
+    /// it, so a number is not given to a second purchase in a session. Past the top it wraps back
+    /// to the base (see `fresh_id`). 0 is never used (it stands for "no command")
     pub next_id: u32,
+    /// the first number of the session, where the count wraps back to (see [`session_base`])
+    base: u32,
     /// the author's own changes as undo steps, and the undo or redo on its way
     history: undo::History,
     /// the selected node's preview (see [`node`])
@@ -141,9 +144,19 @@ impl EditorState {
         self.snapshot_due = true;
     }
 
+    /// A state whose numbers start at `base` and wrap back to it.
+    pub(crate) fn with_base(base: u32) -> Self {
+        Self { next_id: base, base, ..Default::default() }
+    }
+
+    /// The next number for an edit. The numbers from the base up to `HAND_REQUESTS - 1` are the
+    /// editor's: a refusal at or above `HAND_REQUESTS` is a prop in hand, which the client gives
+    /// to its own refusal path (`hand_refused`) and not to the editor. So the count never reaches
+    /// it: past the top it wraps back to the base, and it never gives 0.
     fn fresh_id(&mut self) -> u32 {
-        let id = self.next_id.max(1);
-        self.next_id = id.wrapping_add(1);
+        let base = self.base.clamp(1, HAND_REQUESTS - 1);
+        let id = if (base..HAND_REQUESTS).contains(&self.next_id) { self.next_id } else { base };
+        self.next_id = if id + 1 < HAND_REQUESTS { id + 1 } else { base };
         id
     }
 
@@ -215,7 +228,7 @@ impl Plugin for EditorPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EditorInbox>()
             .init_resource::<EditorOutbox>()
-            .insert_resource(EditorState { next_id: session_base(), ..Default::default() })
+            .insert_resource(EditorState::with_base(session_base()))
             .init_resource::<camera::EditFly>()
             .init_resource::<gizmo::GizmoDrag>()
             .add_systems(Update, (apply_commands, send_changes, send_presence).chain().in_set(EditorSystems).after(receive))
@@ -229,15 +242,18 @@ impl Plugin for EditorPlugin {
     }
 }
 
-/// The first edit number of a page's session: a random 32-bit number rather than 1, so a page
-/// reloaded after a purchase does not number its edits as the last page did. The directory keys a
-/// portal request by the world, the account and this number, and answers a repeat with the first
-/// answer, so a new purchase under a used number would be given that old portal. Without random
-/// numbers the session starts at 1, as before.
+/// The first edit number of a page's session: a random number rather than 1, so a page reloaded
+/// after a purchase does not number its edits as the last page did. The directory keys a portal
+/// request by the world, the account and this number, and answers a repeat with the first answer,
+/// so a new purchase under a used number would be given that old portal. It is in
+/// `1..HAND_REQUESTS - 2^24`: the numbers above the base have room to count up from it before the
+/// count wraps back (see `fresh_id`), and the top of the range is the props in hand's. Without
+/// random numbers the session starts at 1, as before.
 fn session_base() -> u32 {
     let mut b = [0u8; 4];
     match getrandom::fill(&mut b) {
-        Ok(()) => u32::from_le_bytes(b).max(1),
+        // the remainder is 0 to room - 1, so with the one added the base is 1 to room
+        Ok(()) => (u32::from_le_bytes(b) % (HAND_REQUESTS - (1 << 24) - 1)) + 1,
         Err(e) => {
             crate::note!("edit numbers start at 1: no random numbers ({e})");
             1
@@ -685,6 +701,51 @@ mod tests {
         st.reset();
         assert_eq!(st.fresh_id(), 40);
         assert_eq!(st.fresh_id(), 41);
+    }
+
+    #[test]
+    fn editor_numbers_stay_below_the_hand_requests() {
+        // a refusal at or above HAND_REQUESTS goes to the prop in hand and is swallowed here, so
+        // the editor's numbers must never reach it, however far the count has got
+        let top = crate::client::HAND_REQUESTS;
+        let mut st = EditorState { next_id: top - 2, ..Default::default() };
+        assert_eq!(st.fresh_id(), top - 2);
+        assert_eq!(st.fresh_id(), top - 1);
+        let wrapped = st.fresh_id();
+        assert!(wrapped >= 1 && wrapped < top, "the count wrapped to {wrapped}");
+    }
+
+    #[test]
+    fn editor_numbers_wrap_back_to_the_session_base() {
+        let top = crate::client::HAND_REQUESTS;
+        let mut st = EditorState::with_base(5);
+        st.next_id = top - 1;
+        assert_eq!(st.fresh_id(), top - 1);
+        assert_eq!(st.fresh_id(), 5, "past the top the count goes back to the base, never to 0");
+        assert_eq!(st.fresh_id(), 6);
+    }
+
+    #[test]
+    fn editor_refusals_near_the_top_reach_the_editor() {
+        // a session from a high base: every number used is the editor's (below HAND_REQUESTS, so
+        // the client does not hand its refusal to a prop in hand), and each refusal reaches `refused`
+        let top = crate::client::HAND_REQUESTS;
+        let mut st = EditorState::with_base(top - 3);
+        for page in 0..5u32 {
+            let Slot::Fresh(id) = st.slot(Some(page)) else { panic!("a new edit is fresh") };
+            assert!(id >= top - 3 && id < top, "edit number {id} is outside the editor's range");
+            assert!(matches!(st.refused(id, EntityWhy::Unavailable), Event::Refused { r#ref: Some(_), .. }));
+        }
+    }
+
+    #[test]
+    fn editor_session_base_is_a_number_the_count_can_climb_from() {
+        // the base leaves room below HAND_REQUESTS (see session_base), and is never 0
+        let top = crate::client::HAND_REQUESTS;
+        for _ in 0..2000 {
+            let base = session_base();
+            assert!(base >= 1 && base < top - (1 << 24), "base {base} is out of range");
+        }
     }
 
     #[test]

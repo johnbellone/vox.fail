@@ -263,7 +263,7 @@ enum Event {
     /// which refuses the edit)
     Editor { conn: u64, account: u64, editor: Option<bool> },
     /// the directory's answer to a player's portal call (`status` None: no answer in time)
-    Portal { conn: u64, account: u64, call: PortalCall, status: Option<u16>, body: serde_json::Value },
+    Portal { conn: u64, account: u64, id: u32, call: PortalCall, status: Option<u16>, body: serde_json::Value },
     Shutdown,
 }
 
@@ -362,10 +362,12 @@ pub(crate) enum PortalCall {
 }
 
 /// A call for the directory's portal endpoints. `conn` is the player waiting for the answer
-/// (None: nobody waits, as for a refund).
+/// (None: nobody waits, as for a refund). `id` is the edit the call is for (its number, echoed in
+/// the answer so a late answer can tell whether the same edit is still waiting); 0 for a refund.
 pub(crate) struct PortalAsk {
     pub conn: Option<u64>,
     pub account: u64,
+    pub id: u32,
     pub call: PortalCall,
     /// the call's fields (the world and the account are added when it is sent)
     pub body: serde_json::Value,
@@ -841,7 +843,7 @@ async fn portal_office(tx: mpsc::Sender<Event>, mut asks: mpsc::Receiver<PortalA
             }
             match ask.conn {
                 Some(conn) => {
-                    let _ = tx.send(Event::Portal { conn, account: ask.account, call: ask.call, status, body: reply }).await;
+                    let _ = tx.send(Event::Portal { conn, account: ask.account, id: ask.id, call: ask.call, status, body: reply }).await;
                 }
                 None => {
                     if ask.call == PortalCall::Refund && !changed {
