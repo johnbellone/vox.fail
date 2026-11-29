@@ -1,4 +1,4 @@
-# Chunks, streaming and draw distance at quarter-metre blocks (proposed)
+# Chunks, streaming and draw distance at quarter-metre blocks
 
 Status: partly built. Built 2026-11-28: paletted chunks, streaming by view (protocol 12), the far-field
 octree (`vox_core::octree`), far tiles on the server (`bins/vox-server/src/far.rs`), the client's far

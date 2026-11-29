@@ -1,6 +1,7 @@
 # Design: the world format
 
-Status: **phase 1 built** · 2026-11-26 · decisions recorded (see *Decisions*). `crates/vox-format`
+Status: **phases 1 and 2 built** (phase 2: world entities, `vox-core::entity`,
+`bins/vox-server/src/entities.rs`, zone format 2) · 2026-11-26 · decisions recorded (see *Decisions*). `crates/vox-format`
 has zone and region blobs (blocks), the blob store and snapshots with a week's retention; the world server
 snapshots every five minutes and on closing, and restores (`--restore`, `--restore-at`). Oxen
 is the snapshot store when asked for (`--oxen`; see *Oxen*), a commit per snapshot with history
