@@ -22,6 +22,8 @@ const HOLD_MOST: Duration = Duration::from_secs(90);
 const HOLD_NEAR: f32 = vox_core::in_blocks(3.0);
 use vox_core::wire::{EntityChange, View};
 use crate::interest::{self, Interest};
+use crate::far::{self, FarInterest};
+use vox_core::octree::TileKey;
 
 /// How far from a doorway's plane (blocks) a player may be and still go through it: their last
 /// checked pose can be a step or two behind the client's.
@@ -152,6 +154,8 @@ impl WorldState {
             players: HashMap::new(),
             watchers: HashMap::new(),
             watcher_interest: HashMap::new(),
+            watcher_far: HashMap::new(),
+            far: far::FarField::default(),
             encoded: std::cell::RefCell::new(HashMap::new()),
             streamed_at: Instant::now(),
             dirty,
@@ -596,10 +600,14 @@ impl WorldState {
         // a watcher sees round the spawn (it can't send another view to move it)
         let centre = ChunkKey::of(from.map(|v| v.floor() as i32));
         let mut interest = view.map(|v| Interest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
+        let far = view.map(|v| FarInterest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
         if self.send_world(&tx, u32::MAX, "", false, from, interest.as_mut()) {
             self.watchers.insert(conn, tx);
             if let Some(i) = interest {
                 self.watcher_interest.insert(conn, i);
+            }
+            if let Some(f) = far {
+                self.watcher_far.insert(conn, f);
             }
         }
     }
@@ -622,6 +630,7 @@ impl WorldState {
         let from = arrive.unwrap_or(self.spawn);
         let centre = ChunkKey::of(from.map(|v| v.floor() as i32));
         let mut interest = view.map(|v| Interest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
+        let far = view.map(|v| FarInterest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
         let ok = self.send_world(&tx, id, &name, true, from, interest.as_mut());
         if !ok {
             return;
@@ -641,7 +650,7 @@ impl WorldState {
         }
         let voice = Bucket::new(MAX_VOICE_PER_SECOND, VOICE_BURST);
         let edits = Bucket::new(EDIT_RATE, EDIT_RATE);
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, placed: 0, edits, pending: None, kept: VecDeque::new(), doors: HashMap::new(), interest });
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, placed: 0, edits, pending: None, kept: VecDeque::new(), doors: HashMap::new(), interest, far });
     }
 
     /// Send `conn` on to `url`, arriving at `arrive` moving as `motion` (both in the arriving
@@ -894,6 +903,7 @@ impl WorldState {
     pub(super) fn leave(&mut self, conn: u64) {
         self.watchers.remove(&conn);
         self.watcher_interest.remove(&conn);
+        self.watcher_far.remove(&conn);
         if let Some(p) = self.players.remove(&conn) {
             eprintln!("{} left ({} here)", p.name, self.players.len());
             self.broadcast(&ToClient::Left { player: p.id }, None);
@@ -986,16 +996,22 @@ impl WorldState {
         }
     }
 
-    /// Chunks queued for those who stream by view, paced to each one's budget. Run every tick;
-    /// edits and poses never wait behind these.
+    /// Chunks queued for those who stream by view, paced to each one's budget, then the far tiles
+    /// (see [`WorldState::stream_far`]). Run every tick; edits and poses never wait behind these.
     fn stream_step(&mut self) {
         let dt = self.streamed_at.elapsed().as_secs_f64();
         self.streamed_at = Instant::now();
+        let now = self.started.elapsed().as_secs_f64();
         let waiting = self.players.values().any(|p| p.interest.as_ref().is_some_and(|i| i.has_pending()))
             || self.watcher_interest.values().any(|i| i.has_pending());
-        if !waiting {
-            return;
+        if waiting {
+            self.stream_chunks(dt);
         }
+        self.stream_far(dt, now);
+    }
+
+    /// The chunks part of [`WorldState::stream_step`].
+    fn stream_chunks(&mut self, dt: f64) {
         // a chunk's size as last encoded, or a guess for one not encoded yet
         let sizes: HashMap<ChunkKey, usize> = self.encoded.borrow().iter().map(|(k, (_, d))| (*k, d.len())).collect();
         let size = |k: ChunkKey| sizes.get(&k).copied().unwrap_or(2048);
@@ -1028,6 +1044,58 @@ impl WorldState {
         for conn in gone {
             self.leave(conn);
         }
+    }
+
+    /// Far tiles for those who stream by view (docs/design/far-field-octree.md). Every held tile
+    /// anyone wants is touched first, so eviction leaves it alone. Then at most one tile not yet
+    /// held is built, the nearest to its player's view centre (a build over [`far::SLOW_BUILD`]
+    /// skips the next tick). Then each one's paced share goes out. A connection that can't keep up
+    /// is left, as with chunks.
+    fn stream_far(&mut self, dt: f64, now: f64) {
+        if self.players.values().all(|p| p.far.is_none()) && self.watcher_far.is_empty() {
+            return;
+        }
+        let tick = self.far.next_tick();
+        let chunk_y = chunk_y(self.cfg.bounds);
+        for f in self.players.values().filter_map(|p| p.far.as_ref()).chain(self.watcher_far.values()) {
+            f.touch_held(&mut self.far, tick);
+        }
+        if self.far.may_build() {
+            let pick = {
+                let interests: Vec<&FarInterest> =
+                    self.players.values().filter_map(|p| p.far.as_ref()).chain(self.watcher_far.values()).collect();
+                // the tie-break starts at a different player each tick
+                far::pick_build(&interests, &self.far, tick as usize)
+            };
+            if let Some(key) = pick {
+                let started = Instant::now();
+                self.far.ensure(key, |k| self.world.chunk(k), chunk_y.clone(), &self.cfg.far_classes, tick);
+                self.far.note_build(started.elapsed());
+            }
+        }
+        let mut gone = Vec::new();
+        for (conn, p) in self.players.iter_mut() {
+            let Some(f) = p.far.as_mut() else { continue };
+            let tiles = f.take_paced(dt, now, &mut self.far);
+            if !Self::send_tiles(&p.tx, tiles) {
+                gone.push(*conn);
+            }
+        }
+        for (conn, f) in self.watcher_far.iter_mut() {
+            let Some(tx) = self.watchers.get(conn) else { continue };
+            let tiles = f.take_paced(dt, now, &mut self.far);
+            if !Self::send_tiles(tx, tiles) {
+                gone.push(*conn);
+            }
+        }
+        for conn in gone {
+            self.leave(conn);
+        }
+    }
+
+    /// One take of far tiles, in order. False if the connection couldn't keep up.
+    fn send_tiles(tx: &mpsc::Sender<Message>, tiles: Vec<(TileKey, u8, Vec<u8>)>) -> bool {
+        tiles.into_iter().all(|(key, depth, bytes)| Self::send_to(tx, &ToClient::FarTile { key, depth, bytes }))
     }
 
     pub(super) fn send_weather(&mut self) {
@@ -1591,6 +1659,9 @@ impl WorldState {
     /// (`Invalid`, or `TooBig` over the cap), and every cell must be inside the world and outside
     /// other people's plots.
     fn expand_node(&self, node: EntityId, account: Option<u64>) -> Result<Vec<([i32; 3], u16)>, EntityWhy> {
+        if let Some((_, Component::BiomePaint(b))) = self.entities.map.get(&node) {
+            return self.expand_regrow(b, account);
+        }
         let Some((_, Component::Node(n))) = self.entities.map.get(&node) else { return Err(EntityWhy::Changed) };
         let Some((palette, ids)) = &self.build_palette else { return Err(EntityWhy::Unavailable) };
         let graph = vox_graph::entity::from_entity(node.0, n).map_err(|_| EntityWhy::Invalid)?;
@@ -1610,6 +1681,24 @@ impl WorldState {
             blocks.push((at, block));
         }
         Ok(blocks)
+    }
+
+    /// A painted biome's regrow, as a build's blocks (`terrain::regrow`): its natural ground's
+    /// top blocks made the biome's own, an atlas tile picking them as its generation would.
+    /// Refused as `Invalid` for a biome the table doesn't know, `TooBig` over
+    /// `MAX_REGROW_COLUMNS`, `Unavailable` when the palette has none of its top blocks; columns in
+    /// other people's plots are left as they are, as a plot's builders own its ground.
+    fn expand_regrow(&self, b: &vox_core::entity::BiomePaint, account: Option<u64>) -> Result<Vec<([i32; 3], u16)>, EntityWhy> {
+        let biome = vox_core::biome::table().id(&b.biome).ok_or(EntityWhy::Invalid)?;
+        let (seed, offset) = match &self.cfg.tile {
+            Some(t) => (t.seed, [t.at[0].saturating_mul(vox_core::terrain::TILE), t.at[1].saturating_mul(vox_core::terrain::TILE)]),
+            None => (0, [0, 0]),
+        };
+        let cells = vox_core::terrain::regrow(&self.world, b, biome, &self.cfg.palette, seed, offset).map_err(|why| match why {
+            vox_core::terrain::RegrowWhy::TooBig => EntityWhy::TooBig,
+            vox_core::terrain::RegrowWhy::NoBlocks => EntityWhy::Unavailable,
+        })?;
+        Ok(cells.into_iter().filter(|&(at, _)| !self.plots.iter().any(|pl| pl.holds(at) && !account.is_some_and(|a| pl.builders.contains(&a)))).collect())
     }
 
     /// Applies the next batch of the first queued build, once a tick: up to `BUILD_PER_TICK`
@@ -1661,6 +1750,8 @@ impl WorldState {
             self.log.push((self.seq, now_unix(), job.name.clone(), job.account, cell, old, block));
             let key = ChunkKey::of(cell);
             self.dirty.insert(key);
+            let now_secs = self.started.elapsed().as_secs_f64();
+            self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
             self.snap_changed.insert(vox_format::zone_of(key));
             *per_chunk.entry(key).or_default() += 1;
             made.push((self.seq, cell, block));
@@ -1798,6 +1889,16 @@ impl WorldState {
                     None => return Err(EntityWhy::Changed),
                     Some((_, Component::Node(n))) if within_reach(at, n.at) => {}
                     Some((_, Component::Node(_))) => return Err(EntityWhy::TooFar),
+                    // building a painted biome regrows the natural ground under it
+                    // (`terrain::regrow`); its middle is measured at the editor's height, as
+                    // placing it was (`edit::paint_cell`)
+                    Some((_, Component::BiomePaint(b))) => {
+                        let m = b.middle();
+                        let y = at.map_or(0, |a| a[1].floor() as i32);
+                        if !within_reach(at, [m[0].floor() as i32, y, m[1].floor() as i32]) {
+                            return Err(EntityWhy::TooFar);
+                        }
+                    }
                     Some(_) => return Err(EntityWhy::Invalid),
                 }
                 if self.last_build.is_some_and(|t| t.elapsed() < BUILD_EVERY) {
@@ -1858,6 +1959,13 @@ impl WorldState {
                         true
                     }
                 };
+                // the far tiles follow the same view
+                match p.far.as_mut() {
+                    Some(f) => {
+                        f.set_view(v, limits, bounds);
+                    }
+                    None => p.far = Some(FarInterest::new(v, limits, bounds)),
+                }
                 // the same view again: nothing new to queue
                 if changed && let Some(i) = p.interest.as_mut() {
                     i.queue(self.world.chunk_keys());
@@ -2035,6 +2143,8 @@ impl WorldState {
                         let a = Applied { seq: self.seq, player: p.id, id, cell, block };
                         self.log.push((self.seq, now_unix(), p.name.clone(), p.account, cell, old, block));
                         self.dirty.insert(ChunkKey::of(cell));
+                        let now_secs = self.started.elapsed().as_secs_f64();
+                        self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
                         self.snap_changed.insert(vox_format::zone_of(ChunkKey::of(cell)));
                         if old != 0 {
                             broke = Some((p.name.clone(), p.account, cell));
@@ -2186,6 +2296,12 @@ struct VoiceWho {
     id: u32,
     at: [f32; 3],
     account: Option<u64>,
+}
+
+/// The chunk heights a world's bounds cover (lo inclusive, hi exclusive, in blocks).
+fn chunk_y(bounds: Bounds) -> std::ops::RangeInclusive<i32> {
+    let c = vox_core::world::CHUNK;
+    bounds.lo[1].div_euclid(c)..=(bounds.hi[1] - 1).div_euclid(c)
 }
 
 /// The ground a settings' `floor` gives, scaled by the block size (as it always was).

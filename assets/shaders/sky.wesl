@@ -15,7 +15,9 @@
 
 import bevy_pbr::render::{
     forward_io::VertexOutput,
+    mesh_functions,
     mesh_view_bindings::{view, globals},
+    view_transformations::position_world_to_clip,
 };
 
 struct Sky {
@@ -266,6 +268,19 @@ fn moon(dir: vec3<f32>, m: vec4<f32>, col: vec4<f32>, seed: f32) -> vec4<f32> {
     let surface = col.rgb * albedo * limb * (0.03 + 1.5 * lit);
     let edge = smoothstep(r * 1.02, r * 0.98, ang);
     return vec4(add * (1.0 - edge) + surface * edge, edge);
+}
+
+// The dome sits at infinity: its clip depth is 0 (the far plane of Bevy's reverse-Z, as the
+// skybox does it), so it never hides the far terrain that is drawn beyond its 450 m radius
+// (the mesh rings and the ray-march) and every nearer thing wins over it.
+@vertex
+fn vertex(@builtin(instance_index) instance_index: u32, @location(0) position: vec3<f32>) -> VertexOutput {
+    var out: VertexOutput;
+    let world_from_local = mesh_functions::get_world_from_local(instance_index);
+    out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(position, 1.0));
+    out.position = position_world_to_clip(out.world_position.xyz);
+    out.position.z = 0.0;
+    return out;
 }
 
 @fragment

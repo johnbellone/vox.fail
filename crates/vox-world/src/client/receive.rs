@@ -26,16 +26,32 @@ pub fn receive(
     mut editing: Option<ResMut<crate::editor::EditorState>>,
     mut commands: Commands,
     detail: Option<Res<crate::detail::Detail>>,
+    mut far_note_at: Local<f64>,
 ) {
     // how far this device sees (its profile can change: the page picks one for a phone)
-    let radius = super::stream_radius(crate::detail::Detail::of(detail.as_deref()).view_m);
+    let d = crate::detail::Detail::of(detail.as_deref());
+    let radius = super::stream_radius(d.view_m);
     if w.stream_radius != radius {
         w.stream_radius = radius;
         w.forget_view();
     }
+    // the far field: coarser rings and a quarter of the budget (the rest is for chunks); nothing
+    // when it is off, and then what was kept goes too (vox-cti.13)
+    let (rings, kbps) = if d.far { (d.lod_rings, d.far_kbps * 4) } else { (0, 0) };
+    if w.far_rings != rings || w.far_budget_kbps != kbps {
+        w.far_rings = rings;
+        w.far_budget_kbps = kbps;
+        w.forget_view();
+    }
+    if !d.far {
+        w.far.clear();
+    }
     if !w.active() {
         return;
     }
+    // the far store keeps what is nearest the player when it runs out of room
+    let here = vox_core::octree::tile_of(w.body.pos.map(|v| v.floor() as i32));
+    w.far.set_centre(here);
     let Some(local) = blocks.palette.as_ref() else { return };
     if w.link.is_none() && w.status.is_empty() {
         w.connect();
@@ -55,6 +71,8 @@ pub fn receive(
                 if s == "Connected" {
                     w.granted_radius = None;
                     w.forget_view();
+                    // a new connection may be another world: its far tiles are not these
+                    w.far.clear();
                     if let Some(v) = w.stream() {
                         w.send(&ToServer::View(v));
                     }
@@ -123,6 +141,8 @@ pub fn receive(
                         w.portals = crate::portals::parse(&set);
                         // how far this world sends round you: drop chunks where it forgets them
                         w.grant(&set);
+                        // the last world's far tiles hold its palette's ids, not this one's
+                        w.far.clear();
                         w.edges = set["atlas"]["edges"]
                             .as_array()
                             .map(|a| a.iter().filter_map(|e| e.as_str()).take(4).map(String::from).collect())
@@ -262,9 +282,22 @@ pub fn receive(
                     // the far side drawn ahead of time comes with vox-81l.3; until then it is
                     // heard and left
                     ToClient::Prepare { .. } => {}
-                    // the far field's rings are drawn from these once they exist (vox-cti.13);
-                    // until then they are heard and left
-                    ToClient::FarTile { .. } => {}
+                    // the far field (vox-cti.13): kept for the coarser rings, which the renderer
+                    // draws from the store. Off, they are heard and left.
+                    ToClient::FarTile { key, depth, bytes } => {
+                        let d = crate::detail::Detail::of(detail.as_deref());
+                        if d.far {
+                            let kinds = w.names.len() as u16;
+                            let cap = d.far_mb as usize * 1024 * 1024;
+                            if let Err(e) = w.far.ingest(key, depth, &bytes, kinds, cap) {
+                                // one bad tile is the server's doing; say so now and then, not per tile
+                                if now - *far_note_at >= 5.0 {
+                                    *far_note_at = now;
+                                    crate::note!("[world] far tile {key:?} refused: {e}");
+                                }
+                            }
+                        }
+                    }
                     // world entities (protocol 9); the portals are drawn from them in portals.rs
                     ToClient::Entities(changes) => {
                         entities.apply(&changes);

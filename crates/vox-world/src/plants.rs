@@ -40,6 +40,9 @@ const FAR_M: f32 = 40.0;
 const BUILD_PER_FRAME: usize = 2;
 /// Root checks per frame, at most (each scans a column of loaded blocks).
 const ROOTS_PER_FRAME: usize = 120;
+/// Shown plants whose ground is looked at again per frame, in turn: a plant whose block is dug
+/// out, built over or regrown to another biome's ground goes, so none is left floating.
+const RECHECKS_PER_FRAME: usize = 40;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Lod {
@@ -183,8 +186,10 @@ pub struct Plants {
     glow: Option<Handle<StandardMaterial>>,
     /// (species, variant, lod) -> its meshes (solid, glowing), built once
     meshes: HashMap<(u8, u64, Lod), Meshes>,
-    /// cell -> the plant shown there: its entity, its lod
-    shown: HashMap<[i32; 2], (Entity, Lod)>,
+    /// cell -> the plant shown there: its entity, its lod, the column and height it roots at
+    shown: HashMap<[i32; 2], (Entity, Lod, [i32; 3])>,
+    /// shown cells still to be looked at again this round ([`RECHECKS_PER_FRAME`])
+    recheck: Vec<[i32; 2]>,
     /// cells looked at and found empty (no plant, or nothing to root on), and when
     empty: HashMap<[i32; 2], f32>,
     /// the camera's cell when the wanted set was last worked out
@@ -231,7 +236,7 @@ pub fn update(
     // a new world: clear everything (the meshes are per species, so they stay)
     let here = (w.active() && w.ready).then(|| w.world.clone());
     if plants.world != here || plants.biomes.as_ref() != Some(&w.biomes) {
-        for (_, (e, _)) in plants.shown.drain() {
+        for (_, (e, _, _)) in plants.shown.drain() {
             commands.entity(e).try_despawn();
         }
         plants.empty.clear();
@@ -277,7 +282,7 @@ pub fn update(
         cells.sort_by_key(|c| (c[0] - centre[0]).pow(2) + (c[1] - centre[1]).pow(2));
         // drop plants out of range
         let keep: HashSet<[i32; 2]> = cells.iter().copied().collect();
-        plants.shown.retain(|c, (e, _)| {
+        plants.shown.retain(|c, (e, _, _)| {
             let k = keep.contains(c);
             if !k {
                 commands.entity(*e).try_despawn();
@@ -288,6 +293,20 @@ pub fn update(
         plants.todo = cells;
     }
     let now = time.elapsed_secs();
+    // the ground under plants already shown: blocks change (an edit, a build, a regrow)
+    if plants.recheck.is_empty() {
+        plants.recheck = plants.shown.keys().copied().collect();
+    }
+    for _ in 0..RECHECKS_PER_FRAME {
+        let Some(c) = plants.recheck.pop() else { break };
+        let Some(&(e, _, [x, y, z])) = plants.shown.get(&c) else { continue };
+        if root(&w, &src, x, z).map(|(h, _)| h) != Some(y) {
+            commands.entity(e).try_despawn();
+            plants.shown.remove(&c);
+            // looked at again soon: its ground may have been made good for another plant
+            plants.empty.insert(c, now);
+        }
+    }
     let mut built = 0;
     let mut looked = 0;
     let todo = std::mem::take(&mut plants.todo);
@@ -297,7 +316,7 @@ pub fn update(
         }
         let d = ((c[0] - centre[0]).pow(2) + (c[1] - centre[1]).pow(2)) as f32 * cell_m * cell_m;
         let lod = if d.sqrt() < NEAR_M { Lod::Near } else { Lod::Far };
-        if plants.shown.get(c).is_some_and(|(_, l)| *l == lod) {
+        if plants.shown.get(c).is_some_and(|(_, l, _)| *l == lod) {
             continue;
         }
         // an empty cell is looked at again now and then (its chunk may have arrived since)
@@ -368,7 +387,7 @@ pub fn update(
                 }
             })
             .id();
-        if let Some((old, _)) = plants.shown.insert(*c, (e, lod)) {
+        if let Some((old, _, _)) = plants.shown.insert(*c, (e, lod, [x, y, z])) {
             commands.entity(old).try_despawn();
         }
     }

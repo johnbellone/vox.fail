@@ -1,0 +1,11 @@
+label: islands/march
+frames: 500
+frame_ms: median 24.399 p95 86.766 max 90.075
+gpu_main_opaque_ms: median 2.951 p95 3.065 max 3.568
+gpu_far_march_ms: median 5.760 p95 8.920 max 36.864
+gpu_main_transparent_ms: median 0.020 p95 0.023 max 0.035
+far_ms: median 0.002 p95 0.004 max 0.038
+frames over 16.7 ms: 500
+frames over 33.3 ms: 51
+far build_ms max: 7.431
+rss_kb max: 432196

@@ -1,0 +1,11 @@
+label: sea_walk/off
+frames: 500
+frame_ms: median 17.983 p95 28.054 max 1117.273
+gpu_main_opaque_ms: median 2.681 p95 3.858 max 4.749
+gpu_far_march_ms: median n/a p95 n/a max n/a
+gpu_main_transparent_ms: median 1.574 p95 2.540 max 2.784
+far_ms: median 0.002 p95 0.004 max 0.016
+frames over 16.7 ms: 306
+frames over 33.3 ms: 10
+far build_ms max: 0.000
+rss_kb max: 850952

@@ -3,7 +3,7 @@ type: Component
 title: "vox-world: Drawing a World (Blocks, Sky, Portals, Players)"
 description: "The Bevy crate that shows a Vox world on screen and talks to a world server; shared by the streaming app and the player client, native and WebAssembly."
 tags: [component, vox-world, bevy, rendering, wasm]
-generated: { by: agent/mcp, at: "2026-11-28T05:14:59Z" }
+generated: { by: agent/cli, at: "2026-11-28T19:31:25Z" }
 status: stable
 code_refs: [crates/vox-world/src/, assets/shaders/]
 ---
@@ -66,3 +66,7 @@ Added by `EditorPlugin`; browser client only. The page hears `Done` and `Refused
 - [Design (phases 1-4 built): Block-Game Controls, HUD and Menus](controls-and-hud-design.md): its input, HUD and menus
 - [Decision: The World Editor](../decisions/world-editor.md): the editor it hosts
 - [Chunks, streaming and draw distance](chunk-streaming-design.md): what comes next for its chunks
+
+
+## Far field on screen
+`client/far.rs` (`FarStore`: ingest `FarTile`, memory cap), `client/rings.rs` and `client/far_rings.rs` (mesh rings; `hide_far_chunks`), `far_tree.rs` (main-world 64-tree + colour table), `far_march.rs` with `assets/shaders/far_march.wgsl` (a Core3d pass between the opaque and transparent passes, writes `frag_depth`; off by default), `detail.rs` (profile tunables, `--far-*`). The sky dome's vertex shader puts it at depth 0.

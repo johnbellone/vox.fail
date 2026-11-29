@@ -188,7 +188,7 @@ impl Plugin for WorldGlue {
         .add_plugins(vox_world::input::InputPlugin)
         .add_systems(
             Update,
-            (world_in, world::receive, world::attach, world::controls, world_out, world::remesh, world::hud)
+            (world_in, world::receive, world::attach, world::controls, world_out, world::remesh, world::far_rings, world::hide_far_chunks, world::hud)
                 .chain()
                 .before(update_camera),
         )

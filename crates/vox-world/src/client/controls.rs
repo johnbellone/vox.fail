@@ -3,6 +3,12 @@
 use super::*;
 use vox_core::body::{Occupancy, with_props};
 
+/// Vertical speed after one step of gravity, in blocks a second, never falling faster than
+/// `vox_core::moves::TERMINAL_FALL` (the server refuses falls faster than MAX_FALL).
+fn fall_step(vy: f32, gravity: f32, dt: f32, size: f32) -> f32 {
+    (vy - GRAVITY * gravity / size * dt).max(-vox_core::moves::TERMINAL_FALL / size)
+}
+
 /// Walking, flying, looking, choosing and building.
 ///
 /// Diablo camera (the default): WASD or the left stick walk relative to the screen, a left
@@ -317,7 +323,7 @@ pub fn controls(
                 w.vy = (2.0 * GRAVITY * JUMP_HEIGHT).sqrt() / size;
             }
             // a jump leaves the ground as fast anywhere, so where gravity is light it goes higher
-            w.vy -= GRAVITY * rules.gravity / size * dt;
+            w.vy = fall_step(w.vy, rules.gravity, dt, size);
             vel.y = w.vy;
         }
         let step = if w.grounded && !w.fly { vox_core::body::STEP_UP } else { 0.0 };
@@ -522,5 +528,28 @@ mod tests {
         assert_eq!(placed_block(Some(Tool::Blocks), None, lookup, 1), 1);
         assert_eq!(placed_block(Some(Tool::Blocks), Some("nope"), lookup, 1), 1);
         assert_eq!(placed_block(None, Some("glass"), lookup, 1), 1);
+    }
+
+    #[test]
+    fn falling_stops_at_terminal_speed() {
+        let size = vox_core::BLOCK_M;
+        let mut vy = 0.0;
+        // 20 s of free fall in 50 ms steps: the speed levels off at the terminal fall
+        for _ in 0..400 {
+            vy = fall_step(vy, 1.0, 0.05, size);
+        }
+        let terminal = -vox_core::moves::TERMINAL_FALL / size;
+        assert!((vy - terminal).abs() < 1e-3, "vy {vy} vs {terminal}");
+    }
+
+    #[test]
+    fn a_short_fall_is_not_capped() {
+        let size = vox_core::BLOCK_M;
+        let mut vy = 0.0;
+        // 0.5 s of free fall: well under the terminal speed, so gravity alone sets it
+        for _ in 0..10 {
+            vy = fall_step(vy, 1.0, 0.05, size);
+        }
+        assert!((vy - (-22.0 * 0.5 / size)).abs() < 1e-3, "vy {vy}");
     }
 }

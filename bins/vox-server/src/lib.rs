@@ -22,6 +22,7 @@ mod connection;
 pub mod doors;
 mod entities;
 pub mod flags;
+mod far;
 mod interest;
 mod neighbours;
 mod props;
@@ -153,6 +154,9 @@ pub struct Config {
     pub view_radius_m: f32,
     /// coarser rings beyond, at most
     pub view_rings: u8,
+    /// which block ids let light through (glass, liquid, flame), for the far tiles' octrees; read
+    /// from `data/blocks.json` in the same order as `palette`. The default says none do.
+    pub far_classes: vox_core::octree::Classes,
     /// where this world's host answers, for dialling its neighbours (`ws://127.0.0.1:7790`): a
     /// lone server's own `--listen`, a host's. None: no links to neighbours. Links also need
     /// `world_secret`, which both ends prove they know.
@@ -194,6 +198,7 @@ impl Config {
             ways: None,
             view_radius_m: 128.0,
             view_rings: 3,
+            far_classes: vox_core::octree::Classes::all_solid(),
             link_base: None,
             link_hosted: false,
         }
@@ -559,6 +564,8 @@ struct Player {
     doors: HashMap<String, vox_core::travel::DoorState>,
     /// what they are sent, when they stream by view; None: everything
     interest: Option<interest::Interest>,
+    /// the far tiles they are sent, with the same view as `interest` (none without a view)
+    far: Option<far::FarInterest>,
 }
 
 /// A player held at a waking doorway's sill until the world it leads to is up (ADR 0004
@@ -592,6 +599,10 @@ struct WorldState {
     watchers: HashMap<u64, mpsc::Sender<Message>>,
     /// what each watcher that streams by view is sent (others get everything)
     watcher_interest: HashMap<u64, interest::Interest>,
+    /// the far tiles each watcher with a view is sent (same view as `watcher_interest`)
+    watcher_far: HashMap<u64, far::FarInterest>,
+    /// the far field: the octrees of the tiles somebody wants, kept up to date by edits
+    far: far::FarField,
     /// chunks' encoded bytes with the version they were encoded at, so many players joining
     /// costs copies, not encoding (a chunk that changed is encoded again)
     encoded: std::cell::RefCell<HashMap<ChunkKey, (u32, Vec<u8>)>>,

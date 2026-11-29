@@ -1,0 +1,11 @@
+label: sea/off
+frames: 500
+frame_ms: median 30.549 p95 32.418 max 34.017
+gpu_main_opaque_ms: median 3.660 p95 3.853 max 5.057
+gpu_far_march_ms: median n/a p95 n/a max n/a
+gpu_main_transparent_ms: median 2.366 p95 2.488 max 3.427
+far_ms: median 0.002 p95 0.004 max 0.010
+frames over 16.7 ms: 500
+frames over 33.3 ms: 5
+far build_ms max: 0.000
+rss_kb max: 836764

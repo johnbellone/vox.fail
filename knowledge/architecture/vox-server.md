@@ -3,7 +3,7 @@ type: Component
 title: "vox-server: One Persistent World"
 description: "A single-world game server: WebSocket in, one thread owns the blocks and the edit order, SQLite for persistence, optional directory reporting."
 tags: [component, vox-server, axum, sqlite, websocket]
-generated: { by: agent/mcp, at: "2026-11-28T03:24:20Z" }
+generated: { by: agent/cli, at: "2026-11-28T19:31:25Z" }
 status: stable
 code_refs: [bins/vox-server/src/, bins/vox-server/tests/]
 ---
@@ -94,3 +94,7 @@ Guests have no party, watchers neither send nor receive, and the sender never he
 Before they reach the world thread, packets must pass `VoicePacket::valid()`, a per-player bucket (60/s, burst 100) and a per-connection cap. Sends use `try_send`, and nothing is stored or logged.
 
 Tests: the `voice_audience` unit tests, `tests/world.rs`, and the real-recording `tests/voice_e2e.rs`.
+
+
+## Far tiles
+`far.rs`: `FarField` keeps tiles built lazily from chunks (one build per tick, skipped for a tick after 8 ms), updated on edits (resend after 3 s); `FarInterest` per player or watcher picks ring levels from the View (level L tile depth 10 - L), paces at a quarter of the view budget, sends `ToClient::FarTile`. Tests: `bins/vox-server/tests/far.rs`.

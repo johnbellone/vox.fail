@@ -1,0 +1,11 @@
+label: islands/rings
+frames: 500
+frame_ms: median 64.881 p95 184.136 max 219.625
+gpu_main_opaque_ms: median 2.646 p95 2.838 max 3.005
+gpu_far_march_ms: median n/a p95 n/a max n/a
+gpu_main_transparent_ms: median 0.023 p95 0.028 max 0.050
+far_ms: median 0.002 p95 0.003 max 0.007
+frames over 16.7 ms: 451
+frames over 33.3 ms: 250
+far build_ms max: 0.000
+rss_kb max: 436304

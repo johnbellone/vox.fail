@@ -99,7 +99,7 @@ server, `pkill vox-server`.
 | `apps/site` | The vox.fail pages (React, Mantine, Bun) |
 | `assets/`, `data/` | Models, props, sets, sounds, fonts; blocks, characters, wardrobe, levels |
 | `tools/assets`, `tools/dev`, `tools/test` | Asset builders; dev scripts (local play, the browser build, the README's screenshots); test drivers |
-| `deploy/` | systemd units and the Cloudflare Tunnel for vox.fail; a container image and Helm chart |
+| `deploy/` | vox.fail on Cloudflare; systemd units, a container image and a Helm chart for hosting it yourself; the desktop client on Steam (`deploy/steam`) |
 | `docs/` | `help/` (player help), `vox/` (playing and running worlds), `avatar/` (the avatar app's manual), `design/` (design documents), `screenshots/` (the pictures above) |
 
 ## Building
@@ -113,8 +113,9 @@ tools/dev/build_web.sh           # the browser client, into apps/site/public/pkg
 tools/dev/screenshots.sh         # the README's pictures, into docs/screenshots
 ```
 
-On Linux, install the audio and input headers first: `sudo apt install libasound2-dev libudev-dev`
-(Debian and Ubuntu) or `sudo pacman -S alsa-lib systemd-libs` (Arch).
+On Linux, install the audio, input and Wayland headers first:
+`sudo apt install libasound2-dev libudev-dev libwayland-dev` (Debian and Ubuntu) or
+`sudo pacman -S alsa-lib systemd-libs wayland` (Arch).
 
 ## How we track work
 

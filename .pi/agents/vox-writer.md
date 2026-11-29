@@ -2,7 +2,7 @@
 name: vox-writer
 description: Haiku writer for vox.fail. Implements ONE bead (code or prose) from a directed task, touching only the files it is given. Under 100k tokens of context.
 model: anthropic/claude-haiku-5-5
-thinking: medium
+thinking: high
 tools: read, grep, find, ls, bash, edit, write, contact_supervisor
 systemPromptMode: replace
 inheritProjectContext: true

@@ -59,10 +59,25 @@ browser ──► Worker vox-edge (vox.fail/*, apps/edge)
 
 ### Releasing
 
+**Before tagging**, bring the docs up to date in the release's pull request (or one merged just
+before the tag), by hand or by an agent:
+
+1. **`README.md`**: what the release changes. That includes the features ("What makes it
+   different"), the quick start, the folders table, and the pictures (`tools/dev/screenshots.sh`)
+   if the look changed.
+2. **`knowledge/`**, with the `okf` tool, never by hand (see `AGENTS.md`):
+   - `okf changes knowledge --since <the last tag's date>`: what has been recorded since the last
+     release;
+   - `okf update` the status concepts (`status/current-state`, `status/roadmap`) to what ships;
+   - `okf create … --type decision` for decisions made since the last release;
+   - `okf validate knowledge --strict --drift` passes with no errors and no warnings.
+3. Merge, then tag the merge commit.
+
 Push a version tag: `git tag v0.5.0 && git push origin v0.5.0`. `.github/workflows/release.yml`
 then:
 
-1. builds the image once (`deploy/docker/Dockerfile`, which includes the browser client);
+1. builds the image once (`deploy/docker/Dockerfile`, which includes the browser client, and
+   lists the release's desktop downloads on the site);
 2. takes the site, assets and data out of it for the Worker;
 3. pushes the image to Cloudflare's registry;
 4. deploys the Worker, its Durable Object and the container with `wrangler deploy`.

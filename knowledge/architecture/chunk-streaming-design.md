@@ -1,13 +1,13 @@
 ---
 type: Design
-title: "Chunks, streaming and draw distance (proposed)"
+title: "Chunks, streaming and draw distance"
 description: "Paletted chunks, levels loaded straight into chunks, streaming by view radius, per-device draw distance, a sparse voxel octree far field meshed in rings, and a desktop ray-marching prototype."
 tags: [design, proposed, chunks, streaming, lod, octree, ray-marching, performance]
-generated: { by: agent/mcp, at: "2026-11-28T03:21:10Z" }
+generated: { by: agent/cli, at: "2026-11-28T19:31:25Z" }
 status: stable
 ---
 
-# Chunks, streaming and draw distance (proposed)
+# Chunks, streaming and draw distance
 
 Design: `docs/design/chunk-streaming.md`; beads epic `vox-cti` (21 beads). It refines the streaming, memory and far-terrain parts of [world-scaling-design](world-scaling-design.md) for 0.25 m blocks.
 
@@ -55,3 +55,7 @@ Minecraft uses 1 m blocks in 16³ paletted sections, sends chunks within its vie
 # Related Concepts
 - [Quarter-metre blocks in every world, a 25 km Void](quarter-metre-blocks-decision.md): why this is needed
 - [Design (proposed): Worlds at 60 km x 60 km](world-scaling-design.md): zones, regions and the streaming this refines
+
+
+## Far field as built (2026-11-28)
+The octree, far tiles, mesh rings, 64-tree and the ray-march pass are built; the march is off by default (rings measured cheaper on an integrated GPU). See [Far Field as a Sparse Voxel Octree, Ray-Marched Through a 64-tree](../decisions/far-field-svo-and-raymarch.md) and `docs/design/far-bench-2026-11-28.md`. Open: meshing speedups (§7), the follow-ups under beads epic `vox-cti`.
