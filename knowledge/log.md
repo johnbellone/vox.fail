@@ -1,4 +1,5 @@
 ## 2026-11-29
+* **Update** [2026-11-29T03:55:38Z]: Updated concept `status/project-audit-2026-11-28.md`. — Recorded the beads filed from the audit (epic vox-6iq, 61 beads).
 * **Relate** [2026-11-29T03:43:58Z]: Linked `status/project-audit-2026-11-28.md` to `architecture/controls-and-hud-design.md` (Health and inventory are designed there but not built; the audit ranks prop use and visits ahead of them.).
 * **Relate** [2026-11-29T03:43:58Z]: Linked `status/project-audit-2026-11-28.md` to `architecture/world-editor-design.md` (The editor as designed and built, which the audit's editor bugs and recommendations are measured against.).
 * **Relate** [2026-11-29T03:43:58Z]: Linked `status/project-audit-2026-11-28.md` to `status/render-hot-path.md` (The measured meshing and water costs the graphics findings build on.).

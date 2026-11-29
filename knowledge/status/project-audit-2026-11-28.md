@@ -3,7 +3,7 @@ type: Analysis
 title: "Project Audit (2026-11-28): Engineering Practice, Gameplay, Graphics and the Editor"
 description: "A code-read audit of the v0.2 branch: no Rust gate on pull requests, a creative builder with no game layer yet, flat lighting and far-texture shimmer, and an editor with sound server checks but real bugs and no block operations; with ranked recommendations."
 tags: [status, audit, analysis, engineering, ci, gameplay, rendering, editor, recommendations]
-generated: { by: agent/mcp, at: "2026-11-29T03:43:58Z" }
+generated: { by: agent/mcp, at: "2026-11-29T03:55:38Z" }
 status: draft
 stale_after: 2027-01-28
 ---
@@ -11,6 +11,9 @@ stale_after: 2027-01-28
 # Project Audit (2026-11-28)
 
 Branch `v0.2` at `5651e13`, with uncommitted far-field and block-state work in the tree. Method: four read-only reviews (graphics, editor, gameplay, engineering practice) reading code and design documents, plus one `cargo clippy --workspace --all-targets` run. Nothing was built for timing, played or profiled, so costs are read from code unless a number is quoted from the repository's own measurements. Items marked **(checked)** were re-read by the lead; the rest rest on one reviewer's reading and its `path:line`. Line numbers will drift.
+
+## The work (beads)
+Filed 2026-11-28 as epic `vox-6iq` (61 beads, label `audit-2026-11-28`): `vox-6iq.1` engineering practice (15), `vox-6iq.2` gameplay (10), `vox-6iq.3` graphics (15), `vox-6iq.4` editor (16). Start with the P1s: the pull-request gate (`vox-6iq.1.1` to `.1.3`), the authority farm (`vox-6iq.2.1`), and the editor's portal-limit, undo and charge bugs (`vox-6iq.4.1` to `.4.4`). Beads titled "Design:" end in a design document and child beads, not code. The user-facing bugs still need GitHub issues; none were opened when the beads were filed.
 
 ## Verdict in four lines
 - **Engineering:** the code is careful (panic-free server paths, capped decoders, parameterised SQL); the process around it is not: no pull request runs the Rust tests, and a tag deploys to production untested.
@@ -68,7 +71,7 @@ Size: 99,026 lines of Rust; `vox-world` 25.5k, `block_avatar` 23.8k, `vox-server
 8. Correctness: absolute world-metre vertices with no floating origin; `remesh` sums squared chunk distance in `i32` (`client/chunks.rs:22`) where `far_rings` uses saturating `i64`.
 9. Fragile shader spots: the seam-free resample compiles only without `BINDLESS` (`block.wesl:208`); lava is detected by `emissive.r > 3.5 * g`; pool tops by the fractional part of world y; `far_march.wgsl` hand-copies Bevy's `View` struct, which a Bevy upgrade can break silently.
 
-**Recommended, in order:** (1) bake sky light and block light into the vertex (nine free bits in the face word): the largest visual gain, no GPU cost, and it gates rain and puddles indoors, L. (2) a 2D texture array with full mips in place of the atlas: ends shimmer and bleed and deletes the pad and double-sample code, M. (3) cut parallax and relief by distance and give rings a plain variant, S. (4) chunk-local vertices with a per-chunk transform: a floating origin, smaller positions, and a dithered handover through `VisibilityRange`, M to L. (5) water packed, merged coarser, no CPU copy (`vox-cti.28`), with a vertex flag for swell, M. All five work on WebGPU. Cheap extras: one shared mesh budget, a tile-rect table by block id, try `DepthPrepass` and measure, mutate `DistanceFog` instead of re-inserting it, spread the environment-cube rebuild. Bigger: off-thread meshing on native with a binary greedy mesher (`vox-cti.29`), tree impostors in the rings.
+**Recommended, in order:** (1) bake sky light and block light into the vertex (nine free bits in the face word; agree the bits with release 0.2's mood bits, `vox-q6h.12`): the largest visual gain, no GPU cost, and it gates rain and puddles indoors, L. (2) a 2D texture array with full mips in place of the atlas: ends shimmer and bleed and deletes the pad and double-sample code, M. (3) cut parallax and relief by distance and give rings a plain variant, S. (4) chunk-local vertices with a per-chunk transform: a floating origin, smaller positions, and a dithered handover through `VisibilityRange`, M to L. (5) water packed, merged coarser, no CPU copy (`vox-cti.28`), with a vertex flag for swell, M. All five work on WebGPU. Cheap extras: one shared mesh budget, a tile-rect table by block id, try `DepthPrepass` and measure, mutate `DistanceFog` instead of re-inserting it, spread the environment-cube rebuild. Bigger: off-thread meshing on native with a binary greedy mesher (`vox-cti.29`), tree impostors in the rings.
 
 ## Editor
 **Can do:** one block a click within 8 m; place portals and props by ghost and form, with move, turn and resize handles; position spawn, objective, nodes and biome paint by typed coordinates; node recipes as raw JSON; entity undo (100 steps) and Build undo (8 per connection); free-fly camera.
@@ -79,9 +82,9 @@ Size: 99,026 lines of Rust; `vox-world` 25.5k, `block_avatar` 23.8k, `vox-server
 
 **Bugs:**
 1. **Basic portal size limits disagree (checked).** The world allows 4 to 8 by 6 to 16 blocks (`crates/vox-core/src/edit.rs:348`); the directory and the page allow 8 to 16 by 12 to 32 (`bins/vox-directory/src/game.rs:602`, `apps/site/src/features/editor/state.ts:285`). Only width 8 and height 12 to 16 pass all three. The world's numbers look like half-metre-era values that missed the quarter-metre conversion (inference).
-2. **Undo wedges (checked in code).** `editor/undo.rs:214-225` pushes back any refused undo that is not `Changed`; a permanent refusal (not yours, blocked, no support) then blocks every older step.
+2. **Undo wedges (checked in code).** `editor/undo.rs:214-225` pushes back any refused undo that is not `Changed`; a permanent refusal (not yours, blocked) then blocks every older step.
 3. **Redo of a Basic portal charges again** (inference: redo is a fresh Create and removal refunds nothing).
-4. **A retry after reconnect can double-charge:** the idempotency key includes the connection.
+4. **A retry after reconnect can double-charge:** the idempotency key includes the connection (the code's own comment says so, `world.rs:1250-1258`).
 5. **Build undo is fragile:** lost on reconnect, and wrong where two builds overlap.
 
 **Page problems:** presence is never sent (`Event::Here` is defined and never emitted **(checked)**), so the header always reads "0 here" and there is no offline state; forms go stale after your own drag, so the next Apply is refused as "Changed by someone else"; picking reaches 100 m and a drag 32 m but the server requires 8 m; entity moves are not predicted; the ghost always judges as an Editor with no plots, so Basic users learn "not yours" only after filling the form; no keyboard shortcuts, controller or touch; Remove and Build have no confirm; the entity list is up to 500 unfiltered buttons.
