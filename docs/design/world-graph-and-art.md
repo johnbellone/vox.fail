@@ -1,6 +1,8 @@
 # Design: world graphs and generated art
 
-Status: **proposed** · 2026-11-25 · nothing here is built yet
+Status: **partly built** · proposed 2026-11-25 · built: `crates/vox-art` (recipes, plants, props,
+render) and `crates/vox-graph` (nodes and `expand`, used by the editor's Build). Not built:
+`vox-library`, `vox-forge`, and graphs refined by a language model.
 
 Related: [world-scaling.md](world-scaling.md) (zones, generated terrain, streaming),
 [repo-structure.md](repo-structure.md) (the `crates/`, `bins/` and `apps/` layout this uses).

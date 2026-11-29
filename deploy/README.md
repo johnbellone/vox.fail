@@ -14,9 +14,11 @@ browser ──► Worker vox-edge (vox.fail/*, apps/edge)
                                                               └─ litestream ⇄ R2 bucket vox-data
 ```
 
-- **The Worker** serves the site itself, so browsing never wakes the servers.
-- **The container** starts on the first sign-in or world visit and sleeps after 15 minutes
-  with no requests and no players.
+- **The Worker** serves the site's files itself.
+- **The container** starts on the first request to `/api/`, `/auth/` or `/w/`, and sleeps after
+  15 minutes with no requests and no players. The front page asks `/api/me` and `/api/worlds`,
+  and its live view opens a socket to the Void, so opening it wakes the servers (being fixed:
+  bead `vox-6iq.5.2`).
 - **Each start** restores the databases from R2 (`deploy/docker/start.sh`).
 - **While it runs**, Litestream streams every change back to R2, with a week of history.
 - **If it can't start**, the site shows the offline page (`/_offline/`).
@@ -139,7 +141,11 @@ editing a copy outside would be overwritten by the next restore from R2.
   can't answer a challenge.
 
 The desktop client goes to the Void at vox.fail by default: `vox-client --token <launch code>`.
-Downloads offered on the start page go in `apps/site/public/downloads/`, or on GitHub Releases.
+Downloads on the start page are the directory's `--download "Label=url"` flags; a release image
+adds that tag's GitHub release files. Each `v*` tag attaches the desktop game
+(`vox-client-<tag>-windows-x64.zip`, `vox-client-<tag>-linux-x64.tar.gz` and their
+`SHA256SUMS.txt`, from `steam.yml`) and Block Avatar (`Block-Avatar-Setup-*.exe`,
+`Block-Avatar-portable.zip`, from `windows.yml`) to its GitHub release.
 
 ## Hosting Vox yourself
 
@@ -147,7 +153,7 @@ The same servers run on any Linux machine (Debian 12 / Ubuntu 22.04 or newer). A
 the container image in `docker/`, or the Helm chart in `helm/` for Kubernetes (see
 [helm/README.md](helm/README.md)).
 
-1. **Build:** `cargo build --release -p vox-directory -p vox-host -p vox-client` and
+1. **Build:** `cargo build --release -p vox-directory -p vox-host -p vox-server -p vox-client` and
    `tools/dev/build_web.sh` (the browser client), then the pages:
    `bun install && (cd apps/site && bun run build)`.
 2. **Install:** copy to `/opt/vox`: `bin/` (the binaries), `apps/site/dist/` as `web/`,
@@ -171,8 +177,11 @@ the container image in `docker/`, or the Helm chart in `helm/` for Kubernetes (s
    locally managed tunnel's routes, for one world per port:
    - `cloudflared tunnel create vox`, then `cloudflared tunnel route dns vox <your host>`;
    - install the file as `/etc/cloudflared/config.yml`, then `cloudflared service install`.
-   - With vox-host, route `^/w/` to `http://127.0.0.1:7790` instead.
-   - Keep `/api/world/` and `/api/host/` refused: they're for the servers on localhost.
+   - With vox-host, route `^/w/` to `http://127.0.0.1:7790` instead, below the rule that refuses
+     `^/w/[^/]+/link/?$`.
+   - Keep `/w/<id>/link` and `/api/world/` refused, and never route `/api/` to vox-host (it serves
+     `/api/host/instance`): they're for the servers on localhost.
+   - `vox-directory.service` sets `--public-url https://vox.fail`: change it to your address.
 
    After a release, `deploy/purge-cache.sh` clears Cloudflare's cached files.
 6. **Back up `/var/lib/vox`:** the directory's accounts, key, wallets and ledger, and every

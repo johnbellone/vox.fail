@@ -1,6 +1,9 @@
 # Design: props and the prop pipeline
 
-Status: **proposed** · 2026-11-26 · nothing here is built yet
+Status: **partly built** · proposed 2026-11-26 · built: prop recipes and checks (`vox-art`), the
+VOXP blob (`vox-format`), `bins/vox-props` and `data/props/`, placing and collision in worlds
+(`bins/vox-server/src/props.rs`), and the `light` and `motion` behaviours on the client. Not
+built: `use` (seat, door, switch, readable, sound, marker) and most of the catalogue.
 
 Related: [world-graph-and-art.md](world-graph-and-art.md) (recipes, `vox-art`, the library),
 [world-format.md](world-format.md) (entities, structures, entitlements),

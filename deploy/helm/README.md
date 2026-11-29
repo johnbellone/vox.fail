@@ -33,7 +33,7 @@ Cloudflare Tunnel is in [../README.md](../README.md); this does the same in a cl
   visitor's address on unchanged, so the directory's sign-in limits see the real person, and
   drops `CF-Connecting-IP` unless the Cloudflare Tunnel is on.
 - **ingress** (optional): a Kubernetes Ingress to the edge.
-- **cloudflared** (optional): a Cloudflare Tunnel to the edge, like vox.fail today.
+- **cloudflared** (optional): a Cloudflare Tunnel to the edge, a Cloudflare Tunnel to the edge.
 - **NetworkPolicies**: only the edge reaches the worlds; only the edge and the worlds reach the
   directory.
 
@@ -112,3 +112,7 @@ world's (`data-vox-directory-0`, `data-vox-world-<id>-0`).
 See [vox/values.yaml](vox/values.yaml): every value is commented. The ones most often set:
 `image.*`, `publicUrl`, `secrets.*`, `worlds`, `worldDefaults` (players, guests, snapshots,
 volume size), `edge.cache.*`, `ingress.*`, `cloudflared.*`.
+
+**Not covered by the chart:** it runs one `vox-server` per world and gives the directory no
+`--instances-at` or `--atlas`, so dungeon copies (the Void's Low Door to the Crypt) and atlases do
+not work. Those need vox-host (see [the single-machine setup](../README.md#hosting-vox-yourself)).

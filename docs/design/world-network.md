@@ -1,6 +1,6 @@
 # Design: a network of worlds, and instances
 
-Status: **proposed** · 2026-11-26 · phases 1 to 4 built (templates are level files, not yet snapshots), and the first part of 5 (tiles, generated ground, edges); several hosts not yet
+Status: **partly built** · proposed 2026-11-26 · phases 1 to 4 built (templates are level files, not yet snapshots), and the first part of 5 (tiles, generated ground, edges); several hosts not yet
 
 Related: [world-scaling.md](world-scaling.md) (one world up to 60 km: zones, regions, generated terrain,
 streaming), [world-format.md](world-format.md) (zone and region blobs, content-addressed snapshots),

@@ -11,6 +11,9 @@ to build almost anywhere. You arrive in a circle of pale pillars with glowing to
 
 - To the north stands the **First Gate**, a lone doorway. It leads to the yard.
 - To the west is the black **Ember Door**. It leads to the islands.
+- To the east is the **Tide Door**. It leads to the Dark Sea.
+- To the south is the **Low Door**. It leads into the Crypt, a dungeon for raid parties: each party
+  gets its own copy.
 
 Far off in the haze there is a stair to nowhere, some monoliths and empty doorframes.
 
@@ -23,6 +26,25 @@ the time of day can change. An echo of the yard shows through the First Gate in 
 
 The islands are the old floating islands in dark fog, on port 7782. The sky has three veiled
 moons. The Ember Door in the Void leads here.
+
+## The Dark Sea
+
+Black water under a gale, rolling in big swells, on port 7783. You arrive on the Landing, with the
+Tide Door back to the Void and the **Sky Door** up to orbit. A lantern-lit pier runs north to the
+lighthouse, and stacks of basalt, an arch and a wreck stand out of the sea.
+
+## Orbit
+
+A station 250 km above the planet, on port 7784, with a black sky, hard sunlight and light
+gravity. You arrive in the Hub under its glass dome, where the **Down Gate** leads back to the
+Dark Sea. A truss runs east and west with solar wings, and a lander is docked to the north.
+
+## The Crypt
+
+The Crypt is a dungeon behind the Low Door in the Void. Your raid party's leader starts a raid on
+it, and the party walks in through the Low Door to its own copy, which nobody else can enter. The
+raid is won when one of you reaches the altar. A copy is gone an hour later, or once it has been
+empty for five minutes.
 
 ## Portals
 

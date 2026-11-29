@@ -2,8 +2,8 @@
 
 Status: **approved** (2026-11-27). **Phases 1 and 2 built**: Litestream, `start.sh`,
 `vox-supervise` and the args files are in the image. `tools/dev/litestream_probe.sh` and
-`tools/dev/container_probe.sh` pass against R2 with the real servers. The image itself hasn't
-been built yet: the first release build is its test. **Phase 3 built**: the Worker serves the
+`tools/dev/container_probe.sh` pass against R2 with the real servers. Each `v*` tag builds the image
+and deploys it (`.github/workflows/release.yml`; tags from v0.1.0). **Phase 3 built**: the Worker serves the
 site, and `bun test` in `apps/edge` covers it. **Phase 4 built** (`src/container.ts`,
 `wrangler.jsonc`): `wrangler deploy --dry-run` accepts it with a placeholder image. It needs the
 Workers Paid plan and Docker to deploy for real. **Phase 5 done** (2026-11-27,
@@ -13,8 +13,9 @@ Workers Paid plan and Docker to deploy for real. **Phase 5 done** (2026-11-27,
 **Phase 6 built**: `release.yml` builds the image once, pushes it to Cloudflare's registry and
 deploys with Wrangler. The CI token has Containers and Cloudchamber Write, and `v*` tags may
 use the `production` environment. **Phase 7**: the server path is retired (`vox-update.*` and
-`deploy.env` removed, `deploy/README.md` rewritten). The measuring waits for the first deploy,
-which needs the Workers Paid plan.
+`deploy.env` removed, `deploy/README.md` rewritten). The measuring (cold start, memory) is still to
+do. Scaling and cost options for when one basic container is not enough: okf
+`architecture/production-scaling-plan`.
 
 As built:
 - Litestream **0.5.18**, which replicates the whole data folder (`dir`, `watch`, `recursive`).
