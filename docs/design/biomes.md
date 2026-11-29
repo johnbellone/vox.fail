@@ -1,4 +1,4 @@
-# Biomes (phases 1, 2 and 4 built)
+# Biomes (built: map, ground, look, vegetation, painting, sound, rules)
 
 Areas of a world that differ from each other: a meadow, a pine forest, dunes, a snowfield, a
 swamp, ash wastes. A biome sets the ground, the plants on it, the air over it (sky, fog,
@@ -253,7 +253,7 @@ Phases 1, 2 and 4 are in, and the default biome for hand-built worlds:
 
 - **The table** is `data/biomes.json`, compiled into `vox-core` (`biome::table`): nine biomes,
   meadow, forest, desert, tundra, swamp, ash wastes, island beach, sea and space. A biome's
-  `plants` are trees per 100 m²; `cover` and `speed` are read but not used yet.
+  `plants` are trees per 100 m²; `cover` is read but not used yet.
 - **The map** (`vox_core::biome`, `VERSION` 1): `land` picks from temperature and moisture
   fields (1 km and 256 m lattices, warped up to 48 m), with ash wastes where a third field
   peaks; swamps only where the land is within 6 m of the sea (flattening a hilltop to the
@@ -289,9 +289,40 @@ Pictures from the real client on a seed-7 atlas (`vox-host --atlas earth=100x100
 [swamp](biomes/swamp.jpg), [ash wastes](biomes/ash-wastes.jpg), [island beach](biomes/beach.jpg),
 [the sea from above](biomes/sea-above.jpg) and [under the sea](biomes/under-the-sea.jpg).
 
+**Rules** (phase 6): `biome::rules` gives a walking speed factor on a biome's natural ground
+(desert sand and the beach 0.9, tundra snow 0.8, swamp mud 0.75; a road through the desert is
+walked at full speed) and a gravity factor (space 0.35, so a jump, which leaves the ground as
+fast anywhere, goes about three times as high and comes down slowly). The client applies them
+(`WorldClient::biome_rules`); the server's move checks need nothing new, since both only ever
+make you slower than the speeds they budget for, and the factors are clamped so data can't
+make anyone faster.
+
+**Sound** (phase 5, `vox_world::ambience`): each biome names a loop (`sound` in
+`data/biomes.json`): crickets in the meadow, birds in the forest, wind over the desert and
+tundra, frogs in the swamp, a fire's crackle in the ash wastes, waves at the beach and sea,
+silence in space. They are real CC0 recordings from ESC-50, made into seamless loops and
+levelled (credits in `assets/sounds/README.md`). The nine samples that blend the look weigh
+the sounds, and each loop fades towards its weight; under water everything but the waves is
+muffled. They're WAV, read by `avatar_voice::wav` into an asset Bevy's audio plays (it decodes
+only Ogg as built), on the desktop and in the browser.
+
+**Painted biomes** (phase 3): a painted biome is an entity, `entity::BiomePaint`: a rectangle
+of 4 m cells (corner and size, each side 1 to 64 cells) and a biome id, rather than the
+per-zone grid sketched above, so placing, changing, moving, removing and undoing come from the
+entity machinery as they are. Where paintings overlap the newest wins
+(`biome::Lookup::painted`). The server's rules are the entities': owners and editors paint
+(Advanced), builders don't; the middle must be in reach, measured on the ground plane at the
+editor's height. Painting changes the look, the weather where you stand, the sounds, the rules
+and the plants there, never blocks; plants grow in a painted area of a hand-built world too
+(painting a forest is saying where trees go). The editor draws each one as an outline in its
+biome's colour, and its page has a Paint biome form and an inspector
+(`apps/site/src/features/editor/BiomePaint.tsx`). A level may list them too
+(`world.painted_biomes`). [Before and after](biomes/yard-painted-forest.jpg): the yard, and
+the yard with a 12 m forest painted in its corner.
+
 Not yet: collision with plants (you walk through them), ground cover (grass, flowers, ferns),
-painted biomes (phase 3, `vox-77m`), ambience (phase 5, `vox-et6`), walking speed and gravity
-(phase 6, `vox-p6w`), and the server knowing about plants at all (removal records).
+"regrow ground" (painting never rewrites blocks), and the server knowing about plants at all
+(removal records).
 
 ## Open questions
 

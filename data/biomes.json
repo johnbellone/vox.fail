@@ -1,5 +1,5 @@
 {
-  "about": "Biomes (docs/design/biomes.md). Compiled into vox-core (biome::table), so the server and every client agree; changing a biome changes generated worlds, so bump version. ground: blocks by name from blocks.json (top may be a list, picked per column); shape: how the shared height field is used (scale around the sea level, base and dunes in metres, a pull towards the water line); climate: offsets on the world's weather where you stand; look: tints for the fog and sky, factors for the light and the haze distance; plants and cover: species from vox-art's grow (trees per 100 m², small plants per m²); speed: walking speed on its ground (not applied yet).",
+  "about": "Biomes (docs/design/biomes.md). Compiled into vox-core (biome::table), so the server and every client agree; changing a biome changes generated worlds, so bump version. ground: blocks by name from blocks.json (top may be a list, picked per column); shape: how the shared height field is used (scale around the sea level, base and dunes in metres, a pull towards the water line); climate: offsets on the world's weather where you stand; look: tints for the fog and sky, factors for the light and the haze distance; plants and cover: species from vox-art's grow (trees per 100 m², small plants per m²); speed: walking speed on its natural ground (a paved road in a desert is walked at full speed); gravity: a factor on gravity everywhere in it (space is light); sound: an ambience loop in assets/sounds/ambience/ (real CC0 recordings, credits in assets/sounds/README.md), or null for silence.",
   "version": 1,
   "biomes": [
     {
@@ -10,7 +10,9 @@
       "look": { "fog": [1.0, 1.0, 1.0], "sky": [1.0, 1.0, 1.0], "light": 1.0, "haze": 1.0 },
       "plants": [["oak", 0.25], ["birch", 0.15], ["shrub", 0.6]],
       "cover": [["grass", 0.35], ["flower", 0.06]],
-      "speed": 1.0
+      "speed": 1.0,
+      "sound": "crickets",
+      "gravity": 1.0
     },
     {
       "id": "forest", "name": "Forest",
@@ -20,7 +22,9 @@
       "look": { "fog": [0.86, 0.95, 0.86], "sky": [0.94, 1.0, 0.94], "light": 0.92, "haze": 0.75 },
       "plants": [["oak", 2.2], ["birch", 1.5], ["autumn maple", 0.5], ["pine", 0.8], ["shrub", 1.2]],
       "cover": [["grass", 0.3], ["fern", 0.25], ["flower", 0.04]],
-      "speed": 1.0
+      "speed": 1.0,
+      "sound": "birds",
+      "gravity": 1.0
     },
     {
       "id": "desert", "name": "Desert",
@@ -30,7 +34,9 @@
       "look": { "fog": [1.12, 1.0, 0.82], "sky": [1.04, 0.98, 0.9], "light": 1.12, "haze": 1.3 },
       "plants": [["cactus", 0.5], ["shrub", 0.25], ["acacia", 0.05]],
       "cover": [["beach grass", 0.04]],
-      "speed": 0.9
+      "speed": 0.9,
+      "sound": "wind",
+      "gravity": 1.0
     },
     {
       "id": "tundra", "name": "Tundra",
@@ -40,7 +46,9 @@
       "look": { "fog": [1.04, 1.06, 1.12], "sky": [0.96, 0.98, 1.04], "light": 0.95, "haze": 0.7 },
       "plants": [["snow pine", 1.0]],
       "cover": [],
-      "speed": 0.8
+      "speed": 0.8,
+      "sound": "wind",
+      "gravity": 1.0
     },
     {
       "id": "swamp", "name": "Swamp",
@@ -50,7 +58,9 @@
       "look": { "fog": [0.82, 0.9, 0.76], "sky": [0.9, 0.96, 0.88], "light": 0.8, "haze": 0.45 },
       "plants": [["swamp tree", 1.6], ["shrub", 0.8]],
       "cover": [["grass", 0.35], ["fern", 0.15]],
-      "speed": 0.75
+      "speed": 0.75,
+      "sound": "frogs",
+      "gravity": 1.0
     },
     {
       "id": "ash_wastes", "name": "Ash wastes",
@@ -60,7 +70,9 @@
       "look": { "fog": [0.82, 0.74, 0.7], "sky": [0.86, 0.8, 0.78], "light": 0.7, "haze": 0.4 },
       "plants": [["snag", 0.6]],
       "cover": [],
-      "speed": 1.0
+      "speed": 1.0,
+      "sound": "fire",
+      "gravity": 1.0
     },
     {
       "id": "beach", "name": "Island beach",
@@ -70,7 +82,9 @@
       "look": { "fog": [0.94, 1.02, 1.08], "sky": [0.94, 1.0, 1.08], "light": 1.08, "haze": 1.3 },
       "plants": [["palm", 1.2]],
       "cover": [["beach grass", 0.2]],
-      "speed": 0.9
+      "speed": 0.9,
+      "sound": "waves",
+      "gravity": 1.0
     },
     {
       "id": "sea", "name": "Sea",
@@ -80,7 +94,9 @@
       "look": { "fog": [0.9, 1.0, 1.06], "sky": [1.0, 1.0, 1.0], "light": 1.0, "haze": 1.0 },
       "plants": [["kelp", 4.0], ["coral", 2.0]],
       "cover": [["seagrass", 0.3]],
-      "speed": 1.0
+      "speed": 1.0,
+      "sound": "waves",
+      "gravity": 1.0
     },
     {
       "id": "space", "name": "Space",
@@ -90,7 +106,9 @@
       "look": { "fog": [0.2, 0.2, 0.3], "sky": [1.0, 1.0, 1.0], "light": 1.25, "haze": 3.0 },
       "plants": [["crystal spire", 0.4]],
       "cover": [["glow bulb", 0.08]],
-      "speed": 1.0
+      "speed": 1.0,
+      "sound": null,
+      "gravity": 0.35
     }
   ]
 }

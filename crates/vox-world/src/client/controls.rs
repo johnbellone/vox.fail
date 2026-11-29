@@ -299,7 +299,9 @@ pub fn controls(
     if flying_to {
         dir = Vec3::ZERO;
     }
-    let speed = if w.fly { fly_speed } else if run { RUN } else { WALK } / size;
+    // the biome you're in: slower on sand, snow and mud; lighter in space (vox_core::biome::rules)
+    let rules = w.biome_rules();
+    let speed = if w.fly { fly_speed } else { (if run { RUN } else { WALK }) * rules.speed } / size;
     // in steps of at most 50 ms, so a slow frame (or a slow machine) still moves in real time
     let frame = real.delta_secs().min(0.25);
     let steps = (frame / 0.05).ceil().max(1.0) as usize;
@@ -314,7 +316,8 @@ pub fn controls(
             if w.grounded && std::mem::take(&mut jump) {
                 w.vy = (2.0 * GRAVITY * JUMP_HEIGHT).sqrt() / size;
             }
-            w.vy -= GRAVITY / size * dt;
+            // a jump leaves the ground as fast anywhere, so where gravity is light it goes higher
+            w.vy -= GRAVITY * rules.gravity / size * dt;
             vel.y = w.vy;
         }
         let step = if w.grounded && !w.fly { vox_core::body::STEP_UP } else { 0.0 };

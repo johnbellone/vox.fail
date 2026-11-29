@@ -5,8 +5,10 @@
 // from before the removal, arriving late, cannot bring it back.
 
 import type { Item } from "../../api/types";
+import { BIOME_IDS, MAX_PAINT_CELL, MAX_PAINT_SIDE } from "../../game/editor";
 import type {
   Axis,
+  BiomePaint,
   Change,
   Command,
   Component,
@@ -70,6 +72,7 @@ export function labelOf(row: Row, catalogue: readonly PropEntry[] = []): string 
   if ("Portal" in c) return `Portal "${c.Portal.name}"`;
   if ("Prop" in c) return `Prop "${propNameOf(c.Prop.prop, catalogue)}"`;
   if ("Node" in c) return `${c.Node.kind} (node)`;
+  if ("BiomePaint" in c) return `${biomeName(c.BiomePaint.biome)} (painted biome)`;
   if ("Objective" in c) return `Objective "${c.Objective.name}"`;
   if ("Spawn" in c) return "Spawn";
   return "Settings";
@@ -77,7 +80,7 @@ export function labelOf(row: Row, catalogue: readonly PropEntry[] = []): string 
 
 /** Sorts rows by kind, then by entity id, so the list keeps its order between batches. */
 export function sortedRows(entities: Entities): Row[] {
-  const order = ["Portal", "Prop", "Objective", "Spawn", "Settings", "Node"];
+  const order = ["Portal", "Prop", "Objective", "Spawn", "Settings", "Node", "BiomePaint"];
   return [...entities.rows.values()].sort(
     (a, b) => order.indexOf(kindOf(a.component)) - order.indexOf(kindOf(b.component)) || a.entity - b.entity,
   );
@@ -857,6 +860,49 @@ export const MAX_NODE_KIND = 32;
 export const MAX_NODE_RECIPE = 16 * 1024;
 /** The largest node seed: the largest whole number a JavaScript number holds exactly. */
 const MAX_NODE_SEED = 2 ** 53 - 1;
+// ---- Painted biomes ---------------------------------------------------------------------------
+
+/** A biome's name as the page shows it (`ash_wastes` → "Ash wastes", `beach` → "Island beach"). */
+export function biomeName(id: string): string {
+  if (id === "beach") return "Island beach";
+  const s = id.replace(/_/g, " ");
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/** A painted biome's form: its biome, its corner and its size in 4 m cells, as the fields show them. */
+export interface BiomeForm {
+  biome: string;
+  at: [string, string];
+  size: [string, string];
+}
+
+/** The form for a painted biome, as it stands. */
+export function biomeFormOf(b: BiomePaint): BiomeForm {
+  return { biome: b.biome, at: [String(b.at[0]), String(b.at[1])], size: [String(b.size[0]), String(b.size[1])] };
+}
+
+/** The form for a new painted biome: 16 cells (64 m) on a side, centred on the marked spot (or
+ *  the origin), a forest. A cell is 16 blocks. */
+export function newBiomeFormOf(spot: Spot | undefined): BiomeForm {
+  const cell = (blocks: number) => Math.floor(blocks / 16);
+  const at = spot ? [cell(spot.at[0]) - 8, cell(spot.at[2]) - 8] : [-8, -8];
+  return { biome: "forest", at: [String(at[0]), String(at[1])], size: ["16", "16"] };
+}
+
+/** A painted biome from its form, or the first problem as a sentence. */
+export function biomePaintOf(f: BiomeForm): Built<BiomePaint> {
+  if (!(BIOME_IDS as readonly string[]).includes(f.biome)) return fail("Pick a biome.");
+  // a blank field is not 0
+  const num = (v: string) => (v.trim() === "" ? Number.NaN : Number(v.trim()));
+  const [ax, az] = [num(f.at[0]), num(f.at[1])];
+  const corner = (n: number) => Number.isInteger(n) && Math.abs(n) < MAX_PAINT_CELL;
+  if (!corner(ax) || !corner(az)) return fail("The corner is two whole numbers of cells.");
+  const [sx, sz] = [num(f.size[0]), num(f.size[1])];
+  const side = (n: number) => Number.isInteger(n) && n >= 1 && n <= MAX_PAINT_SIDE;
+  if (!side(sx) || !side(sz)) return fail(`The size is two whole numbers of cells, 1 to ${MAX_PAINT_SIDE} each.`);
+  return { ok: true, value: { at: [ax, az], size: [sx, sz], biome: f.biome } };
+}
+
 /** How far a node may be refined, 0 (intent) to this (dressing) (`MAX_DETAIL` in vox-core). */
 const MAX_NODE_DETAIL = 4;
 /** The most blocks a node's side may be (`MAX_NODE_SIDE` in vox-core). */

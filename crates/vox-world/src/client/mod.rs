@@ -411,9 +411,10 @@ pub struct WorldClient {
     /// what the biome you're in does to the air where you stand: °C and humidity added
     /// (`crate::biomes`, set every frame; 0 where a world has no biomes)
     pub biome_shift: [f32; 2],
-    /// where this world's biomes come from (from its settings: an atlas tile's map, or one
-    /// biome for a hand-built world), kept when the sky takes the settings
-    pub biome_source: Option<vox_core::biome::Source>,
+    /// this world's biomes: where they come from (its settings: an atlas tile's map, or one
+    /// biome for a hand-built world, kept when the sky takes the settings) and the biomes
+    /// painted over it (its `BiomePaint` entities, kept up by `crate::biomes::paint`)
+    pub biomes: vox_core::biome::Lookup,
     pub portals_gen: u32,
     /// where to come out in the next world (going through a portal)
     arrival: Option<Arrival>,
@@ -531,7 +532,7 @@ impl Default for WorldClient {
             portals: Vec::new(),
             edges: Vec::new(),
             biome_shift: [0.0, 0.0],
-            biome_source: None,
+            biomes: vox_core::biome::Lookup::default(),
             portals_gen: 0,
             arrival: None,
             travel: None,
@@ -657,7 +658,7 @@ impl WorldClient {
     /// The world's settings, changed while you are in it: the outdoors system applies them
     /// as it does on joining (it takes them with [`Self::take_settings`]).
     pub fn set_settings(&mut self, s: serde_json::Value) {
-        self.biome_source = vox_core::biome::Source::from_settings(&s);
+        self.biomes.source = vox_core::biome::Source::from_settings(&s);
         self.settings = Some(s);
     }
 
@@ -972,6 +973,17 @@ impl WorldClient {
     /// Something the mouse or crosshair stops at (any block, or the endless floor).
     fn solid_at(&self, c: [i32; 3]) -> bool {
         self.floor.is_some_and(|f| c[1] < f) || self.view.solid(c)
+    }
+
+    /// How the biome you're standing in changes moving (`vox_core::biome::rules`): its speed
+    /// on the block under your feet, and its gravity.
+    pub fn biome_rules(&self) -> vox_core::biome::Rules {
+        let [x, y, z] = self.body.pos.map(|v| v.floor() as i32);
+        let h = self.biomes.height(x, z).unwrap_or(y - 1);
+        let Some(here) = self.biomes.at(x, z, h) else { return vox_core::biome::Rules::default() };
+        let below = self.view.get([x, y - 1, z]);
+        let ground = (below != 0).then(|| self.block_name(below));
+        vox_core::biome::rules(here, ground)
     }
 
     /// The air where you are.

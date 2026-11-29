@@ -1,3 +1,8 @@
+## 2026-11-29
+* **Relate** [2026-11-29T00:16:18Z]: Linked `architecture/biomes-design.md` to `architecture/ground-relief-design.md` (the other part of generated ground).
+* **Update** [2026-11-29T00:16:15Z]: Updated concept `architecture/biomes-design.md`. — As built after the follow-ups
+* **Update** [2026-11-29T00:16:05Z]: Updated concept `architecture/biomes-design.md`. — Follow-ups built: painted biomes, ambience, rules
+
 ## 2026-11-28
 * **Relate** [2026-11-28T19:58:40Z]: Linked `architecture/biomes-design.md` to `architecture/ground-relief-design.md` (the other part of generated ground).
 * **Relate** [2026-11-28T19:58:40Z]: Linked `architecture/world-scaling-design.md` to `architecture/biomes-design.md` (the generator's biomes, as built).

@@ -6,7 +6,7 @@ import type { Change, Component, Prop } from "../../game/editor";
 import type { Dest, Event, Portal } from "../../game/editor";
 import { isCommand } from "../../game/editor";
 import type { Node } from "../../game/editor";
-import { newNodeFormOf, nodeFormOf, nodeOf, recipeProblem } from "./state";
+import { biomeFormOf, biomeName, biomePaintOf, newBiomeFormOf, newNodeFormOf, nodeFormOf, nodeOf, recipeProblem } from "./state";
 import type { Item } from "../../api/types";
 import {
   applyChanges,
@@ -759,3 +759,27 @@ describe("node forms", () => {
     expect(labelOf({ entity: 1, seq: 1, component: { Node: node } })).toBe("house (node)");
   });
 });
+
+describe("painted biome forms", () => {
+  test("a new painting is centred on the marked spot, in cells", () => {
+    const f = newBiomeFormOf({ at: [160, 20, -40], axis: "X", size: [4, 6] });
+    // block 160 is cell 10, block -40 cell -3; 16 cells on a side, centred
+    expect(f).toEqual({ biome: "forest", at: ["2", "-11"], size: ["16", "16"] });
+  });
+
+  test("a form builds a painting, or says what's wrong", () => {
+    const ok = biomePaintOf({ biome: "desert", at: ["-4", "7"], size: ["8", "64"] });
+    expect(ok).toEqual({ ok: true, value: { at: [-4, 7], size: [8, 64], biome: "desert" } });
+    expect(biomePaintOf(biomeFormOf({ at: [1, 2], size: [3, 4], biome: "swamp" }))).toEqual({
+      ok: true,
+      value: { at: [1, 2], size: [3, 4], biome: "swamp" },
+    });
+    expect(biomePaintOf({ biome: "lava", at: ["0", "0"], size: ["4", "4"] }).ok).toBe(false);
+    expect(biomePaintOf({ biome: "forest", at: ["", "0"], size: ["4", "4"] }).ok).toBe(false);
+    expect(biomePaintOf({ biome: "forest", at: ["0", "0"], size: ["0", "4"] }).ok).toBe(false);
+    expect(biomePaintOf({ biome: "forest", at: ["0", "0"], size: ["4", "65"] }).ok).toBe(false);
+    expect(biomeName("ash_wastes")).toBe("Ash wastes");
+    expect(biomeName("beach")).toBe("Island beach");
+  });
+});
+
