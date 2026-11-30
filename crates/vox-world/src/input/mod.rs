@@ -229,6 +229,19 @@ impl Actions {
     }
 }
 
+/// A text field took focus, or lost it. This is the seam for a platform keyboard: Steam's, on the
+/// Deck, through the Steamworks SDK (#36, #37). Nothing sends it yet (the game's chat has no field,
+/// and names and the editor type into the web pages), and nothing reads it by default, so it does
+/// nothing until an integration reads it with a `MessageReader<TextInputRequest>`.
+#[derive(Message, Clone, Debug, PartialEq, Eq)]
+pub enum TextInputRequest {
+    /// a field took focus: what it is for ("Name", "Chat"), the text it starts with, and the
+    /// most characters it takes
+    Open { label: String, text: String, max_len: usize },
+    /// the field lost focus; a platform keyboard should close
+    Close,
+}
+
 /// Holding a direction in a menu repeats it, after a pause (the state [`read_actions`] keeps).
 #[derive(Default)]
 pub struct NavRepeat {
@@ -389,6 +402,7 @@ impl Plugin for InputPlugin {
             .init_resource::<Actions>()
             .init_resource::<ActiveDevice>()
             .init_resource::<UiMode>()
+            .add_message::<TextInputRequest>()
             .add_systems(PreUpdate, read_actions.after(InputSystems))
             .add_systems(Update, hints::update_hints);
     }

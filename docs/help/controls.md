@@ -76,6 +76,12 @@ In menus, the face button South confirms, East backs out, and the bumpers switch
 Nintendo pads: with the Nintendo option in the menu on (it is off by default), the face buttons
 swap: South and East, West and North. Then the right-hand button confirms and the bottom one backs out.
 
+## Steam Deck
+
+On a Steam Deck (or any window of 1280 x 800 or less) the HUD and menus are drawn a quarter larger.
+Every action is on a button except the next and previous block steps of the hotbar; the block wheel
+(left bumper) takes any block or prop instead. Steam's on-screen keyboard is not wired in yet.
+
 ## Menus
 
 | Action | Keyboard and mouse | Controller |
