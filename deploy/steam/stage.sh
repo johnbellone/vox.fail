@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Stages the Vox desktop client into one folder, the way Steam's depots and the GitHub release
+# files unpack it: the program, then the paths listed in client-assets.txt (the files the client
+# loads from assets/, and data/). steam.yml runs it for both depots: inside the Steam Linux
+# Runtime SDK container on Linux, and under Git Bash on windows-latest.
+#
+# Usage: deploy/steam/stage.sh <client binary> <folder>   (run from anywhere; paths are relative
+#        to the repository root, the way the workflow gives them)
+#   e.g. deploy/steam/stage.sh target/release/vox-client /tmp/stage
+#
+# Fails if a listed path matches nothing (the list and the tree disagree: fix the list), or if the
+# staged tree lacks data/blocks.json or assets/shaders, which the client cannot start without.
+# Refuses an out folder that is the repository, holds it, or has a .. in its path: the folder is
+# wiped first.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+bin="${1:?usage: stage.sh <client binary> <folder>}"
+out="${2:?usage: stage.sh <client binary> <folder>}"
+list="deploy/steam/client-assets.txt"
+
+fail() { echo "stage: $*" >&2; exit 1; }
+
+case "$out" in
+  ""|/|.|..) fail "refusing to stage into '$out'" ;;
+esac
+# a .. anywhere in the path is refused, even where it would normalise to a safe folder
+case "/$out/" in */../*) fail "refusing to stage into '$out': no .. in the path" ;; esac
+# the folder is wiped first, so it must not be the repository, the filesystem root, or a folder
+# that holds the repository (resolved, so a symlink or a doubled slash does not hide it)
+repo="$(pwd -P)"
+target="$(realpath -m -- "$out")"
+if [[ "$target" == "$repo" || "$target" == / || "$repo" == "$target"/* ]]; then
+  fail "refusing to stage into '$out': that is the repository or a folder that holds it"
+fi
+[[ -f "$bin" ]] || fail "no client binary at $bin"
+[[ -f "$list" ]] || fail "no $list"
+
+# a fresh folder every time, so nothing from an older stage rides along
+rm -rf -- "$out"
+mkdir -p "$out"
+cp -- "$bin" "$out/"
+
+# unquoted on purpose: a line may be a glob. Paths in the list have no spaces.
+shopt -s nullglob
+count=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line%$'\r'}"                  # a checkout on Windows may have CRLF endings
+  line="${line%"${line##*[![:space:]]}"}"
+  # a case, not &&: an && that fails as a loop's last command would end the script
+  case "$line" in ''|\#*) continue ;; esac
+  found=0
+  for f in $line; do
+    f="${f%/}"
+    [[ -e "$f" ]] || continue
+    cp -r --parents -- "$f" "$out/"   # --parents keeps assets/... and data/... as they are
+    found=$((found + 1))
+    count=$((count + 1))
+  done
+  (( found > 0 )) || fail "'$line' in $list matches nothing"
+done < "$list"
+
+[[ -f "$out/data/blocks.json" ]] || fail "the staged tree has no data/blocks.json"
+[[ -d "$out/assets/shaders" ]] || fail "the staged tree has no assets/shaders"
+
+echo "staged $count paths and $(basename "$bin") into $out: $(du -sh "$out" | cut -f1)"

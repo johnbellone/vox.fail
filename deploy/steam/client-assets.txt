@@ -1,0 +1,55 @@
+# What the Vox desktop client (vox-client) loads, for deploy/steam/stage.sh. One path or glob per
+# line, relative to the repository root. A line that matches nothing fails the stage, so a renamed
+# file shows up here and not in a player's game. Lines starting with # are comments.
+#
+# Where each entry is loaded is named in its comment. Keep this list to what the client can load;
+# when in doubt, include the path (a missing file is a broken game, an extra one is a few MB).
+
+# The whole of data/. The client reads the block palette (data/blocks.json, which its root check
+# needs), the head fits and the wardrobe (bins/vox-client/src/lib.rs) and the props (data/props/,
+# crates/vox-world/src/props.rs) from it at run time.
+data/
+
+# Shaders, WESL and WGSL, loaded by Bevy at run time (crates/vox-world: blocks.rs, outdoors.rs,
+# fluid.rs, portals.rs; far_march.rs).
+assets/shaders/
+
+# Block textures: each tile's colour, height and glow maps (crates/vox-world/src/blocks.rs;
+# bins/vox-client/src/lib.rs `start` fetches them in the browser).
+assets/blocks/tiles/
+
+# The pixel font for the controls' button hints (crates/vox-world/src/input/hints.rs), and its
+# licence, which goes with the font (SIL Open Font License).
+assets/fonts/PressStart2P-Regular.ttf
+assets/fonts/PressStart2P-OFL.txt
+
+# Ambience loops, the biomes' background sound (crates/vox-world/src/ambience.rs; the file names
+# are in data/biomes.json), and the credits for them, which sit in the same README.
+assets/sounds/ambience/
+assets/sounds/README.md
+
+# Characters: every .glb at the top of assets/models/. data/characters.json names each one, and
+# a player's token names a character from it. The client's fallback and default are
+# models/blue.glb and models/reporter.glb (bins/vox-client/src/lib.rs, vox-core/src/auth.rs).
+assets/models/*.glb
+
+# Props: the hats and held props that data/wardrobe.json names (the client puts them on a
+# character in bins/vox-client/src/lib.rs). The folder also holds the props that only Block
+# Avatar's clip manifests use; they are small, so the whole folder goes in.
+assets/props/
+
+# Left out, because the client never loads them (checked by grep of crates/, bins/vox-client/,
+# data/*.json for each path):
+#
+# assets/models/variants/ (9.3 MB): the lead without props and the stepped-timing twins. Only
+#   tools/assets/build_animals.py reads one (as its rig template); no game code does.
+# assets/models/early/ (1.4 MB): the first voxel versions of the lead, before the rig.
+# assets/sets/ (1.6 MB): Block Avatar's studio sets (bins/block-avatar/src/app/startup.rs,
+#   data/surfaces.json).
+# assets/portraits/ (0.3 MB): the pictures for Block Avatar's audience picker and the site.
+# assets/ui/ (0.1 MB): Block Avatar's speech bubbles (bins/block-avatar/src/scene/bubbles.rs).
+#   The client's emote wheel draws no pictures (crates/vox-world/src/emote.rs: icon: None).
+# assets/icon.png, assets/icon.ico: the site's page icon and Block Avatar's program icon
+#   (bins/block-avatar/build.rs). The client has no icon file.
+# assets/sounds/*.wav (the six one-shot effects): Block Avatar's sound effects only
+#   (bins/block-avatar). The client plays only the ambience loops above.

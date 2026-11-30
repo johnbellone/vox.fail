@@ -13,6 +13,8 @@
 //!   directory's Ed25519 key ([`vox_core::auth`]). World servers started with the
 //!   directory's public key (`vox-server --directory-key`) let you in with it, with no call
 //!   back here.
+//! - Signing in from the game ([`tickets`]): `POST /api/steam/ticket` checks a Steam ticket with
+//!   Steam's Web API and answers a token like `POST /api/token`.
 //! - The web pages (`web/`): sign in or up, make your character, play in the browser (the
 //!   WebAssembly client in `web/pkg`) or download the desktop client. The game's assets and
 //!   data are served from here too, so the browser client can load them.
@@ -63,7 +65,9 @@ mod rescale;
 pub mod reports;
 mod structures;
 pub mod social;
+pub mod tickets;
 pub use social::{Discord, Sites, Social, name_from};
+pub use tickets::{SteamTickets, SteamWebApi, TicketError, TicketVerifier, Verdict, Verified};
 pub use reports::Reports;
 
 const COOKIE: &str = "vox_session";

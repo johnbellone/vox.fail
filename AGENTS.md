@@ -70,7 +70,7 @@ Two products share one Cargo workspace:
 | `knowledge/` | | okf project memory. Use the `okf_*` tools, not file tools. |
 | `source/` | | `vox/`: MagicaVoxel sources for the characters and props; `props/`: prop recipes. |
 | `testdata/`, `demo/` | | Real recordings and visual-test references; demo material. |
-| `.github/workflows/` | | CI: `edge.yml` (site build, Worker tests), `visual.yml`, `avatar-review.yml`, `avatar-request.yml` on pull requests; `release.yml`, `steam.yml`, `windows.yml` on `v*` tags. **No workflow runs `cargo test --workspace` on a pull request** (bead `vox-6iq.1.1`). |
+| `.github/workflows/` | | CI: `edge.yml` (site build, Worker tests), `visual.yml`, `avatar-review.yml`, `avatar-request.yml` on pull requests; `release.yml` and `steam.yml` on `v*` tags, `windows.yml` on `avatar-v*` tags (Block Avatar's own tag). **No workflow runs `cargo test --workspace` on a pull request** (bead `vox-6iq.1.1`). |
 | `package.json` | | The Bun workspace (`apps/*`). |
 
 Dependency direction: `vox-art` depends on nothing of ours (not `vox-core`: no cycle); `vox-format` and `vox-graph` use

@@ -1,3 +1,6 @@
+## 2026-11-30
+* **Update** [2026-11-30T00:24:21Z]: Updated concept `status/roadmap.md`. — Block Avatar's tag is avatar-v* (issue #42); windows.yml builds on it
+
 ## 2026-11-29
 * **Creation** [2026-11-29T20:02:57Z]: Documented concept `status/release-0-2.md` (Release 0.2.0 status (ready to tag)); set stale_after 2027-01-28. — Release 0.2.0 status concept
 * **Update** [2026-11-29T20:02:29Z]: Updated concept `status/current-state.md`. — noop

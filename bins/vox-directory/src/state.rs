@@ -108,7 +108,9 @@ impl Directory {
                  created INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS held_names (
-                 name TEXT PRIMARY KEY COLLATE NOCASE, account INTEGER NOT NULL, until INTEGER NOT NULL);",
+                 name TEXT PRIMARY KEY COLLATE NOCASE, account INTEGER NOT NULL, until INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS steam_tickets (hash TEXT PRIMARY KEY, at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS steam_tickets_at ON steam_tickets (at);",
         )
         .map_err(|e| e.to_string())?;
         // databases made before pairing lack `dest_key`: add it once
@@ -240,6 +242,7 @@ impl Directory {
             .route("/api/catalogue", get(catalogue))
             .route("/api/character", put(set_character))
             .route("/api/token", post(token))
+            .route("/api/steam/ticket", post(tickets::steam_ticket))
             .route("/api/worlds", get(worlds))
             .route("/api/key", get(key))
             .route("/api/report", post(reports::report))
@@ -325,6 +328,14 @@ impl Directory {
     /// Too many sign-in tries from `who` lately?
     pub(super) fn tried(&self, who: &str) -> bool {
         self.tried_up_to(who, ATTEMPTS)
+    }
+
+    /// Is `who` over its tries in the window already? Counts nothing: for a limit that counts
+    /// only failures (`tried` on each failure), checked before the attempt.
+    pub(super) fn over_tries(&self, who: &str) -> bool {
+        let t = self.0.tries.lock().unwrap_or_else(|e| e.into_inner());
+        let who: String = who.chars().take(80).collect();
+        t.get(&who).is_some_and(|(n, at)| *n > ATTEMPTS && at.elapsed() < WINDOW)
     }
 
     pub(super) fn tried_up_to(&self, who: &str, most: u32) -> bool {

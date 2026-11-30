@@ -1,0 +1,4 @@
+# The shell scripts and the depot list run on Linux and under Git Bash on Windows: keep LF endings
+# in the checkout, so a CRLF checkout does not break them.
+*.sh text eol=lf
+deploy/steam/client-assets.txt text eol=lf

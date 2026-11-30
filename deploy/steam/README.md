@@ -21,6 +21,27 @@ also kept as the run's artifacts (`vox-client-windows`, `vox-client-linux`) for 
 
 Block Avatar is a separate program and is not part of this app.
 
+The release is made as a draft, filled, and then published, because a published release refuses
+new files. A tag whose release is already published fails with a message: see
+[deploy/README.md](../README.md#releasing).
+
+## What the depot holds
+
+`deploy/steam/stage.sh` builds each folder, the same way for both platforms (the workflow runs it
+under bash on Windows too). It copies the client and the paths listed in
+[`client-assets.txt`](client-assets.txt), then `data/`. It fails if a listed path matches
+nothing, or if the folder lacks `data/blocks.json` or `assets/shaders`.
+
+The list is the files the client loads. Each entry's comment names the code that loads it, and
+the comments also say what is left out and why (Block Avatar's sets, portraits, sounds and
+speech bubbles; the lead's early and variant models). Before you add a file to the client, add it
+to the list too, or the depot won't have it.
+
+Sizes, from a local stage of the release build: the staged `assets/` is 116 MB (the full folder
+is 130 MB) and `data/` is 3.6 MB. Nearly all of the assets are the 41 character models, and each
+is named in `data/characters.json`, so a player can be given any of them. The client binary is
+the bigger part of a depot: 201 MB for the release build here.
+
 ## Setting it up (once)
 
 ### Steamworks (partner.steamgames.com)
@@ -89,18 +110,43 @@ run (its header lists the arguments). Before the first real upload, it's worth r
 script once through `steamcmd +login <account> +run_app_build -preview <script> +quit`, which
 lists what would go in each depot without uploading.
 
+The unmerged branch `origin/ci/installers` (bead `vox-u0m`) rewrites `release.yml`, which also
+makes a `v*` tag's release, and adds `client-build.yml` and `nightly.yml`. Read
+[deploy/README.md](../README.md#releasing) before it merges: its release step has to make the
+release the draft-then-publish way that `steam.yml` now uses.
+
+## Sign-in from the game, and where the client writes
+
+The directory accepts a Steam ticket from the game (`POST /api/steam/ticket`, see
+[docs/vox/README.md](../../docs/vox/README.md)). Its policy:
+
+- Family-shared borrowers get their own Vox accounts. They do not sign in to the lender's.
+- A player with a VAC ban is refused, and so is a player with a ban from this publisher. The
+  directory reads both from Steam's answer.
+
+`vox-client` writes `vox.log` next to the executable (the depot folder) when that folder is
+writable, and to the player's own folder otherwise (`choose_dir` in
+`bins/vox-client/src/applog.rs`). Its settings files (key bindings, voice, emotes and the
+player's own levels) go to the game folder instead, because the client never calls
+`files::set_user_dir`: `bins/vox-client/src/main.rs` sets only `files::set_base`. Preferring the
+player's own folder for Steam installs is bead `vox-djz`.
+
 ## Not done yet
 
-- **Signing in from the game.** The client still needs a launch code copied from the site
-  (`--token`). On Steam it should sign in with a Steam ticket, and the directory should check
-  that ticket with Steam. That needs a publisher Web API key, not the `VOX_STEAM_KEY` the
-  site's sign-in uses. Until then, a Steam player copies a launch code from the site into the
-  game's launch options (Properties → General → Launch Options: `--token <code>`), and again
+- **Signing in from the game.** The directory checks a Steam ticket at
+  `POST /api/steam/ticket`, given `VOX_STEAM_PUBLISHER_KEY` (a publisher Web API key) and
+  `VOX_STEAM_APP_ID` (see [docs/vox/README.md](../../docs/vox/README.md)). The client doesn't
+  ask Steam for a ticket yet, so a Steam player still copies a launch code from the site into
+  the game's launch options (Properties → General → Launch Options: `--token <code>`), and again
   each day, since the token lasts a day.
 - **The Steam Deck.** Show Steam's on-screen keyboard where players type, check the HUD at
   1280×800, then ask for the Deck compatibility review in Steamworks.
 - **macOS.** There is no macOS build. It needs a universal `.app`, a microphone usage
   description (for voice) and signing.
-- **Size.** The depots carry all of `assets/` (about 125 MB), Block Avatar's files included.
-- **Pinning.** The workflow uses the runtime SDK's `latest` image. Pin it to a dated version
-  once one has built.
+- **Size.** The depots carry the files the client loads, not all of `assets/`: see "What the
+  depot holds". The client binary is the bigger part.
+- **Pinning.** The workflow pins the runtime SDK to `3.0.20261110.268881`, the newest dated 3.0
+  tag in the registry's tag list when it was pinned (the list is `/v2/steamrt/sniper/sdk/tags/list`
+  on `registry.gitlab.steamos.cloud`; it needs a pull token from the realm named in its 401
+  response). When Steam's runtime moves on, pick the newest dated 3.0 tag again and check the
+  Steamworks runtime choice still matches.

@@ -96,6 +96,23 @@ the older commit again.
 The same tag also builds the desktop client for Steam (`.github/workflows/steam.yml`): see
 [steam/README.md](steam/README.md).
 
+Block Avatar has its own tag, so its installer never shares a release with Vox:
+`git tag avatar-v0.1.0 && git push origin avatar-v0.1.0`. `.github/workflows/windows.yml` builds
+`Block-Avatar-Setup-<version>.exe` and `Block-Avatar-portable.zip` from it and attaches them to
+the release `avatar-v0.1.0`. The version is the tag without `avatar-v`. A tag of `v*` never runs
+it, and an `avatar-v*` tag never runs `release.yml` or `steam.yml`. A manual run (Actions →
+Windows build → Run workflow) builds the files as artifacts and attaches nothing.
+
+Each release is made as a draft, filled, and then published: a published release on this
+repository is immutable and refuses new files (HTTP 422). A workflow that finds its tag's release
+already published stops with a message; delete that release, or use a new tag.
+
+The unmerged branch `origin/ci/installers` (bead `vox-u0m`) rewrites `release.yml` and adds
+`client-build.yml` and `nightly.yml`. Its `release.yml` creates the `v*` release itself, with the
+files on it and not as a draft, and still says `windows.yml` runs on the same tag. Once it merges,
+`steam.yml` stops at "already published" unless that release is made the draft-then-publish way
+too. Settle that in the branch before it lands.
+
 ### Data, backups and restores
 
 - **What's stored:** the databases in R2, under `vox-data/vox/<name>.db/`: `directory.db`
@@ -146,8 +163,8 @@ The desktop client goes to the Void at vox.fail by default: `vox-client --token 
 Downloads on the start page are the directory's `--download "Label=url"` flags; a release image
 adds that tag's GitHub release files. Each `v*` tag attaches the desktop game
 (`vox-client-<tag>-windows-x64.zip`, `vox-client-<tag>-linux-x64.tar.gz` and their
-`SHA256SUMS.txt`, from `steam.yml`) and Block Avatar (`Block-Avatar-Setup-*.exe`,
-`Block-Avatar-portable.zip`, from `windows.yml`) to its GitHub release.
+`SHA256SUMS.txt`, from `steam.yml`) to its GitHub release. Each `avatar-v*` tag attaches Block
+Avatar (`Block-Avatar-Setup-*.exe`, `Block-Avatar-portable.zip`, from `windows.yml`) to its own.
 
 ## Hosting Vox yourself
 

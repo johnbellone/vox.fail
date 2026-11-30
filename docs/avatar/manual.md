@@ -82,7 +82,7 @@ first time the app starts, the control page opens on a five-step setup: pick you
 channel, and see what's missing (OBS virtual camera, ffmpeg, Whisper). It never asks again; open
 it any time at `http://127.0.0.1:7777/?setup`.
 
-The installer is built by `.github/workflows/windows.yml` on every `v*` tag (it also attaches a
+The installer is built by `.github/workflows/windows.yml` on every `avatar-v*` tag (it also attaches a
 portable zip), or by hand on Windows: `cargo build --release`, then
 `makensis /DVERSION=0.1.0 installer\block-avatar.nsi`.
 

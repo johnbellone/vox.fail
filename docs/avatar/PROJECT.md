@@ -122,7 +122,7 @@ There are about 45 user-facing features in eight areas. Almost all of them can b
 | Global hotkeys | System-wide key combos run commands (Windows) | Hotkeys tab, `hotkey:` | `hotkeys.rs` |
 | Loading card and preload | No blank frames; everything else loads in the background | Auto | `startup.rs` |
 | Log and problems | `avatar.log`, previous run kept, problems shown on the page | Auto | `applog.rs` |
-| Installer | NSIS installer and portable zip built by GitHub Actions | `v*` tag | `installer/`, `.github/` |
+| Installer | NSIS installer and portable zip built by GitHub Actions | `avatar-v*` tag | `installer/`, `.github/` |
 
 ## Architecture
 
@@ -424,7 +424,7 @@ Profiles: dev builds the crate at `opt-level=1` and dependencies at 3. Release u
   - offers an optional firewall rule, which is pointless (see Security finding 1);
   - registers uninstall information. The uninstaller leaves `%APPDATA%\Block Avatar` alone.
   - It was compiled with `makensis` on Linux against a stub exe, with no warnings; the output was about 2.5 MB.
-- **`.github/workflows/windows.yml`:** runs on `v*` tags or by hand, on `windows-latest`. It runs `cargo test --release`, `cargo build --release`, installs NSIS through Chocolatey, runs `makensis` with the tag's version, makes a portable zip, uploads both as artifacts, and attaches them to the GitHub release.
+- **`.github/workflows/windows.yml`:** runs on `avatar-v*` tags or by hand, on `windows-latest`. It runs `cargo test --release`, `cargo build --release`, installs NSIS through Chocolatey, runs `makensis` with the tag's version, makes a portable zip, and uploads both as artifacts. On a pushed tag, a second `release` job downloads them and attaches them to the GitHub release (the only job that can write to it).
 - **Code signing:** none. Windows SmartScreen will warn on first run. An Authenticode certificate is needed before public distribution.
 - **Type-checking Windows code on Linux:** `RUSTFLAGS="--cfg winchk" cargo check` compiles the `#[cfg(any(windows, winchk))]` paths against `windows-sys`. It passes with no errors or warnings. It cannot catch runtime behaviour or link errors.
 
@@ -631,7 +631,7 @@ Please work through these in order and report each as confirmed, refuted or uncl
 The next milestone is a first Windows release candidate (v0.1.0). It is gated on a real Windows run and on fixing the High and Medium security items. Feature work comes after that.
 
 1. **Release candidate v0.1.0**
-   - Put the project in git and push to GitHub; tag `v0.1.0` so the workflow builds the installer.
+   - Put the project in git and push to GitHub; tag `avatar-v0.1.0` so the workflow builds the installer.
    - Fix risks 2, 3 and 4: hotkey defaults, firewall section, forwarded-address trust.
    - Test on a clean Windows 11 VM: install, first-run setup, mic, OBS window capture, virtual camera in Zoom or Discord, hotkeys while a game has focus, a short with sound, uninstall.
    - Live Twitch test with a second account: throws, dress-up, raid, sub, bits, viewer question through cloudflared, ban carry-over.
