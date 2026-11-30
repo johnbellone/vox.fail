@@ -53,6 +53,11 @@ fn density(p: vec3<f32>, t: f32, seed: f32) -> f32 {
     let q = p * 0.085 + vec3(seed * 7.13, seed * 3.7, seed * 1.9) + drift;
     // where the clouds are
     let mask = smoothstep(0.48, 0.64, fbm(q * 0.5, 3));
+    // most of the volume is gap: skip the warp and the fine noise there (the result is mask * fil,
+    // so this changes nothing but the cost)
+    if mask <= 0.0 {
+        return 0.0;
+    }
     // one warp, so the gas streams into filaments
     let w = vec3(fbm(q * 1.3 + 5.2, 3), fbm(q * 1.3 + 11.7, 3), fbm(q * 1.3 + 17.1, 3)) - 0.5;
     let f = fbm(q * 2.2 + w * 2.4, 5);

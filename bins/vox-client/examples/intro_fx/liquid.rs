@@ -39,9 +39,23 @@ pub struct LiquidMaterial {
     pub box_min: Vec4,
     #[uniform(4)]
     pub box_max: Vec4,
+    /// xyz: body colour in linear light, w: blue-black translucency (see [`LiquidMaterial::INK`])
+    #[uniform(5)]
+    pub tint: Vec4,
 }
 
 impl LiquidMaterial {
+    /// The default tint: wet black ink, a little blue showing through where it is thin.
+    pub const INK: Vec4 = Vec4::new(0.0044, 0.0056, 0.0080, 1.0);
+
+    /// This liquid in a body colour instead of ink (no blue-black showing through).
+    #[allow(dead_code)] // used by the intros that pour coloured liquid, not the demo
+    pub fn coloured(mut self, colour: Color) -> Self {
+        let c = colour.to_linear();
+        self.tint = Vec4::new(c.red, c.green, c.blue, 0.0);
+        self
+    }
+
     /// No balls yet; `toward_light` is the direction from the liquid to the light.
     pub fn new(toward_light: Vec3) -> Self {
         LiquidMaterial {
@@ -50,6 +64,7 @@ impl LiquidMaterial {
             light: toward_light.normalize_or_zero().extend(0.0),
             box_min: Vec4::ZERO,
             box_max: Vec4::ZERO,
+            tint: Self::INK,
         }
     }
 

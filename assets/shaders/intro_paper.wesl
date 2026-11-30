@@ -113,7 +113,7 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
         let blot = noise3(w * s * 0.35);
         pbr_input.material.perceptual_roughness = clamp(pbr_input.material.perceptual_roughness + (tooth - 0.5) * 0.12 * fade.z, 0.05, 1.0);
         let bc = pbr_input.material.base_color;
-        pbr_input.material.base_color = vec4(bc.rgb * (1.0 + (blot - 0.5) * 0.035 + (h0 * s - 0.5) * 0.0), bc.a);
+        pbr_input.material.base_color = vec4(bc.rgb * (1.0 + (blot - 0.5) * 0.035), bc.a);
     } else {
         // wet ink
         let fade = 1.0 - smoothstep(0.5, 1.6, foot * 22.0);

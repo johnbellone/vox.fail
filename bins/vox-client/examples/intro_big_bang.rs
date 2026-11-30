@@ -19,12 +19,21 @@
 //! does). Every block's pose is a pure function of the clock, and every random choice comes from
 //! one seeded generator at Startup, so a recording repeats.
 //!
+//! Behind it all, a nebula (`intro_fx/nebula.rs`): dim cool gas on a big sphere, black between its
+//! clouds, lit by the flash as it bursts and brightening through the expansion, then settling to a
+//! dark backdrop so the glowing logo reads against near-black. It is tuned (not clamped) to stay
+//! dimmer than the galaxies' cores.
+//!
 //! `cargo run --release -p vox-client --example intro_big_bang`
 
 use std::f32::consts::{PI, TAU};
 
 use bevy::{camera::Hdr, post_process::bloom::Bloom, prelude::*};
 use vox_client::intro::{self, BLOCK, Cues, IntroClock, IntroSeed, Kit, STUDIO, colours, ease};
+
+#[path = "intro_fx/nebula.rs"]
+mod nebula;
+use nebula::{NebulaMaterial, NebulaPlugin};
 
 /// A block's material handle component.
 type Paint = MeshMaterial3d<StandardMaterial>;
@@ -103,13 +112,66 @@ const EMBER_GLOW_SLOT: usize = WORD_SLOT + 3;
 const WORD_GLOW: f32 = 1.8;
 const FLASH_GLOW: f32 = 16.0;
 const EMBER_GLOW: f32 = WORD_GLOW;
+/// The nebula's colours: a cool steel-blue gas with warm vermilion patches (the second tint is
+/// 0.35 times VERMILION, so the warm patches stay faint and the gas reads mostly cool), and its
+/// density (a wispy cloud, not a haze).
+const GAS_COOL: Color = Color::srgb(0.36, 0.42, 0.52);
+const GAS_WARM: Color = Color::srgb(0.307, 0.094, 0.061);
+const GAS_DENSITY: f32 = 1.4;
+/// The nebula's brightness: 0 until the flash, rising to PEAK by BURST, held through the galaxies,
+/// then falling to SETTLED by SETTLE_END, so the logo and the red dot read against near-black.
+const GAS_PEAK: f32 = 0.25;
+const GAS_SETTLED: f32 = 0.10;
+const SETTLE_END: f32 = 4.0;
+/// The flash's light on the gas: it starts at FLASH_GAIN times the spike and decays by exp(-4 s).
+/// Judged from the frames: the demo's spike of 6 washed out a third of the frame.
+const FLASH_GAIN: f32 = 1.5;
+const FLASH_DECAY: f32 = 4.0;
 
 fn main() {
     intro::run(intro::Intro { name: "big-bang", seconds: SECONDS, background: Color::srgb(0.0, 0.0, 0.0), build });
 }
 
 fn build(app: &mut App) {
-    app.add_systems(Startup, setup).add_systems(Update, (move_blocks, move_flash, move_ember, move_camera));
+    app.add_plugins(NebulaPlugin)
+        .add_systems(Startup, (setup, spawn_backdrop))
+        .add_systems(Update, (move_blocks, move_flash, move_ember, move_camera, animate_backdrop));
+}
+
+/// The nebula's handle, kept so the clock can light and dim it each frame.
+#[derive(Resource)]
+struct Backdrop(Handle<NebulaMaterial>);
+
+/// Spawns the gas sphere behind the burst (its radius holds the camera, which starts 24 m back).
+fn spawn_backdrop(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut nebulas: ResMut<Assets<NebulaMaterial>>) {
+    let mut gas = NebulaMaterial::new(GAS_COOL, GAS_WARM, 0.37);
+    gas.params.z = GAS_DENSITY;
+    let handle = nebula::spawn_nebula(&mut commands, &mut meshes, &mut nebulas, gas);
+    commands.insert_resource(Backdrop(handle));
+}
+
+/// The gas's overall brightness at `t`: 0 before the flash, rising to GAS_PEAK by BURST, held
+/// through the galaxies, then settling to GAS_SETTLED by SETTLE_END.
+fn backdrop_brightness(t: f32) -> f32 {
+    if t < FLASH {
+        0.0
+    } else if t < BURST {
+        GAS_PEAK * ease::smooth(frac(t, FLASH, BURST))
+    } else if t < GALAXIES {
+        GAS_PEAK
+    } else {
+        GAS_PEAK + (GAS_SETTLED - GAS_PEAK) * ease::smooth(frac(t, GALAXIES, SETTLE_END))
+    }
+}
+
+/// Animates the gas: its brightness, and the flash's light, a spike at FLASH that decays.
+fn animate_backdrop(clock: Res<IntroClock>, backdrop: Res<Backdrop>, mut nebulas: ResMut<Assets<NebulaMaterial>>) {
+    let t = clock.t;
+    let spike = if t < FLASH { 0.0 } else { (-(t - FLASH) * FLASH_DECAY).exp() };
+    if let Some(mut gas) = nebulas.get_mut(&backdrop.0) {
+        gas.params.y = backdrop_brightness(t);
+        gas.flash.w = spike * FLASH_GAIN;
+    }
 }
 
 /// Seconds of `t` through `from..to`, 0 to 1 (clamped).

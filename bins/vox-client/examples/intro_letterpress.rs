@@ -1,17 +1,28 @@
 //! Candidate 5, Letterpress (docs/design/studio-intro.md): a printing press made of STEEL blocks.
 //! A heavy platen carries the wordmark as raised INK type (backwards seen from below, as type is). It drops a
 //! little onto a PAPER sheet and hits (a thud and a short decaying shake), rests, and lifts away
-//! to show the word printed on the paper as flat INK cells. Then a small hand stamp with a 2 × 2
-//! VERMILION face and a STEEL knob comes down over the logo's red dot (a knock), leaves a flat
-//! 2 × 2 VERMILION print of the dot, and lifts out of frame. The camera starts low and close, so
-//! the platen's raised type is in view and seen from below, and rises to look straight down on
-//! the sheet, where the whole logo (word and dot) is centred and framed by its width.
+//! to show the word printed on the paper as wet INK cells. The paper is real-looking PAPER (a fibre
+//! grain, from `intro_fx/paper.rs`) and the word is pressed into it: a deboss that appears at the
+//! hit, shaded at the edge of every cell. Then a small hand stamp with a 2 × 2 VERMILION face and
+//! a STEEL knob comes down over the logo's red dot (a knock), leaves a flat 2 × 2 VERMILION print
+//! of the dot, pressed into the paper at the same moment, and lifts out of frame. The camera starts
+//! low and close, so the platen's raised type is in view and seen from below, and rises to look
+//! straight down on the sheet, where the whole logo (word and dot) is centred and framed by its
+//! width. The key light comes in low from one side for the final hold, so the grain and the
+//! impression show.
+//!
+//! The deboss is one height image per stage: the word alone until the stamp, then the word and the
+//! dot together (the same sheet material, its texture swapped at the knock).
 //!
 //! `cargo run --release -p vox-client --example intro_letterpress`
+
+#[path = "intro_fx/paper.rs"]
+mod paper;
 
 use std::f32::consts::TAU;
 
 use bevy::prelude::*;
+use paper::{PaperMaterial, PaperPlugin};
 use vox_client::intro::{self, BLOCK, Cues, IntroClock, IntroSeed, Kit, Rng, STUDIO, colours, ease};
 
 // The timeline, in seconds (docs/design/studio-intro.md, section 5).
@@ -53,6 +64,17 @@ const PRESS_TOP: f32 = 16.2;
 
 /// the ink on the paper: a film a tenth of a block thick, lying flat
 const INK_THICK: f32 = BLOCK * 0.1;
+/// how deep the impression is pressed into the paper, in metres (the deboss shader's depth; the
+/// bevel at each cell's edge is a few centimetres wide, so this is steeper than the real print)
+const DEBOSS_DEPTH: f32 = 0.06;
+/// the key light at the start (from the camera's side, high) and in the final hold: low, from the
+/// front and a little to one side (10 degrees off the camera's line, 25 degrees up). From there the
+/// press's columns cast their shadows straight back, outside the frame, while the grain and the
+/// bevels rake across the sheet.
+const KEY_START: Vec3 = Vec3::new(0.0, 8.0, 14.0);
+const KEY_END: Vec3 = Vec3::new(-1.9, 5.1, 10.7);
+const KEY_ILLUM_START: f32 = 11000.0;
+const KEY_ILLUM_END: f32 = 24000.0;
 /// the stamp's head when its fall starts, above the paper
 const STAMP_START_Y: f32 = 3.0;
 const STAMP_LIFT_TOP: f32 = 6.0;
@@ -108,8 +130,24 @@ fn main() {
 }
 
 fn build(app: &mut App) {
-    app.add_systems(Startup, setup).add_systems(Update, animate);
+    app.add_plugins(PaperPlugin).add_systems(Startup, setup).add_systems(Update, animate);
 }
+
+/// The paper sheet, its ink materials, and the two deboss images (the word alone, then the word
+/// with the dot), with the rectangle they lie in.
+#[derive(Resource)]
+struct Press {
+    sheet: Handle<PaperMaterial>,
+    word_ink: Handle<PaperMaterial>,
+    dot_ink: Handle<PaperMaterial>,
+    word_only: Handle<Image>,
+    word_and_dot: Handle<Image>,
+    rect: Vec4,
+}
+
+/// The key light (its transform and strength move from the start view to the raking final one).
+#[derive(Component)]
+struct KeyLight;
 
 /// The platen, with the type as its children.
 #[derive(Component)]
@@ -133,6 +171,11 @@ fn box_at(kit: &mut Kit, materials: &mut Assets<StandardMaterial>, colour: Color
     (mesh, material, t)
 }
 
+/// The shared cube, centred at `centre` and scaled to `size` metres (for a material of any kind).
+fn cube_at(kit: &Kit, centre: Vec3, size: Vec3) -> (Mesh3d, Transform) {
+    (Mesh3d(kit.cube.clone()), Transform::from_translation(centre).with_scale(size / BLOCK))
+}
+
 fn lerp(a: f32, b: f32, k: f32) -> f32 {
     a + (b - a) * k
 }
@@ -141,6 +184,8 @@ fn setup(
     mut commands: Commands,
     mut kit: ResMut<Kit>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut papers: ResMut<Assets<PaperMaterial>>,
+    mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut cues: ResMut<Cues>,
 ) {
@@ -148,11 +193,12 @@ fn setup(
     let dot = intro::logo_dot(STUDIO);
 
     commands.spawn((Camera3d::default(), Transform::from_translation(CAM_START_EYE).looking_at(CAM_START_AT, Vec3::Y)));
-    // a low key light from the camera's side, so the press's shadow falls off the back of the
-    // sheet instead of across the word
+    // a key light from the camera's side, so the press's shadow falls off the back of the sheet
+    // instead of across the word; it swings low and to one side for the final hold (`animate`)
     commands.spawn((
-        DirectionalLight { illuminance: 11000.0, shadow_maps_enabled: true, ..default() },
-        Transform::from_xyz(0.0, 8.0, 14.0).looking_at(Vec3::ZERO, Vec3::Y),
+        DirectionalLight { illuminance: KEY_ILLUM_START, shadow_maps_enabled: true, ..default() },
+        Transform::from_translation(KEY_START).looking_at(Vec3::ZERO, Vec3::Y),
+        KeyLight,
     ));
     // a fill light from below and in front, without shadows: it lights only faces turned down,
     // so the platen's underside shows grey behind the INK type instead of black on black
@@ -162,8 +208,32 @@ fn setup(
     ));
     commands.insert_resource(GlobalAmbientLight { brightness: 600.0, ..default() });
 
-    // the paper: its top is y = 0, where the type touches it
-    commands.spawn(box_at(&mut kit, &mut materials, colours::PAPER, Vec3::new(0.0, -0.125, 0.0), Vec3::new(40.0, 0.25, 40.0)));
+    // the paper: its top is y = 0, where the type touches it. The deboss images cover the logo's
+    // cells in the logo's frame, centred on the sheet's origin (the same mapping as `sheet`), and
+    // the sheet starts with no impression (depth 0) until the hit.
+    let size = intro::logo_size(STUDIO);
+    let mut word_and_dot = cells.clone();
+    word_and_dot.extend(dot.iter().copied());
+    let word_only = paper::deboss_texture(&mut images, &cells, size);
+    let word_and_dot_tex = paper::deboss_texture(&mut images, &word_and_dot, size);
+    let rect = paper::deboss_rect(size, Vec2::ZERO);
+    let mut sheet_material = paper::paper(colours::PAPER);
+    sheet_material.extension.set_deboss(rect, 0.0, word_only.clone());
+    let sheet_handle = papers.add(sheet_material);
+    let (sheet_mesh, sheet_transform) = cube_at(&kit, Vec3::new(0.0, -0.125, 0.0), Vec3::new(40.0, 0.25, 40.0));
+    commands.spawn((sheet_mesh, MeshMaterial3d(sheet_handle.clone()), sheet_transform));
+
+    // the wet inks: the word's and the dot's, one shared material each
+    let word_ink = papers.add(paper::ink(colours::INK));
+    let dot_ink = papers.add(paper::ink(colours::VERMILION));
+    commands.insert_resource(Press {
+        sheet: sheet_handle,
+        word_ink: word_ink.clone(),
+        dot_ink: dot_ink.clone(),
+        word_only,
+        word_and_dot: word_and_dot_tex,
+        rect,
+    });
 
     // the press frame: two thin columns and a top beam, all steel
     for side in [-1.0, 1.0] {
@@ -207,14 +277,21 @@ fn setup(
     // the word's cells, lying flat on the paper; they start as nothing and grow at the hit
     for c in &cells {
         let rest = sheet(*c);
-        commands.spawn((box_at(&mut kit, &mut materials, colours::INK, rest, Vec3::new(BLOCK, 0.02, BLOCK)), PrintCell { rest, at: HIT }));
+        commands.spawn((
+            Mesh3d(kit.cube.clone()),
+            MeshMaterial3d(word_ink.clone()),
+            Transform::from_translation(rest).with_scale(Vec3::ZERO),
+            PrintCell { rest, at: HIT },
+        ));
     }
 
     // the dot's print: flat VERMILION cells on the paper, grown when the stamp presses
     for c in &dot {
         let rest = sheet(*c);
         commands.spawn((
-            box_at(&mut kit, &mut materials, colours::VERMILION, rest, Vec3::new(BLOCK, 0.02, BLOCK)),
+            Mesh3d(kit.cube.clone()),
+            MeshMaterial3d(dot_ink.clone()),
+            Transform::from_translation(rest).with_scale(Vec3::ZERO),
             PrintCell { rest, at: STAMP_PRESS },
         ));
     }
@@ -243,16 +320,41 @@ fn setup(
 
 // The `Without` filters keep the queries disjoint (Bevy needs that to borrow Transform mutably
 // in several of them), so the complex types are the price of the one system.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn animate(
     clock: Res<IntroClock>,
     seed: Res<IntroSeed>,
+    press: Res<Press>,
+    mut papers: ResMut<Assets<PaperMaterial>>,
     mut camera: Query<&mut Transform, With<Camera3d>>,
+    mut key: Query<(&mut Transform, &mut DirectionalLight), (With<KeyLight>, Without<Camera3d>, Without<Platen>, Without<PrintCell>, Without<Stamp>)>,
     mut platen: Query<&mut Transform, (With<Platen>, Without<Camera3d>, Without<PrintCell>, Without<Stamp>)>,
     mut prints: Query<(&PrintCell, &mut Transform), (Without<Camera3d>, Without<Platen>, Without<Stamp>)>,
     mut stamp: Query<(&mut Transform, &mut Visibility), (With<Stamp>, Without<Camera3d>, Without<Platen>, Without<PrintCell>)>,
 ) {
     let t = clock.t;
+
+    // the paper: the impression presses in at the hit (depth 0 before it, so no shading), and the
+    // dot's part joins it at the knock, by swapping in the image with both. The wet inks and the
+    // paper all read the clock for their ripples and grain.
+    let press_k = ease::smooth(clock.progress(HIT, HIT + 0.2));
+    let deboss_tex = if t >= STAMP_PRESS { press.word_and_dot.clone() } else { press.word_only.clone() };
+    if let Some(mut m) = papers.get_mut(&press.sheet) {
+        paper::set_time(&mut m, t);
+        m.extension.set_deboss(press.rect, DEBOSS_DEPTH * press_k, deboss_tex);
+    }
+    for h in [&press.word_ink, &press.dot_ink] {
+        if let Some(mut m) = papers.get_mut(h) {
+            paper::set_time(&mut m, t);
+        }
+    }
+
+    // the key light: from the start view to the low, raking view, as the camera rises
+    let k_light = ease::smooth(clock.progress(RISE_START, RISE_END));
+    for (mut tr, mut light) in &mut key {
+        *tr = Transform::from_translation(KEY_START.lerp(KEY_END, k_light)).looking_at(Vec3::ZERO, Vec3::Y);
+        light.illuminance = lerp(KEY_ILLUM_START, KEY_ILLUM_END, k_light);
+    }
 
     // the platen: drops onto the paper, rests, then lifts clear of the final camera
     let platen_y = if t < LIFT_START {

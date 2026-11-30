@@ -7,26 +7,34 @@
 // sphere-traces the field, and discards on a miss. A hit writes its own depth, so the liquid sits
 // correctly against the paper and the voxels it turns into.
 //
-// Nothing here reads globals.time: the example puts IntroClock::t in params.z, so a recording is
-// the same every run.
+// Nothing moves by itself: the balls' places come from the example, which sets them from
+// IntroClock::t each frame, so a recording is the same every run (globals.time is never read).
+//
+// On a camera without HDR, Bevy tone maps inside each material's shader rather than in a pass
+// of its own, so the liquid does too (as portal.wesl does): otherwise a red drop would not match
+// the red blocks it turns into, and its highlight would clip where theirs roll off.
 
 import bevy_pbr::render::{
     forward_io::VertexOutput,
     mesh_view_bindings::view,
 };
+@if(TONEMAP_IN_SHADER)
+import bevy_core_pipeline::tonemapping::tone_mapping;
 
 // the balls: world-space centre in xyz, radius in w (0 = unused)
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> balls: array<vec4<f32>, 32>;
-// x: how many balls, y: smoothness k (metres), z: the intro clock (seconds)
+// x: how many balls, y: smoothness k (metres), z: the intro clock (seconds; not used yet)
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> params: vec4<f32>;
 // xyz: the direction towards the light
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var<uniform> light: vec4<f32>;
 // the proxy box, world space
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var<uniform> box_min: vec4<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(4) var<uniform> box_max: vec4<f32>;
+// xyz: the liquid's body colour in linear light (ink by default); w: how much blue-black thin
+// liquid lets through (1 for ink, 0 for a coloured liquid)
+@group(constants::MATERIAL_BIND_GROUP) @binding(5) var<uniform> tint: vec4<f32>;
 
-// the studio's colours, in linear light
-const INK = vec3<f32>(0.0044, 0.0056, 0.0080);
+// the paper's colour, in linear light (the room the liquid reflects)
 const PAPER = vec3<f32>(0.890, 0.864, 0.791);
 
 const STEPS = 72;
@@ -116,12 +124,15 @@ fn fragment(in: VertexOutput) -> Out {
     let p = ro + rd * t;
     let n = normal_at(p);
     let v = -rd;
-    let l = normalize(light.xyz);
+    // guarded: a zero light direction, or a light exactly behind the view, would give NaN, and
+    // NaN pixels spread through bloom
+    let l = light.xyz / max(length(light.xyz), 1e-6);
     let ndl = max(dot(n, l), 0.0);
     let ndv = max(dot(n, v), 0.0);
 
     // wet ink: nearly black, a hard highlight, a broad softbox glint, and the pale room in the rim
-    let h = normalize(l + v);
+    let lv = l + v;
+    let h = lv / max(length(lv), 1e-6);
     let spec = pow(max(dot(n, h), 0.0), 260.0) * 7.0;
     let r = reflect(-v, n);
     let glint = pow(max(dot(r, l), 0.0), 28.0) * 0.28;
@@ -131,13 +142,15 @@ fn fragment(in: VertexOutput) -> Out {
     // thin liquid (a small drop, a rim) lets a little blue-black through
     let inner = scene(p - n * 0.05);
     let thin = clamp(1.0 + inner / 0.05, 0.0, 1.0);
-    let tint = vec3<f32>(0.008, 0.020, 0.055) * thin * (0.4 + 0.6 * ndl);
+    let blue = vec3<f32>(0.008, 0.020, 0.055) * tint.w * thin * (0.4 + 0.6 * ndl);
 
-    var col = INK * (0.35 + 0.65 * ndl) + tint + room * fres * 0.6 + PAPER * (spec + glint);
+    var col = tint.xyz * (0.35 + 0.65 * ndl) + blue + room * fres * 0.6 + PAPER * (spec + glint);
     col = max(col, vec3<f32>(0.0));
 
     let clip = view.clip_from_world * vec4<f32>(p, 1.0);
     out.color = vec4<f32>(col, 1.0);
+    @if(TONEMAP_IN_SHADER)
+    out.color = tone_mapping(out.color, view.color_grading);
     out.depth = clip.z / clip.w;
     return out;
 }

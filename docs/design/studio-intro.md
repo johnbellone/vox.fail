@@ -58,7 +58,7 @@ stands upright on the paper, while the camera swings from above to face it. A fe
 as small flat splats on the paper in front of the word. **The dot:** once the word stands, one
 last drop falls from above into the dot's place, red as it lands (`pop`), and sits there as the
 logo's full stop. 0 – 0.8 s the fall; 0.8 – 1.6 s the splash and the hang; 1.6 – 3.0 s the
-gathering; 3.0 – 3.4 s the red drop; then the logo holds.
+gathering; 3.0 – 3.6 s the red drop; then the logo holds.
 
 ### 2. Plotter (`plotter`)
 

@@ -64,6 +64,7 @@ fn animate(clock: Res<IntroClock>, handles: Res<Handles>, mut nebulas: ResMut<As
     let brightness = 0.35 * rise * (1.0 - fade) + 0.15 * rise * fade;
     if let Some(mut m) = nebulas.get_mut(&handles.0) {
         m.params.y = brightness;
+        // stronger than Big bang uses (1.5): the demo shows off how the flash lights the gas
         m.flash = Vec4::new(0.0, 0.0, 0.0, spike * 6.0);
     }
 }
