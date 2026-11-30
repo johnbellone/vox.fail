@@ -241,6 +241,12 @@ pub(super) async fn set_character(State(d): State<Directory>, h: HeaderMap, Json
 pub(super) async fn token(State(d): State<Directory>, h: HeaderMap) -> Res<Json<Value>> {
     json_only(&h)?;
     let (id, name) = d.account(&h).ok_or(ApiError(StatusCode::UNAUTHORIZED, "sign in first".into()))?;
+    launch_token(&d, id, name)
+}
+
+/// A launch token for `id` as `name`, with its character: what `POST /api/token` answers, and
+/// what a Steam ticket is exchanged for (`tickets.rs`), so both give the same thing.
+pub(super) fn launch_token(d: &Directory, id: u64, name: String) -> Res<Json<Value>> {
     let character = d.character(id).ok_or_else(|| bad("make your character first"))?;
     let t = now();
     let claims = Claims { account: id, name: name.clone(), character: character.clone(), issued: t, expires: t + auth::LIFETIME };

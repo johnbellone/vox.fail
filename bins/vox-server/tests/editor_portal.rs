@@ -155,7 +155,7 @@ fn pose(at: [f32; 3]) -> ToServer {
 }
 
 fn portal(name: &str, at: [f32; 3], to: Dest, key: Option<i64>) -> Component {
-    Component::Portal(Portal { name: name.into(), at, axis: Axis::X, size: [4.0, 6.0], yaw: 0.0, level: "yard".into(), to, key })
+    Component::Portal(Portal { name: name.into(), at, axis: Axis::X, size: [8.0, 12.0], yaw: 0.0, level: "yard".into(), to, key })
 }
 
 /// A portal row as the directory's rules give it: its destination world (`to`) and that world's
@@ -169,7 +169,7 @@ fn row(key: i64, at: [f64; 3], size: [f64; 2], yaw: f64) -> Value {
 
 /// A paired portal's row: it leads to its other end (`pair`), which arrives at `arrive`.
 fn paired(key: i64, at: [f64; 3], pair: i64, arrive: [f64; 3]) -> Value {
-    let mut r = row(key, at, [4.0, 6.0], 0.0);
+    let mut r = row(key, at, [8.0, 12.0], 0.0);
     r["pair"] = json!(pair);
     r["arrive"] = json!(arrive);
     r
@@ -194,11 +194,22 @@ struct Stand {
     slow_rules: Mutex<Option<Duration>>,
     /// how many refunds are answered with an error first
     refund_fails: Mutex<usize>,
+    /// the answer to each charged request, by its request id (`idem`): a repeat is answered with
+    /// it and charged nothing, as the directory answers a repeat from its record
+    answers: Mutex<HashMap<String, Value>>,
+    /// how late each charged answer is sent, in order (none once the queue is empty): the charge
+    /// is recorded at once, as the directory does, and only the answer travels late
+    answer_delays: Mutex<std::collections::VecDeque<Duration>>,
 }
 
 impl Stand {
     fn calls_to(&self, path: &str) -> Vec<Value> {
         self.calls.lock().unwrap().iter().filter(|(p, _)| p == path).map(|(_, b)| b.clone()).collect()
+    }
+
+    /// How many requests were charged (a repeat of one is not).
+    fn charges(&self) -> usize {
+        self.answers.lock().unwrap().len()
     }
 
     fn set_rules(&self, plots: Vec<Value>, portals: Vec<Value>) {
@@ -212,8 +223,8 @@ impl Stand {
 
 /// The stand-in directory. Editors are account 7 alone. A portal charge is answered by account:
 /// 6 has no Authority (402), 9's directory fails (500), 10's answer is slow (1.5 s, so a test can
-/// change the plots meanwhile); anyone else is charged and placed. Calls are recorded before
-/// they are answered.
+/// change the plots meanwhile), 11's portal was refunded (409); anyone else is charged and placed.
+/// Calls are recorded before they are answered.
 async fn directory(st: Arc<Stand>) -> String {
     let app = axum::Router::new()
         .route(
@@ -251,21 +262,41 @@ async fn directory(st: Arc<Stand>) -> String {
                         match body["account"].as_u64() {
                             Some(6) => (StatusCode::PAYMENT_REQUIRED, Json(json!({ "error": "that takes 40 authority and you have 0" }))).into_response(),
                             Some(9) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                            Some(11) => (StatusCode::CONFLICT, Json(json!({ "error": "that portal was refunded" }))).into_response(),
                             account => {
-                                // the first charge is key 100 (this call is already recorded, so count from 99)
-                                let key = 99 + st.calls_to("portal").len() as i64;
-                                if *st.on_make.lock().unwrap() {
-                                    // the directory's list has the new row before it answers
-                                    st.rules.lock().unwrap()["portals"].as_array_mut().unwrap().push(json!({
-                                        "key": key, "name": format!("yard ({key})"), "at": body["at"], "axis": body["axis"],
-                                        "size": body["size"], "yaw": body["yaw"], "level": "yard", "url": "/w/yard/ws",
-                                        "arrive": [0.5, 0.0, 0.5], "to": "yard",
-                                    }));
+                                // a repeat of a charged request is answered as the first was
+                                let idem = body["idem"].as_str().map(String::from);
+                                // every answer, a repeat's too, may be sent late (see `answer_delays`)
+                                let late = st.answer_delays.lock().unwrap().pop_front();
+                                let done = idem.as_ref().and_then(|i| st.answers.lock().unwrap().get(i).cloned());
+                                let answer = match done {
+                                    Some(done) => done,
+                                    None => {
+                                        // the first charge is key 100 (this call is already recorded, so count from 99)
+                                        let key = 99 + st.calls_to("portal").len() as i64;
+                                        if *st.on_make.lock().unwrap() {
+                                            // the directory's list has the new row before it answers
+                                            st.rules.lock().unwrap()["portals"].as_array_mut().unwrap().push(json!({
+                                                "key": key, "name": format!("yard ({key})"), "at": body["at"], "axis": body["axis"],
+                                                "size": body["size"], "yaw": body["yaw"], "level": "yard", "url": "/w/yard/ws",
+                                                "arrive": [0.5, 0.0, 0.5], "to": "yard",
+                                            }));
+                                        }
+                                        let answer = json!({ "key": key, "at": body["at"], "name": format!("yard ({key})") });
+                                        // recorded before any wait, as the directory charges before it answers
+                                        if let Some(i) = idem {
+                                            st.answers.lock().unwrap().insert(i, answer.clone());
+                                        }
+                                        if account == Some(10) {
+                                            tokio::time::sleep(Duration::from_millis(1500)).await;
+                                        }
+                                        answer
+                                    }
+                                };
+                                if let Some(d) = late {
+                                    tokio::time::sleep(d).await;
                                 }
-                                if account == Some(10) {
-                                    tokio::time::sleep(Duration::from_millis(1500)).await;
-                                }
-                                Json(json!({ "key": key, "at": body["at"], "name": format!("yard ({key})") })).into_response()
+                                Json(answer).into_response()
                             }
                         }
                     }
@@ -331,7 +362,9 @@ async fn directory(st: Arc<Stand>) -> String {
             post({
                 let st = st.clone();
                 move |Json(body): Json<Value>| {
-                    st.calls.lock().unwrap().push(("portal/remove".into(), body));
+                    st.calls.lock().unwrap().push(("portal/remove".into(), body.clone()));
+                    // the row goes from the directory's list with the portal, as it does there
+                    st.rules.lock().unwrap()["portals"].as_array_mut().unwrap().retain(|r| r["key"] != body["key"]);
                     async { Json(json!({ "removed": true })) }
                 }
             }),
@@ -386,7 +419,7 @@ async fn editor_portal_builder_is_charged_once_and_everyone_sees_it() {
     assert_eq!(asks.len(), 1, "one charge for one edit");
     assert_eq!(asks[0]["to"], json!("yard"));
     assert_eq!(asks[0]["axis"], json!("x"));
-    assert_eq!(asks[0]["size"], json!([4.0, 6.0]));
+    assert_eq!(asks[0]["size"], json!([8.0, 12.0]));
     // a hash of the world, account, connection and edit id: always 32 hex characters, which
     // the directory accepts whatever the world is called
     assert!(
@@ -394,6 +427,48 @@ async fn editor_portal_builder_is_charged_once_and_everyone_sees_it() {
         "the request id is 32 hex characters"
     );
     assert!(st.calls_to("portal/refund").is_empty(), "a placed portal is not refunded");
+}
+
+/// A builder's edit answered after the client has gone: the charge and the portal stand (the world
+/// placed it), but the client never read the answer. It reconnects and sends the same edit with the
+/// same id, as the page does. That is one charge, one portal, and the retry is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_portal_a_retry_after_a_reconnect_is_charged_once() {
+    let st = Arc::new(Stand::default());
+    st.set_rules(vec![plot(&[8])], vec![]);
+    // the directory's list has the charged row, as it does there (else the world drops the portal)
+    *st.on_make.lock().unwrap() = true;
+    let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
+    let mut watcher = join(&url, "Di", 7).await;
+    let put = ToServer::Put { id: 1, entity: None, expect: None, component: portal("door", [3.5, 0.0, 2.5], Dest::World { world: "yard".into() }, None) };
+
+    // the first connection: the portal is placed, then the client drops before reading the answer
+    let mut first = join(&url, "Cy", 8).await;
+    send(&mut first.ws, &pose([2.5, 0.0, 2.5])).await;
+    send(&mut first.ws, &put).await;
+    let placed = next_entities(&mut watcher.ws).await;
+    assert!(keyed(&placed, 100).is_some(), "the portal is placed");
+    drop(first);
+
+    // the player reconnects and sends the same edit with the same id
+    let mut again = join(&url, "Cy", 8).await;
+    let seen = again.entities.iter().filter(|c| matches!(&c.component, Some(Component::Portal(p)) if p.key == Some(100))).count();
+    assert_eq!(seen, 1, "the portal is in the world once");
+    send(&mut again.ws, &pose([2.5, 0.0, 2.5])).await;
+    send(&mut again.ws, &put).await;
+    let done = until(&mut again.ws, |m| match m {
+        ToClient::EntityDone { id, .. } => Some(id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(done, 1, "the retry is answered");
+
+    let asks = st.calls_to("portal");
+    assert_eq!(asks.len(), 2, "both requests reached the directory");
+    assert_eq!(asks[0]["idem"], asks[1]["idem"], "the same request id on both connections");
+    assert_eq!(st.charges(), 1, "the retry is answered from the directory's record, not charged again");
+    let more = quiet_for(&mut watcher.ws, Duration::from_millis(300)).await;
+    assert!(more.iter().all(|c| !matches!(c.component, Some(Component::Portal(_)))), "no second portal is placed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -413,6 +488,91 @@ async fn editor_portal_plot_released_while_asked_is_refunded_and_refused() {
     assert_eq!(refunds.len(), 1, "the charge is given back");
     assert_eq!(refunds[0]["key"], json!(100));
     assert!(quiet_for(&mut a.ws, Duration::from_millis(200)).await.is_empty(), "nothing was placed");
+}
+
+/// The portal the builder proposes in these tests (its key is none: a new portal).
+fn new_portal_put(id: u32) -> ToServer {
+    ToServer::Put { id, entity: None, expect: None, component: portal("door", [3.5, 0.0, 2.5], Dest::World { world: "yard".into() }, None) }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_portal_a_refunded_request_asked_again_is_changed_not_unavailable() {
+    let st = Arc::new(Stand::default());
+    st.set_rules(vec![plot(&[11])], vec![]);
+    let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
+    // the directory answers 409 for a request whose portal was refunded: the edit is final
+    let mut a = join(&url, "Rae", 11).await;
+    send(&mut a.ws, &pose([2.5, 0.0, 2.5])).await;
+    send(&mut a.ws, &new_portal_put(1)).await;
+    assert_eq!(next_refusal(&mut a.ws).await, (1, EntityWhy::Changed));
+    assert!(st.calls_to("portal/refund").is_empty(), "nothing was charged, so nothing is refunded");
+}
+
+/// The first charge's answer travels late. The player reconnects and resends the edit with its id;
+/// the directory answers the repeat from its record at once, so the retry places the portal first.
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_portal_a_late_answer_after_the_retry_placed_it_is_not_refunded() {
+    let st = Arc::new(Stand::default());
+    st.set_rules(vec![plot(&[8])], vec![]);
+    *st.on_make.lock().unwrap() = true;
+    st.answer_delays.lock().unwrap().push_back(Duration::from_millis(1500));
+    let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
+    let mut watcher = join(&url, "Di", 7).await;
+    let mut first = join(&url, "Cy", 8).await;
+    send(&mut first.ws, &pose([2.5, 0.0, 2.5])).await;
+    send(&mut first.ws, &new_portal_put(1)).await;
+    wait_until("the charge to be asked", || !st.calls_to("portal").is_empty()).await;
+    drop(first);
+
+    let mut again = join(&url, "Cy", 8).await;
+    send(&mut again.ws, &pose([2.5, 0.0, 2.5])).await;
+    send(&mut again.ws, &new_portal_put(1)).await;
+    let done = until(&mut again.ws, |m| match m {
+        ToClient::EntityDone { id, .. } => Some(id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(done, 1, "the retry is answered");
+    let placed = next_entities(&mut watcher.ws).await;
+    assert!(keyed(&placed, 100).is_some(), "the retry placed the portal");
+
+    // the first answer arrives now, for a player who has gone: the portal stays and nothing is refunded
+    let more = quiet_for(&mut watcher.ws, Duration::from_millis(2000)).await;
+    assert!(more.iter().all(|c| !matches!(c.component, Some(Component::Portal(_)))), "no second portal is placed");
+    assert!(st.calls_to("portal/refund").is_empty(), "the portal is placed, so its charge is not refunded");
+    assert_eq!(st.charges(), 1, "one charge for the one edit");
+}
+
+/// The first charge's answer arrives while the retry still waits for its own (which is slower). The
+/// player is gone, but the retry's request is open: nothing is refunded, and the retry's answer places it.
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_portal_a_late_answer_is_not_refunded_while_the_retry_still_waits() {
+    let st = Arc::new(Stand::default());
+    st.set_rules(vec![plot(&[8])], vec![]);
+    *st.on_make.lock().unwrap() = true;
+    // the first answer after 1 s, the retry's after 2 s
+    st.answer_delays.lock().unwrap().extend([Duration::from_millis(1000), Duration::from_millis(2000)]);
+    let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
+    let mut watcher = join(&url, "Di", 7).await;
+    let mut first = join(&url, "Cy", 8).await;
+    send(&mut first.ws, &pose([2.5, 0.0, 2.5])).await;
+    send(&mut first.ws, &new_portal_put(1)).await;
+    wait_until("the charge to be asked", || !st.calls_to("portal").is_empty()).await;
+    drop(first);
+
+    let mut again = join(&url, "Cy", 8).await;
+    send(&mut again.ws, &pose([2.5, 0.0, 2.5])).await;
+    send(&mut again.ws, &new_portal_put(1)).await;
+    let done = until(&mut again.ws, |m| match m {
+        ToClient::EntityDone { id, .. } => Some(id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(done, 1, "the retry is answered");
+    let placed = next_entities(&mut watcher.ws).await;
+    assert!(keyed(&placed, 100).is_some(), "the retry's answer placed the portal");
+    assert!(st.calls_to("portal/refund").is_empty(), "the first answer found the retry waiting: no refund");
+    assert_eq!(st.charges(), 1, "one charge for the one edit");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -498,7 +658,7 @@ fn with_keyed_portal(st: &Stand, portals: Vec<Value>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_builder_moves_its_own_keyed_portal_through_the_directory() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     // the builder moves it: the directory moves it first, then the world applies the change
@@ -527,7 +687,7 @@ async fn editor_portal_builder_moves_its_own_keyed_portal_through_the_directory(
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_an_editor_cannot_move_or_remove_a_players_keyed_portal() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     // a player's portal belongs to its owner: refused here, with no call to the directory
@@ -547,7 +707,7 @@ async fn editor_portal_an_editor_cannot_move_or_remove_a_players_keyed_portal() 
 async fn editor_portal_a_builder_repoints_its_portal_to_another_pair_through_link() {
     let st = Arc::new(Stand::default());
     // 42 leads to the world; 43 is another of the builder's portals
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0), row(43, [7.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0), row(43, [7.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut a = join(&url, "Cy", 8).await;
@@ -566,7 +726,7 @@ async fn editor_portal_a_builder_repoints_its_portal_to_another_pair_through_lin
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_walking_into_a_world_portal_travels_to_its_rows_url() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut a = join(&url, "Di", 7).await;
@@ -601,7 +761,7 @@ async fn editor_portal_walking_into_a_pair_travels_to_the_other_end() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_remove_of_a_keyed_portal_waits_for_the_directory() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     // builder 8 removes its own keyed portal (no refund: the directory does not give Authority back here)
@@ -612,6 +772,41 @@ async fn editor_portal_remove_of_a_keyed_portal_waits_for_the_directory() {
     let gone = next_entities(&mut a.ws).await;
     assert_eq!(gone, vec![EntityChange { seq: gone[0].seq, entity: c.entity, component: None }]);
     assert_eq!(st.calls_to("portal/remove"), vec![json!({ "key": 42, "world": "test", "account": 8 })]);
+}
+
+/// Undo of a placed Basic portal (a Remove of its keyed portal), then redo (a Create of the same
+/// component, key and all). A new portal must carry no key (`vox-core::edit::check_put`), so the
+/// redo is refused before any charge is asked: net Authority is one charge, and the removal
+/// refunds nothing (`remove_portal` in the directory).
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_portal_redo_after_undo_is_charged_once_net() {
+    let st = Arc::new(Stand::default());
+    st.set_rules(vec![plot(&[8])], vec![]);
+    *st.on_make.lock().unwrap() = true;
+    let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
+    let mut a = join(&url, "Cy", 8).await;
+    send(&mut a.ws, &pose([2.5, 0.0, 2.5])).await;
+
+    // place: charged once, placed with the directory's key
+    send(&mut a.ws, &ToServer::Put { id: 1, entity: None, expect: None, component: portal("door", [3.5, 0.0, 2.5], Dest::World { world: "yard".into() }, None) }).await;
+    let made = next_entities(&mut a.ws).await;
+    let placed = portal_of(&made[0]).clone();
+    assert_eq!(placed.key, Some(100));
+
+    // undo: the keyed portal is removed through the directory
+    send(&mut a.ws, &ToServer::Remove { id: 2, entity: made[0].entity, expect: Some(made[0].seq) }).await;
+    let gone = next_entities(&mut a.ws).await;
+    assert_eq!(gone, vec![EntityChange { seq: gone[0].seq, entity: made[0].entity, component: None }]);
+    assert_eq!(st.calls_to("portal/remove"), vec![json!({ "key": 100, "world": "test", "account": 8 })]);
+
+    // redo: a Create of the same component, as the editor sends it (its key kept)
+    send(&mut a.ws, &ToServer::Put { id: 3, entity: None, expect: None, component: Component::Portal(placed) }).await;
+    assert_eq!(next_refusal(&mut a.ws).await, (3, EntityWhy::NotYours));
+    assert!(quiet_for(&mut a.ws, Duration::from_millis(300)).await.is_empty(), "nothing was placed");
+
+    let charges = st.calls_to("portal").len();
+    let refunds = st.calls_to("portal/refund").len();
+    assert_eq!(charges - refunds, 1, "one net charge for one portal: {charges} charges, {refunds} refunds");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -658,7 +853,7 @@ async fn editor_portal_a_new_portal_is_walkable_once_the_directory_has_it() {
 async fn editor_portal_a_repointed_portal_travels_to_its_new_pair_at_once() {
     let st = Arc::new(Stand::default());
     // 42 leads to the world; 43 is another of the builder's portals
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0), row(43, [7.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0), row(43, [7.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let mut cfg = asking(&directory(st.clone()).await);
     cfg.rules_every = Duration::from_secs(60);
     let (_server, url) = serve(cfg).await;
@@ -764,7 +959,7 @@ async fn editor_portal_with_no_id_left_is_refused_and_the_charge_refunded() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_reconcile_an_unchanged_list_broadcasts_nothing() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut w = join(&url, "Di", 7).await;
@@ -775,7 +970,7 @@ async fn editor_portal_reconcile_an_unchanged_list_broadcasts_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_reconcile_a_changed_value_replaces_it_at_the_same_id() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut w = join(&url, "Di", 7).await;
@@ -795,7 +990,7 @@ async fn editor_portal_reconcile_a_changed_value_replaces_it_at_the_same_id() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_reconcile_a_dropped_key_is_removed_live() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut w = join(&url, "Di", 7).await;
@@ -808,7 +1003,7 @@ async fn editor_portal_reconcile_a_dropped_key_is_removed_live() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_reconcile_a_duplicate_key_keeps_the_first() {
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0), row(42, [7.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0), row(42, [7.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let w = join(&url, "Di", 7).await;
@@ -820,7 +1015,7 @@ async fn editor_portal_reconcile_a_duplicate_key_keeps_the_first() {
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_reconcile_a_row_without_a_key_is_skipped() {
     let st = Arc::new(Stand::default());
-    let mut keyless = row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0);
+    let mut keyless = row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0);
     keyless.as_object_mut().unwrap().remove("key");
     with_keyed_portal(&st, vec![keyless]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
@@ -835,12 +1030,12 @@ async fn editor_portal_reconcile_a_malformed_row_removes_its_portal() {
     // deliberately: the directory is the record of keyed portals, so a row it sends that does not
     // read as a doorway means the portal is gone from its list, and it is removed here too
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut w = join(&url, "Di", 7).await;
     let before = keyed(&w.entities, 42).unwrap().clone();
-    let mut bad = row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0);
+    let mut bad = row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0);
     bad.as_object_mut().unwrap().remove("level");
     with_keyed_portal(&st, vec![bad]);
     let gone = next_entities(&mut w.ws).await;
@@ -852,7 +1047,7 @@ async fn editor_portal_startup_reconciles_before_anyone_joins() {
     // the first rules fetch comes at once when the world starts (restore runs before it), so the
     // portals are placed without any further change
     let st = Arc::new(Stand::default());
-    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [4.0, 6.0], 0.0)]);
+    with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let w = join(&url, "Di", 7).await;

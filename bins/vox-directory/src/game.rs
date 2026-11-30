@@ -47,9 +47,10 @@ pub const COST_PLOT: i64 = 20;
 pub const COST_PORTAL: i64 = 30;
 pub const COST_CURRENCY: i64 = 100;
 pub const COST_RAID: i64 = 10;
-/// Earning: one authority per this many minutes in a world, and per this many blocks placed,
-/// up to `DAILY` a day. A wall the same size in metres takes four times the quarter-metre
-/// blocks it took in half-metre ones, so the blocks per authority went up four times too.
+/// Earning: one authority per this many minutes in a world (minutes the player moved, see
+/// `Presence::active`), and per this many blocks added net, up to `DAILY` a day. A wall the same
+/// size in metres takes four times the quarter-metre blocks it took in half-metre ones, so the
+/// blocks per authority went up four times too.
 pub const MINUTES_PER: i64 = 10;
 pub const EDITS_PER: i64 = 200;
 /// The most blocks placed a world may report for one player in one report (a minute).
@@ -595,12 +596,10 @@ const DEFAULT_SIZE: [f64; 2] =
     [vox_core::portal::DEFAULT_SIZE[0] as f64, vox_core::portal::DEFAULT_SIZE[1] as f64];
 const DEFAULT_YAW: f64 = 0.0;
 
-/// A doorway's size is 2 to 4 m wide and 3 to 8 m high (the editor's limits), in blocks, with
-/// finite numbers.
+/// A doorway's size is 2 to 4 m wide and 3 to 8 m high, in blocks: the same rule the world
+/// checks (`vox_core::edit::basic_portal_size_ok`), so the two cannot disagree.
 fn size_ok(s: [f32; 2]) -> bool {
-    use vox_core::in_blocks;
-    let (wide, high) = (in_blocks(2.0)..=in_blocks(4.0), in_blocks(3.0)..=in_blocks(8.0));
-    s.iter().all(|v| v.is_finite()) && wide.contains(&s[0]) && high.contains(&s[1])
+    vox_core::edit::basic_portal_size_ok(s)
 }
 
 /// Where a player portal goes: its plot (already checked to be the account's), the world, the
@@ -1112,8 +1111,17 @@ pub struct Report {
 pub struct Presence {
     pub account: u64,
     pub at: Option<[f64; 3]>,
+    /// blocks added net since the last report (the world counts them; a break owes them back)
     #[serde(default)]
     pub edits: i64,
+    /// whether the player moved since the last report: only then does a minute count toward
+    /// `MINUTES_PER`. Missing from older world servers' reports, which count as active, as before.
+    #[serde(default = "yes")]
+    pub active: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub(crate) async fn report(State(d): State<Directory>, h: HeaderMap, Json(r): Json<Report>) -> Res<Json<Value>> {
@@ -1149,15 +1157,17 @@ pub(crate) async fn report(State(d): State<Directory>, h: HeaderMap, Json(r): Js
             )
             .map_err(oops)?;
         }
-        earned_total += earn(&tx, p.account, p.edits.clamp(0, EDITS_REPORTED_MOST), &wname)?;
+        earned_total += earn(&tx, p.account, p.edits.clamp(0, EDITS_REPORTED_MOST), &wname, p.active)?;
     }
     let finished = raids(&tx, &r.world, &wname, &here)?;
     tx.commit().map_err(oops)?;
     Ok(Json(json!({ "players": here.len(), "earned": earned_total, "raids_finished": finished })))
 }
 
-/// A minute in a world with `edits` blocks placed: authority as it adds up. Returns how much.
-fn earn(db: &Connection, account: u64, edits: i64, world: &str) -> Res<i64> {
+/// A report from a world: `edits` blocks added net, and a minute if the player was `active` (moved
+/// since the last report; an idle minute is not counted at all, so it costs no progress either).
+/// Blocks earn whether or not the player moved. Returns the authority earned.
+fn earn(db: &Connection, account: u64, edits: i64, world: &str, active: bool) -> Res<i64> {
     let today = day();
     let (mut minutes, mut placed, mut earned, was) = db
         .query_row("SELECT minutes, edits, earned, day FROM activity WHERE account = ?1", params![account as i64], |r| {
@@ -1169,7 +1179,9 @@ fn earn(db: &Connection, account: u64, edits: i64, world: &str) -> Res<i64> {
     if was != today {
         earned = 0;
     }
-    minutes += 1;
+    if active {
+        minutes += 1;
+    }
     placed += edits;
     let due = minutes / MINUTES_PER + placed / EDITS_PER;
     minutes %= MINUTES_PER;
@@ -1585,3 +1597,27 @@ async fn instance_for(d: &Directory, account: u64, template: &str) -> Res<String
 /// Most raid parties a world's rules list, and most members shown for each.
 const PARTIES_MAX: usize = 500;
 const PARTY_MEMBERS_MAX: usize = 24;
+
+#[cfg(test)]
+mod tests {
+    use super::size_ok;
+
+    /// The directory and the world must refuse the same portal sizes: a size the directory takes
+    /// and the world refuses (or the other way round) is a doorway that can be made and not kept.
+    #[test]
+    fn the_directory_takes_exactly_the_sizes_the_world_takes() {
+        for w in 0..40 {
+            for h in 0..40 {
+                let s = [w as f32, h as f32];
+                assert_eq!(size_ok(s), vox_core::edit::basic_portal_size_ok(s), "{s:?}");
+            }
+        }
+        for s in [[f32::NAN, 12.0], [8.0, f32::INFINITY], [f32::NEG_INFINITY, 12.0]] {
+            assert!(!size_ok(s) && !vox_core::edit::basic_portal_size_ok(s), "{s:?}");
+        }
+        // The page's own limits (state.ts BASIC_WIDTH, BASIC_HEIGHT) are inside both.
+        for s in [[8.0, 12.0], [16.0, 32.0]] {
+            assert!(size_ok(s) && vox_core::edit::basic_portal_size_ok(s), "{s:?}");
+        }
+    }
+}

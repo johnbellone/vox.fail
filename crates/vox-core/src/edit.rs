@@ -18,6 +18,19 @@ pub const MAX_ZONE_ENTITIES: usize = 4_000;
 pub const PORTALS_PER_PLOT: usize = 2;
 /// Most props one plot holds (docs/design/props.md, "Placing").
 pub const PROPS_PER_PLOT: usize = 64;
+/// A Basic builder's portal is 2 to 4 m wide and 3 to 8 m tall (docs/design/world-editor.md; the
+/// directory's and the page's limits). Metres, so they do not change with the block size.
+pub const BASIC_PORTAL_WIDTH_M: [f32; 2] = [2.0, 4.0];
+/// See [`BASIC_PORTAL_WIDTH_M`].
+pub const BASIC_PORTAL_HEIGHT_M: [f32; 2] = [3.0, 8.0];
+
+/// Whether a Basic builder may give a portal `size` (width and height, in blocks). Finite
+/// numbers only, and both ends of each range count. The directory and the page use this too.
+pub fn basic_portal_size_ok(size: [f32; 2]) -> bool {
+    let wide = crate::in_blocks(BASIC_PORTAL_WIDTH_M[0])..=crate::in_blocks(BASIC_PORTAL_WIDTH_M[1]);
+    let high = crate::in_blocks(BASIC_PORTAL_HEIGHT_M[0])..=crate::in_blocks(BASIC_PORTAL_HEIGHT_M[1]);
+    size.iter().all(|v| v.is_finite()) && wide.contains(&size[0]) && high.contains(&size[1])
+}
 /// How far, in blocks from the eyes, a player may edit: 8 m (the client stops a little short).
 pub const REACH: f32 = crate::in_blocks(8.0);
 /// Eye height above the feet, in blocks.
@@ -344,8 +357,7 @@ pub fn check_put(ctx: &Ctx, old: Option<&Component>, new: &Component) -> Result<
                     Dest::Pair { .. } => {}
                     _ => return Err(EntityWhy::BadDest),
                 }
-                let [w, h] = p.size;
-                if !(4.0..=8.0).contains(&w) || !(6.0..=16.0).contains(&h) {
+                if !basic_portal_size_ok(p.size) {
                     return Err(EntityWhy::TooBig);
                 }
                 if old.is_none() && ctx.plot_portals >= PORTALS_PER_PLOT {
@@ -569,7 +581,7 @@ mod tests {
             name: "door".into(),
             at,
             axis: Axis::X,
-            size: [4.0, 6.0],
+            size: [8.0, 12.0],
             yaw: 0.0,
             level: "yard".into(),
             to,
@@ -618,12 +630,63 @@ mod tests {
     }
 
     #[test]
+    fn builder_portal_in_the_page_range_is_not_too_big() {
+        // The page lets a Basic builder pick 8 to 16 blocks wide and 12 to 32 tall (2 to 4 m
+        // wide, 3 to 8 m tall). A size the page allows must not be refused here.
+        let plots = [plot(&[7])];
+        let c = ctx(Role::Builder, Some(7), Some([5.0, 0.0, 5.0]), &plots, &floor);
+        let mut p = portal([5.5, 0.0, 5.5], world_dest());
+        p.size = [12.0, 20.0];
+        assert_eq!(check_put(&c, None, &Component::Portal(p)), Ok(()));
+    }
+
+    #[test]
     fn builder_too_big_is_refused() {
         let plots = [plot(&[7])];
         let c = ctx(Role::Builder, Some(7), Some([5.0, 0.0, 5.0]), &plots, &floor);
         let mut p = portal([5.5, 0.0, 5.5], world_dest());
-        p.size = [9.0, 6.0];
+        p.size = [17.0, 12.0];
         assert_eq!(check_put(&c, None, &Component::Portal(p)), Err(EntityWhy::TooBig));
+    }
+
+    #[test]
+    fn basic_portal_size_takes_the_page_range_and_refuses_the_rest() {
+        // 2 to 4 m wide and 3 to 8 m tall at 0.25 m blocks: 8 to 16 and 12 to 32 blocks.
+        for ok in [[8.0, 12.0], [16.0, 32.0], [12.0, 20.0]] {
+            assert!(basic_portal_size_ok(ok), "{ok:?} should pass");
+        }
+        for bad in [[7.0, 12.0], [17.0, 12.0], [8.0, 11.0], [8.0, 33.0], [f32::NAN, 12.0], [8.0, f32::INFINITY], [f32::NEG_INFINITY, 12.0]] {
+            assert!(!basic_portal_size_ok(bad), "{bad:?} should be refused");
+        }
+    }
+
+    /// The page cannot import Rust, so it keeps its own copy of the Basic limits. This reads the
+    /// page's source and checks its two lines still match the metres above (in blocks).
+    #[test]
+    fn the_page_basic_portal_limits_match_the_metres() {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/site/src/features/editor/state.ts"))
+            .unwrap_or_else(|e| panic!("cannot read the page's state.ts: {e}"));
+        assert_eq!(ts_pair(&src, "BASIC_WIDTH"), BASIC_PORTAL_WIDTH_M.map(crate::in_blocks), "{DRIFT}");
+        assert_eq!(ts_pair(&src, "BASIC_HEIGHT"), BASIC_PORTAL_HEIGHT_M.map(crate::in_blocks), "{DRIFT}");
+    }
+
+    const DRIFT: &str = "the page's Basic portal size (apps/site/src/features/editor/state.ts) has drifted from vox-core::edit::BASIC_PORTAL_*_M; change both together (in blocks)";
+
+    /// The two numbers of `export const NAME ... = [a, b];`, tolerant of spacing.
+    fn ts_pair(src: &str, name: &str) -> [f32; 2] {
+        let decl = format!("export const {name}");
+        let at = src.find(&decl).unwrap_or_else(|| panic!("{DRIFT}: {name} is not declared"));
+        let (_, after) = src[at..].split_once('=').unwrap_or_else(|| panic!("{DRIFT}: {name} has no value"));
+        let value = after.split_once(';').map_or(after, |(v, _)| v).trim();
+        let inner = value
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("{DRIFT}: {name} is not a [a, b] pair"));
+        let nums: Vec<f32> = inner
+            .split(',')
+            .map(|n| n.trim().parse::<f32>().unwrap_or_else(|_| panic!("{DRIFT}: {name} has a number that is not one")))
+            .collect();
+        <[f32; 2]>::try_from(nums).unwrap_or_else(|_| panic!("{DRIFT}: {name} needs exactly two numbers"))
     }
 
     #[test]

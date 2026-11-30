@@ -4,7 +4,8 @@
 import { describe, expect, test } from "bun:test";
 import type { Change, Component, Prop } from "../../game/editor";
 import type { Dest, Event, Portal } from "../../game/editor";
-import { isCommand } from "../../game/editor";
+import { isCommand, readEvent } from "../../game/editor";
+import { confirmTextFor, followState, nobody, playerNames, presenceOf, sameValue, shownName } from "./state";
 import type { Node } from "../../game/editor";
 import { biomeFormOf, biomeName, biomePaintOf, newBiomeFormOf, newNodeFormOf, nodeFormOf, nodeOf, recipeProblem } from "./state";
 import type { Item } from "../../api/types";
@@ -783,3 +784,122 @@ describe("painted biome forms", () => {
   });
 });
 
+describe("presence", () => {
+  const here = (players: string[]): Event => ({ type: "here", players });
+  const link = (up: boolean): Event => ({ type: "link", up });
+
+  test("nobody is known and the link is not yet reported at the start", () => {
+    expect(nobody()).toEqual({ players: [], up: null });
+  });
+
+  test("a here event sets the list, sorted; an empty list clears it", () => {
+    const p = presenceOf(nobody(), here(["Sam", "Ann"]));
+    expect(p.players).toEqual(["Ann", "Sam"]);
+    expect(p.up).toBe(null);
+    expect(presenceOf(p, here([])).players).toEqual([]);
+  });
+
+  test("the link goes down, then up, and the list is kept through it", () => {
+    let p = presenceOf(nobody(), here(["Ann"]));
+    p = presenceOf(p, link(true));
+    expect(p.up).toBe(true);
+    p = presenceOf(p, link(false));
+    expect(p.up).toBe(false);
+    expect(p.players).toEqual(["Ann"]);
+    p = presenceOf(p, link(true));
+    expect(p).toEqual({ players: ["Ann"], up: true });
+  });
+
+  test("a here event leaves the link alone, and a link event leaves the list alone", () => {
+    const down = presenceOf(nobody(), link(false));
+    expect(presenceOf(down, here(["Sam"]))).toEqual({ players: ["Sam"], up: false });
+    expect(presenceOf({ players: ["Sam"], up: null }, link(true))).toEqual({ players: ["Sam"], up: true });
+  });
+
+  test("other events leave the presence as it was, the same object", () => {
+    const p = presenceOf(nobody(), here(["Ann"]));
+    expect(presenceOf(p, { type: "selected", entity: null })).toBe(p);
+    expect(presenceOf(p, { type: "picked", cell: [1, 2, 3] })).toBe(p);
+  });
+
+  test("a name keeps no control characters and at most 32 characters", () => {
+    expect(shownName("a\u0007b\nc\u0000d")).toBe("abcd");
+    expect(shownName("x".repeat(40))).toBe("x".repeat(32));
+    expect(shownName("\u001b" + "y".repeat(33))).toBe("y".repeat(32));
+    // counted by code point, so an emoji is one character
+    expect([...shownName("😀".repeat(40))]).toHaveLength(32);
+    expect(shownName("\u0007\n")).toBe("");
+  });
+
+  test("unknown and oversize names: empty ones are left out, the list is sorted and capped at 64", () => {
+    expect(playerNames(["", "\u0001", "Sam", "Ann"])).toEqual(["Ann", "Sam"]);
+    const many = Array.from({ length: 100 }, (_, i) => `p${String(i).padStart(3, "0")}`);
+    const kept = playerNames(many);
+    expect(kept).toHaveLength(64);
+    expect(kept[0]).toBe("p000");
+    expect(kept[63]).toBe("p063");
+    expect(presenceOf(nobody(), here(many)).players).toHaveLength(64);
+  });
+
+  test("the link event is read, and a non-boolean one is refused", () => {
+    expect(readEvent({ type: "link", up: false })).toEqual({ type: "link", up: false });
+    expect(readEvent({ type: "link", up: "yes" })).toBe(null);
+    expect(readEvent({ type: "link" })).toBe(null);
+  });
+});
+
+
+// A form that follows its entity: a clean form adopts a new value and seq, a form with edits keeps
+// them and reports a conflict, and the seq of an own Apply is adopted without taking the form.
+describe("followState", () => {
+  const base = { name: "a", x: "1" };
+  const fresh = { name: "b", x: "2" };
+
+  test("a clean form adopts the new value and seq", () => {
+    const r = followState({ form: { ...base }, base, fresh, seq: 9, expectSeq: 7, own: false });
+    expect(r).toEqual({ action: "adopt", expect: 9, form: fresh });
+  });
+
+  test("a form with unsaved edits keeps them and reports a conflict", () => {
+    const form = { name: "mine", x: "1" };
+    const r = followState({ form, base, fresh, seq: 9, expectSeq: 7, own: false });
+    expect(r).toEqual({ action: "conflict" });
+  });
+
+  test("an own Apply that completed adopts the seq only, keeping the form's edits", () => {
+    const form = { name: "mine", x: "1" };
+    const r = followState({ form, base, fresh, seq: 9, expectSeq: 7, own: true });
+    expect(r).toEqual({ action: "adopt", expect: 9 });
+  });
+
+  test("the same seq keeps the form, clean or not", () => {
+    expect(followState({ form: { ...base }, base, fresh, seq: 7, expectSeq: 7, own: false })).toEqual({ action: "keep" });
+    const form = { name: "mine", x: "1" };
+    expect(followState({ form, base, fresh, seq: 7, expectSeq: 7, own: false })).toEqual({ action: "keep" });
+  });
+});
+
+describe("sameValue", () => {
+  test("a value the server rounded to 32-bit floats matches when asked to", () => {
+    const sent = { at: [1.1, 2, 3] };
+    const back = { at: [Math.fround(1.1), 2, 3] };
+    expect(sameValue(sent, back, true)).toBe(true);
+    expect(sameValue(sent, back)).toBe(false);
+    expect(sameValue(sent, { at: [1.2, 2, 3] }, true)).toBe(false);
+  });
+});
+
+describe("confirmTextFor", () => {
+  test("a paid (keyed) portal says that removing it refunds nothing", () => {
+    expect(confirmTextFor("remove", true)).toBe("Removing a paid portal refunds nothing.");
+  });
+
+  test("an unpaid entity gets the plain question", () => {
+    expect(confirmTextFor("remove", false)).toBe("Remove this from the world?");
+  });
+
+  test("Build asks, whether or not the node is keyed", () => {
+    expect(confirmTextFor("build", false)).toBe("Build this node into blocks? You can undo the build, but not redo it.");
+    expect(confirmTextFor("build", true)).toBe("Build this node into blocks? You can undo the build, but not redo it.");
+  });
+});

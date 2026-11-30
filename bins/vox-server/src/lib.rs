@@ -13,10 +13,11 @@
 //! with the same checks the server makes.
 //!
 //! With a directory (`directory_url` and `world_secret`), the world reports each minute who
-//! is there (signed-in players: where they stand, how many blocks they placed), which is how
-//! players earn authority and raids are won, and fetches its rules every half minute: the
-//! plots players claimed (only their builders may change blocks inside one) and the portals
-//! they opened (kept as portal entities, which new arrivals get with the rest).
+//! is there (signed-in players: where they stand, how many blocks they added net, and whether
+//! they moved since the last report), which is how players earn authority and raids are won,
+//! and fetches its rules every half minute: the plots players claimed (only their builders may
+//! change blocks inside one) and the portals they opened (kept as portal entities, which new
+//! arrivals get with the rest).
 
 mod connection;
 pub mod doors;
@@ -263,7 +264,7 @@ enum Event {
     /// which refuses the edit)
     Editor { conn: u64, account: u64, editor: Option<bool> },
     /// the directory's answer to a player's portal call (`status` None: no answer in time)
-    Portal { conn: u64, account: u64, call: PortalCall, status: Option<u16>, body: serde_json::Value },
+    Portal { conn: u64, account: u64, id: u32, call: PortalCall, status: Option<u16>, body: serde_json::Value },
     Shutdown,
 }
 
@@ -331,6 +332,14 @@ pub(crate) struct KeptBuild {
 /// blocks, so this bounds what one connection holds.
 pub(crate) const KEPT_BUILDS: usize = 8;
 
+/// Signed-in accounts whose kept builds are kept after they leave (`WorldState::kept_away`), at
+/// most this many; the one that left longest ago goes first.
+pub(crate) const KEPT_ACCOUNTS: usize = 1024;
+
+/// Cells all of those kept builds may hold together. Each is 16 bytes, so this is about 32 MB:
+/// without it, `KEPT_ACCOUNTS` builds of `KEPT_BUILDS` blocks of 32,768 would be gigabytes.
+pub(crate) const KEPT_CELLS_AWAY: usize = 1 << 21;
+
 /// An edit held while the directory answers, with the request id to refuse it under, and the
 /// role it is judged as. A held edit for advanced rights (`editor_answer`) has no role yet: the
 /// directory's answer sets it, so the placeholder there is never read.
@@ -354,10 +363,12 @@ pub(crate) enum PortalCall {
 }
 
 /// A call for the directory's portal endpoints. `conn` is the player waiting for the answer
-/// (None: nobody waits, as for a refund).
+/// (None: nobody waits, as for a refund). `id` is the edit the call is for (its number, echoed in
+/// the answer so a late answer can tell whether the same edit is still waiting); 0 for a refund.
 pub(crate) struct PortalAsk {
     pub conn: Option<u64>,
     pub account: u64,
+    pub id: u32,
     pub call: PortalCall,
     /// the call's fields (the world and the account are added when it is sent)
     pub body: serde_json::Value,
@@ -574,13 +585,14 @@ struct Player {
     voice: Bucket,
     /// their directory account, when signed in
     account: Option<u64>,
-    /// blocks they placed since the last report
-    placed: u32,
+    /// where they stood at the last report: a player who has not moved since is not active
+    reported_at: Option<[f32; 3]>,
     /// entity edits they may still make (a rate of their own, apart from block edits)
     edits: Bucket,
     /// the entity edit held while the directory answers on advanced rights (one at a time)
     pending: Option<Pending>,
-    /// their last finished builds, oldest first, for `ToServer::Unbuild` (dropped with them)
+    /// their last finished builds, oldest first, for `ToServer::Unbuild` (kept for their account
+    /// when they leave, see `WorldState::kept_away`)
     kept: VecDeque<KeptBuild>,
     /// what each doorway near them shows, as last sent to them (by portal name)
     doors: HashMap<String, vox_core::travel::DoorState>,
@@ -708,6 +720,13 @@ struct WorldState {
     /// when the last build was started (one per ten seconds per world; a build that is refused
     /// after expansion still counts, so the expansion itself is limited too)
     last_build: Option<Instant>,
+    /// the kept builds of signed-in players who have left, by account, so that a reconnect can undo
+    /// them (`kept_away_order` lists the accounts, the one that left longest ago first)
+    kept_away: HashMap<u64, VecDeque<KeptBuild>>,
+    kept_away_order: VecDeque<u64>,
+    /// the blocks each signed-in account added net here (see `world::Net`). Kept by account, not by
+    /// connection, so a debt survives leaving and rejoining, and several connections share it.
+    net: world::Net,
     /// the settings moved on from what `meta('settings')` holds, so the next flush writes them
     /// (a flush with nothing else dirty would otherwise skip them)
     settings_unsaved: bool,
@@ -828,7 +847,7 @@ async fn portal_office(tx: mpsc::Sender<Event>, mut asks: mpsc::Receiver<PortalA
             }
             match ask.conn {
                 Some(conn) => {
-                    let _ = tx.send(Event::Portal { conn, account: ask.account, call: ask.call, status, body: reply }).await;
+                    let _ = tx.send(Event::Portal { conn, account: ask.account, id: ask.id, call: ask.call, status, body: reply }).await;
                 }
                 None => {
                     if ask.call == PortalCall::Refund && !changed {

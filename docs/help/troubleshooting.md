@@ -88,6 +88,25 @@ Your operating system may show that as a microphone indicator.
 
 **Fix:** turn voice off with **Enable voice** on the Voice screen.
 
+## Where is the log?
+
+The desktop client writes `vox.log` to its Vox folder, as it runs. Each line starts with the time.
+The previous run's log is kept as `vox.prev.log` in the same folder. A line with `PANIC` in it
+is a crash. The file stops growing at 8 MB, after one line that says `log full`.
+
+The Vox folder is:
+
+- the folder that holds `vox-client`, when you can write to it (a portable copy, or running from
+  source);
+- otherwise, for an installed copy: `%APPDATA%\Vox` on Windows, `~/Library/Application Support/Vox`
+  on macOS, and `$XDG_DATA_HOME/vox` (or `~/.local/share/vox`) elsewhere.
+- `VOX_HOME`, if it is set, is always used instead.
+
+The Windows build has no console window, so this file is the only place its messages go. If a
+problem happened and you have started the game again since, the problem is in `vox.prev.log`.
+Attach the file to your report. It does not hold your launch code or sign-in token. It does list
+the worlds and portals you went through.
+
 ## Something else is wrong, or you have an idea
 
 **Fix:** press **Report / Suggest** in the bottom right corner of any page (in the game, press

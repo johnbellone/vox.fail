@@ -63,6 +63,27 @@ their Steam name. A first sign-in makes an account named after you there (the ne
 name); signed in already, **Link your Steam account** adds it to yours. Name and password
 still work.
 
+**Signing in from the game (Steam tickets).** The directory also takes a Steam ticket from the
+game: `POST /api/steam/ticket` with the JSON body `{"ticket": "<hex>"}`. It asks Steam's Web API
+(`ISteamUserAuth/AuthenticateUserTicket`) whether the ticket was issued for the app, and finds
+the account linked to that SteamID (made the first time, as the site's Steam sign-in makes it).
+The answer is the same JSON as `POST /api/token`, so the token works the same way. Set
+`VOX_STEAM_PUBLISHER_KEY` (the publisher's Steam Web API key, not `VOX_STEAM_KEY`) and
+`VOX_STEAM_APP_ID` (the app's number); with either unset the endpoint answers 503 and nothing
+else changes. Each ticket works once (a second use gets 409; the directory remembers ticket
+hashes for 24 hours, up to 100,000). Bad hex, an odd number of digits, or more than 2048 digits
+gets 400 (upper case is the same ticket). Steam refusing the ticket, a ticket for another app, or a
+banned owner (VAC or the publisher) gets 401 with the same message. Steam unreachable or giving an
+unreadable answer gets 503 (try again), which does not count against the address. A new account has no character until one is made on the site, so the endpoint
+answers 400 `make your character first` until then. More than 10 failures from one address in
+5 minutes get 429 for the rest of that window. One SteamID may sign in 30 times in 5 minutes; more
+than that gets 429 too.
+
+The game must ask Steam for its ticket with `GetAuthTicketForWebApi` and the identity string
+`vox-directory`, and send the directory a fresh ticket on every start and again when the token
+expires (the client does not do this yet: bead `vox-9re`). The ticket itself is never logged. A ticket works once, so one kept from an earlier start
+gets 409.
+
 **Reports and suggestions.** Every page has a **Report / Suggest** button (and the closed
 alpha's banner a link to it): a problem, an idea, a new avatar or a new prop, sent as a GitHub
 issue on johnbellone/vox.fail without a GitHub account. The page, browser, screen, world, the
@@ -73,9 +94,13 @@ the form says reports are off. The banner's wording and its switch are in
 `apps/site/src/report/alpha.ts`.
 
 **Authority, coins, the inventory, friends and raids.** Authority is the currency every
-world shares: 25 to start, then one for every 10 minutes in a world and every 200 blocks you
-place (up to 60 a day), and 15 for each raid your party wins. It can't be sent: it's spent on
-feats. **Claim a plot** (20): 64 × 64 blocks (16 m) around where you last stood (in the last week), at least 12 m from the spawn, up to six in a world, holding up to two portals, which only you, or a
+world shares: 25 to start, then one for every 10 minutes you move in a world and every 200 blocks
+you add net (up to 60 a day), and 15 for each raid your party wins. Standing still or only talking
+earns no time, and the first minute after you enter a world does not count. A block placed into air
+adds one; a block you break takes one away, which later placements pay off (the debt is kept for
+your account in that world, up to 4800 blocks). A block placed over another, or a block placed and
+broken again, adds nothing. A block that fire burns out counts as broken, against the player whose
+fire lit it. It can't be sent: it's spent on feats. **Claim a plot** (20): 64 × 64 blocks (16 m) around where you last stood (in the last week), at least 12 m from the spawn, up to six in a world, holding up to two portals, which only you, or a
 group you share it with, can build in. **Open a portal** (30): a doorway in your plot to another
 world. **Issue a currency** (100): a world's owner gives it its own coin, with a fixed supply,
 which anyone can then send to anyone. **Dungeons**: the Low Door, south of the Circle in the Void, leads into the Crypt. A doorway

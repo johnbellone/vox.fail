@@ -284,6 +284,9 @@ pub fn plant_burn(species: Species) -> Option<Burn> {
 pub struct Fire {
     burning: BTreeMap<Cell, Option<u64>>,
     plants: BTreeMap<Cell, Option<u64>>,
+    /// the last `step`'s burnouts that turned a block to air, with the igniter (`take_burnt_air`).
+    /// `step` forgets the cells, so the igniter has to be kept here for the world to charge it.
+    burnt_air: Vec<(Cell, Option<u64>)>,
 }
 
 /// Whether a stored `Burning` value has passed by `tick`: the wrapping difference is at most 0.
@@ -352,6 +355,13 @@ impl Fire {
     pub fn forget(&mut self, cell: Cell) {
         self.burning.remove(&cell);
         self.plants.remove(&cell);
+    }
+
+    /// The burnouts of the last `step` that turned a block to air, each with the account that lit
+    /// it (None for fire lit by nobody). The world charges that account for the block it lost. Taken
+    /// once: a second call returns nothing.
+    pub fn take_burnt_air(&mut self) -> Vec<(Cell, Option<u64>)> {
+        std::mem::take(&mut self.burnt_air)
     }
 
     /// How many things are burning, blocks and plants (the tests count them; the server only asks
@@ -449,6 +459,7 @@ impl Fire {
 
         // 2. Burnouts, for every cell whose end has passed.
         let mut out = Vec::new();
+        self.burnt_air.clear();
         let mut ended_cells = Vec::new();
         let mut ended_plants = Vec::new();
         let mut spreading: Vec<(Cell, Burn)> = Vec::new();
@@ -459,7 +470,10 @@ impl Fire {
             }
             ended_cells.push(cell);
             match burn.leaves {
-                Leaves::Air => out.push(Change::Block { cell, block: 0 }),
+                Leaves::Air => {
+                    out.push(Change::Block { cell, block: 0 });
+                    self.burnt_air.push((cell, self.burning.get(&cell).copied().flatten()));
+                }
                 Leaves::Char => {
                     out.push(Change::Clear { cell });
                     out.push(Change::Char { cell, value: 255 });

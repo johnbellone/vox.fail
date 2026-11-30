@@ -279,6 +279,9 @@ impl WorldState {
             build_palette,
             builds: VecDeque::new(),
             last_build: None,
+            kept_away: HashMap::new(),
+            kept_away_order: VecDeque::new(),
+            net: Net::default(),
             plan: None,
             plan_at: Instant::now(),
             fire,
@@ -313,6 +316,35 @@ impl WorldState {
             s.snaps = Some(snaps);
         }
         Ok(s)
+    }
+
+    /// The players a world reports to the directory, one entry per signed-in account (its
+    /// connections together): where it stands (an active connection's position, else any), the
+    /// blocks it added net since the last report (`Net::pay`: a debt stays, to be paid off by later
+    /// placements), and whether it moved since the last report (`active` if any connection did:
+    /// presence pays only for that).
+    fn report_players(&mut self) -> Vec<serde_json::Value> {
+        let mut seen: HashMap<u64, (Option<[f32; 3]>, bool)> = HashMap::new();
+        for p in self.players.values_mut() {
+            let Some(a) = p.account else { continue };
+            // the first report after joining has nothing to compare with: not active yet
+            let moved_now = match (p.at, p.reported_at) {
+                (Some(now), Some(before)) => moved(before, now),
+                _ => false,
+            };
+            p.reported_at = p.at;
+            let (at, active) = seen.entry(a).or_insert((None, false));
+            if moved_now || at.is_none() {
+                *at = p.at;
+            }
+            *active |= moved_now;
+        }
+        seen.into_iter()
+            .map(|(a, (at, active))| {
+                let edits = self.net.pay(a);
+                serde_json::json!({ "account": a, "at": at, "edits": edits, "active": active })
+            })
+            .collect()
     }
 
     pub(super) fn run(mut self, mut rx: mpsc::Receiver<Event>) {
@@ -367,15 +399,7 @@ impl WorldState {
                     });
                 }
                 Event::Report(reply) => {
-                    let players: Vec<serde_json::Value> = self
-                        .players
-                        .values_mut()
-                        .filter_map(|p| {
-                            let a = p.account?;
-                            let placed = std::mem::take(&mut p.placed);
-                            Some(serde_json::json!({ "account": a, "at": p.at, "edits": placed }))
-                        })
-                        .collect();
+                    let players = self.report_players();
                     let _ = reply.send(serde_json::json!({
                         "world": self.cfg.name, "level": self.cfg.level, "spawn": self.spawn, "players": players,
                     }));
@@ -405,7 +429,7 @@ impl WorldState {
                     }
                 }
                 Event::Editor { conn, account, editor } => self.editor_answer(conn, account, editor),
-                Event::Portal { conn, account, call, status, body } => self.portal_answer(conn, account, call, status, body),
+                Event::Portal { conn, account, id, call, status, body } => self.portal_answer(conn, account, id, call, status, body),
                 Event::Shutdown => break,
             }
         }
@@ -783,7 +807,12 @@ impl WorldState {
         }
         let voice = Bucket::new(MAX_VOICE_PER_SECOND, VOICE_BURST);
         let edits = Bucket::new(EDIT_RATE, EDIT_RATE);
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, placed: 0, edits, pending: None, kept: VecDeque::new(), doors: HashMap::new(), interest, far });
+        // the builds this account kept before it left, if it is signed in and left with some
+        let kept = match account {
+            Some(a) => self.take_away(a),
+            None => VecDeque::new(),
+        };
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, pending: None, kept, doors: HashMap::new(), interest, far });
     }
 
     /// Send `conn` on to `url`, arriving at `arrive` moving as `motion` (both in the arriving
@@ -1037,8 +1066,16 @@ impl WorldState {
         self.watchers.remove(&conn);
         self.watcher_interest.remove(&conn);
         self.watcher_far.remove(&conn);
-        if let Some(p) = self.players.remove(&conn) {
+        if let Some(mut p) = self.players.remove(&conn) {
             eprintln!("{} left ({} here)", p.name, self.players.len());
+            // a signed-in player's kept builds wait for their account: a reconnect can undo them
+            if let Some(account) = p.account {
+                let mut list = self.take_away(account);
+                for k in std::mem::take(&mut p.kept) {
+                    Self::put_kept(&mut list, k);
+                }
+                self.keep_away(account, list);
+            }
             self.broadcast(&ToClient::Left { player: p.id }, None);
         }
     }
@@ -1209,6 +1246,8 @@ impl WorldState {
             };
             self.fire.step(world, &self.rules, tick, self.sim_seed, self.cfg.fire_cap, &mut env, &mut exposed, &may, &mut plants_near, &mut plant_cells)
         };
+        // the igniters of the blocks this tick's burnouts take to air: `step` has forgotten them
+        let mut burnt_by: HashMap<[i32; 3], Option<u64>> = self.fire.take_burnt_air().into_iter().collect();
         let mut applied = Vec::new();
         let mut burnt = Vec::new();
         let mut refused = 0usize;
@@ -1242,6 +1281,11 @@ impl WorldState {
                         refused += 1;
                         continue;
                     };
+                    // a fire that burns out takes back what its igniter added there: burning the
+                    // leaves a player placed counts as breaking them. Fire lit by nobody charges nobody.
+                    if let Some(Some(a)) = burnt_by.remove(&cell) {
+                        self.net.count(a, old, block);
+                    }
                     self.flora.invalidate_column(cell[0], cell[2]);
                     self.seq += 1;
                     self.log.push((self.seq, now_unix(), "fire".into(), None, cell, old, block));
@@ -1714,11 +1758,12 @@ impl WorldState {
     /// and asks it. Without a directory, or when the question can't be queued, the edit is
     /// refused as unavailable.
     ///
-    /// A `Make` carries an idempotency key built from the world, the account, the connection
-    /// and the edit's id, so a retry of the same edit on the same connection is answered by the
-    /// directory without a second charge. A client that retries after `Unavailable` with a new
-    /// edit id (or after reconnecting) makes a new request, which the directory may charge
-    /// again. The editor reuses the id for a retry; any other client must do the same.
+    /// A `Make` carries an idempotency key built from the world, the account, the edit's id and
+    /// its body (not the connection). The directory keeps the answer to a key for a day and gives
+    /// it again for a repeat, so a retry of the same edit is charged once, on whatever connection
+    /// it comes. The editor keeps its ids unique across reconnects and page reloads (`editor`). A
+    /// client that retries with a new edit id, or the same id for another place, makes a new
+    /// request, which the directory may charge again.
     fn hold_for_directory(&mut self, conn: u64, pending: Pending, account: u64, call: PortalCall, mut body: serde_json::Value) {
         let Some(tx) = self.players.get(&conn).map(|p| p.tx.clone()) else { return };
         let id = pending.id;
@@ -1726,11 +1771,13 @@ impl WorldState {
             return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
         }
         if call == PortalCall::Make {
-            // one request id per edit: a repeat of the same request is answered, not charged again
-            body["idem"] = serde_json::json!(idem_key(&self.cfg.name, account, conn, id));
+            // one request id per purchase: a repeat of the same request is answered, not charged
+            // again, and a different request under the same edit id is a new one
+            let key = idem_key(&self.cfg.name, account, id, &body);
+            body["idem"] = serde_json::json!(key);
         }
         let asked = self.portals.as_ref().is_some_and(|asks| {
-            asks.try_send(PortalAsk { conn: Some(conn), account, call, body }).is_ok()
+            asks.try_send(PortalAsk { conn: Some(conn), account, id, call, body }).is_ok()
         });
         if !asked {
             return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
@@ -1751,7 +1798,7 @@ impl WorldState {
 
     fn ask_refund(&self, account: u64, key: i64) -> bool {
         self.portals.as_ref().is_some_and(|asks| {
-            asks.try_send(PortalAsk { conn: None, account, call: PortalCall::Refund, body: serde_json::json!({ "key": key }) }).is_ok()
+            asks.try_send(PortalAsk { conn: None, account, id: 0, call: PortalCall::Refund, body: serde_json::json!({ "key": key }) }).is_ok()
         })
     }
 
@@ -1771,11 +1818,18 @@ impl WorldState {
     /// refused call) refuse the edit. A new portal the directory made is judged again as it
     /// stands now, and placed with its key (or refunded, when the rules no longer allow it). A
     /// moved keyed portal is then given its destination, if that changed, or is made here.
-    fn portal_answer(&mut self, conn: u64, account: u64, call: PortalCall, status: Option<u16>, body: serde_json::Value) {
+    fn portal_answer(&mut self, conn: u64, account: u64, id: u32, call: PortalCall, status: Option<u16>, body: serde_json::Value) {
         let Some(p) = self.players.get_mut(&conn) else {
-            // they left while the directory answered: a portal it made is given back, not placed
+            // they left while the directory answered: a portal it made is given back, unless the
+            // charge is in use. A portal already placed under its key is kept (the retry that
+            // reached the directory first placed it), and so is one whose edit still waits for its
+            // own answer on another connection of the account: that answer places it, or refunds it
             if let (PortalCall::Make, Some(200), Some(key)) = (call, status, body["key"].as_i64()) {
-                self.refund_portal(account, key);
+                let placed = self.entities.map.values().any(|(_, c)| matches!(c, Component::Portal(p) if p.key == Some(key)));
+                let waiting = self.players.values().any(|p| p.account == Some(account) && p.pending.as_ref().is_some_and(|q| q.id == id));
+                if !placed && !waiting {
+                    self.refund_portal(account, key);
+                }
             }
             return;
         };
@@ -1798,7 +1852,15 @@ impl WorldState {
                 };
                 // a rules fetch that came first has already placed this portal (its key is in
                 // the list the directory keeps): it is placed, so nothing more is answered
-                if self.entities.map.values().any(|(_, c)| matches!(c, Component::Portal(p) if p.key == Some(key))) {
+                // (a retry after a reconnect gets the same key: the portal is not placed again,
+                // but the sender is told the edit is done, or its page would wait for ever)
+                let existing = self.entities.map.iter().find_map(|(e, (seq, c))| {
+                    matches!(c, Component::Portal(p) if p.key == Some(key)).then_some((*e, *seq))
+                });
+                if let Some((entity, seq)) = existing {
+                    if !Self::send_to(&tx, &ToClient::EntityDone { id, entity, seq }) {
+                        self.leave(conn);
+                    }
                     return;
                 }
                 // judged as the builder proposed it (with no key, as a new portal must be), now
@@ -2072,6 +2134,106 @@ impl WorldState {
         true
     }
 
+    /// Keeps a finished build for its builder's undo (`ToServer::Unbuild`): on their connection,
+    /// while they are here. Builds go on when their builder leaves, so one that finishes after that
+    /// is kept for the account instead, and so is one whose builder has come back on another
+    /// connection meanwhile (the account's builds are on that one by then).
+    fn keep_build(&mut self, conn: u64, account: Option<u64>, kept: KeptBuild) {
+        let here = if self.players.contains_key(&conn) {
+            Some(conn)
+        } else {
+            account.and_then(|a| self.players.iter().find(|(_, p)| p.account == Some(a)).map(|(c, _)| *c))
+        };
+        if let Some(p) = here.and_then(|c| self.players.get_mut(&c)) {
+            Self::put_kept(&mut p.kept, kept);
+        } else if let Some(a) = account {
+            let mut list = self.take_away(a);
+            Self::put_kept(&mut list, kept);
+            self.keep_away(a, list);
+        }
+    }
+
+    /// Adds a finished build to a player's kept list: once per build number, and at most
+    /// `KEPT_BUILDS`, the oldest dropped first.
+    fn put_kept(list: &mut VecDeque<KeptBuild>, kept: KeptBuild) {
+        list.retain(|k| k.build != kept.build);
+        list.push_back(kept);
+        while list.len() > KEPT_BUILDS {
+            list.pop_front();
+        }
+    }
+
+    /// Takes the builds kept for an account that left (none if it has none).
+    fn take_away(&mut self, account: u64) -> VecDeque<KeptBuild> {
+        self.kept_away_order.retain(|&a| a != account);
+        self.kept_away.remove(&account).unwrap_or_default()
+    }
+
+    /// Keeps an account's builds after it left. Two connections of one account can leave one after
+    /// the other, so the builds are merged with those already kept (as a player's own list is, by
+    /// `put_kept`: at most `KEPT_BUILDS`, the oldest dropped), not replaced. The accounts are
+    /// bounded (`KEPT_ACCOUNTS`) and so are the cells they hold together (`KEPT_CELLS_AWAY`); the
+    /// account that left longest ago goes first. The newest account is never the one dropped.
+    fn keep_away(&mut self, account: u64, list: VecDeque<KeptBuild>) {
+        if list.is_empty() {
+            return;
+        }
+        let mut all = self.take_away(account);
+        for k in list {
+            Self::put_kept(&mut all, k);
+        }
+        self.kept_away.insert(account, all);
+        self.kept_away_order.push_back(account);
+        while self.kept_away_order.len() > 1 && (self.kept_away_order.len() > KEPT_ACCOUNTS || self.kept_away_cells() > KEPT_CELLS_AWAY) {
+            let Some(old) = self.kept_away_order.pop_front() else { break };
+            self.kept_away.remove(&old);
+        }
+    }
+
+    /// How many cells the builds kept for accounts that left hold, in all.
+    fn kept_away_cells(&self) -> usize {
+        self.kept_away.values().flatten().map(|k| k.changed.len()).sum()
+    }
+
+    /// A build found these cells already holding the block it would put there, so it relies on
+    /// them: they come out of every kept build (of every player, and of the accounts that left),
+    /// so undoing the earlier build leaves them. A queued undo that has not reached them yet loses
+    /// them as well, each counted as left, as a cell changed since is. A build with nothing left
+    /// to undo is no longer kept.
+    fn rely_on(&mut self, cells: &HashSet<[i32; 3]>) {
+        for p in self.players.values_mut() {
+            Self::forget_cells(&mut p.kept, cells);
+        }
+        // an account left with no build to undo is forgotten, so it does not hold a place in the order
+        self.kept_away.retain(|_, list| {
+            Self::forget_cells(list, cells);
+            !list.is_empty()
+        });
+        self.kept_away_order.retain(|a| self.kept_away.contains_key(a));
+        for job in self.builds.iter_mut() {
+            let Some(u) = job.undo.as_mut() else { continue };
+            let mut blocks = VecDeque::with_capacity(job.blocks.len());
+            let mut expect = VecDeque::with_capacity(u.expect.len());
+            for ((cell, old), want) in job.blocks.drain(..).zip(u.expect.drain(..)) {
+                if cells.contains(&cell) {
+                    u.left += 1;
+                } else {
+                    blocks.push_back((cell, old));
+                    expect.push_back(want);
+                }
+            }
+            job.blocks = blocks;
+            u.expect = expect;
+        }
+    }
+
+    fn forget_cells(list: &mut VecDeque<KeptBuild>, cells: &HashSet<[i32; 3]>) {
+        for k in list.iter_mut() {
+            k.changed.retain(|(c, _, _)| !cells.contains(c));
+        }
+        list.retain(|k| !k.changed.is_empty());
+    }
+
     /// A player's `Unbuild`: queues the undo of one of their kept builds (`KeptBuild`), applied
     /// by `build_step` like a build. Refused as `TooFast` over their edit rate, as `Unavailable`
     /// while one of their builds or undos is still running, and as `Changed` when no such build
@@ -2184,6 +2346,8 @@ impl WorldState {
         let mut per_chunk: HashMap<ChunkKey, usize> = HashMap::new();
         // cells that held a block and now hold another: props may have lost what they stood on
         let mut changed_cells: Vec<[i32; 3]> = Vec::new();
+        // cells this build found already holding the block it would put there (see `rely_on`)
+        let mut relied: HashSet<[i32; 3]> = HashSet::new();
         while made.len() < BUILD_PER_TICK {
             let Some((cell, block)) = job.blocks.pop_front() else { break };
             // an undo puts the old block back only where the cell still holds what the build put
@@ -2207,7 +2371,15 @@ impl WorldState {
                 continue;
             }
             // a block already there is no change, as an ordinary edit refuses it
-            let Ok(old) = self.world.edit(cell, block) else { continue };
+            let old = match self.world.edit(cell, block) {
+                Ok(old) => old,
+                Err(why) => {
+                    if why == Why::NoChange && job.undo.is_none() {
+                        relied.insert(cell);
+                    }
+                    continue;
+                }
+            };
             self.flora.invalidate_column(cell[0], cell[2]);
             match job.undo.as_mut() {
                 Some(u) => u.restored += 1,
@@ -2226,6 +2398,9 @@ impl WorldState {
             *per_chunk.entry(key).or_default() += 1;
             made.push((self.seq, cell, block));
         }
+        if !relied.is_empty() {
+            self.rely_on(&relied);
+        }
         if let Some(&(seq, _, _)) = made.last() {
             job.last_seq = seq;
         }
@@ -2233,7 +2408,7 @@ impl WorldState {
         let applied: Vec<Applied> = made
             .iter()
             .filter(|(_, cell, _)| !bulk.contains(&ChunkKey::of(*cell)))
-            // Id 0 is never a client's edit number (the client counts from 1), so a builder's
+            // Id 0 is never a client's edit number (the client's `fresh_id` never returns 0), so a builder's
             // predicted edits, which the client drops by matching id, are not dropped by a build.
             .map(|&(seq, cell, block)| Applied { seq, player: job.player, id: 0, cell, block })
             .collect();
@@ -2251,16 +2426,9 @@ impl WorldState {
         }
         if job.blocks.is_empty() {
             // a build that changed nothing has nothing to undo, and would take a kept slot
-            if job.undo.is_none()
-                && !job.changed.is_empty()
-                && let Some(p) = self.players.get_mut(&job.conn)
-            {
-                // kept for the builder's undo, as long as they are here
-                p.kept.retain(|k| k.build != job.id);
-                p.kept.push_back(KeptBuild { build: job.id, changed: std::mem::take(&mut job.changed) });
-                while p.kept.len() > KEPT_BUILDS {
-                    p.kept.pop_front();
-                }
+            if job.undo.is_none() && !job.changed.is_empty() {
+                let kept = KeptBuild { build: job.id, changed: std::mem::take(&mut job.changed) };
+                self.keep_build(job.conn, job.account, kept);
             }
             if let Some(tx) = self.players.get(&job.conn).map(|p| p.tx.clone()) {
                 let done = ToClient::EntityDone { id: job.id, entity: job.node, seq: job.last_seq };
@@ -2609,8 +2777,8 @@ impl WorldState {
                     }
                     Ok(old) => {
                         self.flora.invalidate_column(cell[0], cell[2]);
-                        if block != 0 {
-                            p.placed = p.placed.saturating_add(1);
+                        if let Some(a) = p.account {
+                            self.net.count(a, old, block);
                         }
                         self.seq += 1;
                         let a = Applied { seq: self.seq, player: p.id, id, cell, block };
@@ -2706,26 +2874,438 @@ fn axis_name(a: Axis) -> &'static str {
 }
 
 /// What a refused directory call says to the player: not enough Authority (the directory's 402)
-/// is `CantAfford`, a portal not theirs or gone (403, 404) is `NotYours`, anything else
-/// `Unavailable`.
+/// is `CantAfford`, a portal not theirs or gone (403, 404) is `NotYours`, a request whose portal
+/// was refunded (409, for a repeat of a `Make`) is `Changed`: the directory will not make it again,
+/// so the player must not retry it. Anything else is `Unavailable`.
 fn portal_refusal(call: PortalCall, status: u16) -> EntityWhy {
     match status {
         402 if call == PortalCall::Make => EntityWhy::CantAfford,
+        409 if call == PortalCall::Make => EntityWhy::Changed,
         403 | 404 => EntityWhy::NotYours,
         _ => EntityWhy::Unavailable,
     }
 }
 
 /// The directory's request id for a portal this world asks it to make: 32 hex characters
-/// from the world's name, the account, the connection and the edit id. Hashed because the
-/// directory accepts at most 64 characters of `[A-Za-z0-9._:-]` and a world's name can be long
-/// or hold other characters; two 64-bit FNV-1a hashes with different offsets make a collision
-/// between two requests practically impossible (and the directory also checks the world and
-/// account of a repeat).
-fn idem_key(world: &str, account: u64, conn: u64, id: u32) -> String {
-    let text = format!("{world}\u{0}{account}\u{0}{conn}\u{0}{id}");
+/// from the world's name, the account, the edit id and the request's body (the canonical JSON of
+/// the `Make`, whose object keys serde_json sorts). Hashed because the directory accepts at most
+/// 64 characters of `[A-Za-z0-9._:-]` and a world's name can be long or hold other characters;
+/// two 64-bit FNV-1a hashes with different offsets make a collision between two requests
+/// practically impossible (and the directory also checks the world and account of a repeat).
+/// The body is in it because the directory answers a repeat with the first portal, whatever the
+/// repeat asks: the same id with another place is another purchase, so it needs its own id. The
+/// connection is not in it: a retry after a reconnect resends the same body, so it is the same
+/// request.
+fn idem_key(world: &str, account: u64, id: u32, body: &serde_json::Value) -> String {
+    let text = format!("{world}\u{0}{account}\u{0}{id}\u{0}{body}");
     let fnv = |offset: u64| text.bytes().fold(offset, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
     format!("{:016x}{:016x}", fnv(0xcbf2_9ce4_8422_2325), fnv(0x6c62_272e_07bb_0142))
+}
+
+#[cfg(test)]
+mod idem_tests {
+    use super::idem_key;
+    use serde_json::json;
+
+    /// A `Make` body (as `make_body` builds it) with its place set to `x`.
+    fn body(x: f64) -> serde_json::Value {
+        json!({ "at": [x, 0.0, 2.5], "axis": "x", "size": [1.0, 2.0], "yaw": 0, "to": "yard" })
+    }
+
+    #[test]
+    fn idem_key_is_stable_for_one_purchase() {
+        // the same world, account, id and body give the same request id, whichever connection sends it
+        assert_eq!(idem_key("yard", 8, 3, &body(1.5)), idem_key("yard", 8, 3, &body(1.5)));
+        let key = idem_key("yard", 8, 3, &body(1.5));
+        assert_eq!(key.len(), 32);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn idem_key_is_the_same_whatever_order_the_body_was_built_in() {
+        // serde_json keeps object keys sorted (no preserve_order), so the body's text is canonical
+        let a = json!({ "at": 1, "yaw": 2 });
+        let b = json!({ "yaw": 2, "at": 1 });
+        assert_eq!(idem_key("yard", 8, 3, &a), idem_key("yard", 8, 3, &b));
+    }
+
+    #[test]
+    fn idem_key_differs_by_id_account_world_and_body() {
+        let base = idem_key("yard", 8, 3, &body(1.5));
+        assert_ne!(base, idem_key("yard", 8, 4, &body(1.5)));
+        assert_ne!(base, idem_key("yard", 9, 3, &body(1.5)));
+        assert_ne!(base, idem_key("void", 8, 3, &body(1.5)));
+        // the same edit id with another place is another request, not the first portal again
+        assert_ne!(base, idem_key("yard", 8, 3, &body(2.5)));
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    //! The builds kept for accounts that left: merged when a second connection of the account
+    //! leaves, capped per player, and forgotten once no build of theirs is left to undo. Only the
+    //! lists are checked here, without a socket.
+
+    use super::*;
+
+    fn open(name: &str) -> WorldState {
+        let dir = std::env::temp_dir().join(format!("vox-kept-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        let mut c = Config::new(p.to_str().unwrap(), vec!["grass".into()]);
+        c.name = "unit".into();
+        WorldState::open(c).unwrap()
+    }
+
+    /// A finished build that changed one cell at each `x` of `xs` (on the floor, at z 0).
+    fn build(n: u32, xs: std::ops::Range<i32>) -> KeptBuild {
+        KeptBuild { build: n, changed: xs.map(|x| ([x, 0, 0], 0u16, 1u16)).collect() }
+    }
+
+    /// The build numbers kept for an account, oldest first.
+    fn ids(w: &WorldState, account: u64) -> Vec<u32> {
+        w.kept_away.get(&account).map(|l| l.iter().map(|k| k.build).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn kept_away_a_second_connection_of_an_account_adds_to_its_builds() {
+        let mut w = open("merge");
+        w.keep_away(5, VecDeque::from([build(1, 0..2)]));
+        w.keep_away(5, VecDeque::from([build(2, 10..12)]));
+        assert_eq!(ids(&w, 5), vec![1, 2], "the first connection's build is not replaced");
+        assert_eq!(w.kept_away_order.iter().filter(|&&a| a == 5).count(), 1, "the account is listed once");
+    }
+
+    #[test]
+    fn kept_away_a_merge_keeps_the_per_player_cap() {
+        let mut w = open("cap");
+        w.keep_away(5, (1..=5).map(|n| build(n, 0..1)).collect());
+        w.keep_away(5, (6..=10).map(|n| build(n, 0..1)).collect());
+        // at most KEPT_BUILDS of them, the oldest dropped first
+        assert_eq!(ids(&w, 5), (3..=10).collect::<Vec<_>>());
+        assert_eq!(ids(&w, 5).len(), KEPT_BUILDS);
+    }
+
+    #[test]
+    fn kept_away_an_empty_list_keeps_what_is_kept() {
+        let mut w = open("empty-merge");
+        w.keep_away(5, VecDeque::from([build(1, 0..2)]));
+        w.keep_away(5, VecDeque::new());
+        assert_eq!(ids(&w, 5), vec![1]);
+    }
+
+    #[test]
+    fn kept_away_an_account_with_no_build_left_to_undo_is_forgotten() {
+        let mut w = open("emptied");
+        w.keep_away(5, VecDeque::from([build(1, 0..2)]));
+        w.keep_away(6, VecDeque::from([build(2, 10..12)]));
+        // another build relies on account 5's two cells: its only build has nothing left to undo
+        w.rely_on(&HashSet::from([[0, 0, 0], [1, 0, 0]]));
+        assert!(!w.kept_away.contains_key(&5), "the emptied list is removed");
+        assert_eq!(w.kept_away_order.iter().copied().collect::<Vec<_>>(), vec![6], "and leaves the order");
+        assert_eq!(ids(&w, 6), vec![2], "the other account keeps its build");
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    //! What a report says about a player: the blocks they added net (a block into air counts, a
+    //! break takes one back, a replacement or no change counts nothing), and whether they moved
+    //! since the last report. No socket: edits go through `message`, the report through
+    //! `report_players`.
+
+    use super::*;
+
+    /// Where the test player stands (feet, in blocks): every cell the tests edit is in reach.
+    const AT: [f32; 3] = [0.5, 3.0, 0.5];
+
+    fn open(name: &str) -> WorldState {
+        let dir = std::env::temp_dir().join(format!("vox-net-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        let mut c = Config::new(p.to_str().unwrap(), vec!["grass".into(), "stone".into()]);
+        c.name = "unit".into();
+        // the tests make thousands of edits in a row: the edit rate is not what they check
+        c.edit_rate = 1_000_000.0;
+        WorldState::open(c).unwrap()
+    }
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A world with the real palette and burn rules (leaves burn, fire is on), in dry air.
+    fn open_burning(name: &str) -> WorldState {
+        let dir = std::env::temp_dir().join(format!("vox-net-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        let mut c = Config::new(p.to_str().unwrap(), vox_core::palette_names(BLOCKS).unwrap());
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        c.fire = true;
+        c.edit_rate = 1_000_000.0;
+        let mut s = WorldState::open(c).unwrap();
+        s.sim_env_override = Some(sim::Env::dry());
+        s
+    }
+
+    fn block_id(s: &WorldState, name: &str) -> u16 {
+        (s.cfg.palette.iter().position(|n| n == name).unwrap() + 1) as u16
+    }
+
+    /// A signed-in player joins standing at `at`. The receiver must live as long as the test: a
+    /// player whose channel is closed is removed.
+    fn join(s: &mut WorldState, at: [f32; 3]) -> (u64, mpsc::Receiver<Message>) {
+        let (tx, rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], Some(7), Some(at), None);
+        (1, rx)
+    }
+
+    fn edit(s: &mut WorldState, conn: u64, cell: [i32; 3], block: u16) {
+        s.message(conn, ToServer::Edit { id: 0, cell, block });
+    }
+
+    /// Moves the player on `conn` to `to`, as a pose they could reach would.
+    fn move_to(s: &mut WorldState, conn: u64, to: [f32; 3]) {
+        s.players.get_mut(&conn).unwrap().at = Some(to);
+    }
+
+    /// The report's (edits, active) for the one signed-in player in the world.
+    fn report(s: &mut WorldState) -> (i64, bool) {
+        let v = s.report_players();
+        assert_eq!(v.len(), 1, "one signed-in player is reported");
+        (v[0]["edits"].as_i64().unwrap(), v[0]["active"].as_bool().expect("the report says whether the player moved"))
+    }
+
+    /// `n` by `n` cells at height `y`, from the origin, all in reach of `AT`.
+    fn square(n: i32, y: i32) -> Vec<[i32; 3]> {
+        (0..n).flat_map(|x| (0..n).map(move |z| [x, y, z])).collect()
+    }
+
+    #[test]
+    fn placing_and_breaking_the_same_block_over_and_over_earns_nothing() {
+        let mut s = open("loop");
+        let (conn, _rx) = join(&mut s, AT);
+        let c = [1, 0, 1];
+        for _ in 0..1000 {
+            edit(&mut s, conn, c, 1);
+            edit(&mut s, conn, c, 0);
+        }
+        assert_eq!(s.world.get(c), 0, "the cell is air again");
+        assert_eq!(report(&mut s).0, 0, "a block placed and broken again adds nothing net");
+    }
+
+    #[test]
+    fn placing_blocks_reports_each_once() {
+        let mut s = open("place");
+        let (conn, _rx) = join(&mut s, AT);
+        let cells: Vec<[i32; 3]> = (0..3).flat_map(|y| square(10, y)).collect();
+        assert_eq!(cells.len(), 300);
+        for &c in &cells {
+            assert_eq!(s.world.get(c), 0, "the test cells start as air");
+            edit(&mut s, conn, c, 1);
+        }
+        assert_eq!(report(&mut s).0, 300, "each block placed into air counts once");
+        assert_eq!(report(&mut s).0, 0, "the next report starts again");
+    }
+
+    #[test]
+    fn breaking_blocks_then_placing_them_back_earns_nothing() {
+        let mut s = open("break");
+        let (conn, _rx) = join(&mut s, AT);
+        let cells = square(10, 0);
+        for &c in &cells {
+            s.world.set(c, 1);
+        }
+        for &c in &cells {
+            edit(&mut s, conn, c, 0);
+        }
+        assert_eq!(report(&mut s).0, 0, "breaking takes nothing from a report");
+        for &c in &cells {
+            edit(&mut s, conn, c, 1);
+        }
+        assert_eq!(report(&mut s).0, 0, "placing them back pays off the breaks, and nothing more");
+    }
+
+    #[test]
+    fn a_break_is_paid_off_by_later_placements() {
+        let mut s = open("debt");
+        let (conn, _rx) = join(&mut s, AT);
+        let cells = square(10, 0);
+        for &c in &cells {
+            s.world.set(c, 1);
+            edit(&mut s, conn, c, 0);
+        }
+        assert_eq!(report(&mut s).0, 0, "a break owes the next placements");
+        // 150 new blocks, one layer up: the first 100 pay off the breaks
+        let more: Vec<[i32; 3]> = square(10, 1).into_iter().chain(square(10, 2).into_iter().take(50)).collect();
+        for &c in &more {
+            edit(&mut s, conn, c, 1);
+        }
+        assert_eq!(report(&mut s).0, 50, "only the placements past the breaks count");
+    }
+
+    #[test]
+    fn replacing_a_block_counts_only_the_placement_into_air() {
+        let mut s = open("replace");
+        let (conn, _rx) = join(&mut s, AT);
+        let c = [2, 0, 2];
+        edit(&mut s, conn, c, 1);
+        edit(&mut s, conn, c, 2);
+        edit(&mut s, conn, c, 2);
+        edit(&mut s, conn, [3, 0, 3], 0);
+        assert_eq!(report(&mut s).0, 1, "one block into air; the replacement and the no-ops count nothing");
+    }
+
+    #[test]
+    fn building_without_moving_is_not_active() {
+        let mut s = open("idle-build");
+        let (conn, _rx) = join(&mut s, AT);
+        assert!(!report(&mut s).1, "the first report has nothing to compare with");
+        for x in 0..5 {
+            edit(&mut s, conn, [x, 0, 1], 1);
+        }
+        let (edits, active) = report(&mut s);
+        assert_eq!(edits, 5);
+        assert!(!active, "edits alone are not presence");
+    }
+
+    #[test]
+    fn a_player_is_active_only_after_moving_since_the_last_report() {
+        let mut s = open("moves");
+        let (conn, _rx) = join(&mut s, AT);
+        assert!(!report(&mut s).1, "the first report has nothing to compare with");
+        assert!(!report(&mut s).1, "standing still");
+        move_to(&mut s, conn, [AT[0] + 3.0, AT[1], AT[2]]);
+        assert!(report(&mut s).1, "three blocks across since the last report");
+        assert!(!report(&mut s).1, "and not again until they move");
+        move_to(&mut s, conn, [AT[0] + 3.0, AT[1] + 1.5, AT[2]]);
+        assert!(report(&mut s).1, "a jump up counts too");
+    }
+
+    /// The squares of `square` at each height in `ys`: 100 cells per height.
+    fn layers(ys: &[i32]) -> Vec<[i32; 3]> {
+        ys.iter().flat_map(|&y| square(10, y)).collect()
+    }
+
+    /// A signed-in player of `account` on `conn`, joined at `AT`. Its receiver must be kept.
+    fn join_conn(s: &mut WorldState, conn: u64, account: u64) -> mpsc::Receiver<Message> {
+        let (tx, rx) = mpsc::channel(16_384);
+        s.join(conn, tx, PROTOCOL, "Ann".into(), vec![], Some(account), Some(AT), None);
+        rx
+    }
+
+    /// Sets `cells` to a block (stone's id 1 here), as they were before a player broke them.
+    fn fill(s: &mut WorldState, cells: &[[i32; 3]]) {
+        for &c in cells {
+            s.world.set(c, 1);
+        }
+    }
+
+    #[test]
+    fn a_debt_follows_the_account_across_leaving_and_rejoining() {
+        let mut s = open("debt-rejoin");
+        let _first = join_conn(&mut s, 1, 7);
+        for &c in &layers(&[1, 2]) {
+            edit(&mut s, 1, c, 1);
+        }
+        assert_eq!(report(&mut s).0, 200, "200 placed");
+        let broken = layers(&[0, 3]);
+        fill(&mut s, &broken);
+        for &c in &broken {
+            edit(&mut s, 1, c, 0);
+        }
+        s.leave(1);
+        let _again = join_conn(&mut s, 1, 7);
+        for &c in &layers(&[4, 5]) {
+            edit(&mut s, 1, c, 1);
+        }
+        assert_eq!(report(&mut s).0, 0, "the 200 placed after rejoining only pay off the 200 broken before leaving");
+    }
+
+    #[test]
+    fn two_connections_of_one_account_share_one_net() {
+        let mut s = open("two-conns");
+        let _a = join_conn(&mut s, 1, 7);
+        let _b = join_conn(&mut s, 2, 7);
+        for &c in &layers(&[1, 2]) {
+            edit(&mut s, 1, c, 1);
+        }
+        let broken = layers(&[0, 3]);
+        fill(&mut s, &broken);
+        for &c in &broken {
+            edit(&mut s, 2, c, 0);
+        }
+        let v = s.report_players();
+        assert_eq!(v.len(), 1, "one account is one entry, however many connections it has");
+        assert_eq!(v[0]["edits"].as_i64(), Some(0), "200 placed by one connection, 200 broken by the other");
+        s.leave(2);
+        assert_eq!(report(&mut s).0, 0, "the breaking connection leaving does not bring the debt back");
+    }
+
+    #[test]
+    fn the_net_is_bounded_per_account_and_zero_is_not_stored() {
+        let mut n = Net::default();
+        let last = NET_ACCOUNTS as u64 + 1;
+        for a in 1..=last {
+            n.count(a, 0, 1);
+        }
+        assert_eq!(n.by_account.len(), NET_ACCOUNTS, "the oldest account is dropped at the bound");
+        assert_eq!(n.get(1), 0, "the one that became non-zero first is gone");
+        assert_eq!(n.get(last), 1, "the newest is kept");
+        // account 9 goes back to zero: it is not stored, so nothing else is dropped when it returns
+        n.count(9, 1, 0);
+        assert_eq!(n.by_account.len(), NET_ACCOUNTS - 1, "a zero is not stored");
+        n.count(9, 0, 1);
+        assert_eq!(n.get(2), 1, "no account was dropped for account 9 coming back");
+    }
+
+    #[test]
+    fn the_net_is_clamped_and_a_debt_is_paid_only_by_placements() {
+        let mut n = Net::default();
+        for _ in 0..5_000 {
+            n.count(42, 0, 1);
+        }
+        assert_eq!(n.get(42), EDITS_REPORTED_MOST, "the credit is capped");
+        assert_eq!(n.pay(42), EDITS_REPORTED_MOST);
+        assert_eq!(n.get(42), 0, "paying takes the credit");
+        n.count(43, 1, 0);
+        assert_eq!(n.pay(43), 0, "a debt is not paid out");
+        assert_eq!(n.get(43), -1, "and stays");
+    }
+
+    /// Places 200 leaves as account 7, lights them from a fire block beside them (lit by
+    /// `igniter`), lets them burn out, and returns the report's edits for account 7.
+    fn burn_out_placed_leaves(name: &str, igniter: Option<u64>) -> i64 {
+        let mut s = open_burning(name);
+        let leaves = block_id(&s, "leaves");
+        let fire = block_id(&s, "fire");
+        let _rx = join_conn(&mut s, 1, 7);
+        let cells = layers(&[0, 1]);
+        for &c in &cells {
+            edit(&mut s, 1, c, leaves);
+        }
+        // the fire block is put in as the world's own (no edit, so it is not counted)
+        let spark = [-1, 0, 0];
+        s.world.set(spark, fire);
+        s.ignite_around(spark, igniter);
+        assert!(!s.fire.is_empty(), "the leaves beside the fire did not light");
+        s.sim_run(400);
+        assert!(cells.iter().all(|&c| s.world.get(c) == 0), "the leaves did not all burn out");
+        assert!(s.fire.is_empty(), "the fire did not end");
+        report(&mut s).0
+    }
+
+    #[test]
+    fn fire_that_burns_out_leaves_a_player_placed_counts_as_breaking_them() {
+        assert_eq!(burn_out_placed_leaves("burnout", Some(7)), 0, "200 placed, 200 burnt by their own igniter");
+    }
+
+    #[test]
+    fn fire_lit_by_nobody_charges_nobody() {
+        assert_eq!(burn_out_placed_leaves("nobody", None), 200, "the burnt leaves are not charged to anyone");
+    }
 }
 
 pub(super) fn within_reach(at: Option<[f32; 3]>, cell: [i32; 3]) -> bool {
@@ -2733,6 +3313,79 @@ pub(super) fn within_reach(at: Option<[f32; 3]>, cell: [i32; 3]) -> bool {
     let eye = [at[0], at[1] + EYES, at[2]];
     let d2: f32 = (0..3).map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2)).sum();
     d2 <= REACH * REACH
+}
+
+/// The most blocks a report carries for one player, and the most a player's debt may be. The
+/// directory pays for at most this many per report too (`EDITS_REPORTED_MOST` there), so the two
+/// are kept equal on purpose. The debt cap keeps a long break spree to one report's worth of debt.
+const EDITS_REPORTED_MOST: i64 = 4_800;
+
+/// How far (in blocks) a player must go across, or up or down, between two reports to count as
+/// having moved. A player standing still does not drift this far; a walk or a jump does.
+const MOVED_ACROSS: f32 = 2.0;
+const MOVED_UP: f32 = 1.0;
+
+/// Accounts whose net the world keeps (a bound on memory). The account whose net became non-zero
+/// longest ago is dropped first.
+const NET_ACCOUNTS: usize = 4_096;
+
+/// The blocks each signed-in account added net in this world: a block into air is +1, a block
+/// broken to air is -1, and a replacement or no change is nothing. So placing and breaking the same
+/// cell earns nothing, and a replacement is not a new block. Only non-zero values are stored. A
+/// debt (negative) is kept until later placements pay it off, and it is kept across leaving and
+/// rejoining: the account's, not the connection's.
+#[derive(Default)]
+pub(super) struct Net {
+    by_account: HashMap<u64, i64>,
+    /// the accounts stored, the one that became non-zero longest ago first
+    order: VecDeque<u64>,
+}
+
+impl Net {
+    fn get(&self, account: u64) -> i64 {
+        self.by_account.get(&account).copied().unwrap_or(0)
+    }
+
+    /// Counts one accepted change to a block. Clamped to `EDITS_REPORTED_MOST` either way.
+    pub(super) fn count(&mut self, account: u64, old: u16, block: u16) {
+        let change = match (old, block) {
+            (0, b) if b != 0 => 1,
+            (o, 0) if o != 0 => -1,
+            _ => 0,
+        };
+        if change != 0 {
+            self.set(account, (self.get(account) + change).clamp(-EDITS_REPORTED_MOST, EDITS_REPORTED_MOST));
+        }
+    }
+
+    /// Takes what a report owes an account: its positive net, which is then zero. A debt stays.
+    pub(super) fn pay(&mut self, account: u64) -> i64 {
+        let net = self.get(account);
+        self.set(account, net.min(0));
+        net.max(0)
+    }
+
+    fn set(&mut self, account: u64, value: i64) {
+        if value == 0 {
+            if self.by_account.remove(&account).is_some() {
+                self.order.retain(|&a| a != account);
+            }
+            return;
+        }
+        if self.by_account.insert(account, value).is_none() {
+            self.order.push_back(account);
+            while self.order.len() > NET_ACCOUNTS {
+                let Some(old) = self.order.pop_front() else { break };
+                self.by_account.remove(&old);
+            }
+        }
+    }
+}
+
+/// Did a player move between two reports? See `MOVED_ACROSS`.
+fn moved(before: [f32; 3], now: [f32; 3]) -> bool {
+    let across = ((now[0] - before[0]).powi(2) + (now[2] - before[2]).powi(2)).sqrt();
+    across > MOVED_ACROSS || (now[1] - before[1]).abs() > MOVED_UP
 }
 
 /// The cell a position (feet, in blocks) stands in.

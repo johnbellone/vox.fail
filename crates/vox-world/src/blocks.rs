@@ -996,7 +996,11 @@ pub fn setup(
                     cull_mode: None,
                     ..default()
                 },
-                extension: WaterExt { waves: Vec4::new(1.0, 1.0, 0.0, 0.0), swell: Vec4::new(0.0, 1.0, WATER_OPACITY, pal.size) },
+                extension: WaterExt {
+                    waves: Vec4::new(1.0, 1.0, 0.0, 0.0),
+                    swell: Vec4::new(0.0, 1.0, WATER_OPACITY, pal.size),
+                    swell_fade: Vec2::ZERO,
+                },
             });
             let glass = mats.add(StandardMaterial {
                 base_color_texture: Some(colour),
@@ -1138,6 +1142,10 @@ pub struct WaterExt {
     /// looking straight down, the block size (m)
     #[uniform(101)]
     pub swell: Vec4,
+    /// where the swell fades out, as metres from the camera: x starts, y is gone (`outdoors`,
+    /// `swell_fade_for`); y <= x: no fade
+    #[uniform(102)]
+    pub swell_fade: Vec2,
 }
 
 /// The tint water has unless a world says otherwise (multiplied with the water tile).

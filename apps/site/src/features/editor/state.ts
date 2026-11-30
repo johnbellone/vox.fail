@@ -40,6 +40,62 @@ export function cleared(): Entities {
   return { rows: new Map(), gone: new Map() };
 }
 
+/** Most player names the page keeps (the client sends at most this many; the page checks again). */
+export const MAX_PLAYERS = 64;
+/** Most characters of a player's name the page shows (the client cuts names the same way). */
+export const MAX_NAME = 32;
+
+/** Who else is in the world, and whether the link to it is up. `up` is null until the client has
+ *  said (the header shows "connecting" until then). */
+export interface Presence {
+  players: string[];
+  up: boolean | null;
+}
+
+/** Nobody known yet, and the link not yet reported. */
+export function nobody(): Presence {
+  return { players: [], up: null };
+}
+
+/** A name as the page shows it: control characters out, at most 32 characters (by code point),
+ *  or "" when nothing is left. Names come from other players, so none is trusted. */
+export function shownName(name: string): string {
+  return [...name.replace(/\p{Cc}/gu, "")].slice(0, MAX_NAME).join("");
+}
+
+/** The others' names as the header lists them: each shown as `shownName` shows it, the empty ones
+ *  left out, sorted, and at most 64 of them. */
+export function playerNames(names: readonly string[]): string[] {
+  return names
+    .map(shownName)
+    .filter((n) => n !== "")
+    .sort()
+    .slice(0, MAX_PLAYERS);
+}
+
+/** The presence after an event: the list on `here`, the link on `link`. Any other event leaves
+ *  it as it was (the same object). */
+export function presenceOf(p: Presence, e: Event): Presence {
+  switch (e.type) {
+    case "here":
+      return { ...p, players: playerNames(e.players) };
+    case "link":
+      return { ...p, up: e.up };
+    default:
+      return p;
+  }
+}
+
+/** The actions the page asks the user to confirm first. */
+export type ConfirmKind = "remove" | "build";
+
+/** The question a confirm asks before an action. A paid (keyed) portal is the one that says it
+ *  refunds nothing; Build says how far back undo still reaches. */
+export function confirmTextFor(kind: ConfirmKind, keyed: boolean): string {
+  if (kind === "build") return "Build this node into blocks? You can undo the build, but not redo it.";
+  return keyed ? "Removing a paid portal refunds nothing." : "Remove this from the world?";
+}
+
 /** Applies a batch of changes. A change older than the row it would replace, or older than the
  *  removal of its entity, is dropped. */
 export function applyChanges(entities: Entities, changes: Change[]): Entities {
@@ -281,7 +337,8 @@ const DUNGEON_NAME = /^[a-z0-9_-]{1,64}$/;
 export const MAX_PORTAL_NAME = 32;
 
 /** The size a Basic builder may give a portal, in blocks: width and height, each a range
- * (inclusive). 2 to 4 m wide and 3 to 8 m tall at quarter-metre blocks (the directory's limits). */
+ * (inclusive). 2 to 4 m wide and 3 to 8 m tall at quarter-metre blocks (the directory's limits).
+ * The world's copy is vox-core::edit::BASIC_PORTAL_*_M; a Rust test reads these two lines and checks them. */
 export const BASIC_WIDTH: readonly [number, number] = [8, 16];
 export const BASIC_HEIGHT: readonly [number, number] = [12, 32];
 
@@ -376,6 +433,55 @@ export function portalKeys(items: readonly Item[], exclude: number | null): Port
  *  now expects (the seq the entity has now, so the next edit is not refused as Changed). */
 export function reloaded(portal: Portal, seq: number): { form: PortalForm; expect: number } {
   return { form: portalFormOf(portal), expect: seq };
+}
+
+// ---- Following an entity ---------------------------------------------------------------------
+// An inspector's form is built from the entity's value when it opens. The entity can change
+// underneath it (a drag with the handles, another editor): then a form with no edits of its own
+// takes the new value and seq, and a form with edits keeps them and asks for a Reload. The seq of
+// the form's own Apply is taken without the form's text (the author keeps what they typed).
+
+/** Whether two forms (or other plain values) hold the same fields, key by key. `rounded` also
+ *  takes a number that is the other one rounded to a 32-bit float: the server keeps a portal's
+ *  position, size and turn as f32, so the value it sends back is that rounding of what was sent. */
+export function sameValue(a: unknown, b: unknown, rounded = false): boolean {
+  if (a === b) return true;
+  if (rounded && typeof a === "number" && typeof b === "number") return Math.fround(a) === b;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((x, i) => sameValue(x, b[i], rounded));
+  }
+  if (typeof a === "object" && a !== null && typeof b === "object" && b !== null && !Array.isArray(a) && !Array.isArray(b)) {
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    return (
+      ka.length === kb.length &&
+      ka.every((k) => k in b && sameValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], rounded))
+    );
+  }
+  return false;
+}
+
+/** What a form does when its entity's seq changes. `keep`: nothing to do (the form already holds
+ *  this seq). `adopt`: take `expect` as the seq to send; `form` (when given) replaces the fields.
+ *  `conflict`: the entity changed under edits the form holds; keep both and ask for a Reload. */
+export type Follow<F> = { action: "keep" } | { action: "adopt"; expect: number; form?: F } | { action: "conflict" };
+
+/** Decides how a form follows its entity. `form` is what the author has, `base` the form of the
+ *  value the form was last in step with, `fresh` the form of the entity's value now, `seq` the
+ *  entity's seq now and `expectSeq` the seq the form sends. `own` is true when the change is the
+ *  form's own Apply coming back. */
+export function followState<F>(i: {
+  form: F;
+  base: F;
+  fresh: F;
+  seq: number;
+  expectSeq: number;
+  own: boolean;
+}): Follow<F> {
+  if (i.seq === i.expectSeq) return { action: "keep" };
+  if (i.own) return { action: "adopt", expect: i.seq };
+  if (!sameValue(i.form, i.base)) return { action: "conflict" };
+  return { action: "adopt", expect: i.seq, form: i.fresh };
 }
 
 /** The line a refused edit shows: a Changed refusal asks for a reload; any other shows the

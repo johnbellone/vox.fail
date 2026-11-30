@@ -7,7 +7,8 @@ name: Steam
 # deploy/steam/README.md.
 #
 # Each depot is the client and the files it looks for beside it (bins/vox-client/src/main.rs,
-# find_root): vox-client(.exe), assets/ and data/.
+# find_root): vox-client(.exe), assets/ and data/. deploy/steam/stage.sh stages them, with the
+# assets the client loads listed in deploy/steam/client-assets.txt, on both platforms.
 #
 # Every v* tag also attaches both builds to its GitHub release (the release job), whatever happens
 # with Steam: Actions artifacts expire, release files don't. A manual run keeps them as
@@ -33,8 +34,10 @@ concurrency:
 
 env:
   # Valve's Steam Linux Runtime 3.0 SDK: building against it means the client runs with the
-  # libraries Steam gives it (pick "Steam Linux Runtime 3.0 (sniper)" in Steamworks to match)
-  SNIPER_SDK: registry.gitlab.steamos.cloud/steamrt/sniper/sdk:latest
+  # libraries Steam gives it (pick "Steam Linux Runtime 3.0 (sniper)" in Steamworks to match).
+  # Pinned to the newest dated 3.0 tag in the registry's tag list when this was set; see
+  # deploy/steam/README.md (Pinning).
+  SNIPER_SDK: registry.gitlab.steamos.cloud/steamrt/sniper/sdk:3.0.20261110.268881
 
 jobs:
   windows:
@@ -49,12 +52,8 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p vox-client
       - name: Stage the depot
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory steam/windows | Out-Null
-          Copy-Item target/release/vox-client.exe steam/windows/
-          Copy-Item -Recurse assets steam/windows/assets
-          Copy-Item -Recurse data steam/windows/data
+        shell: bash
+        run: bash deploy/steam/stage.sh target/release/vox-client.exe steam/windows
       - uses: actions/upload-artifact@v4
         with:
           name: vox-client-windows
@@ -90,9 +89,7 @@ jobs:
               "$CARGO_HOME/bin/cargo" build --release --locked -p vox-client
               # the newest glibc symbol the binary uses, i.e. the oldest glibc it runs on (the runtime has 2.31)
               { objdump -T target/release/vox-client | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1; } || echo "(could not read the glibc versions)"
-              mkdir -p steam/linux
-              cp target/release/vox-client steam/linux/
-              cp -r assets data steam/linux/
+              bash deploy/steam/stage.sh target/release/vox-client steam/linux
               chown -R "$(stat -c %u:%g /src)" steam target .steam-build
             '
       # artifacts don't keep file modes, so the program goes up as a tar to stay executable
@@ -141,12 +138,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          # windows.yml (Block Avatar) may make the same tag's release at the same moment:
-          # make it if it's missing, and if that fails because the other got there first, go on
-          gh release view "$TAG" >/dev/null 2>&1 \
-            || gh release create "$TAG" --verify-tag --title "$TAG" --notes "" \
-            || gh release view "$TAG" >/dev/null
+          # An immutable release takes no files once published (HTTP 422), so the release is made
+          # as a draft, filled, and only then published. Only this job makes a v* tag's release:
+          # windows.yml takes avatar-v* tags, so there is no second writer to race.
+          state="$(gh release view "$TAG" --json isDraft --jq 'if .isDraft then "draft" else "published" end' 2>/dev/null || echo none)"
+          case "$state" in
+            published) echo "the release $TAG is already published, so its files can't change: use a new tag" >&2; exit 1 ;;
+            draft) echo "filling the draft release $TAG" ;;
+            *) gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes ;;
+          esac
           gh release upload "$TAG" out/* --clobber
+          gh release edit "$TAG" --draft=false
 
   upload:
     needs: [windows, linux]

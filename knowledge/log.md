@@ -1,3 +1,13 @@
+## 2026-11-30
+* **Relate** [2026-11-30T00:59:51Z]: Linked `decisions/issue-sweep-2026-11-29.md` to `decisions/authority-not-transferable.md` (Authority earning rules changed in the same sweep (net blocks, moving minutes)).
+* **Creation** [2026-11-30T00:52:33Z]: Documented concept `decisions/issue-sweep-2026-11-29.md` (Decision: Open-issue sweep of 2026-11-29 (editor money rules, authority, release tags, Steam ticket)). — Issue sweep decisions
+* **Update** [2026-11-30T00:52:20Z]: Updated concept `architecture/vox-server.md`. — Issue #42/#50: avatar-v* tags; authority earns net blocks and moving minutes
+* **Update** [2026-11-30T00:52:20Z]: Updated concept `architecture/economy-and-social.md`. — Issue #42/#50: avatar-v* tags; authority earns net blocks and moving minutes
+* **Update** [2026-11-30T00:52:20Z]: Updated concept `status/verification-gaps.md`. — Issue #42/#50: avatar-v* tags; authority earns net blocks and moving minutes
+* **Update** [2026-11-30T00:52:20Z]: Updated concept `architecture/testing-and-ci.md`. — Issue #42/#50: avatar-v* tags; authority earns net blocks and moving minutes
+* **Update** [2026-11-30T00:52:20Z]: Updated concept `architecture/deployment.md`. — Issue #42/#50: avatar-v* tags; authority earns net blocks and moving minutes
+* **Update** [2026-11-30T00:24:21Z]: Updated concept `status/roadmap.md`. — Block Avatar's tag is avatar-v* (issue #42); windows.yml builds on it
+
 ## 2026-11-29
 * **Creation** [2026-11-29T20:02:57Z]: Documented concept `status/release-0-2.md` (Release 0.2.0 status (ready to tag)); set stale_after 2027-01-28. — Release 0.2.0 status concept
 * **Update** [2026-11-29T20:02:29Z]: Updated concept `status/current-state.md`. — noop

@@ -27,7 +27,7 @@ describe("editor samples", () => {
       ["block", "build", "create", "fly_to", "prop", "redo", "remove", "select", "set", "tool", "undo"],
     );
     expect([...types(samples.events)].sort()).toEqual(
-      ["done", "entities", "here", "node_preview", "picked", "prop_spot", "ready", "refused", "selected", "spot"],
+      ["done", "entities", "here", "link", "node_preview", "picked", "prop_spot", "ready", "refused", "selected", "spot"],
     );
   });
 });

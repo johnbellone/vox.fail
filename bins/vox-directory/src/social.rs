@@ -15,10 +15,10 @@ use axum::{
     response::{AppendHeaders, IntoResponse, Response},
 };
 use reqwest::Url;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
-use crate::{Directory, check_name, cookie, held_by_other, now, random_hex};
+use crate::{Directory, check_name, cookie, held_by_other, now, random_hex, tickets::SteamTickets};
 
 const STATE: &str = "vox_auth";
 const OPENID_NS: &str = "http://specs.openid.net/auth/2.0";
@@ -62,6 +62,8 @@ pub struct Social {
     pub steam: bool,
     pub steam_key: Option<String>,
     pub discord: Option<Discord>,
+    /// Steam tickets from the game (`POST /api/steam/ticket`); None: not set up
+    pub steam_tickets: Option<SteamTickets>,
     pub sites: Sites,
 }
 
@@ -208,15 +210,7 @@ pub(crate) async fn steam_return(
         return failed("steam");
     }
     // your Steam name, if we can ask
-    let mut name = String::new();
-    if let Some(key) = &s.steam_key {
-        let url = format!("{}/ISteamUser/GetPlayerSummaries/v2/", s.sites.steam_api.trim_end_matches('/'));
-        if let Ok(r) = d.0.http.get(url).query(&[("key", key.as_str()), ("steamids", id.as_str())]).send().await {
-            if let Ok(v) = r.json::<Value>().await {
-                name = v["response"]["players"][0]["personaname"].as_str().unwrap_or_default().to_string();
-            }
-        }
-    }
+    let name = d.steam_name(&id).await;
     d.signed_in_with(&h, "steam", &id, &name, "Steam player")
 }
 
@@ -304,53 +298,7 @@ impl Directory {
         let account = {
             let mut db = self.0.db.lock().unwrap_or_else(|e| e.into_inner());
             let Ok(tx) = db.transaction() else { return failed("busy") };
-            let known: Option<i64> = tx
-                .query_row("SELECT account FROM identities WHERE site = ?1 AND subject = ?2", params![site, subject], |r| r.get(0))
-                .optional()
-                .unwrap_or(None);
-            let account = match (known, current) {
-                (Some(a), _) => a as u64,
-                // signed in already: add this site to your account
-                (None, Some(a)) => a,
-                // someone new: an account named after you there (or the nearest free name)
-                (None, None) => {
-                    let base = name_from(name, fallback);
-                    let mut made = None;
-                    for n in 1..1000 {
-                        let try_name = if n == 1 {
-                            base.clone()
-                        } else {
-                            let tail = format!(" {n}");
-                            let head: String = base.chars().take(20 - tail.len()).collect();
-                            format!("{}{tail}", head.trim_end())
-                        };
-                        // a held name is skipped like a taken one
-                        if held_by_other(&tx, &try_name, None) {
-                            continue;
-                        }
-                        if tx
-                            .execute("INSERT INTO accounts (name, pass, created) VALUES (?1, '', ?2)", params![try_name, now() as i64])
-                            .is_ok()
-                        {
-                            made = Some(tx.last_insert_rowid() as u64);
-                            break;
-                        }
-                    }
-                    let Some(a) = made else { return failed("busy") };
-                    self.welcome(&tx, a);
-                    a
-                }
-            };
-            if known.is_none()
-                && tx
-                    .execute(
-                        "INSERT INTO identities (site, subject, account, created) VALUES (?1, ?2, ?3, ?4)",
-                        params![site, subject, account as i64, now() as i64],
-                    )
-                    .is_err()
-            {
-                return failed("busy");
-            }
+            let Some(account) = self.link(&tx, site, subject, name, fallback, current) else { return failed("busy") };
             if tx.commit().is_err() {
                 return failed("busy");
             }
@@ -366,6 +314,61 @@ impl Directory {
         }
         hs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         r
+    }
+
+    /// The account `site`'s `subject` signs in to, linked in `tx` when it's new: the account it
+    /// is already linked to; else `current` (signed in here already: the site is added to yours);
+    /// else a new account named after `name` there (the nearest free name, or `fallback`). `None`
+    /// when the database is busy. The caller commits.
+    pub(crate) fn link(&self, tx: &Connection, site: &str, subject: &str, name: &str, fallback: &str, current: Option<u64>) -> Option<u64> {
+        let known: Option<i64> = tx
+            .query_row("SELECT account FROM identities WHERE site = ?1 AND subject = ?2", params![site, subject], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        let account = match (known, current) {
+            (Some(a), _) => a as u64,
+            // signed in already: add this site to your account
+            (None, Some(a)) => a,
+            // someone new: an account named after you there (or the nearest free name)
+            (None, None) => {
+                let base = name_from(name, fallback);
+                let mut made = None;
+                for n in 1..1000 {
+                    let try_name = if n == 1 {
+                        base.clone()
+                    } else {
+                        let tail = format!(" {n}");
+                        let head: String = base.chars().take(20 - tail.len()).collect();
+                        format!("{}{tail}", head.trim_end())
+                    };
+                    // a held name is skipped like a taken one
+                    if held_by_other(tx, &try_name, None) {
+                        continue;
+                    }
+                    if tx.execute("INSERT INTO accounts (name, pass, created) VALUES (?1, '', ?2)", params![try_name, now() as i64]).is_ok() {
+                        made = Some(tx.last_insert_rowid() as u64);
+                        break;
+                    }
+                }
+                let a = made?;
+                self.welcome(tx, a);
+                a
+            }
+        };
+        if known.is_none() && tx.execute("INSERT INTO identities (site, subject, account, created) VALUES (?1, ?2, ?3, ?4)", params![site, subject, account as i64, now() as i64]).is_err() {
+            return None;
+        }
+        Some(account)
+    }
+
+    /// A SteamID's Steam name, when `VOX_STEAM_KEY` is set and Steam answers; else "".
+    pub(crate) async fn steam_name(&self, id: &str) -> String {
+        let s = &self.0.social;
+        let Some(key) = &s.steam_key else { return String::new() };
+        let url = format!("{}/ISteamUser/GetPlayerSummaries/v2/", s.sites.steam_api.trim_end_matches('/'));
+        let Ok(r) = self.0.http.get(url).query(&[("key", key.as_str()), ("steamids", id)]).send().await else { return String::new() };
+        let Ok(v) = r.json::<Value>().await else { return String::new() };
+        v["response"]["players"][0]["personaname"].as_str().unwrap_or_default().to_string()
     }
 
     /// The sites an account can sign in with.

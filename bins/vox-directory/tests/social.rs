@@ -97,6 +97,7 @@ async fn serve() -> (Directory, String, Sites) {
             steam: true,
             steam_key: Some("k".into()),
             discord: Some(Discord { client_id: "app".into(), client_secret: "shh".into() }),
+            steam_tickets: None,
             sites: sites.clone(),
         },
         world_secret: None,

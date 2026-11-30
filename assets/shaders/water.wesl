@@ -18,7 +18,7 @@ import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     forward_io::{Vertex, VertexOutput, FragmentOutput, decompress_vertex},
-    mesh_view_bindings::globals,
+    mesh_view_bindings::{globals, view},
     view_transformations::position_world_to_clip,
 };
 
@@ -28,6 +28,10 @@ import bevy_pbr::render::{
 // go, z: how opaque the water is looking straight down (0-1), w: the block size (m), to find
 // the tops of pools
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> swell: vec4<f32>;
+// x, y: where the swell starts to fade and where it is gone, as horizontal distance (m) from the
+// camera. Flat ring water (the far field) starts where full-detail water ends, so the swell must
+// be gone there or the surface steps. y <= x: no fade.
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> swell_fade: vec2<f32>;
 
 fn hash2(p: vec2<f32>) -> f32 {
     let q = fract(p * vec2(127.1, 311.7));
@@ -108,7 +112,11 @@ fn vertex(packed: Vertex) -> VertexOutput {
     let world_from_local = mesh_functions::get_world_from_local(v.instance_index);
     var wp = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(v.position, 1.0));
     if swell.x > 0.0 && at_surface(wp.y) {
-        wp.y += swell_at(wp.xz, globals.time).x;
+        var k = 1.0;
+        if swell_fade.y > swell_fade.x {
+            k = 1.0 - smoothstep(swell_fade.x, swell_fade.y, distance(wp.xz, view.world_position.xz));
+        }
+        wp.y += swell_at(wp.xz, globals.time).x * k;
     }
     out.world_position = wp;
     out.position = position_world_to_clip(wp.xyz);

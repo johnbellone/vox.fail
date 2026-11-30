@@ -91,8 +91,14 @@ hang under the edge of a snowy roof.
 
 ## Plots, authority and raids
 
-Authority is the currency every world shares. You start with 25, and you earn more by staying
-in worlds and building. A plot (20 authority) is 64 × 64 blocks, which only you, or a group you
+Authority is the currency every world shares. You start with 25, and you earn more by moving
+about in worlds and building. Every ten minutes you move in a world earns one. Minutes you stand
+still or only talk do not count, and neither does the first minute after you enter a world. Every
+200 blocks you add net earns one: a block placed into air adds one, and a block you break takes
+one away. Later placements pay that off. The debt is kept for your account in that world, up to
+4800 blocks, and it is not carried to other worlds. Placing over a block, or placing and breaking
+the same one, adds nothing. A block that fire burns out counts as broken, against the player whose
+fire lit it. Up to 60 a day. A plot (20 authority) is 64 × 64 blocks, which only you, or a group you
 share it with, can build in. A raid is for a raid party: its leader pays 10 authority; when two or more party members spend
 ten minutes in a world together within the hour, each member who is there gets a trophy and 15
 authority (up to twice a day).

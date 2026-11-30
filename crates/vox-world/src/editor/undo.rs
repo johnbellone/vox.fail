@@ -51,8 +51,8 @@ enum Sent {
     Own { before: Option<Component>, after: Option<Component> },
     /// a Build of `node`: it becomes a build step when the server finishes it
     Build { node: EntityId },
-    /// an undo or redo, with the step it took: back on its stack if refused for a reason other
-    /// than `Changed`
+    /// an undo or redo, with the step it took: back on its stack if the refusal may pass later
+    /// (see [`may_pass_later`])
     Taken { step: Step, undo: bool },
 }
 
@@ -90,6 +90,42 @@ fn settle(stack: &mut VecDeque<Step>, from: EntityId, to: EntityId, state: &Opti
         for step in stack.iter_mut().filter(|s| s.names(from)) {
             step.entity = to;
         }
+    }
+}
+
+/// What a refusal did to the history.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// the refused edit was not an undo or redo: no step is involved
+    NoStep,
+    /// the step is back on its stack: the refusal may pass later
+    Kept,
+    /// the step is gone; `undo` says which stack it was taken from
+    Dropped { undo: bool },
+}
+
+/// Whether an undo or redo refused for `why` may succeed if it is tried again. TooFast,
+/// Unavailable and CantAfford clear with time, a retry or money. TooFar clears when the author
+/// walks closer, and Blocked when the way is cleared: both are things the author does next, so
+/// the step stays on top. Changed does not: the step's seq is stale, so the same change is
+/// refused again. The others name a state that stays as it is (not the author's, a value not
+/// allowed, nothing to see there), so a step left on top would never clear.
+pub fn may_pass_later(why: EntityWhy) -> bool {
+    match why {
+        EntityWhy::TooFast
+        | EntityWhy::Unavailable
+        | EntityWhy::CantAfford
+        | EntityWhy::TooFar
+        | EntityWhy::Blocked => true,
+        EntityWhy::NotYours
+        | EntityWhy::Outside
+        | EntityWhy::TooMany
+        | EntityWhy::TooBig
+        | EntityWhy::BadDest
+        | EntityWhy::NoSuchProp
+        | EntityWhy::Changed
+        | EntityWhy::Invalid
+        | EntityWhy::NoSupport => false,
     }
 }
 
@@ -209,20 +245,21 @@ impl History {
     }
 
     /// The server refused edit `id`. An own change is simply not a step. A refused undo or redo
-    /// goes back on its stack, unless the entity changed since (`Changed`): then the step is
-    /// dropped, as the spec says, since undoing it would overwrite someone else's change.
-    pub fn refused(&mut self, id: u32, why: EntityWhy) {
-        if let Some(Sent::Taken { step, undo }) = self.sent.remove(&id) {
-            self.flight = None;
-            // Changed: the entity moved on, or the server no longer keeps that build
-            if why != EntityWhy::Changed {
-                if undo {
-                    self.push_undo(step);
-                } else {
-                    self.redo.push_back(step);
-                }
-            }
+    /// goes back on its stack only if the refusal may pass later ([`may_pass_later`]). Any other
+    /// would be refused again, and left on top it would keep every older step out of reach, so
+    /// it is dropped. Says what it did, so the page can be told which step went.
+    pub fn refused(&mut self, id: u32, why: EntityWhy) -> Refusal {
+        let Some(Sent::Taken { step, undo }) = self.sent.remove(&id) else { return Refusal::NoStep };
+        self.flight = None;
+        if !may_pass_later(why) {
+            return Refusal::Dropped { undo };
         }
+        if undo {
+            self.push_undo(step);
+        } else {
+            self.redo.push_back(step);
+        }
+        Refusal::Kept
     }
 
     /// A new world: none of the author's steps or edits apply to it.
@@ -335,6 +372,119 @@ mod tests {
         assert!(h.take(2, true).is_some());
         h.refused(2, EntityWhy::Unavailable);
         assert_eq!(h.take(3, true), Some(set(4, at(1.0), 5)));
+    }
+
+    #[test]
+    fn editor_undo_a_refusal_that_cannot_pass_drops_the_step_so_the_older_ones_are_reachable() {
+        let mut h = History::default();
+        h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
+        h.done(1, EntityId(4), 5);
+        // B removed an entity; its undo is a Create that brings it back under a new id
+        h.sent_own(2, Some(at(3.0)), None);
+        h.done(2, EntityId(6), 7);
+        assert_eq!(h.take(3, true), Some(Command::Create { component: at(3.0), r#ref: None }));
+        h.refused(3, EntityWhy::NotYours);
+        assert!(!h.in_flight());
+        // B can never be undone, so it is gone and A is the next undo
+        assert_eq!(h.take(4, true), Some(set(4, at(1.0), 5)));
+    }
+
+    #[test]
+    fn editor_undo_a_transient_refusal_keeps_the_step_on_top() {
+        for why in [EntityWhy::TooFast, EntityWhy::Unavailable, EntityWhy::CantAfford, EntityWhy::TooFar, EntityWhy::Blocked] {
+            let mut h = History::default();
+            h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
+            h.done(1, EntityId(4), 5);
+            h.sent_own(2, Some(at(3.0)), None);
+            h.done(2, EntityId(6), 7);
+            assert!(h.take(3, true).is_some());
+            h.refused(3, why);
+            // it may pass later: it is still the newest undo
+            assert_eq!(h.take(4, true), Some(Command::Create { component: at(3.0), r#ref: None }), "{why:?}");
+        }
+    }
+
+    #[test]
+    fn editor_undo_a_redo_refused_for_good_is_dropped_and_a_transient_one_kept() {
+        let mut h = History::default();
+        h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
+        h.done(1, EntityId(4), 5);
+        assert!(h.take(2, true).is_some());
+        h.done(2, EntityId(4), 6);
+        assert_eq!(h.take(3, false), Some(set(4, at(2.0), 6)));
+        h.refused(3, EntityWhy::NotYours);
+        assert!(h.take(4, false).is_none());
+        assert!(h.take(5, true).is_none());
+
+        let mut h = History::default();
+        h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
+        h.done(1, EntityId(4), 5);
+        assert!(h.take(2, true).is_some());
+        h.done(2, EntityId(4), 6);
+        assert_eq!(h.take(3, false), Some(set(4, at(2.0), 6)));
+        h.refused(3, EntityWhy::Unavailable);
+        assert_eq!(h.take(4, false), Some(set(4, at(2.0), 6)));
+    }
+
+    /// The row of each reason in the table of [`every_reason_is_classified`]. No wildcard: a new
+    /// `EntityWhy` fails to compile here until it is given a row, so it cannot be left unclassified.
+    fn row(why: EntityWhy) -> usize {
+        match why {
+            EntityWhy::NotYours => 0,
+            EntityWhy::Outside => 1,
+            EntityWhy::TooFar => 2,
+            EntityWhy::TooMany => 3,
+            EntityWhy::TooBig => 4,
+            EntityWhy::Blocked => 5,
+            EntityWhy::BadDest => 6,
+            EntityWhy::NoSuchProp => 7,
+            EntityWhy::CantAfford => 8,
+            EntityWhy::TooFast => 9,
+            EntityWhy::Changed => 10,
+            EntityWhy::Unavailable => 11,
+            EntityWhy::Invalid => 12,
+            EntityWhy::NoSupport => 13,
+        }
+    }
+
+    #[test]
+    fn every_reason_is_classified() {
+        let table: [(EntityWhy, bool); 14] = [
+            (EntityWhy::NotYours, false),
+            (EntityWhy::Outside, false),
+            (EntityWhy::TooFar, true),
+            (EntityWhy::TooMany, false),
+            (EntityWhy::TooBig, false),
+            (EntityWhy::Blocked, true),
+            (EntityWhy::BadDest, false),
+            (EntityWhy::NoSuchProp, false),
+            (EntityWhy::CantAfford, true),
+            (EntityWhy::TooFast, true),
+            (EntityWhy::Changed, false),
+            (EntityWhy::Unavailable, true),
+            (EntityWhy::Invalid, false),
+            (EntityWhy::NoSupport, false),
+        ];
+        for (i, (why, pass)) in table.iter().enumerate() {
+            assert_eq!(row(*why), i, "{why:?} is listed in the wrong row");
+            assert_eq!(may_pass_later(*why), *pass, "{why:?}");
+        }
+    }
+
+    #[test]
+    fn editor_undo_refusal_says_whether_the_step_was_kept_or_dropped() {
+        let mut h = History::default();
+        h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
+        h.done(1, EntityId(4), 5);
+        assert!(h.take(2, true).is_some());
+        assert_eq!(h.refused(2, EntityWhy::NotYours), Refusal::Dropped { undo: true });
+        assert_eq!(h.refused(9, EntityWhy::Blocked), Refusal::NoStep);
+        h.sent_own(3, Some(at(1.0)), Some(at(2.0)));
+        h.done(3, EntityId(4), 6);
+        assert!(h.take(4, true).is_some());
+        assert_eq!(h.refused(4, EntityWhy::CantAfford), Refusal::Kept);
+        assert!(h.take(5, true).is_some());
+        assert_eq!(h.refused(5, EntityWhy::Changed), Refusal::Dropped { undo: true });
     }
 
     #[test]

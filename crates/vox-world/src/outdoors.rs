@@ -862,6 +862,14 @@ impl Default for WaterLook {
     }
 }
 
+/// Where the water's swell fades out, as metres from the camera: from 0.6 of `view_m` (the reach
+/// of full detail) to none at `view_m`. Beyond full detail the water is flat ring water (the far
+/// field), so the swell must be gone there or the surface steps. With no rings there is no
+/// flat water to step to, so the fade is off (0, 0) and the swell stays as it was.
+pub fn swell_fade_for(view_m: f32, rings: bool) -> [f32; 2] {
+    if rings { [0.6 * view_m, view_m] } else { [0.0, 0.0] }
+}
+
 /// A world's `"water"` setting, or the usual clear water when it says nothing; nonsense is
 /// clamped or left out.
 pub fn water_look(v: Option<&serde_json::Value>) -> WaterLook {
@@ -1328,13 +1336,22 @@ pub fn weather_look(
         let [r, g, b] = out.water.tint;
         let tint = Color::srgba(r, g, b, 1.0);
         let opacity = out.water.opacity;
+        // the swell fades out where full-detail water ends: the reach of the view, in metres (a
+        // metre's change is too small to see, so the material is not touched for less)
+        let view = w.view_now();
+        let fade = Vec2::from(swell_fade_for(f32::from(view.radius) * vox_core::CHUNK as f32 * vox_core::BLOCK_M, view.rings > 0));
         let changed = waters.get(&blocks.water).is_some_and(|m| {
-            m.extension.waves != wp || m.extension.swell.x != lift || m.extension.swell.z != opacity || m.base.base_color != tint
+            m.extension.waves != wp
+                || m.extension.swell.x != lift
+                || m.extension.swell.z != opacity
+                || m.base.base_color != tint
+                || (m.extension.swell_fade - fade).abs().max_element() > 1.0
         });
         if changed && let Some(mut m) = waters.get_mut(&blocks.water) {
             m.extension.waves = wp;
             m.extension.swell.x = lift;
             m.extension.swell.z = opacity;
+            m.extension.swell_fade = fade;
             m.base.base_color = tint;
         }
     }
@@ -1510,6 +1527,17 @@ pub fn relief_to_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_swell_fades_out_where_full_detail_ends() {
+        // with rings: from 0.6 of the full-detail reach to none at it
+        assert_eq!(swell_fade_for(128.0, true), [76.8, 128.0]);
+        assert_eq!(swell_fade_for(32.0, true), [19.2, 32.0]);
+        // no rings: nothing flat to step to, so the fade is off (end not past start)
+        assert_eq!(swell_fade_for(128.0, false), [0.0, 0.0]);
+        let [a, b] = swell_fade_for(64.0, true);
+        assert!(b > a, "the shader fades only when the end is past the start");
+    }
 
     #[test]
     fn a_night_prop_light_fades_with_the_lamps() {

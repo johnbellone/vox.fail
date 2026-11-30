@@ -12,12 +12,16 @@
 // a release build on Windows opens no console window beside the game (as block_avatar)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod applog;
+
 use std::path::PathBuf;
 
 /// Where the Void is.
 const DEFAULT_WORLD: &str = "wss://vox.fail/w/7780/ws";
 
 fn main() {
+    // first, so that what happens after it (and any panic) reaches vox.log
+    applog::init();
     let args: Vec<String> = std::env::args().collect();
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned());
     let root = find_root();
