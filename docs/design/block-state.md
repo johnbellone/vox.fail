@@ -1,7 +1,7 @@
 # Block state, collision, fire, snow and icicles (release 0.2)
 
 Status: design for goal `mx19h17g-j2m6ul`, 2026-11-29, revised after the opus oracle review
-(its changes are all adopted; the one that departs from the goal's wording is marked **owner veto**). Builds on ADR 0001
+(its changes are all adopted; the one that departs from the goal's wording is marked **design decision**; it was made by the lead and the oracle, not by the owner, and the owner may reverse it). Builds on ADR 0001
 (`docs/decisions/0001-simulation-in-the-voxel-octree.md`, decision 3: sparse per-block state and
 the awake-only scheduler) and on the plant-collision recommendation in
 [biomes.md](biomes.md). Beads: epic `vox-v02`, with `vox-1lp.2`, `.3`, `.5` as its base.
@@ -25,19 +25,21 @@ the awake-only scheduler) and on the plant-collision recommendation in
 
 ## Decisions the review settled
 
-- **Owner veto, snow and icicles.** The goal says each is "a state kind". Per-block snow does not
+- **Design decision, snow and icicles (departs from the goal's wording).** The goal says each is "a state kind". Per-block snow does not
   scale (every exposed top during a snowfall is a state, and the Void's floor is a shader, not
   blocks). So: **ground snow is a per-column weather field** (like the ground water already in the
   keyframe); **`Snow` is a per-block state kind only on leaf blocks and plant roots** (where it
   can fall off, which is what was asked); **icicles are derived on the client** in the mesher from
   roof-edge geometry, column snow and the temperature band, with no server state. If the owner wants
-  per-block snow everywhere, this is the line to change.
+  per-block snow everywhere, this is the line to change. (0.2.0 also left out a wetness state;
+  0.2.1 adds it, see below.)
 - **Leaf blocks stay solid and standable.** "Colliding with foliage" means: *grown* plants (the
   biomes' trees, which today you walk straight through) get solid trunks; their canopy and ground
   cover only slow you.
 - **`fire` blocks are inert hearths** (the sea pier has 10 and the islands 193, decoratively). Only
   the `Burning` state spreads. Ignition is an explicit act with build rights.
-- **No `Wet` state kind** (the weather's ground-water field and the wet shading already exist).
+- **`Wet` is a state kind (release 0.2.1).** It sits beside the weather's ground-water field, which is
+  unchanged: the field is per column (puddles), the state is per block top (the wet look and fire, §4).
 - **State lives at world level**, not inside `Chunk`, so paletted storage, the encode cache,
   the octree and rescale stay untouched.
 
@@ -69,13 +71,14 @@ gains nothing. A test pins that `Moves::check` still accepts and refuses what it
 ## 2. Per-block state (`vox_core::state`)
 
 ```rust
-pub enum Kind { Burning = 1, Char = 2, Snow = 3, PlantChar = 4 }   // u8; new kinds go last
+pub enum Kind { Burning = 1, Char = 2, Snow = 3, PlantChar = 4, Wet = 5 }   // u8; new kinds go last
 ```
 `ChunkStates` = `BTreeMap<(u16 cell_index, u8 kind), u16 value>` (value 0 removes), held in
 `World { states: HashMap<ChunkKey, ChunkStates> }`; cell index is `y*1024+z*32+x` as `world::index`.
 Capped at `MAX_STATES_PER_CHUNK = 4096`. Absent state costs nothing.
 
-- Values: `Char` = 1..=255 (how burnt); `Snow` = depth in 1/16 blocks up to the block's `snow_hold`.
+- Values: `Char` = 1..=255 (how burnt); `Snow` = depth in 1/16 blocks up to the block's `snow_hold`. `Wet` = wetness in 1/16 block up to the
+  block's `soak` (§4), 0 when dry.
   `Burning` = the fire's end tick **mod 2^16**, read with a wrapping difference: a cell is burning at
   tick `now` while `(end.wrapping_sub(now) as i16) > 0`. The stored value is never 0 (0 means no
   state), so an end that is 0 mod 2^16 is stored as 1 (one tick late). A fire lasts at most 16
@@ -98,7 +101,8 @@ Capped at `MAX_STATES_PER_CHUNK = 4096`. Absent state costs nothing.
   `(cell, kind)` (a key queued twice goes out once), each carries the state's value at send time (0
   when a block change cleared it since), and at most **2048 keys a tick** go out world-wide
   (`STATE_PER_TICK`), in cell order; the rest wait for the next tick. Caps on decode: data
-  <= 64 KiB, count <= the cap, unknown kind skipped, value 0 rejected in a blob. Fire's own block
+  <= 64 KiB, count <= the cap, unknown kind skipped, value 0 rejected in a blob. `Wet` (5) is known from 0.2.1 without a protocol
+  bump: a reader that predates it skips it. Fire's own block
   changes (leaves to air, planks to char) are ordinary `Applied` edits with a seq and a **reserved
   player id**, `wire::FIRE_PLAYER` (`u32::MAX - 1`; `u32::MAX` is the watchers' number), that no
   real player has (clients do not treat them as their own confirmations), logged as "fire". The `Keyframe` also gains `snow: Vec<u16>` per column (below): thousandths of a block-depth, 0 to 1000. Old protocols are
@@ -136,8 +140,8 @@ Capped at `MAX_STATES_PER_CHUNK = 4096`. Absent state costs nothing.
 
 ## 4. Rules
 
-Block data `"burn": { "ticks": N, "spread": 0..255, "leaves": "char" | "air" }` and
-`"snow_hold": 0..16`. Flammable: `leaves`, `log`, `planks`, plant roots (species data); not `fire`
+Block data `"burn": { "ticks": N, "spread": 0..255, "leaves": "char" | "air" }`,
+`"snow_hold": 0..16` and `"soak": 0..1` (a fraction, read as a float and turned into sixteenths). Flammable: `leaves`, `log`, `planks`, plant roots (species data); not `fire`
 (a hearth), `snow`, `ash`, stone, metal.
 
 - **Ignition:** an explicit act only: placing a `fire` block against a flammable face (the existing
@@ -190,6 +194,20 @@ Block data `"burn": { "ticks": N, "spread": 0..255, "leaves": "char" | "air" }` 
   a read costs the same over any gap, and the gap is about the chunk count over four. The snow that
   falls adds to the ground column's field below. The client adds a small particle puff when a
   `Snow` state disappears while visible.
+- **Wetness (state):** a top (a block with air directly above, a plant's ground included) with a `soak`
+  gains `Wet` a sixteenth on a roll below 120 (of 256) per tick while rain reaches it: at least 0.3 mm/h,
+  exposed (`sim::exposed_in`), and not snowing (`Env.snowing`: rain at 0.5 C or colder is snow). Otherwise it dries a sixteenth on a roll below
+  40, or below 110 in air of 15 C or more at 60 % humidity or less, exposed or not. Snow does not wet and
+  dries like dry weather. Snow on the block clears `Wet`. A burning block keeps its wetness (rain can wet
+  it), and at `Wet` 8 (half a block) the fire goes out as rain would put it out (`Char` 128). A block at
+  `Wet` 4 or more (a quarter) cannot catch fire, from a spread or a lit `fire` block, and a plant whose
+  ground is that wet does not catch. Wood (planks, logs, leaves) has no `soak` in `data/blocks.json`, so
+  it never gets `Wet`: this rule acts on plant anchors (their ground block, which has a soak) and on any
+  block the data gives a soak. The sweep (`wet.rs`) reads the chunks the snow sweep reads, on the
+  same rotation and catch-up, and at most 1024 tops of a chunk per read, the highest first (the top
+  layer, then z and x), so the surface is read before what lies under it. A chunk already holding more
+  than 3072 states takes no new wetness (the refusals are counted with the full chunk's). The
+  ground-water field (puddles) is separate and unchanged. Flag `--wet off|on` (default `on`).
 - **Icicles (client):** an icicle hangs in an air cell directly under a solid cell whose top is
   exposed, and only where at least one of its four horizontal neighbours is air (a sealed cavity
   gets none). It needs the column's snow at 4/16 or more (250 of 1000) and the keyframe temperature
@@ -200,17 +218,27 @@ Block data `"burn": { "ticks": N, "spread": 0..255, "leaves": "char" | "air" }` 
 
 ## 5. Drawing (`vox-world`)
 
-- **Mood bits** in the packed vertex `face` u32 (bits 28-31 are free): 2 bits char (0, then thirds of
-  1..=255), 1 bit sky-exposed top, 1 spare. `block_vertex.wesl` passes them in `color.g/b/a`
-  (today it writes `color = (shade, shade, shade, 1)` and `block.wesl` multiplies by
-  `in.color`: change that to `vec4(in.color.rrr, 1)`). `mesh_cells` takes a `mood(cell) -> u8`
-  closure beside `get`, and mood joins the merge key. `block.wesl` darkens and soots by char (and
-  kills glow), whitens exposed tops by the column snow field (ground snow ignores `snow_hold`; leaf
-  snow is the `Snow` state, which uses it), with a
+- **Mood bits** in the packed vertex `face` u32: bits 28-31 hold 2 bits char (0, then thirds of
+  1..=255), 1 bit sky-exposed top and 1 bit snow; bits 3-4 hold the wet level (0 dry, 1 to 3:
+  `chunks::wet_level`, from `Wet` 1..=5, 6..=11, 12..=16). The mesher's mood byte is six bits
+  (bits 0-3 to 28-31, bits 4-5 to face bits 3-4: `blocks::with_mood`). `block_vertex.wesl` passes
+  char and wet in `color.g` as (char + 4 * wet) / 15, and `block.wesl` reads them back by rounding;
+  `color.b/a` carry sky and snow. (`block.wesl` multiplies the base colour by `in.color.rrr`.)
+  `mesh_cells` takes a `mood(cell) -> u8` closure beside `get`, and mood joins the merge key, so a
+  wet top does not merge with a dry one. Only top faces carry the wet level: `blocks.rs` clears it on
+  the sides, so sides of wet and dry blocks still merge. `block.wesl` darkens and soots by char (and
+  kills glow). A wet top (the normal points up, `up > 0.5`) is `wet = level / 3 * (1 - snow cover) *
+  (1 - char)`, so not under snow and not on char. Its colour is up to 65 percent darker
+  (`bc.rgb * (1 - 0.65 * wet)`), then pushed away from its grey by up to a quarter (a mild saturation
+  boost), and its roughness moves toward 0.55 by `wet`. Reflectance is unchanged (the default, 0.5). A
+  glossier top (roughness 0.35, reflectance 0.25) lifted the patch through the sky's reflection and
+  read barely darker than dry grass, so those were taken out. Snow whitens exposed tops by the column
+  snow field (ground snow ignores `snow_hold`; leaf snow is the `Snow` state, which uses it), with a
   noisy edge. Unpacked materials (glass, water) ignore mood.
 - **Flames:** a per-chunk **fire overlay** entity (flame quads for `Burning` cells), rebuilt from
   state without remeshing the opaque mesh; `Burning` cells also enter `w.lights` as `LightKind::Fire`.
-  The opaque mesh remeshes when a cell's char level or its snow flag changes (`state_marks`), not for
+  The opaque mesh remeshes when a cell's char level, its snow flag or its wet level changes
+  (`state_marks`), and when a chunk arrives holding any char, snow or wet (`arrival_marks`), not for
   burning. The fire overlay (`fire_draw.rs`) is scanned only after a change (`FireDirty`: a burning
   state, fire arriving with a chunk, an edit), so a quiet world does no per-frame work. State
   messages coalesce into the existing `dirty` set and budget.
@@ -236,5 +264,5 @@ Block data `"burn": { "ticks": N, "spread": 0..255, "leaves": "char" | "air" }` 
    bits also touch): sequence them before spike B.
 - **Determinism:** the same seed and the same injected Env sequence give identical `ChunkStates`
   and block bytes after 600 ticks (a test compares encodings); a restart continues identically.
-- **Cut or deferred from 0.2:** the `Wet` kind, char decay and regrowth, state in far tiles, the
+- **Cut or deferred from 0.2:** char decay and regrowth, state in far tiles, the
   swept-box helper beyond its tests, damage to players.

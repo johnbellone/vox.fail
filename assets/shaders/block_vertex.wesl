@@ -1,10 +1,11 @@
 // The world's block faces, packed: 20 bytes a vertex instead of 64. The position comes as
 // usual; the corner of the face's tile in the atlas as two 16-bit fractions; and one number
-// holds which of the six faces this is (bits 0-2, in the mesher's FACES order), the corner's
-// shading (bits 8-15) and where the vertex is across the face, in blocks (bits 16-21 along u,
-// 22-27 along v: a merged face spans several). The normal and tangent are the face's, rebuilt
-// here; the shading and the mood (bits 28-31) become the vertex colour; `uv` carries the place across the face and
-// `uv_b` the tile, for block.wesl to repeat the tile across the face.
+// holds which of the six faces this is (bits 0-2, in the mesher's FACES order), the wet level
+// (bits 3-4), the corner's shading (bits 8-15) and where the vertex is across the face, in
+// blocks (bits 16-21 along u, 22-27 along v: a merged face spans several). The normal and
+// tangent are the face's, rebuilt here; the shading and the mood (bits 28-31) become the vertex
+// colour, with the wet level folded into the char's green; `uv` carries the place across the
+// face and `uv_b` the tile, for block.wesl to repeat the tile across the face.
 
 import bevy_pbr::render::{
     mesh_functions,
@@ -55,9 +56,12 @@ fn vertex(v: BlockVertex) -> VertexOutput {
     out.world_tangent = mesh_functions::mesh_tangent_local_to_world(world_from_local, face_tangent(f), v.instance_index);
     out.uv = vec2<f32>(f32((v.face >> 16u) & 63u), f32((v.face >> 22u) & 63u));
     out.uv_b = v.tile;
-    // the mood: char level 0-3 in green (as 0 to 1), the sky-exposed top in blue, snow in alpha
+    // the mood: the char level 0-3 and the wet level 0-3 in green, as (char + 4 * wet) / 15 (the
+    // fragment stage reads it back by rounding), the sky-exposed top in blue, snow in alpha
     let mood = (v.face >> 28u) & 15u;
-    out.color = vec4<f32>(shade, f32(mood & 3u) / 3.0, f32((mood >> 2u) & 1u), f32((mood >> 3u) & 1u));
+    let wet = (v.face >> 3u) & 3u;
+    let char_wet = (mood & 3u) + 4u * wet;
+    out.color = vec4<f32>(shade, f32(char_wet) / 15.0, f32((mood >> 2u) & 1u), f32((mood >> 3u) & 1u));
     @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     out.instance_index = v.instance_index;
     @if(VISIBILITY_RANGE_DITHER)

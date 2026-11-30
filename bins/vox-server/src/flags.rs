@@ -9,8 +9,8 @@
 //! its `--listen`, see [`listening`]). Snapshots go next to the world's database (`<db>.snapshots/`) unless turned off or the world is in
 //! memory.
 //!
-//! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3) and `--snow off|on`
-//! (snow, §2) are here too, so `vox-host` takes them for every world it runs.
+//! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3), `--snow off|on`
+//! (snow, §2) and `--wet off|on` (wetness, §4) are here too, so `vox-host` takes them for every world it runs.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -101,6 +101,11 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
         Some("off") => cfg.snow = false,
         Some(other) => return Err(format!("--snow takes off or on, not {other}")),
     }
+    match arg("--wet").as_deref() {
+        None | Some("on") => cfg.wet = true,
+        Some("off") => cfg.wet = false,
+        Some(other) => return Err(format!("--wet takes off or on, not {other}")),
+    }
     Ok(())
 }
 
@@ -171,7 +176,12 @@ mod tests {
         assert!(!c.snow);
         apply(&mut c, &args("x --snow on")).unwrap();
         assert!(c.snow);
-        for bad in ["x --fire maybe", "x --fire-cap 0", "x --fire-cap 4097", "x --fire-cap many", "x --snow maybe"] {
+        assert!(c.wet);
+        apply(&mut c, &args("x --wet off")).unwrap();
+        assert!(!c.wet);
+        apply(&mut c, &args("x --wet on")).unwrap();
+        assert!(c.wet);
+        for bad in ["x --fire maybe", "x --fire-cap 0", "x --fire-cap 4097", "x --fire-cap many", "x --snow maybe", "x --wet maybe"] {
             let mut c = Config::new("a.db", vec![]);
             assert!(apply(&mut c, &args(bad)).is_err(), "{bad} was taken");
         }

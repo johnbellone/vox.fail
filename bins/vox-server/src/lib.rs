@@ -36,6 +36,7 @@ mod rescale;
 mod sim;
 // snow on the tops of blocks and plants (docs/design/block-state.md §2), read by the world's sim tick
 mod snow;
+mod wet;
 mod snapshot;
 mod world;
 #[allow(unused_imports)]
@@ -181,6 +182,9 @@ pub struct Config {
     /// snow (docs/design/block-state.md §2): cold snowfall builds up on exposed tops and warm air or
     /// a gust takes it off. Off: no snow is made or melted. A world with no weather has none.
     pub snow: bool,
+    /// wetness (docs/design/block-state.md §4): rain wets exposed tops, dry air dries them, and wet
+    /// ground does not catch fire. Off: no wetness is made or dried. A world with no weather has none.
+    pub wet: bool,
     /// `data/blocks.json`'s text, for the burn rules (`sim::Rules`). None: the built-in defaults.
     pub blocks_json: Option<String>,
 }
@@ -223,6 +227,7 @@ impl Config {
             fire: true,
             fire_cap: 256,
             snow: true,
+            wet: true,
             blocks_json: None,
         }
     }
@@ -757,6 +762,12 @@ struct WorldState {
     snow: snow::SnowSweep,
     /// the tick snow's refusals were last logged at (every 120 ticks, as fire's)
     snow_logged_at: u64,
+    /// the wetness sweep (wet.rs): the same chunk rotation as snow's
+    wet: wet::WetSweep,
+    /// the tick wetness's refusals were last logged at (every 120 ticks)
+    wet_logged_at: u64,
+    /// the wetness changes refused in all (a full chunk), for the tests and the log
+    wet_refused: usize,
 }
 
 /// A place in a world to reach: a dungeon's objective.

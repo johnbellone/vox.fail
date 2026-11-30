@@ -3,7 +3,7 @@
 //! [--voice-radius <blocks, default 64, which is 16 m>]
 //! [--directory-key <hex or file> [--guests]] [--directory-url http://127.0.0.1:7700]
 //! [--snapshots <dir> | --no-snapshots] [--snapshot-every <seconds>] [--oxen [<binary>]]
-//! [--fire off|on] [--fire-cap <1 to 4096: burning cells spreading per tick, default 256>] [--snow off|on]`.
+//! [--fire off|on] [--fire-cap <1 to 4096: burning cells spreading per tick, default 256>] [--snow off|on] [--wet off|on]`.
 //!
 //! Snapshots (vox-format) go to `<db>.snapshots/` by default: the zones that changed (and their regions), every
 //! five minutes and on closing, kept a week. With `--oxen` (or `VOX_OXEN=<binary>`; the
@@ -26,7 +26,7 @@
 //! work one tick does.
 //!
 //! Snow (docs/design/block-state.md §2) falls on exposed tops in cold snowfall and melts or blows off;
-//! `--snow off` turns it off.
+//! `--snow off` turns it off. Wetness (§4) wets exposed tops in rain; `--wet off` turns it off.
 //!
 //! A new database is filled from the seed level; after that the world is whatever its
 //! players built. Ctrl-C (or SIGTERM) saves and stops. Put it behind TLS (a reverse proxy or Cloudflare)

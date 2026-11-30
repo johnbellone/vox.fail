@@ -21,7 +21,8 @@ world at any distance.
 
 **Fire and snow:** `--fire off|on` (default `on`) lets a placed `fire` block light the wood beside it
 and spread; `--fire-cap <1 to 4096>` (default 256) bounds how many burning cells spread in one tick;
-`--snow off|on` (default `on`) turns snow on or off. Fire's changes are logged as `fire`, and a
+`--snow off|on` (default `on`) turns snow on or off, and `--wet off|on` (default `on`) turns wetness on or
+off: rain wets the tops it reaches, and a wet top does not catch fire. Fire's changes are logged as `fire`, and a
 snapshot restore undoes them. Fire can char and burn builds that no one has claimed, so claim plots
 to protect them. The state these keep is in a `chunk_state` table, made when the world opens. What
 changes for players and for running servers in 0.2 is in [the 0.2.0 release notes](../releases/0.2.0.md).

@@ -9,6 +9,7 @@ use crate::neighbours;
 use crate::props;
 use crate::sim;
 use crate::snow;
+use crate::wet;
 use vox_core::edit::{self, Ctx, EYES, PlotArea, REACH, Role};
 use vox_core::entity::{Axis, Component, Dest, EntityWhy, Portal, Prop, Settings, Spawn, prop_cell};
 use vox_core::portal::Door;
@@ -295,6 +296,9 @@ impl WorldState {
             sim_logged_at: 0,
             snow: snow::SnowSweep::new(),
             snow_logged_at: 0,
+            wet: wet::WetSweep::new(),
+            wet_logged_at: 0,
+            wet_refused: 0,
         };
         // the entities are the source of truth: where the stored settings differ from them, the
         // world takes the entities' (a change made while it was closed)
@@ -1174,7 +1178,7 @@ impl WorldState {
     /// is that the rules give the same changes for the same Env sequence (`sim::tests`), and two
     /// servers agree while they see the same weather.
     pub(super) fn sim_step(&mut self) {
-        if !self.cfg.fire && !self.cfg.snow {
+        if !self.cfg.fire && !self.cfg.snow && !self.cfg.wet {
             return;
         }
         let tick = Duration::from_millis(sim::TICK_MS);
@@ -1197,6 +1201,9 @@ impl WorldState {
             }
             if self.cfg.snow {
                 self.snow_one(tick);
+            }
+            if self.cfg.wet {
+                self.wet_one(tick);
             }
         }
     }
@@ -1321,6 +1328,39 @@ impl WorldState {
         // what fire burnt away may have been holding a prop up, as a player's edit may
         if !burnt.is_empty() {
             self.drop_unsupported("fire", None, burnt);
+        }
+    }
+
+    /// The wetness's tick (docs/design/block-state.md §4): the sweep reads the same chunks as the
+    /// snow sweep (wet.rs) and returns the wetness values that changed, applied as `Wet` states. As
+    /// snow, a world with no weather has none to make or dry.
+    fn wet_one(&mut self, tick: u64) {
+        if self.weather.is_none() && self.sim_env_override.is_none() {
+            return;
+        }
+        self.sim_expose.clear();
+        let changes = {
+            let world = &self.world;
+            let weather = self.weather.as_ref();
+            let (over, block_size) = (self.sim_env_override, self.cfg.block_size);
+            let mut env = |k: ChunkKey| env_at(weather, over, k, block_size);
+            let expose = &mut self.sim_expose;
+            let mut exposed = |c: vox_core::world::Cell| sim::exposed_in(world, c, expose);
+            self.wet.step(world, &self.rules, tick, self.sim_seed, &mut env, &mut exposed)
+        };
+        // wetness the sweep held back (a chunk past its wet limit), then the states a full chunk refuses
+        let mut refused = self.wet.take_refused();
+        for (cell, value) in changes {
+            // a full chunk refuses its new wetness: the cell keeps what it had, and the sweep tries
+            // again on its next read of the chunk
+            if !self.set_cell_state(cell, Kind::Wet, value) {
+                refused += 1;
+            }
+        }
+        self.wet_refused += refused;
+        if refused > 0 && tick.saturating_sub(self.wet_logged_at) >= 120 {
+            self.wet_logged_at = tick;
+            eprintln!("{}: wet: {refused} change(s) refused at tick {tick} (a full chunk)", self.cfg.name);
         }
     }
 
@@ -4556,5 +4596,108 @@ mod snow_tests {
         s.sim_env_override = Some(snowfall());
         s.sim_run(50);
         assert_eq!(s.world.state(tree.anchor, Kind::Snow), 0, "an air anchor took snow");
+    }
+}
+
+#[cfg(test)]
+mod wet_tests {
+    //! Wetness on the world thread without a socket: rain wets an open top and not a covered one,
+    //! `--wet off` makes none, and a chunk at its state cap refuses wetness and counts the refusals.
+    //! The air is pinned with `sim_env_override`, as the snow tests pin theirs.
+
+    use super::*;
+    use vox_core::state::Kind;
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-wet-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    /// A world with the real palette and no weather of its own; `wet` is `--wet on|off`.
+    fn open(name: &str, wet: bool) -> WorldState {
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let mut c = Config::new(db(name), palette);
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        c.wet = wet;
+        WorldState::open(c).unwrap()
+    }
+
+    fn id(s: &WorldState, name: &str) -> u16 {
+        (s.cfg.palette.iter().position(|n| n == name).unwrap() + 1) as u16
+    }
+
+    /// Rain at 3 mm/h over air at 10 C.
+    fn rain() -> sim::Env {
+        sim::Env { temp_dc: 100, humidity: 90, wind_dms: [0, 0], rain_tenths: 30, snowing: false }
+    }
+
+    /// A sand block at `cell` with nothing above it: an open top.
+    const TOP: [i32; 3] = [4, 10, 4];
+
+    #[test]
+    fn rain_wets_an_open_top_and_no_top_under_a_block() {
+        let mut s = open("rain", true);
+        let (sand, stone) = (id(&s, "sand"), id(&s, "stone"));
+        s.world.set(TOP, sand);
+        // the same sand with stone above it: covered, so it stays dry
+        let covered = [9, 10, 9];
+        s.world.set(covered, sand);
+        s.world.set([9, 11, 9], stone);
+        s.sim_env_override = Some(rain());
+        s.sim_run(200);
+        assert!(s.world.state(TOP, Kind::Wet) > 0, "rain did not wet an open top");
+        assert_eq!(s.world.state(covered, Kind::Wet), 0, "rain wetted a covered top");
+    }
+
+    #[test]
+    fn wet_off_makes_no_wetness() {
+        let mut s = open("off", false);
+        let sand = id(&s, "sand");
+        s.world.set(TOP, sand);
+        s.sim_env_override = Some(rain());
+        s.sim_run(200);
+        assert_eq!(s.world.state(TOP, Kind::Wet), 0, "wetness made with --wet off");
+        assert!(s.world.states(ChunkKey::of(TOP)).is_none());
+    }
+
+    #[test]
+    fn a_full_chunk_refuses_wetness_and_counts_the_refusals() {
+        let mut s = open("full", true);
+        let (stone, sand) = (id(&s, "stone"), id(&s, "sand"));
+        // 16 layers of stone fill 16384 cells of chunk 0; 4096 of them get a `Char` state, which is
+        // the cap, so no cell of the chunk can take a `Wet` state
+        for y in 0..16 {
+            for z in 0..32 {
+                for x in 0..32 {
+                    s.world.set([x, y, z], stone);
+                }
+            }
+        }
+        let mut n = 0;
+        'fill: for y in 0..16 {
+            for z in 0..32 {
+                for x in 0..32 {
+                    if s.world.set_state([x, y, z], Kind::Char, 1).is_err() {
+                        break 'fill;
+                    }
+                    n += 1;
+                }
+            }
+        }
+        assert_eq!(n, 4096, "the chunk did not fill to its cap");
+        // an open sand top in the same chunk, above the stone
+        let top = [1, 20, 1];
+        s.world.set(top, sand);
+        s.sim_env_override = Some(rain());
+        s.sim_run(60);
+        assert_eq!(s.world.state(top, Kind::Wet), 0, "a full chunk took new wetness");
+        assert!(s.wet_refused > 0, "the refused wetness was not counted");
+        assert!(s.world.states(ChunkKey::of(top)).unwrap().len() <= 4096);
     }
 }

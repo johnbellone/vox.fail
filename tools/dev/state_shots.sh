@@ -34,7 +34,9 @@
 # 1800 s of weather run before the world is drawn, no states), icicles (the snow weather, and a
 # one-block planks shelf at y 9, x 34 to 37, z -19 to -16 added to this scene's copy of the level
 # only, since the yard's eaves are two blocks thick and vox-core::icicle hangs icicles only under
-# a single block with open sky above it; the camera looks up from the ground).
+# a single block with open sky above it; the camera looks up from the ground), wet (Wet 16 on the
+# burnt scene's 5 by 5 grass patch at x 6 to 10, and Wet 8 on the patch beside it at x 11 to 15:
+# the wet look on the tops, level 3 and level 2, with the dry grass next to them).
 #
 # Ground snow: the weather keeps a cover per column (vox-core::weather, snowpack: cold rain adds
 # to it, air above 0.5 C melts it). The shader (assets/shaders/block.wesl) whitens every
@@ -54,7 +56,7 @@ want=" $* "
 
 level="data/levels/yard.json"
 
-# name | seed (burning, burnt, snowy, none) | weather (off = the level's own) | seconds after the
+# name | seed (burning, burnt, snowy, wet, none) | weather (off = the level's own) | seconds after the
 # world is drawn | commands, `;` between them
 shots=(
   "burning|burning|off|120|3|time:12;fly;goto:14:20:-10;camera:first;look:-41:-23"
@@ -62,6 +64,7 @@ shots=(
   "snowy_leaves|snowy|off|120|3|time:12;fly;goto:14:20:-10;camera:first;look:-41:-23"
   "snow|none|snow|1800|8|time:12;fly;goto:-10:9:-8;camera:first;look:-6:-8"
   "icicles|none|snow|1800|8|time:12;fly;goto:33:0:-12;camera:first;look:-24.5:19"
+  "wet|wet|off|120|3|time:12;goto:8:0:-9;camera:first;look:180:-50"
 )
 
 # SHOTS (one shot a line, in the same form) replaces the list: for trying out views
@@ -107,7 +110,7 @@ import json, math, sqlite3, sys
 
 db, level_path, scene = sys.argv[1], sys.argv[2], sys.argv[3]
 CHUNK = 32
-BURNING, CHAR, SNOW = 1, 2, 3  # vox-core::state::Kind
+BURNING, CHAR, SNOW, WET = 1, 2, 3, 5  # vox-core::state::Kind
 
 
 def level_cells(path):
@@ -203,6 +206,14 @@ elif scene == "snowy":
     top = [c for c, n in cells.items() if n == "leaves" and (c[0], c[1] + 1, c[2]) not in cells and d2(c, (20.5, 18, -17.5)) <= 81]
     for c in top:
         put(c, SNOW, min(10, holds["leaves"]), ["leaves"])
+elif scene == "wet":
+    # the grass tops of the burnt scene's patch (x 6 to 10, z -5 to -1) at Wet 16 (level 3), and
+    # the patch beside it (x 11 to 15) at Wet 8 (level 2); the dry grass is the rest
+    for x in range(6, 16):
+        for z in range(-5, 0):
+            c = (x, -1, z)
+            if cells.get(c) == "grass" and (x, 0, z) not in cells:
+                put(c, WET, 16 if x < 11 else 8, ["grass"])
 else:
     sys.exit(f"no scene {scene}")
 if not states:
@@ -247,7 +258,7 @@ stop_server() {
 run_scene() {
   local name="$1" seed="$2" weather="$3" prestep="$4" after="$5" cmds="$6" port="$7"
   local db="$scratch/$name.db" copy="$scratch/$name.level.json"
-  local serve=(env "VOX_WEATHER_PRESTEP=$prestep" ./target/release/vox-server --listen "127.0.0.1:$port" --name yard --db "$db" --seed "$copy" --no-snapshots --trust-moves)
+  local serve=(env "VOX_WEATHER_PRESTEP=$prestep" ./target/release/vox-server --listen "127.0.0.1:$port" --name yard --db "$db" --seed "$copy" --no-snapshots --trust-moves --wet off)
   level_copy "$copy" "$weather" "$name"
 
   "${serve[@]}" >"$scratch/$name.server.log" 2>&1 &

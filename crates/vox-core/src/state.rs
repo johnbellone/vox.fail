@@ -19,6 +19,9 @@ pub enum Kind {
     Snow = 3,
     /// a plant's char, 1 to 255, on the plant's root cell
     PlantChar = 4,
+    /// how wet the block's top is, in 1/16 of a block, up to the block's `soak` (0 when dry). A
+    /// wet cell does not catch fire, and a burning one that gets wet enough goes out.
+    Wet = 5,
 }
 
 impl Kind {
@@ -30,6 +33,7 @@ impl Kind {
             2 => Some(Kind::Char),
             3 => Some(Kind::Snow),
             4 => Some(Kind::PlantChar),
+            5 => Some(Kind::Wet),
             _ => None,
         }
     }
@@ -200,9 +204,26 @@ mod tests {
         assert_eq!(Kind::Char as u8, 2);
         assert_eq!(Kind::Snow as u8, 3);
         assert_eq!(Kind::PlantChar as u8, 4);
+        assert_eq!(Kind::Wet as u8, 5);
         for v in 0..=255u8 {
-            assert_eq!(Kind::from_u8(v).is_some(), (1..=4).contains(&v), "{v}");
+            assert_eq!(Kind::from_u8(v).is_some(), (1..=5).contains(&v), "{v}");
         }
+    }
+
+    #[test]
+    fn wet_round_trips_and_an_older_reader_skips_it() {
+        let mut s = ChunkStates::new();
+        s.set(40, Kind::Wet, 9).unwrap();
+        s.set(40, Kind::Char, 3).unwrap();
+        let back = ChunkStates::decode(&s.encode()).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.get(40, Kind::Wet), 9);
+        // a kind this build doesn't know (9) is skipped while the known ones around it are kept
+        let blob = postcard::to_stdvec(&vec![(40u16, 5u8, 9u16), (40, 9, 1), (40, 2, 3)]).unwrap();
+        let read = ChunkStates::decode(&blob).unwrap();
+        assert_eq!(read.len(), 2, "the unknown kind is not kept");
+        assert_eq!(read.get(40, Kind::Wet), 9);
+        assert_eq!(read.get(40, Kind::Char), 3);
     }
 
     #[test]

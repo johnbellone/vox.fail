@@ -14,7 +14,7 @@ use vox_core::world::Cell;
 
 use super::{ChunkMesh, WorldClient};
 use super::rings::{self, GRID_SIDE, RingGrid, RingKey};
-use crate::blocks::{Blocks, Meshes, Palette, mesh_cells};
+use crate::blocks::{Blocks, MeshTables, Meshes, Palette, mesh_cells_with_tables};
 use crate::detail::Detail;
 
 /// Cells along a ring chunk's side (as in [`super::rings`], which keeps its own copy private).
@@ -248,7 +248,7 @@ fn spawn_ring(
     key: RingKey,
     grid: &RingGrid,
     w: &WorldClient,
-    pal: &Palette,
+    tables: &MeshTables,
     blocks: &Blocks,
     meshes: &mut Assets<Mesh>,
     commands: &mut Commands,
@@ -260,7 +260,7 @@ fn spawn_ring(
     let local = |id: u16| w.local(id);
     let cells = cells_for(key, grid, local);
     let get = |p: IVec3| grid_block(grid, key, p, local);
-    let Meshes { opaque, glass, water, flame } = mesh_cells(cells, get, |_| 0, pal, &blocks.rects, true);
+    let Meshes { opaque, glass, water, flame } = mesh_cells_with_tables(cells, get, |_| 0, tables, true);
     let want = ring_parts(key.level, opaque.faces() > 0, glass.faces() > 0, flame.faces() > 0, water.faces() > 0);
     // nothing wanted (a coarse ring whose only faces were glass or flame): no entity at all
     if !(want.opaque || want.glass || want.flame || want.water) {
@@ -343,8 +343,8 @@ pub struct FarState {
     hashes: BTreeMap<RingKey, u64>,
     /// ring chunks to mesh, nearest first; rebuilt by each replan
     backlog: VecDeque<RingKey>,
-    /// the scaled palette per level, made once
-    pals: HashMap<u8, Palette>,
+    /// the mesh tables of each level's scaled palette, built once
+    tables: HashMap<u8, MeshTables>,
 }
 
 impl FarState {
@@ -469,7 +469,7 @@ pub fn far_rings(
             // the same cells as its mesh: keep the mesh, and spawn nothing
             continue;
         }
-        let sp = st.pals.entry(k.level).or_insert_with(|| scaled_palette(pal, k.level));
+        let sp = st.tables.entry(k.level).or_insert_with(|| MeshTables::new(&scaled_palette(pal, k.level), &blocks.rects));
         match spawn_ring(k, &grid, &w, sp, &blocks, &mut meshes, &mut commands) {
             Some(s) => {
                 meshed += 1;
@@ -546,7 +546,7 @@ pub fn hide_far_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocks::{build_atlas, load_tile};
+    use crate::blocks::{build_atlas, load_tile, mesh_cells};
 
     fn palette() -> Palette {
         Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json")

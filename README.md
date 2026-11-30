@@ -88,7 +88,7 @@ is a visual-test reference, refreshed with `tools/test/visual_test.py --update`.
 
 ## Where it stands
 
-The latest tagged version is 0.1.2. Version 0.2.0 is ready to tag; its
+The latest version is 0.2.1 (see its [release notes](docs/releases/0.2.1.md)). Version 0.2.0 shipped before it; its
 [release notes](docs/releases/0.2.0.md) list what changes for players, server runners and
 developers. Tagging a version builds the desktop game for Windows and Linux and deploys vox.fail.
 
@@ -186,7 +186,7 @@ contributors and AI agents, and where the project's long-term notes are kept, is
   by doorways, the far view, kinds of land, props, the editor, controls, hosting.
 - [docs/decisions](docs/decisions/README.md): decisions that are hard to undo, and why they were
   made.
-- [docs/releases](docs/releases): release notes, starting with [0.2.0](docs/releases/0.2.0.md).
+- [docs/releases](docs/releases): release notes, latest [0.2.1](docs/releases/0.2.1.md), and [0.2.0](docs/releases/0.2.0.md).
 - [AGENTS.md](AGENTS.md): for contributors and AI agents: layout, commands, conventions.
 
 ## Sources

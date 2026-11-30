@@ -69,7 +69,7 @@ pub fn step_cell(seed: u32, tick: u64, ticks: u64, cell: Cell, depth: u8, hold: 
 /// expectation. The whole part is the number of successes, and one roll at `tick` decides the
 /// rest, so one tick is exactly `roll < chance`, as one roll per tick always was. The work is the
 /// same for any gap, so a read after a long gap costs what one after a short gap does.
-fn successes(seed: u32, tick: u64, cell: Cell, salt: u8, ticks: u64, chance: u8) -> u64 {
+pub(crate) fn successes(seed: u32, tick: u64, cell: Cell, salt: u8, ticks: u64, chance: u8) -> u64 {
     let total = ticks.max(1).saturating_mul(u64::from(chance));
     let rest = (total % 256) as u8;
     total / 256 + u64::from(roll(seed, tick, cell, salt) < rest)
@@ -120,15 +120,16 @@ fn plant_hold(rules: &Rules, palette: &[String]) -> u8 {
     }
 }
 
-/// The sweep over the world's chunks. Each sim tick reads up to [`SNOW_CHUNKS_PER_TICK`] of them
-/// in key order, from where the last tick stopped, so every chunk is read in turn.
+/// The chunk rotation the weather sweeps share (snow here, wetness in `wet.rs`). Each tick reads up
+/// to [`SNOW_CHUNKS_PER_TICK`] chunks in key order, from where the last tick stopped, so every chunk
+/// is read in turn.
 ///
 /// A read covers every tick since the chunk's previous read, not just this one. That keeps a
 /// chunk's rates the same whatever the world's chunk count: with `n` chunks each is read about
 /// once every `n / 4` ticks, and each read rolls for all of them. The weather a read sees is
 /// the weather of its own tick, applied across the gap.
 #[derive(Debug, Default)]
-pub struct SnowSweep {
+pub(crate) struct ChunkRotation {
     /// the chunks with blocks in, sorted (`World::keys`). Kept between ticks: rebuilt only when
     /// the world's chunk count changes, since sorting every chunk every tick is the cost to avoid.
     keys: Vec<ChunkKey>,
@@ -138,6 +139,44 @@ pub struct SnowSweep {
     next: usize,
     /// the tick each chunk was last read at. A chunk not here has not been read yet.
     last_read: HashMap<ChunkKey, u64>,
+}
+
+impl ChunkRotation {
+    /// The chunks this tick reads, each with the ticks its read covers (`gap`, at least 1).
+    pub(crate) fn reads(&mut self, world: &World, tick: u64) -> Vec<(ChunkKey, u64)> {
+        if self.count != world.chunk_count() {
+            self.rebuild(world);
+        }
+        let n = self.keys.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        self.next %= n;
+        let count = n.min(SNOW_CHUNKS_PER_TICK);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let key = self.keys[(self.next + i) % n];
+            // the first read of a chunk covers one tick; later ones cover the ticks since the last
+            let gap = self.last_read.insert(key, tick).map_or(1, |last| tick.saturating_sub(last).max(1));
+            out.push((key, gap));
+        }
+        self.next = (self.next + count) % n;
+        out
+    }
+
+    /// Takes the chunk list again and forgets the last read of any chunk no longer in it.
+    fn rebuild(&mut self, world: &World) {
+        self.keys = world.keys();
+        self.count = world.chunk_count();
+        let keys = &self.keys;
+        self.last_read.retain(|k, _| keys.binary_search(k).is_ok());
+    }
+}
+
+/// The snow sweep over the world's chunks (see [`ChunkRotation`]).
+#[derive(Debug, Default)]
+pub struct SnowSweep {
+    rot: ChunkRotation,
 }
 
 impl SnowSweep {
@@ -161,35 +200,14 @@ impl SnowSweep {
         env: &mut dyn FnMut(ChunkKey) -> Env,
         exposed: &mut dyn FnMut(Cell) -> bool,
     ) -> Vec<(Cell, u16)> {
-        if self.count != world.chunk_count() {
-            self.rebuild(world);
-        }
-        let n = self.keys.len();
-        if n == 0 {
-            return Vec::new();
-        }
-        self.next %= n;
-        let count = n.min(SNOW_CHUNKS_PER_TICK);
         let skips = rules.root_skips();
         let hold = plant_hold(rules, palette);
         let mut out = Vec::new();
-        for i in 0..count {
-            let key = self.keys[(self.next + i) % n];
-            // the first read of a chunk covers one tick; later ones cover the ticks since the last
-            let gap = self.last_read.insert(key, tick).map_or(1, |last| tick.saturating_sub(last).max(1));
+        for (key, gap) in self.rot.reads(world, tick) {
             let visit = Visit { tick, gap, seed, plant_hold: hold };
             out.extend(chunk(world, rules, flora, palette, &skips, key, visit, env, exposed));
         }
-        self.next = (self.next + count) % n;
         out
-    }
-
-    /// Takes the chunk list again and forgets the last read of any chunk no longer in it.
-    fn rebuild(&mut self, world: &World) {
-        self.keys = world.keys();
-        self.count = world.chunk_count();
-        let keys = &self.keys;
-        self.last_read.retain(|k, _| keys.binary_search(k).is_ok());
     }
 }
 
@@ -217,7 +235,7 @@ fn chunk(
     exposed: &mut dyn FnMut(Cell) -> bool,
 ) -> Vec<(Cell, u16)> {
     let e = env(key);
-    let snowy = snowy_cells(world, key);
+    let snowy = states_at(world, key, Kind::Snow);
     // snow gathers only where it snows, and only a chunk with snow on it can lose any: a chunk
     // with neither has nothing to change, and a dry world reads no blocks at all
     if !e.snowing && snowy.is_empty() {
@@ -266,15 +284,15 @@ fn chunk(
     out
 }
 
-/// The cells of chunk `key` that hold a `Snow` state. A state is kept by its index in the chunk,
+/// The cells of chunk `key` that hold a `kind` state. A state is kept by its index in the chunk,
 /// which `vox_core::world` lays out as x fastest, then z, then y; each index is turned back here.
-fn snowy_cells(world: &World, key: ChunkKey) -> HashSet<Cell> {
+pub(crate) fn states_at(world: &World, key: ChunkKey, kind: Kind) -> HashSet<Cell> {
     let Some(states) = world.states(key) else { return HashSet::new() };
     let o = key.origin();
     let side = CHUNK as usize;
     states
         .iter()
-        .filter(|(_, kind, _)| *kind == Kind::Snow)
+        .filter(|(_, k, _)| *k == kind)
         .map(|(idx, _, _)| {
             let i = usize::from(idx);
             [o[0] + (i % side) as i32, o[1] + (i / (side * side)) as i32, o[2] + ((i / side) % side) as i32]
@@ -553,7 +571,7 @@ mod tests {
         }
         world.set(CELL_AT, id("leaves"));
         world.set_state(CELL_AT, Kind::Char, 9).unwrap();
-        let mut got: Vec<Cell> = snowy_cells(&world, ChunkKey::of([0, 0, 0])).into_iter().collect();
+        let mut got: Vec<Cell> = states_at(&world, ChunkKey::of([0, 0, 0]), Kind::Snow).into_iter().collect();
         got.sort();
         let mut want: Vec<Cell> = cells.iter().copied().filter(|c| ChunkKey::of(*c) == ChunkKey::of([0, 0, 0])).collect();
         want.sort();
