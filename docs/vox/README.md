@@ -81,7 +81,7 @@ than that gets 429 too.
 
 The game must ask Steam for its ticket with `GetAuthTicketForWebApi` and the identity string
 `vox-directory`, and send the directory a fresh ticket on every start and again when the token
-expires (the client does not do this yet: bead `vox-9re`). The ticket itself is never logged. A ticket works once, so one kept from an earlier start
+expires (the desktop client does this with `--steam-sign-in`, or on its own when Steam starts it, in a build made with `--features steam`; see `deploy/steam/README.md`). The ticket itself is never logged. A ticket works once, so one kept from an earlier start
 gets 409.
 
 **Reports and suggestions.** Every page has a **Report / Suggest** button (and the closed

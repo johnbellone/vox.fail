@@ -10,14 +10,16 @@ assets/
 data/
 ```
 
-`.github/workflows/steam.yml` builds the Windows and Linux depots for every `v*` tag, the same
-tag `release.yml` puts live on vox.fail, so the Steam client always matches the servers. It
-uploads them to a test branch (`beta`). Setting a build live for players is done by hand.
+`.github/workflows/steam.yml` builds the Windows, Linux and macOS depots for every `v*` tag, the
+same tag `release.yml` puts live on vox.fail, so the Steam client always matches the servers. It
+uploads them to a test branch (`beta`). Setting a build live for players is done by hand. The
+macOS depot is described in [macOS](#macos).
 
-Every `v*` tag also attaches both builds to its GitHub release, whether or not the Steam upload
-works: `vox-client-<tag>-windows-x64.zip`, `vox-client-<tag>-linux-x64.tar.gz` and their
-`SHA256SUMS`. Each unpacks to one folder holding the client, `assets/` and `data/`. They are
-also kept as the run's artifacts (`vox-client-windows`, `vox-client-linux`) for 90 days.
+Every `v*` tag also attaches the three builds to its GitHub release, whether or not the Steam
+upload works: `vox-client-<tag>-windows-x64.zip`, `vox-client-<tag>-linux-x64.tar.gz`,
+`vox-client-<tag>-macos-universal.tar.gz` and their `SHA256SUMS`. Each unpacks to one folder
+holding the client, `assets/` and `data/` (for macOS, `Vox.app` as well). They are also kept as
+the run's artifacts (`vox-client-windows`, `vox-client-linux`, `vox-client-macos`) for 90 days.
 
 Block Avatar is a separate program and is not part of this app.
 
@@ -27,8 +29,8 @@ new files. A tag whose release is already published fails with a message: see
 
 ## What the depot holds
 
-`deploy/steam/stage.sh` builds each folder, the same way for both platforms (the workflow runs it
-under bash on Windows too). It copies the client and the paths listed in
+`deploy/steam/stage.sh` builds each folder, the same way for every platform (the workflow runs it
+under bash on Windows and macOS too). It copies the client and the paths listed in
 [`client-assets.txt`](client-assets.txt), then `data/`. It fails if a listed path matches
 nothing, or if the folder lacks `data/blocks.json` or `assets/shaders`.
 
@@ -47,12 +49,15 @@ the bigger part of a depot: 201 MB for the release build here.
 ### Steamworks (partner.steamgames.com)
 
 1. **The app.** Pay the Steam Direct fee and create the app. Note its **App ID**.
-2. **Depots** (SteamPipe → Depots). Make two, and note their ids:
+2. **Depots** (SteamPipe → Depots). Make two, or three with macOS, and note their ids:
    - Windows: Operating System **Windows**.
    - Linux: Operating System **Linux + SteamOS**. The Steam Deck uses this one.
+   - macOS (optional until you have a signed build): Operating System **macOS**. See [macOS](#macos).
 3. **Launch options** (Installation → General Installation):
    - Windows: executable `vox-client.exe`, Operating System Windows.
    - Linux: executable `vox-client`, Operating System Linux + SteamOS.
+   - macOS: executable `Vox.app/Contents/MacOS/vox-client`, Operating System macOS (to confirm
+     against Steamworks' own help for macOS launch options; not checked here).
 4. **The Linux runtime**: choose **Steam Linux Runtime 3.0 (sniper)** for the app (under
    Installation). The workflow builds in that runtime's SDK, so the libraries match.
 5. **Redistributables** (Installation → Redistributables): tick **Visual C++ Redist 2022**.
@@ -89,11 +94,97 @@ steamcmd's own logs are kept as the `steam-build-logs` artifact when the upload 
    the repository's, not the environment's, because the upload job checks `STEAM_APP_ID`
    before it enters the environment:
    - `STEAM_APP_ID`, `STEAM_DEPOT_WINDOWS`, `STEAM_DEPOT_LINUX`: the ids from Steamworks.
+   - `STEAM_DEPOT_MACOS` (optional): the macOS depot's id. Until it is set, the upload sends only
+     Windows and Linux.
    - `STEAM_BRANCH` (optional): the test branch, `beta` if unset.
+4. **The macOS signing secrets** (Settings → Secrets and variables → Actions → Secrets). These are
+   the repository's, not the `steam` environment's, because the macOS job runs without it. See
+   [macOS](#macos) for what each one is.
 
-Until `STEAM_APP_ID` is set, the workflow still builds both depots and keeps them as artifacts
-(`vox-client-windows`, `vox-client-linux`) to try, and skips the upload. A manual run from a
-branch (Actions → Steam → Run workflow) does the same: only tags upload.
+Until `STEAM_APP_ID` is set, the workflow still builds the depots and keeps them as artifacts
+(`vox-client-windows`, `vox-client-linux`, `vox-client-macos`) to try, and skips the upload. A
+manual run from a branch (Actions → Steam → Run workflow) does the same: only tags upload.
+
+The upload job waits for all three builds, so a macOS build that fails also holds back the Windows
+and Linux upload (and the release files). Once the macOS build works, that is the behaviour you
+want: a tag ships all three or none.
+
+## macOS
+
+The macOS depot is one universal `Vox.app` (Intel and Apple silicon in one program), built on a
+Mac runner in `steam.yml`'s `macos` job. Nothing in this section has run on a Mac yet; see
+[Not checked](#not-checked).
+
+**What is automated**
+
+- `cargo build --release --locked -p vox-client` for `aarch64-apple-darwin` and
+  `x86_64-apple-darwin`, then `lipo -create` into one binary.
+- `stage.sh` stages the binary with `assets/` and `data/`, as on the other platforms. The macOS
+  job puts Homebrew's GNU coreutils first on `PATH`, because `stage.sh` uses GNU `cp` and
+  `realpath`.
+- [`macos/make-app.sh`](macos/make-app.sh) moves the binary into `Vox.app/Contents/MacOS/` and
+  writes `Contents/Info.plist` from [`macos/Info.plist`](macos/Info.plist): bundle id
+  `fail.vox.client`, minimum macOS 11.0, high-resolution capable, and an
+  `NSMicrophoneUsageDescription` (without it macOS gives the game silence for voice chat).
+- Signing and notarising, only when all five secrets are set. Otherwise the app is left unsigned
+  and the log says so.
+
+**The depot layout.** The depot folder holds `Vox.app`, `assets/` and `data/`, side by side:
+
+```
+Vox.app/Contents/MacOS/vox-client
+assets/
+data/
+```
+
+`find_root` looks up to four folders above the program: `MacOS`, `Contents`, `Vox.app`, then the
+depot folder, where `assets/` and `data/` are. Putting them in `Contents/Resources` would not
+work, because `find_root` never looks there. They are also outside the bundle, so they are not
+part of the signature.
+
+**What the signing does.** It uses a Developer ID Application certificate, the hardened runtime
+and [`macos/entitlements.plist`](macos/entitlements.plist). The hardened runtime blocks the
+microphone unless the app asks for audio input in its entitlements, so that file is needed as
+well as the `Info.plist` key. The app is then notarised with `notarytool`, and the ticket is
+stapled to `Vox.app`.
+
+**What the owner must do**
+
+1. **An Apple Developer Program membership**, and a **Developer ID Application** certificate
+   for it. Export the certificate with its private key as a `.p12` file, then encode it:
+   `base64 -i Certificates.p12 | pbcopy` (macOS). Paste it into the secrets below.
+2. **Repository secrets** (see [GitHub](#github) above):
+   - `MACOS_CERT_P12`: the base64 text of the `.p12`.
+   - `MACOS_CERT_PASSWORD`: the password the `.p12` was exported with.
+   - `APPLE_ID`: the Apple ID that belongs to the membership.
+   - `APPLE_TEAM_ID`: the team id from the Apple Developer account.
+   - `APPLE_APP_PASSWORD`: an app-specific password for `APPLE_ID` (made at appleid.apple.com).
+   If any one is missing, the app is built unsigned, and the other steps still run.
+3. **A macOS depot** in Steamworks (step 2 above), its id in the repository variable
+   `STEAM_DEPOT_MACOS`, and the launch option (step 3 above). Check the executable path against
+   Steamworks' help for macOS: it is written from memory, not from Steam's documentation.
+4. **Try it on a Mac, on the `beta` branch.** Test on an Apple-silicon Mac and, if you have one,
+   an Intel Mac. Rosetta 2 runs the Intel half on Apple silicon, so an Apple-silicon Mac alone does
+   not test the Intel binary. Check that the game starts, that the microphone prompt appears and
+   voice works, and that the `vox.log` location is what you expect (below).
+
+**Where the log goes.** `vox.log` goes into the program's own folder when that folder is
+writable, which for `Vox.app` is `Vox.app/Contents/MacOS/`. That folder is inside the signed
+bundle, so a log written there may break the signature. Otherwise it goes to
+`~/Library/Application Support/Vox`. This is the one open question here: see
+[Not checked](#not-checked).
+
+### Not checked
+
+None of this ran on macOS, or on the Steam client:
+
+- `lipo`, `codesign`, `notarytool`, `stapler` and `ditto`: the macOS job has never run. The
+  layout and the plist were checked on Linux with a stand-in binary.
+- The notarisation result, the microphone prompt, and whether the game runs on macOS 11.
+- The macOS depot upload, the launch option, and whether Steam's macOS client starts the app.
+- The log's location (above). `bins/vox-client/src/applog.rs` takes the program's folder as the
+  first choice, which on macOS is inside the bundle. Moving the log outside the bundle is a
+  code change, not made here.
 
 ## Releasing
 
@@ -124,25 +215,49 @@ The directory accepts a Steam ticket from the game (`POST /api/steam/ticket`, se
 - A player with a VAC ban is refused, and so is a player with a ban from this publisher. The
   directory reads both from Steam's answer.
 
-`vox-client` writes `vox.log` next to the executable (the depot folder) when that folder is
-writable, and to the player's own folder otherwise (`choose_dir` in
-`bins/vox-client/src/applog.rs`). Its settings files (key bindings, voice, emotes and the
+`vox-client` writes `vox.log` next to the executable when that folder is writable, and to the
+player's own folder otherwise (`choose_dir` in `bins/vox-client/src/applog.rs`). On Windows and
+Linux that is the depot folder; on macOS it is `Vox.app/Contents/MacOS` (see [macOS](#macos)). Its settings files (key bindings, voice, emotes and the
 player's own levels) go to the game folder instead, because the client never calls
 `files::set_user_dir`: `bins/vox-client/src/main.rs` sets only `files::set_base`. Preferring the
 player's own folder for Steam installs is bead `vox-djz`.
+
+## Steam sign-in in the client
+
+The client signs in with Steam's ticket when it is started with `--steam-sign-in`, or by Steam
+(Steam sets `SteamAppId`), and no `--token` is given. The ticket is exchanged at `--directory`
+(default `https://vox.fail`). This needs the `steam` cargo feature of `vox-client`, which is off
+by default: `cargo build --release -p vox-client --features steam`. Without it the start says so
+and goes on as a guest. The Steam workflow does not pass the feature yet.
+
+- **The depot must ship Steam's API library beside `vox-client`:** `steam_api64.dll` on Windows,
+  `libsteam_api.so` on Linux, `libsteam_api.dylib` on macOS. The `steamworks-sys` crate bundles
+  them from the Steamworks SDK (`lib/steam/redistributable_bin`), and `cargo build` copies them
+  into its build folder, not next to the program. `stage.sh` copies only what
+  [`client-assets.txt`](client-assets.txt) lists, so the library has to be added there. Shipping
+  it is under the Steamworks SDK licence.
+- **Linux needs the library found at run time.** A feature build does not start until
+  `libsteam_api.so` is on the loader's path (here it failed with "cannot open shared object
+  file" until its folder was on `LD_LIBRARY_PATH`). This build sets no run path, so the Linux
+  depot needs an `$ORIGIN` run path or a launcher. Not done yet.
+- **Local runs.** Steam's client must be running; otherwise the start says "Steam isn't
+  running". The app's number comes from `VOX_STEAM_APP_ID`, else Steam's `SteamAppId`, else a
+  `steam_appid.txt` holding the number alone, in the working folder or beside `vox-client`.
 
 ## Not done yet
 
 - **Signing in from the game.** The directory checks a Steam ticket at
   `POST /api/steam/ticket`, given `VOX_STEAM_PUBLISHER_KEY` (a publisher Web API key) and
-  `VOX_STEAM_APP_ID` (see [docs/vox/README.md](../../docs/vox/README.md)). The client doesn't
-  ask Steam for a ticket yet, so a Steam player still copies a launch code from the site into
-  the game's launch options (Properties → General → Launch Options: `--token <code>`), and again
-  each day, since the token lasts a day.
+  `VOX_STEAM_APP_ID` (see [docs/vox/README.md](../../docs/vox/README.md)). The client can ask
+  for a ticket (see "Steam sign-in in the client"), but the shipped build does not enable it yet,
+  and the library is not staged. Until then a Steam player copies a launch code from the site into
+  the game's launch options (Properties → General → Launch Options: `--token <code>`). The token
+  lasts a day, and the client does not renew it during a session: a reconnect after that sends
+  the same, expired token.
 - **The Steam Deck.** Show Steam's on-screen keyboard where players type, check the HUD at
   1280×800, then ask for the Deck compatibility review in Steamworks.
-- **macOS.** There is no macOS build. It needs a universal `.app`, a microphone usage
-  description (for voice) and signing.
+- **macOS.** Built and staged, but not run: see [macOS](#macos), including the log's location
+  inside the bundle.
 - **Size.** The depots carry the files the client loads, not all of `assets/`: see "What the
   depot holds". The client binary is the bigger part.
 - **Pinning.** The workflow pins the runtime SDK to `3.0.20261110.268881`, the newest dated 3.0

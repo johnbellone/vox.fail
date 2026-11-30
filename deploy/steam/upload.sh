@@ -3,12 +3,17 @@
 # .github/workflows/steam.yml; see deploy/steam/README.md for the Steamworks side.
 #
 #   deploy/steam/upload.sh --app 1234560 --branch beta --desc "v0.2.0 (abc1234)" \
-#     --root steam --depot 1234561=windows --depot 1234562=linux [--output <dir>] [--dry-run]
+#     --root steam --depot 1234561=windows --depot 1234562=linux [--depot 1234563=macos] \
+#     [--output <dir>] [--dry-run]
 #
 # --root is the folder holding every depot's folder; each --depot is a depot id and its folder
-# under the root, which becomes that depot's whole contents. --output is where steamcmd writes
-# its build logs (a temporary folder, removed afterwards, if not given). With --dry-run the build
-# script is printed and steamcmd isn't run. Otherwise it runs
+# under the root, which becomes that depot's whole contents. The macOS depot is optional: the
+# workflow adds it only when its STEAM_DEPOT_MACOS variable is set. If no --depot is given, the
+# ids come from the environment instead: STEAM_APP_ID (for --app), and STEAM_DEPOT_WINDOWS,
+# STEAM_DEPOT_LINUX, STEAM_DEPOT_MACOS, each with the folder of the same platform name (windows,
+# linux, macos), for the ones that are set. The workflow always passes --depot itself.
+# --output is where steamcmd writes its build logs (a temporary folder, removed afterwards, if
+# not given). With --dry-run the build script is printed and steamcmd isn't run. Otherwise it runs
 # `$STEAMCMD +login $STEAM_USERNAME +run_app_build ...`, which signs in from the saved login in
 # steamcmd's config/config.vdf (no password: see the README), and fails unless steamcmd says the
 # build finished: steamcmd can exit 0 after a failed build.
@@ -17,7 +22,7 @@
 # Steamworks Builds page after trying the build on the test branch.
 set -euo pipefail
 
-app="" branch="" desc="" root="" output="" dry=0
+app="${STEAM_APP_ID:-}" branch="" desc="" root="" output="" dry=0
 depots=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -45,7 +50,13 @@ plain_path() { [[ "$1" != *'"'* && "$1" != *\\* ]]; }
 [ -d "$root" ] || fail "--root must be a folder, got '$root'"
 root=$(cd "$root" && pwd)
 plain_path "$root" || fail "the root's path can't contain \" or \\"
-[ ${#depots[@]} -gt 0 ] || fail "at least one --depot <id>=<folder> is required"
+if [ ${#depots[@]} -eq 0 ]; then
+  for p in windows:STEAM_DEPOT_WINDOWS linux:STEAM_DEPOT_LINUX macos:STEAM_DEPOT_MACOS; do
+    name="${p%%:*}" var="${p#*:}"
+    if [ -n "${!var:-}" ]; then depots+=("${!var}=$name"); fi
+  done
+fi
+[ ${#depots[@]} -gt 0 ] || fail "at least one --depot <id>=<folder> is required (or STEAM_DEPOT_* in the environment)"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template for Vox.app for Steam. deploy/steam/macos/make-app.sh replaces @VERSION@ with the
+     version (x.y.z) and writes the file to Vox.app/Contents/Info.plist. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Vox</string>
+	<key>CFBundleDisplayName</key>
+	<string>Vox</string>
+	<key>CFBundleIdentifier</key>
+	<string>fail.vox.client</string>
+	<key>CFBundleExecutable</key>
+	<string>vox-client</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.games</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<!-- Shown the first time the game asks for the microphone (voice chat). Without this key macOS
+	     refuses the request, and the game hears silence. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Vox uses the microphone for voice chat with the players near you in a world.</string>
+</dict>
+</plist>
