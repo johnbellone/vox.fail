@@ -6,10 +6,17 @@
 //! over the word to the place of the logo's red dot, where it lands as the full 2 x 2 dot. The
 //! squid blinks once the dot has landed, then bobs.
 //!
-//! Timeline: 0 to 1.0 s it arrives; 1.0 to 1.3 s the squeeze; 1.3 to about 2.65 s the jet (the
-//! word's cells are hidden until their block lands, so the word forms left to right); 2.7 to
-//! 2.95 s a small second squeeze; 2.8 to 3.3 s the red blob's arc, landing as the dot at 3.3 s
-//! (with a `pop`); a blink at 3.45 s; then the logo holds to the end at 4.5 s.
+//! The jet is liquid: every block in flight (up to 84, in three materials of 28 consecutive
+//! launches) is a ball of the ray-marched metaballs of `intro_fx/liquid.rs`, one stream of glossy
+//! ink; only blocks beyond that would fly as cubes.
+//! Over its last 0.1 s a ball shrinks as its cell grows, so the liquid condenses into the letter.
+//! The red blob is red liquid that squashes where it lands and drains into the dot. The ground
+//! is grained paper (`intro_fx/paper.rs`).
+//!
+//! Timeline: 0 to 1.0 s it arrives; 1.0 to 1.3 s the squeeze; 1.3 to about 2.7 s the jet (each
+//! block flies about 0.35 s; the word forms left to right); 2.7 to 2.95 s a small second
+//! squeeze; 2.8 to 3.3 s the red blob's arc, landing at 3.3 s (with a `pop`) and growing into
+//! the dot by 3.55 s; a blink at 3.45 s; then the logo holds to the end at 4.5 s.
 //!
 //! `cargo run --release -p vox-client --example intro_squid`
 
@@ -17,6 +24,15 @@ use std::f32::consts::{PI, TAU};
 
 use bevy::prelude::*;
 use vox_client::intro::{self, BLOCK, Cues, IntroClock, IntroSeed, Kit, Rng, STUDIO, cells_mesh, colours, ease};
+
+#[allow(dead_code)]
+#[path = "intro_fx/liquid.rs"]
+mod liquid;
+#[allow(dead_code)]
+#[path = "intro_fx/paper.rs"]
+mod paper;
+use liquid::{LiquidMaterial, LiquidPlugin};
+use paper::{PaperMaterial, PaperPlugin};
 
 /// The squid's scale: one of its blocks is 0.375 m, so the mantle (nine levels) is about 3.4 m
 /// high with its tentacles hanging below, a couple of times the 1.75 m height of the wordmark.
@@ -37,6 +53,23 @@ const BLOB_AT: f32 = 2.8;
 const BLOB_LAND: f32 = 3.3;
 /// The dot's footprint in blocks: 2 × 2 on the baseline, one block deep (`intro::DOT` cells).
 const DOT_SCALE: Vec3 = Vec3::new(intro::DOT as f32, intro::DOT as f32, 1.0);
+/// Balls per ink liquid material (the shader joins at most 32; the rest is left over).
+const BALLS_EACH: usize = 28;
+/// How many ink liquid materials draw the jet. About sixty blocks are in flight at the jet's
+/// peak, more than one material holds; with three, every block in flight stays liquid until it
+/// lands (a block that turned to a cube mid-flight would pop).
+const INK_LIQUIDS: usize = 3;
+/// How many of the jet's most recently launched blocks in flight are drawn as liquid; any older
+/// ones beyond this stay cubes.
+const LIQUID_BALLS: usize = BALLS_EACH * INK_LIQUIDS;
+/// A jet ball's radius, metres.
+const BALL_R: f32 = 0.14;
+/// The red blob's radius, metres.
+const BLOB_R: f32 = 0.17;
+/// How smoothly neighbouring balls join, metres.
+const SMOOTH: f32 = 0.3;
+/// How long a ball takes to shrink (and its cube to grow in the cell) at the end of its flight.
+const CONDENSE: f32 = 0.1;
 /// Blocks per tentacle.
 const SEGMENTS: usize = 4;
 /// Where each tentacle hangs, as a cell of the mantle's bottom ring (x, z).
@@ -81,6 +114,19 @@ struct Blob {
     arc: f32,
 }
 
+/// The liquids' handles: the jet's ink, the red blob, their proxy boxes, the paper, and the
+/// dot's four cell centres.
+#[derive(Resource)]
+struct Liquids {
+    /// the jet's ink: each material draws a run of `BALLS_EACH` consecutive launches, so the
+    /// balls that join (neighbours in the stream) are in the same material
+    ink: Vec<(Handle<LiquidMaterial>, Entity)>,
+    red: Handle<LiquidMaterial>,
+    red_proxy: Entity,
+    paper: Handle<PaperMaterial>,
+    dot_cells: Vec<Vec3>,
+}
+
 /// A cell of the word: hidden until its jet block lands at `done`, then it is the word.
 #[derive(Component)]
 struct WordCell {
@@ -92,7 +138,9 @@ fn main() {
 }
 
 fn build(app: &mut App) {
-    app.add_systems(Startup, setup).add_systems(Update, (squid_pose, tentacles, eyes, jets, word_cells, blob));
+    app.add_plugins((LiquidPlugin, PaperPlugin))
+        .add_systems(Startup, setup)
+        .add_systems(Update, (squid_pose, tentacles, eyes, jets, word_cells, blob, liquids));
 }
 
 /// `t` from `from` to `to` as 0 to 1, clamped (the harness clock's `progress`, for a plain time).
@@ -126,11 +174,14 @@ fn eyes_open(t: f32) -> f32 {
     if (3.45..3.6).contains(&t) { 0.15 } else { 1.0 }
 }
 
+#[allow(clippy::too_many_arguments)] // a Bevy system: one parameter per resource it reads
 fn setup(
     mut commands: Commands,
     mut kit: ResMut<Kit>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut inks: ResMut<Assets<LiquidMaterial>>,
+    mut papers: ResMut<Assets<PaperMaterial>>,
     mut cues: ResMut<Cues>,
     seed: Res<IntroSeed>,
 ) {
@@ -150,10 +201,17 @@ fn setup(
     let cx = (left + right) * 0.5 - 0.25;
     let back = intro::distance_to_fit((right - left) / (0.84 * 1.15));
     commands.spawn((Camera3d::default(), Transform::from_xyz(cx, 2.6, back).looking_at(Vec3::new(cx, 2.2, 0.0), Vec3::Y)));
-    commands.spawn((
-        DirectionalLight { illuminance: 9000.0, shadow_maps_enabled: true, ..default() },
-        Transform::from_xyz(3.0, 8.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
+    let light = Transform::from_xyz(3.0, 8.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y);
+    commands.spawn((DirectionalLight { illuminance: 9000.0, shadow_maps_enabled: true, ..default() }, light));
+    let toward_light = -light.forward().as_vec3();
+    let ink: Vec<(Handle<LiquidMaterial>, Entity)> = (0..INK_LIQUIDS)
+        .map(|_| {
+            let (proxy, handle) = liquid::spawn_proxy(&mut commands, &mut meshes, &mut inks, LiquidMaterial::new(toward_light));
+            (handle, proxy)
+        })
+        .collect();
+    let red_look = LiquidMaterial::new(toward_light).coloured(colours::VERMILION);
+    let (red_proxy, red) = liquid::spawn_proxy(&mut commands, &mut meshes, &mut inks, red_look);
     commands.insert_resource(GlobalAmbientLight { brightness: 600.0, ..default() });
 
     // the mantle: one mesh of STEEL cells, centred on the squid's axis. cells_mesh puts cell c
@@ -175,17 +233,11 @@ fn setup(
     let mantle = meshes.add(cells_mesh(&cells));
     let mantle_mat = kit.material(&mut materials, Color::WHITE);
 
-    // the paper is lit a little from within, so it reads as the same paper as the background
-    // (a plain lit plane falls to grey at a grazing angle and shows a seam at the horizon)
-    let paper = materials.add(StandardMaterial {
-        base_color: colours::PAPER,
-        emissive: colours::PAPER.to_linear() * 0.45,
-        perceptual_roughness: 0.85,
-        ..default()
-    });
+    // the ground is grained paper (intro_fx/paper.rs), its clock set each frame
+    let paper = papers.add(paper::paper(colours::PAPER));
     commands.spawn((
         Mesh3d(kit.cube.clone()),
-        MeshMaterial3d(paper),
+        MeshMaterial3d(paper.clone()),
         Transform::from_xyz(0.0, -BLOCK * 0.5, 0.0).with_scale(Vec3::new(200.0, 1.0, 200.0)),
     ));
 
@@ -219,11 +271,11 @@ fn setup(
     // in an arc, and lands on its cell. The cell itself appears as the block lands.
     for c in &word {
         let x_frac = c.x as f32 / word_w;
-        let start = JET_AT + 0.3 * x_frac + 0.12 * rng.unit();
-        let end = start + 0.8 + 0.12 * rng.unit();
+        let start = JET_AT + 0.95 * x_frac + 0.05 * rng.unit();
+        let end = start + 0.34 + 0.05 * rng.unit();
         let from = Vec3::new(SQUID_X + rng.range(-0.12, 0.12), NOZZLE_Y + rng.range(-0.05, 0.05), rng.range(-0.12, 0.12));
         let to = intro::cell_centre(IVec3::new(c.x, c.y, 0)) + Vec3::X * WORD_LEFT;
-        let arc = rng.range(1.0, 2.5);
+        let arc = rng.range(0.4, 1.1);
 
         let (m, mat, mut t) = kit.block(&mut materials, colours::INK, from);
         t.scale = Vec3::ZERO;
@@ -241,6 +293,10 @@ fn setup(
     let (m, mat, mut t) = kit.block(&mut materials, colours::VERMILION, Vec3::new(SQUID_X, NOZZLE_Y, 0.0));
     t.scale = Vec3::ZERO;
     commands.spawn((m, mat, t, Blob { from: Vec3::new(SQUID_X, NOZZLE_Y, 0.0), to: dot_centre, arc: 2.5 }));
+
+    // the dot's four cells (for the red liquid that settles into them)
+    let dot_cells = dot.iter().map(|d| intro::cell_centre(IVec3::new(d.x, d.y, 0)) + Vec3::X * WORD_LEFT).collect();
+    commands.insert_resource(Liquids { ink, red, red_proxy, paper, dot_cells });
 
     cues.at(JET_AT, "sounds/splat.wav");
     cues.at_volume(BLOB_LAND, "sounds/pop.wav", 0.7);
@@ -278,40 +334,114 @@ fn eyes(clock: Res<IntroClock>, mut eyes: Query<&mut Transform, With<Eye>>) {
     }
 }
 
-/// The jet's blocks: each one is shown while it flies, from the nozzle to its cell.
-fn jets(clock: Res<IntroClock>, mut jets: Query<(&Jet, &mut Transform)>) {
+/// Where a jet block is at `t` (it must be in flight): its arc from the nozzle to its cell.
+fn jet_at(j: &Jet, t: f32) -> Vec3 {
+    let p = prog(t, j.start, j.end);
+    j.from.lerp(j.to, ease::smooth(p)) + Vec3::Y * j.arc * (p * PI).sin()
+}
+
+/// The launch time from which a block in flight is among the `LIQUID_BALLS` most recently
+/// launched: those are drawn as liquid, older ones in flight stay cubes.
+fn liquid_from(jets: &Query<&Jet>, t: f32) -> f32 {
+    let mut starts: Vec<f32> = jets.iter().filter(|j| (j.start..j.end).contains(&t)).map(|j| j.start).collect();
+    starts.sort_by(|a, b| b.total_cmp(a));
+    starts.get(LIQUID_BALLS - 1).copied().unwrap_or(f32::MIN)
+}
+
+/// The jet's blocks that are not liquid: shown as cubes while they fly. A block in the
+/// liquid's most recent `LIQUID_BALLS` is hidden (its ball is drawn instead, see `liquids`).
+fn jets(clock: Res<IntroClock>, all: Query<&Jet>, mut jets: Query<(&Jet, &mut Transform)>) {
     let t = clock.t;
+    let from = liquid_from(&all, t);
     for (j, mut tr) in &mut jets {
-        if t < j.start || t >= j.end {
+        if t < j.start || t >= j.end || j.start >= from {
             tr.scale = Vec3::ZERO;
             continue;
         }
-        let p = prog(t, j.start, j.end);
-        tr.translation = j.from.lerp(j.to, ease::smooth(p)) + Vec3::Y * j.arc * (p * PI).sin();
+        tr.translation = jet_at(j, t);
         tr.scale = Vec3::ONE;
     }
 }
 
-/// The red blob: it flies from the nozzle in its arc, then swells over its last 0.1 s into the
-/// dot's 2 × 2 footprint at the landing, and stays there as the logo's full stop.
-fn blob(clock: Res<IntroClock>, mut blobs: Query<(&Blob, &mut Transform)>) {
+/// The liquids each frame: the jet's most recent blocks as ink balls (shrinking over their
+/// last `CONDENSE` seconds as the cube grows in its cell), the red blob in flight, squashing
+/// and draining into the dot's cells, and the paper's clock.
+fn liquids(
+    clock: Res<IntroClock>,
+    scene: Res<Liquids>,
+    all: Query<&Jet>,
+    blobs: Query<&Blob>,
+    mut materials: ResMut<Assets<LiquidMaterial>>,
+    mut papers: ResMut<Assets<PaperMaterial>>,
+    mut proxies: Query<(&mut Transform, &mut Visibility), With<MeshMaterial3d<LiquidMaterial>>>,
+) {
     let t = clock.t;
-    for (b, mut tr) in &mut blobs {
-        if t < BLOB_AT {
-            tr.scale = Vec3::ZERO;
-            continue;
+    if let Some(mut m) = papers.get_mut(&scene.paper) {
+        paper::set_time(&mut m, t);
+    }
+
+    let from = liquid_from(&all, t);
+    // in launch order, so each material's run is a stretch of the stream
+    let mut flying: Vec<&Jet> = all.iter().filter(|j| (j.start..j.end).contains(&t) && j.start >= from).collect();
+    flying.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let ink: Vec<Vec4> = flying
+        .iter()
+        .map(|j| {
+            let shrink = 1.0 - ease::smooth(prog(t, j.end - CONDENSE, j.end));
+            // a ball swells out of the nozzle over its first 0.05 s
+            let swell = ease::smooth(prog(t, j.start, j.start + 0.05));
+            jet_at(j, t).extend(BALL_R * shrink * swell)
+        })
+        .collect();
+    for (i, (handle, proxy)) in scene.ink.iter().enumerate() {
+        let run = ink.iter().skip(i * BALLS_EACH).take(BALLS_EACH).copied().collect::<Vec<_>>();
+        let aabb = materials.get_mut(handle).and_then(|mut m| m.set_balls(&run, SMOOTH, t));
+        if let Ok((mut tr, mut vis)) = proxies.get_mut(*proxy) {
+            liquid::fit_proxy(&mut tr, &mut vis, aabb);
         }
+    }
+
+    let mut red: Vec<Vec4> = vec![];
+    if let Some(b) = blobs.iter().next().filter(|_| t >= BLOB_AT) {
         let p = prog(t, BLOB_AT, BLOB_LAND);
-        tr.translation = b.from.lerp(b.to, ease::smooth(p)) + Vec3::Y * b.arc * (p * PI).sin();
-        let swell = ease::smooth(prog(t, BLOB_LAND - 0.1, BLOB_LAND));
-        tr.scale = Vec3::ONE.lerp(DOT_SCALE, swell);
+        if t < BLOB_LAND {
+            let at = b.from.lerp(b.to, ease::smooth(p)) + Vec3::Y * b.arc * (p * PI).sin();
+            red.push(at.extend(BLOB_R));
+            // a smaller drop trails it, so it reads as a stretched blob of liquid
+            let back = b.from.lerp(b.to, ease::smooth((p - 0.04).max(0.0))) + Vec3::Y * b.arc * (((p - 0.04).max(0.0)) * PI).sin();
+            red.push(back.extend(BLOB_R * 0.65));
+        } else {
+            // it lands, squashes into the four cells' places, then drains as the dot grows
+            let squash = ease::out_cubic(prog(t, BLOB_LAND, BLOB_LAND + 0.1));
+            let drain = ease::smooth(prog(t, BLOB_LAND + 0.05, BLOB_LAND + 0.3));
+            let keep = 1.0 - drain;
+            red.push((b.to - Vec3::Y * 0.03 * squash).extend(BLOB_R * (1.0 + 0.1 * squash) * keep));
+            for cell in &scene.dot_cells {
+                let at = b.to.lerp(*cell, squash);
+                red.push((at - Vec3::Y * 0.04 * squash).extend(BLOB_R * (0.5 + 0.4 * squash) * keep));
+            }
+        }
+    }
+    let aabb = materials.get_mut(&scene.red).and_then(|mut m| m.set_balls(&red, SMOOTH, t));
+    if let Ok((mut tr, mut vis)) = proxies.get_mut(scene.red_proxy) {
+        liquid::fit_proxy(&mut tr, &mut vis, aabb);
     }
 }
 
-/// The word's cells: each appears as its jet block lands.
+/// The red blob's cube: hidden while the liquid flies (see `liquids`), then it grows into the
+/// dot's 2 x 2 footprint as the liquid drains, and stays there as the logo's full stop.
+fn blob(clock: Res<IntroClock>, mut blobs: Query<(&Blob, &mut Transform)>) {
+    let t = clock.t;
+    for (b, mut tr) in &mut blobs {
+        tr.translation = b.to;
+        tr.scale = DOT_SCALE * ease::smooth(prog(t, BLOB_LAND + 0.05, BLOB_LAND + 0.25));
+    }
+}
+
+/// The word's cells: each grows in over the last `CONDENSE` seconds of its block's flight.
 fn word_cells(clock: Res<IntroClock>, mut cells: Query<(&WordCell, &mut Transform)>) {
     let t = clock.t;
     for (c, mut tr) in &mut cells {
-        tr.scale = if t >= c.done { Vec3::ONE } else { Vec3::ZERO };
+        tr.scale = Vec3::splat(ease::smooth(prog(t, c.done - CONDENSE, c.done)));
     }
 }

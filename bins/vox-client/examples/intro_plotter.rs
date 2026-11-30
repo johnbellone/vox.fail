@@ -11,17 +11,25 @@
 //! correctly. It starts on a three-quarter view of the whole machine, drifts round while it
 //! prints, and ends looking down at the logo as the gantry parks.
 //!
+//! Surfaces (`intro_fx/paper.rs`): the sheet is grained paper, the steel parts are brushed steel
+//! (the rails and posts brushed along z, the beam and carriage along x, the pen along y), and
+//! each printed row's ink (and the dot's) lands wet and glossy and dries matte over a second.
+//!
 //! `cargo run --release -p vox-client --example intro_plotter`
 
 use bevy::prelude::*;
 use vox_client::intro::{self, BLOCK, Cues, IntroClock, Kit, STUDIO, colours, ease};
+
+#[path = "intro_fx/paper.rs"]
+mod paper;
+use paper::{Brush, PaperMaterial, PaperPlugin};
 
 fn main() {
     intro::run(intro::Intro { name: "plotter", seconds: 5.0, background: colours::PAPER, build });
 }
 
 fn build(app: &mut App) {
-    app.add_systems(Startup, setup).add_systems(Update, (move_plotter, print_ink, move_camera));
+    app.add_plugins(PaperPlugin).add_systems(Startup, setup).add_systems(Update, (move_plotter, print_ink, move_camera, surfaces));
 }
 
 // Timing (seconds). Seven passes of 0.4 s each from 0.2 s, so the last one ends at 3.0 s. Inside
@@ -223,33 +231,55 @@ struct Ink {
     at: f32,
 }
 
-/// A block of `colour` at `at` (metres) stretched to `scale` (in block units).
-fn block(
-    kit: &mut Kit,
-    materials: &mut Assets<StandardMaterial>,
-    colour: Color,
-    at: Vec3,
-    scale: Vec3,
-) -> (Mesh3d, MeshMaterial3d<StandardMaterial>, Transform) {
-    let (mesh, mat, mut t) = kit.block(materials, colour, at);
-    t.scale = scale;
-    (mesh, mat, t)
+/// The surfaces, made once: each printed row's ink dries from the moment its pass ends.
+#[derive(Resource)]
+struct Surfaces {
+    paper: Handle<PaperMaterial>,
+    steel: Vec<Handle<PaperMaterial>>,
+    /// one ink per row of the word (row 0 first)
+    rows: Vec<Handle<PaperMaterial>>,
+    dot: Handle<PaperMaterial>,
 }
 
-fn setup(mut commands: Commands, mut kit: ResMut<Kit>, mut materials: ResMut<Assets<StandardMaterial>>, mut cues: ResMut<Cues>) {
+/// How long ink takes to dry once its pass (or the dot) is laid.
+const DRY: f32 = 1.0;
+
+/// A block with `material` at `at` (metres) stretched to `scale` (in block units).
+fn block(kit: &Kit, material: &Handle<PaperMaterial>, at: Vec3, scale: Vec3) -> (Mesh3d, MeshMaterial3d<PaperMaterial>, Transform) {
+    (Mesh3d(kit.cube.clone()), MeshMaterial3d(material.clone()), Transform::from_translation(at).with_scale(scale))
+}
+
+fn setup(mut commands: Commands, kit: Res<Kit>, mut materials: ResMut<Assets<PaperMaterial>>, mut cues: ResMut<Cues>) {
+    let kit = &*kit;
+    let paper_m = materials.add(paper::paper(colours::PAPER));
+    // steel brushed along x, y and z (the beam and carriage, the pen, the rails and posts)
+    let steel_x = materials.add(paper::metal_along(colours::STEEL, Brush::X));
+    let steel_y = materials.add(paper::metal_along(colours::STEEL, Brush::Y));
+    let steel_z = materials.add(paper::metal_along(colours::STEEL, Brush::Z));
+    // one per row of the logo (`row_of` indexes it), so each row dries from its own pass
+    let rows: Vec<_> = (0..intro::logo_size(STUDIO).y).map(|_| materials.add(paper::ink(colours::INK))).collect();
+    let dot_m = materials.add(paper::ink(colours::VERMILION));
+    let cap_m = materials.add(paper::metal_along(colours::VERMILION, Brush::Y));
+    let tip_m = materials.add(paper::ink(colours::INK));
+    commands.insert_resource(Surfaces {
+        paper: paper_m.clone(),
+        steel: vec![steel_x.clone(), steel_y.clone(), steel_z.clone(), cap_m.clone(), tip_m.clone()],
+        rows: rows.clone(),
+        dot: dot_m.clone(),
+    });
+
     // the camera's transform is set every frame by `move_camera`
     commands.spawn((Camera3d::default(), Transform::default()));
     commands.spawn((
         DirectionalLight { illuminance: 9000.0, shadow_maps_enabled: true, ..default() },
-        Transform::from_xyz(3.0, 8.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(-5.0, 4.5, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.insert_resource(GlobalAmbientLight { brightness: 600.0, ..default() });
 
     // the paper: top at y = 0, so the ink sits on it
     let paper = block(
-        &mut kit,
-        &mut materials,
-        colours::PAPER,
+        kit,
+        &paper_m,
         Vec3::new(0.0, -BLOCK * 0.5, 0.0),
         Vec3::new(PAPER_W / BLOCK, 1.0, PAPER_D / BLOCK),
     );
@@ -258,9 +288,8 @@ fn setup(mut commands: Commands, mut kit: ResMut<Kit>, mut materials: ResMut<Ass
     // the rails: two steel rails along the paper's sides, half a metre wide
     for x in [-RAIL_X, RAIL_X] {
         let rail = block(
-            &mut kit,
-            &mut materials,
-            colours::STEEL,
+            kit,
+            &steel_z,
             Vec3::new(x, BLOCK * 0.5, 0.0),
             Vec3::new(2.0, 1.0, RAIL_LEN / BLOCK),
         );
@@ -268,15 +297,14 @@ fn setup(mut commands: Commands, mut kit: ResMut<Kit>, mut materials: ResMut<Ass
     }
 
     // the gantry: a beam across the rails on two chunky end blocks, which ride the rails together
-    let beam = block(&mut kit, &mut materials, colours::STEEL, Vec3::new(0.0, BEAM_Y, 0.0), Vec3::new(2.0 * RAIL_X / BLOCK, 2.0, 2.0));
+    let beam = block(kit, &steel_x, Vec3::new(0.0, BEAM_Y, 0.0), Vec3::new(2.0 * RAIL_X / BLOCK, 2.0, 2.0));
     commands.spawn((Part::Gantry, beam));
     let post_bottom = BLOCK;
     let post_top = BEAM_Y - 0.25;
     for x in [-RAIL_X, RAIL_X] {
         let post = block(
-            &mut kit,
-            &mut materials,
-            colours::STEEL,
+            kit,
+            &steel_z,
             Vec3::new(x, (post_bottom + post_top) * 0.5, 0.0),
             Vec3::new(1.5, (post_top - post_bottom) / BLOCK, 1.5),
         );
@@ -285,18 +313,17 @@ fn setup(mut commands: Commands, mut kit: ResMut<Kit>, mut materials: ResMut<Ass
 
     // the carriage: a boxy block under the beam, and the pen hanging from it
     let carriage = block(
-        &mut kit,
-        &mut materials,
-        colours::STEEL,
+        kit,
+        &steel_x,
         Vec3::new(0.0, CARRIAGE_Y, 0.0),
         Vec3::splat(CARRIAGE_SIZE / BLOCK),
     );
     commands.spawn((Part::Carriage, carriage));
-    let pen = block(&mut kit, &mut materials, colours::STEEL, Vec3::new(0.0, 0.4, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    let pen = block(kit, &steel_y, Vec3::new(0.0, 0.4, 0.0), Vec3::new(1.0, 1.0, 1.0));
     commands.spawn((Part::Pen, pen));
-    let cap = block(&mut kit, &mut materials, colours::VERMILION, Vec3::new(0.0, 0.4, 0.0), Vec3::new(CAP_W, CAP_H / BLOCK, CAP_W));
+    let cap = block(kit, &cap_m, Vec3::new(0.0, 0.4, 0.0), Vec3::new(CAP_W, CAP_H / BLOCK, CAP_W));
     commands.spawn((Part::Cap, cap));
-    let tip = block(&mut kit, &mut materials, colours::INK, Vec3::new(0.0, 0.4, 0.0), Vec3::splat(0.5));
+    let tip = block(kit, &tip_m, Vec3::new(0.0, 0.4, 0.0), Vec3::splat(0.5));
     commands.spawn((Part::Tip, tip));
 
     // the ink: one block per cell of the word, lying flat on the paper, each shown when the pen
@@ -304,13 +331,13 @@ fn setup(mut commands: Commands, mut kit: ResMut<Kit>, mut materials: ResMut<Ass
     for c in intro::wordmark(STUDIO) {
         let (x, z) = cell_xz(c);
         let at = print_time(row_of(c), x);
-        let b = block(&mut kit, &mut materials, colours::INK, Vec3::new(x, BLOCK * 0.5, z), Vec3::ZERO);
+        let b = block(kit, &rows[row_of(c)], Vec3::new(x, BLOCK * 0.5, z), Vec3::ZERO);
         commands.spawn((Ink { at }, b));
     }
     // the dot: its four VERMILION cells, popping in as the pen touches the paper
     for c in intro::logo_dot(STUDIO) {
         let (x, z) = cell_xz(c);
-        let b = block(&mut kit, &mut materials, colours::VERMILION, Vec3::new(x, BLOCK * 0.5, z), Vec3::ZERO);
+        let b = block(kit, &dot_m, Vec3::new(x, BLOCK * 0.5, z), Vec3::ZERO);
         commands.spawn((Ink { at: DOT_PRINT }, b));
     }
 
@@ -366,5 +393,26 @@ fn move_camera(clock: Res<IntroClock>, mut cams: Query<&mut Transform, With<Came
     let eye = print_eye.lerp(word_eye, e);
     for mut t in &mut cams {
         *t = Transform::from_translation(eye).looking_at(at, Vec3::Y);
+    }
+}
+
+/// Sets every surface's clock, and dries the inks: a row's ink is wet until its pass has ended,
+/// then dries over [`DRY`]; the dot's from when the pen lifts.
+fn surfaces(clock: Res<IntroClock>, surfaces: Res<Surfaces>, mut materials: ResMut<Assets<PaperMaterial>>) {
+    let t = clock.t;
+    let dry = |from: f32| 1.0 - ease::smooth(clock.progress(from, from + DRY));
+    let all = std::iter::once(&surfaces.paper).chain(&surfaces.steel).chain(&surfaces.rows).chain(std::iter::once(&surfaces.dot));
+    for h in all {
+        if let Some(mut m) = materials.get_mut(h) {
+            paper::set_time(&mut m, t);
+        }
+    }
+    for (r, h) in surfaces.rows.iter().enumerate() {
+        if let Some(mut m) = materials.get_mut(h) {
+            paper::set_wetness(&mut m, dry(START + r as f32 * PASS + SWEEP_AT + SWEEP_LEN));
+        }
+    }
+    if let Some(mut m) = materials.get_mut(&surfaces.dot) {
+        paper::set_wetness(&mut m, dry(DOT_PRINT + 0.08));
     }
 }

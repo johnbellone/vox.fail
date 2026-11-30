@@ -18,7 +18,11 @@ use bevy::{
     gizmos::{config::DefaultGizmoConfigGroup, config::GizmoConfigStore},
     prelude::*,
 };
+use toon::{LIGHT_DIR, ToonMaterial, ToonPlugin, toon};
 use vox_client::intro::{self, BLOCK, Cues, IntroClock, Kit, STUDIO, colours, ease};
+
+#[path = "intro_fx/toon.rs"]
+mod toon;
 
 /// The intro's length. The logo is still for the last second (3.6 s to 4.6 s).
 const SECONDS: f32 = 4.6;
@@ -59,7 +63,7 @@ enum Part {
 /// the edges it outlines (silhouette only).
 #[derive(Component)]
 struct Painted {
-    handle: Handle<StandardMaterial>,
+    handle: Handle<ToonMaterial>,
     /// when its outline starts to draw, seconds
     outline_at: f32,
     /// when its colour starts to change, seconds
@@ -75,24 +79,24 @@ fn main() {
 }
 
 fn build(app: &mut App) {
-    app.add_systems(Startup, setup).add_systems(Update, (outlines, paint, push_in));
+    app.add_plugins(ToonPlugin).add_systems(Startup, setup).add_systems(Update, (outlines, paint, push_in));
 }
 
 fn setup(
     mut commands: Commands,
     kit: Res<Kit>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<ToonMaterial>>,
     mut cues: ResMut<Cues>,
     mut gizmo_store: ResMut<GizmoConfigStore>,
 ) {
     // thick enough to read on video, thin enough to stay line art
     gizmo_store.config_mut::<DefaultGizmoConfigGroup>().0.line.width = 2.5;
 
-    // flat light: a high ambient and a weak sun, no shadows (the line-art look)
-    commands.insert_resource(GlobalAmbientLight { brightness: 2800.0, ..default() });
+    // the toon shader lights itself from `LIGHT_DIR`; the scene's sun points the same way (it
+    // lights nothing the shader draws, but keeps the scene's light and the bands in agreement)
     commands.spawn((
-        DirectionalLight { illuminance: 1200.0, shadow_maps_enabled: false, ..default() },
-        Transform::from_xyz(3.0, 8.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
+        DirectionalLight { shadow_maps_enabled: false, ..default() },
+        Transform::from_translation(LIGHT_DIR * 10.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.spawn((Camera3d::default(), Transform::default()));
 
@@ -129,7 +133,7 @@ fn setup(
 
     for (c, target, part) in &pieces {
         let at = intro::cell_centre(*c);
-        let handle = materials.add(StandardMaterial { base_color: colours::PAPER, perceptual_roughness: 1.0, ..default() });
+        let handle = materials.add(toon(colours::PAPER));
         let nx = sweep(c.x as f32);
         // the word fills last but one, the dot last of all; the landscape floods from its middle
         let paint_at = match part {
@@ -283,7 +287,7 @@ fn outlines(clock: Res<IntroClock>, blocks: Query<&Painted>, mut gizmos: Gizmos)
 
 /// The colour: each block eases from paper to its colour, the flood from the centre outward; the
 /// word's blocks fill with ink, and the dot's fill with vermilion last.
-fn paint(clock: Res<IntroClock>, blocks: Query<&Painted>, mut materials: ResMut<Assets<StandardMaterial>>) {
+fn paint(clock: Res<IntroClock>, blocks: Query<&Painted>, mut materials: ResMut<Assets<ToonMaterial>>) {
     for b in &blocks {
         let p = clock.progress(b.paint_at, b.paint_at + PAINT_LEN);
         // not started, or already finished on an earlier frame: leave the material alone, so
@@ -292,7 +296,10 @@ fn paint(clock: Res<IntroClock>, blocks: Query<&Painted>, mut materials: ResMut<
             continue;
         }
         if let Some(mut m) = materials.get_mut(&b.handle) {
-            m.base_color = colours::PAPER.mix(&b.target, ease::smooth(p));
+            let e = ease::smooth(p);
+            m.set_base(colours::PAPER.mix(&b.target, e));
+            // the shading prints in with the colour
+            m.params.z = e;
         }
     }
 }

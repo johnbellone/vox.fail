@@ -9,6 +9,11 @@
 //! example sets from `IntroClock::t` each frame ([`set_time`]), never from Bevy's own clock, so
 //! a recording repeats exactly.
 //!
+//! A third mode makes brushed steel ([`metal`], [`metal_along`]): a fine streak stretched along one
+//! world axis that tilts the normal across the grain, streaky roughness, and a faux studio
+//! reflection that the streaks smear. Ink can also dry: [`set_wetness`] runs it from freshly wet
+//! (1, the look [`ink`] has) to matte (0).
+//!
 //! Use: add [`PaperPlugin`], make materials with [`paper`] and [`ink`] (a `MeshMaterial3d`), and
 //! for a print give the paper [`PaperExt::with_deboss`].
 
@@ -23,16 +28,19 @@ use bevy::{
 use vox_client::intro::BLOCK;
 
 /// Pixels of the deboss image per cell.
+#[allow(dead_code)] // the plotter does not deboss
 pub const DEBOSS_PX: i32 = 8;
 /// Empty pixels around the cells in the deboss image, so the soft edges fit.
+#[allow(dead_code)]
 pub const DEBOSS_PAD: i32 = 3;
 
 pub type PaperMaterial = ExtendedMaterial<StandardMaterial, PaperExt>;
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 pub struct PaperExt {
-    /// x: mode (0 paper, 1 ink), y: grain scale (features a metre divides into), z: grain
-    /// strength (how far the normal tilts), w: ripple strength (ink)
+    /// x: mode (0 paper, 1 ink, 2 metal), y: grain scale (features a metre divides into; for
+    /// metal, across the brushing), z: grain strength (how far the normal tilts), w: ripple
+    /// strength (ink)
     #[uniform(100)]
     pub params: Vec4,
     /// x: seconds from `IntroClock::t` (the shader's only clock)
@@ -48,6 +56,10 @@ pub struct PaperExt {
     #[texture(104)]
     #[sampler(105)]
     pub deboss: Handle<Image>,
+    /// x: wetness of ink (1 fresh and glossy, 0 dry and matte), y: the brushing axis of metal
+    /// (0 x, 1 y, 2 z)
+    #[uniform(106)]
+    pub finish: Vec4,
 }
 
 impl MaterialExtension for PaperExt {
@@ -89,6 +101,7 @@ fn ext(mode: f32, scale: f32, strength: f32, ripple: f32) -> PaperExt {
         deboss_rect: Vec4::ZERO,
         deboss_params: Vec4::ZERO,
         deboss: Handle::default(),
+        finish: Vec4::new(1.0, 0.0, 0.0, 0.0),
     }
 }
 
@@ -111,6 +124,35 @@ pub fn ink(base: Color) -> PaperMaterial {
     }
 }
 
+/// The world axis brushed steel's streaks run along.
+#[allow(dead_code)] // only the plotter brushes steel
+#[derive(Clone, Copy)]
+pub enum Brush {
+    X,
+    Y,
+    Z,
+}
+
+/// Brushed steel of this colour brushed along `axis` (a world axis; use one handle per
+/// direction): a fine streak (a millimetre or two across, stretched along the brushing) that
+/// smears the highlights.
+#[allow(dead_code)]
+pub fn metal_along(base: Color, axis: Brush) -> PaperMaterial {
+    let mut e = ext(2.0, 90.0, 0.6, 0.0);
+    e.finish.y = axis as u32 as f32;
+    ExtendedMaterial {
+        base: StandardMaterial { base_color: base, metallic: 0.85, perceptual_roughness: 0.3, reflectance: 0.5, ..default() },
+        extension: e,
+    }
+}
+
+/// How wet ink is: 1 freshly laid (glossy, rippling; what [`ink`] makes), 0 dry (matte, still,
+/// a little lighter).
+#[allow(dead_code)]
+pub fn set_wetness(material: &mut PaperMaterial, wet: f32) {
+    material.extension.finish.x = wet.clamp(0.0, 1.0);
+}
+
 /// Sets the shader's clock (seconds, `IntroClock::t`).
 pub fn set_time(material: &mut PaperMaterial, t: f32) {
     material.extension.time.x = t;
@@ -119,6 +161,7 @@ pub fn set_time(material: &mut PaperMaterial, t: f32) {
 /// The rectangle, in metres on the ground (x0, z0, x1, z1), that a [`deboss_texture`] of `size`
 /// cells covers when the print's centre is at `centre` (x, z). The cell row at the top of the
 /// image (the highest y) lies at the smaller z, so the print reads upright from a camera at +z.
+#[allow(dead_code)]
 pub fn deboss_rect(size: IVec2, centre: Vec2) -> Vec4 {
     let w = (size.x * DEBOSS_PX + 2 * DEBOSS_PAD) as f32 / DEBOSS_PX as f32 * BLOCK;
     let h = (size.y * DEBOSS_PX + 2 * DEBOSS_PAD) as f32 / DEBOSS_PX as f32 * BLOCK;
@@ -128,6 +171,7 @@ pub fn deboss_rect(size: IVec2, centre: Vec2) -> Vec4 {
 /// A height image of `cells` (x right, y up, inside `size`): each cell [`DEBOSS_PX`] pixels
 /// square with [`DEBOSS_PAD`] empty pixels around, softened by about two pixels so the edges
 /// bevel. R8, linear filtering, clamp to edge.
+#[allow(dead_code)]
 pub fn deboss_texture(images: &mut Assets<Image>, cells: &[IVec2], size: IVec2) -> Handle<Image> {
     let w = (size.x * DEBOSS_PX + 2 * DEBOSS_PAD) as usize;
     let h = (size.y * DEBOSS_PX + 2 * DEBOSS_PAD) as usize;

@@ -124,23 +124,28 @@ and bloom for the glow (as `vox-client`'s own camera does). 0 – 0.4 s black; 0
 0.4 – 1.6 s the expansion; 1.6 – 2.8 s the galaxies form and turn; 2.8 – 3.8 s they become the
 word; 3.8 – 4.2 s the ember becomes the dot; then it holds to 5.0 s.
 
-## Shaders (in progress)
+## Shaders
 
-Three effects, each first proven in its own demo, then used by the candidates that suit them.
+Four effects, each used by the candidates that suit them (every candidate now uses at least one).
 They live in `bins/vox-client/examples/intro_fx/` (a module each, pulled into an example with
 `#[path]`) and `assets/shaders/intro_*.wesl`, so one that fails to build stops nothing else; the
 ones kept move into the harness later. Shaders never read Bevy's `globals.time`: the example
 passes `IntroClock::t` in a uniform, so recordings stay the same every run.
 
 - **Paper and ink** (`intro_fx/paper.rs`, `intro_paper.wesl`): bump and normal mapping without
-  textures. Paper gets a fibre grain (a few centimetres, tilted normals from noise, a faint
+  textures. A third mode, brushed metal (streaks along a chosen axis that smear the highlights),
+  is the plotter's steel; ink has a wetness, glossy when it lands and matte once dry. Paper gets a fibre grain (a few centimetres, tilted normals from noise, a faint
   tooth in the roughness); ink gets a wet, glossy surface with fine ripples; and a print can be
   pressed into the paper (the logo's cells as a height field: a deboss with soft edges). For Ink
   drop, Plotter, Squid and Letterpress.
 - **Liquid ink** (`intro_fx/liquid.rs`, `intro_liquid.wesl`): ray marching a signed distance
   field of up to 32 spheres joined smoothly (metaballs) inside a box, shaded as wet black ink with
   a sharp highlight and a rim. A drop that falls and splashes as liquid, then snaps to voxels.
-  For Ink drop (and Squid's jet).
+  For Ink drop and Squid's jet (three materials of 28 balls, so the whole jet stays liquid).
+- **Toon** (`intro_fx/toon.rs`, `intro_toon.wesl`): cel shading in two or three flat bands with
+  halftone (Ben-Day) dots in the ink colour printed in the darker bands, on a screen-space grid.
+  Its strength follows each block's colour as it floods in, so the page starts as plain line art.
+  For Inked.
 - **Nebula** (`intro_fx/nebula.rs`, `intro_nebula.wesl`): ray marching a volume of layered
   noise inside a large sphere seen from inside: dim gas in the palette's colours, lit from the
   flash's point, brightening and fading with the intro. For Big bang.
