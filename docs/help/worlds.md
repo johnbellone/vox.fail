@@ -89,6 +89,8 @@ Snow falls on the ground in cold weather and melts when it warms. It settles on 
 the roots of trees, and a strong gust blows it off. When the air is between -6 and 2 °C, icicles
 hang under the edge of a snowy roof.
 
+In rain, ground the sky can see gets wet and dries again in dry air, and wet ground resists fire.
+
 ## Plots, authority and raids
 
 Authority is the currency every world shares. You start with 25, and you earn more by moving

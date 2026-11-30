@@ -423,9 +423,10 @@ const FACES: [(IVec3, Vec3, Vec3); 6] = [
 /// `shaders/block_vertex.wesl` and `shaders/block.wesl`.
 pub const ATTRIBUTE_BLOCK_UV: bevy::mesh::MeshVertexAttribute =
     bevy::mesh::MeshVertexAttribute::new("BlockUv", 0x766f_7801, bevy::mesh::VertexFormat::Unorm16x2);
-/// Bits 0-2: the face (the order of `FACES`); bits 8-15: shading, 255 = full light; bits
-/// 16-21 and 22-27: the vertex's place across the face along u and v, in blocks; bits 28-31:
-/// the mood ([`with_mood`]): the char level in 28-29, a sky-exposed top in 30, snow in 31.
+/// Bits 0-2: the face (the order of `FACES`); bits 3-4: the wet level (0 dry, 1 to 3); bits
+/// 8-15: shading, 255 = full light; bits 16-21 and 22-27: the vertex's place across the face
+/// along u and v, in blocks; bits 28-31: the mood ([`with_mood`]): the char level in 28-29, a
+/// sky-exposed top in 30, snow in 31.
 pub const ATTRIBUTE_BLOCK_FACE: bevy::mesh::MeshVertexAttribute =
     bevy::mesh::MeshVertexAttribute::new("BlockFace", 0x766f_7802, bevy::mesh::VertexFormat::Uint32);
 
@@ -446,10 +447,14 @@ pub fn pack_face(normal: [f32; 3], shade: f32) -> u32 {
     face_index(normal) | ((shade.clamp(0.0, 1.0) * 255.0).round() as u32) << 8
 }
 
-/// `face` (from [`pack_face`]) with its mood set: the low four bits of `mood` go to bits 28-31,
-/// and the rest of the word is left alone.
+/// The face bits that hold the wet level (see [`with_mood`]).
+const WET_BITS: u32 = 0b11 << 3;
+
+/// `face` (from [`pack_face`]) with its mood set. The mood is six bits: bits 0-3 go to bits
+/// 28-31 (char in 0-1, a sky-exposed top in 2, snow in 3) and bits 4-5 (the wet level, 0 to 3)
+/// to face bits 3-4. The rest of the word is left alone.
 pub fn with_mood(face: u32, mood: u8) -> u32 {
-    (face & 0x0FFF_FFFF) | u32::from(mood & 15) << 28
+    (face & 0x0FFF_FFFF & !WET_BITS) | u32::from(mood & 15) << 28 | u32::from((mood >> 4) & 3) << 3
 }
 
 #[derive(Default)]
@@ -464,8 +469,8 @@ pub struct MeshData {
     /// face spans several), and the corner of its tile in the atlas
     pub local: Vec<[u8; 2]>,
     pub tile: Vec<[f32; 2]>,
-    /// for the packed form: the mood bits of each vertex's face (see [`with_mood`]); glass and
-    /// water keep 0
+    /// for the packed form: the mood bits of each vertex's face (six bits, see [`with_mood`]);
+    /// glass and water keep 0
     pub mood: Vec<u8>,
 }
 
@@ -618,18 +623,32 @@ pub fn mesh_world(world: &vox_core::World, pal: &Palette, rects: &HashMap<String
 pub fn mesh_cells(
     cells: impl IntoIterator<Item = (IVec3, u16)>,
     get: impl Fn(IVec3) -> u16,
-    // the mood of a block (its char and snow, see `with_mood`); only opaque faces read it. A
+    // the mood of a block (its char, snow and wet level, see `with_mood`); only opaque faces read
+    // it. A
     // top face also gets its sky-exposure bit here, from `get`.
     mood: impl Fn(IVec3) -> u8,
     pal: &Palette,
     rects: &HashMap<String, [f32; 4]>,
     merge: bool,
 ) -> Meshes {
-    mesh_cells_with(cells, get, mood, pal, rects, merge, true)
+    mesh_cells_with_tables(cells, get, mood, &MeshTables::new(pal, rects), merge)
 }
 
-/// [`mesh_cells`], with `roofs` saying whether top faces get their sky-exposure bit. Without it
-/// the bit stays 0, which is what the reference mesher (with no such bit) is compared against.
+/// [`mesh_cells`] with the palette's tables already built (see [`MeshTables`]): the same faces,
+/// without building the tables on every call. Keep one `MeshTables` per palette and atlas.
+pub fn mesh_cells_with_tables(
+    cells: impl IntoIterator<Item = (IVec3, u16)>,
+    get: impl Fn(IVec3) -> u16,
+    mood: impl Fn(IVec3) -> u8,
+    tables: &MeshTables,
+    merge: bool,
+) -> Meshes {
+    mesh_cells_roofs(cells, get, mood, tables, merge, true)
+}
+
+/// [`mesh_cells_roofs`] from a palette and an atlas, building the tables (the reference test's
+/// form).
+#[cfg(test)]
 fn mesh_cells_with(
     cells: impl IntoIterator<Item = (IVec3, u16)>,
     get: impl Fn(IVec3) -> u16,
@@ -639,9 +658,22 @@ fn mesh_cells_with(
     merge: bool,
     roofs: bool,
 ) -> Meshes {
+    mesh_cells_roofs(cells, get, mood, &MeshTables::new(pal, rects), merge, roofs)
+}
+
+/// [`mesh_cells_with_tables`], with `roofs` saying whether top faces get their sky-exposure bit.
+/// Without it the bit stays 0, which is what the reference mesher (with no such bit) is compared
+/// against.
+fn mesh_cells_roofs(
+    cells: impl IntoIterator<Item = (IVec3, u16)>,
+    get: impl Fn(IVec3) -> u16,
+    mood: impl Fn(IVec3) -> u8,
+    tables: &MeshTables,
+    merge: bool,
+    roofs: bool,
+) -> Meshes {
     // the neighbour checks read one byte a block (`flags`); the tiles are read per drawn face
-    let flags = flags(pal);
-    let tiles = tiles(pal, rects);
+    let (flags, tiles) = (&tables.flags, &tables.tiles);
     let flag = |id: u16, bit: u8| flags.get(id as usize).is_some_and(|f| f & bit != 0);
     // see-through: glass and water
     let clear = |id: u16| flag(id, CLEAR);
@@ -653,7 +685,7 @@ fn mesh_cells_with(
     // a top is sheltered when a solid block is in the 24 blocks above it (6 m)
     let sky = |p: IVec3| !(1..=24).any(|k| solid_at(p + IVec3::Y * k));
     let mut m = Meshes::default();
-    let s = pal.size;
+    let s = tables.size;
     // faces waiting to be merged, by their face, slice and place across it
     let mut patches = Patches::default();
     for (p, id) in cells {
@@ -701,12 +733,17 @@ fn mesh_cells_with(
             let plain = f & (LIQUID | GLASS) == 0;
             // an opaque face's mood: the caller's, and whether a top face is open to the sky
             // (glass and water have none)
-            let md = if !plain {
+            let mut md = if !plain {
                 0
             } else {
                 let open = dir == IVec3::Y && roofs && sky(p);
-                (mood(p) & 0b1011) | if open { 0b100 } else { 0 }
+                (mood(p) & 0b11_1011) | if open { 0b100 } else { 0 }
             };
+            // only a top is wet (the shader darkens tops alone): a side keeps no wet level, so
+            // sides of wet and dry blocks still merge
+            if dir != IVec3::Y {
+                md &= !0b11_0000;
+            }
             if merge && plain && ao.iter().all(|a| *a == ao[0]) {
                 // a candidate for merging: by its slice, and where it is across the face
                 let (u, v) = (p.as_vec3().dot(udir).round() as i32, p.as_vec3().dot(vdir).round() as i32);
@@ -741,7 +778,7 @@ fn mesh_cells_with(
         let Some((r, shade, md)) = patches.get(fi, slice, u0, v0) else { continue };
         let (dir, udir, vdir) = FACES[fi];
         let nrm = dir.as_vec3();
-        // faces merge only when tile, shade and mood (char, sky, snow) all match
+        // faces merge only when tile, shade and mood (char, sky, snow, wet) all match
         let same = |u: i32, v: i32| patches.get(fi, slice, u, v).is_some_and(|(r2, s2, m2)| r2 == r && s2 == shade && m2 == md);
         let mut w = 1;
         while w < 32 && same(u0 + w, v0) {
@@ -820,7 +857,8 @@ const LIQUID: u8 = 4;
 const GLASS: u8 = 8;
 const FLAME: u8 = 16;
 
-/// The bits above for every id, read once per call: index `id` is `pal.def(id)`, index 0 is air.
+/// The bits above for every id, read once per palette (see [`MeshTables`]): index `id` is
+/// `pal.def(id)`, index 0 is air.
 fn flags(pal: &Palette) -> Vec<u8> {
     let mut out = vec![0];
     for d in &pal.defs {
@@ -840,6 +878,24 @@ fn flags(pal: &Palette) -> Vec<u8> {
         out.push(f);
     }
     out
+}
+
+/// What [`mesh_cells`] reads from a palette and its atlas: each id's flags and tiles, and the
+/// block size. Building them looks up four names for every block definition, so a caller that
+/// meshes many chunks builds them once (the app's [`Blocks`] holds them) and calls
+/// [`mesh_cells_with_tables`].
+pub struct MeshTables {
+    size: f32,
+    /// the bits of [`flags`], by id
+    flags: Vec<u8>,
+    /// the [`tiles`], by id
+    tiles: Vec<Tiles>,
+}
+
+impl MeshTables {
+    pub fn new(pal: &Palette, rects: &HashMap<String, [f32; 4]>) -> MeshTables {
+        MeshTables { size: pal.size, flags: flags(pal), tiles: tiles(pal, rects) }
+    }
 }
 
 /// The atlas rectangles of one block's tiles (see [`tiles`]).
@@ -878,6 +934,8 @@ struct Patches {
     grids: Vec<Box<[Option<Face>]>>,
     /// each face's (face, slice, u, v), once
     order: Vec<(usize, i32, i32, i32)>,
+    /// each cell that was set, once, as (grid, cell): what `Drop` clears
+    touched: Vec<(usize, usize)>,
 }
 
 type PatchKey = (usize, i32, i32, i32);
@@ -891,14 +949,15 @@ impl Patches {
         (key, (v.rem_euclid(PATCH) * PATCH + u.rem_euclid(PATCH)) as usize)
     }
     fn set(&mut self, fi: usize, slice: i32, u: i32, v: i32, face: Face) {
-        let Patches { at, grids, order } = self;
+        let Patches { at, grids, order, touched } = self;
         let (key, cell) = Self::place(fi, slice, u, v);
         let g = *at.entry(key).or_insert_with(|| {
-            grids.push(vec![None; (PATCH * PATCH) as usize].into_boxed_slice());
+            grids.push(new_grid());
             grids.len() - 1
         });
         if grids[g][cell].is_none() {
             order.push((fi, slice, u, v));
+            touched.push((g, cell));
         }
         grids[g][cell] = Some(face);
     }
@@ -914,6 +973,45 @@ impl Patches {
     }
 }
 
+/// How many empty grids a thread keeps for its next mesh (64 is 1.5 MB). A mesh of a dense chunk
+/// needs a grid for most of its faces' slices, so reusing them saves a 24 KB allocation and fill
+/// for each.
+const SPARE_GRIDS: usize = 64;
+
+thread_local! {
+    /// Empty patch grids (every cell `None`) left by finished meshes; see [`Patches`]'s `Drop`.
+    static SPARE: std::cell::RefCell<Vec<Box<[Option<Face>]>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An empty patch grid: a spare one if this thread has any, else a new one.
+fn new_grid() -> Box<[Option<Face>]> {
+    SPARE
+        .try_with(|s| s.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| vec![None; (PATCH * PATCH) as usize].into_boxed_slice())
+}
+
+impl Drop for Patches {
+    /// Clears the cells that were set (only those, so a grid costs what its faces cost) and keeps
+    /// the grids for the next mesh. Every grid goes back empty, mesh finished or not.
+    fn drop(&mut self) {
+        for &(g, cell) in &self.touched {
+            self.grids[g][cell] = None;
+        }
+        let grids = std::mem::take(&mut self.grids);
+        // (`try_with`: a thread that is exiting may have lost its pool; then the grids just go)
+        let _ = SPARE.try_with(|s| {
+            let mut s = s.borrow_mut();
+            for g in grids {
+                if s.len() < SPARE_GRIDS {
+                    s.push(g);
+                }
+            }
+        });
+    }
+}
+
 // ------------------------------------------------------------------------------------------
 // In the app
 // ------------------------------------------------------------------------------------------
@@ -923,6 +1021,8 @@ impl Patches {
 pub struct Blocks {
     pub palette: Option<Palette>,
     pub rects: HashMap<String, [f32; 4]>,
+    /// the [`MeshTables`] of `palette` and `rects`, built at start (rebuild them if either changes)
+    pub tables: Option<MeshTables>,
     pub solid: Handle<StandardMaterial>,
     pub glass: Handle<StandardMaterial>,
     /// the world's blocks: the same textures with parallax (crevices that look deep)
@@ -1021,7 +1121,8 @@ pub fn setup(
         }
     };
     let flame = flame_mats.add(FlameMaterial { params: Vec4::new(3.2, 0.0, 0.0, 0.0) });
-    commands.insert_resource(Blocks { palette, rects, solid, glass, world_solid, water, flame, status });
+    let tables = palette.as_ref().map(|p| MeshTables::new(p, &rects));
+    commands.insert_resource(Blocks { palette, rects, tables, solid, glass, world_solid, water, flame, status });
 }
 
 // ------------------------------------------------------------------------------------------
@@ -1495,7 +1596,8 @@ mod packed_tests {
         for mood in 0..=255u8 {
             let f = with_mood(base, mood);
             assert_eq!(f >> 28, u32::from(mood & 15), "mood {mood}");
-            assert_eq!(f & 0x0FFF_FFFF, base, "mood {mood}: the face, shade and place are untouched");
+            assert_eq!(f & 0x0FFF_FFFF & !WET_BITS, base, "mood {mood}: the face, shade and place are untouched");
+            assert_eq!((f >> 3) & 3, u32::from((mood >> 4) & 3), "mood {mood}: the wet level");
         }
         // char in bits 28-29, the sky-exposed top in 30, snow in 31
         let charred = with_mood(0, 0b1011);
@@ -1503,6 +1605,33 @@ mod packed_tests {
         assert_eq!((charred >> 30) & 1, 0);
         assert_eq!(charred >> 31, 1);
         assert_eq!((with_mood(0, 0b0100) >> 30) & 1, 1);
+        // wet level 3 in bits 4-5 of the mood: face bits 3-4, nothing else
+        assert_eq!(with_mood(0, 0b11_0000), 0b11 << 3);
+    }
+
+    #[test]
+    fn wet_bits_pack_beside_the_face_shade_place_and_mood() {
+        // every face, a few shades and places, every mood: each field reads back as written
+        let normals = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]];
+        for (fi, n) in normals.into_iter().enumerate() {
+            for shade in [0.0f32, 0.55, 1.0] {
+                for (u, v) in [(0u32, 0u32), (1, 2), (63, 63)] {
+                    let base = pack_face(n, shade) | u << 16 | v << 22;
+                    for mood in 0..64u8 {
+                        let f = with_mood(base, mood);
+                        assert_eq!(f & 7, fi as u32, "face");
+                        assert_eq!((f >> 8) & 255, (shade * 255.0).round() as u32, "shade");
+                        assert_eq!((f >> 16) & 63, u, "place along u");
+                        assert_eq!((f >> 22) & 63, v, "place along v");
+                        assert_eq!((f >> 28) & 3, u32::from(mood & 3), "char");
+                        assert_eq!((f >> 30) & 1, u32::from((mood >> 2) & 1), "sky");
+                        assert_eq!(f >> 31, u32::from((mood >> 3) & 1), "snow");
+                        assert_eq!((f >> 3) & 3, u32::from((mood >> 4) & 3), "wet");
+                        assert_eq!((f >> 5) & 7, 0, "bits 5-7 are not used");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1523,6 +1652,52 @@ mod packed_tests {
         assert_eq!(plain.iter().map(|t| t.2).sum::<u32>(), 8, "the other eight blocks' tops");
         assert!(plain.len() < 8, "and they still merge: {} faces", plain.len());
         assert!(tops.iter().all(|t| t.1 == 1), "every top on an open floor is open to the sky");
+    }
+
+    #[test]
+    fn a_wet_top_does_not_merge_with_dry_ones_but_a_level_does_merge() {
+        let pal = palette();
+        let rects = stone_rects(&pal);
+        let stone = pal.id("stone").unwrap();
+        let at = |p: IVec3| if (0..3).contains(&p.x) && (0..3).contains(&p.z) && p.y == 0 { stone } else { 0 };
+        let cells = || (0..3).flat_map(|z| (0..3).map(move |x| (IVec3::new(x, 0, z), stone)));
+        // the top faces as (wet level, area in blocks), smallest first
+        let wet_tops = |mesh: &Mesh| {
+            let Some(bevy::mesh::VertexAttributeValues::Uint32(f)) = mesh.attribute(ATTRIBUTE_BLOCK_FACE) else { panic!("face") };
+            let mut out: Vec<(u32, u32)> = f
+                .chunks(4)
+                .filter(|q| q[0] & 7 == 4)
+                .map(|q| {
+                    let w = q.iter().map(|v| (*v >> 16) & 63).max().unwrap_or(0);
+                    let h = q.iter().map(|v| (*v >> 22) & 63).max().unwrap_or(0);
+                    ((q[0] >> 3) & 3, w * h)
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        // the middle block wet to level 3 and the corner to level 1: each is its own face, and
+        // the seven dry tops merge into fewer faces than blocks
+        let mood = |p: IVec3| match p.to_array() {
+            [1, 0, 1] => 3 << 4,
+            [0, 0, 0] => 1 << 4,
+            _ => 0,
+        };
+        let mesh = mesh_cells(cells(), at, mood, &pal, &rects, true).opaque.into_packed_mesh();
+        let tops = wet_tops(&mesh);
+        assert!(tops.contains(&(3, 1)), "the level 3 top is one block: {tops:?}");
+        assert!(tops.contains(&(1, 1)), "the level 1 top is one block: {tops:?}");
+        let dry: Vec<_> = tops.iter().filter(|t| t.0 == 0).collect();
+        assert_eq!(dry.iter().map(|t| t.1).sum::<u32>(), 7, "the dry tops");
+        assert!(dry.len() < 7, "and they still merge: {} faces", dry.len());
+        // the same level everywhere: one top over the whole floor
+        let same = |_: IVec3| 2 << 4;
+        let tops = wet_tops(&mesh_cells(cells(), at, same, &pal, &rects, true).opaque.into_packed_mesh());
+        assert_eq!(tops, vec![(2, 9)], "one face for a level");
+        // and the sides of the wet blocks carry no wet level (the first vertex of each quad)
+        let Some(bevy::mesh::VertexAttributeValues::Uint32(f)) = mesh.attribute(ATTRIBUTE_BLOCK_FACE) else { panic!("face") };
+        let wet_sides = f.chunks(4).filter(|q| q[0] & 7 != 4 && (q[0] >> 3) & 3 != 0).count();
+        assert_eq!(wet_sides, 0, "a side face carries a wet level");
     }
 
     #[test]
@@ -1806,5 +1981,63 @@ mod mesh_equality_tests {
             assert!(new.opaque.faces() > 1000 && new.glass.faces() > 0 && new.water.faces() > 0 && new.flame.faces() > 0);
             same_meshes(&new, &old, merge);
         }
+    }
+
+    /// The cached tables draw what the wrapper draws: the yard (a flat, built level), and some of
+    /// the sea's chunks (with water; this region has no glass), merged and not.
+    #[test]
+    fn cached_tables_equal_the_wrapper_on_yard_and_sea() {
+        let base = crate::files::base();
+        let pal = Palette::load(&base.join("data/blocks.json")).expect("data/blocks.json");
+        let dir = base.join("assets/blocks/tiles");
+        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
+        let rects = build_atlas(&pal, &tiles).rects;
+        let tables = MeshTables::new(&pal, &rects);
+        // a mood that changes from place to place, so the mood and roof bits are in the check
+        let mood = |p: IVec3| (p.x.rem_euclid(16) as u8) | ((p.z.rem_euclid(2) as u8) << 3);
+
+        let yard = load_level(&std::fs::read_to_string(base.join("data/levels/yard.json")).unwrap(), &pal).unwrap();
+        let mut keys: Vec<(IVec3, u16)> = yard.iter().map(|(p, b)| (*p, *b)).collect();
+        keys.sort_by_key(|(p, _)| (p.y, p.z, p.x));
+        let get = |p: IVec3| yard.get(&p).copied().unwrap_or(0);
+        for merge in [true, false] {
+            let wrapper = mesh_cells(keys.clone(), get, mood, &pal, &rects, merge);
+            let cached = mesh_cells_with_tables(keys.clone(), get, mood, &tables, merge);
+            same_meshes(&cached, &wrapper, merge);
+        }
+
+        // the sea is 34 M blocks, too many for a test: a region of it, every ninth chunk of that
+        let region = vox_core::Bounds { lo: [-256, -64, -256], hi: [256, 192, 256] };
+        let sea = load_level_world(&std::fs::read_to_string(base.join("data/levels/sea.json")).unwrap(), &pal, Some(region)).unwrap();
+        let mut chunks = sea.keys();
+        chunks.sort_by_key(|k| (k.0[1], k.0[2], k.0[0]));
+        let chunks: Vec<_> = chunks.into_iter().filter(|k| sea.chunk(*k).is_some_and(|c| !c.is_empty())).step_by(9).collect();
+        let n = vox_core::CHUNK;
+        let mut water = 0;
+        for k in chunks {
+            let (o, c) = (k.origin(), sea.chunk(k).unwrap());
+            let mut cells = Vec::new();
+            for y in 0..n {
+                for z in 0..n {
+                    for x in 0..n {
+                        let p = [o[0] + x, o[1] + y, o[2] + z];
+                        match c.get(p) {
+                            0 => {}
+                            id => cells.push((IVec3::from(p), id)),
+                        }
+                    }
+                }
+            }
+            let get = |p: IVec3| sea.get(p.to_array());
+            for merge in [true, false] {
+                let wrapper = mesh_cells(cells.clone(), get, mood, &pal, &rects, merge);
+                let cached = mesh_cells_with_tables(cells.clone(), get, mood, &tables, merge);
+                same_meshes(&cached, &wrapper, merge);
+                if merge {
+                    water += cached.water.faces();
+                }
+            }
+        }
+        assert!(water > 0, "the sea region has water");
     }
 }

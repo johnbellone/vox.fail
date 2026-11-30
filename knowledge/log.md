@@ -1,4 +1,5 @@
 ## 2026-11-30
+* **Update** [2026-11-30T16:23:36Z]: Updated concept `decisions/block-state-fire-snow-collision.md`. — 0.2.1 adds the Wet state kind; wording of the snow decision corrected
 * **Creation** [2026-11-30T02:14:45Z]: Documented concept `decisions/steamworks-crate-optional-feature.md` (Decision: Optional steamworks crate for Steam sign-in (feature steam, off by default)). — Optional steamworks dependency for #36
 * **Relate** [2026-11-30T00:59:51Z]: Linked `decisions/issue-sweep-2026-11-29.md` to `decisions/authority-not-transferable.md` (Authority earning rules changed in the same sweep (net blocks, moving minutes)).
 * **Creation** [2026-11-30T00:52:33Z]: Documented concept `decisions/issue-sweep-2026-11-29.md` (Decision: Open-issue sweep of 2026-11-29 (editor money rules, authority, release tags, Steam ticket)). — Issue sweep decisions

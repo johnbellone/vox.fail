@@ -7,7 +7,6 @@
 //! levels and tiles from disk and times with `std::time::Instant`. Each level is meshed once;
 //! the Void's device-profile rows are subsets of that same run.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use bevy::math::IVec3;
@@ -79,7 +78,7 @@ fn copy_region(world: &World, lo: IVec3, size: i32, out: &mut Vec<u16>) {
 /// padded grid, remap it, gather the cells (its non-air blocks), `mesh_cells` with merge on, then
 /// the mesh builds (the packed one for solid blocks, the standard one for the rest, and only
 /// where there are faces). The Bevy mesh is built without an App: plain calls.
-fn mesh_chunk(world: &World, key: ChunkKey, pal: &Palette, rects: &HashMap<String, [f32; 4]>, grid: &mut Vec<u16>) -> Chunked {
+fn mesh_chunk(world: &World, key: ChunkKey, tables: &blocks::MeshTables, grid: &mut Vec<u16>) -> Chunked {
     let t = Instant::now();
     let o = IVec3::from(key.origin());
     let n = CHUNK;
@@ -120,7 +119,7 @@ fn mesh_chunk(world: &World, key: ChunkKey, pal: &Palette, rects: &HashMap<Strin
             world.get(p.to_array())
         }
     };
-    let blocks::Meshes { opaque, glass, water, flame } = blocks::mesh_cells(cells, get, |_| 0, pal, rects, true);
+    let blocks::Meshes { opaque, glass, water, flame } = blocks::mesh_cells_with_tables(cells, get, |_| 0, tables, true);
     let t2 = Instant::now();
     for (i, part) in [&opaque, &glass, &water, &flame].into_iter().enumerate() {
         rec.faces[i] = part.faces();
@@ -357,6 +356,8 @@ fn main() {
         .collect::<Result<Vec<_>, _>>()
         .expect("block tiles");
     let rects = blocks::build_atlas(&pal, &tiles).rects;
+    // the tables mesh_cells reads, built once for every level (the client builds them once too)
+    let tables = blocks::MeshTables::new(&pal, &rects);
 
     println!("mesh_profile: block {} m, chunk {} blocks, levels from data/levels", BLOCK_M, CHUNK);
     // MESH_PROFILE_LEVELS=sea,void runs only those levels; unset or empty runs all of them
@@ -400,7 +401,7 @@ fn main() {
         let load_s = load.as_secs_f64();
 
         let mut grid = Vec::new();
-        let recs: Vec<Chunked> = world.keys().into_iter().map(|k| mesh_chunk(&world, k, &pal, &rects, &mut grid)).collect();
+        let recs: Vec<Chunked> = world.keys().into_iter().map(|k| mesh_chunk(&world, k, &tables, &mut grid)).collect();
         rows.push(Row { level: name, scope: "all", load: Some(load_s), peak: peak_mb(), st: stats(recs.iter()) });
 
         if name == "void" {

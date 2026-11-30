@@ -189,7 +189,7 @@ pub fn remesh(
     if !w.ready || w.dirty.is_empty() {
         return;
     }
-    let Some(pal) = blocks.palette.as_ref() else { return };
+    let Some(tables) = blocks.tables.as_ref() else { return };
     // a plain borrow, so the queue and `dirty` can be used at once
     let w = &mut *w;
     let here = ChunkKey::of(w.body.pos.map(|v| v.floor() as i32));
@@ -215,7 +215,7 @@ pub fn remesh(
         if w.view.confirmed.chunk(k).is_none() && w.view.pending() == 0 {
             continue;
         }
-        if let Some(e) = spawn_chunk(w, k, pal, &blocks, &mut meshes, &mut commands, &mut grid) {
+        if let Some(e) = spawn_chunk(w, k, tables, &blocks, &mut meshes, &mut commands, &mut grid) {
             w.meshes.insert(k, e);
         }
     }
@@ -244,14 +244,26 @@ pub fn char_mood(value: u16) -> u8 {
     }
 }
 
+/// The wet level a block's `Wet` state shows (the mood's wet bits, `blocks::with_mood`): 0 for
+/// dry, then 1..=5, 6..=11 and 12.. (the state counts sixteenths of a block) as 1, 2 and 3.
+pub fn wet_level(value: u16) -> u8 {
+    match value {
+        0 => 0,
+        1..=5 => 1,
+        6..=11 => 2,
+        _ => 3,
+    }
+}
+
 /// Whether a state changing from `old` to `new` changes what the chunk's opaque mesh shows: the
-/// char level or the snow bit. Burning draws in the fire overlay (no remesh); PlantChar is
-/// drawn by the plant (no remesh).
+/// char level, the snow bit or the wet level. Burning draws in the fire overlay (no remesh);
+/// PlantChar is drawn by the plant (no remesh).
 pub fn state_marks(old: u16, new: u16, kind: vox_core::state::Kind) -> bool {
     use vox_core::state::Kind;
     match kind {
         Kind::Char => char_mood(old) != char_mood(new),
         Kind::Snow => (old > 0) != (new > 0),
+        Kind::Wet => wet_level(old) != wet_level(new),
         Kind::Burning | Kind::PlantChar => false,
     }
 }
@@ -259,7 +271,7 @@ pub fn state_marks(old: u16, new: u16, kind: vox_core::state::Kind) -> bool {
 pub(super) fn spawn_chunk(
     w: &WorldClient,
     k: ChunkKey,
-    pal: &crate::blocks::Palette,
+    tables: &crate::blocks::MeshTables,
     blocks: &crate::blocks::Blocks,
     meshes: &mut Assets<Mesh>,
     commands: &mut Commands,
@@ -304,7 +316,7 @@ pub(super) fn spawn_chunk(
             0 => None,
             b => Some((o + l, b)),
         });
-    // the mood: char and snow from the confirmed states (a chunk with none reads no state at all)
+    // the mood: char, snow and wet from the confirmed states (a chunk with none reads no state at all)
     let has_states = w.view.confirmed.states(k).is_some();
     // mesh_cells asks for each face of a cell in turn, so the last cell's answer is kept (two
     // state lookups a call otherwise)
@@ -319,11 +331,12 @@ pub(super) fn spawn_chunk(
         }
         let c = p.to_array();
         let snow = u8::from(w.view.state(c, vox_core::state::Kind::Snow) > 0) << 3;
-        let m = char_mood(w.view.state(c, vox_core::state::Kind::Char)) | snow;
+        let wet = wet_level(w.view.state(c, vox_core::state::Kind::Wet)) << 4;
+        let m = char_mood(w.view.state(c, vox_core::state::Kind::Char)) | snow | wet;
         last_mood.set((p, m));
         m
     };
-    let crate::blocks::Meshes { opaque, glass, water, flame } = crate::blocks::mesh_cells(cells, get, mood, pal, &blocks.rects, true);
+    let crate::blocks::Meshes { opaque, glass, water, flame } = crate::blocks::mesh_cells_with_tables(cells, get, mood, tables, true);
     let e = commands
         .spawn((
             ChunkMesh,
@@ -382,6 +395,20 @@ mod mood_tests {
         let levels: Vec<u8> = [0u16, 1, 85, 86, 170, 171, 255].iter().map(|&v| char_mood(v)).collect();
         assert_eq!(levels, vec![0, 1, 1, 2, 2, 3, 3]);
         assert_eq!(char_mood(u16::MAX), 3, "a value past 255 is the top level");
+    }
+
+    #[test]
+    fn wet_levels_are_thirds_of_sixteen() {
+        let levels: Vec<u8> = [0u16, 1, 5, 6, 11, 12, 16].iter().map(|&v| wet_level(v)).collect();
+        assert_eq!(levels, vec![0, 1, 1, 2, 2, 3, 3]);
+    }
+
+    #[test]
+    fn a_wet_level_change_remeshes_and_a_change_within_one_does_not() {
+        assert!(state_marks(0, 1, Kind::Wet), "a puddle starts");
+        assert!(!state_marks(1, 5, Kind::Wet), "same level: no remesh");
+        assert!(state_marks(5, 6, Kind::Wet), "level 2 starts");
+        assert!(state_marks(16, 0, Kind::Wet), "dried");
     }
 
     #[test]

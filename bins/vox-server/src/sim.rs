@@ -25,6 +25,11 @@ pub const MAX_BURN_TICKS: u16 = 1920;
 pub const MAX_BURNING: usize = 16_384;
 /// A whole block's depth of snow, in 1/16 of a block: the most any block holds (`snow_hold`).
 const SNOW_LAYER: u8 = 16;
+/// A cell whose `Wet` is at least this (a quarter of a block) cannot catch fire, from a spread or a
+/// lit match (docs/design/block-state.md §4).
+pub const WET_NO_CATCH: u16 = 4;
+/// A burning cell whose `Wet` reaches this (half a block) goes out, as if rain had put it out.
+pub const WET_OUT: u16 = 8;
 
 /// The six faces, then the four above-diagonals: the cells fire can reach from a burning cell.
 const REACH: [[i32; 3]; 10] = [
@@ -139,6 +144,8 @@ pub struct Rules {
     pub fire_block: u16,
     /// index = block id: how much snow the block's top holds, in 1/16 of a block (0: none)
     snow: Vec<u8>,
+    /// index = block id: how wet the block's top gets, in 1/16 of a block (`soak` times 16; 0: none)
+    soak: Vec<u8>,
 }
 
 impl Rules {
@@ -164,6 +171,7 @@ impl Rules {
         let mut skip_root = vec![false; palette.len() + 1];
         let mut fire_block = 0;
         let mut snow = vec![0u8; palette.len() + 1];
+        let mut soak = vec![0u8; palette.len() + 1];
         for (i, name) in palette.iter().enumerate() {
             let id = i + 1;
             let entry = by_name.get(name.as_str()).copied();
@@ -181,12 +189,13 @@ impl Rules {
             let flame = entry.and_then(|e| e.get("flame")).and_then(|f| f.as_bool()).unwrap_or(false);
             skip_root[id] = water[id] || flame;
             snow[id] = entry.and_then(|e| e.get("snow_hold")).and_then(parse_snow_hold).unwrap_or(0);
+            soak[id] = entry.and_then(|e| e.get("soak")).and_then(parse_soak).unwrap_or(0);
             if name == "fire" {
                 fire_block = id as u16;
                 burn[id] = None;
             }
         }
-        Rules { burn, water, skip_root, fire_block, snow }
+        Rules { burn, water, skip_root, fire_block, snow, soak }
     }
 
     /// How block `block` burns; `None` when it doesn't (air, stone, the hearth, anything unknown).
@@ -203,6 +212,12 @@ impl Rules {
     /// every block `data/blocks.json` gives no `snow_hold`).
     pub fn snow_hold(&self, block: u16) -> u8 {
         self.snow.get(usize::from(block)).copied().unwrap_or(0)
+    }
+
+    /// How wet rain can make block `block`'s top, in 1/16 of a block: its `soak` in
+    /// `data/blocks.json` times 16, rounded. 0 for none (air, and blocks with no `soak`).
+    pub fn soak_hold(&self, block: u16) -> u8 {
+        self.soak.get(usize::from(block)).copied().unwrap_or(0)
     }
 
     /// The blocks a plant's root scan passes over: liquid and flame, as the clients' `top_root`
@@ -232,6 +247,14 @@ fn parse_burn(b: &serde_json::Value) -> Option<Burn> {
 fn parse_snow_hold(v: &serde_json::Value) -> Option<u8> {
     let n = u8::try_from(v.as_u64()?).ok()?;
     (n <= SNOW_LAYER).then_some(n)
+}
+
+/// A `soak` from `data/blocks.json`: a fraction from 0 to 1, read as a float and turned into
+/// sixteenths here, so the rules only see integers. Anything else is no soak at all.
+fn parse_soak(v: &serde_json::Value) -> Option<u8> {
+    let s = v.as_f64()?;
+    // NaN fails the range check too
+    (0.0..=1.0).contains(&s).then(|| (s * f64::from(SNOW_LAYER)).round() as u8)
 }
 
 /// The burn of the blocks the world is built from, used when the palette file gives none.
@@ -310,7 +333,7 @@ fn ignition_value(tick: u64, burn: Burn, seed: u32, cell: Cell) -> u16 {
 /// The burn of the block at `cell` when fire can take it: a burnable block that is not burnt
 /// out. A block with `Char` above 0 (a log or plank fire has gone through) does not catch again.
 fn burnable(world: &World, rules: &Rules, cell: Cell) -> Option<Burn> {
-    if world.state(cell, Kind::Char) > 0 {
+    if world.state(cell, Kind::Char) > 0 || world.state(cell, Kind::Wet) >= WET_NO_CATCH {
         return None;
     }
     rules.burn(world.get(cell))
@@ -518,8 +541,10 @@ impl Fire {
                 let key = ChunkKey::of(cell);
                 let e = *env_cache.entry(key).or_insert_with(|| env(key));
 
-                // the column scan happens only when it rains: dry weather never asks `exposed`
-                if e.rain_tenths >= 5 && exposed(cell) && roll(seed, tick, cell, 2) < 80 {
+                // wet enough goes out without a roll; otherwise the column scan happens only when it
+                // rains, so dry weather never asks `exposed`
+                let soaked = world.state(cell, Kind::Wet) >= WET_OUT;
+                if soaked || (e.rain_tenths >= 5 && exposed(cell) && roll(seed, tick, cell, 2) < 80) {
                     rained.push(cell);
                     rain_changes.push(Change::Clear { cell });
                     rain_changes.push(Change::Char { cell, value: 128 });
@@ -531,8 +556,9 @@ impl Fire {
                 let key = ChunkKey::of(anchor);
                 let e = *env_cache.entry(key).or_insert_with(|| env(key));
 
-                // rain reaches the root, the cell above the anchor
-                if e.rain_tenths >= 5 && exposed(offset(anchor, [0, 1, 0])) && roll(seed, tick, anchor, 2) < 80 {
+                // rain reaches the root, the cell above the anchor; a soaked anchor goes out as well
+                let soaked = world.state(anchor, Kind::Wet) >= WET_OUT;
+                if soaked || (e.rain_tenths >= 5 && exposed(offset(anchor, [0, 1, 0])) && roll(seed, tick, anchor, 2) < 80) {
                     rained_plants.push(anchor);
                     rain_changes.push(Change::Clear { cell: anchor });
                     rain_changes.push(Change::PlantChar { cell: anchor, value: 128 });
@@ -632,6 +658,7 @@ impl Fire {
                         || kindled.plants.contains_key(&anchor)
                         || dice.world.state(anchor, Kind::Burning) != 0
                         || dice.world.state(anchor, Kind::PlantChar) != 0
+                        || dice.world.state(anchor, Kind::Wet) >= WET_NO_CATCH
                     {
                         continue;
                     }
@@ -656,6 +683,7 @@ impl Fire {
             || world.get(anchor) == 0
             || world.state(anchor, Kind::PlantChar) != 0
             || world.state(anchor, Kind::Burning) != 0
+            || world.state(anchor, Kind::Wet) >= WET_NO_CATCH
         {
             return None;
         }
@@ -1032,6 +1060,83 @@ mod tests {
             assert!(changes.is_empty(), "tick {tick}: {changes:?}");
         }
         assert!(fire.contains(cell));
+    }
+
+    #[test]
+    fn a_wet_block_cannot_be_lit_and_a_quarter_wet_is_enough() {
+        let rules = rules();
+        let cell = [0, 10, 0];
+        let mut world = new_world();
+        world.set(cell, id("planks"));
+        world.set_state(cell, Kind::Wet, WET_NO_CATCH - 1).unwrap();
+        assert!(Fire::new().ignite(cell, None, &world, &rules, 0, SEED).is_some(), "a block under a quarter wet did not light");
+        world.set_state(cell, Kind::Wet, WET_NO_CATCH).unwrap();
+        assert!(Fire::new().ignite(cell, None, &world, &rules, 0, SEED).is_none(), "a quarter wet block lit");
+    }
+
+    #[test]
+    fn a_wet_plank_does_not_catch_from_its_burning_neighbour() {
+        for seed in 1..=5 {
+            let (mut world, rules) = line(10);
+            world.set_state([6, 10, 0], Kind::Wet, WET_NO_CATCH).unwrap();
+            let mut fire = Fire::new();
+            let lit = fire.ignite([5, 10, 0], None, &world, &rules, 0, seed).unwrap();
+            apply(&mut world, &[lit]);
+            let mut burnt = [false; 10];
+            burnt[5] = true;
+            for tick in 1..=300 {
+                for ch in tick_once(&mut world, &mut fire, &rules, tick, seed, Env::dry(), &|_: Cell| true, &allow) {
+                    if let Change::Burning { cell, .. } = ch
+                        && cell[1] == 10
+                        && cell[2] == 0
+                    {
+                        burnt[cell[0] as usize] = true;
+                    }
+                }
+            }
+            assert!(!burnt[6], "seed {seed}: a wet plank caught from its neighbour");
+            assert!(burnt[4], "seed {seed}: the control plank did not catch");
+        }
+    }
+
+    #[test]
+    fn a_burning_block_that_gets_soaked_goes_out_and_a_damp_one_does_not() {
+        let rules = rules();
+        let cell = [0, 10, 0];
+        let mut world = new_world();
+        world.set(cell, id("planks"));
+        let mut fire = Fire::new();
+        let lit = fire.ignite(cell, None, &world, &rules, 0, SEED).unwrap();
+        apply(&mut world, &[lit]);
+        world.set_state(cell, Kind::Wet, WET_OUT - 1).unwrap();
+        let changes = tick_once(&mut world, &mut fire, &rules, 1, SEED, Env::dry(), &|_: Cell| true, &allow);
+        assert!(!changes.contains(&Change::Char { cell, value: 128 }), "a damp fire went out");
+        assert!(fire.contains(cell));
+        world.set_state(cell, Kind::Wet, WET_OUT).unwrap();
+        let changes = tick_once(&mut world, &mut fire, &rules, 2, SEED, Env::dry(), &|_: Cell| true, &allow);
+        assert!(changes.contains(&Change::Char { cell, value: 128 }), "a soaked fire did not go out: {changes:?}");
+        assert!(fire.is_empty());
+        assert_eq!(world.state(cell, Kind::Burning), 0);
+        assert_eq!(world.state(cell, Kind::Char), 128);
+    }
+
+    #[test]
+    fn a_wet_plant_anchor_does_not_light_and_a_soaked_burning_one_goes_out() {
+        let rules = rules();
+        let anchor = [0, 10, 0];
+        let mut world = new_world();
+        world.set(anchor, id("dirt"));
+        let burn = plant_burn(Species::Oak).unwrap();
+        world.set_state(anchor, Kind::Wet, WET_NO_CATCH).unwrap();
+        assert!(Fire::new().ignite_plant(anchor, None, &world, burn, 0, SEED).is_none(), "a wet anchor lit");
+        world.set_state(anchor, Kind::Wet, 0).unwrap();
+        let mut fire = Fire::new();
+        let lit = fire.ignite_plant(anchor, None, &world, burn, 0, SEED).unwrap();
+        apply(&mut world, &[lit]);
+        world.set_state(anchor, Kind::Wet, WET_OUT).unwrap();
+        let changes = tick_once(&mut world, &mut fire, &rules, 1, SEED, Env::dry(), &|_: Cell| true, &allow);
+        assert!(changes.contains(&Change::PlantChar { cell: anchor, value: 128 }), "{changes:?}");
+        assert!(fire.is_empty());
     }
 
     #[test]

@@ -84,14 +84,14 @@ fn burns_in(applied: &[(vox_core::world::Cell, vox_core::state::Kind, u16, u16)]
 }
 
 /// What a chunk's arriving states mean: its burning cells (the fire lights) and whether its mesh
-/// must show them (any char or snow).
+/// must show them (any char, snow or wet).
 fn arrival_marks(s: &vox_core::state::ChunkStates, key: ChunkKey) -> (Vec<vox_core::world::Cell>, bool) {
     let mut fire = Vec::new();
     let mut remesh = false;
     for (idx, kind, value) in s.iter() {
         match kind {
             vox_core::state::Kind::Burning if value > 0 => fire.push(crate::fire_draw::cell_of(key, idx)),
-            vox_core::state::Kind::Char | vox_core::state::Kind::Snow if value > 0 => remesh = true,
+            vox_core::state::Kind::Char | vox_core::state::Kind::Snow | vox_core::state::Kind::Wet if value > 0 => remesh = true,
             _ => {}
         }
     }
@@ -537,6 +537,9 @@ mod tests {
         let mut snow = ChunkStates::new();
         snow.set(7, Kind::Snow, 3).unwrap();
         assert_eq!(arrival_marks(&snow, key), (Vec::new(), true));
+        let mut wet = ChunkStates::new();
+        wet.set(7, Kind::Wet, 2).unwrap();
+        assert_eq!(arrival_marks(&wet, key), (Vec::new(), true), "a wet top is drawn by the mesh");
         // a burnt plant is drawn by the plant: neither a fire nor a remesh
         let mut plant = ChunkStates::new();
         plant.set(7, Kind::PlantChar, 200).unwrap();

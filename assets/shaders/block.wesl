@@ -18,6 +18,9 @@
 // hollows. They fade out where a wall or block is near (the corner shading says so) and in the
 // distance, where they would only shimmer.
 //
+// A block whose Wet state is set (vox-core::state::Kind::Wet) is wet on its top at its own level
+// (1 to 3, from the mesh's mood bits): darker, shinier, but not under snow or on char.
+//
 // When it rains the tops of blocks get wet (darker, shinier), and water stands in the dips:
 // below a waterline set by how full the weather says the ground is, less what the block
 // drinks, the surface is a flat mirror with rain rings on it, or ice when it's freezing.
@@ -219,7 +222,7 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     let flags = pbr_input.material.flags;
     let uv = in.uv;
     if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
-        // the shading is in red only: green is the char level and blue and alpha the snow flags
+        // the shading is in red only: green is the char and wet levels, blue and alpha the snow flags
         pbr_input.material.base_color = m.base_color * vec4(in.color.rrr, 1.0)
             * textureSampleGrad(pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, uv, ddx, ddy);
     }
@@ -308,8 +311,11 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     }
     }
     @if(VERTEX_UVS_B) {
-    // a burnt block is soot (its char level, 0 to 1, in green) and gives no glow
-    let char_level = in.color.g;
+    // a burnt block is soot (its char level, 0 to 1) and gives no glow. Green holds the char
+    // level (0-3) and the wet level (0-3) as char + 4 * wet, out of 15 (see block_vertex.wesl)
+    let char_wet = u32(floor(in.color.g * 15.0 + 0.5));
+    let char_level = f32(char_wet & 3u) / 3.0;
+    let wet_level = f32(char_wet >> 2u) / 3.0;
     let soot = vec3(0.05, 0.045, 0.04);
     let burnt = pbr_input.material.base_color;
     pbr_input.material.base_color = vec4(mix(burnt.rgb * mix(1.0, 0.18, char_level), soot, char_level * 0.2), burnt.a);
@@ -330,6 +336,20 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     if cover > 0.0 {
         let white = pbr_input.material.base_color;
         pbr_input.material.base_color = vec4(mix(white.rgb, vec3(0.93, 0.95, 0.98), cover), white.a);
+    }
+    // a wet top (the wet level, 0 to 1 at 3): darker and richer, as wet ground is. The colour is
+    // up to 65% darker, then pushed away from its grey (up to a quarter more saturated). Roughness
+    // moves only a little (toward 0.55) and reflectance stays put: a glossier top lifts the patch
+    // through the sky's reflection, which is what made it look barely darker than the dry grass.
+    // Only the tops, and not under snow or on char: those have their own look
+    if up > 0.5 && wet_level > 0.0 {
+        let wet = wet_level * (1.0 - cover) * (1.0 - char_level);
+        let bc = pbr_input.material.base_color;
+        let dark = bc.rgb * (1.0 - 0.65 * wet);
+        let lum = dot(dark, vec3(0.2126, 0.7152, 0.0722));
+        let rich = max(mix(vec3(lum), dark, 1.0 + 0.25 * wet), vec3(0.0));
+        pbr_input.material.base_color = vec4(rich, bc.a);
+        pbr_input.material.perceptual_roughness = mix(pbr_input.material.perceptual_roughness, 0.55, wet);
     }
     }
     pbr_input.material.base_color = alpha_discard(pbr_input.material.flags, pbr_input.material.alpha_cutoff, pbr_input.material.base_color);

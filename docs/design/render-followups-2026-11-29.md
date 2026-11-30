@@ -62,3 +62,34 @@ goal of "several times faster" was not reached; a binary-greedy rewrite stays a 
 - Water at coarse ring levels was **kept** after review (a sea needs a surface to the horizon).
 - Filed: `vox-cti.43` (ask the server for no deeper than `far_depth`), `vox-cti.44` (a GPU-less
   regression test for the uniform binding size), and the water-merge / packed-water-vertex work.
+
+## vox-cti.46: cached tables
+
+Bead `vox-cti.46`. `mesh_cells` read each palette's flags and tiles on every call, and zero-filled a
+24 KB patch grid for each (face, slice) it merged. Now:
+
+- `MeshTables` (flags, tiles, block size) is built once per palette and atlas: the app's `Blocks`
+  holds one (`tables`), `spawn_chunk` and the far rings (per level, as their scaled palettes were
+  already kept) use it through `mesh_cells_with_tables`. `mesh_cells` stays as a wrapper that builds
+  one per call.
+- Patch grids come from a per-thread pool of up to 64 empty grids. A mesh clears only the cells it
+  set (`Patches`'s `Drop`), so no grid is zero-filled again once it is pooled.
+- Output is unchanged: `patch_mesher_equals_the_reference` and the merge tests pass as before, and
+  `cached_tables_equal_the_wrapper_on_yard_and_sea` checks the cached path against the wrapper on the
+  yard and on part of the sea, merged and not.
+
+**The gain is not measurable here.** `mesh_profile` (`MESH_PROFILE_LEVELS=sea,islands,void`, release,
+mean of the per-chunk times; the machine is shared, so each row is the median of its runs):
+
+| level | before: mesh_cells ms/chunk | after: mesh_cells ms/chunk | before: total ms/chunk | after: total ms/chunk |
+| --- | --- | --- | --- | --- |
+| sea (2,179 chunks) | 0.649 (3 runs: 0.647 to 0.659) | 0.656 (5 runs: 0.629 to 0.703) | 0.813 | 0.820 |
+| islands (716) | 0.380 (0.370 to 0.380) | 0.368 (0.358 to 0.375) | 0.556 | 0.535 |
+| void (124) | 0.126 (0.124 to 0.126) | 0.130 (0.127 to 0.136; one run 0.197) | 0.261 | 0.267 |
+
+The sea's mesh_cells total is 1,410 to 1,435 ms before and 1,371 to 1,531 ms after. Seven
+earlier runs, taken while the load average was 13 to 16 (1.4 to 3.2 s on the sea), are left out. So the
+change is within the run-to-run noise on every level. The per-call table build was small, and the
+24 KB fills were not what the mesher waits on. The meshing cost is in the per-face work (corner
+shading and the unmerged water faces), as the section above already found. A pool of 64 grids also
+may not cover a dense chunk's slices, so it reuses only part of them.
