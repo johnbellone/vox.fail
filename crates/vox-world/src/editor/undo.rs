@@ -267,6 +267,19 @@ impl History {
         *self = History::default();
     }
 
+    /// A reconnect to the same world. The server keeps a signed-in account's finished builds when
+    /// it leaves and restores them under their numbers when it rejoins, so the build steps still
+    /// undo (`Unbuild` names the number). Entity steps are dropped: their seqs are from the old
+    /// link, which the new one cannot vouch for. Edits sent on the old link are forgotten, as an
+    /// answer for them never comes. An undo or redo on its way goes back first (see
+    /// [`History::link_lost`]), so a build undo lost with the link is still a step.
+    pub fn keep_builds(&mut self) {
+        self.link_lost();
+        self.undo.retain(|s| s.build.is_some());
+        self.redo.clear();
+        self.sent.clear();
+    }
+
     /// The link dropped while an undo or redo was on its way: its answer will not come, so the
     /// step goes back on its stack and the undo or redo can be tried again. If the server did
     /// apply it after all, the step's seq is stale and its next try is refused as Changed.
@@ -727,5 +740,72 @@ mod tests {
         h.sent_build(3, EntityId(4));
         h.done(3, EntityId(4), 7);
         assert!(h.take(4, false).is_none());
+    }
+
+    #[test]
+    fn editor_undo_a_build_is_kept_across_a_rejoin() {
+        // the server keeps the account's build when it leaves and restores it under the same
+        // number on rejoin, so the Unbuild after the rejoin names the old build number
+        let mut h = History::default();
+        h.sent_build(2, EntityId(8));
+        h.done(2, EntityId(8), 40);
+        h.keep_builds();
+        assert_eq!(h.take_build(3), Some(2));
+        h.done(3, EntityId(0), 90);
+        assert!(h.undo.is_empty() && h.redo.is_empty());
+    }
+
+    #[test]
+    fn editor_undo_a_rejoin_drops_the_entity_steps_and_keeps_the_builds() {
+        // entity steps carry seqs from the old connection, which the new one cannot trust
+        let mut h = History::default();
+        h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
+        h.done(1, EntityId(4), 5);
+        h.sent_build(2, EntityId(8));
+        h.done(2, EntityId(8), 40);
+        h.sent_own(3, Some(at(2.0)), Some(at(3.0)));
+        h.done(3, EntityId(4), 6);
+        assert!(h.take(4, true).is_some());
+        h.done(4, EntityId(4), 7);
+        assert_eq!(h.redo.len(), 1);
+        h.keep_builds();
+        assert_eq!(h.undo.len(), 1, "only the build step is left");
+        assert!(h.redo.is_empty());
+        assert!(h.take(5, true).is_none(), "no entity step is taken after a rejoin");
+        assert_eq!(h.take_build(5), Some(2));
+    }
+
+    #[test]
+    fn editor_undo_a_rejoin_forgets_the_edits_sent_on_the_old_link() {
+        // an answer for an edit sent before the rejoin never comes; if one did, it is nothing
+        let mut h = History::default();
+        h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
+        h.keep_builds();
+        h.done(1, EntityId(4), 9);
+        assert!(h.undo.is_empty() && h.redo.is_empty());
+    }
+
+    #[test]
+    fn editor_undo_a_rejoin_during_a_build_undo_puts_it_back() {
+        // the Unbuild was sent on the old link and its answer is lost: the build is still kept
+        // on the server (a refused or applied answer would have settled it), so it is undoable again
+        let mut h = History::default();
+        h.sent_build(2, EntityId(8));
+        h.done(2, EntityId(8), 40);
+        assert_eq!(h.take_build(3), Some(2));
+        h.keep_builds();
+        assert!(!h.in_flight());
+        assert_eq!(h.take_build(4), Some(2));
+    }
+
+    #[test]
+    fn editor_undo_link_lost_puts_a_build_back() {
+        let mut h = History::default();
+        h.sent_build(2, EntityId(8));
+        h.done(2, EntityId(8), 40);
+        assert_eq!(h.take_build(3), Some(2));
+        h.link_lost();
+        assert!(!h.in_flight());
+        assert_eq!(h.take_build(4), Some(2));
     }
 }

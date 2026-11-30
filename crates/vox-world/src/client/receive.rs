@@ -196,9 +196,10 @@ pub fn receive(
                     ToClient::Welcome { you, world, palette, block_size, bounds, spawn, settings, name } => {
                         w.name = name;
                         // the editor (edit mode only) hears the world it is in, and its palette
-                        // and what it told the page of the last world no longer holds
+                        // and what it told the page of the last world no longer holds. A rejoin of
+                        // the same world keeps the author's build undo (the server restores it)
                         if let Some(st) = editing.as_mut() {
-                            st.reset();
+                            st.reset(&world);
                         }
                         if let Some(out) = editor.as_mut() {
                             out.0.push(crate::editor::bridge::Event::Ready { world: world.clone(), palette: palette.clone() });
