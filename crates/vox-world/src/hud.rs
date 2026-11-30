@@ -30,6 +30,21 @@ pub const FRAME: Color = Color::srgba(0.05, 0.06, 0.09, 0.62);
 pub const PICKED: Color = Color::srgb(0.98, 0.98, 1.0);
 pub const EDGE: Color = Color::srgba(1.0, 1.0, 1.0, 0.18);
 
+/// Whether this screen is a handheld's: Steam sets `SteamDeck=1` on the Steam Deck, and a window
+/// of 1280x800 or less is treated the same, so the small screen gets the same HUD either way.
+/// `SteamOS=1` alone is not enough (other machines run SteamOS too), so it is not used here.
+pub fn deck_like(env_steam_deck: Option<&str>, env_steam_os: Option<&str>, size: (u32, u32)) -> bool {
+    let _ = env_steam_os;
+    env_steam_deck == Some("1") || (size.0 <= 1280 && size.1 <= 800)
+}
+
+/// The UI scale ([`bevy::ui::UiScale`]) for a window: the HUD and menus are drawn in fixed pixel
+/// sizes, which read small on a 1280x800 handheld, so they grow by a quarter there. Windows of
+/// 900 pixels high or more keep 1.0.
+pub fn ui_scale_for(deck: bool, logical_height: f32) -> f32 {
+    if deck && logical_height < 900.0 { 1.25 } else { 1.0 }
+}
+
 #[derive(Component)]
 struct HudRoot;
 #[derive(Component)]
@@ -397,6 +412,27 @@ mod tests {
     fn speaker_text_is_one_line_per_name_or_nothing() {
         assert_eq!(speaker_text(&[]), "");
         assert_eq!(speaker_text(&["Ann".into(), "Bo".into()]), "> Ann\n> Bo");
+    }
+
+    #[test]
+    fn a_deck_or_a_small_window_is_deck_like() {
+        assert!(deck_like(Some("1"), None, (1920, 1080)), "the Deck's own flag");
+        assert!(deck_like(None, None, (1280, 800)), "1280x800 is the Deck's screen");
+        assert!(deck_like(None, None, (960, 540)), "a small window");
+        assert!(!deck_like(None, None, (1920, 1080)), "a desktop");
+        assert!(!deck_like(None, None, (1281, 800)), "one pixel wider is not");
+        assert!(!deck_like(None, Some("1"), (1920, 1080)), "SteamOS alone is not a Deck");
+        assert!(!deck_like(Some("0"), None, (1920, 1080)), "the flag must say 1");
+    }
+
+    #[test]
+    fn the_ui_grows_only_on_a_small_deck_screen() {
+        assert_eq!(ui_scale_for(true, 800.0), 1.25);
+        assert_eq!(ui_scale_for(true, 899.0), 1.25);
+        assert_eq!(ui_scale_for(true, 900.0), 1.0, "900 high is not small");
+        assert_eq!(ui_scale_for(true, 1080.0), 1.0);
+        assert_eq!(ui_scale_for(false, 540.0), 1.0, "not deck-like: unchanged");
+        assert_eq!(ui_scale_for(false, 1080.0), 1.0);
     }
 
     #[test]

@@ -91,6 +91,17 @@ impl Default for Bindings {
     }
 }
 
+/// Actions with no gamepad button in the defaults, and why. Anything else must have a button (the
+/// test below checks this), so a new action is either reachable on a controller or listed here on
+/// purpose.
+pub const KEYBOARD_ONLY: &[(Action, &str)] = &[
+    (Action::HotbarNext, "no free button: every standard one is taken; the block wheel (LB) takes any block or prop"),
+    (Action::HotbarPrev, "no free button: every standard one is taken; the block wheel (LB) takes any block or prop"),
+];
+
+/// Actions the left stick drives (walking), so they have no button in the table above.
+pub const STICK_ACTIONS: &[Action] = &[Action::Forward, Action::Backward, Action::Left, Action::Right];
+
 impl Bindings {
     pub fn kbm(&self, a: Action) -> &[Input] {
         self.kbm.get(&a).map_or(&[], |v| v.as_slice())
@@ -412,16 +423,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_game_action_works_on_both_devices() {
+    fn every_action_is_on_a_controller_or_listed_as_keyboard_only() {
+        let b = Bindings::default();
+        for (a, reason) in KEYBOARD_ONLY {
+            assert!(!reason.trim().is_empty(), "{a:?} needs a reason");
+        }
+        for a in Action::ALL {
+            let stick = STICK_ACTIONS.contains(&a);
+            let pad = !b.pad(a).is_empty();
+            let listed = KEYBOARD_ONLY.iter().any(|(k, _)| *k == a);
+            assert!(stick || pad || listed, "{a:?} has no gamepad button and is not in KEYBOARD_ONLY");
+            assert!(!(listed && (stick || pad)), "{a:?} is in KEYBOARD_ONLY but has a gamepad button");
+        }
+    }
+
+    #[test]
+    fn every_action_has_a_key_or_is_a_wheel_step() {
         let b = Bindings::default();
         for a in Action::ALL {
-            let moving = matches!(a, Action::Forward | Action::Backward | Action::Left | Action::Right);
+            // next and previous block are on the wheel and the number keys, not a key of their own
             let wheel = matches!(a, Action::HotbarNext | Action::HotbarPrev);
-            // next and previous block have no pad button: the bumpers hold the block and emote
-            // wheels, which reach every block at once
-            assert!(moving || wheel || !b.pad(a).is_empty(), "{a:?} has no gamepad button");
             assert!(wheel || !b.kbm(a).is_empty(), "{a:?} has no key");
         }
+    }
+
+    #[test]
+    fn all_lists_every_action_once() {
+        // Action's variants have no explicit numbers, so `as usize` is their place in the enum.
+        // LockOn is the last variant: when adding one after it, move this bound.
+        let mut places: Vec<usize> = Action::ALL.iter().map(|a| *a as usize).collect();
+        places.sort_unstable();
+        assert_eq!(places, (0..=Action::LockOn as usize).collect::<Vec<_>>());
     }
 
     #[test]

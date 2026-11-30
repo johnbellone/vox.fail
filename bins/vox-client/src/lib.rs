@@ -82,6 +82,26 @@ impl Start {
     }
 }
 
+/// Steam's markers in the environment (`SteamDeck=1` on the Deck), read once at start.
+#[derive(Resource, Default)]
+struct SteamEnv {
+    deck: Option<String>,
+    os: Option<String>,
+}
+
+/// Deck-sized screens get a larger HUD and menus ([`vox_world::hud::ui_scale_for`]). This follows
+/// the window, so a resize (or a screenshot at another size) changes it. Only written on change,
+/// so the UI is not marked changed every frame.
+fn fit_ui_scale(steam: Res<SteamEnv>, mut scale: ResMut<bevy::ui::UiScale>, windows: Query<&Window, With<bevy::window::PrimaryWindow>>) {
+    let Ok(window) = windows.single() else { return };
+    let size = (window.width().round() as u32, window.height().round() as u32);
+    let deck = vox_world::hud::deck_like(steam.deck.as_deref(), steam.os.as_deref(), size);
+    let want = vox_world::hud::ui_scale_for(deck, window.height());
+    if scale.0 != want {
+        scale.0 = want;
+    }
+}
+
 /// Your character, and its clips.
 #[derive(Resource, Default)]
 struct Me {
@@ -119,6 +139,10 @@ pub fn app(start: Start, assets: String) -> App {
     let frame_log = measure::Config::from_env();
     #[cfg(target_arch = "wasm32")]
     let frame_log: Option<()> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let steam_env = SteamEnv { deck: std::env::var("SteamDeck").ok(), os: std::env::var("SteamOS").ok() };
+    #[cfg(target_arch = "wasm32")]
+    let steam_env = SteamEnv::default();
     let present_mode = if frame_log.is_some() { bevy::window::PresentMode::AutoNoVsync } else { bevy::window::PresentMode::AutoVsync };
     let mut app = App::new();
     app.add_plugins(
@@ -148,6 +172,7 @@ pub fn app(start: Start, assets: String) -> App {
     ))
     .add_plugins((vox_world::far_march::FarMarchPlugin, FrameTimeDiagnosticsPlugin::default(), vox_world::input::InputPlugin, vox_world::voice::plugin::VoicePlugin, vox_world::hud::HudPlugin, vox_world::wheel::WheelPlugin, vox_world::menu::MenuPlugin, vox_world::props::PropPlugin, vox_world::fluid::FluidPlugin, vox_world::biomes::BiomePlugin, vox_world::plants::PlantsPlugin, vox_world::fire_draw::FirePlugin, vox_world::icicles::IciclesPlugin, vox_world::ambience::AmbiencePlugin))
     .insert_resource(ClearColor(Color::srgb(0.93, 0.94, 0.96)))
+    .insert_resource(steam_env)
     .insert_resource({
         let profile = start.detail.as_deref().and_then(vox_world::detail::Profile::parse).unwrap_or_else(vox_world::detail::Profile::native);
         let (detail, problems) = profile.detail().with_overrides(&start.far);
@@ -180,7 +205,7 @@ pub fn app(start: Start, assets: String) -> App {
     .add_systems(Update, (world::camera, world::weather).after(world::controls))
     .add_systems(Update, (outdoors::update, outdoors::weather_look, outdoors::relief_to_blocks).chain().after(world::camera))
     .add_systems(Update, portals::update.after(world::camera).after(world::receive))
-    .add_systems(Update, (dress, pose::load_remotes, report, update_fps.run_if(playing)))
+    .add_systems(Update, (dress, pose::load_remotes, report, update_fps.run_if(playing), fit_ui_scale))
     .add_systems(
         PostUpdate,
         (world::send_pose, world::apply_others).chain().before(bevy::transform::TransformSystems::Propagate),
