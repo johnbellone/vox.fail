@@ -47,8 +47,54 @@ import {
   type Spot,
 } from "./state";
 import { ToolRail } from "./ToolRail";
+import { shortcutFor, targetOf } from "./shortcuts";
 
 const CANVAS = "editor-game";
+
+interface ShortcutActions {
+  // each returns true when it did something; the key's default is prevented only then
+  undo: () => boolean;
+  redo: () => boolean;
+  remove: () => boolean;
+  deselect: () => boolean;
+  /** the link to the world is up: undo and redo wait for it */
+  linkUp: boolean;
+}
+
+/** The page's keys (see shortcuts.ts), on the window, so they work wherever the focus is except in
+ *  a field or under an open dialog. A shortcut that does something has its default prevented; the
+ *  event is not stopped, so it still reaches the canvas, and the game's own Back on Escape and
+ *  Backspace also runs. That is accepted: stopping it here would also hide the key from anything
+ *  listening below the window. The actions are read fresh on each key, so the listener is set up
+ *  once. */
+function useEditorShortcuts(actions: ShortcutActions) {
+  const latest = useRef(actions);
+  useEffect(() => {
+    latest.current = actions;
+  });
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const s = shortcutFor({
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        repeat: e.repeat,
+        target: targetOf(e.target),
+        // a Mantine modal (the Remove and Build confirms) marks itself aria-modal while open
+        modalOpen: document.querySelector('[aria-modal="true"]') !== null,
+      });
+      if (s === null) return;
+      const a = latest.current;
+      if ((s === "undo" || s === "redo") && !a.linkUp) return;
+      if (a[s]()) e.preventDefault();
+    };
+    // capture, so the listener sees an open dialog before the dialog's own Escape closes it
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
+}
 
 export function EditorPage() {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -249,6 +295,36 @@ export function EditorPage() {
       setNotice(messageOf(err));
     }
   };
+
+  // the Delete key opens the same confirm as the selected entity's Remove button (none shows when
+  // nothing is selected, or the button is disabled, so the key then does nothing and is not prevented)
+  const askRemove = (): boolean => {
+    const trigger = document.querySelector<HTMLButtonElement>('[data-shortcut="remove"]');
+    if (!trigger || trigger.disabled) return false;
+    trigger.click();
+    return true;
+  };
+  // Escape clears the selection, as the page's own buttons do (see openPanel); with nothing
+  // selected there is nothing to tell the game
+  const deselect = (): boolean => {
+    if (selected === null) return false;
+    setSelected(null);
+    send({ type: "select", entity: null });
+    return true;
+  };
+  useEditorShortcuts({
+    undo: () => {
+      send({ type: "undo" });
+      return true;
+    },
+    redo: () => {
+      send({ type: "redo" });
+      return true;
+    },
+    remove: askRemove,
+    deselect,
+    linkUp: presence.up !== false,
+  });
 
   // sends one portal edit; a failure (no editor running) is recorded as its refusal
   const sendEdit = (ref: number, c: Command) => {

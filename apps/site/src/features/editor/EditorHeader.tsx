@@ -44,10 +44,12 @@ export function EditorHeader({ world, mode, onMode, canAdvanced, players, up, on
         )}
       </Group>
       <Group gap="xs">
-        <Button size="xs" variant="default" onClick={onUndo}>
+        {/* with the link down the world cannot take the command, so both wait for it. The client does
+            not report undo depth yet, so they stay enabled when there is nothing to undo. */}
+        <Button size="xs" variant="default" onClick={onUndo} disabled={up === false}>
           Undo
         </Button>
-        <Button size="xs" variant="default" onClick={onRedo}>
+        <Button size="xs" variant="default" onClick={onRedo} disabled={up === false}>
           Redo
         </Button>
         {up === false ? (

@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import type { Change, Component, Prop } from "../../game/editor";
 import type { Dest, Event, Portal } from "../../game/editor";
 import { isCommand, readEvent } from "../../game/editor";
-import { followState, nobody, playerNames, presenceOf, sameValue, shownName } from "./state";
+import { confirmTextFor, followState, nobody, playerNames, presenceOf, sameValue, shownName } from "./state";
 import type { Node } from "../../game/editor";
 import { biomeFormOf, biomeName, biomePaintOf, newBiomeFormOf, newNodeFormOf, nodeFormOf, nodeOf, recipeProblem } from "./state";
 import type { Item } from "../../api/types";
@@ -886,5 +886,20 @@ describe("sameValue", () => {
     expect(sameValue(sent, back, true)).toBe(true);
     expect(sameValue(sent, back)).toBe(false);
     expect(sameValue(sent, { at: [1.2, 2, 3] }, true)).toBe(false);
+  });
+});
+
+describe("confirmTextFor", () => {
+  test("a paid (keyed) portal says that removing it refunds nothing", () => {
+    expect(confirmTextFor("remove", true)).toBe("Removing a paid portal refunds nothing.");
+  });
+
+  test("an unpaid entity gets the plain question", () => {
+    expect(confirmTextFor("remove", false)).toBe("Remove this from the world?");
+  });
+
+  test("Build asks, whether or not the node is keyed", () => {
+    expect(confirmTextFor("build", false)).toBe("Build this node into blocks? You can undo the build, but not redo it.");
+    expect(confirmTextFor("build", true)).toBe("Build this node into blocks? You can undo the build, but not redo it.");
   });
 });

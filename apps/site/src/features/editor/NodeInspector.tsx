@@ -9,6 +9,7 @@ import { Alert, Button, Group, Select, Stack, Text, Textarea, TextInput } from "
 import { useState } from "react";
 import { messageOf } from "../../api/client";
 import { type Node, sendCommand } from "../../game/editor";
+import { ConfirmButton } from "./ConfirmButton";
 import { TripleFields } from "./SpawnObjective";
 import { EditNotice, MovedNotice, type Submit, useEditFollow, useFollowEntity } from "./follow";
 import { type Edits, type NodeForm, nodeFormOf, nodeOf, removeEntity, setEntity } from "./state";
@@ -154,12 +155,22 @@ export function NodeInspector({ entity, seq, node, blocks, tooBig, edits, submit
         <Button size="sm" onClick={apply} disabled={busy}>
           {busy ? "Sending…" : "Apply"}
         </Button>
-        <Button size="sm" variant="default" onClick={build} disabled={busy}>
-          {buildLabel(tooBig, blocks)}
-        </Button>
-        <Button size="sm" variant="default" color="ember" onClick={remove} disabled={busy}>
-          Remove
-        </Button>
+        <ConfirmButton
+          label={buildLabel(tooBig, blocks)}
+          confirmLabel="Build"
+          kind="build"
+          onConfirm={build}
+          disabled={busy}
+        />
+        <ConfirmButton
+          label="Remove"
+          confirmLabel="Remove"
+          kind="remove"
+          color="ember"
+          onConfirm={remove}
+          disabled={busy}
+          shortcut="remove"
+        />
       </Group>
       {/* the server builds the node it holds, so a change not yet applied is not in the build */}
       <Text size="xs" c="dimmed">

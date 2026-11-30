@@ -11,6 +11,7 @@ import { Alert, Button, Group, Select, Stack, Text, TextInput } from "@mantine/c
 import { useState } from "react";
 import type { Item, WorldEntry } from "../../api/types";
 import type { Portal } from "../../game/editor";
+import { ConfirmButton } from "./ConfirmButton";
 import { EditNotice, MovedNotice, type Submit, useEditFollow, useFollowEntity } from "./follow";
 import {
   BASIC_SIZE_HINT,
@@ -372,9 +373,16 @@ export function PortalInspector({ entity, seq, portal, advanced, worlds, items, 
           <Button size="sm" onClick={apply} disabled={busy}>
             {busy ? "Sending…" : "Apply"}
           </Button>
-          <Button size="sm" variant="default" color="ember" onClick={remove} disabled={busy}>
-            Remove
-          </Button>
+          <ConfirmButton
+            label="Remove"
+            confirmLabel="Remove"
+            kind="remove"
+            keyed={keyed}
+            color="ember"
+            onConfirm={remove}
+            disabled={busy}
+            shortcut="remove"
+          />
         </Group>
       )}
     </Stack>

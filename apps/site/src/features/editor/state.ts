@@ -86,6 +86,16 @@ export function presenceOf(p: Presence, e: Event): Presence {
   }
 }
 
+/** The actions the page asks the user to confirm first. */
+export type ConfirmKind = "remove" | "build";
+
+/** The question a confirm asks before an action. A paid (keyed) portal is the one that says it
+ *  refunds nothing; Build says how far back undo still reaches. */
+export function confirmTextFor(kind: ConfirmKind, keyed: boolean): string {
+  if (kind === "build") return "Build this node into blocks? You can undo the build, but not redo it.";
+  return keyed ? "Removing a paid portal refunds nothing." : "Remove this from the world?";
+}
+
 /** Applies a batch of changes. A change older than the row it would replace, or older than the
  *  removal of its entity, is dropped. */
 export function applyChanges(entities: Entities, changes: Change[]): Entities {

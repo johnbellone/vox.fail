@@ -10,6 +10,7 @@
 import { Alert, Button, Group, Select, Stack, Text, TextInput } from "@mantine/core";
 import { useState } from "react";
 import type { Prop } from "../../game/editor";
+import { ConfirmButton } from "./ConfirmButton";
 import { EditNotice, MovedNotice, type Submit, useEditFollow, useFollowEntity } from "./follow";
 import { type Edits, propFormOf, type PropForm, propOf, removeEntity, setEntity } from "./state";
 
@@ -113,9 +114,15 @@ export function PropInspector({ entity, seq, prop, name, advanced, edits, submit
         <Button size="sm" onClick={apply} disabled={busy}>
           {busy ? "Sending…" : "Apply"}
         </Button>
-        <Button size="sm" variant="default" color="ember" onClick={remove} disabled={busy}>
-          Remove
-        </Button>
+        <ConfirmButton
+          label="Remove"
+          confirmLabel="Remove"
+          kind="remove"
+          color="ember"
+          onConfirm={remove}
+          disabled={busy}
+          shortcut="remove"
+        />
       </Group>
     </Stack>
   );
