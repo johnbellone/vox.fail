@@ -3,7 +3,7 @@ type: Component
 title: vox-client and the Web Front End
 description: The player client (desktop and WebAssembly) and the plain HTML/JS pages that the directory serves around it.
 tags: [component, vox-client, web, wasm, webgpu]
-generated: { by: agent/mcp, at: "2026-11-28T03:25:04Z" }
+generated: { by: agent/mcp, at: "2026-11-30T04:52:40Z" }
 status: stable
 code_refs: [bins/vox-client/src/, apps/site/, tools/dev/build_web.sh, tools/test/web_e2e.py]
 ---
@@ -80,3 +80,4 @@ Cloudflare must keep Rocket Loader and email obfuscation off; they break scripts
 - Remote and local mouths follow the voice (`lipsync.rs`).
 
 **The browser build has no voice**: a stub drops incoming voice, and the menu says it isn't available. See `decisions/world-voice-chat`.
+- [Studio intro drawn live in the engine, prototyped as examples](../decisions/studio-intro-drawn-live.md): The desktop client's studio intro: drawn live, prototyped as vox-client examples on the intro harness.
