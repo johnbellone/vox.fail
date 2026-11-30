@@ -92,3 +92,11 @@ pub fn block_size(blocks_json: &str) -> Result<f32, String> {
     }
     Ok(size)
 }
+
+#[cfg(test)]
+mod ci_scratch_broken {
+    #[test]
+    fn deliberately_failing_to_prove_the_ci_gate() {
+        assert_eq!(1 + 1, 3, "scratch branch: the CI gate must fail on this");
+    }
+}
