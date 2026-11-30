@@ -8,16 +8,25 @@
 //! `--far-<key> <value>` (or `--far-<key>=<value>`) overrides one of its far-field numbers, such
 //! as `--far-march 0` or `--far-march_m 1500`; `VOX_FAR_<KEY>` in the environment does the same,
 //! and the command line wins. The keys are in `vox_world::detail::OVERRIDE_KEYS`.
+//!
+//! `--steam-sign-in` (or Steam starting the game) signs in with the Steam client's ticket instead
+//! of a token, through the directory (`--directory`, default `https://vox.fail`). It needs the
+//! `steam` feature (`steam.rs`); without it the start says so and goes on as a guest.
 
 // a release build on Windows opens no console window beside the game (as block_avatar)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod applog;
+#[cfg(not(target_arch = "wasm32"))]
+mod steam;
 
 use std::path::PathBuf;
 
 /// Where the Void is.
 const DEFAULT_WORLD: &str = "wss://vox.fail/w/7780/ws";
+/// The directory that exchanges a Steam ticket for a launch token (`--directory` to change it).
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_DIRECTORY: &str = "https://vox.fail";
 
 fn main() {
     // first, so that what happens after it (and any panic) reaches vox.log
@@ -27,6 +36,9 @@ fn main() {
     let root = find_root();
     vox_world::files::set_base(root.clone());
     let token = arg("--token").or_else(|| std::env::var("VOX_TOKEN").ok()).filter(|t| !t.trim().is_empty());
+    // no token given: a Steam player signs in with Steam, if asked (or Steam started the game)
+    #[cfg(not(target_arch = "wasm32"))]
+    let token = token.or_else(|| steam::sign_in_if_asked(&args, &arg("--directory").unwrap_or_else(|| DEFAULT_DIRECTORY.into())));
     let start = vox_client::Start {
         url: vox_world::client::ws_url(&arg("--world").unwrap_or_else(|| DEFAULT_WORLD.into())),
         token,

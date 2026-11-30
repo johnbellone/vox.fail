@@ -1,6 +1,6 @@
 name: Steam
 
-# Builds vox-client for Windows and Linux and uploads both to Steam's test branch, for the same
+# Builds vox-client for Windows, Linux and macOS and uploads them to Steam's test branch, for the same
 # version tag that release.yml puts live on vox.fail, so the Steam client always matches the
 # servers it talks to. Promoting a build to the default branch (what players get) is done by
 # hand on the Steamworks Builds page. Setup, secrets and the release steps:
@@ -8,17 +8,21 @@ name: Steam
 #
 # Each depot is the client and the files it looks for beside it (bins/vox-client/src/main.rs,
 # find_root): vox-client(.exe), assets/ and data/. deploy/steam/stage.sh stages them, with the
-# assets the client loads listed in deploy/steam/client-assets.txt, on both platforms.
+# assets the client loads listed in deploy/steam/client-assets.txt, on every platform. The macOS
+# depot is a universal Vox.app beside assets/ and data/ (deploy/steam/macos/make-app.sh).
 #
-# Every v* tag also attaches both builds to its GitHub release (the release job), whatever happens
+# Every v* tag also attaches the builds to its GitHub release (the release job), whatever happens
 # with Steam: Actions artifacts expire, release files don't. A manual run keeps them as
 # artifacts only.
 #
 # The upload job runs only when the repository variable STEAM_APP_ID is set, so the builds can
 # run (and their artifacts be tried) before the Steamworks app exists. The variables
-# (STEAM_APP_ID, STEAM_DEPOT_WINDOWS, STEAM_DEPOT_LINUX, optional STEAM_BRANCH) are the
-# repository's: a job's `if` can't see an environment's. The secrets (STEAM_USERNAME,
-# STEAM_CONFIG_VDF) are in the "steam" environment, limited to v* tags.
+# (STEAM_APP_ID, STEAM_DEPOT_WINDOWS, STEAM_DEPOT_LINUX, optional STEAM_DEPOT_MACOS and
+# STEAM_BRANCH) are the repository's: a job's `if` can't see an environment's. The macOS depot is
+# uploaded only when STEAM_DEPOT_MACOS is set. The secrets (STEAM_USERNAME, STEAM_CONFIG_VDF) are
+# in the "steam" environment, limited to v* tags. The macOS signing secrets (MACOS_CERT_P12,
+# MACOS_CERT_PASSWORD, APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD) are the repository's: the macOS
+# job signs and notarises only when all five are set (see make-app.sh).
 
 on:
   push:
@@ -102,9 +106,59 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build for both Macs
+        run: |
+          cargo build --release --locked -p vox-client --target aarch64-apple-darwin
+          cargo build --release --locked -p vox-client --target x86_64-apple-darwin
+      - name: Join them into a universal binary
+        run: |
+          mkdir -p target/universal
+          lipo -create -output target/universal/vox-client \
+            target/aarch64-apple-darwin/release/vox-client target/x86_64-apple-darwin/release/vox-client
+          lipo -archs target/universal/vox-client
+      # stage.sh uses GNU tools (cp --parents, realpath -m), and macOS has the BSD ones, so the
+      # Homebrew GNU coreutils go first on PATH for the steps after this one
+      - name: Use GNU coreutils for the staging script
+        run: |
+          brew install coreutils
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+      - name: Stage the depot
+        run: bash deploy/steam/stage.sh target/universal/vox-client steam/macos
+      # Vox.app is signed and notarised only when all five secrets are set; without them the app
+      # is made unsigned and the step says so (make-app.sh)
+      - name: Make Vox.app
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: bash deploy/steam/macos/make-app.sh "$REF_NAME" steam/macos
+      # artifacts don't keep file modes, so the app goes up as a tar to stay executable
+      - name: Pack the depot
+        run: tar -C steam -cf vox-client-macos.tar macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vox-client-macos
+          path: vox-client-macos.tar
+          if-no-files-found: error
+          retention-days: 90
+
   release:
     # independent of the Steam upload, so a Steam problem never costs a release its files
-    needs: [windows, linux]
+    needs: [windows, linux, macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -118,19 +172,26 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: vox-client-linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: vox-client-macos
       - name: Pack the downloads
         env:
           TAG: ${{ github.ref_name }}
         run: |
           [[ "$TAG" =~ ^v[A-Za-z0-9._-]+$ ]] || { echo "odd tag: $TAG"; exit 1; }
           tar -C steam -xf vox-client-linux.tar
+          tar -C steam -xf vox-client-macos.tar
           test -x steam/linux/vox-client && test -f steam/windows/vox-client.exe
+          test -x steam/macos/Vox.app/Contents/MacOS/vox-client && test -f steam/macos/data/blocks.json
           mkdir out
-          # each unpacks to one folder holding the client, assets/ and data/
+          # each unpacks to one folder holding the client, assets/ and data/ (macOS: Vox.app too)
           mv steam/windows "steam/vox-client-$TAG-windows"
           mv steam/linux "steam/vox-client-$TAG-linux"
+          mv steam/macos "steam/vox-client-$TAG-macos"
           (cd steam && zip -qr "../out/vox-client-$TAG-windows-x64.zip" "vox-client-$TAG-windows")
           tar -C steam -czf "out/vox-client-$TAG-linux-x64.tar.gz" "vox-client-$TAG-linux"
+          tar -C steam -czf "out/vox-client-$TAG-macos-universal.tar.gz" "vox-client-$TAG-macos"
           (cd out && sha256sum vox-client-* > "vox-client-$TAG-SHA256SUMS.txt" && cat "vox-client-$TAG-SHA256SUMS.txt")
       - name: Attach to the release
         env:
@@ -151,7 +212,7 @@ jobs:
           gh release edit "$TAG" --draft=false
 
   upload:
-    needs: [windows, linux]
+    needs: [windows, linux, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     environment: steam
@@ -166,11 +227,16 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: vox-client-linux
-      - name: Unpack the Linux depot
+      - uses: actions/download-artifact@v4
+        with:
+          name: vox-client-macos
+      - name: Unpack the depots
         run: |
           tar -C steam -xf vox-client-linux.tar
           test -x steam/linux/vox-client && test -f steam/linux/data/blocks.json
           test -f steam/windows/vox-client.exe && test -f steam/windows/data/blocks.json
+          tar -C steam -xf vox-client-macos.tar
+          test -x steam/macos/Vox.app/Contents/MacOS/vox-client && test -f steam/macos/data/blocks.json
       - name: Install steamcmd
         run: |
           sudo apt-get update
@@ -197,12 +263,16 @@ jobs:
           APP: ${{ vars.STEAM_APP_ID }}
           DEPOT_WINDOWS: ${{ vars.STEAM_DEPOT_WINDOWS }}
           DEPOT_LINUX: ${{ vars.STEAM_DEPOT_LINUX }}
+          DEPOT_MACOS: ${{ vars.STEAM_DEPOT_MACOS }}
           BRANCH: ${{ vars.STEAM_BRANCH || 'beta' }}
           VERSION: ${{ github.ref_name }}
         run: |
+          depots=(--depot "$DEPOT_WINDOWS=windows" --depot "$DEPOT_LINUX=linux")
+          # the macOS depot is optional: until STEAM_DEPOT_MACOS is set, Windows and Linux upload as before
+          if [ -n "$DEPOT_MACOS" ]; then depots+=(--depot "$DEPOT_MACOS=macos"); fi
           deploy/steam/upload.sh --app "$APP" --branch "$BRANCH" \
             --desc "$VERSION (${GITHUB_SHA::7})" --root steam --output "$RUNNER_TEMP/steam-output" \
-            --depot "$DEPOT_WINDOWS=windows" --depot "$DEPOT_LINUX=linux"
+            "${depots[@]}"
       - name: Keep steamcmd's build logs
         if: failure()
         uses: actions/upload-artifact@v4
