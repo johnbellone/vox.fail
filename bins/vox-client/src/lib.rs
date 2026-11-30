@@ -23,6 +23,10 @@ use vox_world::{
     KeyLight, Level, LocalAvatar, WorldCamera, WorldRender, blocks, client as world, outdoors, portals, pose,
 };
 
+/// The studio intro lab: candidate intros, each an example (docs/design/studio-intro.md).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod intro;
+
 /// How to start: which world, who you are and what you look like.
 #[derive(Deserialize, Clone, Debug, Default, Resource)]
 pub struct Start {
