@@ -49,7 +49,6 @@ impl LiquidMaterial {
     pub const INK: Vec4 = Vec4::new(0.0044, 0.0056, 0.0080, 1.0);
 
     /// This liquid in a body colour instead of ink (no blue-black showing through).
-    #[allow(dead_code)] // used by the intros that pour coloured liquid, not the demo
     pub fn coloured(mut self, colour: Color) -> Self {
         let c = colour.to_linear();
         self.tint = Vec4::new(c.red, c.green, c.blue, 0.0);

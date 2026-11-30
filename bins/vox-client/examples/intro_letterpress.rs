@@ -2,7 +2,7 @@
 //! A heavy platen carries the wordmark as raised INK type (backwards seen from below, as type is). It drops a
 //! little onto a PAPER sheet and hits (a thud and a short decaying shake), rests, and lifts away
 //! to show the word printed on the paper as wet INK cells. The paper is real-looking PAPER (a fibre
-//! grain, from `intro_fx/paper.rs`) and the word is pressed into it: a deboss that appears at the
+//! grain, from `intro::fx::paper`) and the word is pressed into it: a deboss that appears at the
 //! hit, shaded at the edge of every cell. Then a small hand stamp with a 2 × 2 VERMILION face and
 //! a STEEL knob comes down over the logo's red dot (a knock), leaves a flat 2 × 2 VERMILION print
 //! of the dot, pressed into the paper at the same moment, and lifts out of frame. The camera starts
@@ -16,8 +16,7 @@
 //!
 //! `cargo run --release -p vox-client --example intro_letterpress`
 
-#[path = "intro_fx/paper.rs"]
-mod paper;
+use vox_client::intro::fx::paper;
 
 use std::f32::consts::TAU;
 

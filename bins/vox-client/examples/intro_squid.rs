@@ -7,11 +7,11 @@
 //! squid blinks once the dot has landed, then bobs.
 //!
 //! The jet is liquid: every block in flight (up to 84, in three materials of 28 consecutive
-//! launches) is a ball of the ray-marched metaballs of `intro_fx/liquid.rs`, one stream of glossy
+//! launches) is a ball of the ray-marched metaballs of `intro::fx::liquid`, one stream of glossy
 //! ink; only blocks beyond that would fly as cubes.
 //! Over its last 0.1 s a ball shrinks as its cell grows, so the liquid condenses into the letter.
 //! The red blob is red liquid that squashes where it lands and drains into the dot. The ground
-//! is grained paper (`intro_fx/paper.rs`).
+//! is grained paper (`intro::fx::paper`).
 //!
 //! Timeline: 0 to 1.0 s it arrives; 1.0 to 1.3 s the squeeze; 1.3 to about 2.7 s the jet (each
 //! block flies about 0.35 s; the word forms left to right); 2.7 to 2.95 s a small second
@@ -25,12 +25,8 @@ use std::f32::consts::{PI, TAU};
 use bevy::prelude::*;
 use vox_client::intro::{self, BLOCK, Cues, IntroClock, IntroSeed, Kit, Rng, STUDIO, cells_mesh, colours, ease};
 
-#[allow(dead_code)]
-#[path = "intro_fx/liquid.rs"]
-mod liquid;
-#[allow(dead_code)]
-#[path = "intro_fx/paper.rs"]
-mod paper;
+use vox_client::intro::fx::liquid;
+use vox_client::intro::fx::paper;
 use liquid::{LiquidMaterial, LiquidPlugin};
 use paper::{PaperMaterial, PaperPlugin};
 
@@ -233,7 +229,7 @@ fn setup(
     let mantle = meshes.add(cells_mesh(&cells));
     let mantle_mat = kit.material(&mut materials, Color::WHITE);
 
-    // the ground is grained paper (intro_fx/paper.rs), its clock set each frame
+    // the ground is grained paper (intro::fx::paper), its clock set each frame
     let paper = papers.add(paper::paper(colours::PAPER));
     commands.spawn((
         Mesh3d(kit.cube.clone()),

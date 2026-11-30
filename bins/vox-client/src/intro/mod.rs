@@ -1,12 +1,14 @@
-//! The studio intro lab (docs/design/studio-intro.md): candidates for the short "Machine Ink"
-//! intro that plays before the game on the desktop. They are drawn live in the engine, not
-//! played from a video file: Bevy has no video player, and a live intro is made of the game's
+//! The studio intro (docs/design/studio-intro.md): the short "Machine Ink" intro the desktop game
+//! plays at its start, and the lab its candidates were made in. It is drawn live in the engine,
+//! not played from a video file: Bevy has no video player, and a live intro is made of the game's
 //! own blocks, stays sharp at any window size and can differ a little on every launch.
 //!
-//! Each candidate is an example, `bins/vox-client/examples/intro_<name>.rs`, built on this
-//! harness, so one candidate that fails to build never stops the others. Run one with
-//! `cargo run --release -p vox-client --example intro_<name>`; `tools/dev/intro_lab.sh`
-//! records each to a video for review.
+//! The game plays [`ink_drop`] ([`play_in_game`], from `crate::app`): its camera draws over the
+//! world's on a layer of its own ([`LAYER`]) while the world connects and loads beneath it, and
+//! everything it made is removed when it ends or is skipped. The lab plays one candidate alone
+//! ([`run`]): each is an example, `bins/vox-client/examples/intro_<name>.rs`, so one that fails to
+//! build never stops the others; `tools/dev/intro_lab.sh` records each to a video for review. The
+//! shader effects are in [`fx`].
 //!
 //! What the harness gives every candidate:
 //! - **a clock** ([`IntroClock`]): seconds since the intro began. Interactively it follows real
@@ -16,6 +18,8 @@
 //! - **recording** (`INTRO_CAPTURE=<dir>`): every frame to `<dir>/f00000.png`, the sound cues to
 //!   `<dir>/cues.txt`, then it quits.
 //! - **skipping**: any key, mouse button or gamepad button ends it (not while recording).
+//! - **scope** ([`scoped`], [`IntroSystems`]): an intro tags what it spawns and puts its systems in
+//!   the set, so in the game they draw on the intro's layer, stop when it ends, and leave nothing.
 //! - **sound cues** ([`Cues`]): a sound at a moment. Real recordings only (the project's rule,
 //!   no synthesised sound): the files in `assets/sounds/`.
 //! - **a seed** ([`IntroSeed`], [`Rng`]): fixed while recording, the time otherwise.
@@ -27,11 +31,19 @@
 //! Units: the scene is in metres, like the game; a block is [`BLOCK`] (0.25 m) and cell
 //! (x, y, z) spans `x * BLOCK .. (x + 1) * BLOCK` on each axis ([`cell_centre`]).
 
+pub mod fx;
+pub mod ink_drop;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use bevy::{
     asset::RenderAssetUsages,
+    camera::{ClearColorConfig, visibility::RenderLayers},
+    input::{
+        InputSystems,
+        mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
+    },
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
     render::view::screenshot::{Screenshot, save_to_disk},
@@ -45,8 +57,15 @@ pub const FPS: f32 = 30.0;
 /// The clock holds at 0 for at least this many frames and this long before it starts, for
 /// assets to load and the GPU to compile its pipelines (which it does in the background: while
 /// recording, frames are not held to the screen's rate, so frames alone pass too quickly).
-const WARMUP: u32 = 45;
-const WARMUP_SECONDS: f32 = 2.5;
+const WARMUP: Warmup = Warmup { frames: 45, seconds: 2.5 };
+/// In the game the wait is short: the paper colour shows meanwhile, and the game is starting
+/// beneath it anyway.
+const WARMUP_IN_GAME: Warmup = Warmup { frames: 3, seconds: 0.5 };
+/// The render layer the intro draws on in the game: apart from the world's (0) and the portals'
+/// scenes (1 and up, one per portal in view).
+pub const LAYER: usize = 30;
+/// The intro's camera draws after the world's (whose order is 0), over it.
+const CAMERA_ORDER: isize = 100;
 /// The window (and the recording) size.
 pub const SIZE: (u32, u32) = (1280, 720);
 
@@ -73,6 +92,40 @@ pub struct Intro {
     pub background: Color,
     /// Adds the candidate's own systems and resources (its `Startup` builds the scene).
     pub build: fn(&mut App),
+}
+
+/// Marks everything an intro spawns: drawn on [`LAYER`], removed when the intro ends.
+#[derive(Component, Default, Clone, Copy, Debug)]
+pub struct Scoped;
+
+/// What to put on every entity an intro spawns (its camera and lights too).
+pub fn scoped() -> (Scoped, RenderLayers) {
+    (Scoped, RenderLayers::layer(LAYER))
+}
+
+/// An intro's systems: they run only while it plays.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IntroSystems;
+
+/// Present while an intro plays.
+#[derive(Resource, Debug)]
+pub struct Playing {
+    /// the colour behind the intro, which its camera clears to in the game
+    background: Color,
+    /// in the game (removed at its end) rather than the lab (which quits)
+    in_game: bool,
+}
+
+/// In the game: a key, click or button came while the intro played, so it ends (the press itself
+/// went to the intro, not the game: see [`hold_input`]).
+#[derive(Resource, Default, Debug)]
+struct Skip(bool);
+
+/// How long the clock holds at 0 before it starts.
+#[derive(Resource, Clone, Copy, Debug)]
+struct Warmup {
+    frames: u32,
+    seconds: f32,
 }
 
 /// Seconds since the intro began.
@@ -203,10 +256,15 @@ impl Kit {
 }
 
 /// How far back a camera with Bevy's default lens (45° high) must stand, in metres, to see a
-/// thing `width` metres across with a little room either side, in the 16:9 window.
+/// thing `width` metres across with a little room either side, in the lab's 16:9 window.
 pub fn distance_to_fit(width: f32) -> f32 {
-    let aspect = SIZE.0 as f32 / SIZE.1 as f32;
-    let half_wide = ((std::f32::consts::FRAC_PI_4 * 0.5).tan() * aspect).atan();
+    distance_to_fit_view(width, std::f32::consts::FRAC_PI_4, SIZE.0 as f32 / SIZE.1 as f32)
+}
+
+/// As [`distance_to_fit`], for a lens `fov` radians high on a view `aspect` wide to high: the
+/// game's window can be any shape, so an intro framing a wide logo there asks its camera.
+pub fn distance_to_fit_view(width: f32, fov: f32, aspect: f32) -> f32 {
+    let half_wide = ((fov * 0.5).tan() * aspect.max(0.1)).atan();
     width * 0.5 * 1.15 / half_wide.tan()
 }
 
@@ -397,21 +455,90 @@ pub fn cells_mesh(cells: &[(IVec3, Color)]) -> Mesh {
 #[derive(Resource)]
 struct Recording {
     dir: PathBuf,
+    /// in the game, which goes on after the recording (and after the intro, which has gone by then)
+    in_game: bool,
     frames: u32,
     shot: u32,
     after: u32,
+}
+
+/// `INTRO_CAPTURE=<dir>`: where to record the frames, if anywhere.
+fn capture_dir() -> Option<PathBuf> {
+    std::env::var("INTRO_CAPTURE").ok().filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+/// The seed: `INTRO_SEED`, else fixed while recording (so recordings repeat), else the time.
+fn seed_for(capture: bool) -> u64 {
+    match std::env::var("INTRO_SEED").ok().and_then(|s| s.parse().ok()) {
+        Some(s) => s,
+        None if capture => 1,
+        None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1),
+    }
+}
+
+/// Play `intro` at the start of the game, over the world while it loads beneath: the intro's
+/// camera draws on [`LAYER`] after the world's and clears to the intro's background; at its end
+/// (or the first key, click or button) everything it spawned goes and the world shows. The game's
+/// own camera must be the UI's (`IsDefaultUiCamera`), or the HUD would draw on the intro's.
+/// `INTRO_CAPTURE=<dir>` records its frames here too, and two seconds of the world after it (the
+/// game goes on afterwards).
+pub fn play_in_game(app: &mut App, intro: Intro) {
+    let capture = capture_dir();
+    let seed = seed_for(capture.is_some());
+    add(app, &intro, seed, WARMUP_IN_GAME, true, capture);
+}
+
+/// The harness's resources and systems, then the intro's own.
+fn add(app: &mut App, intro: &Intro, seed: u64, warmup: Warmup, in_game: bool, capture: Option<PathBuf>) {
+    app.insert_resource(IntroClock { seconds: intro.seconds, ..default() })
+        .insert_resource(IntroSeed(seed))
+        .insert_resource(warmup)
+        .insert_resource(Playing { background: intro.background, in_game })
+        .init_resource::<Cues>()
+        .init_resource::<Kit>()
+        .configure_sets(First, IntroSystems.run_if(resource_exists::<Playing>))
+        .configure_sets(PreUpdate, IntroSystems.run_if(resource_exists::<Playing>))
+        .configure_sets(Update, IntroSystems.run_if(resource_exists::<Playing>))
+        .configure_sets(Last, IntroSystems.run_if(resource_exists::<Playing>))
+        .add_systems(PostStartup, adopt_cameras)
+        .add_systems(First, tick.in_set(IntroSystems))
+        .add_systems(Update, play_cues.in_set(IntroSystems))
+        .add_systems(Last, end.in_set(IntroSystems));
+    if in_game {
+        // after Bevy reads the devices, before the game turns them into actions
+        app.init_resource::<Skip>().add_systems(PreUpdate, hold_input.after(InputSystems).before(vox_world::input::read_actions).in_set(IntroSystems));
+    }
+    if let Some(dir) = capture {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("intro: can't make {}: {e}", dir.display());
+        } else {
+            // in the game, two seconds of the world after it too, to see the hand-over
+            let extra = if in_game { 2.0 } else { 0.0 };
+            let frames = ((intro.seconds + extra) * FPS).ceil() as u32 + 1;
+            app.insert_resource(Recording { dir, in_game, frames, shot: 0, after: 0 }).add_systems(Last, record.run_if(resource_exists::<Recording>));
+        }
+    }
+    (intro.build)(app);
+}
+
+/// In the game, the intro's camera draws after the world's and clears to the intro's background
+/// (in the lab it is the only camera, and the window's clear colour does).
+fn adopt_cameras(playing: Res<Playing>, mut cams: Query<&mut Camera, With<Scoped>>) {
+    if !playing.in_game {
+        return;
+    }
+    for mut cam in &mut cams {
+        cam.order = CAMERA_ORDER;
+        cam.clear_color = ClearColorConfig::Custom(playing.background);
+    }
 }
 
 /// Run a candidate: a window (or a recording, with `INTRO_CAPTURE=<dir>`) until it ends or is
 /// skipped.
 pub fn run(intro: Intro) {
     let base = vox_world::files::base();
-    let capture = std::env::var("INTRO_CAPTURE").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
-    let seed = match std::env::var("INTRO_SEED").ok().and_then(|s| s.parse().ok()) {
-        Some(s) => s,
-        None if capture.is_some() => 1,
-        None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1),
-    };
+    let capture = capture_dir();
+    let seed = seed_for(capture.is_some());
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -428,29 +555,14 @@ pub fn run(intro: Intro) {
             })
             .set(AssetPlugin { file_path: base.join("assets").to_string_lossy().into_owned(), ..default() }),
     )
-    .insert_resource(ClearColor(intro.background))
-    .insert_resource(IntroClock { seconds: intro.seconds, ..default() })
-    .insert_resource(IntroSeed(seed))
-    .init_resource::<Cues>()
-    .init_resource::<Kit>()
-    .add_systems(First, tick)
-    .add_systems(Update, play_cues)
-    .add_systems(Last, end);
-    if let Some(dir) = capture {
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            eprintln!("intro: can't make {}: {e}", dir.display());
-            std::process::exit(1);
-        }
-        let frames = (intro.seconds * FPS).ceil() as u32 + 1;
-        app.insert_resource(Recording { dir, frames, shot: 0, after: 0 }).add_systems(Last, record);
-    }
-    (intro.build)(&mut app);
+    .insert_resource(ClearColor(intro.background));
+    add(&mut app, &intro, seed, WARMUP, false, capture);
     app.run();
 }
 
-fn tick(mut clock: ResMut<IntroClock>, time: Res<Time>, rec: Option<Res<Recording>>) {
+fn tick(mut clock: ResMut<IntroClock>, time: Res<Time>, warmup: Res<Warmup>, rec: Option<Res<Recording>>) {
     clock.frames += 1;
-    if clock.frames <= WARMUP || time.elapsed_secs() < WARMUP_SECONDS {
+    if clock.frames <= warmup.frames || time.elapsed_secs() < warmup.seconds {
         return;
     }
     if !clock.started {
@@ -479,27 +591,90 @@ fn play_cues(mut commands: Commands, clock: Res<IntroClock>, mut cues: ResMut<Cu
     }
 }
 
-/// Ends the intro: when it has run its length (and a moment more), or on any button.
+/// In the game the intro takes the input while it plays: a key, click or button skips it (and is
+/// not also a click that breaks a block, or Esc opening the menu), and nothing else reaches the
+/// world beneath, which the player cannot see yet: no walking blind, no turning the camera.
+#[allow(clippy::too_many_arguments)] // a Bevy system takes what it needs
+fn hold_input(
+    mut skip: ResMut<Skip>,
+    rec: Option<Res<Recording>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
+    mut pads: Query<&mut Gamepad>,
+    motion: Option<ResMut<AccumulatedMouseMotion>>,
+    scroll: Option<ResMut<AccumulatedMouseScroll>>,
+) {
+    let pressed = keys.get_just_pressed().next().is_some()
+        || mouse.get_just_pressed().next().is_some()
+        || pads.iter().any(|p| p.get_just_pressed().next().is_some());
+    // a recording runs to its end
+    if pressed && rec.is_none() {
+        skip.0 = true;
+    }
+    keys.reset_all();
+    mouse.reset_all();
+    for mut pad in &mut pads {
+        pad.digital_mut().reset_all();
+    }
+    if let Some(mut m) = motion {
+        m.delta = Vec2::ZERO;
+    }
+    if let Some(mut s) = scroll {
+        s.delta = Vec2::ZERO;
+    }
+}
+
+/// Ends the intro: when it has run its length (and a moment more), or on any button. The lab
+/// quits; the game removes everything the intro made and goes on.
+#[allow(clippy::too_many_arguments)] // a Bevy system takes what it needs
 fn end(
+    mut commands: Commands,
     clock: Res<IntroClock>,
+    playing: Res<Playing>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     pads: Query<&Gamepad>,
     rec: Option<Res<Recording>>,
+    skip: Option<Res<Skip>>,
+    scoped: Query<Entity, With<Scoped>>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    if rec.is_some() || !clock.started {
+    // the lab's recording runs to its end and quits; in the game a recording goes on past the
+    // intro (to see the hand-over), and a button skips even the warm-up
+    if (rec.is_some() && !playing.in_game) || (!clock.started && !playing.in_game) {
         return;
     }
-    let pressed = keys.get_just_pressed().next().is_some()
-        || mouse.get_just_pressed().next().is_some()
-        || pads.iter().any(|p| p.get_just_pressed().next().is_some());
-    if pressed || clock.t > clock.seconds + 1.0 {
+    // in the game the input was taken earlier in the frame (`hold_input`), and noted
+    let pressed = if playing.in_game {
+        skip.is_some_and(|s| s.0)
+    } else {
+        rec.is_none()
+            && (keys.get_just_pressed().next().is_some()
+                || mouse.get_just_pressed().next().is_some()
+                || pads.iter().any(|p| p.get_just_pressed().next().is_some()))
+    };
+    // the game cuts to the world as the logo's hold ends; the lab holds a moment more
+    let after = if playing.in_game { 0.0 } else { 1.0 };
+    if !pressed && !(clock.started && clock.t > clock.seconds + after) {
+        return;
+    }
+    if playing.in_game {
+        for e in &scoped {
+            commands.entity(e).despawn();
+        }
+        commands.remove_resource::<Playing>();
+    } else {
         exit.write(AppExit::Success);
     }
 }
 
-fn record(mut commands: Commands, clock: Res<IntroClock>, mut rec: ResMut<Recording>, cues: Res<Cues>, mut exit: MessageWriter<AppExit>) {
+fn record(
+    mut commands: Commands,
+    clock: Res<IntroClock>,
+    mut rec: ResMut<Recording>,
+    cues: Res<Cues>,
+    mut exit: MessageWriter<AppExit>,
+) {
     if !clock.started {
         return;
     }
@@ -516,7 +691,12 @@ fn record(mut commands: Commands, clock: Res<IntroClock>, mut rec: ResMut<Record
         if let Err(e) = std::fs::write(rec.dir.join("cues.txt"), text) {
             eprintln!("intro: can't write the cues: {e}");
         }
-        exit.write(AppExit::Success);
+        // the lab quits once recorded; the game goes on (and the intro ends as it would)
+        if rec.in_game {
+            commands.remove_resource::<Recording>();
+        } else {
+            exit.write(AppExit::Success);
+        }
     }
 }
 

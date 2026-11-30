@@ -8,7 +8,7 @@
 //! material is never touched (with a thousand of them, re-sending each every frame would cost).
 
 use bevy::{prelude::*, render::render_resource::AsBindGroup, shader::ShaderRef};
-use vox_client::intro::colours;
+use crate::intro::colours;
 
 /// The toon material: opaque, no specular.
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]

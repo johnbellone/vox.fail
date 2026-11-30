@@ -12,7 +12,7 @@ use bevy::{
     render::render_resource::{AsBindGroup, Face, RenderPipelineDescriptor, SpecializedMeshPipelineError},
     shader::ShaderRef,
 };
-use vox_client::intro::IntroClock;
+use crate::intro::IntroClock;
 
 /// Radius of the sphere the gas is drawn on, metres: it must hold the camera.
 pub const SPHERE_RADIUS: f32 = 60.0;

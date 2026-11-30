@@ -11,7 +11,7 @@
 //! correctly. It starts on a three-quarter view of the whole machine, drifts round while it
 //! prints, and ends looking down at the logo as the gantry parks.
 //!
-//! Surfaces (`intro_fx/paper.rs`): the sheet is grained paper, the steel parts are brushed steel
+//! Surfaces (`intro::fx::paper`): the sheet is grained paper, the steel parts are brushed steel
 //! (the rails and posts brushed along z, the beam and carriage along x, the pen along y), and
 //! each printed row's ink (and the dot's) lands wet and glossy and dries matte over a second.
 //!
@@ -20,8 +20,7 @@
 use bevy::prelude::*;
 use vox_client::intro::{self, BLOCK, Cues, IntroClock, Kit, STUDIO, colours, ease};
 
-#[path = "intro_fx/paper.rs"]
-mod paper;
+use vox_client::intro::fx::paper;
 use paper::{Brush, PaperMaterial, PaperPlugin};
 
 fn main() {

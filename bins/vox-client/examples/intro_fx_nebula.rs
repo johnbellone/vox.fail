@@ -1,12 +1,11 @@
-//! Demo of the Nebula shader (`intro_fx/nebula.rs`, docs/design/studio-intro.md), as the Big bang
+//! Demo of the Nebula shader (`intro::fx::nebula`, docs/design/studio-intro.md), as the Big bang
 //! intro would use it: black for 0.4 s, then a flash at the origin (an emissive block that swells
 //! and fades, and the shader's flash light that spikes and decays) lights dim gas that rises to a
 //! backdrop and fades back for the word. The camera pushes in slowly like Big bang's.
 //!
 //! `tools/dev/intro_lab.sh fx_nebula`
 
-#[path = "intro_fx/nebula.rs"]
-mod nebula;
+use vox_client::intro::fx::nebula;
 
 use bevy::{camera::Hdr, post_process::bloom::Bloom, prelude::*};
 use nebula::{NebulaMaterial, NebulaPlugin};

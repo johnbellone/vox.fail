@@ -19,7 +19,7 @@
 //! does). Every block's pose is a pure function of the clock, and every random choice comes from
 //! one seeded generator at Startup, so a recording repeats.
 //!
-//! Behind it all, a nebula (`intro_fx/nebula.rs`): dim cool gas on a big sphere, black between its
+//! Behind it all, a nebula (`intro::fx::nebula`): dim cool gas on a big sphere, black between its
 //! clouds, lit by the flash as it bursts and brightening through the expansion, then settling to a
 //! dark backdrop so the glowing logo reads against near-black. It is tuned (not clamped) to stay
 //! dimmer than the galaxies' cores.
@@ -31,8 +31,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::{camera::Hdr, post_process::bloom::Bloom, prelude::*};
 use vox_client::intro::{self, BLOCK, Cues, IntroClock, IntroSeed, Kit, STUDIO, colours, ease};
 
-#[path = "intro_fx/nebula.rs"]
-mod nebula;
+use vox_client::intro::fx::nebula;
 use nebula::{NebulaMaterial, NebulaPlugin};
 
 /// A block's material handle component.

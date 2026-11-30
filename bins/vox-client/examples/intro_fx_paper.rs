@@ -1,4 +1,4 @@
-//! Demo of the paper and ink shader (`intro_fx/paper.rs`, `assets/shaders/intro_paper.wesl`; see
+//! Demo of the paper and ink shader (`intro::fx::paper`, `assets/shaders/intro_paper.wesl`; see
 //! docs/design/studio-intro.md, "Shaders"): a big sheet of paper, the logo's cells as wet ink
 //! blocks standing on it, and the same logo pressed into the paper in front. A key light sweeps
 //! from grazing to higher over the intro so the grain, the sheen and the deboss all show, and the
@@ -6,8 +6,7 @@
 //!
 //! `cargo run --release -p vox-client --example intro_fx_paper`
 
-#[path = "intro_fx/paper.rs"]
-mod paper;
+use vox_client::intro::fx::paper;
 
 use bevy::prelude::*;
 use paper::{PaperMaterial, PaperPlugin};

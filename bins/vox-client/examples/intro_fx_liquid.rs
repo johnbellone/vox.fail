@@ -2,7 +2,7 @@
 //! (0 to 0.8 s), hits (`splat`) and splashes as liquid: a crown and up to 31 seeded droplets,
 //! merging and parting as metaballs and slowing as they go; from 2.0 to 2.6 s each blob shrinks
 //! while an INK block grows in its place, so the liquid becomes voxels; then it holds to 3.5 s.
-//! The look is `assets/shaders/intro_liquid.wesl`, the material `intro_fx/liquid.rs`.
+//! The look is `assets/shaders/intro_liquid.wesl`, the material `intro::fx::liquid`.
 //!
 //! `cargo run --release -p vox-client --example intro_fx_liquid`
 
@@ -12,8 +12,7 @@ use std::f32::consts::TAU;
 use bevy::prelude::*;
 use vox_client::intro::{self, BLOCK, Cues, IntroClock, IntroSeed, Kit, Rng, cell_centre, colours, ease};
 
-#[path = "intro_fx/liquid.rs"]
-mod liquid;
+use vox_client::intro::fx::liquid;
 use liquid::{LiquidMaterial, LiquidPlugin};
 
 /// When the drop lands, seconds.

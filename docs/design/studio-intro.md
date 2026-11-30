@@ -1,4 +1,4 @@
-# Studio intro (proposed): six candidates for "Machine Ink"
+# Studio intro (built): "Machine Ink" at the game's start, and its six candidates
 
 A short intro, about four seconds, before the desktop game starts, showing the studio's name,
 **Machine Ink**. This page describes six candidates, built as prototypes so they can be seen side
@@ -15,7 +15,7 @@ Each candidate is drawn by the engine, not played from a video file:
 
 ## The lab
 
-- `bins/vox-client/src/intro.rs`: the harness every candidate uses: a clock (fixed 30 frames a
+- `bins/vox-client/src/intro/mod.rs`: the harness every candidate uses (and the game's intro): a clock (fixed 30 frames a
   second while recording), recording, skipping on any key, mouse or gamepad button, sound cues,
   a seed, the studio's colours, blocks, a merged mesh of coloured cells, a 5 × 7 block font for the
   wordmark and the red dot that ends the logo. Its module doc lists everything.
@@ -127,31 +127,52 @@ word; 3.8 – 4.2 s the ember becomes the dot; then it holds to 5.0 s.
 ## Shaders
 
 Four effects, each used by the candidates that suit them (every candidate now uses at least one).
-They live in `bins/vox-client/examples/intro_fx/` (a module each, pulled into an example with
-`#[path]`) and `assets/shaders/intro_*.wesl`, so one that fails to build stops nothing else; the
-ones kept move into the harness later. Shaders never read Bevy's `globals.time`: the example
-passes `IntroClock::t` in a uniform, so recordings stay the same every run.
+They live in the library, `bins/vox-client/src/intro/fx/` (a module each, `intro::fx::paper` and
+so on, made in the examples and moved there once the game needed them), and
+`assets/shaders/intro_*.wesl`. Shaders never read Bevy's `globals.time`: the intro passes
+`IntroClock::t` in a uniform, so recordings stay the same every run.
 
-- **Paper and ink** (`intro_fx/paper.rs`, `intro_paper.wesl`): bump and normal mapping without
+- **Paper and ink** (`intro::fx::paper`, `intro_paper.wesl`): bump and normal mapping without
   textures. A third mode, brushed metal (streaks along a chosen axis that smear the highlights),
   is the plotter's steel; ink has a wetness, glossy when it lands and matte once dry. Paper gets a fibre grain (a few centimetres, tilted normals from noise, a faint
   tooth in the roughness); ink gets a wet, glossy surface with fine ripples; and a print can be
   pressed into the paper (the logo's cells as a height field: a deboss with soft edges). For Ink
   drop, Plotter, Squid and Letterpress.
-- **Liquid ink** (`intro_fx/liquid.rs`, `intro_liquid.wesl`): ray marching a signed distance
+- **Liquid ink** (`intro::fx::liquid`, `intro_liquid.wesl`): ray marching a signed distance
   field of up to 32 spheres joined smoothly (metaballs) inside a box, shaded as wet black ink with
   a sharp highlight and a rim. A drop that falls and splashes as liquid, then snaps to voxels.
   For Ink drop and Squid's jet (three materials of 28 balls, so the whole jet stays liquid).
-- **Toon** (`intro_fx/toon.rs`, `intro_toon.wesl`): cel shading in two or three flat bands with
+- **Toon** (`intro::fx::toon`, `intro_toon.wesl`): cel shading in two or three flat bands with
   halftone (Ben-Day) dots in the ink colour printed in the darker bands, on a screen-space grid.
   Its strength follows each block's colour as it floods in, so the page starts as plain line art.
   For Inked.
-- **Nebula** (`intro_fx/nebula.rs`, `intro_nebula.wesl`): ray marching a volume of layered
+- **Nebula** (`intro::fx::nebula`, `intro_nebula.wesl`): ray marching a volume of layered
   noise inside a large sphere seen from inside: dim gas in the palette's colours, lit from the
   flash's point, brightening and fading with the intro. For Big bang.
 
-## Moving the chosen one into the game (later)
+## In the game (built)
 
-Not part of the prototypes: a state before the game's own start in `vox-client`, shown on the
-desktop only (not in the browser), the full intro on first launch and a shorter cut after,
-skippable, silent when sound is off, and real recordings of its sounds.
+The owner chose **Ink drop** (2026-11-30). The desktop client plays it at every start
+(`bins/vox-client/src/intro/ink_drop.rs`, started from `vox_client::app` through
+`intro::play_in_game`); the browser never does.
+
+- It draws over the world rather than before it: its camera renders on a layer of its own
+  (`intro::LAYER`, 30) after the world's, clearing to paper, while the world connects and loads
+  beneath it. The world's camera is the UI's (`IsDefaultUiCamera`), so the HUD stays under the
+  intro and appears with the world.
+- Everything it spawns is `intro::scoped()` and its systems are in `intro::IntroSystems`: when it
+  ends (as the logo's hold ends) or on the first key, click or gamepad button, everything it made
+  is removed and its systems stop.
+- It takes the input while it plays (`hold_input`, before the game reads its actions): a press
+  skips it and reaches nothing else (no block broken by the click, no menu opened by Esc), and no
+  walking or turning reaches the world the player cannot see yet.
+- It frames the logo by its camera's real aspect (`intro::distance_to_fit_view`), since the game's
+  window can be any shape; the lab's is 16:9.
+- Its ambient light is its camera's own (`AmbientLight` on the camera), since the world sets the
+  global one; its light and camera are on its layer, so neither touches the world.
+- Left out with `--no-intro` or `VOX_NO_INTRO=1`, in watch mode, and when the run is for a
+  picture (`VOX_SCREENSHOT`) or frame times (`VOX_FRAME_LOG`).
+- `INTRO_CAPTURE=<dir>` records the game's intro and two seconds of the world after it.
+
+Not yet: a shorter cut after the first launch, following the game's sound setting, and real
+recordings of its own sounds (it uses `splat.wav` and `pop.wav` from `assets/sounds`).

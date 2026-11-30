@@ -23,7 +23,8 @@ use vox_world::{
     KeyLight, Level, LocalAvatar, WorldCamera, WorldRender, blocks, client as world, outdoors, portals, pose,
 };
 
-/// The studio intro lab: candidate intros, each an example (docs/design/studio-intro.md).
+/// The studio intro: the one the desktop game plays at its start (`intro::ink_drop`), and the lab
+/// its candidates were made in, each an example (docs/design/studio-intro.md).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod intro;
 
@@ -65,6 +66,10 @@ pub struct Start {
     /// environment variables; the page may send them too. Bad pairs are logged and ignored.
     #[serde(default)]
     pub far: Vec<String>,
+    /// play the studio intro first (`intro::ink_drop`, desktop only): the desktop sets it unless
+    /// `--no-intro` (or `VOX_NO_INTRO`) or `--watch`; the browser never plays it
+    #[serde(default)]
+    pub intro: bool,
 }
 
 impl Start {
@@ -127,6 +132,8 @@ struct Me {
 pub fn app(start: Start, assets: String) -> App {
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     let start_edit = start.edit;
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    let start_intro = start.intro && !start.watch;
     let level = if cfg!(target_arch = "wasm32") { Level::Medium } else { Level::High };
     // screenshots at a set size (`VOX_SCREENSHOT_SIZE=960x540`), so pictures stay comparable
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
@@ -222,6 +229,12 @@ pub fn app(start: Start, assets: String) -> App {
     if start_edit {
         app.add_plugins(vox_world::editor::EditorPlugin);
         app.add_systems(Update, (web::take_commands.before(vox_world::editor::EditorSystems), web::send_events.after(vox_world::editor::EditorSystems)));
+    }
+    // the studio intro, over the world while it connects and loads; not when the picture or the
+    // frame times are what this run is for
+    #[cfg(not(target_arch = "wasm32"))]
+    if start_intro && std::env::var_os("VOX_SCREENSHOT").is_none() && frame_log.is_none() {
+        intro::play_in_game(&mut app, intro::ink_drop::INTRO);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Ok(path) = std::env::var("VOX_SCREENSHOT") {
@@ -361,6 +374,9 @@ fn setup(mut commands: Commands, render: Res<WorldRender>) {
     let mut cam = commands.spawn((
         Camera3d { depth_texture_usages: depth_usages.into(), ..default() },
         WorldCamera,
+        // the HUD and menus draw on this camera, not on the highest-ordered one (the studio
+        // intro's, which draws over the world while the game starts)
+        bevy::ui::IsDefaultUiCamera,
         Tonemapping::TonyMcMapface,
         Transform::from_xyz(0.0, 6.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));

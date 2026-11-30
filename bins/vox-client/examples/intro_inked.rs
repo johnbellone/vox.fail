@@ -21,8 +21,7 @@ use bevy::{
 use toon::{LIGHT_DIR, ToonMaterial, ToonPlugin, toon};
 use vox_client::intro::{self, BLOCK, Cues, IntroClock, Kit, STUDIO, colours, ease};
 
-#[path = "intro_fx/toon.rs"]
-mod toon;
+use vox_client::intro::fx::toon;
 
 /// The intro's length. The logo is still for the last second (3.6 s to 4.6 s).
 const SECONDS: f32 = 4.6;

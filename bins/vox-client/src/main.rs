@@ -9,6 +9,9 @@
 //! as `--far-march 0` or `--far-march_m 1500`; `VOX_FAR_<KEY>` in the environment does the same,
 //! and the command line wins. The keys are in `vox_world::detail::OVERRIDE_KEYS`.
 //!
+//! The studio intro plays first, over the world while it loads (`vox_client::intro`); any key,
+//! click or button skips it, and `--no-intro` (or `VOX_NO_INTRO=1`) leaves it out.
+//!
 //! `--steam-sign-in` (or Steam starting the game) signs in with the Steam client's ticket instead
 //! of a token, through the directory (`--directory`, default `https://vox.fail`). It needs the
 //! `steam` feature (`steam.rs`); without it the start says so and goes on as a guest.
@@ -52,6 +55,7 @@ fn main() {
         edit: false,
         detail: arg("--detail"),
         far: far_overrides(&args),
+        intro: !args.iter().any(|a| a == "--no-intro") && std::env::var("VOX_NO_INTRO").map_or(true, |v| v.is_empty() || v == "0"),
     }
     .from_token();
     vox_client::app(start, root.join("assets").to_string_lossy().into_owned()).run();
