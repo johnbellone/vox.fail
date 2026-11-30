@@ -26,10 +26,12 @@ audit epic `vox-6iq.4`.
 half), #56 presence and link state, #57 stale forms after a drag, #53 shown not a double charge,
 and the keyboard slice of `vox-6iq.4.11`: Ctrl/Cmd+Z, Ctrl+Y, Delete, Esc (ignored while typing,
 not repeated), confirms before Remove and Build, undo and redo disabled while the link is down.
+`vox-6iq.4.17` (#55, page half): the page keeps build undo across a reconnect to the same world
+(`EditorState::reset`, `History::keep_builds`); the server restores the kept build under its number
+(`editor_unbuild_after_a_reconnect_restores_the_builders_build`).
 
 ## Left (each is a bead; none blocks calling #13's list built)
 
-- `vox-6iq.4.17` the page keeps build undo across a reconnect (server half done).
 - `vox-6iq.4.18` undo of a paid portal refunds inside the minute; redo as a new purchase.
 - `vox-6iq.4.11` (rest) undo and redo depth on the buttons needs a Rust event.
 - `vox-6iq.4.10` preview the real rules (role and plots across the bridge; reach).

@@ -285,7 +285,11 @@ top and hide the older steps. The page is told which step went ("undo step dropp
 (`ToServer::Unbuild`): it puts each block's old value back only where the block still holds
 what the build put there, 4,096 a tick like a build; blocks others have changed since are
 left, and the editor says how many. (Block edits are limited to 20 a second a player, so an
-undo sent block by block from the client would take minutes for a large build.) World-wide undo is the owner's snapshot restore
+undo sent block by block from the client would take minutes for a large build.) A reconnect to
+the same world keeps the build steps: the server keeps a signed-in account's builds when it
+leaves and restores them under their numbers on rejoin, so the page's `Unbuild` still names
+them. Entity steps are dropped on a reconnect, since their seqs are from the old link. A
+Welcome into another world clears all the steps. World-wide undo is the owner's snapshot restore
 (`--restore-at`, and later on the site, world-format phase 7).
 
 ## Props in the editor

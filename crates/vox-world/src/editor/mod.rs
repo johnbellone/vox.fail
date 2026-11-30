@@ -110,20 +110,30 @@ pub struct EditorState {
     /// whether the page was last told the link is up (None: not told yet). Kept across worlds:
     /// the link outlives a Welcome.
     link_sent: Option<bool>,
+    /// the world the last Welcome named (None: none yet). A Welcome naming it again is a
+    /// reconnect, which keeps the author's build undo (see `reset`).
+    last_world: Option<String>,
     /// this frame's click captured the mouse (set by `client::controls`, which runs first):
     /// that click is not a pick. Cleared at the start of each frame's controls.
     pub pointer_claimed: bool,
 }
 
 impl EditorState {
-    /// A new world (after a Welcome): what the page heard and what it waits on is about the
-    /// last world, so forget it. The entities arrive again and are all reported as new. Edits
-    /// still in flight are dropped without a refusal: the page drops its pending refs on `ready`,
-    /// so there is nobody left to tell.
-    pub(crate) fn reset(&mut self) {
+    /// A Welcome into `world`: what the page heard and what it waits on is about the last world,
+    /// so forget it. The entities arrive again and are all reported as new. Edits still in flight
+    /// are dropped without a refusal: the page drops its pending refs on `ready`, so there is
+    /// nobody left to tell. The author's undo is kept only for a reconnect to the same world (its
+    /// builds, which the server restores under their numbers, see `History::keep_builds`); any
+    /// other world forgets it.
+    pub(crate) fn reset(&mut self, world: &str) {
         self.sent.clear();
         self.tracked.clear();
-        self.history.clear();
+        if self.last_world.as_deref() == Some(world) {
+            self.history.keep_builds();
+        } else {
+            self.history.clear();
+        }
+        self.last_world = Some(world.to_string());
         self.preview.clear();
         self.live = false;
         self.snapshot_due = false;
@@ -698,7 +708,7 @@ mod tests {
         // a new world (a Welcome, so a reconnect) keeps the count: an edit sent before it and its
         // retry after it must not share a number with an edit sent after it
         let mut st = EditorState { next_id: 40, ..Default::default() };
-        st.reset();
+        st.reset("yard");
         assert_eq!(st.fresh_id(), 40);
         assert_eq!(st.fresh_id(), 41);
     }
@@ -751,7 +761,7 @@ mod tests {
     #[test]
     fn editor_reset_clears_the_selection_and_fly_to() {
         let mut st = EditorState { selected: Some(4), fly_to: Some(4), ..Default::default() };
-        st.reset();
+        st.reset("yard");
         assert_eq!((st.selected, st.fly_to), (None, None));
     }
 
@@ -827,7 +837,7 @@ mod tests {
     #[test]
     fn reset_makes_the_next_players_list_go_to_the_page_and_keeps_the_link() {
         let mut st = EditorState { present_sent: Some(vec!["Sam".into()]), link_sent: Some(true), ..Default::default() };
-        st.reset();
+        st.reset("yard");
         assert_eq!(st.present_sent, None);
         assert_eq!(st.link_sent, Some(true));
     }
@@ -838,11 +848,64 @@ mod tests {
         st.slot(Some(1));
         st.sent.insert(EntityId(4), 3);
         st.block = Some("stone".into());
-        st.reset();
+        st.reset("yard");
         assert!(st.sent.is_empty() && st.tracked.is_empty() && !st.snapshot_due && !st.live);
         assert_eq!(st.block, None);
         st.ready();
         assert!(st.snapshot_due && st.live);
+    }
+
+    #[test]
+    fn editor_reset_to_the_same_world_keeps_the_build_undo() {
+        // a reconnect to the same world (a Welcome naming it again): the server restores this
+        // account's kept build under its number, so the author can still undo it
+        let mut st = EditorState::default();
+        st.reset("yard");
+        st.history.sent_build(2, EntityId(8));
+        st.history.done(2, EntityId(8), 40);
+        st.reset("yard");
+        assert_eq!(st.history.take_build(3), Some(2));
+    }
+
+    #[test]
+    fn editor_reset_to_the_same_world_drops_the_entity_steps() {
+        let mut st = EditorState::default();
+        st.reset("yard");
+        st.history.sent_own(1, Some(spawn(1.0)), Some(spawn(2.0)));
+        st.history.done(1, EntityId(4), 5);
+        st.history.sent_build(2, EntityId(8));
+        st.history.done(2, EntityId(8), 40);
+        st.reset("yard");
+        assert!(st.history.take(3, true).is_none(), "an entity step's seq is not trusted on the new link");
+        assert_eq!(st.history.take_build(3), Some(2));
+    }
+
+    #[test]
+    fn editor_reset_to_another_world_clears_the_build_undo() {
+        let mut st = EditorState::default();
+        st.reset("yard");
+        st.history.sent_build(2, EntityId(8));
+        st.history.done(2, EntityId(8), 40);
+        st.reset("sea");
+        assert_eq!(st.history.take_build(3), None);
+        // and coming back to the yard later is a new world too: the sea's steps are gone
+        st.reset("yard");
+        assert_eq!(st.history.take_build(4), None);
+    }
+
+    #[test]
+    fn editor_reset_keeps_the_numbers_so_a_kept_build_is_never_renumbered() {
+        // the count is the page session's: a new edit after a rejoin is not given the number of
+        // a kept build (the server keys kept builds by it)
+        let mut st = EditorState::with_base(40);
+        st.reset("yard");
+        let Slot::Fresh(build) = st.slot(None) else { panic!("a new edit is fresh") };
+        st.history.sent_build(build, EntityId(8));
+        st.history.done(build, EntityId(8), 40);
+        st.reset("yard");
+        assert_eq!(st.fresh_id(), build + 1);
+        let unbuild = st.fresh_id();
+        assert_eq!(st.history.take_build(unbuild), Some(build));
     }
 
     #[test]
