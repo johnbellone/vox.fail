@@ -166,6 +166,17 @@ adds that tag's GitHub release files. Each `v*` tag attaches the desktop game
 `SHA256SUMS.txt`, from `steam.yml`) to its GitHub release. Each `avatar-v*` tag attaches Block
 Avatar (`Block-Avatar-Setup-*.exe`, `Block-Avatar-portable.zip`, from `windows.yml`) to its own.
 
+## Pull request gate
+
+`.github/workflows/ci.yml` runs on every pull request and on each push to `main`. Its jobs:
+
+- `rust`: `cargo test --workspace`, `cargo check --workspace`, `cargo check -p vox-client` for wasm32, and clippy on the lines the pull request adds (`tools/ci/clippy_new.sh`). The tree has older clippy warnings; the check ignores those.
+- `site`: the site's typecheck, tests and build, and the edge Worker's tests, typecheck and build.
+- `docs`: the markdown links (`tools/dev/check_links.sh`), `okf validate knowledge --strict --drift`, actionlint on the workflow files, and `bash -n` on the scripts in `tools/ci/` and `deploy/steam/`. The okf and actionlint releases are pinned and checked against their checksums.
+- `gate`: passes only when `rust`, `site` and `docs` all passed.
+
+To stop a pull request from merging until CI passes, a repository owner adds the job `gate` as a required status check in the branch protection (or ruleset) for `main`. Requiring `gate` alone covers the three jobs above. This repository cannot set that rule itself.
+
 ## Hosting Vox yourself
 
 The same servers run on any Linux machine (Debian 12 / Ubuntu 22.04 or newer). Alternatives:

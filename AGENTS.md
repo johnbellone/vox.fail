@@ -70,7 +70,7 @@ Two products share one Cargo workspace:
 | `knowledge/` | | okf project memory. Use the `okf_*` tools, not file tools. |
 | `source/` | | `vox/`: MagicaVoxel sources for the characters and props; `props/`: prop recipes. |
 | `testdata/`, `demo/` | | Real recordings and visual-test references; demo material. |
-| `.github/workflows/` | | CI: `edge.yml` (site build, Worker tests), `visual.yml`, `avatar-review.yml`, `avatar-request.yml` on pull requests; `release.yml` and `steam.yml` on `v*` tags, `windows.yml` on `avatar-v*` tags (Block Avatar's own tag). **No workflow runs `cargo test --workspace` on a pull request** (bead `vox-6iq.1.1`). |
+| `.github/workflows/` | | CI: `ci.yml` on every pull request and push to `main` (the gate: `cargo test --workspace`, `cargo check` and the wasm32 client check, clippy warnings on the lines a pull request adds, the site and Worker tests and builds, markdown links, `okf validate`, actionlint; branch protection should require its `gate` job), `edge.yml` (site build, Worker tests), `visual.yml`, `avatar-review.yml`, `avatar-request.yml` on pull requests; `release.yml` and `steam.yml` on `v*` tags, `windows.yml` on `avatar-v*` tags (Block Avatar's own tag). |
 | `package.json` | | The Bun workspace (`apps/*`). |
 
 Dependency direction: `vox-art` depends on nothing of ours (not `vox-core`: no cycle); `vox-format` and `vox-graph` use
@@ -372,7 +372,7 @@ From the code review; none are regressions, but know they exist before relying o
   `vox-core::weather` and `vox-world::outdoors`, and the child-spawning for opaque, glass, water
   and flame meshes.
 - The 2026-11-28 audit (okf `status/project-audit-2026-11-28`, beads under `vox-6iq`, bugs #50-#58)
-  found, among others: no workflow runs the Rust tests on a pull request; every pose goes to
+  found, among others: no workflow ran the Rust tests on a pull request (`ci.yml` now does; bead `vox-6iq.1.1`); every pose goes to
   every player in a world, so a world holds about 25-40 players (okf
   `status/player-capacity-estimate`, an estimate); Authority can be farmed by placing and breaking
   one block (#50); the editor's Basic portal limits disagree between world, directory and page
