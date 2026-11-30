@@ -3,7 +3,7 @@ type: Component
 title: "vox-server: One Persistent World"
 description: "A single-world game server: WebSocket in, one thread owns the blocks and the edit order, SQLite for persistence, optional directory reporting."
 tags: [component, vox-server, axum, sqlite, websocket]
-generated: { by: agent/cli, at: "2026-11-28T19:31:25Z" }
+generated: { by: agent/cli, at: "2026-11-30T00:52:20Z" }
 status: stable
 code_refs: [bins/vox-server/src/, bins/vox-server/tests/]
 ---
@@ -65,7 +65,7 @@ Meta `block_m` marks the world as done, and `block_m_at` records when. The first
 - The palette's `block_size` must be 0.25.
 
 ## Directory link
-With `--directory-url` and `VOX_WORLD_SECRET`, the world POSTs a report every minute (who is signed in, where they stand, blocks placed) and fetches plots and portals every 30 s. `--name` must equal the world's id at the directory. These `/api/world/*` endpoints must not be public.
+With `--directory-url` and `VOX_WORLD_SECRET`, the world POSTs a report every minute (who is signed in, where they stand, net blocks placed, whether they moved) and fetches plots and portals every 30 s. `--name` must equal the world's id at the directory. These `/api/world/*` endpoints must not be public.
 
 ## Known gaps
 - No restore UI for owners.

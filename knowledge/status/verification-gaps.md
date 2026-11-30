@@ -3,7 +3,7 @@ type: Status
 title: "Verification Gaps: What Has Never Been Run"
 description: "Everything that is written and unit-tested but never exercised on its real target, with the way to verify each one."
 tags: [status, verification, windows, risk]
-generated: { by: agent/mcp, at: "2026-11-26T15:57:12Z" }
+generated: { by: agent/cli, at: "2026-11-30T00:52:20Z" }
 status: stable
 stale_after: 2026-12-26
 ---
@@ -14,7 +14,7 @@ The largest single risk: the target platform for streamers, **Windows, has never
 
 | Item | Why not yet | How to verify |
 | --- | --- | --- |
-| Windows install, exe icon, no-console subsystem, `%APPDATA%` folder, hotkeys | No Windows host or toolchain used | Tag `v0.1.0`, let `windows.yml` build, install on a clean Windows 11 VM |
+| Windows install, exe icon, no-console subsystem, `%APPDATA%` folder, hotkeys | No Windows host or toolchain used | Tag `avatar-v0.1.0`, let `windows.yml` build, install on a clean Windows 11 VM |
 | OBS virtual camera end to end | Needs Windows and the OBS driver | Pick "OBS Virtual Camera" in Zoom/Discord; measure with `ffmpeg -f dshow ...` (see `docs/avatar/manual.md`) |
 | Live Twitch (IRC events, device-code login), YouTube, Kick | Sandbox network allowlist | A test channel and a second account |
 | Whisper transcription | Not in the default build | `--features whisper` with `ggml-base.en.bin` |

@@ -3,7 +3,7 @@ type: Architecture
 title: "Authority, World Currencies, Feats, Plots, Portals and Raids"
 description: "The player economy and social graph in the directory: the shared Authority currency, what it buys, world coins, the ledger, friends, groups and raid parties."
 tags: [architecture, economy, game-design, directory]
-generated: { by: agent/mcp, at: "2026-11-28T03:24:20Z" }
+generated: { by: agent/cli, at: "2026-11-30T00:52:20Z" }
 status: stable
 code_refs: [bins/vox-directory/src/game.rs, bins/vox-directory/src/people.rs, apps/site/src/features/inventory/, apps/site/src/features/friends/]
 ---
@@ -14,8 +14,8 @@ Code: `bins/vox-directory/src/game.rs` and `people.rs`; pages in `apps/site/src/
 
 ## Authority (AUTH)
 The one currency every world shares.
-- **Earned**: 25 on sign-up; 1 per 10 minutes in a world; 1 per **200** blocks placed (it was 50 until blocks became 0.25 m, and a wall of the same size now takes four times the blocks); up to 60 a day in all; 15 for each raid your party wins.
-- Earnings come from the per-minute world reports, which may report at most 4,800 blocks placed per player.
+- **Earned**: 25 on sign-up; 1 per 10 minutes you move in a world; 1 per **200** net new blocks placed (breaking takes one away, debt kept per account; fire burnouts count against the igniter; issue #50) (it was 50 until blocks became 0.25 m, and a wall of the same size now takes four times the blocks); up to 60 a day in all; 15 for each raid your party wins.
+- Earnings come from the per-minute world reports, which may report at most 4,800 net blocks placed per player, with an `active` flag for presence.
 - It **cannot be sent**; it is spent on feats.
 
 ## Feats (spend AUTH)
