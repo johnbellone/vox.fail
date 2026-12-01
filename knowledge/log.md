@@ -1,5 +1,10 @@
 ## 2026-11-30
 * **Update** [2026-11-30T16:23:36Z]: Updated concept `decisions/block-state-fire-snow-collision.md`. — 0.2.1 adds the Wet state kind; wording of the snow decision corrected
+* **Update** [2026-11-30T23:13:31Z]: Updated concept `decisions/studio-intro-drawn-live.md`. — Paths after the move into the library; input held and aspect-aware framing
+* **Update** [2026-11-30T22:57:38Z]: Updated concept `decisions/studio-intro-drawn-live.md`. — Ink drop chosen and played at the desktop client's start
+* **Update** [2026-11-30T20:20:15Z]: Updated concept `decisions/studio-intro-drawn-live.md`. — Every candidate now uses a shader: toon/halftone, brushed metal, wet ink
+* **Relate** [2026-11-30T04:52:40Z]: Linked `architecture/vox-client-and-web.md` to `decisions/studio-intro-drawn-live.md` (The desktop client's studio intro: drawn live, prototyped as vox-client examples on the intro harness.). — Link the studio intro decision from the client's architecture note.
+* **Creation** [2026-11-30T04:52:35Z]: Documented concept `decisions/studio-intro-drawn-live.md` (Studio intro drawn live in the engine, prototyped as examples). — Studio intro lab built (bead vox-51l); candidate not yet chosen.
 * **Creation** [2026-11-30T02:14:45Z]: Documented concept `decisions/steamworks-crate-optional-feature.md` (Decision: Optional steamworks crate for Steam sign-in (feature steam, off by default)). — Optional steamworks dependency for #36
 * **Relate** [2026-11-30T00:59:51Z]: Linked `decisions/issue-sweep-2026-11-29.md` to `decisions/authority-not-transferable.md` (Authority earning rules changed in the same sweep (net blocks, moving minutes)).
 * **Creation** [2026-11-30T00:52:33Z]: Documented concept `decisions/issue-sweep-2026-11-29.md` (Decision: Open-issue sweep of 2026-11-29 (editor money rules, authority, release tags, Steam ticket)). — Issue sweep decisions
