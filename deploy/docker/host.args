@@ -16,6 +16,12 @@ http://127.0.0.1:7700
 void
 --instances
 --no-snapshots
+# Caps per world (vox-6iq.5.1): 24 players and 20 watchers. These numbers are an estimate from the
+# code, not a measurement; vox-6iq.1.18's load test replaces them.
+--max-players
+24
+--max-watchers
+20
 --world
 void@7780
 --world

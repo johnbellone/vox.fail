@@ -3,10 +3,10 @@
 // servers, the internal routes never do, and the offline answers stand in only when the servers
 // can't be reached.
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { backTo } from "./back";
 import { portFor, toContainer } from "./ports";
-import worker, { encodings, type Env } from "./worker";
+import worker, { encodings, type Env, type WorldsCache } from "./worker";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -232,4 +232,123 @@ test("Accept-Encoding: q=0 refuses an encoding", () => {
   expect(encodings("br;q=0, gzip").has("br")).toBe(false);
   expect(encodings("br;q=0.5").has("br")).toBe(true);
   expect(encodings("").size).toBe(0);
+});
+
+/** A cache that keeps what it's given by URL, as the Cache API does (without the network). */
+class FakeCache implements WorldsCache {
+  kept = new Map<string, Response>();
+  puts = 0;
+  async match(req: Request) {
+    return this.kept.get(req.url)?.clone();
+  }
+  async put(req: Request, res: Response) {
+    this.puts++;
+    this.kept.set(req.url, res.clone());
+  }
+}
+
+describe("GET /api/worlds", () => {
+  const LIST = '{"worlds":[{"id":"void","name":"The Void","url":"/w/void/ws"}],"downloads":[]}';
+  const realNow = Date.now;
+  let now = 0;
+  beforeEach(() => {
+    now = 1_000_000;
+    Date.now = () => now;
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  /** The directory answers /api/worlds with the list (200) or `answer`; "throw" when unreachable. */
+  function directory() {
+    const seen: string[] = [];
+    const state: { answer: number | "throw" } = { answer: 200 };
+    globalThis.fetch = (async (req: Request) => {
+      const path = new URL(req.url).pathname;
+      seen.push(path);
+      if (state.answer === "throw") throw new Error("unreachable");
+      if (path === "/api/worlds" && state.answer === 200) {
+        return new Response(LIST, { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(`server ${state.answer}`, { status: state.answer });
+    }) as typeof fetch;
+    return { seen, state };
+  }
+
+  test("a copy under a minute old answers without the servers", async () => {
+    const { seen } = directory();
+    const cache = new FakeCache();
+    const e: Env = { ...env, CACHE: cache };
+    const first = await worker.fetch(get("/api/worlds"), e);
+    expect(await first.text()).toBe(LIST);
+    now += 30_000;
+    const again = await worker.fetch(get("/api/worlds"), e);
+    expect(again.status).toBe(200);
+    expect(await again.text()).toBe(LIST);
+    expect(again.headers.get("cache-control")).toBe("public, max-age=60");
+    expect(again.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(seen).toEqual(["/api/worlds"]);
+    // a minute on, the servers are asked again
+    now += 31_000;
+    await worker.fetch(get("/api/worlds"), e);
+    expect(seen).toEqual(["/api/worlds", "/api/worlds"]);
+  });
+
+  test("a miss goes to the servers once and is kept under a synthetic key", async () => {
+    const { seen } = directory();
+    const cache = new FakeCache();
+    const r = await worker.fetch(get("/api/worlds"), { ...env, CACHE: cache });
+    expect(await r.text()).toBe(LIST);
+    expect(seen).toEqual(["/api/worlds"]);
+    expect(cache.puts).toBe(1);
+    expect([...cache.kept.keys()]).toEqual(["https://vox.fail/__cache/api/worlds"]);
+  });
+
+  for (const down of [502, 530, "throw"] as const) {
+    test(`when the servers are down (${down}), the last copy answers, marked no-store`, async () => {
+      const { seen, state } = directory();
+      const cache = new FakeCache();
+      const e: Env = { ...env, CACHE: cache };
+      await worker.fetch(get("/api/worlds"), e);
+      now += 5 * 60_000;
+      state.answer = down;
+      const r = await worker.fetch(get("/api/worlds"), e);
+      expect(r.status).toBe(200);
+      expect(await r.text()).toBe(LIST);
+      expect(r.headers.get("cache-control")).toBe("no-store");
+      expect(r.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(seen).toEqual(["/api/worlds", "/api/worlds"]);
+      expect(cache.puts).toBe(1);
+    });
+  }
+
+  test("with no copy and the servers down, it's the offline 503", async () => {
+    const { state } = directory();
+    const cache = new FakeCache();
+    state.answer = 530;
+    const r = await worker.fetch(get("/api/worlds", { accept: "application/json" }), { ...env, CACHE: cache });
+    expect(r.status).toBe(503);
+    expect(((await r.json()) as { error: string }).error).toStartWith("vox is offline");
+    expect(cache.puts).toBe(0);
+  });
+
+  test("only a plain GET of /api/worlds is kept: POST, a query, other /api/ paths and the directory's 503 are not", async () => {
+    const { seen, state } = directory();
+    const cache = new FakeCache();
+    const e: Env = { ...env, CACHE: cache };
+    await worker.fetch(new Request("https://vox.fail/api/worlds", { method: "POST" }), e);
+    await worker.fetch(get("/api/worlds?x=1"), e);
+    await worker.fetch(get("/api/me"), e);
+    await worker.fetch(get("/api/me"), e);
+    expect(seen).toEqual(["/api/worlds", "/api/worlds", "/api/me", "/api/me"]);
+    expect(cache.puts).toBe(0);
+    state.answer = 503;
+    for (let i = 0; i < 2; i++) {
+      const r = await worker.fetch(get("/api/worlds"), e);
+      expect(r.status).toBe(503);
+      expect(await r.text()).toBe("server 503");
+    }
+    expect(cache.puts).toBe(0);
+    expect(seen.length).toBe(6);
+  });
 });

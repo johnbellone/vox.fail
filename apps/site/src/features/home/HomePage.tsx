@@ -21,7 +21,7 @@ export function HomePage() {
 
   return (
     <>
-    <LiveWorld />
+    <LiveWorld worlds={worlds.data} />
     <Container size="lg" component="main" py={{ base: "xl", sm: 80 }}>
       <SimpleGrid cols={{ base: 1, md: 2 }} spacing={{ base: "xl", md: 64 }} style={{ alignItems: "center" }}>
         <Pitch />

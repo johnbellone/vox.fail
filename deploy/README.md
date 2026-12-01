@@ -211,6 +211,13 @@ the container image in `docker/`, or the Helm chart in `helm/` for Kubernetes (s
      raid parties' copies of the dungeons.
    - `vox-world@.service` runs one world per unit instead. Its `/etc/vox/<id>.env` holds `PORT`
      and `SEED`.
+   - Caps per world: 24 players and 20 watchers, set by `--max-players 24 --max-watchers 20` in
+     `vox-host.service`, in `docker/host.args` (vox.fail's container) and in the Helm chart's
+     `worldDefaults`. These are estimates from the code, not measurements (vox-6iq.5.1); the load
+     test (vox-6iq.1.18) replaces them. The Rust defaults (`vox-server`'s `Config`) are still 100 players
+     and 200 watchers; they apply only where no flag is given. A dungeon instance keeps the 20
+     watchers and takes its own party size (`--instance-players`, 8). `vox-world@.service` has no
+     caps flags, so it runs the 100 and 200 defaults.
 5. **Expose it** through a Cloudflare Tunnel, with no open ports. `cloudflared/config.yml` is a
    locally managed tunnel's routes, for one world per port:
    - `cloudflared tunnel create vox`, then `cloudflared tunnel route dns vox <your host>`;

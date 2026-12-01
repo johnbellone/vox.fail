@@ -36,7 +36,7 @@
 
 use std::path::{Path, PathBuf};
 
-use vox_host::{Atlas, Host, Instances, Options, Spec};
+use vox_host::{Atlas, Host, Instances, Options, Spec, hosted_config};
 
 #[tokio::main]
 async fn main() {
@@ -65,18 +65,14 @@ async fn main() {
     for w in &worlds {
         let (id, seed, alias) = parse_world(w).unwrap_or_else(|e| panic!("--world {w}: {e}"));
         let seed = seed.map(PathBuf::from).unwrap_or_else(|| game.join(format!("levels/{id}.json")));
-        let mut cfg = vox_server::Config::new(data_dir.join(format!("{id}.db")), palette.clone());
-        cfg.block_size = vox_core::block_size(&blocks).unwrap_or_else(|e| panic!("{e}"));
-        cfg.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
-        cfg.blocks_json = Some(blocks.clone());
+        // the shared flags (caps, snapshots, ...) reach every world this way, instances and tiles too
+        let mut cfg = hosted_config(data_dir.join(format!("{id}.db")), palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
         cfg.name = id.clone();
         cfg.seed = std::fs::read_to_string(&seed).ok();
         if cfg.seed.is_none() {
             eprintln!("vox-host: no seed level at {} for \"{id}\": a new world there starts empty", seed.display());
         }
         cfg.level = seed.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        vox_server::flags::apply(&mut cfg, &args).unwrap_or_else(|e| panic!("{e}"));
-        vox_server::flags::listening(&mut cfg, &listen, true);
         let keep = keep.contains(&id);
         specs.push(Spec { id, aliases: alias.into_iter().collect(), cfg, keep });
     }
@@ -87,12 +83,7 @@ async fn main() {
     let instances = args.iter().position(|a| a == "--instances").map(|i| {
         let dir = args.get(i + 1).filter(|v| !v.starts_with("--")).map_or_else(|| game.join("levels/dungeons"), PathBuf::from);
         let secret = std::env::var("VOX_WORLD_SECRET").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| panic!("--instances needs VOX_WORLD_SECRET (the directory's)"));
-        let mut base = vox_server::Config::new(":memory:", palette.clone());
-        base.block_size = vox_core::block_size(&blocks).unwrap_or_else(|e| panic!("{e}"));
-        base.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
-        base.blocks_json = Some(blocks.clone());
-        vox_server::flags::apply(&mut base, &args).unwrap_or_else(|e| panic!("{e}"));
-        vox_server::flags::listening(&mut base, &listen, true);
+        let base = hosted_config(":memory:", palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
         let minutes = |k: &str, d: f64| arg(k).map_or(d, |v| v.parse().ok().filter(|m: &f64| m.is_finite() && *m >= 1.0).unwrap_or_else(|| panic!("{k} takes minutes, at least 1")));
         let count = |k: &str, d: usize| arg(k).map_or(d, |v| v.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| panic!("{k} takes a number")));
         Instances {
@@ -113,12 +104,7 @@ async fn main() {
             let (dims, seed) = rest.split_once('@').map_or((rest, "1"), |(d, s)| (d, s));
             let (wd, ht) = dims.split_once('x').unwrap_or_else(|| bad_atlas(a));
             let n = |s: &str| s.parse::<i32>().ok().filter(|n| *n > 0).unwrap_or_else(|| bad_atlas(a));
-            let mut base = vox_server::Config::new(data_dir.join(format!("atlas-{name}.db")), palette.clone());
-            base.block_size = vox_core::block_size(&blocks).unwrap_or_else(|e| panic!("{e}"));
-            base.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
-            base.blocks_json = Some(blocks.clone());
-            vox_server::flags::apply(&mut base, &args).unwrap_or_else(|e| panic!("{e}"));
-            vox_server::flags::listening(&mut base, &listen, true);
+            let base = hosted_config(data_dir.join(format!("atlas-{name}.db")), palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
             let snapshots = base.snapshots.is_some();
             Atlas { name: name.into(), seed: seed.parse().unwrap_or_else(|_| bad_atlas(a)), size: [n(wd), n(ht)], base, data: data_dir.clone(), snapshots }
         })

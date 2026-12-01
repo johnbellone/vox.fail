@@ -46,7 +46,8 @@ image, runs the directory and every world (vox-host). It sits behind the existin
 (`apps/edge`) as a **Durable Object**. It sleeps when nobody is using it, and wakes on the next
 sign-in or world visit. The data stays in **SQLite**, as today. **Litestream** streams every
 change to an **R2** bucket and restores the databases when the container starts. The Worker
-serves the pages and game files itself, so browsing vox.fail never wakes the container.
+serves the pages and game files itself, so loading a page does not wake the container by itself;
+the calls the page makes do (see [What wakes the container](#what-wakes-the-container)).
 
 The owner's choices (2026-11-27):
 - SQLite with Litestream to R2, not a rewrite for D1;
@@ -173,6 +174,29 @@ Both processes get `VOX_WORLD_SECRET`. The directory also gets the Discord and S
   `deploy/README.md`.
 - The systemd units, the Docker image and the Helm chart stay, for anyone who hosts Vox
   themselves.
+
+## What wakes the container
+
+Checked in `apps/edge/src/worker.ts`, `container.ts` and `apps/site/src/components/LiveWorld.tsx`
+(vox-6iq.5.2):
+
+- **Not the Worker's own files:** the pages, `/pkg/`, `/assets/`, `/data/`, `/_offline/`.
+- **`/api/worlds`** (GET, exact path, no query) is answered from a copy kept a minute
+  (`caches.default`; only 200 answers are kept). The copy is per Cloudflare location:
+  `caches.default` is not shared across data centres. A fresh copy never reaches the container.
+  A miss does, and at each location a miss after the minute wakes a sleeping container: the
+  Worker can't tell asleep from awake without waking it. The one-hour copy is the most it is
+  kept; Cloudflare may evict it sooner. When the servers are down, the last copy answers with
+  `no-store` instead of the 503.
+- **`/api/me`** is not cached and goes to the container on every page view, so a page view still
+  wakes a sleeping container. Answering it without waking would need the sign-in state outside
+  the container; not done. Bead `vox-6iq.5.2` is therefore only partly met: `/api/worlds` is
+  kept, `/api/me` still wakes the container.
+- **The live view** does not start on the page view. A visitor clicks "Watch live", and it
+  starts only in a tab that is showing. Its watcher socket keeps the container awake while it
+  runs (`container.ts` renews the timeout while sockets are open). Stopping it after ten
+  minutes in a hidden tab needs a client stop export: bead `vox-461`.
+- The container sleeps after 15 minutes (`IDLE_MS`) with no requests and no open sockets.
 
 ## Costs and limits
 

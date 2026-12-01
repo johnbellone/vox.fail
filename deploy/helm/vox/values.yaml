@@ -97,8 +97,9 @@ worlds:
 
 # What every world gets unless its entry says otherwise (any of these keys can go on a world).
 worldDefaults:
-  maxPlayers: 100
-  maxWatchers: 200
+  # caps per world (vox-6iq.5.1): an estimate until the load test (vox-6iq.1.18) says otherwise
+  maxPlayers: 24
+  maxWatchers: 20
   # let people in without signing in at the directory too
   guests: false
   snapshots:
