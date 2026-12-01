@@ -389,15 +389,28 @@ mod tests {
 
     #[test]
     fn playback_clock_runs_without_a_sound_card() {
-        // in CI there's no output device: the clock must still advance at real speed
+        // in CI there's no output device: the clock must still advance at real speed.
+        // Poll against a deadline rather than sleep a fixed time: a loaded machine may wake
+        // late or sleep long. The clock may not run faster than the real time that has passed.
+        // The start is taken before the thread is spawned, so the clock's own start is never later.
+        let start = std::time::Instant::now();
         let p = Playback::start(
             Arc::new(vec![0.0; 16000]),
             16000,
             Some("no-such-device-xyz".into()),
         );
-        std::thread::sleep(Duration::from_millis(300));
-        let t = p.played_s(16000);
-        assert!(t > 0.15 && t <= 1.0, "{t}");
+        let deadline = start + Duration::from_secs(5);
+        let mut t = p.played_s(16000);
+        while t <= 0.15 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            t = p.played_s(16000);
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        assert!(t > 0.15, "clock did not pass 0.15 s before the 5 s deadline: {t}");
+        assert!(
+            f64::from(t) <= elapsed + 0.25,
+            "clock ran ahead of real time: {t} s played in {elapsed:.3} s"
+        );
         p.stop();
     }
 }

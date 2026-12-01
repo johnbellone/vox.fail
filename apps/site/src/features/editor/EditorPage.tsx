@@ -27,6 +27,10 @@ import {
   cleared,
   dropEdit,
   type Edits,
+  type History,
+  historyButtons,
+  historyNone,
+  historyOf,
   kindOf,
   nobody,
   type Presence,
@@ -38,6 +42,7 @@ import {
   refuseEdit,
   resendEdit,
   retryCommand,
+  stepAction,
   rowOfKind,
   type RowOf,
   type Entities,
@@ -112,6 +117,8 @@ export function EditorPage() {
   const [selected, setSelected] = useState<number | null>(null);
   // who else is here, and whether the link to the world is up (see state.ts)
   const [presence, setPresence] = useState<Presence>(nobody);
+  // the undo and redo depths the client last said (see the `history` event)
+  const [history, setHistory] = useState<History>(historyNone);
   /** what the client says the selected node would build */
   const [nodePreview, setNodePreview] = useState<NodePreview>();
   // the world's block names (from `ready`) and the one the page has chosen to paint with
@@ -201,6 +208,9 @@ export function EditorPage() {
         case "done":
           setRefusal(undefined);
           setEdits((prev) => settleEdit(prev, e));
+          break;
+        case "history":
+          setHistory((prev) => historyOf(prev, e));
           break;
         case "spot":
           spotSeq.current += 1;
@@ -312,15 +322,25 @@ export function EditorPage() {
     send({ type: "select", entity: null });
     return true;
   };
+  // Undo and Redo as the buttons do (stepAction decides): nothing when the button is empty or the
+  // link is down; a paid step opens the same confirm the button opens (its trigger is marked for the
+  // key), and only that confirm sends it. A paid step is never sent from here.
+  const takeStep = (kind: "undo" | "redo"): boolean => {
+    const trigger = document.querySelector<HTMLButtonElement>(`[data-shortcut="${kind}"]`);
+    const action = stepAction(historyButtons(history, presence.up)[kind], trigger !== null && !trigger.disabled);
+    if (action === "send") {
+      send({ type: kind });
+      return true;
+    }
+    if (action === "confirm" && trigger) {
+      trigger.click();
+      return true;
+    }
+    return false;
+  };
   useEditorShortcuts({
-    undo: () => {
-      send({ type: "undo" });
-      return true;
-    },
-    redo: () => {
-      send({ type: "redo" });
-      return true;
-    },
+    undo: () => takeStep("undo"),
+    redo: () => takeStep("redo"),
     remove: askRemove,
     deselect,
     linkUp: presence.up !== false,
@@ -436,6 +456,7 @@ export function EditorPage() {
         canAdvanced={canAdvanced}
         players={presence.players}
         up={presence.up}
+        history={history}
         onUndo={() => send({ type: "undo" })}
         onRedo={() => send({ type: "redo" })}
       />

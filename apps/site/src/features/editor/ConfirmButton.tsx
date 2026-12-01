@@ -13,20 +13,23 @@ interface Props {
   /** the confirm button's text, e.g. "Remove" or "Build" */
   confirmLabel: string;
   kind: ConfirmKind;
-  /** a paid (keyed) portal: the question says the removal refunds nothing */
+  /** a paid (keyed) portal: the question says the removal refunds only in its first minute */
   keyed?: boolean;
   color?: string;
   disabled?: boolean;
+  /** the trigger's size (the header's buttons are small) */
+  size?: "xs" | "sm";
   onConfirm: () => void;
-  /** marks the trigger so the Delete key can open this same confirm (see EditorPage) */
-  shortcut?: "remove";
+  /** marks the trigger so a key can open this same confirm (see EditorPage): Delete for the remove,
+   *  Ctrl+Z and Ctrl+Y for a paid undo or redo (stepAction in state.ts decides it) */
+  shortcut?: "remove" | "undo" | "redo";
 }
 
-export function ConfirmButton({ label, confirmLabel, kind, keyed = false, color, disabled, onConfirm, shortcut }: Props) {
+export function ConfirmButton({ label, confirmLabel, kind, keyed = false, color, disabled, size = "sm", onConfirm, shortcut }: Props) {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Button size="sm" variant="default" color={color} onClick={() => setOpen(true)} disabled={disabled} data-shortcut={shortcut}>
+      <Button size={size} variant="default" color={color} onClick={() => setOpen(true)} disabled={disabled} data-shortcut={shortcut}>
         {label}
       </Button>
       <Modal opened={open} onClose={() => setOpen(false)} title={confirmLabel} size="sm" centered>

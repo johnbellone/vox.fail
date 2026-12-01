@@ -54,6 +54,11 @@ Undo takes back your last change, and redo puts it back. The editor keeps the la
 Undo only ever takes back your own changes. If someone else has changed the same thing since,
 the undo is refused and nothing is overwritten.
 
+A paid portal costs 30 Authority. Taking one back with Undo refunds its Authority only if you
+placed it within the last minute; after that, it is gone with no refund. Putting a paid portal
+back as a new purchase costs 30 Authority again. Undo and Redo ask first when they would do either,
+and say which one it is.
+
 ## Advanced
 
 Advanced is for the world's owner and its editors (the owner may add up to 32 editors). It adds:

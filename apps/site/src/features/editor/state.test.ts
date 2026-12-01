@@ -5,7 +5,19 @@ import { describe, expect, test } from "bun:test";
 import type { Change, Component, Prop } from "../../game/editor";
 import type { Dest, Event, Portal } from "../../game/editor";
 import { isCommand, readEvent } from "../../game/editor";
-import { confirmTextFor, followState, nobody, playerNames, presenceOf, sameValue, shownName } from "./state";
+import {
+  confirmTextFor,
+  followState,
+  historyButtons,
+  historyNone,
+  historyOf,
+  nobody,
+  playerNames,
+  presenceOf,
+  sameValue,
+  shownName,
+  stepAction,
+} from "./state";
 import type { Node } from "../../game/editor";
 import { biomeFormOf, biomeName, biomePaintOf, newBiomeFormOf, newNodeFormOf, nodeFormOf, nodeOf, recipeProblem } from "./state";
 import type { Item } from "../../api/types";
@@ -890,8 +902,8 @@ describe("sameValue", () => {
 });
 
 describe("confirmTextFor", () => {
-  test("a paid (keyed) portal says that removing it refunds nothing", () => {
-    expect(confirmTextFor("remove", true)).toBe("Removing a paid portal refunds nothing.");
+  test("a paid (keyed) portal says that removing it refunds only in its first minute", () => {
+    expect(confirmTextFor("remove", true)).toBe("Removing a paid portal refunds its Authority only if it was placed in the last minute.");
   });
 
   test("an unpaid entity gets the plain question", () => {
@@ -901,5 +913,92 @@ describe("confirmTextFor", () => {
   test("Build asks, whether or not the node is keyed", () => {
     expect(confirmTextFor("build", false)).toBe("Build this node into blocks? You can undo the build, but not redo it.");
     expect(confirmTextFor("build", true)).toBe("Build this node into blocks? You can undo the build, but not redo it.");
+  });
+});
+
+describe("undo and redo depths", () => {
+  const depths = (e: unknown) => readEvent(e) as Event;
+
+  const none = { undoBuys: false, undoTakesBack: false, redoBuys: false, redoTakesBack: false };
+
+  test("nothing is known until the editor says: both buttons are empty", () => {
+    expect(historyButtons(historyNone(), null)).toEqual({
+      undo: { enabled: false, kind: null },
+      redo: { enabled: false, kind: null },
+    });
+  });
+
+  test("a history event sets the depths and the four paid flags", () => {
+    const e = depths({ type: "history", undo: 2, redo: 1, undo_buys: true, undo_takes_back: false, redo_buys: false, redo_takes_back: true });
+    expect(historyOf(historyNone(), e)).toEqual({
+      undo: 2,
+      redo: 1,
+      undoBuys: true,
+      undoTakesBack: false,
+      redoBuys: false,
+      redoTakesBack: true,
+    });
+  });
+
+  test("other events leave the depths as they were (the same object)", () => {
+    const h = historyNone();
+    expect(historyOf(h, { type: "link", up: true })).toBe(h);
+  });
+
+  test("undo is enabled with a step to take, redo with one to redo", () => {
+    expect(historyButtons({ undo: 1, redo: 0, ...none }, true)).toEqual({
+      undo: { enabled: true, kind: null },
+      redo: { enabled: false, kind: null },
+    });
+    expect(historyButtons({ undo: 0, redo: 2, ...none, redoBuys: true }, true)).toEqual({
+      undo: { enabled: false, kind: null },
+      redo: { enabled: true, kind: "buy" },
+    });
+  });
+
+  test("a paid next step asks first, a buy or a take-back by what it does; the link down disables both", () => {
+    const h = { undo: 1, redo: 1, undoTakesBack: true, redoBuys: true, undoBuys: false, redoTakesBack: false };
+    expect(historyButtons(h, true)).toEqual({
+      undo: { enabled: true, kind: "take-back" },
+      redo: { enabled: true, kind: "buy" },
+    });
+    expect(historyButtons(h, false)).toEqual({
+      undo: { enabled: false, kind: "take-back" },
+      redo: { enabled: false, kind: "buy" },
+    });
+    expect(historyButtons(h, null).undo.enabled).toBe(true);
+  });
+
+  test("an undo that buys asks for the purchase, not the take-back", () => {
+    expect(historyButtons({ undo: 1, redo: 0, ...none, undoBuys: true }, true).undo.kind).toBe("buy");
+  });
+});
+
+describe("confirmTextFor the paid portal history kinds", () => {
+  test("taking back a paid portal says the refund needs the last minute", () => {
+    expect(confirmTextFor("take-back", false)).toBe(
+      "Taking back a paid portal refunds its Authority only if it was placed in the last minute.",
+    );
+  });
+
+  test("putting a paid portal back is a new purchase of 30 Authority", () => {
+    expect(confirmTextFor("buy", false)).toBe("This puts the portal back as a new purchase: 30 Authority.");
+  });
+});
+
+describe("stepAction: what a key for undo or redo does", () => {
+  test("an empty or unlinked step is ignored", () => {
+    expect(stepAction({ enabled: false, kind: null }, true)).toBe("ignore");
+    expect(stepAction({ enabled: false, kind: "buy" }, true)).toBe("ignore");
+  });
+
+  test("a plain step is sent", () => {
+    expect(stepAction({ enabled: true, kind: null }, false)).toBe("send");
+  });
+
+  test("a paid step opens its confirm, never sends: with the trigger there it confirms, without it nothing happens", () => {
+    expect(stepAction({ enabled: true, kind: "buy" }, true)).toBe("confirm");
+    expect(stepAction({ enabled: true, kind: "take-back" }, true)).toBe("confirm");
+    expect(stepAction({ enabled: true, kind: "take-back" }, false)).toBe("ignore");
   });
 });

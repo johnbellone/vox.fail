@@ -27,8 +27,18 @@ describe("editor samples", () => {
       ["block", "build", "create", "fly_to", "prop", "redo", "remove", "select", "set", "tool", "undo"],
     );
     expect([...types(samples.events)].sort()).toEqual(
-      ["done", "entities", "here", "link", "node_preview", "picked", "prop_spot", "ready", "refused", "selected", "spot"],
+      ["done", "entities", "here", "history", "link", "node_preview", "picked", "prop_spot", "ready", "refused", "selected", "spot"],
     );
+  });
+
+  test("a history event reads its depths and the four paid flags, and refuses a missing or mistyped one", () => {
+    const h = { type: "history", undo: 2, redo: 1, undo_buys: false, undo_takes_back: true, redo_buys: true, redo_takes_back: false } as const;
+    expect(readEvent(h)).toEqual(h);
+    expect(isEvent(h)).toBe(true);
+    expect(readEvent({ type: "history", undo: 2, redo: 1, undo_buys: false, undo_takes_back: true, redo_buys: true })).toBeNull();
+    expect(readEvent({ ...h, undo: -1 })).toBeNull();
+    expect(readEvent({ ...h, redo_takes_back: "no" })).toBeNull();
+    expect(readEvent({ ...h, extra: 1 })).toEqual(h);
   });
 });
 
