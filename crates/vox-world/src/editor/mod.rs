@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bevy::prelude::*;
 use crate::client::HAND_REQUESTS;
+use vox_core::edit::{PlotArea, Role};
 use vox_core::entity::{Component, EntityId, EntityWhy};
 use vox_core::wire::ToServer;
 
@@ -115,12 +116,49 @@ pub struct EditorState {
     /// the world the last Welcome named (None: none yet). A Welcome naming it again is a
     /// reconnect, which keeps the author's build undo (see `reset`).
     last_world: Option<String>,
+    /// the player's rights in this world, as the page sent them (`Command::Rules`). None until it
+    /// does: the rights are then unknown, and the preview judges as it always did (see
+    /// [`EditorState::rights`]). Kept across a reconnect to the same world only.
+    pub rules: Option<PlayerRules>,
     /// this frame's click captured the mouse (set by `client::controls`, which runs first):
     /// that click is not a pick. Cleared at the start of each frame's controls.
     pub pointer_claimed: bool,
 }
 
+/// A player's rights in a world as the directory answered (`Command::Rules`). The client never
+/// decides these: they only let the preview refuse what the server would, before the click.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerRules {
+    pub account: u64,
+    pub role: Role,
+    pub plots: Vec<PlotArea>,
+}
+
+impl PlayerRules {
+    /// From the command's fields. An unknown role is the stricter one (a builder), and each plot
+    /// is the account's own (its builders are just the account).
+    pub fn new(account: u64, role: &str, plots: &[[i32; 4]]) -> PlayerRules {
+        let role = if role == "editor" { Role::Editor } else { Role::Builder };
+        let plots = plots
+            .iter()
+            .take(bridge::MAX_RULE_PLOTS)
+            .map(|&[x0, z0, x1, z1]| PlotArea { x0, z0, x1, z1, builders: vec![account] })
+            .collect();
+        PlayerRules { account, role, plots }
+    }
+}
+
 impl EditorState {
+    /// The rights the rules are judged with: the page's rules when it has sent them. Until then
+    /// the old placeholder stands (an Editor with no plots, and the account 0 the Editor rule
+    /// does not read), so a doorway is never refused on rights the client has not been told.
+    pub fn rights(&self) -> (Role, Option<u64>, &[PlotArea]) {
+        match &self.rules {
+            Some(r) => (r.role, Some(r.account), &r.plots),
+            None => (Role::Editor, Some(0), &[]),
+        }
+    }
+
     /// A Welcome into `world`: what the page heard and what it waits on is about the last world,
     /// so forget it. The entities arrive again and are all reported as new. Edits still in flight
     /// are dropped without a refusal: the page drops its pending refs on `ready`, so there is
@@ -134,6 +172,10 @@ impl EditorState {
             self.history.keep_builds();
         } else {
             self.history.clear();
+        }
+        // the rights are the last world's: the page sends them again for this one
+        if self.last_world.as_deref() != Some(world) {
+            self.rules = None;
         }
         self.last_world = Some(world.to_string());
         self.preview.clear();
@@ -414,6 +456,10 @@ fn apply_commands(
                     outbox.0.push(refusal);
                     continue;
                 }
+            }
+            Command::Rules { account, role, plots } => {
+                state.rules = Some(PlayerRules::new(*account, role, plots));
+                continue;
             }
             Command::Create { .. } | Command::Set { .. } | Command::Remove { .. } => {}
         }
@@ -858,6 +904,28 @@ mod tests {
         assert_eq!(link_news(Some(true), false), Some(false));
         assert_eq!(link_news(Some(false), false), None);
         assert_eq!(link_news(Some(false), true), Some(true));
+    }
+
+    #[test]
+    fn rules_are_kept_for_the_same_world_and_forgotten_for_another() {
+        let mut s = EditorState::default();
+        s.reset("yard");
+        // with no rules sent, the old placeholder stands
+        assert_eq!(s.rights(), (Role::Editor, Some(0), &[][..]));
+        s.rules = Some(PlayerRules::new(7, "builder", &[[0, 0, 4, 4]]));
+        assert_eq!(s.rights().0, Role::Builder);
+        assert_eq!(s.rights().1, Some(7));
+        assert_eq!(s.rights().2[0].builders, vec![7]);
+        s.reset("yard");
+        assert!(s.rules.is_some(), "a reconnect to the same world keeps the rights");
+        s.reset("void");
+        assert!(s.rules.is_none(), "another world's rights are not carried over");
+    }
+
+    #[test]
+    fn an_unknown_role_is_the_stricter_builder() {
+        assert_eq!(PlayerRules::new(7, "owner", &[]).role, Role::Builder);
+        assert_eq!(PlayerRules::new(7, "editor", &[]).role, Role::Editor);
     }
 
     #[test]

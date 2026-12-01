@@ -10,7 +10,7 @@ import { useApi } from "../../api/hooks";
 import type { Inventory, Me, Token, WorldEntry, Worlds } from "../../api/types";
 import { loadClient, webgpuProblem } from "../../game/wasm";
 import { setPageContext } from "../../report/context";
-import { type Command, type NodePreview, type Tool, onEvent, sendCommand } from "../../game/editor";
+import { type Command, type NodePreview, type Tool, isCurrentWorld, onEvent, rulesCommand, sendCommand } from "../../game/editor";
 import { chooseBlock } from "./BlockPalette";
 import { EditorHeader, type Mode } from "./EditorHeader";
 import { EntityList } from "./EntityList";
@@ -101,6 +101,27 @@ function useEditorShortcuts(actions: ShortcutActions) {
   }, []);
 }
 
+/** Sends the player's rights in `world` to the client, from the directory's `GET /api/plots/mine`.
+ *  Once per ready; a failure leaves the client with its defaults (the server still decides every
+ *  edit), and is only noted in the console. `current` is the world the client is in now: an answer
+ *  that arrives after the player has moved on is dropped, not sent. */
+async function sendRights(world: string, current: { readonly current: string | undefined }): Promise<void> {
+  try {
+    const res = await fetch(`/api/plots/mine?world=${encodeURIComponent(world)}`, { cache: "no-store" });
+    if (!res.ok) {
+      console.warn(`editor: the rights for ${world} did not load (${res.status})`);
+      return;
+    }
+    const body: unknown = await res.json();
+    if (!isCurrentWorld(world, current.current)) return;
+    const c = rulesCommand(body);
+    if (c) sendCommand(c);
+    else console.warn(`editor: the rights for ${world} were not read`);
+  } catch (err) {
+    console.warn("editor: the rights were not sent", err);
+  }
+}
+
 export function EditorPage() {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [world, setWorld] = useState<WorldEntry>();
@@ -133,6 +154,8 @@ export function EditorPage() {
     editsRef.current = edits;
   }, [edits]);
   const nextRef = useRef(1);
+  // the world the client's last `ready` named: a rights answer for any other world is dropped
+  const readyWorld = useRef<string | undefined>(undefined);
   // stable, so the new-portal form's close effect runs when its edit settles, not on every render
   const closeSpot = useCallback(() => setSpot(undefined), []);
   // where the Prop tool last marked a spot: a place-prop form opens there, keyed by its number
@@ -188,6 +211,9 @@ export function EditorPage() {
           } catch (err) {
             setNotice(messageOf(err));
           }
+          // the player's rights here, so the ghost is red where the server would refuse (see sendRights)
+          readyWorld.current = e.world;
+          void sendRights(e.world, readyWorld);
           break;
         case "entities":
           setEntities((prev) => applyChanges(prev, e.changes));

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BIOME_IDS, type Component, type Event, isCommand, isComponent, isEvent, onEvent, readComponent, readEvent } from "./editor";
+import { BIOME_IDS, type Component, type Event, isCommand, isComponent, isCurrentWorld, isEvent, onEvent, readComponent, readEvent, rulesCommand } from "./editor";
 
 const samples = JSON.parse(readFileSync(new URL("./editor.samples.json", import.meta.url), "utf8")) as {
   commands: unknown[];
@@ -24,7 +24,7 @@ describe("editor samples", () => {
   test("the samples cover every command and event type", () => {
     const types = (xs: unknown[]) => new Set(xs.map((x) => (x as { type: string }).type));
     expect([...types(samples.commands)].sort()).toEqual(
-      ["block", "build", "create", "fly_to", "prop", "redo", "remove", "select", "set", "tool", "undo"],
+      ["block", "build", "create", "fly_to", "prop", "redo", "remove", "rules", "select", "set", "tool", "undo"],
     );
     expect([...types(samples.events)].sort()).toEqual(
       ["done", "entities", "here", "history", "link", "node_preview", "picked", "prop_spot", "ready", "refused", "selected", "spot"],
@@ -452,5 +452,59 @@ describe("painted biomes", () => {
     ]) {
       expect(isComponent(bad)).toBe(false);
     }
+  });
+});
+
+describe("rulesCommand", () => {
+  const plot = { x0: 49, z0: 49, x1: 113, z1: 113, builders: [7] };
+
+  test("a builder's answer becomes a builder's rules, with its plot rectangles", () => {
+    expect(rulesCommand({ account: 7, role: "builder", plots: [plot] })).toEqual({
+      type: "rules",
+      account: 7,
+      role: "builder",
+      plots: [[49, 49, 113, 113]],
+    });
+  });
+
+  test("the editor role is kept, and anything else is a builder", () => {
+    expect(rulesCommand({ account: 7, role: "editor", plots: [] })).toMatchObject({ role: "editor", plots: [] });
+    expect(rulesCommand({ account: 7, role: "owner", plots: [] })).toMatchObject({ role: "builder" });
+    expect(rulesCommand({ account: 7, plots: [] })).toMatchObject({ role: "builder" });
+  });
+
+  test("the answer's extra fields are not sent, and the command is a Command", () => {
+    const c = rulesCommand({ account: 7, role: "builder", plots: [{ x0: 0, z0: 0, x1: 4, z1: 4, extra: 1 }] });
+    expect(Object.keys(c ?? {}).sort()).toEqual(["account", "plots", "role", "type"]);
+    expect(isCommand(c)).toBe(true);
+  });
+
+  test("more than 64 plots are cut to 64", () => {
+    const plots = Array.from({ length: 100 }, (_, i) => ({ x0: i, z0: 0, x1: i + 1, z1: 1 }));
+    const c = rulesCommand({ account: 7, role: "builder", plots });
+    expect(c && c.type === "rules" ? c.plots.length : -1).toBe(64);
+    expect(isCommand(c)).toBe(true);
+  });
+
+  test("a malformed plot is left out and the rest are kept", () => {
+    const c = rulesCommand({ account: 7, role: "builder", plots: [{ x0: 1, z0: 2, x1: 3 }, { x0: 0.5, z0: 0, x1: 1, z1: 1 }, plot] });
+    expect(c).toMatchObject({ plots: [[49, 49, 113, 113]] });
+  });
+
+  test("bad answers give nothing, so the client keeps its defaults", () => {
+    expect(rulesCommand(null)).toBeNull();
+    expect(rulesCommand("editor")).toBeNull();
+    expect(rulesCommand({ role: "builder", plots: [] })).toBeNull();
+    expect(rulesCommand({ account: -1, role: "builder", plots: [] })).toBeNull();
+    expect(rulesCommand({ account: 7, role: "builder" })).toBeNull();
+  });
+});
+
+describe("isCurrentWorld", () => {
+  test("an answer is for the current world only when the client is still in the world it asked about", () => {
+    expect(isCurrentWorld("yard", "yard")).toBe(true);
+    expect(isCurrentWorld("yard", "void")).toBe(false);
+    // no ready yet: nothing is current, so no answer is applied
+    expect(isCurrentWorld("yard", undefined)).toBe(false);
   });
 });

@@ -193,6 +193,19 @@
     {
       "node": 4,
       "type": "build"
+    },
+    {
+      "account": 7,
+      "plots": [
+        [
+          49,
+          49,
+          113,
+          113
+        ]
+      ],
+      "role": "builder",
+      "type": "rules"
     }
   ],
   "events": [
