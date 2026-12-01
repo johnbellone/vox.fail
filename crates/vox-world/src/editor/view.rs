@@ -62,6 +62,9 @@ pub struct EditorView {
     pub mode: ViewMode,
     /// the view is drawn and drives the camera; false until the world is ready
     pub active: bool,
+    /// play mode, chosen by the author (P, or the page's Play): the view is inactive while it is
+    /// set. It survives a travel: a world started while playing stays in play.
+    pub playing: bool,
     /// the press in progress moved [`DRAG_PX`] or more. Set by [`view_input`] and kept after
     /// the release, so `client::controls` can tell a drag from a click on the release frame.
     /// Cleared when the next press starts.
@@ -85,8 +88,31 @@ impl EditorView {
             distance: START_DISTANCE,
             mode: ViewMode::Orbit,
             active: false,
+            playing: false,
             dragged_this_press: false,
         }
+    }
+
+    /// The view for a world that has just become ready: [`Self::from_body`], active unless the
+    /// author is playing. Travelling while playing keeps the play; travelling while editing
+    /// starts the editor view at the arrival.
+    pub fn for_ready_world(pos_m: Vec3, yaw: f32, playing: bool) -> Self {
+        let mut v = Self::from_body(pos_m, yaw);
+        v.playing = playing;
+        v.active = !playing;
+        v
+    }
+
+    /// Play mode on or off. The focus, turn and distance are kept, so turning play off returns
+    /// to the view where it was.
+    pub fn set_playing(&mut self, on: bool) {
+        self.playing = on;
+        self.active = !on;
+    }
+
+    /// P: switches between the editor view and play mode.
+    pub fn toggle_play(&mut self) {
+        self.set_playing(!self.playing);
     }
 
     /// The yaw and pitch the view is drawn with: Plan ignores the turn and looks straight down.
@@ -202,8 +228,20 @@ pub fn start_view(w: Res<WorldClient>, mut view: ResMut<EditorView>, mut started
         return;
     }
     *started = true;
-    *view = EditorView::from_body(Vec3::from(w.body.pos) * w.block_size(), w.cam_yaw);
-    view.active = true;
+    // read first: the view is borrowed mutably for the assignment
+    let playing = view.playing;
+    *view = EditorView::for_ready_world(Vec3::from(w.body.pos) * w.block_size(), w.cam_yaw, playing);
+}
+
+/// P switches between the editor view and play mode, once the world is ready and no menu is open.
+/// It runs whether or not the view is active: play mode is what turns the view off.
+pub fn play_key(w: Res<WorldClient>, mode: Res<UiMode>, keys: Res<ButtonInput<KeyCode>>, mut view: ResMut<EditorView>) {
+    if !(w.active() && w.ready) || *mode == UiMode::Menu {
+        return;
+    }
+    if keys.just_pressed(KeyCode::KeyP) {
+        view.toggle_play();
+    }
 }
 
 /// The block under the pointer, in metres (the centre of its cell), if the pointer's ray hits
@@ -474,5 +512,43 @@ mod tests {
         u.mode = ViewMode::Plan;
         u.pan_view(0.0, 10.0);
         assert!(u.focus.z < 0.0, "dragged down in Plan: the scene goes south, the focus goes north");
+    }
+
+    #[test]
+    fn toggling_play_twice_returns_to_the_same_view() {
+        let mut v = EditorView::from_body(Vec3::new(3.0, 1.0, -7.0), 0.4);
+        v.active = true;
+        v.orbit(30.0, 10.0);
+        v.zoom(1.0, None);
+        let before = v;
+        v.toggle_play();
+        assert!(v.playing && !v.active, "play: the view is off");
+        v.toggle_play();
+        assert!(!v.playing && v.active, "editing again: the view is on");
+        assert_eq!(v.focus, before.focus);
+        assert_eq!(v, before, "the turn and distance are kept too");
+    }
+
+    #[test]
+    fn set_playing_hands_the_stream_back_to_the_body() {
+        let mut v = EditorView::from_body(Vec3::new(8.0, 2.0, -4.0), 0.0);
+        v.active = true;
+        assert!(focus_blocks(&v, 0.25).is_some());
+        v.set_playing(true);
+        assert!(v.playing && !v.active);
+        assert_eq!(focus_blocks(&v, 0.25), None, "play: streaming follows the body");
+        v.set_playing(false);
+        assert_eq!(v.focus, Vec3::new(8.0, 2.0, -4.0), "the focus is kept");
+        assert!(v.active);
+    }
+
+    #[test]
+    fn a_world_started_while_playing_stays_in_play() {
+        let body = Vec3::new(1.0, 2.0, 3.0);
+        let playing = EditorView::for_ready_world(body, 0.2, true);
+        assert!(playing.playing && !playing.active, "travel in play: still in play");
+        assert_eq!(playing.focus, body, "the start is from the body");
+        let editing = EditorView::for_ready_world(body, 0.2, false);
+        assert!(!editing.playing && editing.active, "travel while editing: the editor view at the arrival");
     }
 }

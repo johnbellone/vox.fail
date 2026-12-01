@@ -280,7 +280,7 @@ impl Plugin for EditorPlugin {
             .add_systems(Update, camera::fly_to.after(EditorSystems).before(crate::client::controls))
             // the editor's view: started when the world is ready, then fed the pointer and keys before
             // the controls, which leave the body alone while it is on
-            .add_systems(Update, (view::start_view, view::view_input).chain().after(EditorSystems).before(crate::client::controls))
+            .add_systems(Update, (view::start_view, view::play_key, view::view_input).chain().after(EditorSystems).before(crate::client::controls))
             // the layer slice: its keys after the view has moved the focus, and its layer copied to the
             // client before the controls read the pointer's ray
             .add_systems(Update, (slice::slice_keys, slice::sync_pick_top).chain().after(view::view_input).before(crate::client::controls))
@@ -480,7 +480,7 @@ fn apply_commands(
             Command::Play { on } => {
                 // play mode: the view lets go of the camera, so the controls drive the body again
                 if let Some(v) = editor_view.as_deref_mut() {
-                    v.active = !on;
+                    v.set_playing(*on);
                 }
                 continue;
             }
