@@ -10,9 +10,14 @@
 //! `Unbuild` and the server puts back the blocks it can (it kept what the build changed). That
 //! step is not redoable: it is dropped when its undo is answered, and the server's notice tells
 //! the author how many blocks were left because they had changed since.
+//!
+//! A box fill is a step of the same kind (`Step::fill`): it is undone by `Unbuild` as a build is,
+//! and its `FillDone` for that undo moves it to the redo stack, where redo sends the same box again
+//! under a new number. A fill's undo and redo are answered with `FillDone`, not `EntityDone`.
 
 use std::collections::{BTreeMap, VecDeque};
 
+use vox_core::edit::FillMode;
 use vox_core::entity::{Component, EntityId, EntityWhy};
 
 use super::bridge::Command;
@@ -27,7 +32,9 @@ const MAX_SENT: usize = 256;
 /// One change: the entity, its component before and after, and the seq the entity has in the
 /// state the step sits at. On the undo stack that is the seq of the `after` state; on the redo
 /// stack, the seq of the `before` state. A build step (`build` is the number the Build was sent
-/// under) names no entity's state: its `entity` is the node and the rest is unused.
+/// under) names no entity's state: its `entity` is the node and the rest is unused. A fill step
+/// is a build step too (`build` is the number of the fill in effect, which its undo names) and
+/// also carries the box (`fill`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
     pub entity: EntityId,
@@ -35,6 +42,28 @@ pub struct Step {
     pub after: Option<Component>,
     pub seq: u64,
     pub build: Option<u32>,
+    pub fill: Option<FillSpec>,
+}
+
+/// A box fill as the author sent it: its inclusive corners, the block and the mode. Redo sends
+/// the same spec again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillSpec {
+    pub min: [i32; 3],
+    pub max: [i32; 3],
+    pub block: u16,
+    pub mode: FillMode,
+}
+
+/// What the caller sends for the step [`History::take_next`] took.
+#[derive(Debug, PartialEq)]
+pub enum Next {
+    /// an entity change: the undo or redo of an own change
+    Command(Command),
+    /// undo of a finished build or fill: `Unbuild` names the number the build or fill was sent under
+    Unbuild(u32),
+    /// redo of a fill: the same box, sent under a new number
+    Fill(FillSpec),
 }
 
 impl Step {
@@ -51,6 +80,8 @@ enum Sent {
     Own { before: Option<Component>, after: Option<Component> },
     /// a Build of `node`: it becomes a build step when the server finishes it
     Build { node: EntityId },
+    /// a box fill: it becomes a fill step when the server finishes it (`FillDone`)
+    Fill { spec: FillSpec },
     /// an undo or redo, with the step it took: back on its stack if the refusal may pass later
     /// (see [`may_pass_later`])
     Taken { step: Step, undo: bool },
@@ -154,6 +185,52 @@ impl History {
         self.track(id, Sent::Build { node });
     }
 
+    /// Notes a box fill sent as `id`. When the server finishes it ([`History::fill_done`]) it
+    /// becomes a fill step; when it is refused it is nothing.
+    pub fn sent_fill(&mut self, id: u32, spec: FillSpec) {
+        self.track(id, Sent::Fill { spec });
+    }
+
+    /// The server finished the box fill `id`, or the undo or redo of one (`FillDone`). A new fill
+    /// becomes the newest undo step and clears redo, as an own change does. The answer to an
+    /// undo moves the step to redo; the answer to a redo makes it the newest undo step again, under
+    /// the new number. False when `id` is not a fill this history tracks.
+    pub fn fill_done(&mut self, id: u32) -> bool {
+        let is_fill = match self.sent.get(&id) {
+            Some(Sent::Fill { .. }) => true,
+            Some(Sent::Taken { step, .. }) => step.fill.is_some(),
+            _ => false,
+        };
+        if !is_fill {
+            return false;
+        }
+        match self.sent.remove(&id) {
+            Some(Sent::Fill { spec }) => {
+                self.redo.clear();
+                self.push_undo(Step {
+                    entity: EntityId(0),
+                    before: None,
+                    after: None,
+                    seq: 0,
+                    build: Some(id),
+                    fill: Some(spec),
+                });
+            }
+            Some(Sent::Taken { step, undo: true }) => {
+                // the fill is undone: it can be redone, as the same box
+                self.flight = None;
+                self.redo.push_back(step);
+            }
+            Some(Sent::Taken { step, undo: false }) => {
+                // the fill is redone under `id`: its undo names this number now
+                self.flight = None;
+                self.push_undo(Step { build: Some(id), ..step });
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// Whether an undo or redo is on its way.
     pub fn in_flight(&self) -> bool {
         self.flight.is_some()
@@ -187,6 +264,26 @@ impl History {
         }
     }
 
+    /// What the next undo (or redo) sends: an `Unbuild` for a build or fill step on the undo stack,
+    /// the same box again for a fill step on the redo stack, or else the entity change
+    /// [`History::take`] gives. Numbered `id` and waiting like [`History::take`] does.
+    pub fn take_next(&mut self, id: u32, undo: bool) -> Option<Next> {
+        if self.flight.is_some() {
+            return None;
+        }
+        if undo {
+            if let Some(build) = self.take_build(id) {
+                return Some(Next::Unbuild(build));
+            }
+        } else if let Some(spec) = self.redo.back().and_then(|s| s.fill) {
+            let step = self.redo.pop_back()?;
+            self.track(id, Sent::Taken { step, undo: false });
+            self.flight = Some(id);
+            return Some(Next::Fill(spec));
+        }
+        self.take(id, undo).map(Next::Command)
+    }
+
     /// The number of the Build the next undo would undo, if the newest step is a build step and
     /// nothing is on its way; it is then taken, numbered `id` (the `Unbuild`'s own number), and
     /// waits with the edit until the server answers. None otherwise: use [`History::take`]. A
@@ -210,11 +307,11 @@ impl History {
         match self.sent.remove(&id) {
             Some(Sent::Own { before, after }) => {
                 self.redo.clear();
-                self.push_undo(Step { entity, before, after, seq, build: None });
+                self.push_undo(Step { entity, before, after, seq, build: None, fill: None });
             }
             Some(Sent::Build { node }) => {
                 self.redo.clear();
-                self.push_undo(Step { entity: node, before: None, after: None, seq, build: Some(id) });
+                self.push_undo(Step { entity: node, before: None, after: None, seq, build: Some(id), fill: None });
             }
             Some(Sent::Taken { step, .. }) if step.build.is_some() => {
                 // the build is undone; there is no redo of a build, so the step is gone
@@ -240,7 +337,8 @@ impl History {
                     self.push_undo(Step { entity, seq, ..step });
                 }
             }
-            None => {}
+            // a fill's answer comes as `FillDone` (see `fill_done`), never as an entity's
+            Some(Sent::Fill { .. }) | None => {}
         }
     }
 
@@ -609,8 +707,8 @@ mod tests {
         let mut h = History::default();
         // two undone steps on entity 4. The redo taken first leaves the entity at 2, but the
         // step behind it expects it to start from 9, so that one cannot be redone safely
-        h.redo.push_back(Step { entity: EntityId(4), before: Some(at(9.0)), after: Some(at(10.0)), seq: 3, build: None });
-        h.redo.push_back(Step { entity: EntityId(4), before: Some(at(1.0)), after: Some(at(2.0)), seq: 5, build: None });
+        h.redo.push_back(Step { entity: EntityId(4), before: Some(at(9.0)), after: Some(at(10.0)), seq: 3, build: None, fill: None });
+        h.redo.push_back(Step { entity: EntityId(4), before: Some(at(1.0)), after: Some(at(2.0)), seq: 5, build: None, fill: None });
         assert_eq!(h.take(1, false), Some(set(4, at(2.0), 5)));
         h.done(1, EntityId(4), 6);
         assert!(h.redo.is_empty());
@@ -796,6 +894,117 @@ mod tests {
         h.keep_builds();
         assert!(!h.in_flight());
         assert_eq!(h.take_build(4), Some(2));
+    }
+
+    fn box_spec(block: u16) -> FillSpec {
+        FillSpec { min: [0, 0, 0], max: [3, 1, 3], block, mode: FillMode::Solid }
+    }
+
+    #[test]
+    fn editor_undo_a_finished_fill_is_undone_by_unbuild_and_is_redoable() {
+        let mut h = History::default();
+        h.sent_fill(2, box_spec(4));
+        assert!(h.fill_done(2));
+        assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
+        assert!(h.in_flight());
+        // the Unbuild's answer is a FillDone under its number: the step moves to redo
+        assert!(h.fill_done(3));
+        assert!(!h.in_flight());
+        // redo sends the same box under a new number, which becomes a new step
+        assert_eq!(h.take_next(4, false), Some(Next::Fill(box_spec(4))));
+        assert!(h.fill_done(4));
+        assert_eq!(h.take_next(5, true), Some(Next::Unbuild(4)));
+    }
+
+    #[test]
+    fn editor_undo_a_fill_is_never_taken_as_an_entity_change() {
+        let mut h = History::default();
+        h.sent_fill(2, box_spec(4));
+        h.fill_done(2);
+        assert!(h.take(3, true).is_none());
+        assert!(h.take(3, false).is_none());
+    }
+
+    #[test]
+    fn editor_undo_a_refused_fill_leaves_no_step() {
+        let mut h = History::default();
+        h.sent_fill(2, box_spec(4));
+        assert_eq!(h.refused(2, EntityWhy::TooBig), Refusal::NoStep);
+        assert!(!h.fill_done(2));
+        assert!(h.take_next(3, true).is_none());
+    }
+
+    #[test]
+    fn editor_undo_a_refused_fill_undo_is_dropped_or_kept_as_for_a_build() {
+        let mut h = History::default();
+        h.sent_fill(2, box_spec(4));
+        h.fill_done(2);
+        assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
+        assert_eq!(h.refused(3, EntityWhy::Changed), Refusal::Dropped { undo: true });
+        assert!(h.take_next(4, false).is_none());
+
+        h.sent_fill(5, box_spec(7));
+        h.fill_done(5);
+        assert_eq!(h.take_next(6, true), Some(Next::Unbuild(5)));
+        assert_eq!(h.refused(6, EntityWhy::Unavailable), Refusal::Kept);
+        assert_eq!(h.take_next(7, true), Some(Next::Unbuild(5)));
+    }
+
+    #[test]
+    fn editor_undo_a_new_fill_clears_redo() {
+        let mut h = History::default();
+        h.sent_fill(2, box_spec(4));
+        h.fill_done(2);
+        assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
+        assert!(h.fill_done(3));
+        h.sent_fill(4, box_spec(9));
+        h.fill_done(4);
+        assert!(h.take_next(5, false).is_none());
+        assert_eq!(h.take_next(6, true), Some(Next::Unbuild(4)));
+    }
+
+    #[test]
+    fn editor_undo_a_fill_and_an_entity_change_keep_their_order() {
+        let mut h = History::default();
+        h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
+        h.done(1, EntityId(4), 5);
+        h.sent_fill(2, box_spec(4));
+        h.fill_done(2);
+        assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
+        assert!(h.fill_done(3));
+        assert_eq!(h.take_next(4, true), Some(Next::Command(set(4, at(1.0), 5))));
+    }
+
+    #[test]
+    fn editor_undo_link_lost_during_a_fill_undo_puts_it_back() {
+        let mut h = History::default();
+        h.sent_fill(2, box_spec(4));
+        h.fill_done(2);
+        assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
+        h.link_lost();
+        assert!(!h.in_flight());
+        assert_eq!(h.take_next(4, true), Some(Next::Unbuild(2)));
+    }
+
+    #[test]
+    fn editor_undo_link_lost_during_a_fill_redo_puts_it_back() {
+        let mut h = History::default();
+        h.sent_fill(2, box_spec(4));
+        h.fill_done(2);
+        assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
+        assert!(h.fill_done(3));
+        assert_eq!(h.take_next(4, false), Some(Next::Fill(box_spec(4))));
+        h.link_lost();
+        assert_eq!(h.take_next(5, false), Some(Next::Fill(box_spec(4))));
+    }
+
+    #[test]
+    fn editor_undo_a_fill_is_kept_across_a_rejoin_like_a_build() {
+        let mut h = History::default();
+        h.sent_fill(2, box_spec(4));
+        h.fill_done(2);
+        h.keep_builds();
+        assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
     }
 
     #[test]

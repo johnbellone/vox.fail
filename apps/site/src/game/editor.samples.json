@@ -193,6 +193,52 @@
     {
       "node": 4,
       "type": "build"
+    },
+    {
+      "tool": "box",
+      "type": "tool"
+    },
+    {
+      "from": "stone",
+      "mode": "replace",
+      "type": "fill_mode"
+    },
+    {
+      "from": null,
+      "mode": "clear",
+      "type": "fill_mode"
+    },
+    {
+      "size": "m1",
+      "type": "brush"
+    },
+    {
+      "size": "block",
+      "type": "brush"
+    },
+    {
+      "top": 4,
+      "type": "slice"
+    },
+    {
+      "top": null,
+      "type": "slice"
+    },
+    {
+      "mode": "plan",
+      "type": "view"
+    },
+    {
+      "on": true,
+      "type": "play"
+    },
+    {
+      "ref": 5,
+      "type": "fill"
+    },
+    {
+      "ref": null,
+      "type": "fill"
     }
   ],
   "events": [
@@ -326,6 +372,61 @@
     {
       "type": "link",
       "up": false
+    },
+    {
+      "changed": 16,
+      "left": 0,
+      "ref": 5,
+      "type": "fill_done"
+    },
+    {
+      "changed": 0,
+      "left": 4,
+      "ref": null,
+      "type": "fill_done"
+    },
+    {
+      "cells": 32,
+      "max": [
+        3,
+        1,
+        3
+      ],
+      "min": [
+        0,
+        0,
+        0
+      ],
+      "type": "box",
+      "why": null
+    },
+    {
+      "cells": 512,
+      "max": [
+        63,
+        1,
+        3
+      ],
+      "min": [
+        0,
+        0,
+        0
+      ],
+      "type": "box",
+      "why": "TooBig"
+    },
+    {
+      "top": 4,
+      "type": "slice"
+    },
+    {
+      "top": null,
+      "type": "slice"
+    },
+    {
+      "editor": true,
+      "plots": 2,
+      "type": "rights"
     }
   ]
 }

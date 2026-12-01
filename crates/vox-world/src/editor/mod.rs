@@ -34,7 +34,8 @@ use crate::client::HAND_REQUESTS;
 use vox_core::entity::{Component, EntityId, EntityWhy};
 use vox_core::wire::ToServer;
 
-use bridge::{Change, Command, Event, Tool};
+use bridge::{Brush, Change, Command, Event, FillChoice, Tool, ViewChoice};
+use undo::{FillSpec, Next};
 
 use crate::client::{WorldClient, receive};
 use crate::entities::WorldEntities;
@@ -84,6 +85,17 @@ pub struct EditorState {
     pub block: Option<String>,
     /// the catalogue prop the prop tool places (its version hash), chosen on the page
     pub prop: Option<[u8; 16]>,
+    /// how a box fill writes its cells, and the block a Replace takes (a block of this world's
+    /// palette, `None` when the page named none)
+    pub fill_mode: FillChoice,
+    pub fill_from: Option<u16>,
+    /// the Blocks tool's brush size
+    pub brush: Brush,
+    /// a `Fill` from the page, taken by the Box tool with the page's `ref` for it (the outer
+    /// `Option` is whether one is waiting)
+    pub fill_request: Option<Option<u32>>,
+    /// the page's `ref` for each box fill sent and not yet answered, by the client's number
+    fill_refs: BTreeMap<u32, u32>,
     pub selected: Option<u32>,
     /// an entity the camera should fly to; taken by the edit camera
     pub fly_to: Option<u32>,
@@ -148,6 +160,11 @@ impl EditorState {
         // the selection and a pending fly-to name entities of the last world
         self.selected = None;
         self.fly_to = None;
+        // a fill's block is a palette id of the last world; a fill in flight is forgotten with
+        // its refs, as the page drops its pending refs on `ready`
+        self.fill_from = None;
+        self.fill_request = None;
+        self.fill_refs.clear();
     }
 
     /// The world says it has sent everything it has: tell the page the whole list next.
@@ -205,7 +222,8 @@ impl EditorState {
             }
             undo::Refusal::Kept | undo::Refusal::NoStep => why.to_string(),
         };
-        let mut page = None;
+        // a box fill is not tracked with the entity edits: its page ref is kept apart
+        let mut page = self.fill_refs.remove(&id);
         if let Some(i) = self.tracked.iter().position(|t| t.id == id) {
             page = Some(self.tracked[i].page);
             if why == EntityWhy::Unavailable {
@@ -225,6 +243,17 @@ impl EditorState {
         let i = self.tracked.iter().position(|t| t.id == id)?;
         let t = self.tracked.remove(i)?;
         Some(Event::Done { r#ref: t.page, entity: entity.0, seq })
+    }
+
+    /// The server finished the box fill (or the undo or redo of one) numbered `id`. The history
+    /// keeps it (see `History::fill_done`); the page hears `FillDone` with the `ref` it was sent
+    /// under, if any. None for an id this client does not track.
+    pub(crate) fn fill_done(&mut self, id: u32, changed: u32, left: u32) -> Option<Event> {
+        if !self.history.fill_done(id) {
+            return None;
+        }
+        let page = self.fill_refs.remove(&id);
+        Some(Event::FillDone { r#ref: page, changed, left })
     }
 }
 
@@ -366,6 +395,7 @@ fn apply_commands(
     w: ResMut<WorldClient>,
     entities: Res<WorldEntities>,
     mut editor_view: Option<ResMut<view::EditorView>>,
+    mut editor_slice: Option<ResMut<slice::EditorSlice>>,
 ) {
     // a link that dropped takes its undo or redo on its way back: the answer will not come
     if !w.linked() {
@@ -395,6 +425,59 @@ fn apply_commands(
             Command::Prop { prop } => {
                 // the hash is parsed by the bridge; the server checks it names a prop it accepts
                 state.prop = Some(*prop);
+                continue;
+            }
+            Command::FillMode { mode, from } => {
+                // the block a Replace takes is the page's text: checked against the palette, as a paint block is
+                let from_id = match from.as_deref() {
+                    None => None,
+                    Some(name) => match block_named(&w, name) {
+                        Some(id) => Some(id),
+                        None => {
+                            outbox.0.push(Event::Refused {
+                                id: 0,
+                                r#ref: None,
+                                why: "Invalid".into(),
+                                text: format!("there's no block called {}", shown(name)),
+                            });
+                            continue;
+                        }
+                    },
+                };
+                state.fill_mode = *mode;
+                state.fill_from = from_id;
+                continue;
+            }
+            Command::Brush { size } => {
+                state.brush = *size;
+                continue;
+            }
+            Command::Fill { r#ref } => {
+                // the Box tool sends the box with this ref (see `send_fill`)
+                state.fill_request = Some(*r#ref);
+                continue;
+            }
+            Command::Slice { top } => {
+                if let Some(s) = editor_slice.as_deref_mut() {
+                    s.top = *top;
+                    outbox.0.push(Event::Slice { top: *top });
+                }
+                continue;
+            }
+            Command::View { mode } => {
+                if let Some(v) = editor_view.as_deref_mut() {
+                    v.mode = match mode {
+                        ViewChoice::Orbit => view::ViewMode::Orbit,
+                        ViewChoice::Plan => view::ViewMode::Plan,
+                    };
+                }
+                continue;
+            }
+            Command::Play { on } => {
+                // play mode: the view lets go of the camera, so the controls drive the body again
+                if let Some(v) = editor_view.as_deref_mut() {
+                    v.active = !on;
+                }
                 continue;
             }
             Command::Select { entity } => {
@@ -458,19 +541,57 @@ fn send_history(w: &WorldClient, state: &mut EditorState, outbox: &mut EditorOut
         return;
     }
     let id = state.fresh_id();
-    if undo && let Some(build) = state.history.take_build(id) {
-        // the server undoes a build (a client would be held to the edit rate); its notice says how it went
-        w.send_entity(&ToServer::Unbuild { id, build });
-        return;
-    }
-    let Some(command) = state.history.take(id, undo) else {
+    let Some(next) = state.history.take_next(id, undo) else {
         let text = if undo { "nothing to undo" } else { "nothing to redo" };
         outbox.0.push(Event::Refused { id: 0, r#ref: None, why: "Nothing".into(), text: text.into() });
         return;
     };
-    if let Some(msg) = to_server(&command, id) {
-        w.send_entity(&msg);
+    match next {
+        // the server undoes a build or a fill (a client would be held to the edit rate); its answer says how it went
+        Next::Unbuild(build) => w.send_entity(&ToServer::Unbuild { id, build }),
+        // a redo of a fill sends the same box again, under a new number
+        Next::Fill(spec) => w.send_entity(&fill_message(id, spec)),
+        Next::Command(command) => {
+            if let Some(msg) = to_server(&command, id) {
+                w.send_entity(&msg);
+            }
+        }
     }
+}
+
+/// The server message for a box fill, numbered `id`.
+fn fill_message(id: u32, spec: FillSpec) -> ToServer {
+    ToServer::Fill { id, min: spec.min, max: spec.max, block: spec.block, mode: spec.mode }
+}
+
+/// Sends a box fill as the author's own change: numbered like an edit, kept as a fill step when
+/// the server finishes it (`fill_done`), and answered to the page under `page_ref` when it has
+/// one. Returns the `Offline` refusal for the page when there is no link to send it on; nothing
+/// is sent then.
+pub fn send_fill(w: &WorldClient, state: &mut EditorState, spec: FillSpec, page_ref: Option<u32>) -> Option<Event> {
+    if !w.linked() {
+        return Some(Event::Refused {
+            id: 0,
+            r#ref: page_ref,
+            why: "Offline".into(),
+            text: "the world isn't connected right now".into(),
+        });
+    }
+    let id = state.fresh_id();
+    state.history.sent_fill(id, spec);
+    if let Some(page) = page_ref {
+        state.fill_refs.insert(id, page);
+        while state.fill_refs.len() > MAX_TRACKED {
+            state.fill_refs.pop_first();
+        }
+    }
+    w.send_entity(&fill_message(id, spec));
+    None
+}
+
+/// The palette's id of the block called `name`, if this world has one.
+fn block_named(w: &WorldClient, name: &str) -> Option<u16> {
+    w.block_ids().find(|&id| w.block_name(id) == name)
 }
 
 /// Sends an entity command (`Create`, `Set`, `Remove` or `Build`) to the server, numbered for its `ref`
@@ -687,6 +808,34 @@ mod tests {
             Event::Refused { id: 5, r#ref: None, why: "Changed".into(), text: "undo step dropped: that changed since you looked".into() },
         );
         assert!(st.history.take(6, true).is_none());
+    }
+
+    fn fill_spec() -> FillSpec {
+        FillSpec { min: [0; 3], max: [1; 3], block: 4, mode: vox_core::edit::FillMode::Solid }
+    }
+
+    #[test]
+    fn editor_fill_is_answered_under_its_page_ref() {
+        let mut st = EditorState::default();
+        st.history.sent_fill(3, fill_spec());
+        st.fill_refs.insert(3, 7);
+        assert_eq!(st.fill_done(3, 16, 0), Some(Event::FillDone { r#ref: Some(7), changed: 16, left: 0 }));
+        // a fill with no ref, and an answer for a fill this client never sent, are told without one
+        st.history.sent_fill(4, fill_spec());
+        assert_eq!(st.fill_done(4, 2, 1), Some(Event::FillDone { r#ref: None, changed: 2, left: 1 }));
+        assert_eq!(st.fill_done(9, 0, 0), None);
+    }
+
+    #[test]
+    fn editor_refused_fill_gives_its_page_ref_back_and_forgets_it() {
+        let mut st = EditorState::default();
+        st.history.sent_fill(5, fill_spec());
+        st.fill_refs.insert(5, 11);
+        assert_eq!(
+            st.refused(5, EntityWhy::TooBig),
+            Event::Refused { id: 5, r#ref: Some(11), why: "TooBig".into(), text: EntityWhy::TooBig.to_string() },
+        );
+        assert!(st.fill_refs.is_empty());
     }
 
     #[test]

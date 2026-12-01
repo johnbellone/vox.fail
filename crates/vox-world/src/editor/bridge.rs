@@ -29,14 +29,46 @@ pub enum Tool {
     Portal,
     Prop,
     Node,
+    Box,
 }
 
 impl Tool {
     /// Whether a click with this tool is the tool's own: it picks or places something, so the
     /// click neither breaks a block nor walks the player to the point under the pointer.
     pub fn consumes_click(self) -> bool {
-        matches!(self, Tool::Select | Tool::Portal | Tool::Prop)
+        matches!(self, Tool::Select | Tool::Portal | Tool::Prop | Tool::Box)
     }
+}
+
+/// How a box fill writes its cells. `Clear` is a solid fill of air.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FillChoice {
+    #[default]
+    Solid,
+    Hollow,
+    Walls,
+    Replace,
+    Clear,
+}
+
+/// The Blocks tool's brush: one block, or a cube one, two or four metres on a side.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Brush {
+    #[default]
+    Block,
+    M1,
+    M2,
+    M4,
+}
+
+/// The editor's view: orbit around the focus, or plan (straight down, north up).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewChoice {
+    Orbit,
+    Plan,
 }
 
 /// What the page asks the editor to do.
@@ -83,6 +115,25 @@ pub enum Command {
     Redo {},
     /// build a node; of a painted biome, regrow the natural ground under it (`terrain::regrow`)
     Build { node: u32 },
+    /// how a box fill writes its cells; `from` is the block a Replace takes (a name from the
+    /// palette, checked as `Block`'s is)
+    FillMode {
+        mode: FillChoice,
+        from: Option<String>,
+    },
+    /// the Blocks tool's brush size
+    Brush { size: Brush },
+    /// set the layer slice to this top layer, or off
+    Slice { top: Option<i32> },
+    /// the view's mode
+    View { mode: ViewChoice },
+    /// play mode: on gives the body back to the controls, off gives the view back
+    Play { on: bool },
+    /// send the Box tool's box as a fill; `ref` is the page's number for it, echoed on `FillDone`
+    Fill {
+        #[serde(rename = "ref", default)]
+        r#ref: Option<u32>,
+    },
 }
 
 /// One entity's change: its new component, or None when it was removed.
@@ -144,6 +195,26 @@ pub enum Event {
     /// the link to the world is up (the world has said Ready) or down (it dropped, or is
     /// reconnecting). Sent when it changes, and once after the editor starts.
     Link { up: bool },
+    /// a box fill ended: the page's `ref` for it (none for an undo or redo, or a fill the page did
+    /// not number), the cells written, and the cells left alone (in plots the author may not build in)
+    FillDone {
+        #[serde(rename = "ref")]
+        r#ref: Option<u32>,
+        changed: u32,
+        left: u32,
+    },
+    /// the Box tool's box: its corners (min at most max), its cell count, and the reason the rules
+    /// refuse it (a name, as `Refused`'s `why`), or null when they allow it
+    Box {
+        min: [i32; 3],
+        max: [i32; 3],
+        cells: u32,
+        why: Option<String>,
+    },
+    /// the layer slice is at this top layer, or off
+    Slice { top: Option<i32> },
+    /// the author's rights: whether they may edit any box, and how many plots they may build in
+    Rights { editor: bool, plots: u32 },
 }
 
 /// Parses a command from the page. Refuses it over [`MAX_COMMAND_BYTES`] before reading it,
@@ -251,6 +322,17 @@ mod tests {
             Command::Undo {},
             Command::Redo {},
             Command::Build { node: 4 },
+            Command::Tool { tool: Tool::Box },
+            Command::FillMode { mode: FillChoice::Replace, from: Some("stone".into()) },
+            Command::FillMode { mode: FillChoice::Clear, from: None },
+            Command::Brush { size: Brush::M1 },
+            Command::Brush { size: Brush::Block },
+            Command::Slice { top: Some(4) },
+            Command::Slice { top: None },
+            Command::View { mode: ViewChoice::Plan },
+            Command::Play { on: true },
+            Command::Fill { r#ref: Some(5) },
+            Command::Fill { r#ref: None },
         ]
     }
 
@@ -275,6 +357,13 @@ mod tests {
             Event::NodePreview { node: 4, blocks: Some(482), too_big: false },
             Event::NodePreview { node: 4, blocks: None, too_big: true },
             Event::Link { up: false },
+            Event::FillDone { r#ref: Some(5), changed: 16, left: 0 },
+            Event::FillDone { r#ref: None, changed: 0, left: 4 },
+            Event::Box { min: [0, 0, 0], max: [3, 1, 3], cells: 32, why: None },
+            Event::Box { min: [0, 0, 0], max: [63, 1, 3], cells: 512, why: Some("TooBig".into()) },
+            Event::Slice { top: Some(4) },
+            Event::Slice { top: None },
+            Event::Rights { editor: true, plots: 2 },
         ]
     }
 
@@ -381,6 +470,7 @@ mod tests {
         assert!(Tool::Portal.consumes_click());
         // placing a prop takes its click too, so it does not break the block under the pointer
         assert!(Tool::Prop.consumes_click());
+        assert!(Tool::Box.consumes_click());
         assert!(!Tool::Blocks.consumes_click());
         assert!(!Tool::Node.consumes_click());
     }

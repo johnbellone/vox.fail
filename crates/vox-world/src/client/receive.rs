@@ -464,9 +464,15 @@ pub fn receive(
                         }
                     }
                     ToClient::Voice { player, packet } => w.push_voice(player, packet),
-                    // a box fill's answer (protocol 14): the fill itself is not made by the client yet
-                    // (replaced by bead vox-6iq.4.12.12)
-                    ToClient::FillDone { .. } => {}
+                    // a box fill's answer (protocol 14): the editor (edit mode only) keeps it as an
+                    // undo step, or as the redo of its undo, and tells the page under the fill's ref
+                    ToClient::FillDone { id, changed, left, .. } => {
+                        if let (Some(out), Some(st)) = (editor.as_mut(), editing.as_mut())
+                            && let Some(ev) = st.fill_done(id, changed, left)
+                        {
+                            out.0.push(ev);
+                        }
+                    }
                     // the player's rights (protocol 14): a list over the cap or with an inverted plot is
                     // dropped; the editor's previews will use it (vox-6iq.4.10)
                     ToClient::Rights { plots, .. } => {
