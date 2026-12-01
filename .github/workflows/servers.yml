@@ -1,0 +1,154 @@
+name: Servers
+
+# The self-hosting download for a v* tag: vox-server-<tag>-linux-x64.tar.gz and
+# vox-server-<tag>-linux-arm64.tar.gz, each bin/ (vox-directory, vox-server, vox-host, vox-relay),
+# web/ (the built site with the browser client), assets/, data/, systemd/ and a README
+# (tools/release/stage.sh server). The programs are built in the same Debian release as the
+# container image (deploy/docker/Dockerfile: rust:<version>-bookworm), so they need glibc 2.36 or
+# newer; arm64 on GitHub's arm64 runners. The site comes from the Dockerfile's own `site` stage, so
+# it is built the way vox.fail's is.
+#
+# The release job packs both with tools/release/pack.py, lists them in a SHA256SUMS signed with
+# cosign (keyless), attests them (GitHub build provenance) and puts them on the tag's release,
+# which steam.yml fills too; tools/release/publish.sh publishes it once both are there. How to
+# check a download: docs/help/verify-downloads.md. A manual run builds and keeps artifacts only.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # the Dockerfile's RUST_VERSION and DEBIAN
+  RUST_IMAGE: rust:1.100-bookworm
+
+jobs:
+  site:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the site stage of the image (with the browser client)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          target: site
+          load: true
+          tags: vox-site:release
+          cache-from: type=gha
+      - name: Take the site out
+        run: |
+          id=$(docker create vox-site:release)
+          docker cp "$id:/src/apps/site/dist" site
+          docker rm "$id"
+          test -f site/index.html && test -f site/pkg/vox_client.js
+          tar -cf vox-site.tar site
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vox-site
+          path: vox-site.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    needs: [site]
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: vox-site
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .server-build/cargo/registry
+            .server-build/cargo/git
+          key: server-crates-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: server-crates-${{ matrix.arch }}-
+      - name: Build the servers (Debian bookworm, as the image)
+        run: |
+          tar -xf vox-site.tar
+          docker run --rm -v "$PWD:/src" -w /src -e CARGO_HOME=/src/.server-build/cargo "$RUST_IMAGE" bash -euo pipefail -c '
+            # cargo itself stays where the image installs it; only the downloaded crates live here, for the cache
+            mkdir -p "$CARGO_HOME"
+            cargo build --release --locked -p vox-directory -p vox-server -p vox-host -p vox-relay
+            { objdump -T target/release/vox-server | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1; } || echo "(could not read the glibc versions)"
+            bash tools/release/stage.sh server target/release site stage
+            chown -R "$(stat -c %u:%g /src)" stage target .server-build
+          '
+          tar -cf "vox-server-linux-${{ matrix.arch }}.tar" stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vox-server-linux-${{ matrix.arch }}
+          path: vox-server-linux-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    needs: [build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # steam.yml fills the same release: one at a time (tools/release/publish.sh)
+    concurrency:
+      group: release-files-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vox-server-linux-*
+          merge-multiple: true
+      - name: Pack the downloads
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[A-Za-z0-9._-]+$ ]] || { echo "odd tag: $TAG"; exit 1; }
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          mkdir -p out
+          for arch in x64 arm64; do
+            rm -rf stage
+            tar -xf "vox-server-linux-$arch.tar"
+            test -x stage/bin/vox-directory && test -f stage/web/index.html
+            python3 tools/release/pack.py pack stage "out/vox-server-$TAG-linux-$arch.tar.gz"
+          done
+          python3 tools/release/pack.py sums "out/vox-server-$TAG-SHA256SUMS.txt" out/vox-server-*.tar.gz
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign the checksums (keyless, Sigstore)
+        env:
+          TAG: ${{ github.ref_name }}
+        run: cosign sign-blob --yes --bundle "out/vox-server-$TAG-SHA256SUMS.txt.sigstore.json" "out/vox-server-$TAG-SHA256SUMS.txt"
+      - name: Attest where the downloads were built
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            out/vox-server-*.tar.gz
+            out/vox-server-*-SHA256SUMS.txt
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: bash tools/release/publish.sh "$TAG" "vox-client vox-server" out/*

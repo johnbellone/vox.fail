@@ -58,6 +58,8 @@ export interface WorldEntry {
 export interface Worlds {
   worlds?: WorldEntry[];
   downloads?: Download[];
+  /** The sign-in sites offered here; the edge answers a signed-out /api/me with the same list. */
+  sign_in_with?: Site[];
 }
 
 export interface Token {

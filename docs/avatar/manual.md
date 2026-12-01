@@ -75,16 +75,22 @@ Everything is listed in [Models](#models) below.
 
 ## Install (Windows)
 
-Run `Block-Avatar-Setup-<version>.exe`. It installs to Program Files with a Start-menu shortcut
+The app is released as **vox-avatar**. Run `vox-avatar-v<version>-windows-x64-setup.exe`. It installs to Program Files with a Start-menu shortcut
 (and, if you tick it, a desktop shortcut and a firewall rule for the viewer question page). The
 first time the app starts, the control page opens on a five-step setup: pick your microphone
 (the bar moves when you talk), pick your character, tune the mouth to your voice, add your Twitch
 channel, and see what's missing (OBS virtual camera, ffmpeg, Whisper). It never asks again; open
 it any time at `http://127.0.0.1:7777/?setup`.
 
-The installer is built by `.github/workflows/windows.yml` on every `avatar-v*` tag (it also attaches a
-portable zip), or by hand on Windows: `cargo build --release`, then
-`makensis /DVERSION=0.1.0 installer\block-avatar.nsi`.
+Installing over an older Block Avatar keeps your folder, settings and clips (`%APPDATA%\Block
+Avatar` keeps its name). Without installing, unpack `vox-avatar-v<version>-windows-x64.zip`, or on
+Linux `vox-avatar-v<version>-linux-x64.tar.gz`, and run `vox-avatar` from the folder; the Linux
+build has no virtual webcam. How to check a download is genuine:
+[Checking a download](https://github.com/johnbellone/vox.fail/blob/main/docs/help/verify-downloads.md).
+
+The files are built by `.github/workflows/avatar.yml` on every `avatar-v*` tag, or by hand on
+Windows: `cargo build --release -p block_avatar`, then
+`makensis /DVERSION=0.1.0 bins\block-avatar\installer\block-avatar.nsi`.
 
 ### Your files
 

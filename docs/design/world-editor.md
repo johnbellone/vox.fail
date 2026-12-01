@@ -194,8 +194,11 @@ version goes to 2; version 1 blobs read as "no entities". The hash covers both.
   runs off the world thread (as tickets do), one pending per player, 5 s timeout
   (`Unavailable`). When the answer comes the world checks the plot and rights again; if they
   no longer hold it asks the directory to refund (recorded in the ledger) and refuses. Moving
-  or removing your own portal is free; removing refunds nothing. `/api/feats/portal` stays for
-  the inventory page and goes through the same function.
+  or removing your own portal is free. Removing a portal you placed within the last minute
+  refunds its Authority, once, in the same transaction as the removal (`remove_portal`: the
+  directory's `refunded` answer says so); an older one is removed with no refund. A repeat
+  of the remove finds nothing and pays nothing. `/api/feats/portal` stays for the inventory
+  page and goes through the same function.
 - **One identity for a player portal**: its directory row id (`Portal.key`). The rules carry
   every player portal's key, position and destination, and the world **reconciles** on each
   fetch and after a restore: a row the directory has and the world lacks is made again (so a
@@ -283,7 +286,16 @@ The editor keeps the author's own changes as pairs (before, after), up to 100. U
 author's own change; if someone else has changed that entity since, the server refuses it
 (`Changed`) and the step is dropped. A refusal that may pass later (`TooFast`, `Unavailable`,
 `CantAfford`) keeps the step on its stack; any other refusal drops it too, so it cannot sit on
-top and hide the older steps. The page is told which step went ("undo step dropped: ..."). Undoing a `Build` is done by the server
+top and hide the older steps. The page is told which step went ("undo step dropped: ..."). A paid portal is a keyed portal
+the directory charged. Undoing its Create removes it through the directory, which refunds it
+only inside the minute. Undoing its Remove, or redoing its Create, puts it back as a new
+purchase: the client sends it without its key (a keyed Create is refused), and a Basic builder
+is charged 30 Authority like for any new portal. A portal put back under a new id takes the key the
+directory gives it, and every step that names it takes that key too, so a later Set is not sent
+with a stale one. The page's `history` event has four flags: `undo_buys` and `redo_buys` say the next
+undo or redo is a Create of a paid portal (a new purchase); `undo_takes_back` and `redo_takes_back`
+say it is a Remove of one (refunded only inside the minute). Each direction asks first when either
+of its flags is set, with the text for that flag. Undoing a `Build` is done by the server
 (`ToServer::Unbuild`): it puts each block's old value back only where the block still holds
 what the build put there, 4,096 a tick like a build; blocks others have changed since are
 left, and the editor says how many. (Block edits are limited to 20 a second a player, so an

@@ -17,8 +17,10 @@ browser ──► Worker vox-edge (vox.fail/*, apps/edge)
 - **The Worker** serves the site's files itself.
 - **The container** starts on the first request to `/api/`, `/auth/` or `/w/`, and sleeps after
   15 minutes with no requests and no players. The front page asks `/api/me` and `/api/worlds`,
-  and its live view opens a socket to the Void, so opening it wakes the servers (being fixed:
-  bead `vox-6iq.5.2`).
+  and its live view opens a socket to the Void only on a click. A signed-out visit does not wake a
+  sleeping container once the Worker holds a copy of the world list at that location (up to an hour;
+  the first visit per location still wakes it; unverified on Cloudflare until a release: bead
+  `vox-6iq.5.2`, `docs/design/cloudflare-hosting.md`).
 - **Each start** restores the databases from R2 (`deploy/docker/start.sh`).
 - **While it runs**, Litestream streams every change back to R2, with a week of history.
 - **If it can't start**, the site shows the offline page (`/_offline/`).
@@ -96,15 +98,34 @@ the older commit again.
 The same tag also builds the desktop client for Steam (`.github/workflows/steam.yml`): see
 [steam/README.md](steam/README.md).
 
-Block Avatar has its own tag, so its installer never shares a release with Vox:
-`git tag avatar-v0.1.0 && git push origin avatar-v0.1.0`. `.github/workflows/windows.yml` builds
-`Block-Avatar-Setup-<version>.exe` and `Block-Avatar-portable.zip` from it and attaches them to
-the release `avatar-v0.1.0`. The version is the tag without `avatar-v`. A tag of `v*` never runs
-it, and an `avatar-v*` tag never runs `release.yml` or `steam.yml`. A manual run (Actions →
-Windows build → Run workflow) builds the files as artifacts and attaches nothing.
+The same tag also builds the self-hosting servers (`.github/workflows/servers.yml`):
+`vox-server-<tag>-linux-x64.tar.gz` and `…-linux-arm64.tar.gz`, each `bin/` (vox-directory,
+vox-server, vox-host, vox-relay), `web/`, `assets/`, `data/`, `systemd/` and a README. They are
+built in Debian bookworm, as the image is, so they need glibc 2.36 or newer.
+
+The avatar app ships as **vox-avatar**, with its own tag, so it never shares a release with Vox:
+`git tag avatar-v0.1.0 && git push origin avatar-v0.1.0`. `.github/workflows/avatar.yml` builds
+`vox-avatar-v0.1.0-windows-x64-setup.exe`, `vox-avatar-v0.1.0-windows-x64.zip` and
+`vox-avatar-v0.1.0-linux-x64.tar.gz` and attaches them to the release `avatar-v0.1.0`. A tag of
+`v*` never runs it, and an `avatar-v*` tag never runs `release.yml`, `steam.yml` or `servers.yml`.
+A manual run (Actions → vox-avatar → Run workflow) builds the files as artifacts and attaches
+nothing. Its Steam app: [steam/README.md](steam/README.md#vox-avatar).
+
+**Every download is signed.** Each archive is packed by `tools/release/pack.py`: one top folder,
+a `MANIFEST.sha256` of every file inside, and the same bytes for the same files (fixed order,
+owners, modes, and the tagged commit's time as `SOURCE_DATE_EPOCH`; the programs themselves are
+not yet built reproducibly). Each product's `<product>-<version>-SHA256SUMS.txt` lists
+its files and is signed keylessly with cosign (`…SHA256SUMS.txt.sigstore.json`), and every file
+gets a GitHub build attestation. Only the release jobs get `id-token: write` and
+`attestations: write`. How people check them: [docs/help/verify-downloads.md](../docs/help/verify-downloads.md).
+CI runs `tools/release/test_pack.py` and `tools/ci/release_dry_run.sh` on every pull request.
 
 Each release is made as a draft, filled, and then published: a published release on this
-repository is immutable and refuses new files (HTTP 422). A workflow that finds its tag's release
+repository is immutable and refuses new files (HTTP 422). `tools/release/publish.sh` does this
+for every workflow. A `v*` release holds two products (the game from `steam.yml`, the servers
+from `servers.yml`): it is published only when both products' SHA256SUMS are on it, and the two
+release jobs share a concurrency group so they never fill it at once. If one fails, the release
+stays a draft: rerun that workflow, or publish by hand. A workflow that finds its tag's release
 already published stops with a message; delete that release, or use a new tag.
 
 The unmerged branch `origin/ci/installers` (bead `vox-u0m`) rewrites `release.yml` and adds
@@ -162,9 +183,9 @@ editing a copy outside would be overwritten by the next restore from R2.
 The desktop client goes to the Void at vox.fail by default: `vox-client --token <launch code>`.
 Downloads on the start page are the directory's `--download "Label=url"` flags; a release image
 adds that tag's GitHub release files. Each `v*` tag attaches the desktop game
-(`vox-client-<tag>-windows-x64.zip`, `vox-client-<tag>-linux-x64.tar.gz` and their
-`SHA256SUMS.txt`, from `steam.yml`) to its GitHub release. Each `avatar-v*` tag attaches Block
-Avatar (`Block-Avatar-Setup-*.exe`, `Block-Avatar-portable.zip`, from `windows.yml`) to its own.
+(`vox-client-<tag>-windows-x64.zip`, `vox-client-<tag>-linux-x64.tar.gz`, the macOS build and
+their signed `SHA256SUMS.txt`, from `steam.yml`) and the servers (from `servers.yml`) to its
+GitHub release. Each `avatar-v*` tag attaches vox-avatar (from `avatar.yml`) to its own.
 
 ## Pull request gate
 

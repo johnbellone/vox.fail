@@ -440,6 +440,15 @@
       "editor": true,
       "plots": 2,
       "type": "rights"
+    },
+    {
+      "redo": 1,
+      "redo_buys": true,
+      "redo_takes_back": false,
+      "type": "history",
+      "undo": 2,
+      "undo_buys": false,
+      "undo_takes_back": true
     }
   ]
 }

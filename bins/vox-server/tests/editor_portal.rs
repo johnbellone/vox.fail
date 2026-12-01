@@ -365,7 +365,9 @@ async fn directory(st: Arc<Stand>) -> String {
                     st.calls.lock().unwrap().push(("portal/remove".into(), body.clone()));
                     // the row goes from the directory's list with the portal, as it does there
                     st.rules.lock().unwrap()["portals"].as_array_mut().unwrap().retain(|r| r["key"] != body["key"]);
-                    async { Json(json!({ "removed": true })) }
+                    // the directory's answer for a portal placed a moment ago: refunded (the stand-in
+                    // keeps no Authority; the balance is the directory's own test)
+                    async { Json(json!({ "removed": true, "refunded": true })) }
                 }
             }),
         );
@@ -764,7 +766,8 @@ async fn editor_portal_remove_of_a_keyed_portal_waits_for_the_directory() {
     with_keyed_portal(&st, vec![row(42, [3.5, 0.0, 2.5], [8.0, 12.0], 0.0)]);
     let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    // builder 8 removes its own keyed portal (no refund: the directory does not give Authority back here)
+    // builder 8 removes its own keyed portal (the stand-in always answers `refunded: true`; whether a
+    // refund is due, within a minute, is the directory's own test)
     let mut a = join(&url, "Cy", 8).await;
     let c = keyed(&a.entities, 42).expect("placed at startup").clone();
     send(&mut a.ws, &pose([2.5, 0.0, 2.5])).await;
@@ -776,8 +779,9 @@ async fn editor_portal_remove_of_a_keyed_portal_waits_for_the_directory() {
 
 /// Undo of a placed Basic portal (a Remove of its keyed portal), then redo (a Create of the same
 /// component, key and all). A new portal must carry no key (`vox-core::edit::check_put`), so the
-/// redo is refused before any charge is asked: net Authority is one charge, and the removal
-/// refunds nothing (`remove_portal` in the directory).
+/// redo is refused before any charge is asked. The client sends the redo without the key (a new
+/// purchase), which is tested in the editor's undo tests; this test keeps the server's refusal of
+/// a keyed Create. The removal is refunded by the directory (`remove_portal`, within a minute).
 #[tokio::test(flavor = "multi_thread")]
 async fn editor_portal_redo_after_undo_is_charged_once_net() {
     let st = Arc::new(Stand::default());
@@ -801,12 +805,42 @@ async fn editor_portal_redo_after_undo_is_charged_once_net() {
 
     // redo: a Create of the same component, as the editor sends it (its key kept)
     send(&mut a.ws, &ToServer::Put { id: 3, entity: None, expect: None, component: Component::Portal(placed) }).await;
-    assert_eq!(next_refusal(&mut a.ws).await, (3, EntityWhy::NotYours));
+    // the answer for the redo (id 3). An earlier refusal for the removal (id 2, Changed) may arrive
+    // first: the stand-in drops the row on remove, the world's 100 ms rules fetch can remove the
+    // portal live before the directory's answer is read, and the answer then finds it gone
+    // (bead: a committed removal can be reported as Changed). That race is not what this test is for.
+    let (id, why) = until(&mut a.ws, |m| match m {
+        ToClient::EntityRefused { id: 3, why } => Some((3, why)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((id, why), (3, EntityWhy::NotYours));
     assert!(quiet_for(&mut a.ws, Duration::from_millis(300)).await.is_empty(), "nothing was placed");
 
     let charges = st.calls_to("portal").len();
     let refunds = st.calls_to("portal/refund").len();
     assert_eq!(charges - refunds, 1, "one net charge for one portal: {charges} charges, {refunds} refunds");
+}
+
+/// A builder's placed portal, taken back within the minute: the directory answers `removed` and
+/// `refunded` (its refund is its own), and the world commits the removal as done. The world does
+/// not ask for a refund of its own (that is for a refused placement only).
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_portal_remove_within_a_minute_is_committed_without_a_world_refund() {
+    let st = Arc::new(Stand::default());
+    st.set_rules(vec![plot(&[8])], vec![]);
+    *st.on_make.lock().unwrap() = true;
+    let (_server, url) = serve(asking(&directory(st.clone()).await)).await;
+    let mut a = join(&url, "Cy", 8).await;
+    send(&mut a.ws, &pose([2.5, 0.0, 2.5])).await;
+    send(&mut a.ws, &ToServer::Put { id: 1, entity: None, expect: None, component: portal("door", [3.5, 0.0, 2.5], Dest::World { world: "yard".into() }, None) }).await;
+    let made = next_entities(&mut a.ws).await;
+    assert_eq!(portal_of(&made[0]).key, Some(100));
+    send(&mut a.ws, &ToServer::Remove { id: 2, entity: made[0].entity, expect: Some(made[0].seq) }).await;
+    let gone = next_entities(&mut a.ws).await;
+    assert_eq!(gone, vec![EntityChange { seq: gone[0].seq, entity: made[0].entity, component: None }]);
+    assert_eq!(st.calls_to("portal/remove"), vec![json!({ "key": 100, "world": "test", "account": 8 })]);
+    assert!(st.calls_to("portal/refund").is_empty(), "a committed removal is not refunded by the world");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -18,6 +18,20 @@
 	<string>@VERSION@</string>
 	<key>CFBundleVersion</key>
 	<string>@VERSION@</string>
+	<!-- The vox:// scheme, for the site's "Open in the desktop app" link (vox://login/<code>). macOS
+	     hands a link to the app as an Apple Event, which vox-client does not read yet: see
+	     deploy/steam/README.md ("The vox:// link"). -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Vox sign-in</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>vox</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>11.0</string>
 	<key>LSApplicationCategoryType</key>

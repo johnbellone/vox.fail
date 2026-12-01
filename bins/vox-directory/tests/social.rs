@@ -131,6 +131,10 @@ async fn me(c: &Client, base: &str) -> Value {
     c.get(format!("{base}/api/me")).send().await.unwrap().json().await.unwrap()
 }
 
+async fn worlds(c: &Client, base: &str) -> Value {
+    c.get(format!("{base}/api/worlds")).send().await.unwrap().json().await.unwrap()
+}
+
 /// Off to Steam and back as `id`, Steam's signature `sig`: where the directory sends you.
 async fn via_steam(c: &Client, base: &str, sites: &Sites, id: &str, sig: &str) -> String {
     via_steam_with(c, base, sites, id, sig, "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle", &[]).await
@@ -182,6 +186,8 @@ async fn steam() {
     let (_d, base, sites) = serve().await;
     let c = browser();
     assert_eq!(me(&c, &base).await["sign_in_with"], json!(["steam", "discord"]));
+    // the world list carries the same list: the edge answers a signed-out /api/me from its copy
+    assert_eq!(worlds(&c, &base).await["sign_in_with"], json!(["steam", "discord"]));
     // first time: an account named after you on Steam, then make your character
     assert_eq!(via_steam(&c, &base, &sites, "76561190000000001", "good").await, "/create");
     let m = me(&c, &base).await;

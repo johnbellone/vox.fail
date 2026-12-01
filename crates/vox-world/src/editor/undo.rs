@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use vox_core::edit::FillMode;
-use vox_core::entity::{Component, EntityId, EntityWhy};
+use vox_core::entity::{Component, EntityId, EntityWhy, Portal};
 
 use super::bridge::Command;
 
@@ -166,13 +166,124 @@ pub fn may_pass_later(why: EntityWhy) -> bool {
 pub fn transition(entity: EntityId, from: Option<Component>, to: Option<Component>, seq: u64) -> Option<Command> {
     match (from, to) {
         (Some(_), Some(component)) => Some(Command::Set { entity: entity.0, component, expect: Some(seq), r#ref: None }),
-        (None, Some(component)) => Some(Command::Create { component, r#ref: None }),
+        (None, Some(component)) => Some(Command::Create { component: as_new(component), r#ref: None }),
         (Some(_), None) => Some(Command::Remove { entity: entity.0, expect: Some(seq), r#ref: None }),
         (None, None) => None,
     }
 }
 
+/// A component as a new one is sent. A keyed portal is one the directory charged and keeps the
+/// key of; putting it back (undo of its Remove, redo of its Create) is a new purchase, so it
+/// goes without the key (the server refuses a new portal that has one). Anything else is as it is.
+fn as_new(component: Component) -> Component {
+    match component {
+        Component::Portal(mut portal) => {
+            portal.key = None;
+            Component::Portal(portal)
+        }
+        other => other,
+    }
+}
+
+/// Whether a state is a keyed (paid) portal.
+fn paid(state: &Option<Component>) -> bool {
+    matches!(state, Some(Component::Portal(portal)) if portal.key.is_some())
+}
+
+/// Whether an undo or redo of a step is a re-create: a Create, which makes the entity again
+/// under a new id.
+fn recreates(step: &Step, undo: bool) -> bool {
+    if undo {
+        step.after.is_none() && step.before.is_some()
+    } else {
+        step.before.is_none() && step.after.is_some()
+    }
+}
+
+/// Gives the portal every step naming `entity` on `stack` the key the server now holds it under.
+/// The directory keys a re-created portal anew, so the keys the steps carry are stale; a Set that
+/// carried one would be refused (NotYours). Only portal states change.
+fn rekey(stack: &mut VecDeque<Step>, entity: EntityId, now: &Portal) {
+    for step in stack.iter_mut().filter(|s| s.names(entity)) {
+        for state in [&mut step.before, &mut step.after] {
+            if let Some(Component::Portal(portal)) = state {
+                portal.key = now.key;
+            }
+        }
+    }
+}
+
+/// What the page's undo and redo buttons show: how many steps each stack holds, and what the next
+/// undo or redo would send when that step is a paid portal. `buys` is a Create of a keyed portal
+/// (a new purchase); `takes_back` is a Remove of one (its Authority comes back only when it was
+/// placed in the last minute). Each is read from the command `take` would send, without taking
+/// the step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Depths {
+    pub undo: u32,
+    pub redo: u32,
+    pub undo_buys: bool,
+    pub undo_takes_back: bool,
+    pub redo_buys: bool,
+    pub redo_takes_back: bool,
+}
+
 impl History {
+    /// The depths of both stacks and the paid flags of the next step on each (see [`Depths`]).
+    pub fn depths(&self) -> Depths {
+        // (buys, takes back) for the step `take` would send next on this stack
+        let next = |stack: &VecDeque<Step>, undo: bool| -> (bool, bool) {
+            let Some(s) = stack.back() else { return (false, false) };
+            if s.build.is_some() {
+                return (false, false);
+            }
+            let (from, to) = if undo { (s.after.clone(), s.before.clone()) } else { (s.before.clone(), s.after.clone()) };
+            match transition(s.entity, from.clone(), to.clone(), s.seq) {
+                Some(Command::Create { .. }) => (paid(&to), false),
+                Some(Command::Remove { .. }) => (false, paid(&from)),
+                _ => (false, false),
+            }
+        };
+        let (undo_buys, undo_takes_back) = next(&self.undo, true);
+        let (redo_buys, redo_takes_back) = next(&self.redo, false);
+        Depths {
+            undo: self.undo.len() as u32,
+            redo: self.redo.len() as u32,
+            undo_buys,
+            undo_takes_back,
+            redo_buys,
+            redo_takes_back,
+        }
+    }
+
+    /// Notes the state the server applied edit `id` as. For an own new portal, the directory gives
+    /// it its key, which the author's Create was sent without, so the step knows it is paid (see
+    /// [`Depths`]). For an undo or redo that re-creates an entity, the server's state becomes the
+    /// step's state on the side it now sits at, and every step naming the old entity takes the
+    /// key the server gave the new one (see [`rekey`]); `done` then renames them.
+    pub fn applied_as(&mut self, id: u32, now: &Component) {
+        match self.sent.get_mut(&id) {
+            Some(Sent::Own { before: None, after: Some(after) }) => {
+                if matches!(after, Component::Portal(_)) && matches!(now, Component::Portal(_)) {
+                    *after = now.clone();
+                }
+            }
+            Some(Sent::Taken { step, undo }) if step.build.is_none() && recreates(step, *undo) => {
+                let old = step.entity;
+                if *undo {
+                    step.before = Some(now.clone());
+                } else {
+                    step.after = Some(now.clone());
+                }
+                if let Component::Portal(portal) = now {
+                    rekey(&mut self.undo, old, portal);
+                    rekey(&mut self.redo, old, portal);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Notes an own change sent as `id`. It becomes a step when the server applies it, and is
     /// forgotten when the server refuses it.
     pub fn sent_own(&mut self, id: u32, before: Option<Component>, after: Option<Component>) {
@@ -1048,5 +1159,181 @@ mod tests {
         h.link_lost();
         assert!(!h.in_flight());
         assert_eq!(h.take_build(4), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod purchases {
+    //! A portal the directory charged is keyed; putting one back (undo of its Remove, redo of its
+    //! Create) is a new purchase, so the Create goes without the key. The depths the page's
+    //! buttons read say which next step would take a paid portal (see [`Depths`]).
+    use super::*;
+    use vox_core::entity::{Axis, Dest, Portal, Spawn};
+
+    fn portal(key: Option<i64>) -> Component {
+        Component::Portal(Portal {
+            name: "door".into(),
+            at: [3.5, 0.0, 2.5],
+            axis: Axis::X,
+            size: [8.0, 12.0],
+            yaw: 0.0,
+            level: "test".into(),
+            to: Dest::World { world: "yard".into() },
+            key,
+        })
+    }
+
+    fn spawn(x: f32) -> Component {
+        Component::Spawn(Spawn { at: [x, 0.0, 0.0], yaw: 0.0 })
+    }
+
+    fn create(component: Component) -> Command {
+        Command::Create { component, r#ref: None }
+    }
+
+    #[test]
+    fn editor_undo_of_a_remove_recreates_a_keyed_portal_without_its_key() {
+        let mut h = History::default();
+        h.sent_own(1, Some(portal(Some(7))), None);
+        h.done(1, EntityId(4), 5);
+        assert_eq!(h.take(2, true), Some(create(portal(None))));
+    }
+
+    #[test]
+    fn editor_redo_of_a_create_of_a_keyed_portal_is_a_new_purchase() {
+        let mut h = History::default();
+        h.sent_own(1, None, Some(portal(Some(100))));
+        h.done(1, EntityId(4), 5);
+        assert_eq!(h.take(2, true), Some(Command::Remove { entity: 4, expect: Some(5), r#ref: None }));
+        h.done(2, EntityId(4), 6);
+        assert_eq!(h.take(3, false), Some(create(portal(None))));
+        h.done(3, EntityId(9), 11);
+        // the redone portal is keyed again by the directory: its undo removes it
+        assert_eq!(h.take(4, true), Some(Command::Remove { entity: 9, expect: Some(11), r#ref: None }));
+    }
+
+    #[test]
+    fn editor_an_unkeyed_portal_is_put_back_as_it_was() {
+        let mut h = History::default();
+        h.sent_own(1, None, Some(portal(None)));
+        h.done(1, EntityId(4), 5);
+        assert_eq!(h.take(2, true), Some(Command::Remove { entity: 4, expect: Some(5), r#ref: None }));
+        h.done(2, EntityId(4), 6);
+        assert_eq!(h.take(3, false), Some(create(portal(None))));
+    }
+
+    #[test]
+    fn editor_other_entities_and_keyed_sets_are_untouched() {
+        let mut h = History::default();
+        h.sent_own(1, None, Some(spawn(2.0)));
+        h.done(1, EntityId(4), 5);
+        assert_eq!(h.take(2, true), Some(Command::Remove { entity: 4, expect: Some(5), r#ref: None }));
+        h.done(2, EntityId(4), 6);
+        assert_eq!(h.take(3, false), Some(create(spawn(2.0))));
+        // a keyed portal moved (a Set) keeps its key: the directory's key is not the page's to drop
+        let mut h = History::default();
+        h.sent_own(1, Some(portal(Some(5))), Some(Component::Portal(Portal { at: [4.5, 0.0, 2.5], ..match portal(Some(5)) { Component::Portal(p) => p, _ => unreachable!() } })));
+        h.done(1, EntityId(4), 5);
+        assert!(matches!(h.take(2, true), Some(Command::Set { entity: 4, expect: Some(5), .. })));
+    }
+
+    #[test]
+    fn editor_the_server_key_is_learned_for_a_new_portal() {
+        let mut h = History::default();
+        h.sent_own(1, None, Some(portal(None)));
+        h.applied_as(1, &portal(Some(100)));
+        h.done(1, EntityId(4), 5);
+        assert!(h.depths().undo_takes_back);
+        assert_eq!(h.take(2, true), Some(Command::Remove { entity: 4, expect: Some(5), r#ref: None }));
+        h.done(2, EntityId(4), 6);
+        assert!(h.depths().redo_buys);
+    }
+
+    /// The depths with no paid next step, and the given stack sizes.
+    fn plain(undo: u32, redo: u32) -> Depths {
+        Depths { undo, redo, undo_buys: false, undo_takes_back: false, redo_buys: false, redo_takes_back: false }
+    }
+
+    /// The portal as the move leaves it: the same portal, moved.
+    fn moved(key: Option<i64>) -> Component {
+        match portal(key) {
+            Component::Portal(p) => Component::Portal(Portal { at: [4.5, 0.0, 2.5], ..p }),
+            _ => unreachable!("portal() is a portal"),
+        }
+    }
+
+    #[test]
+    fn editor_depths_count_the_stacks_and_flag_the_paid_next_step() {
+        let mut h = History::default();
+        assert_eq!(h.depths(), plain(0, 0));
+        h.sent_own(1, None, Some(spawn(1.0)));
+        h.done(1, EntityId(4), 5);
+        assert_eq!(h.depths(), plain(1, 0));
+        h.sent_own(2, None, Some(portal(Some(100))));
+        h.done(2, EntityId(6), 7);
+        // undoing the purchase takes the keyed portal back: a refund only in its first minute
+        assert_eq!(h.depths(), Depths { undo_takes_back: true, ..plain(2, 0) });
+        assert!(h.take(3, true).is_some());
+        h.done(3, EntityId(6), 8);
+        // the portal is gone; its redo puts it back as a new purchase
+        assert_eq!(h.depths(), Depths { redo_buys: true, ..plain(1, 1) });
+    }
+
+    #[test]
+    fn editor_depths_read_a_removed_keyed_portal_as_a_buy_on_undo() {
+        // the Remove of a keyed portal: its undo is a Create of it, a new purchase
+        let mut h = History::default();
+        h.sent_own(1, Some(portal(Some(7))), None);
+        h.done(1, EntityId(4), 5);
+        assert_eq!(h.depths(), Depths { undo_buys: true, ..plain(1, 0) });
+        assert!(h.take(2, true).is_some());
+        h.done(2, EntityId(9), 6);
+        // its redo is the Remove again, which refunds only in the first minute
+        assert_eq!(h.depths(), Depths { redo_takes_back: true, ..plain(0, 1) });
+    }
+
+    #[test]
+    fn editor_depths_read_the_top_step_only_and_a_build_is_no_paid_step() {
+        let mut h = History::default();
+        h.sent_own(1, None, Some(portal(Some(100))));
+        h.done(1, EntityId(4), 5);
+        h.sent_build(2, EntityId(8));
+        h.done(2, EntityId(8), 40);
+        // the build is on top: nothing paid is next, though the portal below is keyed
+        assert_eq!(h.depths(), plain(2, 0));
+    }
+
+    #[test]
+    fn editor_depths_drop_with_a_reset_and_an_unkeyed_redo_is_not_paid() {
+        let mut h = History::default();
+        h.sent_own(1, None, Some(portal(None)));
+        h.done(1, EntityId(4), 5);
+        assert!(h.take(2, true).is_some());
+        h.done(2, EntityId(4), 6);
+        assert_eq!(h.depths(), plain(0, 1));
+        h.clear();
+        assert_eq!(h.depths(), plain(0, 0));
+    }
+
+    #[test]
+    fn editor_a_redone_purchase_gives_its_steps_the_new_key() {
+        // create (the directory keys it 100), move it, undo both, redo the create: the directory
+        // keys the new portal 200, so the move's redo must carry 200 (a Set with 100 is refused)
+        let mut h = History::default();
+        h.sent_own(1, None, Some(portal(None)));
+        h.applied_as(1, &portal(Some(100)));
+        h.done(1, EntityId(4), 5);
+        h.sent_own(2, Some(portal(Some(100))), Some(moved(Some(100))));
+        h.done(2, EntityId(4), 6);
+        assert_eq!(h.take(3, true), Some(Command::Set { entity: 4, component: portal(Some(100)), expect: Some(6), r#ref: None }));
+        h.done(3, EntityId(4), 7);
+        assert_eq!(h.take(4, true), Some(Command::Remove { entity: 4, expect: Some(7), r#ref: None }));
+        h.done(4, EntityId(4), 8);
+        assert_eq!(h.take(5, false), Some(create(portal(None))));
+        h.applied_as(5, &portal(Some(200)));
+        h.done(5, EntityId(9), 11);
+        assert_eq!(h.take(6, false), Some(Command::Set { entity: 9, component: moved(Some(200)), expect: Some(11), r#ref: None }));
+        h.done(6, EntityId(9), 12);
+        assert_eq!(h.take(7, true), Some(Command::Set { entity: 9, component: portal(Some(200)), expect: Some(12), r#ref: None }));
     }
 }

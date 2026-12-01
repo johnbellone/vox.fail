@@ -203,14 +203,84 @@ export const playCommand = (on: boolean): Command => ({ type: "play", on });
 /** Sends the Box tool's box, with the page's ref for it (the client answers with `fill_done` carrying it). */
 export const fillCommand = (ref: number): Command => ({ type: "fill", ref });
 
-/** The actions the page asks the user to confirm first. */
-export type ConfirmKind = "remove" | "build";
 
-/** The question a confirm asks before an action. A paid (keyed) portal is the one that says it
- *  refunds nothing; Build says how far back undo still reaches. */
+/** The price of a portal, in Authority: the directory's COST_PORTAL (bins/vox-directory/src/game.rs). */
+export const PORTAL_COST = 30;
+
+/** Undo and Redo of the author's own changes: how many steps each stack holds, and what the next
+ *  step on each would do to a paid portal: a new purchase (`buys`) or a Remove that refunds only in
+ *  the portal's first minute (`takesBack`). Nothing is known until the editor says. */
+export interface History {
+  undo: number;
+  redo: number;
+  undoBuys: boolean;
+  undoTakesBack: boolean;
+  redoBuys: boolean;
+  redoTakesBack: boolean;
+}
+
+/** No steps and nothing known: the buttons start empty. */
+export function historyNone(): History {
+  return { undo: 0, redo: 0, undoBuys: false, undoTakesBack: false, redoBuys: false, redoTakesBack: false };
+}
+
+/** The depths after an event: the `history` event replaces them. Any other event leaves them as
+ *  they were (the same object). */
+export function historyOf(h: History, e: Event): History {
+  return e.type === "history"
+    ? {
+        undo: e.undo,
+        redo: e.redo,
+        undoBuys: e.undo_buys,
+        undoTakesBack: e.undo_takes_back,
+        redoBuys: e.redo_buys,
+        redoTakesBack: e.redo_takes_back,
+      }
+    : h;
+}
+
+/** The actions the page asks the user to confirm first. `buy` is a new purchase of a paid portal;
+ *  `take-back` is a Remove of one (refunded only in its first minute). */
+export type ConfirmKind = "remove" | "build" | "buy" | "take-back";
+
+/** One of Undo and Redo in the header: whether it can be pressed, and the confirm it asks first
+ *  (`kind`, null when it does not ask). */
+export interface HistoryButton {
+  enabled: boolean;
+  kind: ConfirmKind | null;
+}
+
+/** Undo and Redo as the header shows them. Each waits for the link (nothing is enabled while it is
+ *  down; while it is not yet known, the buttons follow the depths) and is empty with no step to take.
+ *  A paid next step asks first, whatever the link: a buy or a take-back, whichever it is. */
+export function historyButtons(h: History, up: boolean | null): { undo: HistoryButton; redo: HistoryButton } {
+  const linked = up !== false;
+  const kindOf = (buys: boolean, takesBack: boolean): ConfirmKind | null => (buys ? "buy" : takesBack ? "take-back" : null);
+  return {
+    undo: { enabled: linked && h.undo > 0, kind: kindOf(h.undoBuys, h.undoTakesBack) },
+    redo: { enabled: linked && h.redo > 0, kind: kindOf(h.redoBuys, h.redoTakesBack) },
+  };
+}
+
+/** What a key for undo or redo does. A paid step is never sent here: its key opens the same confirm
+ *  its button opens (`triggerReady`: the button is there and enabled), and only that confirm sends
+ *  it, once accepted. */
+export type StepAction = "send" | "confirm" | "ignore";
+
+export function stepAction(button: HistoryButton, triggerReady: boolean): StepAction {
+  if (!button.enabled) return "ignore";
+  if (button.kind === null) return "send";
+  return triggerReady ? "confirm" : "ignore";
+}
+
+/** The question a confirm asks before an action. A paid (keyed) portal is the one that says removing
+ *  it refunds only in its first minute; Build says how far back undo still reaches; the two history
+ *  kinds say what putting a paid portal back costs (a new purchase) or what taking one back refunds. */
 export function confirmTextFor(kind: ConfirmKind, keyed: boolean): string {
   if (kind === "build") return "Build this node into blocks? You can undo the build, but not redo it.";
-  return keyed ? "Removing a paid portal refunds nothing." : "Remove this from the world?";
+  if (kind === "buy") return `This puts the portal back as a new purchase: ${PORTAL_COST} Authority.`;
+  if (kind === "take-back") return "Taking back a paid portal refunds its Authority only if it was placed in the last minute.";
+  return keyed ? "Removing a paid portal refunds its Authority only if it was placed in the last minute." : "Remove this from the world?";
 }
 
 /** Applies a batch of changes. A change older than the row it would replace, or older than the

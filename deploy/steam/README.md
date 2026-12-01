@@ -1,5 +1,45 @@
 # Vox on Steam
 
+## First upload checklist (owner)
+
+Work down the list. Each step names where its details are. Steps 1 to 11 set things up or run a dry
+run that uploads nothing. The first upload is step 12, the `v*` tag.
+
+1. **Steamworks: the app.** Create it and note its App ID ([Setting it up](#setting-it-up-once),
+   step 1).
+2. **Steamworks: the depots.** Windows, Linux + SteamOS, and macOS. Note each depot id (step 2).
+3. **Steamworks: launch options.** Windows `vox-client.exe`, Linux `vox-client`, macOS
+   `Vox.app/Contents/MacOS/vox-client` (not checked, step 3). The launch options need no `vox://`
+   entry. Steam's own launch does not pass a link, and a player's launch code reaches the client
+   by the site's button or by `--token` ([The vox:// link](#the-vox-link)).
+4. **Steamworks: runtime and redistributable.** Steam Linux Runtime 3.0 (sniper), and Visual C++
+   Redist 2022 (steps 4 and 5).
+5. **Steamworks: the `beta` branch,** with a password (step 6). Publish last (step 7).
+6. **The build account.** Invite it with only Edit App Metadata and Publish App Changes To Steam,
+   sign it in once with steamcmd, and encode its `config.vdf` ([A build account](#a-build-account)).
+7. **GitHub: the `steam` environment.** Its deployment tags allow only `v*`. Its secrets are
+   `STEAM_USERNAME` and `STEAM_CONFIG_VDF` ([GitHub](#github), step 1 and 2).
+8. **GitHub: repository variables.** `STEAM_APP_ID`, `STEAM_DEPOT_WINDOWS` and
+   `STEAM_DEPOT_LINUX`. Set `STEAM_DEPOT_MACOS` only once the macOS build works: until then the
+   upload sends Windows and Linux. `STEAM_BRANCH` is optional (`beta` if unset). The upload job
+   does not run until `STEAM_APP_ID` is set ([GitHub](#github), step 3).
+9. **The directory's Steam sign-in (can wait).** On the server, in the directory's environment
+   (as for `VOX_STEAM_KEY`), set `VOX_STEAM_PUBLISHER_KEY` (a publisher Web API key) and
+   `VOX_STEAM_APP_ID` (the same app id). Without them the directory checks no Steam tickets.
+   Players still sign in with launch codes.
+10. **The macOS secrets (only for a Mac build).** See [macOS](#macos).
+11. **A dry run, on your machine.** `tools/ci/steam_dry_run.sh` prints the upload script for three
+    fake depots and stages the client, and uploads nothing. The stage needs GNU `cp` and
+    `realpath` (on macOS, GNU coreutils).
+12. **Tag** a `v*` version, as for the release ([Releasing](#releasing)). `steam.yml` builds the
+    three depots and uploads them to `beta`.
+13. **Check the build** in Steamworks (SteamPipe → Builds): it is on `beta`, with each depot.
+14. **Play it** from the `beta` branch on Windows, Linux, a Steam Deck and, if its depot is up, a
+    Mac. Check that a launch code works (the site's **Open in the desktop app**, or `--token`) and
+    that `vox.log` is where [Sign-in from the game](#sign-in-from-the-game-and-where-the-client-writes)
+    says.
+15. **Promote by hand.** Set the build live on `default` in Steamworks. No script does this.
+
 Steam installs, updates and uninstalls the game, so there is no installer: each platform's
 depot is the client and the files it looks for beside it (`find_root` in
 `bins/vox-client/src/main.rs`):
@@ -17,11 +57,12 @@ macOS depot is described in [macOS](#macos).
 
 Every `v*` tag also attaches the three builds to its GitHub release, whether or not the Steam
 upload works: `vox-client-<tag>-windows-x64.zip`, `vox-client-<tag>-linux-x64.tar.gz`,
-`vox-client-<tag>-macos-universal.tar.gz` and their `SHA256SUMS`. Each unpacks to one folder
-holding the client, `assets/` and `data/` (for macOS, `Vox.app` as well). They are also kept as
+`vox-client-<tag>-macos-universal.tar.gz` and their `SHA256SUMS`, signed and attested (see
+[Checking a download](../../docs/help/verify-downloads.md)). Each unpacks to one folder holding
+the client, `assets/`, `data/` and `MANIFEST.sha256` (for macOS, `Vox.app` as well). They are also kept as
 the run's artifacts (`vox-client-windows`, `vox-client-linux`, `vox-client-macos`) for 90 days.
 
-Block Avatar is a separate program and is not part of this app.
+vox-avatar (the avatar app) is a separate program with its own Steam app: see [vox-avatar](#vox-avatar).
 
 The release is made as a draft, filled, and then published, because a published release refuses
 new files. A tag whose release is already published fails with a message: see
@@ -168,11 +209,10 @@ stapled to `Vox.app`.
    not test the Intel binary. Check that the game starts, that the microphone prompt appears and
    voice works, and that the `vox.log` location is what you expect (below).
 
-**Where the log goes.** `vox.log` goes into the program's own folder when that folder is
-writable, which for `Vox.app` is `Vox.app/Contents/MacOS/`. That folder is inside the signed
-bundle, so a log written there may break the signature. Otherwise it goes to
-`~/Library/Application Support/Vox`. This is the one open question here: see
-[Not checked](#not-checked).
+**Where the log goes.** A macOS app bundle (`Something.app/Contents/` in the program's path) is a
+managed install: the client uses `~/Library/Application Support/Vox`, not the bundle's folder,
+because the bundle is signed and a log written inside it may break the signature. See
+[Sign-in from the game, and where the client writes](#sign-in-from-the-game-and-where-the-client-writes).
 
 ### Not checked
 
@@ -182,9 +222,8 @@ None of this ran on macOS, or on the Steam client:
   layout and the plist were checked on Linux with a stand-in binary.
 - The notarisation result, the microphone prompt, and whether the game runs on macOS 11.
 - The macOS depot upload, the launch option, and whether Steam's macOS client starts the app.
-- The log's location (above). `bins/vox-client/src/applog.rs` takes the program's folder as the
-  first choice, which on macOS is inside the bundle. Moving the log outside the bundle is a
-  code change, not made here.
+- The log's location (above): `applog::is_managed_install` sends a bundle to the player's folder,
+  but that is unit-tested on paths only. Nothing has written a log on a Mac.
 
 ## Releasing
 
@@ -206,6 +245,49 @@ makes a `v*` tag's release, and adds `client-build.yml` and `nightly.yml`. Read
 [deploy/README.md](../README.md#releasing) before it merges: its release step has to make the
 release the draft-then-publish way that `steam.yml` now uses.
 
+## vox-avatar
+
+vox-avatar, the streaming avatar app (the `block_avatar` crate), is its own Steam app with one
+depot: the Windows build, which Proton runs on Linux and the Steam Deck. Its GitHub release also
+has a native Linux build, but that one isn't uploaded to Steam. `.github/workflows/avatar.yml`
+builds it on every `avatar-v*` tag. Its `steam` job uploads the depot to a test branch with the
+same `upload.sh`.
+
+The depot is what `vox-avatar-v<version>-windows-x64.zip` holds, without its `MANIFEST.sha256`
+(`tools/release/stage.sh avatar`):
+
+```
+vox-avatar.exe
+assets/
+data/
+README.md
+```
+
+**Setting it up (once Steamworks approves the app):**
+
+1. Create the app and **one depot**: Operating System **Windows**. Note both ids.
+2. **Launch option:** executable `vox-avatar.exe`, Operating System Windows. Tick **Visual C++
+   Redist 2022** under Redistributables, as for the game.
+3. **For Linux and the Deck:** leave the Linux launch option empty. Steam then runs the Windows
+   build through Proton (choose a Proton version under Installation if Steamworks asks).
+4. A test branch named `beta`.
+5. **The build account:** give the game's build account (see [A build account](#a-build-account))
+   the same two permissions on this app. The workflow reuses its `STEAM_USERNAME` and
+   `STEAM_CONFIG_VDF` from the `steam` environment.
+6. Allow `avatar-v*` tags in the `steam` environment's deployment rules, next to `v*`.
+7. **Repository variables:**
+   - `STEAM_AVATAR_APP_ID` and `STEAM_AVATAR_DEPOT_WINDOWS`.
+   - `STEAM_AVATAR_BRANCH`, optional; `beta` if unset.
+
+   Until `STEAM_AVATAR_APP_ID` is set, the `steam` job is skipped and the GitHub release still
+   ships.
+
+Not checked:
+
+- Whether the virtual webcam works under Proton. It writes OBS's DirectShow queue, which a
+  Windows OBS inside the same Proton prefix would need.
+- How the microphone behaves under Proton.
+
 ## Sign-in from the game, and where the client writes
 
 The directory accepts a Steam ticket from the game (`POST /api/steam/ticket`, see
@@ -215,12 +297,56 @@ The directory accepts a Steam ticket from the game (`POST /api/steam/ticket`, se
 - A player with a VAC ban is refused, and so is a player with a ban from this publisher. The
   directory reads both from Steam's answer.
 
-`vox-client` writes `vox.log` next to the executable when that folder is writable, and to the
-player's own folder otherwise (`choose_dir` in `bins/vox-client/src/applog.rs`). On Windows and
-Linux that is the depot folder; on macOS it is `Vox.app/Contents/MacOS` (see [macOS](#macos)). Its settings files (key bindings, voice, emotes and the
-player's own levels) go to the game folder instead, because the client never calls
-`files::set_user_dir`: `bins/vox-client/src/main.rs` sets only `files::set_base`. Preferring the
-player's own folder for Steam installs is bead `vox-djz`.
+`vox-client` keeps its files in one folder: `vox.log`, the key bindings, the voice and emote
+settings, the player's own levels, and the saved launch code (`launch-code.txt`). The folder is
+set in `bins/vox-client/src/main.rs` (`files::set_user_dir(applog::user_dir())`) and chosen by
+`choose_dir` in `bins/vox-client/src/applog.rs`:
+
+- for a **managed install** (a `steamapps` folder in the program's path, Steam's app id in the
+  environment, or a macOS app bundle), the player's own folder: `%APPDATA%\Vox` on Windows,
+  `~/Library/Application Support/Vox` on macOS, `$XDG_DATA_HOME/vox` (or `~/.local/share/vox`)
+  elsewhere. Steam replaces the depot on an update, so nothing is kept there;
+- otherwise, the program's folder when it is writable (a portable copy, or running from source),
+  and the player's own folder when it is not;
+- `VOX_HOME`, when set, is always used.
+
+Two changes from earlier builds. A source run (from `target/debug` or `target/release`) used to
+keep its settings and `vox.log` at the repository root. Now they are in the program's folder, so
+`cargo clean` removes them. A managed install does not migrate settings left in the depot folder
+by an earlier build: its player's own folder starts empty.
+
+## The vox:// link
+
+The site's **Open in the desktop app** button opens `vox://login/<code>`, where the code is a
+launch code (a sign-in token, a day long). The client takes the code from a `vox://login/` or
+`vox://login?token=` link anywhere on its command line (`parse_launch_url` in
+`bins/vox-client/src/launch.rs`). A code given as `--token` or `VOX_TOKEN` is saved in
+`launch-code.txt` in the player's folder. A code from a link is used for that start only and is not
+saved, because any web page can open a link. An expired code is skipped, and the next source is
+tried. A later start with none of those uses the saved code, until its expiry. The code is never
+written to `vox.log`; the log names the player a link's code signs in as
+(`signing in as <name> from a link`).
+
+`launch-code.txt` is written to a new temporary file in the same folder and renamed over the old
+one, so a symlink at its path is replaced, not followed. The file is mode 0600 on Unix. Windows
+sets no permissions of its own: the file takes its folder's ACL, which for `%APPDATA%` is the
+per-user one.
+
+Where the link reaches the client:
+
+- **Windows and Linux.** Something must register the `vox` scheme with the operating system. The
+  Steam depots register nothing (`stage.sh` stages files only). The installers that do are on the
+  unmerged branch `origin/ci/installers` (bead `vox-u0m`), not in this repository's main line.
+- **macOS.** `macos/Info.plist` declares the `vox` scheme (`CFBundleURLTypes`). macOS hands a link
+  to an app as an Apple Event, and `vox-client` reads only its command line, so the link probably
+  does nothing there yet. Not checked on a Mac.
+- **Steam's launch.** The Steam build does not pass a link. `steam://run/<app id>` can carry
+  launch arguments, which would be the way to do it, but nothing implements or checks that here.
+
+Until one of these works, a player copies the launch code from the site and gives it to the
+client as `--token <code>`: on a terminal, or in the Steam launch options (Properties → General →
+Launch Options). The client saves a code given as `--token`, so the player can clear the launch options
+afterwards; the saved code is used until it expires.
 
 ## Steam sign-in in the client
 
@@ -250,10 +376,11 @@ and goes on as a guest. The Steam workflow does not pass the feature yet.
   `POST /api/steam/ticket`, given `VOX_STEAM_PUBLISHER_KEY` (a publisher Web API key) and
   `VOX_STEAM_APP_ID` (see [docs/vox/README.md](../../docs/vox/README.md)). The client can ask
   for a ticket (see "Steam sign-in in the client"), but the shipped build does not enable it yet,
-  and the library is not staged. Until then a Steam player copies a launch code from the site into
-  the game's launch options (Properties → General → Launch Options: `--token <code>`). The token
-  lasts a day, and the client does not renew it during a session: a reconnect after that sends
-  the same, expired token.
+  and the library is not staged. Until then a Steam player gets a launch code from the site and
+  gives it to the client as `--token <code>` in the game's launch options (Properties → General →
+  Launch Options). The client saves a `--token` code ([The vox:// link](#the-vox-link)). The token lasts a day,
+  and the client does not renew it during a session: a reconnect after that sends the same,
+  expired token.
 - **The Steam Deck.** Show Steam's on-screen keyboard where players type, check the HUD at
   1280×800, then ask for the Deck compatibility review in Steamworks.
 - **macOS.** Built and staged, but not run: see [macOS](#macos), including the log's location

@@ -12,8 +12,11 @@ name: Steam
 # depot is a universal Vox.app beside assets/ and data/ (deploy/steam/macos/make-app.sh).
 #
 # Every v* tag also attaches the builds to its GitHub release (the release job), whatever happens
-# with Steam: Actions artifacts expire, release files don't. A manual run keeps them as
-# artifacts only.
+# with Steam: Actions artifacts expire, release files don't. Each is packed by
+# tools/release/pack.py (the same bytes for the same tag, a MANIFEST.sha256 inside), listed in a
+# SHA256SUMS signed with cosign (keyless), and given a GitHub build attestation: see
+# docs/help/verify-downloads.md. servers.yml adds the servers to the same release, which is
+# published when both are on it. A manual run keeps the builds as artifacts only.
 #
 # The upload job runs only when the repository variable STEAM_APP_ID is set, so the builds can
 # run (and their artifacts be tried) before the Steamworks app exists. The variables
@@ -162,9 +165,19 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # servers.yml fills the same release: one at a time (tools/release/publish.sh)
+    concurrency:
+      group: release-files-${{ github.ref_name }}
+      cancel-in-progress: false
     permissions:
       contents: write
+      # keyless signing (cosign) and build provenance (attest-build-provenance) need the job's
+      # OIDC identity; only this job gets it
+      id-token: write
+      attestations: write
     steps:
+      # pack.py and the scripts; the builds themselves come from the artifacts
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: vox-client-windows
@@ -184,15 +197,27 @@ jobs:
           tar -C steam -xf vox-client-macos.tar
           test -x steam/linux/vox-client && test -f steam/windows/vox-client.exe
           test -x steam/macos/Vox.app/Contents/MacOS/vox-client && test -f steam/macos/data/blocks.json
-          mkdir out
-          # each unpacks to one folder holding the client, assets/ and data/ (macOS: Vox.app too)
-          mv steam/windows "steam/vox-client-$TAG-windows"
-          mv steam/linux "steam/vox-client-$TAG-linux"
-          mv steam/macos "steam/vox-client-$TAG-macos"
-          (cd steam && zip -qr "../out/vox-client-$TAG-windows-x64.zip" "vox-client-$TAG-windows")
-          tar -C steam -czf "out/vox-client-$TAG-linux-x64.tar.gz" "vox-client-$TAG-linux"
-          tar -C steam -czf "out/vox-client-$TAG-macos-universal.tar.gz" "vox-client-$TAG-macos"
-          (cd out && sha256sum vox-client-* > "vox-client-$TAG-SHA256SUMS.txt" && cat "vox-client-$TAG-SHA256SUMS.txt")
+          # the tagged commit's time, so the same files pack to the same bytes (tools/release/pack.py)
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          # each unpacks to one folder holding the client, assets/, data/ and MANIFEST.sha256
+          # (macOS: Vox.app too)
+          python3 tools/release/pack.py pack steam/windows "out/vox-client-$TAG-windows-x64.zip" --exec vox-client.exe
+          python3 tools/release/pack.py pack steam/linux "out/vox-client-$TAG-linux-x64.tar.gz"
+          python3 tools/release/pack.py pack steam/macos "out/vox-client-$TAG-macos-universal.tar.gz"
+          python3 tools/release/pack.py sums "out/vox-client-$TAG-SHA256SUMS.txt" out/vox-client-*.zip out/vox-client-*.tar.gz
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign the checksums (keyless, Sigstore)
+        env:
+          TAG: ${{ github.ref_name }}
+        run: cosign sign-blob --yes --bundle "out/vox-client-$TAG-SHA256SUMS.txt.sigstore.json" "out/vox-client-$TAG-SHA256SUMS.txt"
+      - name: Attest where the downloads were built
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            out/vox-client-*.zip
+            out/vox-client-*.tar.gz
+            out/vox-client-*-SHA256SUMS.txt
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -200,16 +225,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           # An immutable release takes no files once published (HTTP 422), so the release is made
-          # as a draft, filled, and only then published. Only this job makes a v* tag's release:
-          # windows.yml takes avatar-v* tags, so there is no second writer to race.
-          state="$(gh release view "$TAG" --json isDraft --jq 'if .isDraft then "draft" else "published" end' 2>/dev/null || echo none)"
-          case "$state" in
-            published) echo "the release $TAG is already published, so its files can't change: use a new tag" >&2; exit 1 ;;
-            draft) echo "filling the draft release $TAG" ;;
-            *) gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes ;;
-          esac
-          gh release upload "$TAG" out/* --clobber
-          gh release edit "$TAG" --draft=false
+          # as a draft, filled, and only then published. steam.yml and servers.yml both fill a v*
+          # tag's release: whichever comes first makes the draft, and each publishes only once
+          # the other's files are on it (tools/release/publish.sh). avatar.yml takes avatar-v*.
+          bash tools/release/publish.sh "$TAG" "vox-client vox-server" out/*
 
   upload:
     needs: [windows, linux, macos]

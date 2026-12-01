@@ -1,0 +1,526 @@
+{
+  "chrome": "158.0.8127.88",
+  "chrome_path": "/usr/bin/google-chrome-stable",
+  "flags": [
+    "--enable-unsafe-webgpu",
+    "--enable-features=Vulkan,UseSkiaRenderer",
+    "--use-angle=vulkan",
+    "--ignore-gpu-blocklist"
+  ],
+  "adapter": {
+    "vendor": "amd",
+    "architecture": "rdna-3",
+    "device": "",
+    "description": ""
+  },
+  "machine": {
+    "platform": "Linux-7.3.6-3-cachyos-x86_64-with-glibc2.44",
+    "cpus": 24,
+    "cpu": "AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M",
+    "gpu": "Advanced Micro Devices, Inc. [AMD/ATI] Strix [Radeon 880M / 890M] (rev d1)"
+  },
+  "seconds": 20.0,
+  "warmup": 15.0,
+  "runs": [
+    {
+      "world": "sea",
+      "url": "ws://127.0.0.1:7791/ws",
+      "detail": "browser",
+      "loadavg_1m_at_start": 6.94,
+      "ready_wall_s": 2.06,
+      "stats": {
+        "world": "ws://127.0.0.1:7791/ws",
+        "detail": "browser",
+        "adapter": {
+          "vendor": "amd",
+          "architecture": "rdna-3",
+          "device": "",
+          "description": ""
+        },
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "loadMs": 278.7,
+        "readyMs": 1507.2,
+        "windowMs": 20014.1,
+        "frames": 1192,
+        "fps": 59.6,
+        "frameMs": {
+          "p50": 16.7,
+          "p95": 16.8,
+          "max": 50
+        },
+        "wasmMemoryMB": 162.44,
+        "wasmDownloadMB": 55.59,
+        "jsHeapMB": 19.92,
+        "wsMessages": 2,
+        "wsBytes": 399532,
+        "wsKBps": 19.49,
+        "wsBytesSinceLoad": 1219340,
+        "statuses": [
+          [
+            281,
+            "Fetching the world's blocks\u2026"
+          ],
+          [
+            353,
+            "Starting\u2026"
+          ],
+          [
+            951,
+            "Connecting"
+          ],
+          [
+            1307,
+            "Connected"
+          ]
+        ],
+        "errors": []
+      },
+      "py_window_s": 20.02,
+      "py_ws_bytes": 399532,
+      "py_ws_frames": 2,
+      "py_ws_KBps": 19.5,
+      "py_ws_bytes_since_open": 1219340,
+      "screenshot": "sea-browser.png",
+      "ok": true
+    },
+    {
+      "world": "yard",
+      "url": "ws://127.0.0.1:7792/ws",
+      "detail": "browser",
+      "loadavg_1m_at_start": 5.19,
+      "ready_wall_s": 1.78,
+      "stats": {
+        "world": "ws://127.0.0.1:7792/ws",
+        "detail": "browser",
+        "adapter": {
+          "vendor": "amd",
+          "architecture": "rdna-3",
+          "device": "",
+          "description": ""
+        },
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "loadMs": 221.8,
+        "readyMs": 1367.3,
+        "windowMs": 20037.8,
+        "frames": 1200,
+        "fps": 59.95,
+        "frameMs": {
+          "p50": 16.7,
+          "p95": 16.7,
+          "max": 33.4
+        },
+        "wasmMemoryMB": 95.81,
+        "wasmDownloadMB": 55.59,
+        "jsHeapMB": 19.16,
+        "wsMessages": 1,
+        "wsBytes": 177238,
+        "wsKBps": 8.64,
+        "wsBytesSinceLoad": 559571,
+        "statuses": [
+          [
+            223,
+            "Fetching the world's blocks\u2026"
+          ],
+          [
+            304,
+            "Starting\u2026"
+          ],
+          [
+            915,
+            "Connecting"
+          ],
+          [
+            1277,
+            "Connected"
+          ]
+        ],
+        "errors": []
+      },
+      "py_window_s": 20.04,
+      "py_ws_bytes": 177238,
+      "py_ws_frames": 1,
+      "py_ws_KBps": 8.6,
+      "py_ws_bytes_since_open": 559571,
+      "screenshot": "yard-browser.png",
+      "ok": true
+    },
+    {
+      "world": "islands",
+      "url": "ws://127.0.0.1:7793/ws",
+      "detail": "browser",
+      "loadavg_1m_at_start": 3.35,
+      "ready_wall_s": 1.71,
+      "stats": {
+        "world": "ws://127.0.0.1:7793/ws",
+        "detail": "browser",
+        "adapter": {
+          "vendor": "amd",
+          "architecture": "rdna-3",
+          "device": "",
+          "description": ""
+        },
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "loadMs": 218.8,
+        "readyMs": 1305.8,
+        "windowMs": 20003.8,
+        "frames": 1196,
+        "fps": 59.85,
+        "frameMs": {
+          "p50": 16.7,
+          "p95": 16.8,
+          "max": 50
+        },
+        "wasmMemoryMB": 98.31,
+        "wasmDownloadMB": 55.59,
+        "jsHeapMB": 17.44,
+        "wsMessages": 2,
+        "wsBytes": 399532,
+        "wsKBps": 19.5,
+        "wsBytesSinceLoad": 1144360,
+        "statuses": [
+          [
+            221,
+            "Fetching the world's blocks\u2026"
+          ],
+          [
+            311,
+            "Starting\u2026"
+          ],
+          [
+            881,
+            "Connecting"
+          ],
+          [
+            1187,
+            "Connected"
+          ]
+        ],
+        "errors": []
+      },
+      "py_window_s": 20.01,
+      "py_ws_bytes": 399532,
+      "py_ws_frames": 2,
+      "py_ws_KBps": 19.5,
+      "py_ws_bytes_since_open": 1144360,
+      "screenshot": "islands-browser.png",
+      "ok": true
+    },
+    {
+      "world": "void",
+      "url": "ws://127.0.0.1:7794/ws",
+      "detail": "browser",
+      "loadavg_1m_at_start": 2.66,
+      "ready_wall_s": 5.51,
+      "stats": {
+        "world": "ws://127.0.0.1:7794/ws",
+        "detail": "browser",
+        "adapter": {
+          "vendor": "amd",
+          "architecture": "rdna-3",
+          "device": "",
+          "description": ""
+        },
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "loadMs": 229.2,
+        "readyMs": 1645.7,
+        "windowMs": 20118.7,
+        "frames": 1032,
+        "fps": 51.52,
+        "frameMs": {
+          "p50": 16.7,
+          "p95": 33.3,
+          "max": 216.7
+        },
+        "wasmMemoryMB": 402.38,
+        "wasmDownloadMB": 55.59,
+        "jsHeapMB": 20.73,
+        "wsMessages": 1,
+        "wsBytes": 179286,
+        "wsKBps": 8.7,
+        "wsBytesSinceLoad": 748317,
+        "statuses": [
+          [
+            231,
+            "Fetching the world's blocks\u2026"
+          ],
+          [
+            323,
+            "Starting\u2026"
+          ],
+          [
+            1020,
+            "Connecting"
+          ],
+          [
+            1500,
+            "Connected"
+          ],
+          [
+            1569,
+            "Loading void"
+          ]
+        ],
+        "errors": []
+      },
+      "py_window_s": 20.19,
+      "py_ws_bytes": 179286,
+      "py_ws_frames": 1,
+      "py_ws_KBps": 8.7,
+      "py_ws_bytes_since_open": 748317,
+      "screenshot": "void-browser.png",
+      "ok": true
+    },
+    {
+      "world": "sea",
+      "url": "ws://127.0.0.1:7791/ws",
+      "detail": "desktop",
+      "loadavg_1m_at_start": 8.82,
+      "ready_wall_s": 1.96,
+      "stats": {
+        "world": "ws://127.0.0.1:7791/ws",
+        "detail": "desktop",
+        "adapter": {
+          "vendor": "amd",
+          "architecture": "rdna-3",
+          "device": "",
+          "description": ""
+        },
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "loadMs": 306.7,
+        "readyMs": 1706.4,
+        "windowMs": 20034.7,
+        "frames": 1194,
+        "fps": 59.65,
+        "frameMs": {
+          "p50": 16.7,
+          "p95": 16.7,
+          "max": 66.7
+        },
+        "wasmMemoryMB": 164.19,
+        "wasmDownloadMB": 55.59,
+        "jsHeapMB": 19.51,
+        "wsMessages": 1,
+        "wsBytes": 199766,
+        "wsKBps": 9.74,
+        "wsBytesSinceLoad": 1019574,
+        "statuses": [
+          [
+            308,
+            "Fetching the world's blocks\u2026"
+          ],
+          [
+            385,
+            "Starting\u2026"
+          ],
+          [
+            1028,
+            "Connecting"
+          ],
+          [
+            1455,
+            "Connected"
+          ],
+          [
+            1516,
+            "Loading sea"
+          ]
+        ],
+        "errors": []
+      },
+      "py_window_s": 20.04,
+      "py_ws_bytes": 199766,
+      "py_ws_frames": 1,
+      "py_ws_KBps": 9.7,
+      "py_ws_bytes_since_open": 1019574,
+      "screenshot": "sea-desktop.png",
+      "ok": true
+    },
+    {
+      "world": "yard",
+      "url": "ws://127.0.0.1:7792/ws",
+      "detail": "desktop",
+      "loadavg_1m_at_start": 8.2,
+      "ready_wall_s": 1.78,
+      "stats": {
+        "world": "ws://127.0.0.1:7792/ws",
+        "detail": "desktop",
+        "adapter": {
+          "vendor": "amd",
+          "architecture": "rdna-3",
+          "device": "",
+          "description": ""
+        },
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "loadMs": 265.2,
+        "readyMs": 1369.8,
+        "windowMs": 20021.2,
+        "frames": 1141,
+        "fps": 57.05,
+        "frameMs": {
+          "p50": 16.7,
+          "p95": 16.8,
+          "max": 199.9
+        },
+        "wasmMemoryMB": 107.38,
+        "wasmDownloadMB": 55.59,
+        "jsHeapMB": 18.28,
+        "wsMessages": 1,
+        "wsBytes": 177238,
+        "wsKBps": 8.65,
+        "wsBytesSinceLoad": 559571,
+        "statuses": [
+          [
+            268,
+            "Fetching the world's blocks\u2026"
+          ],
+          [
+            340,
+            "Starting\u2026"
+          ],
+          [
+            916,
+            "Connecting"
+          ],
+          [
+            1238,
+            "Connected"
+          ],
+          [
+            1332,
+            "Loading yard"
+          ]
+        ],
+        "errors": []
+      },
+      "py_window_s": 20.03,
+      "py_ws_bytes": 177238,
+      "py_ws_frames": 1,
+      "py_ws_KBps": 8.6,
+      "py_ws_bytes_since_open": 559571,
+      "screenshot": "yard-desktop.png",
+      "ok": true
+    },
+    {
+      "world": "islands",
+      "url": "ws://127.0.0.1:7793/ws",
+      "detail": "desktop",
+      "loadavg_1m_at_start": 5.38,
+      "ready_wall_s": 2.85,
+      "stats": {
+        "world": "ws://127.0.0.1:7793/ws",
+        "detail": "desktop",
+        "adapter": {
+          "vendor": "amd",
+          "architecture": "rdna-3",
+          "device": "",
+          "description": ""
+        },
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "loadMs": 319.5,
+        "readyMs": 2448.1,
+        "windowMs": 20031.4,
+        "frames": 1199,
+        "fps": 59.9,
+        "frameMs": {
+          "p50": 16.7,
+          "p95": 16.7,
+          "max": 50
+        },
+        "wasmMemoryMB": 99.13,
+        "wasmDownloadMB": 55.59,
+        "jsHeapMB": 16.47,
+        "wsMessages": 4,
+        "wsBytes": 206162,
+        "wsKBps": 10.05,
+        "wsBytesSinceLoad": 960173,
+        "statuses": [
+          [
+            322,
+            "Fetching the world's blocks\u2026"
+          ],
+          [
+            534,
+            "Starting\u2026"
+          ],
+          [
+            1581,
+            "Connecting"
+          ],
+          [
+            2206,
+            "Connected"
+          ]
+        ],
+        "errors": []
+      },
+      "py_window_s": 20.03,
+      "py_ws_bytes": 206162,
+      "py_ws_frames": 4,
+      "py_ws_KBps": 10.0,
+      "py_ws_bytes_since_open": 960173,
+      "screenshot": "islands-desktop.png",
+      "ok": true
+    },
+    {
+      "world": "void",
+      "url": "ws://127.0.0.1:7794/ws",
+      "detail": "desktop",
+      "loadavg_1m_at_start": 5.45,
+      "ready_wall_s": 5.54,
+      "stats": {
+        "world": "ws://127.0.0.1:7794/ws",
+        "detail": "desktop",
+        "adapter": {
+          "vendor": "amd",
+          "architecture": "rdna-3",
+          "device": "",
+          "description": ""
+        },
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "loadMs": 220.4,
+        "readyMs": 1338.3,
+        "windowMs": 20011.2,
+        "frames": 1187,
+        "fps": 59.35,
+        "frameMs": {
+          "p50": 16.7,
+          "p95": 16.7,
+          "max": 66.6
+        },
+        "wasmMemoryMB": 837.44,
+        "wasmDownloadMB": 55.59,
+        "jsHeapMB": 19.24,
+        "wsMessages": 2,
+        "wsBytes": 358572,
+        "wsKBps": 17.5,
+        "wsBytesSinceLoad": 748317,
+        "statuses": [
+          [
+            222,
+            "Fetching the world's blocks\u2026"
+          ],
+          [
+            292,
+            "Starting\u2026"
+          ],
+          [
+            875,
+            "Connecting"
+          ],
+          [
+            1232,
+            "Connected"
+          ]
+        ],
+        "errors": []
+      },
+      "py_window_s": 20.01,
+      "py_ws_bytes": 358572,
+      "py_ws_frames": 2,
+      "py_ws_KBps": 17.5,
+      "py_ws_bytes_since_open": 748317,
+      "screenshot": "void-desktop.png",
+      "ok": true
+    }
+  ]
+}

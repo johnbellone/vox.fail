@@ -261,7 +261,8 @@ pub(super) fn launch_token(d: &Directory, id: u64, name: String) -> Res<Json<Val
 
 pub(super) async fn worlds(State(d): State<Directory>) -> Json<Value> {
     let downloads: Vec<Value> = d.0.downloads.iter().map(|(label, url)| json!({ "label": label, "url": url })).collect();
-    Json(json!({ "worlds": d.0.worlds, "downloads": downloads }))
+    // the same sign-in list /api/me gives: the Worker answers a signed-out /api/me from this copy
+    Json(json!({ "worlds": d.0.worlds, "downloads": downloads, "sign_in_with": d.0.social.offered() }))
 }
 
 pub(super) async fn key(State(d): State<Directory>) -> String {

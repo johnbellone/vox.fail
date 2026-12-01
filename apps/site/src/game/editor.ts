@@ -196,7 +196,18 @@ export type Event =
   /** the Box tool's box is gone: the page drops the box it was told of */
   | { type: "no_box" }
   /** the author's rights: may edit any box, and how many plots they may build in */
-  | { type: "rights"; editor: boolean; plots: number };
+  | { type: "rights"; editor: boolean; plots: number }
+  /** the undo and redo depths, and what the next undo and the next redo would do to a paid portal:
+   *  a new purchase (`buys`), or a Remove that refunds only inside its first minute (`takes_back`) */
+  | {
+      type: "history";
+      undo: number;
+      redo: number;
+      undo_buys: boolean;
+      undo_takes_back: boolean;
+      redo_buys: boolean;
+      redo_takes_back: boolean;
+    };
 
 type Obj = Record<string, unknown>;
 
@@ -617,6 +628,24 @@ export function readEvent(v: unknown): Event | null {
     case "rights":
       return has(v, ["editor", "plots"]) && typeof v.editor === "boolean" && isU32(v.plots)
         ? { type: "rights", editor: v.editor, plots: v.plots }
+        : null;
+    case "history":
+      return has(v, ["undo", "redo", "undo_buys", "undo_takes_back", "redo_buys", "redo_takes_back"]) &&
+        isU32(v.undo) &&
+        isU32(v.redo) &&
+        typeof v.undo_buys === "boolean" &&
+        typeof v.undo_takes_back === "boolean" &&
+        typeof v.redo_buys === "boolean" &&
+        typeof v.redo_takes_back === "boolean"
+        ? {
+            type: "history",
+            undo: v.undo,
+            redo: v.redo,
+            undo_buys: v.undo_buys,
+            undo_takes_back: v.undo_takes_back,
+            redo_buys: v.redo_buys,
+            redo_takes_back: v.redo_takes_back,
+          }
         : null;
     default:
       return null;

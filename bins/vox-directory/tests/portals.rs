@@ -657,9 +657,10 @@ async fn portal_remove_clears_partner_and_key() {
     // someone else's portal: nothing happens
     assert_eq!(remove(&base, "void", bob.id, &a["key"]).await.1, json!({ "removed": false }));
     assert!(!entry(&rules(&base, "void").await, &a["key"])["arrive"].is_null());
-    // ours: gone, with its key; its partner is left to lead to the spawn
-    assert_eq!(remove(&base, "void", ann.id, &b["key"]).await, (200, json!({ "removed": true })));
-    assert_eq!(ann.authority().await, before, "removing refunds nothing");
+    // ours, placed a moment ago: gone, with its key, and its Authority comes back; its partner
+    // is left to lead to the spawn
+    assert_eq!(remove(&base, "void", ann.id, &b["key"]).await, (200, json!({ "removed": true, "refunded": true })));
+    assert_eq!(ann.authority().await, before + game::COST_PORTAL, "a portal taken back within a minute is refunded");
     let r = rules(&base, "void").await;
     assert!(entry(&r, &b["key"]).is_null());
     let pa = entry(&r, &a["key"]);
@@ -670,6 +671,50 @@ async fn portal_remove_clears_partner_and_key() {
     assert_eq!(remove(&base, "void", ann.id, &b["key"]).await.1, json!({ "removed": false }));
     assert_eq!(remove(&base, "yard", ann.id, &a["key"]).await.1, json!({ "removed": false }));
     assert_eq!(entry(&rules(&base, "void").await, &a["key"])["at"], json!([80.0, 2.0, 80.0]));
+}
+
+/// Removing a portal the player placed within the minute refunds its Authority, once: a repeat of
+/// the remove finds nothing and pays nothing.
+#[tokio::test]
+async fn portal_remove_within_a_minute_refunds_once() {
+    let (_d, base, ann, _bob) = plotted().await;
+    let before = ann.authority().await;
+    let (_, made) = world_portal(&base, req("void", ann.id, [80.0, 2.0, 80.0], "yard", "rm-1")).await;
+    let key = made["key"].clone();
+    assert_eq!(ann.authority().await, before - game::COST_PORTAL);
+    assert_eq!(remove(&base, "void", ann.id, &key).await, (200, json!({ "removed": true, "refunded": true })));
+    assert_eq!(ann.authority().await, before, "refunded exactly once");
+    assert_eq!(remove(&base, "void", ann.id, &key).await, (200, json!({ "removed": false })));
+    assert_eq!(remove(&base, "void", ann.id, &key).await, (200, json!({ "removed": false })));
+    assert_eq!(ann.authority().await, before, "a repeat of the remove refunds nothing");
+    assert!(rules(&base, "void").await["portals"].as_array().unwrap().is_empty());
+}
+
+/// A portal older than the minute is removed, and its Authority stays spent.
+#[tokio::test]
+async fn portal_remove_after_a_minute_is_not_refunded() {
+    let (d, base, ann, _bob) = plotted().await;
+    let before = ann.authority().await;
+    let (_, made) = world_portal(&base, req("void", ann.id, [80.0, 2.0, 80.0], "yard", "rm-old")).await;
+    let key = made["key"].clone();
+    d.backdate_portal(key.as_i64().unwrap(), 61).unwrap();
+    assert_eq!(remove(&base, "void", ann.id, &key).await, (200, json!({ "removed": true, "refunded": false })));
+    assert_eq!(ann.authority().await, before - game::COST_PORTAL);
+    assert!(rules(&base, "void").await["portals"].as_array().unwrap().is_empty());
+}
+
+/// Another player's portal, placed a moment ago, is not theirs to take back: nothing is removed
+/// and nobody is refunded.
+#[tokio::test]
+async fn portal_remove_someone_elses_recent_portal_refunds_nobody() {
+    let (_d, base, ann, bob) = plotted().await;
+    let (_, made) = world_portal(&base, req("void", ann.id, [80.0, 2.0, 80.0], "yard", "rm-theirs")).await;
+    let key = made["key"].clone();
+    let (ann_before, bob_before) = (ann.authority().await, bob.authority().await);
+    assert_eq!(remove(&base, "void", bob.id, &key).await, (200, json!({ "removed": false })));
+    assert_eq!(ann.authority().await, ann_before);
+    assert_eq!(bob.authority().await, bob_before);
+    assert_eq!(rules(&base, "void").await["portals"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

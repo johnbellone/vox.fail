@@ -130,6 +130,8 @@ pub struct EditorState {
     /// whether the page was last told the link is up (None: not told yet). Kept across worlds:
     /// the link outlives a Welcome.
     link_sent: Option<bool>,
+    /// the undo and redo depths as the page was last told (None: not told since the last world)
+    history_sent: Option<undo::Depths>,
     /// the world the last Welcome named (None: none yet). A Welcome naming it again is a
     /// reconnect, which keeps the author's build undo (see `reset`).
     last_world: Option<String>,
@@ -164,6 +166,8 @@ impl EditorState {
         self.snapshot_due = false;
         // the last world's players are gone; the page hears the new world's list (even when empty)
         self.present_sent = None;
+        // the page's undo and redo depths are told again for the new history
+        self.history_sent = None;
         // a block chosen in one world is not carried into another
         self.block = None;
         // a prop chosen in one world's catalogue is not carried into another
@@ -251,6 +255,11 @@ impl EditorState {
         Event::Refused { id, r#ref: page, why: format!("{why:?}"), text }
     }
 
+    /// The server applied edit `id` as `now` (see `undo::History::applied_as`).
+    pub(crate) fn applied_as(&mut self, id: u32, now: &Component) {
+        self.history.applied_as(id, now);
+    }
+
     /// The server applied the edit numbered `id`: the page's `Done` for it, if the page gave it
     /// a `ref` (an edit without one, or one forgotten, has nobody waiting). The edit is
     /// forgotten.
@@ -294,7 +303,7 @@ impl Plugin for EditorPlugin {
             .init_resource::<slice::EditorSlice>()
             .init_resource::<gizmo::GizmoDrag>()
             .init_resource::<fill::BoxTool>()
-            .add_systems(Update, (apply_commands, send_changes, send_presence).chain().in_set(EditorSystems).after(receive))
+            .add_systems(Update, (apply_commands, send_changes, send_presence, send_depths).chain().in_set(EditorSystems).after(receive))
             .add_systems(Update, camera::fly_to.after(EditorSystems).before(crate::client::controls))
             // the editor's view: started when the world is ready, then fed the pointer and keys before
             // the controls, which leave the body alone while it is on
@@ -686,6 +695,23 @@ fn undoable(command: &Command, before: &Option<Component>) -> bool {
         Command::Create { .. } => before.is_none(),
         Command::Set { expect, .. } | Command::Remove { expect, .. } => before.is_some() && expect.is_some(),
         _ => false,
+    }
+}
+
+/// Tells the page the undo and redo depths and whether the next undo or redo is a paid portal,
+/// each time one of them changed since the page was last told.
+fn send_depths(mut state: ResMut<EditorState>, mut outbox: ResMut<EditorOutbox>) {
+    let now = state.history.depths();
+    if state.history_sent != Some(now) {
+        state.history_sent = Some(now);
+        outbox.0.push(Event::History {
+            undo: now.undo,
+            redo: now.redo,
+            undo_buys: now.undo_buys,
+            undo_takes_back: now.undo_takes_back,
+            redo_buys: now.redo_buys,
+            redo_takes_back: now.redo_takes_back,
+        });
     }
 }
 
@@ -1145,5 +1171,36 @@ mod tests {
         assert!(!undoable(&remove, &None));
         assert!(undoable(&create, &None));
         assert!(!undoable(&Command::Tool { tool: Tool::Select }, &None));
+    }
+
+    /// Runs `send_depths` once on `world` and takes what it pushed.
+    fn told_depths(world: &mut World) -> Vec<Event> {
+        use bevy::ecs::system::RunSystemOnce;
+        world.run_system_once(send_depths).expect("send_depths runs");
+        std::mem::take(&mut world.resource_mut::<EditorOutbox>().0)
+    }
+
+    #[test]
+    fn editor_depths_are_told_once_per_change_and_again_after_a_reset() {
+        let mut world = World::new();
+        world.insert_resource(EditorState::default());
+        world.insert_resource(EditorOutbox::default());
+        let empty = Event::History { undo: 0, redo: 0, undo_buys: false, undo_takes_back: false, redo_buys: false, redo_takes_back: false };
+        // the first report is the empty history, then nothing while nothing changes
+        assert_eq!(told_depths(&mut world), vec![empty.clone()]);
+        assert!(told_depths(&mut world).is_empty());
+        // one change (an own Create, applied): one report, with the new depth
+        {
+            let mut st = world.resource_mut::<EditorState>();
+            st.history.sent_own(1, None, Some(spawn(1.0)));
+            st.history.done(1, EntityId(4), 5);
+        }
+        let one = Event::History { undo: 1, redo: 0, undo_buys: false, undo_takes_back: false, redo_buys: false, redo_takes_back: false };
+        assert_eq!(told_depths(&mut world), vec![one.clone()]);
+        assert!(told_depths(&mut world).is_empty());
+        // a reset to another world forgets the history and the last report: one resend, the empty depths
+        world.resource_mut::<EditorState>().reset("yard");
+        assert_eq!(told_depths(&mut world), vec![empty]);
+        assert!(told_depths(&mut world).is_empty());
     }
 }

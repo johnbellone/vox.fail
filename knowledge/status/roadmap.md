@@ -3,7 +3,7 @@ type: Status
 title: Roadmap and Next Steps
 description: "The planned milestones from the project document, updated with what the restructure and follow-on commits already delivered."
 tags: [status, roadmap, planning]
-generated: { by: agent/cli, at: "2026-11-30T00:24:21Z" }
+generated: { by: agent/cli, at: "2026-12-01T06:37:08Z" }
 status: stable
 stale_after: 2026-12-26
 ---
@@ -11,7 +11,7 @@ stale_after: 2026-12-26
 # Roadmap
 
 ## v0.1.0: first Windows release candidate (gate: a real Windows run)
-1. Tag `avatar-v0.1.0` so `windows.yml` builds the installer (it has never run). Block Avatar has its own tag prefix, `avatar-v*`; Vox keeps `v*` (issue #42).
+1. Tag `avatar-v0.1.0` so `avatar.yml` builds vox-avatar (it has never run). Block Avatar has its own tag prefix, `avatar-v*`; Vox keeps `v*` (issue #42).
 2. Fix risks 2, 3, 4: hotkey defaults (Ctrl+Shift or F13-F24), delete the firewall section, trust only `CF-Connecting-IP` by default.
 3. Test on a clean Windows 11 VM: install, first-run setup, mic, OBS window capture, virtual camera in Zoom/Discord, hotkeys during a game, a short with sound, uninstall.
 4. Live Twitch test with a second account: throws, dress-up, raid, sub, bits, a viewer question through cloudflared, ban carry-over.
@@ -24,7 +24,7 @@ Code signing; Whisper build in CI plus a model download step in setup; a single 
 Pre-stream checklist page; main-window live preview; running-app window icon; demo short for a store page; official YouTube/Kick integrations; hosted relay; macOS.
 
 ## Vox online
-**Done**: core, server (with move checks, snapshots, restore), clients, browser client, directory, portals, weather, economy, controls and HUD phases 1-4, React site.
+**Done**: core, server (with move checks, snapshots, restore), clients, browser client, directory, portals, weather, economy, controls and HUD phases 1-4, React site. Release 0.2.0 and 0.2.1: plant collision, per-block state (protocol 13), fire, snow, wetness and icicles, the editor (money rules, undo, rules preview), a pull request CI gate (`ci.yml`), production caps (24 players, 20 watchers) and a click-to-watch front page, Steam prep (ticket sign-in on the directory, macOS depot, launch code without a terminal, dry run in CI). **Waiting on the owner**: Steamworks app and depots (issue #35), the publisher key for ticket sign-in (#36), Apple signing, a Steam Deck run and the Valve review, requiring the `gate` check on `main`. **Unmeasured**: a weak GPU or phone in the browser, a real network, Windows and macOS runs, the editor end-to-end test (its selectors need porting to the React site).
 **Next**: world format phases 2-7 (entities, levels as files, regions on the wire, client cache, structures, owners' restore UI); health and survival worlds; voice, name tags and text chat in worlds; token audience per world; the first-position trust gap.
 **Designed, not built**: worlds at 60 x 60 km (`architecture/world-scaling-design`); a world graph with recipes written by a language model (`architecture/world-graph-and-art-design`).
 

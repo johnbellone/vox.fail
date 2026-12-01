@@ -224,6 +224,11 @@ pub enum Event {
     Play { on: bool },
     /// the author's rights: whether they may edit any box, and how many plots they may build in
     Rights { editor: bool, plots: u32 },
+    /// the undo and redo depths, and what the next undo and the next redo would do to a paid
+    /// portal (see `undo::Depths`): `buys` is a new purchase, `takes_back` a Remove that refunds
+    /// only in the portal's first minute. Sent when any of them changes, once after the editor
+    /// starts, and again after a reset.
+    History { undo: u32, redo: u32, undo_buys: bool, undo_takes_back: bool, redo_buys: bool, redo_takes_back: bool },
 }
 
 /// Parses a command from the page. Refuses it over [`MAX_COMMAND_BYTES`] before reading it,
@@ -382,6 +387,7 @@ mod tests {
             Event::View { mode: ViewChoice::Plan },
             Event::Play { on: true },
             Event::Rights { editor: true, plots: 2 },
+            Event::History { undo: 2, redo: 1, undo_buys: false, undo_takes_back: true, redo_buys: true, redo_takes_back: false },
         ]
     }
 
