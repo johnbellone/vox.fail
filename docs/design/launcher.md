@@ -203,16 +203,40 @@ could (it reads only its command line; `deploy/steam/README.md`, "The vox:// lin
 
 ## Packs
 
-A pack is a zip with a `pack.json` (`id`, `version`, `kind`, `protocol` range, its files) and is
-named by its BLAKE3 hash, as `vox-format` names zones. Packs never contain code.
+A pack is a folder, `packs/<blake3>/`, holding a `pack.json` (`id`, `version`, `kind`, `protocol`
+range, its files) and those files. It is named by the BLAKE3 hash of `pack.json`, as `vox-format`
+names zones. Packs never contain code.
+
+### pack.json (as built)
+
+```json
+{ "schema": 1, "id": "cosy-tiles", "version": "1.0.0", "kind": "resource", "name": "Cosy tiles",
+  "protocol": { "min": 14, "max": 14 },
+  "files": [ { "path": "blocks/tiles/grass_top.png", "sha256": "...", "size": 1234 } ] }
+```
+
+- A pack is named by the BLAKE3-256 of its `pack.json`'s exact bytes (64 lowercase hex).
+  `pack.json` pins every file by SHA-256, so that one hash covers the whole pack. On disk the pack
+  is `packs/<blake3>/`, holding `pack.json` and the files.
+- `schema` is 1. `id` is 3 to 32 of `a-z`, `0-9` and `-`, not starting or ending with `-`.
+  `version` is 1 to 32 of `A-Z`, `a-z`, `0-9`, `.`, `+` or `-`. `kind` is `resource` or `content`.
+  `name` is 1 to 64 characters, none of them control characters. `protocol.min` is at most
+  `protocol.max`; the pack works with the wire protocols in that range.
+- Each file's `path` follows the same rules as a manifest's path (see "Formats (as built)").
+  `pack.json` cannot list itself.
+- Limits (refused above them): `pack.json` 1 MiB; 2,000 files; one file 16 MiB; 256 MiB in total.
+- A pack folder holds exactly `pack.json` and the listed files: no other file or folder, and no
+  links. Each listed file has its pinned size and SHA-256.
 
 ### Resource packs (client only)
 
-- They replace textures (`assets/blocks/tiles`), ambience, fonts and shaders.
+- They replace block tiles (`blocks/tiles/<name>.png`, with `<name>.height.png` and
+  `<name>.glow.png`, each 128 by 128 pixels), ambience (`sounds/ambience/<name>.wav`) and fonts
+  (`fonts/<name>.ttf`), where `<name>` is 1 to 64 of `a-z`, `0-9` and `_` (a font's may also hold
+  capitals and `-`, as the base font's does). Nothing else may be named. Shaders are not allowed: a bad shader can hang the GPU driver.
 - **New:** `vox-client --pack <dir>`, repeatable. Bevy's asset reader and `vox-world::files` look
   in the pack folders, last first, then in `assets/`.
-- A pack can only replace files the base ships. A shader is checked by being compiled, and the
-  client falls back to the base shader if it fails.
+- A pack can only replace files the base ships.
 
 ### Content packs (a world requires them)
 

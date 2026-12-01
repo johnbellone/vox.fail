@@ -8,6 +8,8 @@
 //! - [`manifest`]: a platform's manifest, pinned by the index's hash and size.
 //! - [`path`]: which relative paths a manifest may name, and which sets of paths can unpack
 //!   without two files landing on one name.
+//! - [`pack`]: a resource or content pack's `pack.json` (named by its BLAKE3), and the check of
+//!   an unpacked pack folder against it.
 //! - [`store`]: downloaded files kept by hash, and [`install`]: a checked manifest unpacked from
 //!   them into `versions/<id>` in one step.
 //!
@@ -18,6 +20,7 @@
 pub mod index;
 pub mod install;
 pub mod manifest;
+pub mod pack;
 pub mod path;
 pub mod store;
 
@@ -29,6 +32,7 @@ use sha2::{Digest, Sha256};
 pub use ed25519_dalek::{SigningKey, VerifyingKey};
 pub use index::{Index, PlatformRef, Version};
 pub use manifest::{FileEntry, Manifest};
+pub use pack::{PackKind, PackManifest};
 
 /// The index, `index.json`, at most this many bytes.
 pub const INDEX_MAX: usize = 1024 * 1024;

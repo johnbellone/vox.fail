@@ -7096,6 +7096,7 @@ dependencies = [
 name = "vox-dist"
 version = "0.3.0"
 dependencies = [
+ "blake3",
  "ed25519-dalek",
  "serde",
  "serde_json",
