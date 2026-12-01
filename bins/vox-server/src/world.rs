@@ -2428,9 +2428,14 @@ impl WorldState {
             Some(a) => match self.role_of(a) {
                 Some(role) => (role, Some(a)),
                 None => {
-                    let asked = self.editors.as_ref().is_some_and(|asks| asks.try_send(Asking { conn, account: a }).is_ok());
+                    // one held fill at a time, checked before asking, so a flood of fills cannot become a
+                    // flood of directory calls
                     let free = self.players.get(&conn).is_some_and(|p| p.pending_fill.is_none());
-                    if !(asked && free) {
+                    if !free {
+                        return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
+                    }
+                    let asked = self.editors.as_ref().is_some_and(|asks| asks.try_send(Asking { conn, account: a }).is_ok());
+                    if !asked {
                         return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
                     }
                     if let Some(p) = self.players.get_mut(&conn) {
@@ -3726,9 +3731,27 @@ mod build_queue_tests {
         assert!(asks.try_recv().is_ok(), "the directory is asked");
         let held = drain(&mut rx);
         assert!(!held.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 50, .. } | ToClient::FillDone { id: 50, .. })));
+        // a second fill while one is held is refused, and the directory is not asked again
+        fill(&mut s, 1, 51, [0, 1, 0], [1, 1, 1], 1);
+        assert!(asks.try_recv().is_err(), "no second ask");
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::EntityRefused { id: 51, why: EntityWhy::Unavailable })));
         s.editor_answer(1, 7, Some(true));
         finish(&mut s);
         assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::FillDone { id: 50, changed: 4, .. })));
+    }
+
+    #[test]
+    fn a_held_fill_is_refused_when_the_directory_does_not_answer() {
+        let mut s = open("fill-held-none");
+        let (asks_tx, mut asks) = mpsc::channel(16);
+        s.editors = Some(asks_tx);
+        let mut rx = join(&mut s, 1, 7);
+        while asks.try_recv().is_ok() {}
+        s.editor_cache.clear();
+        fill(&mut s, 1, 52, [0, 1, 0], [1, 1, 1], 1);
+        s.editor_answer(1, 7, None);
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::EntityRefused { id: 52, why: EntityWhy::Unavailable })));
+        assert!(s.builds.is_empty());
     }
 
     #[test]

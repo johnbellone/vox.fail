@@ -84,7 +84,7 @@ pub fn sync_pick_top(slice: Res<EditorSlice>, view: Res<EditorView>, mut w: ResM
 }
 
 /// Hands the slice's height to every block and fluid material, so their shaders cut what is above
-/// it (`BlockExt::slice`, `FluidExt::slice`). With the editor's view inactive the height is
+/// it (`BlockExt::relief.z`, `FluidExt::slice`). With the editor's view inactive the height is
 /// infinite, so nothing is cut.
 ///
 /// Each material is read first and written only when its height is wrong: a material is not marked

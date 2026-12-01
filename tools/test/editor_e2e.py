@@ -12,8 +12,10 @@ with Xvfb on a server), and needs playwright (pip install playwright; playwright
 
 --own runs COMMAND with the new account's name added as its last argument right after sign-up,
 to make it the yard's owner (so the editor opens in Advanced mode and its previews allow the
-steps below), e.g. --own "target/release/vox-directory --db dir.db --world yard=The Yard=URL
-admin own-world yard". Without it the account must already be able to edit the yard.
+steps below), e.g. --own "target/release/vox-directory --db dir.db --key directory.key
+--world 'yard=The Yard=ws://127.0.0.1:7781/ws' --world 'void=The Void=ws://127.0.0.1:7780/ws'
+admin own-world yard" (the same --world list as the running directory: step 3 needs the void as
+a destination). Without it the account must already be able to edit the yard.
 
 The flow: sign up an account and make a character; open /edit?world=yard; hold the Portal tool,
 mark a spot on the canvas and create a portal toward the void (or pair it with one of the
