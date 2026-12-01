@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { api, findCast, messageOf, post } from "../../api/client";
 import { useApi } from "../../api/hooks";
 import type { Catalogue, Me, Token, Wallet, Worlds } from "../../api/types";
+import { Devices } from "./Devices";
 import { launchUrl } from "./launchUrl";
 import { NameChange } from "./NameChange";
 import { SITES } from "./SignIn";
@@ -77,6 +78,10 @@ export function SignedIn({ me, onSignOut, onChanged }: { me: Me; onSignOut: () =
         {/* keyed by name: after a rename, a code copied earlier carries the old name */}
         <LaunchCode key={me.name} />
       </Stack>
+
+      <Divider />
+
+      <Devices />
 
       <Group gap="md" justify="center" c="moon.5" fz="sm">
         {linked.length > 0 && <span>You sign in with {linked.map((s) => SITES[s] ?? s).join(" and ")}.</span>}
