@@ -155,5 +155,92 @@
     "222a46": "cloth",
     "c2ac7e": "cloth",
     "ff6e1e": "glow"
+  },
+  "models/cat_ballerina.glb": {
+    "f8eede": "hair",
+    "f6aac4": "cloth"
+  },
+  "models/cat_barista.glb": {
+    "64402c": "hair",
+    "28282e": "cloth"
+  },
+  "models/cat_chef.glb": {
+    "e28c3c": "hair",
+    "f8f8f4": "cloth"
+  },
+  "models/cat_cowboy.glb": {
+    "b0683c": "hair",
+    "96643c": "cloth"
+  },
+  "models/cat_detective.glb": {
+    "342824": "hair",
+    "c4a878": "cloth"
+  },
+  "models/cat_dj.glb": {
+    "c4b6c0": "hair",
+    "3cc8be": "cloth"
+  },
+  "models/cat_explorer.glb": {
+    "ba703a": "hair",
+    "c4b078": "cloth"
+  },
+  "models/cat_firefighter.glb": {
+    "f6f4ee": "hair",
+    "d6b046": "cloth"
+  },
+  "models/cat_gardener.glb": {
+    "f6f2ea": "hair",
+    "6eaa50": "cloth"
+  },
+  "models/cat_hero.glb": {
+    "ced2d8": "hair",
+    "2850be": "cloth"
+  },
+  "models/cat_lucky.glb": {
+    "f8f6f0": "hair"
+  },
+  "models/cat_ninja.glb": {
+    "44444c": "hair",
+    "222638": "cloth"
+  },
+  "models/cat_office.glb": {
+    "845c3a": "hair",
+    "f0f2f6": "cloth"
+  },
+  "models/cat_painter.glb": {
+    "eee2cc": "hair",
+    "f0eee8": "cloth"
+  },
+  "models/cat_pajamas.glb": {
+    "947454": "hair",
+    "96beec": "cloth"
+  },
+  "models/cat_pirate.glb": {
+    "f6f2ea": "hair",
+    "282428": "cloth"
+  },
+  "models/cat_rockstar.glb": {
+    "d6a054": "hair",
+    "1e1e22": "cloth"
+  },
+  "models/cat_royal.glb": {
+    "f0dcb8": "hair",
+    "f0e2be": "cloth"
+  },
+  "models/cat_sailor.glb": {
+    "222026": "hair",
+    "f6f6f2": "cloth"
+  },
+  "models/cat_scientist.glb": {
+    "7c7c86": "hair",
+    "f6f6f4": "cloth"
+  },
+  "models/cat_sweater.glb": {
+    "ecbcb0": "plain",
+    "c83c46": "cloth"
+  },
+  "models/cat_wizard.glb": {
+    "28262e": "hair",
+    "54348c": "cloth"
   }
 }

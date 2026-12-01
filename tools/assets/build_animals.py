@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Build the animal avatars (Blue the pit bull, peanut, dog, cat, rhino, donkey, capybara, the Brain and Pub) on the shared block rig.
+"""Build the animal avatars (Blue the pit bull, peanut, dog, rhino, donkey, capybara, the Brain and Pub) on the shared block rig.
+The cats (the classic cat and its family) are built by build_cats.py, the peanuts by build_roasted.py.
 
 Starts from the lead's prop-free rig (assets/models/variants/character_rigged.glb) so every character
 keeps the same node tree, the 100 body clips, the 24 face clips and the swappable face parts. Each
@@ -421,40 +422,6 @@ def blue():
     return dict(name="blue", label="Blue", parts=p, mouth=(0, -0.04, 0.15), tail_at=(0.0, 0.12, -0.15),
                 tail_sway=dict(axis="y", amp=32, period=0.34),
                 note="American pit bull terrier with a blue nose: blue-grey coat, white blaze, chest and paws, rose ears, orange collar. Vox's main character.")
-
-
-def cat():
-    fur, stripe, white, pink = (150, 150, 160), (92, 92, 104), (244, 242, 236), (238, 150, 160)
-
-    def torso(t):
-        t.paint(lambda x, y, z: (z < 3 or abs(x + 0.5) > 3) and y % 3 == 1, stripe)
-        t.paint(lambda x, y, z: z == 3 and -3 <= x <= 2 and y >= 2, white)
-
-    def arm(side, ua, la):
-        ua.paint(lambda x, y, z: y == -3, stripe)
-        la.paint(lambda x, y, z: y <= -4, white)
-
-    def leg(side, ul, ll):
-        ul.paint(lambda x, y, z: y == -3, stripe)
-        ll.paint(lambda x, y, z: y <= -5, white)
-
-    p = standard_body(fur, torso, arm, leg, white)
-    h = head_base(fur, top=10)
-    h.paint(lambda x, y, z: z < 5 and y >= 6 and x % 3 == 0, stripe)       # tabby stripes over the crown
-    h.paint(lambda x, y, z: z == 5 and y >= 8 and x in (-1, 0), stripe)     # forehead "M"
-    h.box(-3, 3, -2, 3, 6, 7, white)                                        # small muzzle
-    h.box(-1, 1, 2, 3, 7, 8, pink)                                          # nose
-    for x0, x1 in ((-6, -3), (3, 6)):                                       # pointed ears
-        h.box(x0, x1, 10, 12, -2, 1, fur).box(x0 + 1, x1 - 1, 12, 13, -2, 1, fur)
-        h.box(x0 + 1, x1 - 1, 10, 12, 1, 2, pink)
-    for y in (0, 2):                                                        # whiskers
-        h.box(-10, -7, y, y + 1, 5, 6, WHITE).box(7, 10, y, y + 1, 5, 6, WHITE)
-    p["Head"] = h
-    tail = Vox().box(-1, 1, 0, 2, -2, 0, fur).box(-1, 1, 1, 9, -3, -2, fur).box(-1, 1, 8, 10, -2, -1, fur)
-    tail.paint(lambda x, y, z: y % 3 == 0, stripe)
-    p["Tail"] = tail
-    return dict(name="cat", label="Cat", parts=p, mouth=(0, -0.03, 0.05), tail_at=(0.0, 0.1, -0.15),
-                tail_sway=dict(axis="z", amp=14, period=1.8), note="Grey tabby cat: striped back and crown, white chest and socks, pink nose, whiskers, tall tail.")
 
 
 def rhino():
@@ -1143,30 +1110,6 @@ def clips_for(name):
             return {"UpperArm_R": (-30 * k, 0, -150 * k), "LowerArm_R": (-14 - (40 + osc(t, 0.16, 25)) * k, 0, 0), "Head": (0, 0, 18 * k),
                     "UpperLeg_L": (-20 * k + osc(t, 0.16, 10) * k, 0, 0), "Tail": osc(t, 0.5, 15)}
         C.append(("Scratch", 1.4, scratch, lambda t: face("eyes_squint", "brows_normal", "mouth_tongue")))
-    elif name == "cat":
-        def stretch(t):
-            k = env(t, 0.0, 2.0, 0.6)
-            return {"UpperArm_L": (-165 * k, 0, 6), "UpperArm_R": (-165 * k, 0, -6), "LowerArm_L": (-14 + 10 * k, 0, 0), "LowerArm_R": (-14 + 10 * k, 0, 0),
-                    "Hips": (-8 * k, 0, 0), "Head": (-18 * k, 0, 0), "_hip": (0, 0.02 * k, 0), "Tail": 25 * k}
-        C.append(("Stretch", 2.0, stretch, lambda t: face("eyes_shut", "brows_raised", "mouth_o" if 0.5 < t < 1.6 else "mouth_flat")))
-        def hiss(t):
-            k = env(t, 0.0, 1.2, 0.15)
-            sh = osc(t, 0.07, 1.5) * k
-            return {"Hips": (-10 * k, 0, sh), "UpperArm_L": (-75 * k, 0, 25 * k), "UpperArm_R": (-75 * k, 0, -25 * k), "LowerArm_L": (-14 - 50 * k, 0, 0),
-                    "LowerArm_R": (-14 - 50 * k, 0, 0), "Head": (12 * k, 0, 0), "UpperLeg_L": (-15 * k, 0, 8 * k), "UpperLeg_R": (-15 * k, 0, -8 * k),
-                    "LowerLeg_L": (30 * k, 0, 0), "LowerLeg_R": (30 * k, 0, 0), "_hip": (0, -0.04 * k, 0), "Tail": -35 * k}
-        C.append(("Hiss", 1.2, hiss, lambda t: face("eyes_wide", "brows_angry", "mouth_open" if 0.15 < t < 1.0 else "mouth_grit")))
-        def knock(t):
-            reach = env(t, 0.0, 1.4, 0.4)
-            swipe = env(t, 0.75, 1.05, 0.08)
-            return {"UpperArm_R": (-80 * reach, 25 * swipe, -45 * swipe), "LowerArm_R": (-14 - 10 * reach, 0, 0), "Head": (10 * reach, -20 * reach + 35 * swipe, 0),
-                    "Hips": (6 * reach, 0, 0), "Tail": osc(t, 0.7, 12)}
-        C.append(("Knock it over", 1.4, knock, lambda t: face("eyes_squint", "brows_angry" if t < 0.75 else "brows_normal", "mouth_flat" if t < 1.05 else "mouth_smirk")))
-        def groom(t):
-            k = env(t, 0.0, 1.6, 0.35)
-            lick = osc(t, 0.3, 8) * k
-            return {"UpperArm_L": (-55 * k, 0, 6 - 25 * k), "LowerArm_L": (-14 - 105 * k + lick, -30 * k, 0), "Head": (15 * k, -15 * k, -8 * k), "Tail": 10 * k}
-        C.append(("Groom", 1.6, groom, lambda t: face("eyes_shut", "brows_normal", "mouth_tongue" if (t % 0.3) < 0.15 and 0.3 < t < 1.3 else "mouth_flat")))
     elif name == "rhino":
         def charge(t):
             s = osc(t, 0.6, 1)
@@ -1717,9 +1660,9 @@ def main():
     j0, bin0 = load_glb(TEMPLATE)
     iv = j0["bufferViews"][j0["images"][0]["bufferView"]]
     pal_img = Image.open(io.BytesIO(bin0[iv.get("byteOffset", 0):iv.get("byteOffset", 0) + iv["byteLength"]]))
-    want = sys.argv[1:] or ["blue", "dog", "cat", "rhino", "donkey", "capybara", "brain", "pub"]
+    want = sys.argv[1:] or ["blue", "dog", "rhino", "donkey", "capybara", "brain", "pub"]
     report = []
-    for fn in (blue, dog, cat, rhino, donkey, capybara, brain, pub):   # the peanut is built by build_roasted.py
+    for fn in (blue, dog, rhino, donkey, capybara, brain, pub):   # the peanut is built by build_roasted.py, the cats by build_cats.py
         spec = fn()
         if spec["name"] not in want:
             continue

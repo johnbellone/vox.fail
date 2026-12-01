@@ -3,7 +3,7 @@ type: Process
 title: "Asset Pipeline: MagicaVoxel to glTF"
 description: "How characters, props, sets, levels and textures are authored and generated, and which script rebuilds what."
 tags: [process, assets, python, tools, glb]
-generated: { by: agent/mcp, at: "2026-11-28T05:28:24Z" }
+generated: { by: agent/mcp, at: "2026-12-01T22:58:03Z" }
 status: stable
 code_refs: [tools/, source/vox/, data/]
 ---
@@ -14,7 +14,8 @@ Sources: MagicaVoxel `.vox` files in `source/vox/` (characters, props, sets, ear
 
 | Script | Produces |
 | --- | --- |
-| `build_animals.py` | Blue, dog, cat, rhino, donkey, peanut on the shared rig (e.g. `python3 tools/build_animals.py`) |
+| `build_animals.py` | Blue, dog, rhino, donkey, capybara, the Brain and Pub on the shared rig (e.g. `python3 tools/assets/build_animals.py`) |
+| `build_cats.py` | The cat family: `cat` and 24 `cat_*` (coats, outfits, the shared cat props and emotes); `--props` also writes the cat hand props to `assets/props/cats/` |
 | `build_roasted.py` | The six roasted-peanut outfits and their props |
 | `repack.py`, `make_stepped.py` | Re-pack rigs; make stepped-timing twins (`make_stepped.py in.glb out.glb data/lead_manifest.json`) |
 | `build_wardrobe.py` | Hats and face pieces; measures each head into `data/head_fit.json` |
@@ -23,11 +24,13 @@ Sources: MagicaVoxel `.vox` files in `source/vox/` (characters, props, sets, ear
 | `build_blocks.py` | Block tiles from noise (colour, height, glow) |
 | `build_void.py`, `build_islands.py`, `build_sea.py`, `build_orbit.py` | Level JSON for the Void, the islands, the dark sea and orbit |
 | `rescale_level.py` | Scales a level's blocks, portals, cameras, objective, floor and bounds by a factor, keeping sizes in metres. Hollow walls keep their thickness (`thick`). |
-| `make_portraits.py` | 38 front orthographic portraits |
-| `guess_surfaces.py` | First-guess surface map for stubble/hair/cloth (`data/surfaces.json`) |
-| `build_catalogue.py` | Props catalogue image |
+| `make_portraits.py` | A front orthographic portrait per character |
+| `guess_surfaces.py` | First-guess surface map for stubble/hair/cloth (`data/surfaces.json`); every `cat_*` is an animal |
+| `build_catalogue.py` | `data/characters.json` (families: peanut, cat, agent, senator, ...; the cats' names and abouts come from `build_cats.py`) and `data/wardrobe.json` |
 | `eval_voice.py` | Voice-analysis accuracy against Praat |
 | `visual_test.py`, `web_e2e.py`, `editor_e2e.py`, `build_web.sh` | Tests and the browser build |
+
+The portrait, wardrobe-fit and surface scripts regenerate every character; on another machine some outputs differ byte for byte, so keep only the new characters' changes (docs/avatar/avatar-workflow.md).
 
 ## Levels at quarter-metre blocks
 - Blocks are 0.25 m (`architecture/quarter-metre-blocks-decision`). The level builders still draw in half-metre units and pass their level through `rescale_level.rescale(level, 2)` before writing it.
@@ -51,14 +54,14 @@ The props that worlds accept and the editor places are built by `bins/vox-props`
 ## Rig rule
 - The hierarchy is `Character > Rig > Hips > Head, UpperArm_L > LowerArm_L, ...`. Each node's origin is its joint.
 - Characters are built from 5 cm blocks, facing +Z.
-- Swappable parts are children toggled by scale 0/1.
+- Swappable parts are children toggled by scale 0/1. A prop parented to `Rig` (the cats' box and laser dots) stays on the floor while the body moves.
 - A new character that follows this rig gets all 100+ shared clips, faces and props for free.
 
 ## Manifests
 `data/lead_manifest.json` and `cast_manifest.json` give clip timing, the props used, and dialogue lines. `characters.json` is the catalogue shared by the app, the directory and the web pages.
 
 ## Rules
-All assets must satisfy `convention/hard-constraints`. Sound effects stay real CC0 recordings. The assets are 110 MB, but compress to a ~2.5 MB installer.
+All assets must satisfy `convention/hard-constraints`. Sound effects stay real CC0 recordings. The assets were 110 MB before the cat family (about 100 MB more), but compress to a small installer.
 
 # Related Concepts
 - [Characters, Props, Sets and Content Licences](../project/characters-and-content.md): what the pipeline produces
