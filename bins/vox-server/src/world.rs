@@ -2162,7 +2162,7 @@ impl WorldState {
         self.builds.push_back(BuildJob {
             conn,
             id,
-            node,
+            node: Some(node),
             player,
             name,
             account,
@@ -2170,6 +2170,7 @@ impl WorldState {
             last_seq: self.seq,
             undo: None,
             changed: Vec::new(),
+            left: 0,
         });
         true
     }
@@ -2194,11 +2195,15 @@ impl WorldState {
     }
 
     /// Adds a finished build to a player's kept list: once per build number, and at most
-    /// `KEPT_BUILDS`, the oldest dropped first.
+    /// `KEPT_BUILDS`, the oldest dropped first. Then the oldest go while the list holds more than
+    /// `KEPT_CELLS_PER_PLAYER` cells, but never the newest build.
     fn put_kept(list: &mut VecDeque<KeptBuild>, kept: KeptBuild) {
         list.retain(|k| k.build != kept.build);
         list.push_back(kept);
         while list.len() > KEPT_BUILDS {
+            list.pop_front();
+        }
+        while list.len() > 1 && list.iter().map(|k| k.changed.len()).sum::<usize>() > KEPT_CELLS_PER_PLAYER {
             list.pop_front();
         }
     }
@@ -2299,7 +2304,7 @@ impl WorldState {
             return self.refuse_entity(conn, &tx, id, EntityWhy::Changed);
         };
         let Some(kept) = p.kept.remove(i) else { return };
-        let (player, name) = (p.id, p.name.clone());
+        let (player, name, fill) = (p.id, p.name.clone(), kept.fill);
         let mut blocks = VecDeque::with_capacity(kept.changed.len());
         let mut expect = VecDeque::with_capacity(kept.changed.len());
         let mut left = 0;
@@ -2314,7 +2319,8 @@ impl WorldState {
         self.builds.push_back(BuildJob {
             conn,
             id,
-            node: EntityId(0),
+            // an undo of a fill is answered as one (`FillDone`); an undo of a build has no node
+            node: if fill { None } else { Some(EntityId(0)) },
             player,
             name,
             account,
@@ -2322,6 +2328,7 @@ impl WorldState {
             last_seq: self.seq,
             undo: Some(Undo { expect, restored: 0, left }),
             changed: Vec::new(),
+            left: 0,
         });
     }
 
@@ -2372,12 +2379,14 @@ impl WorldState {
         Ok(cells.into_iter().filter(|&(at, _)| !self.plots.iter().any(|pl| pl.holds(at) && !account.is_some_and(|a| pl.builders.contains(&a)))).collect())
     }
 
-    /// Applies the next batch of the first queued build, once a tick: up to `BUILD_PER_TICK`
-    /// blocks, each an ordinary edit made by the builder (a new edit number, a log row, a change
-    /// to the chunk for the next save). Other players' edits made meanwhile are in the same order.
-    /// A chunk this batch changes by more than `BULK_CHUNK` blocks is sent whole; the rest go out
-    /// as `Applied`. When the last block is in, the builder is answered with `EntityDone`, if
-    /// they are still here. A build keeps going when its builder leaves; when the world closes
+    /// Applies the next batch of the queued build at the front, once a tick: up to
+    /// `BUILD_PER_TICK` blocks, each an ordinary edit made by the builder (a new edit number, a log
+    /// row, a change to the chunk for the next save). Other players' edits made meanwhile are in the
+    /// same order. A chunk this batch changes by more than `BULK_CHUNK` blocks is sent whole; the
+    /// rest go out as `Applied`. When the last block is in, the builder is answered with
+    /// `EntityDone` (a node's build or its undo), or `FillDone` (a box fill or its undo), if they
+    /// are still here. A job with blocks left goes to the back of the queue, so jobs take turns:
+    /// a big fill does not hold up a small one or another player's build. A build keeps going when its builder leaves; when the world closes
     /// mid-build, the blocks already applied are saved like any edit and the rest are lost, so
     /// the build is left part done.
     pub(super) fn build_step(&mut self) {
@@ -2405,8 +2414,9 @@ impl WorldState {
                     _ => None,
                 })
             {
-                if let Some(u) = job.undo.as_mut() {
-                    u.left += 1;
+                match job.undo.as_mut() {
+                    Some(u) => u.left += 1,
+                    None => job.left += 1,
                 }
                 continue;
             }
@@ -2465,24 +2475,42 @@ impl WorldState {
             self.drop_unsupported(&job.name, job.account, changed_cells);
         }
         if job.blocks.is_empty() {
+            // counts are taken before `changed` may move into the kept build below
+            let sat = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+            let (changed, left) = match &job.undo {
+                Some(u) => (sat(u.restored), sat(u.left)),
+                None => (sat(job.changed.len()), job.left),
+            };
+            let fill = job.node.is_none();
             // a build that changed nothing has nothing to undo, and would take a kept slot
             if job.undo.is_none() && !job.changed.is_empty() {
-                let kept = KeptBuild { build: job.id, changed: std::mem::take(&mut job.changed) };
+                let kept = KeptBuild { build: job.id, changed: std::mem::take(&mut job.changed), fill };
                 self.keep_build(job.conn, job.account, kept);
             }
             if let Some(tx) = self.players.get(&job.conn).map(|p| p.tx.clone()) {
-                let done = ToClient::EntityDone { id: job.id, entity: job.node, seq: job.last_seq };
-                let mut sent = Self::send_to(&tx, &done);
-                if let Some(u) = &job.undo {
-                    let text = format!("Undid the build: {} blocks back; {} changed since were left", u.restored, u.left);
-                    sent = sent && Self::send_to(&tx, &ToClient::Notice { text });
-                }
+                let sent = match job.node {
+                    Some(entity) => {
+                        let done = ToClient::EntityDone { id: job.id, entity, seq: job.last_seq };
+                        let mut sent = Self::send_to(&tx, &done);
+                        if let Some(u) = &job.undo {
+                            let text = format!("Undid the build: {} blocks back; {} changed since were left", u.restored, u.left);
+                            sent = sent && Self::send_to(&tx, &ToClient::Notice { text });
+                        }
+                        sent
+                    }
+                    None => {
+                        let done = ToClient::FillDone { id: job.id, seq: job.last_seq, changed, left };
+                        Self::send_to(&tx, &done)
+                    }
+                };
                 if !sent {
                     self.leave(job.conn);
                 }
             }
         } else {
-            self.builds.push_front(job);
+            // to the back, not the front: each job takes one batch per turn, so a big fill does not
+            // hold up the others (a one-block fill waits at most one batch per other running job)
+            self.builds.push_back(job);
         }
     }
 
@@ -2627,6 +2655,12 @@ impl WorldState {
             }
             ToServer::Build { id, node } => self.entity_edit(conn, id, Edit::Build { node }),
             ToServer::Unbuild { id, build } => self.start_unbuild(conn, id, build),
+            // a box fill (protocol 14) is not judged or made yet: refused to its sender, as an
+            // edit this world can't make is (replaced by bead vox-6iq.4.12.10)
+            ToServer::Fill { id, .. } => {
+                let tx = p.tx.clone();
+                self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
+            }
             // where they are and how far they see: what comes into view is queued, nearest first;
             // a player who starts streaming only now is sent what's in view again
             ToServer::View(v) => {
@@ -3000,7 +3034,7 @@ mod kept_tests {
 
     /// A finished build that changed one cell at each `x` of `xs` (on the floor, at z 0).
     fn build(n: u32, xs: std::ops::Range<i32>) -> KeptBuild {
-        KeptBuild { build: n, changed: xs.map(|x| ([x, 0, 0], 0u16, 1u16)).collect() }
+        KeptBuild { build: n, changed: xs.map(|x| ([x, 0, 0], 0u16, 1u16)).collect(), fill: false }
     }
 
     /// The build numbers kept for an account, oldest first.
@@ -3045,6 +3079,150 @@ mod kept_tests {
         assert!(!w.kept_away.contains_key(&5), "the emptied list is removed");
         assert_eq!(w.kept_away_order.iter().copied().collect::<Vec<_>>(), vec![6], "and leaves the order");
         assert_eq!(ids(&w, 6), vec![2], "the other account keeps its build");
+    }
+}
+
+#[cfg(test)]
+mod build_queue_tests {
+    //! The build queue: node builds and box fills share it and take turns a batch at a time. A
+    //! node's build is answered with `EntityDone`, a fill with `FillDone`, and a finished build is
+    //! kept for its undo within `KEPT_CELLS_PER_PLAYER`. No socket: jobs are queued directly and
+    //! `build_step` is run by hand, as the tick runs it.
+
+    use super::*;
+
+    fn open(name: &str) -> WorldState {
+        let dir = std::env::temp_dir().join(format!("vox-build-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        let mut c = Config::new(p.to_str().unwrap(), vec!["grass".into(), "stone".into()]);
+        c.name = "unit".into();
+        WorldState::open(c).unwrap()
+    }
+
+    /// A signed-in player joins on `conn`. The receiver must live as long as the test: a player
+    /// whose channel is closed is removed.
+    fn join(s: &mut WorldState, conn: u64, account: u64) -> mpsc::Receiver<Message> {
+        let (tx, rx) = mpsc::channel(16_384);
+        s.join(conn, tx, PROTOCOL, format!("P{conn}"), vec![], Some(account), Some([0.5, 3.0, 0.5]), None);
+        rx
+    }
+
+    /// A job of `cells` set to `block`, made by `conn`'s player.
+    fn job(s: &WorldState, conn: u64, id: u32, node: Option<EntityId>, cells: Vec<[i32; 3]>, block: u16) -> BuildJob {
+        BuildJob {
+            conn,
+            id,
+            node,
+            player: s.players[&conn].id,
+            name: s.players[&conn].name.clone(),
+            account: s.players[&conn].account,
+            blocks: cells.into_iter().map(|c| (c, block)).collect(),
+            last_seq: s.seq,
+            undo: None,
+            changed: Vec::new(),
+            left: 0,
+        }
+    }
+
+    /// `n` cells in rows of 128 along x, at z 100 (apart from `cells_b`).
+    fn cells_a(n: usize) -> Vec<[i32; 3]> {
+        (0..n).map(|i| [(i % 128) as i32, (i / 128) as i32 + 1, 100]).collect()
+    }
+
+    /// `n` cells in a row along x, at z 200.
+    fn cells_b(n: usize) -> Vec<[i32; 3]> {
+        (0..n).map(|i| [i as i32, 1, 200]).collect()
+    }
+
+    /// Everything waiting in a player's channel, decoded.
+    fn drain(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                out.push(wire::decode(&b).unwrap());
+            }
+        }
+        out
+    }
+
+    /// A kept build of `cells` cells (a fill, or not).
+    fn kept(n: u32, cells: usize, fill: bool) -> KeptBuild {
+        KeptBuild { build: n, changed: (0..cells).map(|i| ([i as i32, 0, 0], 0u16, 1u16)).collect(), fill }
+    }
+
+    #[test]
+    fn build_jobs_take_turns_a_batch_at_a_time() {
+        let mut s = open("turns");
+        let mut rx_a = join(&mut s, 1, 7);
+        let mut rx_b = join(&mut s, 2, 8);
+        // A needs three batches; B, queued second, needs one
+        s.builds.push_back(job(&s, 1, 11, None, cells_a(2 * BUILD_PER_TICK + 10), 1));
+        s.builds.push_back(job(&s, 2, 12, None, cells_b(5), 1));
+
+        s.build_step();
+        assert_eq!(s.builds.front().map(|j| j.id), Some(12), "after A's first batch, B is next in turn");
+        s.build_step();
+        let b_done = drain(&mut rx_b);
+        assert!(b_done.iter().any(|m| matches!(m, ToClient::FillDone { id: 12, changed: 5, left: 0, .. })), "B finishes before A");
+        assert_eq!(s.builds.len(), 1);
+        assert_eq!(s.builds[0].id, 11);
+        assert_eq!(s.builds[0].blocks.len(), BUILD_PER_TICK + 10, "A has its last batch left");
+        assert!(!drain(&mut rx_a).iter().any(|m| matches!(m, ToClient::FillDone { .. })), "A is not answered yet");
+
+        while !s.builds.is_empty() {
+            s.build_step();
+        }
+        let a_done = drain(&mut rx_a);
+        assert!(a_done.iter().any(|m| matches!(m, ToClient::FillDone { id: 11, changed: 8202, left: 0, .. })));
+    }
+
+    #[test]
+    fn a_node_build_is_answered_with_entity_done_and_kept() {
+        let mut s = open("node");
+        let mut rx = join(&mut s, 1, 7);
+        s.builds.push_back(job(&s, 1, 21, Some(EntityId(9)), cells_b(3), 1));
+        s.build_step();
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityDone { id: 21, entity: EntityId(9), .. })));
+        assert!(!got.iter().any(|m| matches!(m, ToClient::FillDone { .. })));
+        assert!(s.builds.is_empty());
+        let kept = &s.players[&1].kept;
+        assert_eq!(kept.len(), 1);
+        assert!(!kept[0].fill, "a node's build is not kept as a fill");
+    }
+
+    #[test]
+    fn a_fill_is_answered_with_fill_done_and_its_counts() {
+        let mut s = open("fill");
+        let mut rx = join(&mut s, 1, 7);
+        let mut j = job(&s, 1, 31, None, cells_b(5), 1);
+        // as if two cells had been skipped for props in the way (the skip itself is not tested here)
+        j.left = 2;
+        s.builds.push_back(j);
+        s.build_step();
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 31, changed: 5, left: 2, .. })));
+        assert!(!got.iter().any(|m| matches!(m, ToClient::EntityDone { .. })));
+        let kept = &s.players[&1].kept;
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].fill);
+        assert_eq!(kept[0].build, 31);
+    }
+
+    #[test]
+    fn kept_build_cells_are_capped_per_player_but_never_the_newest() {
+        let ids = |l: &VecDeque<KeptBuild>| l.iter().map(|k| k.build).collect::<Vec<_>>();
+        let mut list = VecDeque::new();
+        for n in 1..=3 {
+            WorldState::put_kept(&mut list, kept(n, 200_000, true));
+        }
+        // 600,000 cells is over KEPT_CELLS_PER_PLAYER: the oldest goes
+        assert_eq!(ids(&list), vec![2, 3]);
+        // one build over the cap on its own is still kept: the newest is never dropped
+        WorldState::put_kept(&mut list, kept(4, 600_000, true));
+        assert_eq!(ids(&list), vec![4]);
     }
 }
 

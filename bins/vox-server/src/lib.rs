@@ -293,8 +293,9 @@ pub(crate) struct BuildJob {
     /// the builder's connection and request id, for the answer
     pub conn: u64,
     pub id: u32,
-    /// the node built (its entity id, for the answer)
-    pub node: EntityId,
+    /// the node built (its entity id, for the answer); None for a box fill, answered with
+    /// `FillDone` instead of `EntityDone`
+    pub node: Option<EntityId>,
     /// the builder's player id and name, as their edits are made
     pub player: u32,
     pub name: String,
@@ -310,6 +311,8 @@ pub(crate) struct BuildJob {
     /// every block a build changed, as (cell, old, new), kept for its undo when it finishes
     /// (not filled for an undo)
     pub changed: Vec<([i32; 3], u16, u16)>,
+    /// cells a fill skipped: a prop in the way (an undo counts its skips in `undo.left` instead)
+    pub left: u32,
 }
 
 /// What an undo of a build carries beside its queue of old blocks.
@@ -331,11 +334,18 @@ pub(crate) struct KeptBuild {
     pub build: u32,
     /// the blocks it changed: cell, the block before, the block it put there
     pub changed: Vec<([i32; 3], u16, u16)>,
+    /// a box fill rather than a node's build: its undo is answered with `FillDone`
+    pub fill: bool,
 }
 
 /// Builds kept per connection for undo, the oldest dropped first. A build is up to 32,768
 /// blocks, so this bounds what one connection holds.
 pub(crate) const KEPT_BUILDS: usize = 8;
+
+/// Cells all of one player's kept builds may hold together. Each is 16 bytes, so this is 8 MB.
+/// Without it, eight fills of up to 262,144 cells (`KEPT_BUILDS`) would hold 32 MB for one
+/// player. The newest build is never dropped for it, even when it alone is over.
+pub(crate) const KEPT_CELLS_PER_PLAYER: usize = 1 << 19;
 
 /// Signed-in accounts whose kept builds are kept after they leave (`WorldState::kept_away`), at
 /// most this many; the one that left longest ago goes first.

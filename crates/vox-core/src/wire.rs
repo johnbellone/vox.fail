@@ -38,8 +38,9 @@ use serde::{Deserialize, Serialize};
 /// `motion` and `frame`, `ToClient::Prepare`, `ToClient::DoorState`; ADR 0004); 12: streaming by
 /// view radius (`ToServer::View`, `ToClient::FarTile`; docs/design/chunk-streaming.md); 13:
 /// per-block state (`ToClient::ChunkState`, `ToClient::State`, `Keyframe::snow`;
-/// docs/design/block-state.md).
-pub const PROTOCOL: u32 = 13;
+/// docs/design/block-state.md); 14: box fills and rights (`ToServer::Fill`, `ToClient::FillDone`,
+/// `ToClient::Rights`; docs/design/editor-camera-and-volumes.md).
+pub const PROTOCOL: u32 = 14;
 
 /// The player number of the edits fire makes (a block burnt, a leaf gone to air). No real player
 /// has it, so a client never takes such an edit for its own confirmation; it is logged as "fire".
@@ -53,6 +54,29 @@ pub const MAX_STATE_CHANGES: usize = 4096;
 /// Whether a [`ToClient::State`] is one to apply: no longer than [`MAX_STATE_CHANGES`].
 pub fn sane_changes(v: &[StateChange]) -> bool {
     v.len() <= MAX_STATE_CHANGES
+}
+
+/// Most plots in one [`ToClient::Rights`]. The receivers' cap: a longer list is refused whole.
+/// (At most 21 bytes a plot, so this stays under [`MAX_MESSAGE`].)
+pub const MAX_RIGHTS_PLOTS: usize = 1024;
+
+/// A plot's columns, as the client may build in them: `lo` inclusive, `hi` exclusive, as
+/// [`crate::edit::PlotArea`]. `mine` says the player builds there. No account numbers go on the
+/// wire.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlotRect {
+    pub x0: i32,
+    pub z0: i32,
+    pub x1: i32,
+    pub z1: i32,
+    /// the player builds in this plot
+    pub mine: bool,
+}
+
+/// Whether a [`ToClient::Rights`] is one to use: no longer than [`MAX_RIGHTS_PLOTS`], and every
+/// plot's `lo` corner is not past its `hi` corner.
+pub fn sane_rights(plots: &[PlotRect]) -> bool {
+    plots.len() <= MAX_RIGHTS_PLOTS && plots.iter().all(|p| p.x0 <= p.x1 && p.z0 <= p.z1)
 }
 
 /// The most chunks of full detail a client may ask for round it, before the world's own limit
@@ -158,6 +182,11 @@ pub enum ToServer {
     /// ([`View::sane`] first). Until a player sends one, the world sends everything. Added last,
     /// so older messages keep their numbers.
     View(View),
+    /// A box fill (protocol 14): every cell from `min` to `max` (inclusive corners, in any order)
+    /// is set as `mode` ([`crate::edit::FillMode`]) says, with `block`. Answered with
+    /// [`ToClient::FillDone`] under `id` when it ends, or refused with [`ToClient::EntityRefused`].
+    /// Added last, so older messages keep their numbers.
+    Fill { id: u32, min: Cell, max: Cell, block: u16, mode: crate::edit::FillMode },
 }
 
 /// A player's view: see [`ToServer::View`].
@@ -269,6 +298,16 @@ pub enum ToClient {
     /// [`MAX_STATE_CHANGES`]; see [`sane_changes`]. Added last, so older messages keep their
     /// numbers.
     State(Vec<StateChange>),
+    /// A box fill ended (protocol 14): `changed` cells were written and `left` were not (cells in
+    /// plots the sender may not build in). `seq` is the world's edit number for the fill, as
+    /// [`ToClient::EntityDone`]'s is for its change. Sent to the sender only. Added last, so older
+    /// messages keep their numbers.
+    FillDone { id: u32, seq: u64, changed: u32, left: u32 },
+    /// The sender's editing rights (protocol 14): whether they may edit any box (`editor`), and
+    /// their plots, at most [`MAX_RIGHTS_PLOTS`] (see [`sane_rights`]). Sent after
+    /// [`ToClient::Welcome`], and when the answer or the plots change. Added last, so older
+    /// messages keep their numbers.
+    Rights { editor: bool, plots: Vec<PlotRect> },
 }
 
 /// Whether a far tile from the network is one to read: not too deep, and no bigger than a frame.
@@ -304,6 +343,7 @@ pub fn decode<'a, T: Deserialize<'a>>(b: &'a [u8]) -> Result<T, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edit::FillMode;
     use crate::entity::{Axis, Dest, Portal, Spawn};
 
     fn spawn() -> Component {
@@ -354,6 +394,11 @@ mod tests {
                 StateChange { cell: [1, -2, 3], kind: 1, value: 40_000 },
                 StateChange { cell: [1, -2, 3], kind: 9, value: 0 },
             ]),
+            ToClient::FillDone { id: 8, seq: (1 << 40) | 3, changed: 4096, left: 12 },
+            ToClient::Rights {
+                editor: false,
+                plots: vec![PlotRect { x0: -16, z0: 0, x1: 16, z1: 32, mine: true }, PlotRect { x0: 16, z0: 0, x1: 48, z1: 32, mine: false }],
+            },
         ];
         for m in msgs {
             let back: ToClient = decode(&encode(&m)).unwrap();
@@ -375,6 +420,10 @@ mod tests {
             ToServer::Build { id: 4, node: EntityId(9) },
             ToServer::Unbuild { id: 5, build: 4 },
             ToServer::View(View { centre: ChunkKey([-3, 0, 12]), radius: 16, rings: 3, budget_kbps: 4000 }),
+            ToServer::Fill { id: 9, min: [-3, 0, 5], max: [2, 9, 40], block: 4, mode: FillMode::Solid },
+            ToServer::Fill { id: 10, min: [2, 9, 40], max: [-3, 0, 5], block: 0, mode: FillMode::Hollow },
+            ToServer::Fill { id: 11, min: [0, 0, 0], max: [7, 3, 7], block: 4, mode: FillMode::Walls },
+            ToServer::Fill { id: 12, min: [0, 0, 0], max: [7, 3, 7], block: 4, mode: FillMode::Replace { from: 2 } },
         ];
         for m in msgs {
             assert_eq!(decode::<ToServer>(&encode(&m)).unwrap(), m);
@@ -469,6 +518,9 @@ mod tests {
         assert_eq!(encode(&ToServer::View(View { centre: ChunkKey([0; 3]), radius: 0, rings: 0, budget_kbps: 0 }))[0], 11);
         assert_eq!(encode(&ToClient::ChunkState { key: ChunkKey([0; 3]), data: vec![] })[0], 20);
         assert_eq!(encode(&ToClient::State(vec![]))[0], 21);
+        assert_eq!(encode(&ToServer::Fill { id: 0, min: [0; 3], max: [0; 3], block: 0, mode: FillMode::Solid })[0], 12);
+        assert_eq!(encode(&ToClient::FillDone { id: 0, seq: 0, changed: 0, left: 0 })[0], 22);
+        assert_eq!(encode(&ToClient::Rights { editor: false, plots: vec![] })[0], 23);
     }
 
     #[test]
@@ -519,6 +571,21 @@ mod tests {
         let one = StateChange { cell: [0; 3], kind: 1, value: 1 };
         assert!(!ToClient::State(vec![one]).droppable());
         assert!(!ToClient::ChunkState { key: ChunkKey([0; 3]), data: vec![1] }.droppable());
+    }
+
+    #[test]
+    fn rights_are_capped_and_ordered() {
+        let plot = PlotRect { x0: -8, z0: 0, x1: 8, z1: 8, mine: true };
+        assert!(sane_rights(&[]));
+        assert!(sane_rights(&[plot, PlotRect { x0: 4, z0: 4, x1: 4, z1: 4, mine: false }]));
+        assert!(sane_rights(&vec![plot; MAX_RIGHTS_PLOTS]));
+        assert!(!sane_rights(&vec![plot; MAX_RIGHTS_PLOTS + 1]));
+        assert!(!sane_rights(&[PlotRect { x0: 9, ..plot }]), "x0 past x1");
+        assert!(!sane_rights(&[PlotRect { z0: 9, ..plot }]), "z0 past z1");
+        // the largest list stays a frame
+        let far = PlotRect { x0: i32::MIN, z0: i32::MIN, x1: i32::MAX, z1: i32::MAX, mine: true };
+        let bytes = encode(&ToClient::Rights { editor: true, plots: vec![far; MAX_RIGHTS_PLOTS] });
+        assert!(bytes.len() < MAX_MESSAGE, "a full Rights is {} bytes", bytes.len());
     }
 
     #[test]

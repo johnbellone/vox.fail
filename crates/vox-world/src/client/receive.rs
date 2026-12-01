@@ -464,6 +464,16 @@ pub fn receive(
                         }
                     }
                     ToClient::Voice { player, packet } => w.push_voice(player, packet),
+                    // a box fill's answer (protocol 14): the fill itself is not made by the client yet
+                    // (replaced by bead vox-6iq.4.12.12)
+                    ToClient::FillDone { .. } => {}
+                    // the player's rights (protocol 14): a list over the cap or with an inverted plot is
+                    // dropped; the editor's previews will use it (vox-6iq.4.10)
+                    ToClient::Rights { plots, .. } => {
+                        if !vox_core::wire::sane_rights(&plots) {
+                            crate::note!("[world] {} plots of rights refused: over the cap or inverted", plots.len());
+                        }
+                    }
                 }
             }
         }
