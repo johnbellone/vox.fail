@@ -23,7 +23,9 @@ pub mod gizmo;
 pub mod ghost;
 pub mod node;
 pub mod pick;
+pub mod slice;
 pub mod undo;
+pub mod view;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -240,9 +242,20 @@ impl Plugin for EditorPlugin {
             .init_resource::<EditorOutbox>()
             .insert_resource(EditorState::with_base(session_base()))
             .init_resource::<camera::EditFly>()
+            .init_resource::<view::EditorView>()
+            .init_resource::<slice::EditorSlice>()
             .init_resource::<gizmo::GizmoDrag>()
             .add_systems(Update, (apply_commands, send_changes, send_presence).chain().in_set(EditorSystems).after(receive))
             .add_systems(Update, camera::fly_to.after(EditorSystems).before(crate::client::controls))
+            // the editor's view: started when the world is ready, then fed the pointer and keys before
+            // the controls, which leave the body alone while it is on
+            .add_systems(Update, (view::start_view, view::view_input).chain().after(EditorSystems).before(crate::client::controls))
+            // the layer slice: its keys after the view has moved the focus, and its layer copied to the
+            // client before the controls read the pointer's ray
+            .add_systems(Update, (slice::slice_keys, slice::sync_pick_top).chain().after(view::view_input).before(crate::client::controls))
+            .add_systems(Update, slice::draw_grid)
+            // the slice's height into the block and fluid materials, after the slice has been set this frame
+            .add_systems(Update, slice::apply_slice.after(slice::slice_keys).after(view::view_input))
             // after the controls, so the click that captures the mouse is known (pointer_claimed)
             // gizmos before the pick, so a press on a handle claims the click and is not a pick
             .add_systems(Update, gizmo::gizmo.after(EditorSystems).after(crate::client::controls).before(pick::select))
@@ -352,6 +365,7 @@ fn apply_commands(
     mut outbox: ResMut<EditorOutbox>,
     w: ResMut<WorldClient>,
     entities: Res<WorldEntities>,
+    mut editor_view: Option<ResMut<view::EditorView>>,
 ) {
     // a link that dropped takes its undo or redo on its way back: the answer will not come
     if !w.linked() {
@@ -388,7 +402,16 @@ fn apply_commands(
                 continue;
             }
             Command::FlyTo { entity } => {
-                state.fly_to = Some(*entity);
+                // with the editor's view on, the focus moves to the entity and the body stands
+                // still; otherwise the body flies there (camera::fly_to)
+                match editor_view.as_deref_mut().filter(|v| v.active) {
+                    Some(v) => {
+                        if let Some(t) = entities.map.get(&EntityId(*entity)).and_then(|(_, c)| camera::fly_target(c)) {
+                            v.focus = Vec3::from(t) * w.block_size();
+                        }
+                    }
+                    None => state.fly_to = Some(*entity),
+                }
                 continue;
             }
             Command::Undo {} => {

@@ -136,9 +136,11 @@ pub enum FillMode {
 ```
 
 `min` and `max` are inclusive corners; the server orders them (`min` per axis) before anything
-else. `vox_core::edit` gains `check_fill(ctx, min, max, block, mode) -> Result<u32, EntityWhy>`
-(the cell count) and `fill_cells(min, max, mode) -> impl Iterator<Item = Cell>` (the cells a
-mode touches, in x, z, y order with y innermost so a column's change reaches one chunk at a time).
+else. `vox_core::edit` gains `check_fill(&FillCheck, a, b, block, mode) -> Result<(min, max,
+count), EntityWhy>` (the ordered box and the cell count), `fill_cells(min, max, mode) -> impl
+Iterator<Item = (Cell, bool)>` (the cells a mode touches, `true` where the cell gets the block and
+`false` where Hollow clears it, in x, z, y order with y innermost so a column's change reaches one
+chunk at a time) and `fill_count`.
 Both are pure and tested in `vox-core`. Refusals reuse `EntityWhy` (no new variants).
 
 `PROTOCOL` goes from 13 to 14 (`crates/vox-core/src/wire.rs`); the wire test that pins message
@@ -237,6 +239,23 @@ becomes a new step. The page's undo and redo cover block work at last.
   picker (Solid, Hollow, Walls, Replace, Clear) and the brush size beside the block palette,
   the slice height and Plan toggle in the header, the box's size and a Fill button in the
   inspector.
+
+### Rights on the client (`vox-6iq.4.10`)
+
+The ghost and gizmo judged every edit as an editor with no plots, so a plot builder only learnt
+"not yours" after sending. Protocol 14 adds `ToClient::Rights { editor: bool, plots:
+Vec<PlotRect> }`, `PlotRect { x0, z0, x1, z1, mine }` (at most `MAX_RIGHTS_PLOTS`, 1,024). The
+server sends it after `Welcome`, when the directory answers the player's role, and when the
+plots change. It never sends account numbers: `mine` says whether the player builds there. The
+client's previews (ghost, gizmo, the box) judge with it.
+
+### Entity edits are checked by view too (`vox-6iq.4.12.19`)
+
+With the body standing still, moving a portal or prop farther than 8 m from the body would be
+refused. Entity edits (`Put`, `Remove`, `Build`) use the same rule as fills: a cell is in reach
+when its chunk is in the player's streamed view; a player who has sent no view keeps the 8 m
+reach. `vox_core::edit::Ctx` takes the reach as a predicate, so the server and the client's
+ghost ask the same question.
 
 ## 4. Play mode
 

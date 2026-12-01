@@ -18,6 +18,8 @@ import bevy_pbr::render::{
 // the surface's slope (x: rise per metre of world x, y: per metre of world z), the jar's scale
 // (z), the waves' clock (w, s)
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> slosh: vec4<f32>;
+// the editor's layer slice: the height (m, world) above which fluid is cut; infinite when it is off
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> slice: f32;
 
 fn hash1(n: f32) -> f32 {
     return fract(sin(n * 127.1) * 43758.5453);
@@ -53,6 +55,10 @@ fn bubbles(q: vec2<f32>, t: f32) -> f32 {
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     let k = max(slosh.z, 1e-3);
     let t = slosh.w;
+    // a millimetre of slack, so the working layer's own top face (exactly at the slice) stays
+    if in.world_position.y > slice + 0.001 {
+        discard;
+    }
     let d = in.world_position.xyz - surface.xyz;
     let below = level(d, t, k) - d.y;
     if below < 0.0 {

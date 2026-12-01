@@ -1083,6 +1083,7 @@ pub fn setup(
                     relief_at: UVec4::ZERO,
                     water: Vec4::ZERO,
                     snow: 0.0,
+                    slice: f32::INFINITY,
                 },
             });
             let water = water_mats.add(WaterMaterial {
@@ -1160,6 +1161,11 @@ pub struct BlockExt {
     /// `outdoors::relief_to_blocks`
     #[uniform(107)]
     pub snow: f32,
+    /// the editor's layer slice, metres: faces above this height are cut away, so the editor can
+    /// see and work on one layer. `f32::INFINITY` when the slice is off (the default), so nothing
+    /// is cut; set by `editor::slice::apply_slice`. A float, not a flag, so the shader needs no `@if`.
+    #[uniform(108)]
+    pub slice: f32,
 }
 
 impl bevy::pbr::MaterialExtension for BlockExt {

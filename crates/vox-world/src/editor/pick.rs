@@ -30,9 +30,10 @@ pub fn cursor_ray(w: &WorldClient, win: &Window, cam: &Camera, gt: &GlobalTransf
 }
 
 /// Which cells stop a pick or a ray in the client: the endless floor below `w.floor`, and any
-/// solid block of the view. The same rule `client::controls` uses for the cursor's ray.
+/// solid block of the view, but nothing above the editor's layer slice (`w.pick_top`). The same
+/// rule `client::controls` uses for the cursor's ray ([`WorldClient::pick_solid_at`]).
 pub fn solid(w: &WorldClient) -> impl Fn(Cell) -> bool + '_ {
-    move |c: Cell| w.floor.is_some_and(|f| c[1] < f) || w.view.solid(c)
+    move |c: Cell| w.pick_solid_at(c)
 }
 
 /// How far a pick reaches, in blocks (100 m): the same reach as the cursor's ray in
@@ -321,5 +322,24 @@ mod tests {
         assert!(matches!(a, Some(Hit::Block { cell: [0, 0, 5], .. })));
         // and a ray that goes up misses a block in front of it
         assert_eq!(pick([0.5, 0.5, 0.5], UP, 100.0, solid, &[], &[]), None);
+    }
+
+    #[test]
+    fn editor_pick_solid_ignores_cells_above_the_slice() {
+        let mut w = WorldClient::default();
+        w.view = vox_core::predict::View::new(vox_core::World::new(vox_core::Bounds::default(), 2));
+        w.view.confirmed.set([0, 2, 0], 1);
+        w.view.confirmed.set([0, 5, 0], 1);
+        assert!(solid(&w)([0, 5, 0]), "no slice: every block is solid");
+        w.pick_top = Some(3);
+        assert!(solid(&w)([0, 2, 0]), "the layer at the slice is still solid");
+        assert!(!solid(&w)([0, 5, 0]), "above the slice is not");
+        // a ray down from above the slice meets the block at the slice, not the one above it
+        let down = [0.0, -1.0, 0.0];
+        let hit = pick([0.5, 10.5, 0.5], down, 100.0, solid(&w), &[], &[]);
+        assert_eq!(hit, Some(Hit::Block { cell: [0, 2, 0], face: [0, 1, 0] }));
+        w.pick_top = None;
+        let hit = pick([0.5, 10.5, 0.5], down, 100.0, solid(&w), &[], &[]);
+        assert_eq!(hit, Some(Hit::Block { cell: [0, 5, 0], face: [0, 1, 0] }));
     }
 }

@@ -46,6 +46,10 @@ pub struct FluidExt {
     /// scale (z), the waves' clock (w, s; it stands still while the app's time does)
     #[uniform(101)]
     pub slosh: Vec4,
+    /// the editor's layer slice, metres: fluid above this height is cut away (`f32::INFINITY` when
+    /// the slice is off, the default); set by `editor::slice::apply_slice`, as for the blocks
+    #[uniform(102)]
+    pub slice: f32,
 }
 
 impl MaterialExtension for FluidExt {
@@ -109,6 +113,7 @@ pub fn adopt(
             extension: FluidExt {
                 surface: Vec4::new(0.0, -1.0e4, 0.0, RIPPLE),
                 slosh: Vec4::new(0.0, 0.0, 1.0, 0.0),
+                slice: f32::INFINITY,
             },
         });
         commands
