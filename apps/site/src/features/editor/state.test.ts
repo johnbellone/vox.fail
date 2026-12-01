@@ -6,6 +6,18 @@ import type { Change, Component, Prop } from "../../game/editor";
 import type { Dest, Event, Portal } from "../../game/editor";
 import { isCommand, readEvent } from "../../game/editor";
 import { confirmTextFor, followState, nobody, playerNames, presenceOf, sameValue, shownName } from "./state";
+import {
+  BLOCK_M,
+  boxSize,
+  brushCommand,
+  fillCommand,
+  fillModeCommand,
+  playCommand,
+  sliceCommand,
+  startTools,
+  toolStateOf,
+  viewCommand,
+} from "./state";
 import type { Node } from "../../game/editor";
 import { biomeFormOf, biomeName, biomePaintOf, newBiomeFormOf, newNodeFormOf, nodeFormOf, nodeOf, recipeProblem } from "./state";
 import type { Item } from "../../api/types";
@@ -903,3 +915,97 @@ describe("confirmTextFor", () => {
     expect(confirmTextFor("build", true)).toBe("Build this node into blocks? You can undo the build, but not redo it.");
   });
 });
+
+describe("box, fill, slice and rights", () => {
+  const box: Event = { type: "box", min: [0, 0, 0], max: [3, 1, 3], cells: 32, why: null };
+
+  test("the tool state starts with Solid, one block, no slice, orbit, editing, and nothing known", () => {
+    expect(startTools()).toEqual({
+      fillMode: "solid",
+      replaceFrom: null,
+      brush: "block",
+      slice: null,
+      view: "orbit",
+      playing: false,
+      box: null,
+      lastFill: null,
+      rights: null,
+    });
+  });
+
+  test("a box event sets the box, with its reason when the rules refuse it", () => {
+    const t = toolStateOf(startTools(), box);
+    expect(t.box).toEqual({ min: [0, 0, 0], max: [3, 1, 3], cells: 32, why: null });
+    const refused = toolStateOf(t, { type: "box", min: [0, 0, 0], max: [63, 1, 3], cells: 512, why: "TooBig" });
+    expect(refused.box?.why).toBe("TooBig");
+  });
+
+  test("fill_done sets the last fill; a null ref (an undo) is reduced the same way", () => {
+    const t = toolStateOf(startTools(), { type: "fill_done", ref: null, changed: 0, left: 4 });
+    expect(t.lastFill).toEqual({ changed: 0, left: 4 });
+    expect(toolStateOf(t, { type: "fill_done", ref: 5, changed: 16, left: 0 }).lastFill).toEqual({ changed: 16, left: 0 });
+  });
+
+  test("a slice event sets the layer, and null turns it off", () => {
+    const on = toolStateOf(startTools(), { type: "slice", top: 4 });
+    expect(on.slice).toBe(4);
+    expect(toolStateOf(on, { type: "slice", top: null }).slice).toBe(null);
+  });
+
+  test("rights are kept from the rights event", () => {
+    const t = toolStateOf(startTools(), { type: "rights", editor: false, plots: 2 });
+    expect(t.rights).toEqual({ editor: false, plots: 2 });
+  });
+
+  test("a new world drops the box and the last fill but keeps the slice", () => {
+    let t = toolStateOf(startTools(), box);
+    t = toolStateOf(t, { type: "fill_done", ref: 1, changed: 32, left: 0 });
+    t = toolStateOf(t, { type: "slice", top: 2 });
+    const next = toolStateOf(t, { type: "ready", world: "yard", palette: ["stone"] });
+    expect(next.box).toBe(null);
+    expect(next.lastFill).toBe(null);
+    expect(next.slice).toBe(2);
+  });
+
+  test("an event this reducer does not hold leaves the state as it was (the same object)", () => {
+    const t = toolStateOf(startTools(), box);
+    expect(toolStateOf(t, { type: "selected", entity: null })).toBe(t);
+    expect(toolStateOf(t, { type: "here", players: ["Ann"] })).toBe(t);
+  });
+
+  test("a box's size is its inclusive corners, so each side is the difference plus one", () => {
+    expect(boxSize({ min: [0, 0, 0], max: [3, 1, 3] })).toEqual([4, 2, 4]);
+    expect(boxSize({ min: [5, 2, -1], max: [5, 2, -1] })).toEqual([1, 1, 1]);
+  });
+
+  test("a block is a quarter of a metre, so 4 blocks are 1 m", () => {
+    expect(BLOCK_M).toBe(0.25);
+    expect(boxSize({ min: [0, 0, 0], max: [3, 1, 3] }).map((n) => n * BLOCK_M)).toEqual([1, 0.5, 1]);
+  });
+});
+
+describe("the page's tool commands", () => {
+  test("fill_mode sends the source block only with Replace", () => {
+    expect(fillModeCommand("replace", "stone")).toEqual({ type: "fill_mode", mode: "replace", from: "stone" });
+    expect(fillModeCommand("solid", "stone")).toEqual({ type: "fill_mode", mode: "solid", from: null });
+    expect(fillModeCommand("replace", null)).toEqual({ type: "fill_mode", mode: "replace", from: null });
+  });
+
+  test("each tool command is a command the bridge accepts, with exactly its fields", () => {
+    const all = [
+      fillModeCommand("hollow", null),
+      fillModeCommand("replace", "grass"),
+      brushCommand("m4"),
+      sliceCommand(4),
+      sliceCommand(null),
+      viewCommand("plan"),
+      playCommand(true),
+      fillCommand(9),
+    ];
+    for (const c of all) expect(isCommand(c)).toBe(true);
+    expect(Object.keys(brushCommand("m1")).sort()).toEqual(["size", "type"]);
+    expect(Object.keys(sliceCommand(null)).sort()).toEqual(["top", "type"]);
+    expect(fillCommand(9)).toEqual({ type: "fill", ref: 9 });
+  });
+});
+

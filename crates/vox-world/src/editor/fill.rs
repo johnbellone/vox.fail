@@ -1,0 +1,563 @@
+//! Box fills in edit mode: the Box tool, and the Blocks tool's brushes. Both send one `Fill`
+//! (docs/design/editor-camera-and-volumes.md, section 3), so a click has no reach limit and can be
+//! undone like any fill.
+//!
+//! The geometry is pure and tested on its own: [`brush_box`] (the cube a brush click fills),
+//! [`brush_blocks`] (a brush's side in blocks), [`box_from_drag`] (the Box tool's corners),
+//! [`step_height`] (the box's height), [`spec_for`] (the fill the page's mode asks for) and
+//! [`preview`] (what the rules say of it, through `check_fill`). [`box_tool`] is the system that
+//! drives the Box tool with the pointer and the keys; [`brush_click`] is what a click in edit mode
+//! sends with the Blocks tool or none.
+//!
+//! The client judges a fill only as far as it knows the rights (see `WorldClient::judge_as`). The
+//! server makes the real call, and reach is not judged here: a fill is not held to the 8 m reach.
+
+use bevy::prelude::*;
+use vox_core::edit::{FillCheck, FillMode, MAX_FILL_SIDE, check_fill, fill_box, fill_count};
+use vox_core::entity::EntityWhy;
+use vox_core::world::Cell;
+
+use super::bridge::{Brush, Event, FillChoice, Tool};
+use super::undo::FillSpec;
+use super::view::EditorView;
+use super::{EditorOutbox, EditorState, block_named, send_fill};
+use crate::client::WorldClient;
+use crate::input::{Action, Actions, UiMode};
+
+/// The cell a box or brush starts from, given the pointer's hit and the face it came through. A
+/// place works on the face's outer side; Replace and Clear work on the hit cell itself, since
+/// those are the blocks they change.
+pub fn anchor(choice: FillChoice, hit: Cell, normal: [i32; 3]) -> Cell {
+    match choice {
+        FillChoice::Replace | FillChoice::Clear => hit,
+        _ => std::array::from_fn(|i| hit[i].saturating_add(normal[i])),
+    }
+}
+
+/// The cube a brush click fills: `size` blocks on a side, aligned to its own grid, and holding
+/// the target cell. The target is the hit cell's outer neighbour when `outer` (a place), else the
+/// hit cell itself (a break). `div_euclid` floors negative cells, so the grid holds across zero.
+/// The cube overwrites every block in it, so a 2 m or 4 m brush can replace blocks beside the
+/// one it points at.
+pub fn brush_box(hit: Cell, normal: [i32; 3], size: i32, outer: bool) -> (Cell, Cell) {
+    let size = size.max(1);
+    let target: Cell = std::array::from_fn(|i| {
+        if outer {
+            hit[i].saturating_add(normal[i])
+        } else {
+            hit[i]
+        }
+    });
+    let min: Cell = std::array::from_fn(|i| target[i].div_euclid(size).saturating_mul(size));
+    let max: Cell = std::array::from_fn(|i| min[i].saturating_add(size - 1));
+    (min, max)
+}
+
+/// A brush's side in blocks. A block is one block; a metre brush is as many blocks as a metre is
+/// at `block_m` metres a block (4 at the usual 0.25 m). Clamped to a box fill's largest side, and
+/// a size that cannot be worked out (no block size) is one block.
+pub fn brush_blocks(brush: Brush, block_m: f32) -> i32 {
+    let metres = match brush {
+        Brush::Block => return 1,
+        Brush::M1 => 1.0,
+        Brush::M2 => 2.0,
+        Brush::M4 => 4.0,
+    };
+    if block_m > 0.0 {
+        (metres / block_m).round().clamp(1.0, MAX_FILL_SIDE as f32) as i32
+    } else {
+        1
+    }
+}
+
+/// The Box tool's corners from a drag: the two corners in the start's layer (`start` and `end`
+/// in x and z; the layer is `start`'s y), then the box extended up by `height - 1`. Each side is
+/// kept to [`MAX_FILL_SIDE`] by moving `end` back toward `start`, and the height is 1 to
+/// [`MAX_FILL_SIDE`]. The sums are in i64 for the same reason as `fill_box`.
+pub fn box_from_drag(start: Cell, end: Cell, height: i32) -> (Cell, Cell) {
+    let reach = i64::from(MAX_FILL_SIDE) - 1;
+    let height = height.clamp(1, MAX_FILL_SIDE);
+    let mut min = start;
+    let mut max = start;
+    for i in [0, 2] {
+        let d = (i64::from(end[i]) - i64::from(start[i])).clamp(-reach, reach);
+        let far = (i64::from(start[i]) + d) as i32;
+        min[i] = start[i].min(far);
+        max[i] = start[i].max(far);
+    }
+    max[1] = start[1].saturating_add(height - 1);
+    (min, max)
+}
+
+/// The box with its height changed by `delta` blocks: the top moves, the bottom stays. The height
+/// is kept to 1 to [`MAX_FILL_SIDE`]. Returns the new top corner.
+pub fn step_height(min: Cell, max: Cell, delta: i32) -> Cell {
+    let height = i64::from(max[1]) - i64::from(min[1]) + 1;
+    let height = (height + i64::from(delta)).clamp(1, i64::from(MAX_FILL_SIDE)) as i32;
+    [max[0], min[1].saturating_add(height - 1), max[2]]
+}
+
+/// The fill the page's mode asks for, over the box `min..=max` (in any order). Clear is a Solid
+/// fill of air; Replace needs the block it replaces (`from`), and is None without one. None too
+/// when the box is not one the rules can take (see `fill_box`).
+pub fn spec_for(
+    choice: FillChoice,
+    from: Option<u16>,
+    block: u16,
+    min: Cell,
+    max: Cell,
+) -> Option<FillSpec> {
+    let (min, max) = fill_box(min, max)?;
+    let (mode, block) = match choice {
+        FillChoice::Solid => (FillMode::Solid, block),
+        FillChoice::Hollow => (FillMode::Hollow, block),
+        FillChoice::Walls => (FillMode::Walls, block),
+        FillChoice::Replace => (FillMode::Replace { from: from? }, block),
+        FillChoice::Clear => (FillMode::Solid, 0),
+    };
+    Some(FillSpec {
+        min,
+        max,
+        block,
+        mode,
+    })
+}
+
+/// What the rules say of a fill: how many cells it touches, and the reason they refuse it (None
+/// when they allow it). The count is given even when they refuse, so the page can show the size.
+pub fn preview(spec: &FillSpec, judge: &FillCheck) -> (u32, Option<EntityWhy>) {
+    let cells = fill_count(spec.min, spec.max, spec.mode);
+    match check_fill(judge, spec.min, spec.max, spec.block, spec.mode) {
+        Ok(_) => (cells, None),
+        Err(why) => (cells, Some(why)),
+    }
+}
+
+/// [`preview`] for the world as the client has it: the player's rights as judged, the world's
+/// bounds and palette.
+pub fn judged(w: &WorldClient, spec: &FillSpec) -> (u32, Option<EntityWhy>) {
+    let (role, account, plots) = w.judge_as();
+    let check = FillCheck {
+        role,
+        account,
+        bounds: w.view.confirmed.bounds,
+        plots: &plots,
+        palette_len: usize::from(*w.block_ids().end()),
+    };
+    preview(spec, &check)
+}
+
+/// The Box tool's state: nothing held, a drag from its first corner, or a box that waits for
+/// Enter (or the page's Fill).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoxState {
+    #[default]
+    Idle,
+    /// the button is down: the box is one layer, from `start` to the pointer's `end`
+    Dragging { start: Cell, end: Cell },
+    /// the box's corners, in order, with its height set by the keys
+    Sized { min: Cell, max: Cell },
+}
+
+/// The Box tool's box and what the page was last told of it (so the page hears only changes).
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
+pub struct BoxTool {
+    pub state: BoxState,
+    told: Option<Event>,
+}
+
+/// A refusal for the page, under the `ref` of the request it answers (None for Enter).
+fn refused(page: Option<u32>, why: impl Into<String>, text: impl Into<String>) -> Event {
+    Event::Refused {
+        id: 0,
+        r#ref: page,
+        why: why.into(),
+        text: text.into(),
+    }
+}
+
+/// The block the Box tool fills with: the page's chosen block when this world has it, else the
+/// hotbar's, as a place click's is.
+fn chosen_block(w: &WorldClient, state: &EditorState) -> u16 {
+    state
+        .block
+        .as_deref()
+        .and_then(|name| block_named(w, name))
+        .unwrap_or_else(|| w.selected())
+}
+
+/// The `Box` event for the box `min..=max` as the page's mode and block would fill it.
+fn box_event(w: &WorldClient, state: &EditorState, min: Cell, max: Cell) -> Event {
+    let (cells, why) = match spec_for(
+        state.fill_mode,
+        state.fill_from,
+        chosen_block(w, state),
+        min,
+        max,
+    ) {
+        Some(spec) => judged(w, &spec),
+        None => (
+            fill_count(min, max, FillMode::Solid),
+            Some(EntityWhy::Invalid),
+        ),
+    };
+    Event::Box {
+        min,
+        max,
+        cells,
+        why: why.map(|why| format!("{why:?}")),
+    }
+}
+
+/// Sends the box `min..=max` as the mode and block say. Returns what the page hears when it is
+/// not sent: the rules refuse it on what the client knows, or there is no link (see `send_fill`).
+fn send_box(
+    w: &WorldClient,
+    state: &mut EditorState,
+    min: Cell,
+    max: Cell,
+    page: Option<u32>,
+) -> Result<(), Event> {
+    let Some(spec) = spec_for(
+        state.fill_mode,
+        state.fill_from,
+        chosen_block(w, state),
+        min,
+        max,
+    ) else {
+        return Err(refused(
+            page,
+            "Invalid",
+            "a Replace needs the block it replaces",
+        ));
+    };
+    if let (_, Some(why)) = judged(w, &spec) {
+        return Err(refused(page, format!("{why:?}"), why.to_string()));
+    }
+    send_fill(w, state, spec, page).map_or(Ok(()), Err)
+}
+
+/// Draws the box as an outline: green where the rules allow it, red where they refuse it.
+fn draw_box(draw: &mut Gizmos, min: Cell, max: Cell, allowed: bool, size: f32) {
+    let centre: [f32; 3] = std::array::from_fn(|i| (min[i] as f32 + max[i] as f32 + 1.0) * 0.5);
+    let extent: [f32; 3] =
+        std::array::from_fn(|i| (i64::from(max[i]) - i64::from(min[i]) + 1) as f32);
+    let colour = if allowed {
+        Color::srgba(0.3, 1.0, 0.4, 0.9)
+    } else {
+        Color::srgba(1.0, 0.25, 0.25, 0.9)
+    };
+    draw.cube(
+        Transform::from_translation(Vec3::from_array(centre) * size)
+            .with_scale(Vec3::from_array(extent) * size),
+        colour,
+    );
+}
+
+/// Drives the Box tool, in edit mode with the editor's view on: a press on the target starts a
+/// box, a drag moves its far corner within the start's layer, and release sizes it at one block
+/// high. Up and Down change the height (Shift: a metre). Enter, or the page's Fill, sends it; Esc
+/// drops it. Runs after the controls, so a press that captured the mouse is known.
+#[allow(clippy::too_many_arguments)]
+pub fn box_tool(
+    actions: Res<Actions>,
+    mode: Res<UiMode>,
+    keys: Res<ButtonInput<KeyCode>>,
+    w: Res<WorldClient>,
+    view: Option<Res<EditorView>>,
+    mut state: ResMut<EditorState>,
+    mut outbox: ResMut<EditorOutbox>,
+    mut tool: ResMut<BoxTool>,
+    mut draw: Gizmos,
+) {
+    // a Fill from the page is taken whatever the tool: with no box held it is refused
+    let request = state.fill_request.take();
+    let active = state.tool == Some(Tool::Box)
+        && view.as_ref().is_some_and(|v| v.active)
+        && w.active()
+        && w.ready
+        && *mode != UiMode::Menu;
+    if !active {
+        // the box goes with the tool, the view or the menu; nothing is sent
+        tool.state = BoxState::Idle;
+        tool.told = None;
+        if let Some(page) = request {
+            outbox
+                .0
+                .push(refused(page, "Nothing", "the Box tool isn't held"));
+        }
+        return;
+    }
+
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let enter = keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter);
+    // the corner the pointer is on: the face's outer side, or the cell itself for Replace and Clear
+    let target = w.target.map(|h| anchor(state.fill_mode, h.cell, h.normal));
+    // the Box tool takes the click (controls does not repeat it), and claimed mouse is no press
+    let press = actions.just_pressed(Action::Break) && !state.pointer_claimed;
+    tool.state = match tool.state {
+        BoxState::Idle => match target {
+            Some(t) if press => BoxState::Dragging { start: t, end: t },
+            _ => BoxState::Idle,
+        },
+        BoxState::Dragging { start, end } if actions.pressed(Action::Break) => BoxState::Dragging {
+            start,
+            end: target.unwrap_or(end),
+        },
+        BoxState::Dragging { start, end } => {
+            let (min, max) = box_from_drag(start, target.unwrap_or(end), 1);
+            BoxState::Sized { min, max }
+        }
+        BoxState::Sized { min, max } => match target {
+            Some(t) if press => BoxState::Dragging { start: t, end: t },
+            _ => {
+                let up = keys.just_pressed(KeyCode::ArrowUp);
+                let down = keys.just_pressed(KeyCode::ArrowDown);
+                let step = if shift {
+                    vox_core::in_blocks(1.0).round() as i32
+                } else {
+                    1
+                };
+                let delta = match (up, down) {
+                    (true, false) => step,
+                    (false, true) => -step,
+                    _ => 0,
+                };
+                BoxState::Sized {
+                    min,
+                    max: step_height(min, max, delta),
+                }
+            }
+        },
+    };
+    if actions.just_pressed(Action::Back) {
+        tool.state = BoxState::Idle;
+    }
+
+    let shown = match tool.state {
+        BoxState::Idle => None,
+        BoxState::Dragging { start, end } => Some(box_from_drag(start, end, 1)),
+        BoxState::Sized { min, max } => Some((min, max)),
+    };
+    match shown {
+        Some((min, max)) => {
+            let event = box_event(&w, &state, min, max);
+            let allowed = !matches!(event, Event::Box { why: Some(_), .. });
+            draw_box(&mut draw, min, max, allowed, w.block_size());
+            // the page hears a box only when it changes
+            if tool.told.as_ref() != Some(&event) {
+                tool.told = Some(event.clone());
+                outbox.0.push(event);
+            }
+        }
+        None => tool.told = None,
+    }
+
+    // Enter sends without a `ref`; the page's Fill sends with its own. A Fill with no box is refused
+    let send = request.or(enter.then_some(None));
+    if let Some(page) = send {
+        match tool.state {
+            BoxState::Sized { min, max } => match send_box(&w, &mut state, min, max, page) {
+                Ok(()) => tool.state = BoxState::Idle,
+                Err(event) => outbox.0.push(event),
+            },
+            _ if request.is_some() => {
+                outbox.0.push(refused(
+                    page,
+                    "Nothing",
+                    "no box to fill: drag one with the Box tool first",
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A click in edit mode with the Blocks tool, or no tool, is one fill of the brush's cube: placed
+/// on the clicked face's outer side with `block` (`place`), or broken to air. Returns false when
+/// the click is not the brush's (no editor, or another tool), and the caller edits as before.
+/// A refusal from the send goes to the page's outbox when there is one, else it is dropped.
+pub fn brush_click(
+    w: &WorldClient,
+    state: Option<&mut EditorState>,
+    outbox: Option<&mut EditorOutbox>,
+    hit: Cell,
+    normal: [i32; 3],
+    place: bool,
+    block: u16,
+) -> bool {
+    let Some(state) = state else { return false };
+    if !matches!(state.tool, None | Some(Tool::Blocks)) {
+        return false;
+    }
+    let size = brush_blocks(state.brush, w.block_size());
+    let (min, max) = brush_box(hit, normal, size, place);
+    let spec = FillSpec {
+        min,
+        max,
+        block: if place { block } else { 0 },
+        mode: FillMode::Solid,
+    };
+    let refusal = send_fill(w, state, spec, None);
+    if let (Some(event), Some(outbox)) = (refusal, outbox) {
+        outbox.0.push(event);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vox_core::edit::{PlotArea, Role};
+    use vox_core::world::Bounds;
+
+    fn check_for(plots: &[PlotArea]) -> FillCheck<'_> {
+        FillCheck {
+            role: Role::Editor,
+            account: Some(1),
+            bounds: Bounds::default(),
+            plots,
+            palette_len: 5,
+        }
+    }
+
+    fn solid(block: u16, min: Cell, max: Cell) -> FillSpec {
+        FillSpec {
+            min,
+            max,
+            block,
+            mode: FillMode::Solid,
+        }
+    }
+
+    #[test]
+    fn brush_box_is_the_cube_on_the_grid_holding_the_target() {
+        // placing on the +x face of the block at x 5: the target is 6, its cube 4..=7
+        assert_eq!(
+            brush_box([5, 0, 0], [1, 0, 0], 4, true),
+            ([4, 0, 0], [7, 3, 3])
+        );
+        // breaking that block: the cube holds the hit cell itself
+        assert_eq!(
+            brush_box([5, 0, 0], [1, 0, 0], 4, false),
+            ([4, 0, 0], [7, 3, 3])
+        );
+        // negative cells floor, not truncate: target -5 is in the cube -8..=-5
+        assert_eq!(
+            brush_box([-4, 0, 0], [-1, 0, 0], 4, true),
+            ([-8, 0, 0], [-5, 3, 3])
+        );
+        assert_eq!(
+            brush_box([-1, -1, -1], [0, 0, 0], 2, false),
+            ([-2, -2, -2], [-1, -1, -1])
+        );
+        // one block is the target cell itself
+        assert_eq!(
+            brush_box([3, -4, 9], [0, 1, 0], 1, true),
+            ([3, -3, 9], [3, -3, 9])
+        );
+    }
+
+    #[test]
+    fn brush_sizes_are_blocks_at_the_block_size() {
+        assert_eq!(brush_blocks(Brush::Block, vox_core::BLOCK_M), 1);
+        assert_eq!(brush_blocks(Brush::M1, vox_core::BLOCK_M), 4);
+        assert_eq!(brush_blocks(Brush::M2, vox_core::BLOCK_M), 8);
+        assert_eq!(brush_blocks(Brush::M4, vox_core::BLOCK_M), 16);
+        assert_eq!(brush_blocks(Brush::M1, 0.5), 2);
+        // no block size: one block, not a division by zero
+        assert_eq!(brush_blocks(Brush::M4, 0.0), 1);
+    }
+
+    #[test]
+    fn anchor_is_outer_for_place_and_the_hit_for_replace_and_clear() {
+        assert_eq!(anchor(FillChoice::Solid, [5, 0, 0], [1, 0, 0]), [6, 0, 0]);
+        assert_eq!(anchor(FillChoice::Replace, [5, 0, 0], [1, 0, 0]), [5, 0, 0]);
+        assert_eq!(anchor(FillChoice::Clear, [5, 0, 0], [1, 0, 0]), [5, 0, 0]);
+    }
+
+    #[test]
+    fn box_from_drag_is_one_layer_then_height() {
+        assert_eq!(
+            box_from_drag([0, 5, 0], [3, 9, -2], 1),
+            ([0, 5, -2], [3, 5, 0])
+        );
+        assert_eq!(
+            box_from_drag([0, 5, 0], [3, 9, -2], 3),
+            ([0, 5, -2], [3, 7, 0])
+        );
+        // each side is kept to MAX_FILL_SIDE, and the height to 1..=MAX_FILL_SIDE
+        assert_eq!(
+            box_from_drag([0, 0, 0], [500, 0, 0], 1),
+            ([0, 0, 0], [63, 0, 0])
+        );
+        assert_eq!(
+            box_from_drag([0, 0, 0], [-500, 0, 0], 1),
+            ([-63, 0, 0], [0, 0, 0])
+        );
+        assert_eq!(
+            box_from_drag([0, 0, 0], [0, 0, 0], 0),
+            ([0, 0, 0], [0, 0, 0])
+        );
+        assert_eq!(
+            box_from_drag([0, 0, 0], [0, 0, 0], 500),
+            ([0, 0, 0], [0, 63, 0])
+        );
+    }
+
+    #[test]
+    fn step_height_moves_the_top_and_keeps_the_bottom() {
+        let (min, max) = ([0, 0, 0], [1, 0, 1]);
+        assert_eq!(step_height(min, max, 1), [1, 1, 1]);
+        assert_eq!(step_height(min, max, -1), [1, 0, 1]);
+        assert_eq!(step_height(min, max, 100), [1, 63, 1]);
+    }
+
+    #[test]
+    fn spec_for_follows_the_mode() {
+        let clear = spec_for(FillChoice::Clear, Some(3), 7, [0, 0, 0], [1, 1, 1]);
+        assert_eq!(clear, Some(solid(0, [0, 0, 0], [1, 1, 1])));
+        assert_eq!(
+            spec_for(FillChoice::Replace, None, 7, [0, 0, 0], [1, 1, 1]),
+            None
+        );
+        assert_eq!(
+            spec_for(FillChoice::Replace, Some(3), 7, [0, 0, 0], [1, 1, 1]).map(|s| s.mode),
+            Some(FillMode::Replace { from: 3 })
+        );
+        assert_eq!(
+            spec_for(FillChoice::Walls, None, 2, [0, 0, 0], [1, 1, 1]).map(|s| s.mode),
+            Some(FillMode::Walls)
+        );
+        // corners in either order; a box too big for the rules is not a spec
+        assert_eq!(
+            spec_for(FillChoice::Solid, None, 2, [3, 0, 3], [1, 0, 1]),
+            Some(solid(2, [1, 0, 1], [3, 0, 3]))
+        );
+        assert_eq!(
+            spec_for(FillChoice::Solid, None, 2, [0, 0, 0], [64, 0, 0]),
+            None
+        );
+    }
+
+    #[test]
+    fn preview_counts_and_gives_the_refusal() {
+        let judge = check_for(&[]);
+        assert_eq!(preview(&solid(2, [0, 0, 0], [1, 1, 1]), &judge), (8, None));
+        // block 9 is not in a palette of 5
+        assert_eq!(
+            preview(&solid(9, [0, 0, 0], [1, 1, 1]), &judge),
+            (8, Some(EntityWhy::Invalid))
+        );
+        // 65 cells along x: over the side
+        assert_eq!(
+            preview(&solid(2, [0, 0, 0], [64, 0, 0]), &judge),
+            (65, Some(EntityWhy::TooBig))
+        );
+        // outside the world's bounds (hi x is 512)
+        assert_eq!(
+            preview(&solid(2, [600, 0, 0], [601, 0, 0]), &judge),
+            (2, Some(EntityWhy::Outside))
+        );
+    }
+}

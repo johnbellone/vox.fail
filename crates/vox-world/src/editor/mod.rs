@@ -19,6 +19,7 @@
 
 pub mod bridge;
 pub mod camera;
+pub mod fill;
 pub mod gizmo;
 pub mod ghost;
 pub mod node;
@@ -274,6 +275,7 @@ impl Plugin for EditorPlugin {
             .init_resource::<view::EditorView>()
             .init_resource::<slice::EditorSlice>()
             .init_resource::<gizmo::GizmoDrag>()
+            .init_resource::<fill::BoxTool>()
             .add_systems(Update, (apply_commands, send_changes, send_presence).chain().in_set(EditorSystems).after(receive))
             .add_systems(Update, camera::fly_to.after(EditorSystems).before(crate::client::controls))
             // the editor's view: started when the world is ready, then fed the pointer and keys before
@@ -289,6 +291,8 @@ impl Plugin for EditorPlugin {
             // gizmos before the pick, so a press on a handle claims the click and is not a pick
             .add_systems(Update, gizmo::gizmo.after(EditorSystems).after(crate::client::controls).before(pick::select))
             .add_systems(Update, pick::select.after(EditorSystems).after(crate::client::controls))
+            // the Box tool takes the click (its press is `pointer_claimed`-checked), so it runs after the controls
+            .add_systems(Update, fill::box_tool.after(EditorSystems).after(crate::client::controls))
             .add_systems(Update, ghost::ghost.after(EditorSystems).after(crate::client::controls))
             .add_systems(Update, (node::outlines, node::paint_outlines, node::node_preview).after(EditorSystems));
     }

@@ -9,17 +9,20 @@ import { BIOME_IDS, MAX_PAINT_CELL, MAX_PAINT_SIDE } from "../../game/editor";
 import type {
   Axis,
   BiomePaint,
+  Brush,
   Change,
   Command,
   Component,
   Dest,
   Event,
+  FillChoice,
   Node,
   Objective,
   Portal,
   Prop,
   Spawn,
   Vec3,
+  ViewChoice,
 } from "../../game/editor";
 
 export interface Row {
@@ -85,6 +88,109 @@ export function presenceOf(p: Presence, e: Event): Presence {
       return p;
   }
 }
+
+/** A box the Box tool has marked, as the client reports it (`Event::Box`): its corners, both cells
+ *  of the box (inclusive), its cell count, and the reason the rules refuse it (null: they allow it). */
+export interface BoxSpan {
+  min: Vec3;
+  max: Vec3;
+  cells: number;
+  why: string | null;
+}
+
+/** What a finished box fill wrote (`Event::FillDone`): cells changed, and cells left unwritten. */
+export interface FillDone {
+  changed: number;
+  left: number;
+}
+
+/** The author's rights (`Event::Rights`): may edit any box, and how many plots they may build in. */
+export interface Rights {
+  editor: boolean;
+  plots: number;
+}
+
+/** The editor's tool state. The fill, brush, view and play choices are the page's own (the client
+ *  sends no event back for them), so the page sets them when it sends them; the slice, box, last
+ *  fill and rights are the client's, and the page takes them from its events. */
+export interface ToolState {
+  fillMode: FillChoice;
+  /** the block a Replace fill writes over; null until one is chosen */
+  replaceFrom: string | null;
+  brush: Brush;
+  /** the top layer of the slice, or null when it is off */
+  slice: number | null;
+  view: ViewChoice;
+  playing: boolean;
+  box: BoxSpan | null;
+  lastFill: FillDone | null;
+  rights: Rights | null;
+}
+
+/** The start: a Solid fill, one-block brush, no slice, the orbit view, editing (not playing), no box,
+ *  nothing filled yet, and rights not yet known. */
+export function startTools(): ToolState {
+  return {
+    fillMode: "solid",
+    replaceFrom: null,
+    brush: "block",
+    slice: null,
+    view: "orbit",
+    playing: false,
+    box: null,
+    lastFill: null,
+    rights: null,
+  };
+}
+
+/** The tool state after an event. Any other event leaves it as it was (the same object). A new world
+ *  (`ready`) drops the box and the last fill, since both belong to the world they were made in. */
+export function toolStateOf(t: ToolState, e: Event): ToolState {
+  switch (e.type) {
+    case "ready":
+      return { ...t, box: null, lastFill: null };
+    case "box":
+      return { ...t, box: { min: e.min, max: e.max, cells: e.cells, why: e.why } };
+    case "fill_done":
+      return { ...t, lastFill: { changed: e.changed, left: e.left } };
+    case "slice":
+      return { ...t, slice: e.top };
+    case "rights":
+      return { ...t, rights: { editor: e.editor, plots: e.plots } };
+    default:
+      return t;
+  }
+}
+
+/** One block, in metres (`vox_core::BLOCK_M`). A quarter of a metre, so every size below is exact in
+ *  binary. The bridge does not send it, so the page holds the same number. */
+export const BLOCK_M = 0.25;
+
+/** A box's size in blocks along x, y and z. Its corners are cells of the box, so each side is the
+ *  difference plus one. */
+export function boxSize(b: Pick<BoxSpan, "min" | "max">): [number, number, number] {
+  return [b.max[0] - b.min[0] + 1, b.max[1] - b.min[1] + 1, b.max[2] - b.min[2] + 1];
+}
+
+/** The page's command for a fill mode. `from` is sent only with Replace: the other modes do not read
+ *  it, and the bridge's command has the field for Replace alone. */
+export const fillModeCommand = (mode: FillChoice, from: string | null): Command => ({
+  type: "fill_mode",
+  mode,
+  from: mode === "replace" ? from : null,
+});
+
+export const brushCommand = (size: Brush): Command => ({ type: "brush", size });
+
+/** A layer to slice at, or null to turn the slice off. */
+export const sliceCommand = (top: number | null): Command => ({ type: "slice", top });
+
+export const viewCommand = (mode: ViewChoice): Command => ({ type: "view", mode });
+
+export const playCommand = (on: boolean): Command => ({ type: "play", on });
+
+/** Sends the Box tool's box, with the page's ref for it (the client answers with `fill_done` carrying it). */
+export const fillCommand = (ref: number): Command => ({ type: "fill", ref });
 
 /** The actions the page asks the user to confirm first. */
 export type ConfirmKind = "remove" | "build";

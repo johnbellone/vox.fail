@@ -10,13 +10,14 @@ fn fall_step(vy: f32, gravity: f32, dt: f32, size: f32) -> f32 {
     (vy - GRAVITY * gravity / size * dt).max(-vox_core::moves::TERMINAL_FALL / size)
 }
 
-/// The optional resources the walk reads: the wheels, the prop cells, the plant cells and the
-/// editor's view (in edit mode).
+/// The optional resources the walk reads: the wheels, the prop cells, the plant cells, the
+/// editor's view and its outbox (in edit mode; the outbox takes a brush's refusal).
 type Overlay<'w> = (
     Option<Res<'w, crate::wheel::Wheels>>,
     Option<Res<'w, crate::props::PropOccupancy>>,
     Option<Res<'w, crate::plants::PlantCells>>,
     Option<Res<'w, crate::editor::view::EditorView>>,
+    Option<ResMut<'w, crate::editor::EditorOutbox>>,
 );
 
 /// The most a player is pushed by the others, in blocks a second (1 m/s), and the overlap it
@@ -86,7 +87,7 @@ pub fn controls(
     overlay: Overlay<'_>,
     mut editor: Option<ResMut<crate::editor::EditorState>>,
 ) {
-    let (wheels, props, plant_cells, editor_view) = overlay;
+    let (wheels, props, plant_cells, editor_view, mut outbox) = overlay;
     // a wheel open has the mouse and the right stick, and you stand still while you choose
     let wheel_open = wheels.as_ref().is_some_and(|q| q.is_open());
     // in the emote wheel the left stick looks round, to aim at what to lock on to (the right
@@ -494,7 +495,10 @@ pub fn controls(
     };
     if let Some(h) = w.target {
         if remove {
-            w.edit(h.cell, 0);
+            // edit mode's brush breaks by a fill; otherwise the block is edited as it always was
+            if !crate::editor::fill::brush_click(&w, editor.as_deref_mut(), outbox.as_deref_mut(), h.cell, h.normal, false, 0) {
+                w.edit(h.cell, 0);
+            }
         } else if place && !edit && w.hand_prop.is_some() {
             // a prop in your hand: put it down on the face you point at, facing you
             let c = [h.cell[0] + h.normal[0], h.cell[1] + h.normal[1], h.cell[2] + h.normal[2]];
@@ -508,7 +512,9 @@ pub fn controls(
                 |n| w.block_id(n),
                 w.selected(),
             );
-            w.edit(c, b);
+            if !crate::editor::fill::brush_click(&w, editor.as_deref_mut(), outbox.as_deref_mut(), h.cell, h.normal, true, b) {
+                w.edit(c, b);
+            }
         } else if pick {
             let b = w.view.get(h.cell);
             w.pick_block(b);

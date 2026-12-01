@@ -2,8 +2,8 @@
 // while the Blocks tool is held, or the prop catalogue while the Prop tool is held.
 
 import { Box, Button, Stack, Text, Tooltip } from "@mantine/core";
-import type { Tool } from "../../game/editor";
-import { BlockPalette } from "./BlockPalette";
+import type { Brush, FillChoice, Tool } from "../../game/editor";
+import { BlockPalette, FillModes } from "./BlockPalette";
 import { type Catalogue, PropCatalogue } from "./PropCatalogue";
 
 interface Props {
@@ -20,6 +20,13 @@ interface Props {
   onProp: (hash: string) => void;
   /** the catalogue the page loaded */
   catalogue: Catalogue;
+  /** the fill mode the Box tool and the Blocks tool write with, and the block Replace writes over */
+  fillMode: FillChoice;
+  replaceFrom: string | null;
+  onFillMode: (mode: FillChoice, from: string | null) => void;
+  /** the Blocks tool's brush size */
+  brush: Brush;
+  onBrush: (size: Brush) => void;
 }
 
 const TOOLS: { tool: Tool; label: string; soon?: boolean; advancedOnly?: boolean }[] = [
@@ -27,10 +34,26 @@ const TOOLS: { tool: Tool; label: string; soon?: boolean; advancedOnly?: boolean
   { tool: "blocks", label: "Blocks" },
   { tool: "portal", label: "Portal" },
   { tool: "prop", label: "Prop" },
+  { tool: "box", label: "Box" },
   // nodes are added with Add node (Advanced) and drawn as outlines; there is no Node tool to hold
 ];
 
-export function ToolRail({ active, onTool, advanced, palette, block, onBlock, prop, onProp, catalogue }: Props) {
+export function ToolRail({
+  active,
+  onTool,
+  advanced,
+  palette,
+  block,
+  onBlock,
+  prop,
+  onProp,
+  catalogue,
+  fillMode,
+  replaceFrom,
+  onFillMode,
+  brush,
+  onBrush,
+}: Props) {
   return (
     <Stack gap="xs" p="sm" w={{ base: "100%", md: 180 }} style={{ flexShrink: 0 }}>
       <Text fw={700} fz="sm">
@@ -59,7 +82,18 @@ export function ToolRail({ active, onTool, advanced, palette, block, onBlock, pr
         );
       })}
       {active === "blocks" ? (
-        <BlockPalette palette={palette} chosen={block} onChoose={onBlock} />
+        <BlockPalette
+          palette={palette}
+          chosen={block}
+          onChoose={onBlock}
+          fillMode={fillMode}
+          replaceFrom={replaceFrom}
+          onFillMode={onFillMode}
+          brush={brush}
+          onBrush={onBrush}
+        />
+      ) : active === "box" ? (
+        <FillModes palette={palette} fillMode={fillMode} replaceFrom={replaceFrom} onFillMode={onFillMode} />
       ) : active === "prop" ? (
         <PropCatalogue entries={catalogue.entries} error={catalogue.error} chosen={prop} onChoose={onProp} />
       ) : (
