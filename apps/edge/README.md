@@ -39,3 +39,16 @@ Object uses.
 Deploys come from releases, because only a release builds the browser client;
 `.github/workflows/edge.yml` checks pull requests and `main`. Requests through a Worker count
 against the Workers plan.
+
+## Downloads (`/dl/`)
+
+The launcher's files come from the R2 bucket `vox-dl`, bound to the Worker as `DL` (in
+`wrangler.jsonc`). The Worker reads them and never sends `/dl/` to the servers. The layout and
+the formats are in [docs/design/launcher.md](../../docs/design/launcher.md).
+
+- `GET` and `HEAD` only. Anything else is `405` with `allow: GET, HEAD`.
+- Only these keys are served; any other path is `404`: `index.json`, `index.json.sig`,
+  `v/<id>/<platform>.json`, `o/<sha256>`, `launcher/latest.json` and `launcher/<id>/<file>`.
+- `index.json`, `index.json.sig` and `launcher/latest.json` are kept a minute (`max-age=60`).
+  The rest are immutable for a year, since their names carry a hash or a version.
+- A matching `if-none-match` gets `304`. A Worker without the binding answers a JSON `503`.

@@ -110,6 +110,16 @@ else
   log "www.$ZONE_NAME has a record already ($type $content)"
 fi
 
+# ---- R2: the launcher's downloads (apps/edge serves them under /dl/; docs/design/launcher.md).
+# The Worker's DL binding names it, so a deploy fails until it exists.
+DL_BUCKET=vox-dl
+if [ "$("$CF" r2 buckets list | q '[b["name"] for b in (rows.get("buckets", []) if isinstance(rows, dict) else rows)]' | grep -c "'$DL_BUCKET'")" = 0 ]; then
+  "$CF" r2 buckets create --body "{\"name\":\"$DL_BUCKET\"}" >/dev/null
+  log "R2 bucket $DL_BUCKET created"
+else
+  log "R2 bucket $DL_BUCKET exists"
+fi
+
 # ---- R2: where Litestream streams the databases
 if [ "$("$CF" r2 buckets list | q '[b["name"] for b in (rows.get("buckets", []) if isinstance(rows, dict) else rows)]' | grep -c "'$BUCKET'")" = 0 ]; then
   "$CF" r2 buckets create --body "{\"name\":\"$BUCKET\"}" >/dev/null

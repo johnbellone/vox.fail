@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { backTo } from "./back";
 import { portFor, toContainer } from "./ports";
-import worker, { encodings, type Env, type WorldsCache } from "./worker";
+import worker, { encodings, type DlBucket, type Env, type WorldsCache } from "./worker";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -467,5 +467,164 @@ describe("GET /api/worlds", () => {
     expect(r.headers.get("cache-control")).toBe("public, max-age=60");
     expect(seen).toEqual(["/api/worlds"]);
     expect(container.probes).toBe(1);
+  });
+});
+
+describe("downloads under /dl/", () => {
+  const HASH = "a".repeat(64);
+  const objects: Record<string, string> = {
+    "index.json": '{"schema":1}',
+    "index.json.sig": "ab".repeat(64),
+    "v/v0.3.0/linux-x64.json": '{"schema":1,"version":"v0.3.0"}',
+    [`o/${HASH}`]: "file bytes",
+    "launcher/latest.json": '{"schema":1}',
+    "launcher/v0.3.0/vox-launcher": "launcher bytes",
+  };
+
+  /** A stand-in for the R2 bucket DL: `objects` by key; `asked` lists every key it was read for. */
+  function bucket(have: Record<string, string>) {
+    const asked: string[] = [];
+    const find = (key: string) => {
+      asked.push(key);
+      const body = have[key];
+      if (body === undefined) return null;
+      return { size: new TextEncoder().encode(body).byteLength, httpEtag: `"${key}"`, body: new Response(body).body };
+    };
+    const b: DlBucket & { asked: string[] } = {
+      asked,
+      async get(key) {
+        return find(key);
+      },
+      async head(key) {
+        const o = find(key);
+        return o && { size: o.size, httpEtag: o.httpEtag };
+      },
+    };
+    return b;
+  }
+
+  const dl = bucket(objects);
+  const withBucket: Env = { ...env, DL: dl };
+
+  beforeEach(() => {
+    dl.asked.length = 0;
+    named.length = 0;
+    forwarded.length = 0;
+  });
+
+  test("the index is served with a minute's max-age, its type and etag", async () => {
+    const seen = servers(200);
+    const r = await worker.fetch(get("/dl/index.json"), withBucket);
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe('{"schema":1}');
+    expect(r.headers.get("cache-control")).toBe("public, max-age=60");
+    expect(r.headers.get("content-type")).toBe("application/json");
+    expect(r.headers.get("etag")).toBe('"index.json"');
+    expect(r.headers.get("content-length")).toBe("12");
+    expect(r.headers.get("x-content-type-options")).toBe("nosniff");
+    const sig = await worker.fetch(get("/dl/index.json.sig"), withBucket);
+    expect(sig.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(sig.headers.get("cache-control")).toBe("public, max-age=60");
+    const latest = await worker.fetch(get("/dl/launcher/latest.json"), withBucket);
+    expect(latest.headers.get("cache-control")).toBe("public, max-age=60");
+    expect(seen).toEqual([]);
+  });
+
+  test("an object is served immutable, as bytes, with its etag", async () => {
+    servers(200);
+    const r = await worker.fetch(get(`/dl/o/${HASH}`), withBucket);
+    expect(await r.text()).toBe("file bytes");
+    expect(r.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(r.headers.get("content-type")).toBe("application/octet-stream");
+    expect(r.headers.get("etag")).toBe(`"o/${HASH}"`);
+    const manifest = await worker.fetch(get("/dl/v/v0.3.0/linux-x64.json"), withBucket);
+    expect(manifest.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(manifest.headers.get("content-type")).toBe("application/json");
+    const launcher = await worker.fetch(get("/dl/launcher/v0.3.0/vox-launcher"), withBucket);
+    expect(await launcher.text()).toBe("launcher bytes");
+    expect(launcher.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+  });
+
+  test("HEAD reads the head, not the body, and sends none", async () => {
+    servers(200);
+    const r = await worker.fetch(new Request("https://vox.fail/dl/index.json", { method: "HEAD" }), withBucket);
+    expect(r.status).toBe(200);
+    expect(r.body).toBeNull();
+    expect(r.headers.get("content-length")).toBe("12");
+    expect(r.headers.get("etag")).toBe('"index.json"');
+    expect(r.headers.get("cache-control")).toBe("public, max-age=60");
+    expect(dl.asked).toEqual(["index.json"]);
+    const missing = await worker.fetch(new Request(`https://vox.fail/dl/o/${"b".repeat(64)}`, { method: "HEAD" }), withBucket);
+    expect(missing.status).toBe(404);
+  });
+
+  test("a matching if-none-match gets 304 with no body; another etag gets the object", async () => {
+    servers(200);
+    const same = await worker.fetch(get("/dl/index.json", { "if-none-match": '"index.json"' }), withBucket);
+    expect(same.status).toBe(304);
+    expect(same.body).toBeNull();
+    expect(same.headers.get("etag")).toBe('"index.json"');
+    expect(same.headers.get("cache-control")).toBe("public, max-age=60");
+    const listed = await worker.fetch(get("/dl/index.json", { "if-none-match": 'W/"old", "index.json"' }), withBucket);
+    expect(listed.status).toBe(304);
+    const other = await worker.fetch(get("/dl/index.json", { "if-none-match": '"old"' }), withBucket);
+    expect(other.status).toBe(200);
+    expect(await other.text()).toBe('{"schema":1}');
+  });
+
+  test("a key that isn't allowed is a 404, and the bucket is never asked", async () => {
+    const seen = servers(200);
+    for (const path of [
+      "/dl/o/XYZ",
+      `/dl/o/${"a".repeat(63)}`,
+      `/dl/o/${"a".repeat(65)}`,
+      "/dl/v/v1/linux-arm.json",
+      "/dl/index.json.bak",
+      "/dl/launcher/v1/.",
+      "/dl/launcher/v1/..",
+      "/dl/launcher/v1/a/b",
+      "/dl/../index.json", // the URL is normalised to /index.json, which is not under /dl/
+      "/dl/nothing.json",
+    ]) {
+      const r = await worker.fetch(get(path), withBucket);
+      expect([path, r.status]).toEqual([path, 404]);
+    }
+    expect(dl.asked).toEqual([]);
+    expect(seen).toEqual([]);
+  });
+
+  test("a missing object is a 404", async () => {
+    servers(200);
+    const r = await worker.fetch(get(`/dl/o/${"b".repeat(64)}`), withBucket);
+    expect(r.status).toBe(404);
+    expect(dl.asked).toEqual([`o/${"b".repeat(64)}`]);
+  });
+
+  test("only GET and HEAD: anything else is a 405 that says so", async () => {
+    servers(200);
+    const r = await worker.fetch(new Request("https://vox.fail/dl/index.json", { method: "POST" }), withBucket);
+    expect(r.status).toBe(405);
+    expect(r.headers.get("allow")).toBe("GET, HEAD");
+    expect(dl.asked).toEqual([]);
+  });
+
+  test("with no bucket bound, it's a JSON 503", async () => {
+    servers(200);
+    const r = await worker.fetch(get("/dl/index.json"), env);
+    expect(r.status).toBe(503);
+    expect(r.headers.get("content-type")).toContain("application/json");
+    expect(await r.json()).toEqual({ error: "downloads are not set up" });
+  });
+
+  test("nothing under /dl/ reaches the servers", async () => {
+    const seen = servers(200);
+    for (const path of ["/dl/index.json", `/dl/o/${HASH}`, "/dl/nothing", "/dl/launcher/v1/.."]) {
+      await worker.fetch(get(path), withBucket);
+      await worker.fetch(get(path), env);
+    }
+    await worker.fetch(new Request("https://vox.fail/dl/index.json", { method: "POST" }), withBucket);
+    expect(seen).toEqual([]);
+    expect(named).toEqual([]);
+    expect(forwarded).toEqual([]);
   });
 });
