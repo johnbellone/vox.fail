@@ -1,9 +1,11 @@
-; Block Avatar installer (NSIS 3).
-; Build on Windows after `cargo build --release`:
-;   makensis /DVERSION=0.1.0 installer\block-avatar.nsi
-; Produces installer\Block-Avatar-Setup-<version>.exe.
-; Your own files (settings, clips, logs, questions, gags.txt, sounds) live in
-; %APPDATA%\Block Avatar and are kept when you uninstall.
+; vox-avatar installer (NSIS 3): the avatar app (the block_avatar crate), shipped as vox-avatar.
+; Build on Windows after `cargo build --release -p block_avatar`:
+;   makensis /DVERSION=0.1.0 bins\block-avatar\installer\block-avatar.nsi
+; Produces installer\vox-avatar-v<version>-windows-x64-setup.exe, named like the release's other
+; files (.github/workflows/avatar.yml). Your own files (settings, clips, logs, questions, gags.txt, sounds) live in
+; %APPDATA%\Block Avatar, the app's folder from before the rename, and are kept when you
+; uninstall. The registry keys keep their old names too, so this installs over an older Block
+; Avatar in place.
 
 Unicode true
 !ifndef VERSION
@@ -12,14 +14,18 @@ Unicode true
 !ifndef SRC
   !define SRC "..\..\.."
 !endif
-!define APP "Block Avatar"
-!define EXE "block_avatar.exe"
+!define APP "vox-avatar"
+; what cargo builds, and the name it's installed under
+!define BUILT "block_avatar.exe"
+!define EXE "vox-avatar.exe"
+; the registry key of installs from before the rename, so an upgrade finds the old folder
+!define REGKEY "Software\Block Avatar"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BlockAvatar"
 
 Name "${APP}"
-OutFile "Block-Avatar-Setup-${VERSION}.exe"
+OutFile "vox-avatar-v${VERSION}-windows-x64-setup.exe"
 InstallDir "$PROGRAMFILES64\${APP}"
-InstallDirRegKey HKLM "Software\${APP}" "InstallDir"
+InstallDirRegKey HKLM "${REGKEY}" "InstallDir"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 !if /FileExists "${SRC}\assets\icon.ico"
@@ -49,13 +55,21 @@ VIAddVersionKey "LegalCopyright" ""
 Section "${APP} (required)" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
-  File "${SRC}\target\release\${EXE}"
+  ; an install from before the rename has block_avatar.exe and its shortcuts: gone, replaced below
+  Delete "$INSTDIR\${BUILT}"
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="Block Avatar viewer questions"'
+  Delete "$DESKTOP\Block Avatar.lnk"
+  RMDir /r "$SMPROGRAMS\Block Avatar"
+  File /oname=${EXE} "${SRC}\target\release\${BUILT}"
   File /oname=README.md "${SRC}\docs\avatar\manual.md"
   SetOutPath "$INSTDIR\assets"
   File /r "${SRC}\assets\*.*"
+  ; data/ holds the surfaces and bare heads the app reads (asset_base in src/main.rs)
+  SetOutPath "$INSTDIR\data"
+  File /r "${SRC}\data\*.*"
   SetOutPath "$INSTDIR"
 
-  WriteRegStr HKLM "Software\${APP}" "InstallDir" "$INSTDIR"
+  WriteRegStr HKLM "${REGKEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${APP}"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${UNINST_KEY}" "Publisher" "${APP}"
@@ -69,7 +83,7 @@ Section "${APP} (required)" SecMain
   ; the app looks for assets\ next to itself, so the shortcut starts there
   CreateDirectory "$SMPROGRAMS\${APP}"
   CreateShortcut "$SMPROGRAMS\${APP}\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
-  CreateShortcut "$SMPROGRAMS\${APP}\Your files (clips, logs, settings).lnk" "$APPDATA\${APP}"
+  CreateShortcut "$SMPROGRAMS\${APP}\Your files (clips, logs, settings).lnk" "$APPDATA\Block Avatar"
   CreateShortcut "$SMPROGRAMS\${APP}\Uninstall ${APP}.lnk" "$INSTDIR\uninstall.exe"
 SectionEnd
 
@@ -82,7 +96,7 @@ Section "Allow the viewer question page through the firewall" SecFirewall
   nsExec::Exec 'netsh advfirewall firewall add rule name="${APP} viewer questions" dir=in action=allow protocol=TCP localport=7778 program="$INSTDIR\${EXE}"'
 SectionEnd
 
-LangString DESC_Main ${LANG_ENGLISH} "The app, characters, props and stage sets."
+LangString DESC_Main ${LANG_ENGLISH} "The app, characters, props, stage sets and their data."
 LangString DESC_Desktop ${LANG_ENGLISH} "A shortcut on your desktop."
 LangString DESC_Firewall ${LANG_ENGLISH} "Lets viewers reach the question page on port 7778. Skip this if you use a tunnel or don't take viewer questions."
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -92,14 +106,16 @@ LangString DESC_Firewall ${LANG_ENGLISH} "Lets viewers reach the question page o
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 Section "Uninstall"
   nsExec::Exec 'netsh advfirewall firewall delete rule name="${APP} viewer questions"'
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="Block Avatar viewer questions"'
   Delete "$DESKTOP\${APP}.lnk"
   RMDir /r "$SMPROGRAMS\${APP}"
   RMDir /r "$INSTDIR\assets"
+  RMDir /r "$INSTDIR\data"
   Delete "$INSTDIR\${EXE}"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKLM "${UNINST_KEY}"
-  DeleteRegKey HKLM "Software\${APP}"
+  DeleteRegKey HKLM "${REGKEY}"
   ; %APPDATA%\Block Avatar (your clips, settings and logs) is left alone on purpose
 SectionEnd

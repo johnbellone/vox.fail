@@ -12,4 +12,5 @@ Player help for Vox: how to get in, play, build and get out of trouble.
 - [Accounts](accounts.md): sign-in, characters and your launch code.
 - [Avatar](avatar.md): the streaming avatar app.
 - [Troubleshooting](troubleshooting.md): when something does not start or connect.
+- [Checking a download](verify-downloads.md): that a release file is genuine and unchanged.
 - [FAQ](faq.md): short answers to common questions.

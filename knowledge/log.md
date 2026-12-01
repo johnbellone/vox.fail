@@ -1,4 +1,11 @@
 ## 2026-12-01
+* **Creation** [2026-12-01T04:41:16Z]: Documented concept `decisions/signed-release-downloads.md` (Signed release downloads: vox-client, vox-server, vox-avatar). — signed release downloads (vox-wb9)
+* **Update** [2026-12-01T04:41:01Z]: Updated concept `status/verification-gaps.md`. — windows.yml became avatar.yml (vox-avatar); signed release downloads (vox-wb9)
+* **Update** [2026-12-01T04:41:01Z]: Updated concept `technologies/windows-integration.md`. — windows.yml became avatar.yml (vox-avatar); signed release downloads (vox-wb9)
+* **Update** [2026-12-01T04:41:01Z]: Updated concept `project/repository-layout.md`. — windows.yml became avatar.yml (vox-avatar); signed release downloads (vox-wb9)
+* **Update** [2026-12-01T04:41:01Z]: Updated concept `status/roadmap.md`. — windows.yml became avatar.yml (vox-avatar); signed release downloads (vox-wb9)
+* **Update** [2026-12-01T04:41:01Z]: Updated concept `architecture/testing-and-ci.md`. — windows.yml became avatar.yml (vox-avatar); signed release downloads (vox-wb9)
+* **Update** [2026-12-01T04:41:01Z]: Updated concept `architecture/deployment.md`. — windows.yml became avatar.yml (vox-avatar); signed release downloads (vox-wb9)
 * **Update** [2026-12-01T01:11:58Z]: Updated concept `architecture/testing-and-ci.md`. — The pull request gate (ci.yml) exists; what it runs and how it was proved
 
 ## 2026-11-30

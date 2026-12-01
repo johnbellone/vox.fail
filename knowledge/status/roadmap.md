@@ -3,7 +3,7 @@ type: Status
 title: Roadmap and Next Steps
 description: "The planned milestones from the project document, updated with what the restructure and follow-on commits already delivered."
 tags: [status, roadmap, planning]
-generated: { by: agent/cli, at: "2026-11-30T00:24:21Z" }
+generated: { by: agent/mcp, at: "2026-12-01T04:41:01Z" }
 status: stable
 stale_after: 2026-12-26
 ---
@@ -11,7 +11,7 @@ stale_after: 2026-12-26
 # Roadmap
 
 ## v0.1.0: first Windows release candidate (gate: a real Windows run)
-1. Tag `avatar-v0.1.0` so `windows.yml` builds the installer (it has never run). Block Avatar has its own tag prefix, `avatar-v*`; Vox keeps `v*` (issue #42).
+1. Tag `avatar-v0.1.0` so `avatar.yml` builds vox-avatar (it has never run). Block Avatar has its own tag prefix, `avatar-v*`; Vox keeps `v*` (issue #42).
 2. Fix risks 2, 3, 4: hotkey defaults (Ctrl+Shift or F13-F24), delete the firewall section, trust only `CF-Connecting-IP` by default.
 3. Test on a clean Windows 11 VM: install, first-run setup, mic, OBS window capture, virtual camera in Zoom/Discord, hotkeys during a game, a short with sound, uninstall.
 4. Live Twitch test with a second account: throws, dress-up, raid, sub, bits, a viewer question through cloudflared, ban carry-over.
