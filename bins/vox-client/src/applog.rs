@@ -8,6 +8,10 @@
 //! running from source). Otherwise it is `%APPDATA%\Vox` on Windows, `~/Library/Application
 //! Support/Vox` on macOS, and `$XDG_DATA_HOME/vox` (or `~/.local/share/vox`) elsewhere.
 //! `VOX_HOME` overrides all of them.
+//!
+//! A managed install (a Steam depot, or an app bundle on macOS) skips the program's folder even
+//! when it is writable: Steam replaces the depot on an update, and a bundle's contents are signed.
+//! Its files go to the player's own folder instead.
 
 use std::{
     io::Write,
@@ -36,13 +40,30 @@ fn current_os() -> Os {
     }
 }
 
+/// Whether the program sits in a managed install: a macOS app bundle (`Something.app/Contents/`
+/// in its path), or a Steam install (a `steamapps` folder in its path, or Steam's app id in the
+/// environment: `SteamAppId` or `SteamGameId`, which Steam sets when it starts the game). Pure, so
+/// each path form can be tested. Both separators count, so a Windows path is recognised on any
+/// system.
+pub fn is_managed_install(exe: &Path, steam_app_id_env: bool) -> bool {
+    let text = exe.to_string_lossy();
+    let parts: Vec<&str> = text.split(['/', '\\']).collect();
+    let steamapps = parts.contains(&"steamapps");
+    let bundle = parts.windows(2).any(|w| w[0].ends_with(".app") && w[1] == "Contents");
+    steam_app_id_env || steamapps || bundle
+}
+
 /// The Vox folder for the environment given. Pure, so each system's choice can be tested.
-/// `env_home` (`VOX_HOME`) wins; then `base` (the program's folder) when it is writable; then
-/// the system's own folder for an app's data. With none of those, `base`.
+/// `env_home` (`VOX_HOME`) wins; then `base` (the program's folder) when it is writable and the
+/// install is not `managed`; then the system's own folder for an app's data. With none of those,
+/// `base`. Every input is a parameter so each case can be tested without the environment; a struct
+/// would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub fn choose_dir(
     env_home: Option<PathBuf>,
     base: &Path,
     base_writable: bool,
+    managed: bool,
     appdata: Option<PathBuf>,
     xdg: Option<PathBuf>,
     home: Option<PathBuf>,
@@ -51,7 +72,7 @@ pub fn choose_dir(
     if let Some(p) = env_home {
         return p;
     }
-    if base_writable {
+    if base_writable && !managed {
         return base.to_path_buf();
     }
     let own = match os {
@@ -73,17 +94,22 @@ fn writable(dir: &Path) -> bool {
 
 /// The Vox folder for this run (made if it is missing).
 pub fn user_dir() -> PathBuf {
-    let base = std::env::current_exe()
-        .ok()
+    let exe = std::env::current_exe().ok();
+    let base = exe
+        .as_deref()
         .and_then(|e| e.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let env_home = std::env::var_os("VOX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-    // only probe the program's folder when it could be chosen
-    let base_writable = env_home.is_none() && writable(&base);
+    let steam_env = ["SteamAppId", "SteamGameId"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    let managed = exe.as_deref().map_or(steam_env, |e| is_managed_install(e, steam_env));
+    // only probe the program's folder when it could be chosen: a managed install's folder is
+    // never written to, not even by the probe
+    let base_writable = env_home.is_none() && !managed && writable(&base);
     let dir = choose_dir(
         env_home,
         &base,
         base_writable,
+        managed,
         std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from),
         std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from),
         std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from),
@@ -199,7 +225,7 @@ mod tests {
     #[test]
     fn vox_home_wins_on_every_system() {
         for os in ALL {
-            let got = choose_dir(Some(p("/custom")), &p("/prog"), true, Some(p("/appdata")), Some(p("/xdg")), Some(p("/home/a")), os);
+            let got = choose_dir(Some(p("/custom")), &p("/prog"), true, false, Some(p("/appdata")), Some(p("/xdg")), Some(p("/home/a")), os);
             assert_eq!(got, p("/custom"), "{os:?}");
         }
     }
@@ -207,43 +233,94 @@ mod tests {
     #[test]
     fn a_writable_program_folder_is_used_on_every_system() {
         for os in ALL {
-            let got = choose_dir(None, &p("/prog"), true, Some(p("/appdata")), Some(p("/xdg")), Some(p("/home/a")), os);
+            let got = choose_dir(None, &p("/prog"), true, false, Some(p("/appdata")), Some(p("/xdg")), Some(p("/home/a")), os);
             assert_eq!(got, p("/prog"), "{os:?}");
         }
     }
 
     #[test]
     fn windows_uses_appdata_when_the_program_folder_is_read_only() {
-        let got = choose_dir(None, &p("/prog"), false, Some(p("/users/a/AppData")), Some(p("/xdg")), Some(p("/home/a")), Os::Windows);
+        let got = choose_dir(None, &p("/prog"), false, false, Some(p("/users/a/AppData")), Some(p("/xdg")), Some(p("/home/a")), Os::Windows);
         assert_eq!(got, p("/users/a/AppData").join("Vox"));
     }
 
     #[test]
     fn mac_uses_application_support_when_the_program_folder_is_read_only() {
-        let got = choose_dir(None, &p("/prog"), false, Some(p("/appdata")), Some(p("/xdg")), Some(p("/users/a")), Os::Mac);
+        let got = choose_dir(None, &p("/prog"), false, false, Some(p("/appdata")), Some(p("/xdg")), Some(p("/users/a")), Os::Mac);
         assert_eq!(got, p("/users/a").join("Library").join("Application Support").join("Vox"));
     }
 
     #[test]
     fn other_systems_use_xdg_data_home_then_local_share() {
-        let got = choose_dir(None, &p("/prog"), false, Some(p("/appdata")), Some(p("/xdg")), Some(p("/home/a")), Os::Other);
+        let got = choose_dir(None, &p("/prog"), false, false, Some(p("/appdata")), Some(p("/xdg")), Some(p("/home/a")), Os::Other);
         assert_eq!(got, p("/xdg").join("vox"));
-        let got = choose_dir(None, &p("/prog"), false, None, None, Some(p("/home/a")), Os::Other);
+        let got = choose_dir(None, &p("/prog"), false, false, None, None, Some(p("/home/a")), Os::Other);
         assert_eq!(got, p("/home/a").join(".local").join("share").join("vox"));
     }
 
     #[test]
     fn a_read_only_program_folder_with_nowhere_else_falls_back_to_it() {
         for os in ALL {
-            let got = choose_dir(None, &p("/prog"), false, None, None, None, os);
+            let got = choose_dir(None, &p("/prog"), false, false, None, None, None, os);
             assert_eq!(got, p("/prog"), "{os:?}");
         }
     }
 
     #[test]
     fn appdata_is_not_used_off_windows() {
-        let got = choose_dir(None, &p("/prog"), false, Some(p("/appdata")), None, None, Os::Other);
+        let got = choose_dir(None, &p("/prog"), false, false, Some(p("/appdata")), None, None, Os::Other);
         assert_eq!(got, p("/prog"));
+    }
+
+    #[test]
+    fn a_managed_install_skips_a_writable_program_folder_for_the_player_folder() {
+        let got = choose_dir(None, &p("/steam/common/Vox"), true, true, Some(p("/appdata")), None, None, Os::Windows);
+        assert_eq!(got, p("/appdata").join("Vox"));
+        let got = choose_dir(None, &p("/Vox.app/Contents/MacOS"), true, true, None, None, Some(p("/users/a")), Os::Mac);
+        assert_eq!(got, p("/users/a").join("Library").join("Application Support").join("Vox"));
+        let got = choose_dir(None, &p("/steam/common/Vox"), true, true, None, Some(p("/xdg")), None, Os::Other);
+        assert_eq!(got, p("/xdg").join("vox"));
+    }
+
+    #[test]
+    fn a_managed_install_with_no_player_folder_falls_back_to_the_program_folder() {
+        for os in ALL {
+            let got = choose_dir(None, &p("/steam/common/Vox"), true, true, None, None, None, os);
+            assert_eq!(got, p("/steam/common/Vox"), "{os:?}");
+        }
+    }
+
+    #[test]
+    fn vox_home_still_wins_for_a_managed_install() {
+        let got = choose_dir(Some(p("/custom")), &p("/steam/common/Vox"), true, true, Some(p("/appdata")), None, None, Os::Windows);
+        assert_eq!(got, p("/custom"));
+    }
+
+    #[test]
+    fn a_mac_app_bundle_is_a_managed_install() {
+        assert!(is_managed_install(&p("/Applications/Vox.app/Contents/MacOS/vox-client"), false));
+        assert!(is_managed_install(&p("/home/a/Apps/Vox.app/Contents/MacOS/vox-client"), false));
+    }
+
+    #[test]
+    fn a_steamapps_folder_is_a_managed_install_with_either_separator() {
+        assert!(is_managed_install(&p("/home/a/.steam/steam/steamapps/common/Vox/vox-client"), false));
+        assert!(is_managed_install(&p(r"C:\Program Files (x86)\Steam\steamapps\common\Vox\vox-client.exe"), false));
+        assert!(is_managed_install(&p("C:/Program Files (x86)/Steam/steamapps/common/Vox/vox-client.exe"), false));
+    }
+
+    #[test]
+    fn a_plain_folder_is_not_a_managed_install() {
+        assert!(!is_managed_install(&p("/home/a/vox/vox-client"), false));
+        assert!(!is_managed_install(&p(r"D:\Games\Vox\vox-client.exe"), false));
+        // a folder named like a bundle, but not one: the Contents must follow the .app
+        assert!(!is_managed_install(&p("/home/a/Vox.app-notes/Contents/x"), false));
+        assert!(!is_managed_install(&p("/home/a/Contents/Vox.app/x"), false));
+    }
+
+    #[test]
+    fn steams_app_id_in_the_environment_makes_a_managed_install() {
+        assert!(is_managed_install(&p("/home/a/vox/vox-client"), true));
     }
 
     #[test]

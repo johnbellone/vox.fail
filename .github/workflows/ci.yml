@@ -4,7 +4,8 @@ name: CI
 #   rust   cargo test and check (native, and the browser client for wasm32), and clippy warnings
 #          on the lines a pull request adds (tools/ci/clippy_new.sh)
 #   site   the site's typecheck, tests and build, and the edge Worker's tests, typecheck and build
-#   docs   markdown links, okf validate, and the lint of the workflow files and shell scripts
+#   docs   markdown links, okf validate, the lint of the workflow files and shell scripts, and the
+#          Steam upload's dry run (tools/ci/steam_dry_run.sh: no upload)
 #   gate   passes only when rust, site and docs all passed; a repository owner requires this one
 # edge.yml, visual.yml and the release workflows keep their own triggers.
 
@@ -124,6 +125,8 @@ jobs:
         run: actionlint .github/workflows/*.yml
       - name: Syntax-check the shell scripts
         run: bash -n tools/ci/*.sh deploy/steam/*.sh
+      - name: Steam upload dry run (the build script and the stage; uploads nothing)
+        run: bash tools/ci/steam_dry_run.sh
 
   gate:
     # The one check to require in branch protection: it covers the three jobs above.
