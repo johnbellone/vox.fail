@@ -27,10 +27,6 @@ Basic lets you change your own plot. A plot is a square of 64 × 64 blocks you h
   allows), and nobody can put a block where a prop stands; if what holds a prop up is broken, the
   prop goes. A plot holds 64 props. If the catalogue is empty, the world accepts no props yet.
 
-The ghost of a portal or prop you are placing turns red where you can't place it, and the reason
-shows on screen: "that's not yours" outside your plot, "that's out of reach" beyond 8 m. Where you
-can place it, it stays neutral. You can place only within 8 m of you.
-
 ### Pairing portals
 
 A portal leads to a world, or to another of your portals. To make a pair, choose "my other
@@ -49,11 +45,6 @@ Select a portal or a prop and its handles appear on the ground and at the top of
 - Drag the disc at the sill (or at a prop's foot) to move it.
 - Drag the ring around it to turn it.
 - Drag the knob at the top corner of a portal to resize it.
-
-A drag stops at the edge of your reach: you can move a thing only within 8 m of you. A thing more
-than 8 m away can still be selected. If a drag starts on one (or you walk out of reach of it during
-a drag), a doorway's outline turns red and "that's out of reach" shows on screen; a prop shows only
-that notice. Letting go sends nothing.
 
 Right click drops a drag without changing anything.
 

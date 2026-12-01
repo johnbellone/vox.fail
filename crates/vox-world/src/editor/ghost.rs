@@ -41,7 +41,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use vox_core::body::{Occupancy, prop_footprint_cells, with_props};
 use vox_art::prop::Surface;
-use vox_core::edit::{Around, Ctx, PlotArea, Role, Support, prop_stands};
+use vox_core::edit::{Around, Ctx, Role, Support, prop_stands};
 use vox_core::entity::{Axis, Component, Dest, EntityId, EntityWhy, PROP_UNITS_PER_BLOCK, PROP_YAWS, Portal, Prop};
 use vox_core::world::{Bounds, Cell};
 use vox_format::Hash;
@@ -108,26 +108,6 @@ pub struct Known<'a> {
     pub bounds: Bounds,
     pub entities: &'a BTreeMap<EntityId, (u64, Component)>,
     pub solid: &'a dyn Fn(Cell) -> bool,
-    /// the player's role, its account and its plots (see `EditorState::rights`)
-    pub role: Role,
-    pub account: Option<u64>,
-    pub plots: &'a [PlotArea],
-}
-
-/// How many keyed portals (the player's doorways, as the server counts them) stand in the plot
-/// that holds `at`. The count is the server's `plot_portals_at`: every keyed portal in the plot,
-/// whoever made it. 0 where no plot holds `at`.
-fn plot_portal_count(known: &Known, at: [f32; 3]) -> usize {
-    let cell = at.map(|v| v.floor() as i32);
-    let Some(plot) = known.plots.iter().find(|p| p.holds(cell[0], cell[2])) else { return 0 };
-    known
-        .entities
-        .values()
-        .filter(|(_, c)| {
-            matches!(c, Component::Portal(Portal { key: Some(_), at, .. })
-                if plot.holds(at[0].floor() as i32, at[2].floor() as i32))
-        })
-        .count()
 }
 
 /// Would `vox_core::edit::check_put` allow this new portal? The rules are the server's, run on
@@ -135,24 +115,21 @@ fn plot_portal_count(known: &Known, at: [f32; 3]) -> usize {
 /// role is used: the plot rule that a Builder would also face is the server's to apply.
 pub fn check_portal(known: &Known, portal: &Component) -> Result<(), EntityWhy> {
     let spawns = known.entities.values().filter(|(_, c)| matches!(c, Component::Spawn(_))).count();
-    // the rights are the player's (see `Known`); with none sent, the placeholder account and
-    // Editor role stand, and a guest in a world with --editors-all is not refused on rights the
-    // client cannot see: the server decides.
+    // a placeholder account for everyone: the Editor rule for a new portal reads only that there
+    // is one. A guest gets it too, so the rule does not refuse on rights the client cannot see:
+    // a world started with --editors-all lets guests edit, and the server decides.
+    let account = Some(0);
     let no_prop = |_: &Prop| false;
     let no_prop_kind = |_: &[u8; 16]| false;
-    let plot_portals = match portal {
-        Component::Portal(p) => plot_portal_count(known, p.at),
-        _ => 0,
-    };
     let ctx = Ctx {
-        role: known.role,
-        account: known.account,
+        role: Role::Editor,
+        account,
         at: known.at,
         bounds: known.bounds,
-        plots: known.plots,
+        plots: &[],
         zone_entities: 0,
         moves_zone: false,
-        plot_portals,
+        plot_portals: 0,
         spawns,
         ground: known.solid,
         props_in_plot: 0,
@@ -338,16 +315,16 @@ pub fn check_prop(
     supported: &dyn Fn(&Prop) -> bool,
 ) -> Result<(), EntityWhy> {
     let spawns = known.entities.values().filter(|(_, c)| matches!(c, Component::Spawn(_))).count();
-    let account = known.account;
+    let account = Some(0);
     let stamped = Prop { owner: account, ..prop.clone() };
     // the client has the prop's blob, so the server's catalogue is the only other word on it
     let known_prop = |_: &[u8; 16]| true;
     let ctx = Ctx {
-        role: known.role,
+        role: Role::Editor,
         account,
         at: known.at,
         bounds: known.bounds,
-        plots: known.plots,
+        plots: &[],
         zone_entities: 0,
         moves_zone: false,
         plot_portals: 0,
@@ -449,15 +426,11 @@ fn prop_ghost(
         let blocked = with_props(&solid, props);
         let cells = |p: &Prop| prop_footprint_cells(p.at, p.yaw, &shape.footprint, shape.height);
         let footprint_free = |p: &Prop| cells(p).into_iter().all(|c| !blocked(c));
-        let (role, account, plots) = state.rights();
         let known = Known {
             at: Some(w.body.pos),
             bounds: w.view.confirmed.bounds,
             entities: &entities.map,
             solid: &solid,
-            role,
-            account,
-            plots,
         };
         // what holds a prop up here: what the client walks on (not water), water by its block's
         // flag, and for a table any prop, since the client does not know the server's tags (the
@@ -584,15 +557,11 @@ pub fn ghost(
         Axis::X => Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
     };
 
-    let (role, account, plots) = state.rights();
     let known = Known {
         at: Some(w.body.pos),
         bounds: w.view.confirmed.bounds,
         entities: &entities.map,
         solid: &solid,
-        role,
-        account,
-        plots,
     };
     let verdict = tint(check_portal(&known, &doorway(&g, &w.world)));
     // the solid test borrows the world, and the reason below is a notice on it
@@ -654,9 +623,6 @@ mod tests {
             bounds: Bounds::default(),
             entities: &empty,
             solid: &no_blocks,
-            role: Role::Editor,
-            account: Some(0),
-            plots: &[],
         };
         // a guest is not refused here: a world started with --editors-all lets guests edit, and
         // the client cannot tell that world from the others, so the server decides
@@ -677,9 +643,6 @@ mod tests {
             bounds: Bounds::default(),
             entities: &empty,
             solid: &no_blocks,
-            role: Role::Editor,
-            account: Some(0),
-            plots: &[],
         };
         let out = doorway(&ghost_for([outside, 0, 0], [0.0, 0.0, 1.0]), "yard");
         assert_eq!(check_portal(&known, &out), Err(EntityWhy::Outside));
@@ -704,84 +667,6 @@ mod tests {
         }
     }
 
-    /// The Known for a doorway ghost at a given feet and rights, with nothing else in the world.
-    fn rights_known<'a>(empty: &'a BTreeMap<EntityId, (u64, Component)>, no_blocks: &'a dyn Fn(Cell) -> bool, feet: [f32; 3], role: Role, account: Option<u64>, plots: &'a [PlotArea]) -> Known<'a> {
-        Known { at: Some(feet), bounds: Bounds::default(), entities: empty, solid: no_blocks, role, account, plots }
-    }
-
-    #[test]
-    fn editor_ghost_builder_outside_its_plot_is_refused_with_not_yours() {
-        let empty = BTreeMap::new();
-        let no_blocks = |_: Cell| false;
-        let plots = [PlotArea { x0: 2, z0: 2, x1: 10, z1: 10, builders: vec![7] }];
-        // the doorway's cell (0, 0) is in reach of the feet and outside the plot
-        let outside = doorway(&ghost_for([0, 0, 0], [0.0, 0.0, 1.0]), "yard");
-        let known = rights_known(&empty, &no_blocks, [0.5, 0.0, -2.0], Role::Builder, Some(7), &plots);
-        assert_eq!(check_portal(&known, &outside), Err(EntityWhy::NotYours));
-        assert_eq!(tint(check_portal(&known, &outside)), Tint::Red(EntityWhy::NotYours));
-        // the same spot is the editor's to make, whatever plot it is in
-        let editor = rights_known(&empty, &no_blocks, [0.5, 0.0, -2.0], Role::Editor, Some(7), &plots);
-        assert_eq!(check_portal(&editor, &outside), Ok(()));
-    }
-
-    #[test]
-    fn editor_ghost_builder_inside_its_own_plot_is_neutral() {
-        let empty = BTreeMap::new();
-        let no_blocks = |_: Cell| false;
-        let plots = [PlotArea { x0: 2, z0: 2, x1: 10, z1: 10, builders: vec![7] }];
-        let inside = doorway(&ghost_for([4, 0, 4], [0.0, 0.0, 1.0]), "yard");
-        let known = rights_known(&empty, &no_blocks, [4.5, 0.0, 2.0], Role::Builder, Some(7), &plots);
-        assert_eq!(check_portal(&known, &inside), Ok(()));
-        // someone else's plot is no use to this builder
-        let theirs = [PlotArea { x0: 2, z0: 2, x1: 10, z1: 10, builders: vec![8] }];
-        let known = rights_known(&empty, &no_blocks, [4.5, 0.0, 2.0], Role::Builder, Some(7), &theirs);
-        assert_eq!(check_portal(&known, &inside), Err(EntityWhy::NotYours));
-    }
-
-    #[test]
-    fn editor_ghost_counts_the_keyed_portals_in_the_plot() {
-        let no_blocks = |_: Cell| false;
-        let plots = [PlotArea { x0: 2, z0: 2, x1: 10, z1: 10, builders: vec![7] }];
-        // a keyed doorway already in the plot, and one outside it (not counted)
-        let mut here = doorway(&ghost_for([5, 0, 5], [0.0, 0.0, 1.0]), "yard");
-        if let Component::Portal(p) = &mut here {
-            p.key = Some(1);
-        }
-        let mut away = doorway(&ghost_for([20, 0, 20], [0.0, 0.0, 1.0]), "yard");
-        if let Component::Portal(p) = &mut away {
-            p.key = Some(2);
-        }
-        let mut entities = BTreeMap::new();
-        entities.insert(EntityId(1), (7, here));
-        entities.insert(EntityId(2), (7, away));
-        let known = rights_known(&entities, &no_blocks, [4.5, 0.0, 2.0], Role::Builder, Some(7), &plots);
-        assert_eq!(plot_portal_count(&known, [4.5, 1.0, 4.5]), 1);
-        assert_eq!(plot_portal_count(&known, [30.5, 1.0, 30.5]), 0);
-    }
-
-    #[test]
-    fn editor_ghost_builder_with_a_full_plot_is_refused_too_many() {
-        let no_blocks = |_: Cell| false;
-        let plots = [PlotArea { x0: 2, z0: 2, x1: 10, z1: 10, builders: vec![7] }];
-        // the plot holds as many keyed doorways as a builder may make
-        let mut entities = BTreeMap::new();
-        for i in 0..vox_core::edit::PORTALS_PER_PLOT {
-            let mut d = doorway(&ghost_for([4 + i as i32, 0, 4], [0.0, 0.0, 1.0]), "yard");
-            if let Component::Portal(p) = &mut d {
-                p.key = Some(i as i64 + 1);
-            }
-            entities.insert(EntityId(i as u32 + 1), (7, d));
-        }
-        let new = doorway(&ghost_for([5, 0, 5], [0.0, 0.0, 1.0]), "yard");
-        let full = rights_known(&entities, &no_blocks, [4.5, 0.0, 2.0], Role::Builder, Some(7), &plots);
-        assert_eq!(check_portal(&full, &new), Err(EntityWhy::TooMany));
-        assert_eq!(tint(check_portal(&full, &new)), Tint::Red(EntityWhy::TooMany));
-        // one doorway fewer, and the same spot is allowed
-        entities.remove(&EntityId(1));
-        let room = rights_known(&entities, &no_blocks, [4.5, 0.0, 2.0], Role::Builder, Some(7), &plots);
-        assert_eq!(check_portal(&room, &new), Ok(()));
-    }
-
     /// A prop at `at` (5 cm units) with no owner yet, as the ghost makes it.
     fn ghost_prop(at: [i32; 3]) -> Prop {
         Prop { prop: [7; 16], at, yaw: 0, variant: 0, state: 0, channel: None, text: None, owner: None }
@@ -800,9 +685,6 @@ mod tests {
             bounds: Bounds::default(),
             entities: &empty,
             solid: &no_blocks,
-            role: Role::Editor,
-            account: Some(0),
-            plots: &[],
         };
         assert_eq!(check_prop(&known, &ghost_prop([5, 0, -20]), &pivot, &free, &held), Ok(()));
         // out of reach: half as far again as the reach from the feet
@@ -819,9 +701,6 @@ mod tests {
             bounds: Bounds::default(),
             entities: &empty,
             solid: &no_blocks,
-            role: Role::Editor,
-            account: Some(0),
-            plots: &[],
         };
         let blocked = |_: &Prop| false;
         let pivot = |p: &Prop| prop_footprint_cells(p.at, p.yaw, &[[0, 0]], 1);
@@ -836,15 +715,7 @@ mod tests {
         let empty = BTreeMap::new();
         // grass at y = -1 only
         let ground = |c: Cell| c[1] == -1;
-        let known = Known {
-            at: Some([0.5, 0.0, -2.0]),
-            bounds: Bounds::default(),
-            entities: &empty,
-            solid: &ground,
-            role: Role::Editor,
-            account: Some(0),
-            plots: &[],
-        };
+        let known = Known { at: Some([0.5, 0.0, -2.0]), bounds: Bounds::default(), entities: &empty, solid: &ground };
         let pivot = |p: &Prop| prop_footprint_cells(p.at, p.yaw, &[[0, 0]], 1);
         let free = |_: &Prop| true;
         let none = |_: Cell| false;
@@ -859,60 +730,6 @@ mod tests {
         assert_eq!(tint(verdict), Tint::Red(EntityWhy::NoSupport));
         // no wall behind it
         assert_eq!(check_prop(&known, &ghost_prop([5, 0, -20]), &pivot, &free, &on_wall), Err(EntityWhy::NoSupport));
-    }
-
-    #[test]
-    fn editor_prop_ghost_builder_is_judged_by_its_plot_and_stamped_with_its_account() {
-        let empty = BTreeMap::new();
-        let no_blocks = |_: Cell| false;
-        let plots = [PlotArea { x0: 2, z0: 2, x1: 10, z1: 10, builders: vec![7] }];
-        let free = |_: &Prop| true;
-        let held = |_: &Prop| true;
-        let pivot = |p: &Prop| prop_footprint_cells(p.at, p.yaw, &[[0, 0]], 1);
-        // the cell (0, 0) is in reach of the feet and outside the plot
-        let known = rights_known(&empty, &no_blocks, [0.5, 0.0, 0.5], Role::Builder, Some(7), &plots);
-        assert_eq!(check_prop(&known, &ghost_prop([2, 0, 2]), &pivot, &free, &held), Err(EntityWhy::NotYours));
-        // the cell (4, 0) is inside it, in reach from the feet
-        let known = rights_known(&empty, &no_blocks, [4.5, 0.0, 2.0], Role::Builder, Some(7), &plots);
-        assert_eq!(check_prop(&known, &ghost_prop([22, 0, 22]), &pivot, &free, &held), Ok(()));
-        // the ghost has no owner yet, and check_prop stamps the player's account on it: a prop
-        // arriving with someone else's owner is judged as the player's own
-        let mut theirs = ghost_prop([22, 0, 22]);
-        theirs.owner = Some(99);
-        assert_eq!(check_prop(&known, &theirs, &pivot, &free, &held), Ok(()));
-    }
-
-    #[test]
-    fn editor_ghost_reach_agrees_with_the_servers_reach_cell_by_cell() {
-        // gizmo::in_reach is the drag's reach; the server's is inside check_put (vox_core keeps
-        // its own copy). For every cell around the feet, a doorway there must be refused as too
-        // far exactly when in_reach says the cell is out of reach.
-        let empty = BTreeMap::new();
-        let no_blocks = |_: Cell| false;
-        let feet = [0.5, 0.0, 0.5];
-        let known = rights_known(&empty, &no_blocks, feet, Role::Editor, Some(0), &[]);
-        let (mut inside, mut outside) = (0, 0);
-        for x in -34..=34 {
-            for y in [-2, 0, 2, 4, 6] {
-                for z in -34..=34 {
-                    let cell = [x, y, z];
-                    let mut portal = doorway(&ghost_for([0, 0, 0], [0.0, 0.0, 1.0]), "yard");
-                    if let Component::Portal(p) = &mut portal {
-                        p.at = cell.map(|v| v as f32 + 0.5);
-                    }
-                    let want = if super::super::gizmo::in_reach(feet, cell.map(|v| v as f32 + 0.5)) {
-                        inside += 1;
-                        Ok(())
-                    } else {
-                        outside += 1;
-                        Err(EntityWhy::TooFar)
-                    };
-                    assert_eq!(check_portal(&known, &portal), want, "cell {cell:?}");
-                }
-            }
-        }
-        // the sample crosses the boundary: cells on both sides of it were judged
-        assert!(inside > 0 && outside > 0, "inside {inside}, outside {outside}");
     }
 
     #[test]

@@ -265,27 +265,9 @@ and a `bun test` parses each against the TypeScript types, so the two can't drif
 
 Commands: `tool` (select, blocks, portal, prop, node), `block` (palette choice), `prop`
 (catalogue choice), `select` (an entity), `set` (a field on the selected entity, the whole
-component), `remove`, `fly_to`, `undo`, `redo`, `build` (a node), `rules` (see below). Events:
-`ready` (world, palette), `entities` (the list, then changes), `selected`,
+component), `remove`, `fly_to`, `undo`, `redo`, `build` (a node). Events: `ready`
+(world, palette, catalogue, your rights), `entities` (the list, then changes), `selected`,
 `refused` (with the reason in words), `here` (who is in the world).
-
-Rights cross the bridge as the `rules` command, not in `ready`. After `ready`, the page asks the
-directory for the player's own rights in the world (`GET /api/plots/mine?world=`, the signed-in
-account only): role `editor` for the owner and the world's editors, `builder` for everyone else,
-and the plot rectangles the account builds in (its own, and any shared with a group it is in).
-The page sends them as `rules` (at most 64 plots; an unknown role counts as a builder). The
-client's ghosts and gizmo judge with them, so a builder's doorway or prop is red outside its plot
-with the server's reason, before the click. Until `rules` arrives the client judges as an editor
-with no plots, as it did before. The server still decides every edit.
-
-Reach: the client holds a drag to the server's reach (`vox_core::edit::REACH`, 8 m, measured from
-the eyes to the block's centre, for both the old and the new place). A drag past that stops at the
-edge of reach. A drag whose thing is more than 8 m away (at its start, or once the player walks out
-of reach of it) is not sent: a doorway's outline is drawn red and "that's out of reach" is shown as
-a notice; a prop has no outline and shows only the notice. Picking reaches 100 m, so far things can
-still be selected. Not yet: a drag is not judged by the plot rule (a doorway dragged
-out of its plot is refused on release), a prop's plot count is 0 on the client (the server counts
-it), and whether the Editor role should reach further is open.
 
 Nothing secret crosses the bridge: the token is already in the page that started the client,
 and the site's content policy (`bins/vox-directory/src/routes.rs`) allows only its own scripts

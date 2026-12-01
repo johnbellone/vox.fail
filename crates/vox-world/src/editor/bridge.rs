@@ -19,9 +19,6 @@ use vox_core::entity::{Axis, Component};
 
 /// Largest command the bridge accepts, in bytes of JSON.
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
-/// Most plot rectangles a `Rules` command may carry (a player holds at most a handful; the
-/// directory's plot cap is 6 per world, and shared plots add to it).
-pub const MAX_RULE_PLOTS: usize = 64;
 
 /// A tool the editor can hold.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,11 +83,6 @@ pub enum Command {
     Redo {},
     /// build a node; of a painted biome, regrow the natural ground under it (`terrain::regrow`)
     Build { node: u32 },
-    /// the player's rights in this world, as the directory gave them: its account, its role
-    /// (`editor` for the owner and editors, anything else a builder) and the plots it may build in
-    /// as x0, z0, x1, z1 (lo inclusive, hi exclusive, in blocks). The editor's preview judges with
-    /// them; the server still decides every edit.
-    Rules { account: u64, role: String, plots: Vec<[i32; 4]> },
 }
 
 /// One entity's change: its new component, or None when it was removed.
@@ -169,9 +161,6 @@ pub fn parse_command(text: &str) -> Result<Command, String> {
     match &command {
         Command::Create { component, .. } | Command::Set { component, .. } => {
             component.validate().map_err(|why| why.to_string())?;
-        }
-        Command::Rules { plots, .. } if plots.len() > MAX_RULE_PLOTS => {
-            return Err(format!("rules name more than {MAX_RULE_PLOTS} plots"));
         }
         _ => {}
     }
@@ -267,7 +256,6 @@ mod tests {
             Command::Undo {},
             Command::Redo {},
             Command::Build { node: 4 },
-            Command::Rules { account: 7, role: "builder".into(), plots: vec![[49, 49, 113, 113]] },
         ]
     }
 
@@ -401,25 +389,6 @@ mod tests {
         assert!(Tool::Prop.consumes_click());
         assert!(!Tool::Blocks.consumes_click());
         assert!(!Tool::Node.consumes_click());
-    }
-
-    #[test]
-    fn rules_with_too_many_plots_are_refused() {
-        let plots = vec![[0, 0, 1, 1]; MAX_RULE_PLOTS + 1];
-        let text = serde_json::to_string(&Command::Rules { account: 7, role: "editor".into(), plots }).expect("serialises");
-        assert!(parse_command(&text).unwrap_err().contains("more than"));
-        let plots = vec![[0, 0, 1, 1]; MAX_RULE_PLOTS];
-        let text = serde_json::to_string(&Command::Rules { account: 7, role: "editor".into(), plots: plots.clone() }).expect("serialises");
-        assert_eq!(parse_command(&text), Ok(Command::Rules { account: 7, role: "editor".into(), plots }));
-    }
-
-    #[test]
-    fn rules_read_the_page_text_and_refuse_bad_fields() {
-        let text = r#"{"type":"rules","account":7,"role":"builder","plots":[[1,2,3,4]]}"#;
-        assert_eq!(parse_command(text), Ok(Command::Rules { account: 7, role: "builder".into(), plots: vec![[1, 2, 3, 4]] }));
-        assert!(parse_command(r#"{"type":"rules","account":-1,"role":"builder","plots":[]}"#).is_err());
-        assert!(parse_command(r#"{"type":"rules","account":7,"role":"builder","plots":[[1,2,3]]}"#).is_err());
-        assert!(parse_command(r#"{"type":"rules","account":7,"role":"builder","plots":[],"extra":1}"#).is_err());
     }
 
     #[test]

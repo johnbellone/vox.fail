@@ -256,7 +256,6 @@ impl Directory {
             .route("/api/feats/raid", post(game::start_raid))
             .route("/api/plots/share", post(game::share_plot))
             .route("/api/plots/release", post(game::release_plot))
-            .route("/api/plots/mine", get(game::mine_plots))
             .route("/api/structures", post(structures::make).get(structures::mine))
             .route("/api/structures/{id}", get(structures::show))
             .route("/api/structures/version", post(structures::version))
