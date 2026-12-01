@@ -55,6 +55,13 @@ the raw numbers are in `browser-measurements-2026-12-01/measure.json`.
 - **A real network.** Join time over the internet and through the Cloudflare Worker and container.
 - **Other browsers.** Only Chrome was run (Safari and Firefox have WebGPU too).
 - **Memory in use** (not allocated): the page reports the size of the wasm memory, not its use.
-- **The editor end-to-end test** (`tools/test/editor_e2e.py`, bead `vox-tol.6.2`) was **not run**. It
-  needs the directory with a signed-in editor on the yard and playwright with a browser that has WebGPU;
-  the measurement session ran out of time before reaching it. Steps are in the script's docstring.
+- **The editor end-to-end test** (`tools/test/editor_e2e.py`, bead `vox-tol.6.2`) was **run and fails at
+  step 0**, before it reaches the editor: `Page.click: Timeout 30000ms exceeded, waiting for locator
+  "#tab-up"` (screenshot: `browser-measurements-2026-12-01/editor-e2e-failed.png`). The script drives the
+  site's old hand-written pages (`#tab-up`, `#name`, `#password`, `#go`, `#enter`, `button[data-model]`),
+  which the React site (Mantine) no longer has, so it needs its selectors rewritten before it can test
+  the editor at all. The setup itself works: a directory on :7700 with `--world`, the yard started with
+  the directory's key, real WebGPU in Chrome (`VOX_E2E_CHROME=/usr/bin/google-chrome-stable`; the script now
+  uses real WebGPU by default and keeps the software renderer behind `VOX_E2E_SWIFTSHADER=1`). Next step
+  for the owner or a later pass: port `sign_up`, `open_editor` and the form selectors to the React pages
+  (labels and roles instead of ids). Filed as a bead.
