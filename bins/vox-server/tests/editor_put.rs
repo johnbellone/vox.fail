@@ -495,7 +495,8 @@ async fn editor_put_rights_are_asked_once_and_refused_without_an_answer() {
         send(&mut n.ws, &ToServer::Put { id, entity: None, expect: None, component: portal("q", [2.5, 0.0, 2.5], url_to(":7781")) }).await;
         assert_eq!(next_refusal(&mut n.ws).await, (id, EntityWhy::Unavailable));
     }
-    assert_eq!(asks.load(Ordering::SeqCst), 3);
+    // each join asks too while the role is not known: Nia's join, then her two tries (Ann's one ask came before)
+    assert_eq!(asks.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test(flavor = "multi_thread")]

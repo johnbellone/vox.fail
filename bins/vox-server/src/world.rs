@@ -412,7 +412,7 @@ impl WorldState {
                     }));
                 }
                 Event::Rules(plots, portals, parties, started) => {
-                    self.plots = plots;
+                    self.set_plots(plots);
                     // a list fetched before this world last changed a keyed portal predates that
                     // change, and would undo it: it is not applied, and the fetch the change woke
                     // brings the portals up to date
@@ -820,7 +820,14 @@ impl WorldState {
             Some(a) => self.take_away(a),
             None => VecDeque::new(),
         };
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, kept, doors: HashMap::new(), interest, far });
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, kept, doors: HashMap::new(), interest, far, last_rights: None });
+        // their rights, after the world (so after `Welcome`). A signed-in account whose role is not
+        // known is asked of the directory now, so the answer (`editor_answer`) comes soon.
+        let ask = account.filter(|&a| self.role_of(a).is_none());
+        if let (Some(a), Some(asks)) = (ask, &self.editors) {
+            let _ = asks.try_send(Asking { conn, account: a });
+        }
+        self.send_rights(conn, false);
     }
 
     /// Send `conn` on to `url`, arriving at `arrive` moving as `motion` (both in the arriving
@@ -1715,6 +1722,52 @@ impl WorldState {
             .map(|(_, editor)| if *editor { Role::Editor } else { Role::Builder })
     }
 
+    /// The plots changed (the directory's rules). Each player is sent their rights again, but
+    /// only those whose rights changed.
+    fn set_plots(&mut self, plots: Vec<Plot>) {
+        self.plots = plots;
+        let conns: Vec<u64> = self.players.keys().copied().collect();
+        for conn in conns {
+            self.send_rights(conn, true);
+        }
+    }
+
+    /// What `conn` may do with plots, as the client judges its previews (`ToClient::Rights`):
+    /// whether they may edit any box, and each plot, with whether they build there. No account
+    /// number goes out. Judged as the edits are (`apply_entity_edit`): a guest is its local
+    /// account on an `--editors-all` world.
+    fn rights_for(&self, account: Option<u64>, conn: u64) -> ToClient {
+        let editor = self.cfg.editors_all || account.is_some_and(|a| self.role_of(a) == Some(Role::Editor));
+        let judged = account.or_else(|| self.cfg.editors_all.then(|| guest_account(conn)));
+        let plots = self
+            .plots
+            .iter()
+            // a plot the client would refuse the whole list for (`wire::sane_rights`) is left out;
+            // `holds` never matches it either
+            .filter(|pl| pl.x0 <= pl.x1 && pl.z0 <= pl.z1)
+            .take(wire::MAX_RIGHTS_PLOTS)
+            .map(|pl| wire::PlotRect { x0: pl.x0, z0: pl.z0, x1: pl.x1, z1: pl.z1, mine: judged.is_some_and(|a| pl.builders.contains(&a)) })
+            .collect();
+        ToClient::Rights { editor, plots }
+    }
+
+    /// Sends `conn` its rights as they are now. With `only_changed`, only when they differ from
+    /// what was last sent to them.
+    fn send_rights(&mut self, conn: u64, only_changed: bool) {
+        let Some(p) = self.players.get(&conn) else { return };
+        let (account, tx) = (p.account, p.tx.clone());
+        let rights = self.rights_for(account, conn);
+        if only_changed && p.last_rights.as_ref() == Some(&rights) {
+            return;
+        }
+        if !Self::send_to(&tx, &rights) {
+            return self.leave(conn);
+        }
+        if let Some(p) = self.players.get_mut(&conn) {
+            p.last_rights = Some(rights);
+        }
+    }
+
     /// The directory answered whether `account` may make advanced edits (`None`: it did not
     /// answer, which refuses the held edit). A held edit is then judged, as it would have been.
     fn editor_answer(&mut self, conn: u64, account: u64, editor: Option<bool>) {
@@ -1722,6 +1775,8 @@ impl WorldState {
             self.editor_cache.retain(|_, (at, _)| at.elapsed() < EDITOR_CACHE);
             self.editor_cache.insert(account, (Instant::now(), e));
         }
+        // the answer may change their rights, whether or not an edit waits on it
+        self.send_rights(conn, false);
         let Some(p) = self.players.get_mut(&conn) else { return };
         let Some(pending) = p.pending.take() else { return };
         let tx = p.tx.clone();
@@ -3509,6 +3564,76 @@ mod build_queue_tests {
         let got = drain(&mut rx);
         assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 40, changed: 8, .. })));
         assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 70, changed: 7, left: 1, .. })));
+    }
+
+    /// The `Rights` messages in a player's channel, as (editor, plots), in order.
+    fn rights_sent(rx: &mut mpsc::Receiver<Message>) -> Vec<(bool, Vec<wire::PlotRect>)> {
+        drain(rx)
+            .into_iter()
+            .filter_map(|m| match m {
+                ToClient::Rights { editor, plots } => Some((editor, plots)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rights_make_a_guest_an_editor_on_an_editors_all_world() {
+        let mut s = open("rights-editors-all");
+        s.cfg.editors_all = true;
+        let (tx, mut rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Guest".into(), vec![], None, Some([0.5, 3.0, 0.5]), None);
+        assert_eq!(rights_sent(&mut rx), vec![(true, vec![])]);
+    }
+
+    #[test]
+    fn rights_mark_the_plots_a_player_builds_in() {
+        let mut s = open("rights-mine");
+        s.plots = vec![
+            Plot { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![7] },
+            Plot { x0: 20, z0: 0, x1: 30, z1: 10, builders: vec![8] },
+        ];
+        // no directory here: a signed-in account is a builder, so not an editor
+        let mut rx = join(&mut s, 1, 7);
+        assert_eq!(
+            rights_sent(&mut rx),
+            vec![(
+                false,
+                vec![
+                    wire::PlotRect { x0: 0, z0: 0, x1: 10, z1: 10, mine: true },
+                    wire::PlotRect { x0: 20, z0: 0, x1: 30, z1: 10, mine: false },
+                ],
+            )]
+        );
+    }
+
+    #[test]
+    fn rights_are_sent_again_only_when_a_plot_change_alters_them() {
+        let mut s = open("rights-rules");
+        let plots = vec![Plot { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![7] }];
+        s.set_plots(plots.clone());
+        let mut rx = join(&mut s, 1, 7);
+        assert_eq!(rights_sent(&mut rx).len(), 1);
+        s.set_plots(plots);
+        assert!(rights_sent(&mut rx).is_empty(), "the same plots change nothing");
+        s.set_plots(vec![Plot { x0: 0, z0: 0, x1: 12, z1: 10, builders: vec![7] }]);
+        let sent = rights_sent(&mut rx);
+        assert_eq!(sent.len(), 1, "different plots send new rights");
+        assert_eq!(sent[0].1[0].x1, 12);
+    }
+
+    #[test]
+    fn rights_follow_the_directory_answer() {
+        let mut s = open("rights-answer");
+        let (asks_tx, mut asks) = mpsc::channel(16);
+        s.editors = Some(asks_tx);
+        let mut rx = join(&mut s, 1, 7);
+        // the role is not known yet, so the join asked the directory
+        let ask = asks.try_recv().unwrap();
+        assert_eq!((ask.conn, ask.account), (1, 7));
+        assert_eq!(rights_sent(&mut rx), vec![(false, vec![])]);
+        s.editor_answer(1, 7, Some(true));
+        assert_eq!(rights_sent(&mut rx), vec![(true, vec![])]);
     }
 }
 

@@ -87,6 +87,8 @@ async fn join_with(url: &str, name: &str, token: Option<String>) -> Joined {
             ToClient::Chunk { key, version, data } => world.put_chunk(key, Chunk::decode(&data, version).unwrap()),
             // the entities come before Ready
             ToClient::Entities(_) => {}
+            // a player's own rights come after the world (protocol 14)
+            ToClient::Rights { .. } => {}
             ToClient::Ready => break,
             m => panic!("{m:?}"),
         }
@@ -96,7 +98,7 @@ async fn join_with(url: &str, name: &str, token: Option<String>) -> Joined {
     while let Ok(Some(Ok(Message::Binary(b)))) = tokio::time::timeout(Duration::from_millis(150), ws.next()).await {
         match wire::decode(&b).unwrap() {
             ToClient::Joined { name, .. } => others.push(name),
-            ToClient::Pose { .. } | ToClient::Weather(_) | ToClient::Entities(_) => {}
+            ToClient::Pose { .. } | ToClient::Weather(_) | ToClient::Entities(_) | ToClient::Rights { .. } => {}
             m => panic!("{m:?}"),
         }
     }
@@ -201,6 +203,7 @@ async fn edits_reach_everyone_in_order() {
         while seen[i].len() < 3 {
             match recv_event(ws).await {
                 ToClient::Edits(e) => seen[i].extend(e),
+                ToClient::Rights { .. } => {}
                 m => panic!("{m:?}"),
             }
         }
@@ -255,6 +258,7 @@ async fn too_many_edits_too_fast() {
         match recv_event(&mut a.ws).await {
             ToClient::Edits(e) => made += e.len(),
             ToClient::Refused { why: Why::TooFast, .. } => slowed += 1,
+            ToClient::Rights { .. } => {}
             m => panic!("{m:?}"),
         }
     }

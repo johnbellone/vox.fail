@@ -620,6 +620,9 @@ struct Player {
     interest: Option<interest::Interest>,
     /// the far tiles they are sent, with the same view as `interest` (none without a view)
     far: Option<far::FarInterest>,
+    /// the rights last sent to them (`ToClient::Rights`): a plot change sends them again only
+    /// when they differ
+    last_rights: Option<ToClient>,
 }
 
 /// A player held at a waking doorway's sill until the world it leads to is up (ADR 0004
