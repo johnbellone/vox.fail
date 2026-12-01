@@ -321,8 +321,10 @@ The site's **Open in the desktop app** button opens `vox://login/<code>`, where 
 launch code (a sign-in token, a day long). The client takes the code from a `vox://login/` or
 `vox://login?token=` link anywhere on its command line (`parse_launch_url` in
 `bins/vox-client/src/launch.rs`). A code given as `--token` or `VOX_TOKEN` is saved in
-`launch-code.txt` in the player's folder. A code from a link is used for that start only and is not
-saved, because any web page can open a link. An expired code is skipped, and the next source is
+`launch-code.txt` in the player's folder, except a `VOX_TOKEN` with `VOX_TOKEN_NOSAVE=1`: that code
+is used for that start only and not saved, as a link's is. The desktop launcher is designed to pass
+its codes this way (`docs/design/launcher.md`). A code from a link is used for that start only and
+is not saved, because any web page can open a link. An expired code is skipped, and the next source is
 tried. A later start with none of those uses the saved code, until its expiry. The code is never
 written to `vox.log`; the log names the player a link's code signs in as
 (`signing in as <name> from a link`).

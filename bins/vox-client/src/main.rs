@@ -19,7 +19,9 @@
 //! Without a token on the command line, the client uses a `vox://login/<code>` link if one is
 //! given (the site's "Open in the desktop app" button), else the code saved by an earlier start
 //! (`launch.rs`). A code given by `--token` or `VOX_TOKEN` is saved for the next start; a link's
-//! code is used for that start only. An expired code is ignored and the next source is tried.
+//! code is used for that start only. With `VOX_TOKEN_NOSAVE=1`, a `VOX_TOKEN` code is used for that
+//! start only and not saved (the desktop launcher passes its codes this way). An expired code is
+//! ignored and the next source is tried.
 
 // a release build on Windows opens no console window beside the game (as block_avatar)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -49,7 +51,10 @@ fn main() {
     let root = find_root();
     vox_world::files::set_base(root.clone());
     #[cfg(not(target_arch = "wasm32"))]
-    let token = launch_token(&args, arg("--token"), std::env::var("VOX_TOKEN").ok(), &arg("--directory").unwrap_or_else(|| DEFAULT_DIRECTORY.into()));
+    let token = {
+        let nosave = launch::nosave(std::env::var("VOX_TOKEN_NOSAVE").ok().as_deref());
+        launch_token(&args, arg("--token"), std::env::var("VOX_TOKEN").ok(), nosave, &arg("--directory").unwrap_or_else(|| DEFAULT_DIRECTORY.into()))
+    };
     #[cfg(target_arch = "wasm32")]
     let token = arg("--token").or_else(|| std::env::var("VOX_TOKEN").ok()).filter(|t| !t.trim().is_empty());
     let start = vox_client::Start {
@@ -74,10 +79,11 @@ fn main() {
 /// The launch code for this start, in order: `--token`, `VOX_TOKEN`, a `vox://login` link anywhere
 /// on the command line, the Steam sign-in (when asked, or Steam started the game), and the code an
 /// earlier start saved. A code from `--token` or `VOX_TOKEN` is saved for the next start; a link's
-/// is not, because any web page can open a link. Each code is checked for its expiry first (in
-/// `launch::first_good`), so an expired one is skipped and the next source is tried.
+/// is not, because any web page can open a link. With `nosave` (`VOX_TOKEN_NOSAVE=1`), a code from
+/// `VOX_TOKEN` is not saved either: the launcher keeps its own copy. Each code is checked for its
+/// expiry first (in `launch::first_good`), so an expired one is skipped and the next source is tried.
 #[cfg(not(target_arch = "wasm32"))]
-fn launch_token(args: &[String], flag: Option<String>, env: Option<String>, directory: &str) -> Option<String> {
+fn launch_token(args: &[String], flag: Option<String>, env: Option<String>, nosave: bool, directory: &str) -> Option<String> {
     let dir = vox_world::files::user_dir();
     let now = launch::now_unix();
     let mut handed = Vec::new();
@@ -97,6 +103,8 @@ fn launch_token(args: &[String], flag: Option<String>, env: Option<String>, dire
     if let Some((h, name)) = good {
         if h.link {
             vox_world::note!("[launch] signing in as {name} from a link");
+        } else if h.source == "VOX_TOKEN" && nosave {
+            vox_world::note!("[launch] signing in as {name} for this start only");
         } else {
             launch::remember(&dir, &h.code);
         }
