@@ -110,7 +110,13 @@ impl Directory {
              CREATE TABLE IF NOT EXISTS held_names (
                  name TEXT PRIMARY KEY COLLATE NOCASE, account INTEGER NOT NULL, until INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS steam_tickets (hash TEXT PRIMARY KEY, at INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS steam_tickets_at ON steam_tickets (at);",
+             CREATE INDEX IF NOT EXISTS steam_tickets_at ON steam_tickets (at);
+             CREATE TABLE IF NOT EXISTS launcher_codes (
+                 hash TEXT PRIMARY KEY, account INTEGER NOT NULL, challenge TEXT NOT NULL, device TEXT NOT NULL,
+                 expires INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS launcher_devices (
+                 id INTEGER PRIMARY KEY, hash TEXT NOT NULL UNIQUE, account INTEGER NOT NULL, name TEXT NOT NULL,
+                 created INTEGER NOT NULL, used INTEGER NOT NULL);",
         )
         .map_err(|e| e.to_string())?;
         // databases made before pairing lack `dest_key`: add it once
@@ -243,6 +249,12 @@ impl Directory {
             .route("/api/catalogue", get(catalogue))
             .route("/api/character", put(set_character))
             .route("/api/token", post(token))
+            .route("/api/launcher/code", post(launcher::issue_code))
+            .route("/api/launcher/session", post(launcher::exchange))
+            .route("/api/launcher/token", post(launcher::credential_token))
+            .route("/api/launcher/devices", get(launcher::devices))
+            .route("/api/launcher/revoke", post(launcher::revoke))
+            .route("/api/launcher/signout", post(launcher::sign_out))
             .route("/api/steam/ticket", post(tickets::steam_ticket))
             .route("/api/worlds", get(worlds))
             .route("/api/version", get(version))

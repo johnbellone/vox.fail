@@ -13,6 +13,9 @@
 //!   directory's Ed25519 key ([`vox_core::auth`]). World servers started with the
 //!   directory's public key (`vox-server --directory-key`) let you in with it, with no call
 //!   back here.
+//! - The desktop launcher's sign-in (`launcher`): a browser signs it in once, and it keeps a
+//!   device credential it trades for a launch token before each start. Devices are listed and
+//!   revoked under `/api/launcher/devices` and `/api/launcher/revoke`.
 //! - Signing in from the game ([`tickets`]): `POST /api/steam/ticket` checks a Steam ticket with
 //!   Steam's Web API and answers a token like `POST /api/token`.
 //! - The web pages (`web/`): sign in or up, make your character, play in the browser (the
@@ -61,6 +64,7 @@ use vox_core::auth::{self, Character, Claims, SigningKey};
 pub mod game;
 mod editors;
 pub mod people;
+mod launcher;
 mod rescale;
 pub mod reports;
 mod structures;
