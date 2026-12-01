@@ -1,4 +1,5 @@
 ## 2026-12-01
+* **Creation** [2026-12-01T21:12:16Z]: Documented concept `decisions/desktop-launcher.md` (Desktop launcher: Tauri, own workspace, R2 updates under an Ed25519 release key, owns vox://). — Owner's answers on the launcher plan, 2026-12-01
 * **Update** [2026-12-01T14:06:32Z]: Updated concept `status/roadmap.md`. — Release 0.3.0: editor camera, slice, box fills, protocol 14.
 * **Update** [2026-12-01T12:57:10Z]: Updated concept `decisions/editor-camera-and-fills.md`. — As built: rights, reach by view, queue rules, WebGPU uniform limit, e2e.
 * **Update** [2026-12-01T01:54:40Z]: Updated concept `decisions/editor-camera-and-fills.md`. — Related concepts linked.
