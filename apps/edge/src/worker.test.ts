@@ -11,6 +11,8 @@ import worker, { encodings, type Env, type WorldsCache } from "./worker";
 const realFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = realFetch;
+  container.running = false;
+  container.probes = 0;
 });
 
 /** The servers answer every request with `status` (or can't be reached at all, with "throw"). */
@@ -27,6 +29,8 @@ function servers(status: number | "throw") {
 /** The servers' Durable Object, which hands requests to the stand-in servers (fetch above). */
 const named: string[] = [];
 const forwarded: Request[] = [];
+/** Whether the container runs, as the Durable Object's isRunning says ("throw": that call fails). */
+const container: { running: boolean | "throw"; probes: number } = { running: false, probes: 0 };
 const SERVERS: Env["SERVERS"] = {
   idFromName(name) {
     named.push(name);
@@ -37,6 +41,11 @@ const SERVERS: Env["SERVERS"] = {
       fetch(req: Request) {
         forwarded.push(req);
         return globalThis.fetch(req);
+      },
+      async isRunning() {
+        container.probes++;
+        if (container.running === "throw") throw new Error("the object is down");
+        return container.running;
       },
     };
   },
@@ -248,7 +257,7 @@ class FakeCache implements WorldsCache {
 }
 
 describe("GET /api/worlds", () => {
-  const LIST = '{"worlds":[{"id":"void","name":"The Void","url":"/w/void/ws"}],"downloads":[]}';
+  const LIST = '{"worlds":[{"id":"void","name":"The Void","url":"/w/void/ws"}],"downloads":[],"sign_in_with":["steam","discord"]}';
   const realNow = Date.now;
   let now = 0;
   beforeEach(() => {
@@ -289,6 +298,7 @@ describe("GET /api/worlds", () => {
     expect(again.headers.get("x-content-type-options")).toBe("nosniff");
     expect(seen).toEqual(["/api/worlds"]);
     // a minute on, the servers are asked again
+    container.running = true;
     now += 31_000;
     await worker.fetch(get("/api/worlds"), e);
     expect(seen).toEqual(["/api/worlds", "/api/worlds"]);
@@ -310,6 +320,7 @@ describe("GET /api/worlds", () => {
       const cache = new FakeCache();
       const e: Env = { ...env, CACHE: cache };
       await worker.fetch(get("/api/worlds"), e);
+      container.running = true;
       now += 5 * 60_000;
       state.answer = down;
       const r = await worker.fetch(get("/api/worlds"), e);
@@ -350,5 +361,111 @@ describe("GET /api/worlds", () => {
     }
     expect(cache.puts).toBe(0);
     expect(seen.length).toBe(6);
+  });
+
+  test("with a stored copy, an anonymous /api/me answers from it and never reaches the servers", async () => {
+    const { seen } = directory();
+    const e: Env = { ...env, CACHE: new FakeCache() };
+    await worker.fetch(get("/api/worlds"), e); // the one visit that stores the copy
+    seen.length = 0;
+    const r = await worker.fetch(get("/api/me", { accept: "application/json" }), e);
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ name: null, sign_in_with: ["steam", "discord"] });
+    expect(r.headers.get("cache-control")).toBe("no-store");
+    expect(r.headers.get("x-frame-options")).toBe("DENY");
+    expect(seen).toEqual([]);
+    expect(container.probes).toBe(0);
+  });
+
+  test("any vox_session cookie, even a stale or empty one, sends /api/me to the directory", async () => {
+    const { seen } = directory();
+    const e: Env = { ...env, CACHE: new FakeCache() };
+    await worker.fetch(get("/api/worlds"), e);
+    seen.length = 0;
+    for (const cookie of ["vox_session=abc", "theme=dark; vox_session=abc", "theme=dark;vox_session=", "vox_session=abc, theme=dark"]) {
+      const r = await worker.fetch(get("/api/me", { cookie }), e);
+      expect(await r.text()).toBe("server 200");
+    }
+    expect(seen).toEqual(["/api/me", "/api/me", "/api/me", "/api/me"]);
+  });
+
+  test("other cookies, even ones whose name starts with vox_session, don't count as the session", async () => {
+    const { seen } = directory();
+    const e: Env = { ...env, CACHE: new FakeCache() };
+    await worker.fetch(get("/api/worlds"), e);
+    seen.length = 0;
+    const r = await worker.fetch(get("/api/me", { cookie: "vox_sessions=1; theme=dark" }), e);
+    expect(await r.json()).toEqual({ name: null, sign_in_with: ["steam", "discord"] });
+    expect(seen).toEqual([]);
+  });
+
+  test("without a stored copy, or one from before sign_in_with was added, an anonymous /api/me goes to the directory", async () => {
+    const { seen } = directory();
+    const cache = new FakeCache();
+    const e: Env = { ...env, CACHE: cache };
+    await worker.fetch(get("/api/me"), e);
+    expect(seen).toEqual(["/api/me"]);
+    cache.kept.set("https://vox.fail/__cache/api/worlds", new Response(JSON.stringify({ worlds: [], downloads: [] }), { headers: { "x-vox-stored": String(now) } }));
+    seen.length = 0;
+    await worker.fetch(get("/api/me"), e);
+    expect(seen).toEqual(["/api/me"]);
+  });
+
+  test("HEAD, POST and a query string always go to the directory", async () => {
+    const { seen } = directory();
+    const e: Env = { ...env, CACHE: new FakeCache() };
+    await worker.fetch(get("/api/worlds"), e);
+    seen.length = 0;
+    await worker.fetch(new Request("https://vox.fail/api/me", { method: "HEAD" }), e);
+    await worker.fetch(new Request("https://vox.fail/api/me", { method: "POST" }), e);
+    await worker.fetch(get("/api/me?x=1"), e);
+    await worker.fetch(new Request("https://vox.fail/api/worlds", { method: "HEAD" }), e);
+    expect(seen).toEqual(["/api/me", "/api/me", "/api/me", "/api/worlds"]);
+  });
+
+  test("with a stored copy and the container asleep, /api/worlds answers from it without waking the container", async () => {
+    const { seen } = directory();
+    const e: Env = { ...env, CACHE: new FakeCache() };
+    await worker.fetch(get("/api/worlds"), e); // the one visit that stores the copy
+    seen.length = 0;
+    now += 30_000;
+    const fresh = await worker.fetch(get("/api/worlds"), e);
+    expect(fresh.headers.get("cache-control")).toBe("public, max-age=60");
+    expect(container.probes).toBe(0);
+    now += 5 * 60_000;
+    const stale = await worker.fetch(get("/api/worlds"), e);
+    expect(await stale.text()).toBe(LIST);
+    expect(stale.headers.get("cache-control")).toBe("no-store");
+    expect(stale.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(seen).toEqual([]);
+    expect(container.probes).toBe(1);
+  });
+
+  test("with the container running, a stale copy refreshes through the servers", async () => {
+    const { seen } = directory();
+    const cache = new FakeCache();
+    const e: Env = { ...env, CACHE: cache };
+    await worker.fetch(get("/api/worlds"), e);
+    container.running = true;
+    now += 5 * 60_000;
+    seen.length = 0;
+    const r = await worker.fetch(get("/api/worlds"), e);
+    expect(await r.text()).toBe(LIST);
+    expect(r.headers.get("cache-control")).toBe("public, max-age=60");
+    expect(seen).toEqual(["/api/worlds"]);
+    expect(cache.puts).toBe(2);
+  });
+
+  test("if the Durable Object can't say whether the container runs, a stale copy refreshes through the servers as before", async () => {
+    const { seen } = directory();
+    const e: Env = { ...env, CACHE: new FakeCache() };
+    await worker.fetch(get("/api/worlds"), e);
+    container.running = "throw";
+    now += 5 * 60_000;
+    seen.length = 0;
+    const r = await worker.fetch(get("/api/worlds"), e);
+    expect(r.headers.get("cache-control")).toBe("public, max-age=60");
+    expect(seen).toEqual(["/api/worlds"]);
+    expect(container.probes).toBe(1);
   });
 });

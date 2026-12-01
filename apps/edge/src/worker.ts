@@ -9,7 +9,14 @@ export interface Env {
   /** The site's files (dist/: the pages, pkg/, assets/, data/, _offline/). */
   ASSETS: { fetch(req: Request | string): Promise<Response> };
   /** The Durable Object that runs the servers' container (one, named "vox"). */
-  SERVERS: { idFromName(name: string): unknown; get(id: unknown): { fetch(req: Request): Promise<Response> } };
+  SERVERS: {
+    idFromName(name: string): unknown;
+    get(id: unknown): {
+      fetch(req: Request): Promise<Response>;
+      /** Whether the container runs now. Asks without starting it (container.ts). */
+      isRunning(): Promise<boolean>;
+    };
+  };
   /** The Worker's cache for the world list; production uses `caches.default`, tests a stand-in. */
   CACHE?: WorldsCache;
 }
@@ -34,11 +41,15 @@ const internal = (path: string) => starts(path, INTERNAL) || LINK.test(path) || 
 // home page and the signed-in list ask for it on every visit, so a copy is kept: fresh for a
 // minute, and kept for up to an hour to answer from when the servers are down. The copy is per
 // Cloudflare location (caches.default is not shared across data centres), so each location misses
-// once a minute at most and each miss wakes a sleeping container; the hour is the most a copy is
+// once a minute at most while the servers run. A sleeping container is not woken for a copy (see
+// worldsList), so only a location with no copy at all wakes it. The hour is the most a copy is
 // kept, and Cloudflare may evict it sooner. Nothing else under /api/ is cached.
 const WORLDS_PATH = "/api/worlds";
 const WORLDS_FRESH_MS = 60 * 1000;
 const WORLDS_KEPT_S = 60 * 60;
+/** GET /api/me: answered signed out from the world list's copy (see signedOutMe). */
+const ME_PATH = "/api/me";
+const SESSION = "vox_session"; // the directory's sign-in cookie (bins/vox-directory/src/lib.rs)
 
 // What says the servers aren't there: 530 (the container didn't start), 502 (it can't be
 // reached), 504 and the 52x errors. Not 503: the directory itself says 503 when it's busy, and
@@ -164,36 +175,100 @@ async function toServers(req: Request, env: Env, url: URL): Promise<Response> {
   return offline(req, env, url, upstream);
 }
 
+/** The Cache API's copy of the world list for this origin, with the cache it lives in. */
+interface Kept {
+  cache: WorldsCache;
+  key: Request;
+  copy: Response | undefined;
+  /** When the copy was stored (ms since the epoch); NaN when there is none. */
+  storedAt: number;
+}
+
+/** The copy of the world list, or undefined when there is no cache to keep one in (tests without one). */
+async function keptWorlds(env: Env, url: URL): Promise<Kept | undefined> {
+  const cache = env.CACHE ?? (typeof caches === "undefined" ? undefined : (caches as unknown as { default: WorldsCache }).default);
+  if (!cache) return undefined;
+  const key = new Request(new URL("/__cache" + WORLDS_PATH, url.origin).toString());
+  const copy = await cache.match(key).catch(() => undefined);
+  return { cache, key, copy, storedAt: Number(copy?.headers.get("x-vox-stored") ?? NaN) };
+}
+
 /**
- * GET /api/worlds. A miss goes to the servers, and that wakes the container if it is asleep: the
- * Worker doesn't ask the Durable Object whether the container runs (every request to it starts
- * the servers, and it has no check that doesn't). A fresh copy answers without touching the
- * servers at all. When they are down, the last copy answers (marked no-store) instead of the 503.
+ * Whether the container runs, asked of the Durable Object without starting anything. When that
+ * can't be asked, it counts as running, so the request goes to the servers as it always did.
+ */
+async function serversRunning(env: Env): Promise<boolean> {
+  try {
+    return await env.SERVERS.get(env.SERVERS.idFromName("vox")).isRunning();
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * GET /api/worlds. A fresh copy answers without touching the servers. A stale copy answers too
+ * while the container sleeps: the Durable Object says it sleeps, and nothing wakes it for a page
+ * view. Only with the container running (or with no copy at all, the first visit at a location)
+ * does the request go to the servers. When they are down, the last copy answers (marked no-store)
+ * instead of the 503.
  */
 async function worldsList(req: Request, env: Env, url: URL): Promise<Response> {
-  const cache = env.CACHE ?? (caches as unknown as { default: WorldsCache }).default;
-  const key = new Request(new URL("/__cache" + WORLDS_PATH, url.origin).toString());
-  const kept = await cache.match(key).catch(() => undefined);
-  const storedAt = Number(kept?.headers.get("x-vox-stored") ?? NaN);
-  if (kept && Date.now() - storedAt < WORLDS_FRESH_MS) {
-    return worldsAnswer(await kept.text(), kept.headers.get("content-type"), "public, max-age=60");
+  const kept = await keptWorlds(env, url);
+  const copy = kept?.copy;
+  const storedAt = kept?.storedAt ?? NaN;
+  if (copy && Date.now() - storedAt < WORLDS_FRESH_MS) {
+    return worldsAnswer(await copy.text(), copy.headers.get("content-type"), "public, max-age=60");
+  }
+  if (copy && !(await serversRunning(env))) {
+    return worldsAnswer(await copy.text(), copy.headers.get("content-type"), "no-store");
   }
   const upstream = await reach(req, env);
   if (upstream?.status === 200) {
     const body = await upstream.text();
     const type = upstream.headers.get("content-type");
-    const copy = new Response(body, {
-      headers: { "content-type": type ?? "application/json", "cache-control": `public, max-age=${WORLDS_KEPT_S}`, "x-vox-stored": String(Date.now()) },
-    });
-    await cache.put(key, copy).catch(() => {});
+    if (kept) {
+      const stored = new Response(body, {
+        headers: { "content-type": type ?? "application/json", "cache-control": `public, max-age=${WORLDS_KEPT_S}`, "x-vox-stored": String(Date.now()) },
+      });
+      await kept.cache.put(kept.key, stored).catch(() => {});
+    }
     return worldsAnswer(body, type, "public, max-age=60");
   }
-  if (kept && (!upstream || isDown(upstream.status))) {
-    return worldsAnswer(await kept.text(), kept.headers.get("content-type"), "no-store");
+  if (copy && (!upstream || isDown(upstream.status))) {
+    return worldsAnswer(await copy.text(), copy.headers.get("content-type"), "no-store");
   }
   // the directory's own answer (a 404 or its 503) goes to the visitor as it is, never cached
   if (upstream && !isDown(upstream.status)) return upstream;
   return offline(req, env, url, upstream);
+}
+
+/** Whether the request carries the sign-in cookie, under any value: the directory decides if it still holds. */
+function hasSession(req: Request): boolean {
+  // cookies are split on ";" and "," (a cookie value holds neither, and a joined header may hold both)
+  return (req.headers.get("cookie") ?? "").split(/[;,]/).some((part) => {
+    const name = part.includes("=") ? part.slice(0, part.indexOf("=")) : part;
+    return name.trim() === SESSION;
+  });
+}
+
+/**
+ * GET /api/me with no session: the signed-out answer, built from the world list's copy (which
+ * carries the same sign_in_with list as the directory's answer). A page view then never wakes the
+ * container. A session cookie, a query, a request that isn't a plain GET, no copy yet, or a copy
+ * from before sign_in_with was added: all go on to the directory.
+ */
+async function signedOutMe(req: Request, env: Env, url: URL): Promise<Response | undefined> {
+  if (req.method !== "GET" || url.search !== "" || hasSession(req)) return undefined;
+  const kept = await keptWorlds(env, url);
+  if (!kept?.copy) return undefined;
+  let offered: unknown;
+  try {
+    offered = (JSON.parse(await kept.copy.text()) as { sign_in_with?: unknown } | null)?.sign_in_with;
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(offered) || !offered.every((s) => typeof s === "string")) return undefined;
+  return Response.json({ name: null, sign_in_with: offered }, { headers: { ...SECURITY, "cache-control": "no-store" } });
 }
 
 function worldsAnswer(body: string, type: string | null, cacheControl: string): Response {
@@ -211,6 +286,10 @@ export default {
       return Response.json({ error: "not found" }, { status: 404, headers: { ...SECURITY, "cache-control": "no-store" } });
     }
     if (path === WORLDS_PATH && req.method === "GET" && url.search === "") return worldsList(req, env, url);
+    if (path === ME_PATH && req.method === "GET") {
+      const me = await signedOutMe(req, env, url);
+      if (me) return me;
+    }
     if (starts(path, DYNAMIC)) return toServers(req, env, url);
 
     // the site's files

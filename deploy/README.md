@@ -17,8 +17,10 @@ browser ──► Worker vox-edge (vox.fail/*, apps/edge)
 - **The Worker** serves the site's files itself.
 - **The container** starts on the first request to `/api/`, `/auth/` or `/w/`, and sleeps after
   15 minutes with no requests and no players. The front page asks `/api/me` and `/api/worlds`,
-  and its live view opens a socket to the Void, so opening it wakes the servers (being fixed:
-  bead `vox-6iq.5.2`).
+  and its live view opens a socket to the Void only on a click. A signed-out visit does not wake a
+  sleeping container once the Worker holds a copy of the world list at that location (up to an hour;
+  the first visit per location still wakes it; unverified on Cloudflare until a release: bead
+  `vox-6iq.5.2`, `docs/design/cloudflare-hosting.md`).
 - **Each start** restores the databases from R2 (`deploy/docker/start.sh`).
 - **While it runs**, Litestream streams every change back to R2, with a week of history.
 - **If it can't start**, the site shows the offline page (`/_offline/`).
