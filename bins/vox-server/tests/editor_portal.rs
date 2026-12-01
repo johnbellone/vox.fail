@@ -805,7 +805,16 @@ async fn editor_portal_redo_after_undo_is_charged_once_net() {
 
     // redo: a Create of the same component, as the editor sends it (its key kept)
     send(&mut a.ws, &ToServer::Put { id: 3, entity: None, expect: None, component: Component::Portal(placed) }).await;
-    assert_eq!(next_refusal(&mut a.ws).await, (3, EntityWhy::NotYours));
+    // the answer for the redo (id 3). An earlier refusal for the removal (id 2, Changed) may arrive
+    // first: the stand-in drops the row on remove, the world's 100 ms rules fetch can remove the
+    // portal live before the directory's answer is read, and the answer then finds it gone
+    // (bead: a committed removal can be reported as Changed). That race is not what this test is for.
+    let (id, why) = until(&mut a.ws, |m| match m {
+        ToClient::EntityRefused { id: 3, why } => Some((3, why)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((id, why), (3, EntityWhy::NotYours));
     assert!(quiet_for(&mut a.ws, Duration::from_millis(300)).await.is_empty(), "nothing was placed");
 
     let charges = st.calls_to("portal").len();
