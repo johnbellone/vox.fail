@@ -14,6 +14,12 @@
     pack.py verify <folder>
         Check an unpacked folder against its MANIFEST.sha256: every listed file there and
         unchanged, and nothing else beside it. Exits 1 and says what differs otherwise.
+    pack.py manifest <folder> <out.json> --version ID --platform P --entry PATH [--exec PATH]...
+        Write the launcher's per-platform manifest for a staged folder (docs/design/launcher.md,
+        "Formats (as built)"): every file except MANIFEST.sha256, with its SHA-256, size and
+        whether it is a program (--exec, and always the entry). ID matches
+        ^v[A-Za-z0-9._-]{1,63}$; P is windows-x64, linux-x64 or macos-universal. Refuses any
+        path the launcher would refuse, and two paths equal ignoring case.
 
 The manifest is inside the archive and the archive's own checksum is in SHA256SUMS, which the
 release workflows sign (cosign) and attest (GitHub build provenance): see
@@ -24,17 +30,24 @@ and macOS runners.
 import gzip
 import hashlib
 import io
+import json
 import os
+import re
 import stat
 import sys
 import tarfile
 import time
+import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
 
 MANIFEST = "MANIFEST.sha256"
 # zip can't go before 1980; a fixed date keeps archives byte-identical between builds
 DEFAULT_EPOCH = 946684800  # 2000-01-01T00:00:00Z
+VERSION_RE = re.compile(r"v[A-Za-z0-9._-]{1,63}")
+PLATFORMS = ("windows-x64", "linux-x64", "macos-universal")
+# Windows reserves these names with or without an extension, so a file can't be unpacked as one
+DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
 
 def epoch() -> int:
@@ -209,10 +222,104 @@ def cmd_verify(args: list[str]) -> None:
     print(f"verify: {folder}: all {len(listed)} files match")
 
 
-def main() -> None:
-    if len(sys.argv) < 2 or sys.argv[1] not in ("pack", "sums", "verify"):
+def path_ok(rel: str) -> bool:
+    """The launcher's path rules (docs/design/launcher.md, "Formats (as built)"): relative POSIX,
+    at most 1,024 bytes, components of 1 to 255 bytes that Windows can also create."""
+    try:
+        if not rel or len(rel.encode("utf-8")) > 1024:
+            return False
+    except UnicodeEncodeError:
+        return False  # a name that isn't UTF-8 can't go in the manifest
+    for part in rel.split("/"):
+        if not 1 <= len(part.encode("utf-8")) <= 255 or part in (".", ".."):
+            return False
+        if any(c in part for c in "\\:") or any(unicodedata.category(c) == "Cc" for c in part):
+            return False
+        if part[-1] in ". ":
+            return False
+        # Windows drops trailing spaces from the name, so `CON .txt` is the console too (as path.rs)
+        if part.split(".", 1)[0].rstrip(" ").upper() in DEVICE_NAMES:
+            return False
+    return True
+
+
+def cmd_manifest(args: list[str]) -> None:
+    if len(args) < 2:
         sys.exit(__doc__)
-    {"pack": cmd_pack, "sums": cmd_sums, "verify": cmd_verify}[sys.argv[1]](sys.argv[2:])
+    folder, out = Path(args[0]), Path(args[1])
+    version = platform = entry = None
+    forced, rest = [], args[2:]
+    while rest:
+        flag = rest.pop(0)
+        if flag == "--version" and rest:
+            version = rest.pop(0)
+        elif flag == "--platform" and rest:
+            platform = rest.pop(0)
+        elif flag == "--entry" and rest:
+            entry = PurePosixPath(rest.pop(0)).as_posix()
+        elif flag == "--exec" and rest:
+            forced.append(PurePosixPath(rest.pop(0)).as_posix())
+        else:
+            sys.exit(f"manifest: unknown argument {flag!r}")
+    if version is None or not VERSION_RE.fullmatch(version):
+        sys.exit(f"manifest: --version {version!r} doesn't match ^v[A-Za-z0-9._-]{{1,63}}$")
+    if platform not in PLATFORMS:
+        sys.exit(f"manifest: --platform {platform!r} isn't one of {', '.join(PLATFORMS)}")
+    if not folder.is_dir():
+        sys.exit(f"manifest: {folder} isn't a folder")
+    files = [f for f in walk(folder) if f != MANIFEST]
+    if not files:
+        sys.exit(f"manifest: {folder} has no files")
+    for rel in files:
+        if not path_ok(rel):
+            sys.exit(f"manifest: {rel!r} breaks the launcher's path rules")
+    # Folders count too: two folders that differ only by case can't both unpack on Windows,
+    # and a file can't share a name (ignoring case) with a folder.
+    # (stricter than the launcher, which compares whole paths: a build that differs only by a
+    # folder's case would unpack wrongly on Windows anyway)
+    names = [f.lower() for f in files] + [d.lower() for d in folders_of(files)]
+    if len(set(names)) != len(names):
+        sys.exit(f"manifest: two paths in {folder} are equal ignoring case, or a file and a folder")
+    # the launcher's limits (crates/vox-dist/src/lib.rs), so a release it would refuse fails here
+    if len(files) > 20_000:
+        sys.exit(f"manifest: {len(files)} files; the launcher takes at most 20,000")
+    sizes = {rel: (folder / rel).stat().st_size for rel in files}
+    big = [rel for rel, n in sizes.items() if n > 1 << 30]
+    if big:
+        sys.exit(f"manifest: {big[0]!r} is over 1 GiB, the launcher's limit for one file")
+    if sum(sizes.values()) > 4 << 30:
+        sys.exit("manifest: the files come to over 4 GiB, the launcher's limit for a version")
+    if entry is None or entry not in files:
+        sys.exit(f"manifest: --entry {entry!r} isn't a file in {folder}")
+    for f in forced:
+        if f not in files:
+            sys.exit(f"manifest: --exec {f!r}: no such file in {folder}")
+    marked = set(forced)
+    entries = [
+        {
+            "path": rel,
+            "sha256": sha256(folder / rel),
+            "size": (folder / rel).stat().st_size,
+            "exec": is_exec(folder, rel, marked) or rel == entry,
+        }
+        for rel in files
+    ]
+    doc = {"schema": 1, "version": version, "platform": platform, "entry": entry, "files": entries}
+    text = json.dumps(doc, separators=(",", ":"), ensure_ascii=False) + "\n"
+    data = text.encode("utf-8")
+    if len(data) > 4 << 20:
+        sys.exit("manifest: the manifest is over 4 MiB, the launcher's limit")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+    print(f"manifest: {out} ({len(entries)} files, {version} {platform}, entry {entry})")
+
+
+def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1] not in ("pack", "sums", "verify", "manifest"):
+        sys.exit(__doc__)
+    {"pack": cmd_pack, "sums": cmd_sums, "verify": cmd_verify, "manifest": cmd_manifest}[sys.argv[1]](
+        sys.argv[2:]
+    )
 
 
 if __name__ == "__main__":
