@@ -1,4 +1,5 @@
 ## 2026-12-01
+* **Update** [2026-12-01T12:57:10Z]: Updated concept `decisions/editor-camera-and-fills.md`. — As built: rights, reach by view, queue rules, WebGPU uniform limit, e2e.
 * **Update** [2026-12-01T01:54:40Z]: Updated concept `decisions/editor-camera-and-fills.md`. — Related concepts linked.
 * **Update** [2026-12-01T01:54:33Z]: Updated concept `decisions/editor-camera-and-fills.md`. — Related concepts linked.
 * **Creation** [2026-12-01T01:54:03Z]: Documented concept `decisions/editor-camera-and-fills.md` (Decision: The Editor Gets Its Own Camera, a Layer Slice and Box Fills). — Owner chose: free camera + box fills; plot builders included; 64^3 cap.

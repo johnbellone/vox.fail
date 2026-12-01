@@ -3,8 +3,8 @@ type: Decision
 title: "Decision: The Editor Gets Its Own Camera, a Layer Slice and Box Fills"
 description: "The world editor's camera is decoupled from the player's body (orbit/plan, streaming by its focus), gains a layer slice, and block work becomes server-checked box fills (up to 64^3 cells, protocol 14) for editors anywhere and plot builders in their own plots, undone through the Build undo machinery."
 tags: [decision, editor, camera, fill, wire, game-design]
-generated: { by: agent/mcp, at: "2026-12-01T01:54:40Z" }
-status: draft
+generated: { by: agent/mcp, at: "2026-12-01T12:57:10Z" }
+status: stable
 ---
 
 # Decision: editor camera, layer slice and box fills
@@ -29,6 +29,15 @@ The owner found the editor unusable for two reasons: moving around, and placing 
 ## Not decided
 Teleporting an editor's body to the focus; an orthographic Plan view; copy/paste/rotate; client prediction of fills.
 
+
+## As built (2026-12-01)
+Built on branch `rethink-level-editor-view` (beads `vox-6iq.4.12.1` to `.19`, `vox-6iq.4.10`, `vox-6iq.4.10.1`). What implementation settled:
+- **Rights on the client:** `ToClient::Rights { editor, plots: PlotRect{.., mine} }` (no account ids), sent after join, after the directory answers, and when plots change; an editor's flag is kept when the 5 s cache expires. Ghost and gizmo judge with it.
+- **Entity edits by view:** `vox_core::edit::Ctx::reach` is a predicate; the server uses the player's streamed view (8 m without one). Builders' rights are unchanged.
+- **Brushes place only into air** (`Replace { from: 0 }`); break clears the aligned cube.
+- **Queue:** batches count examined cells; one job per account; fills of at most 64 cells apply at once; a fill whose rights are unknown waits for the directory.
+- **WebGPU limit:** the slice lives in `BlockExt::relief.z`; a separate uniform made the block fragment stage use 13 uniform buffers (WebGPU allows 12) and the browser client stopped drawing. Keep new block-material uniforms packed into existing vectors.
+- **E2E:** `tools/test/editor_e2e.py` (with `--own`) passed locally; not in CI; slow under software WebGPU.
 
 # Related Concepts
 - [Design (proposed): The World Editor on the Web](../architecture/world-editor-design.md): workshops and whole operations; this decision brings fill and replace to every world first.
