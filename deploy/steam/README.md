@@ -57,11 +57,12 @@ macOS depot is described in [macOS](#macos).
 
 Every `v*` tag also attaches the three builds to its GitHub release, whether or not the Steam
 upload works: `vox-client-<tag>-windows-x64.zip`, `vox-client-<tag>-linux-x64.tar.gz`,
-`vox-client-<tag>-macos-universal.tar.gz` and their `SHA256SUMS`. Each unpacks to one folder
-holding the client, `assets/` and `data/` (for macOS, `Vox.app` as well). They are also kept as
+`vox-client-<tag>-macos-universal.tar.gz` and their `SHA256SUMS`, signed and attested (see
+[Checking a download](../../docs/help/verify-downloads.md)). Each unpacks to one folder holding
+the client, `assets/`, `data/` and `MANIFEST.sha256` (for macOS, `Vox.app` as well). They are also kept as
 the run's artifacts (`vox-client-windows`, `vox-client-linux`, `vox-client-macos`) for 90 days.
 
-Block Avatar is a separate program and is not part of this app.
+vox-avatar (the avatar app) is a separate program with its own Steam app: see [vox-avatar](#vox-avatar).
 
 The release is made as a draft, filled, and then published, because a published release refuses
 new files. A tag whose release is already published fails with a message: see
@@ -243,6 +244,49 @@ The unmerged branch `origin/ci/installers` (bead `vox-u0m`) rewrites `release.ym
 makes a `v*` tag's release, and adds `client-build.yml` and `nightly.yml`. Read
 [deploy/README.md](../README.md#releasing) before it merges: its release step has to make the
 release the draft-then-publish way that `steam.yml` now uses.
+
+## vox-avatar
+
+vox-avatar, the streaming avatar app (the `block_avatar` crate), is its own Steam app with one
+depot: the Windows build, which Proton runs on Linux and the Steam Deck. Its GitHub release also
+has a native Linux build, but that one isn't uploaded to Steam. `.github/workflows/avatar.yml`
+builds it on every `avatar-v*` tag. Its `steam` job uploads the depot to a test branch with the
+same `upload.sh`.
+
+The depot is what `vox-avatar-v<version>-windows-x64.zip` holds, without its `MANIFEST.sha256`
+(`tools/release/stage.sh avatar`):
+
+```
+vox-avatar.exe
+assets/
+data/
+README.md
+```
+
+**Setting it up (once Steamworks approves the app):**
+
+1. Create the app and **one depot**: Operating System **Windows**. Note both ids.
+2. **Launch option:** executable `vox-avatar.exe`, Operating System Windows. Tick **Visual C++
+   Redist 2022** under Redistributables, as for the game.
+3. **For Linux and the Deck:** leave the Linux launch option empty. Steam then runs the Windows
+   build through Proton (choose a Proton version under Installation if Steamworks asks).
+4. A test branch named `beta`.
+5. **The build account:** give the game's build account (see [A build account](#a-build-account))
+   the same two permissions on this app. The workflow reuses its `STEAM_USERNAME` and
+   `STEAM_CONFIG_VDF` from the `steam` environment.
+6. Allow `avatar-v*` tags in the `steam` environment's deployment rules, next to `v*`.
+7. **Repository variables:**
+   - `STEAM_AVATAR_APP_ID` and `STEAM_AVATAR_DEPOT_WINDOWS`.
+   - `STEAM_AVATAR_BRANCH`, optional; `beta` if unset.
+
+   Until `STEAM_AVATAR_APP_ID` is set, the `steam` job is skipped and the GitHub release still
+   ships.
+
+Not checked:
+
+- Whether the virtual webcam works under Proton. It writes OBS's DirectShow queue, which a
+  Windows OBS inside the same Proton prefix would need.
+- How the microphone behaves under Proton.
 
 ## Sign-in from the game, and where the client writes
 

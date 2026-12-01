@@ -3,7 +3,7 @@ type: Fact
 title: Repository Layout
 description: "Every top-level directory of the restructured repository (crates/, bins/, apps/), what it holds, sizes, and the old-to-new path map."
 tags: [project, layout, repository]
-generated: { by: agent/mcp, at: "2026-11-26T17:38:53Z" }
+generated: { by: agent/mcp, at: "2026-12-01T04:41:01Z" }
 status: stable
 ---
 
@@ -45,7 +45,7 @@ Total about 45k lines of Rust. The block-avatar source is organised in folders: 
 | `docs/vox/` | Running worlds, the directory, authority and raids |
 | `docs/design/` | Five design documents (`architecture/world-scaling-design`, `world-format-design`, `world-graph-and-art-design`, `controls-and-hud-design`; repo structure is `decisions/restructure-into-crates-bins-apps`) |
 | `testdata/`, `demo/` | Real voice recordings and sample questions |
-| `.github/workflows/` | `visual.yml`, `windows.yml` |
+| `.github/workflows/` | `ci.yml`, `visual.yml`, `release.yml`, `steam.yml`, `servers.yml`, `avatar.yml` (vox-avatar) |
 | `knowledge/`, `.agents/`, `AGENTS.md`, `.mcp.json` | okf agent memory and agent rules |
 
 ## Old flat layout (before 2026-11-26) to current

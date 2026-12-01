@@ -10,7 +10,7 @@ This is the reference for an independent review of Block Avatar: a Rust/Bevy des
 
 1. Check the design for correctness, security and maintainability, using the architecture and module sections.
 2. Read the security section and the HTTP surfaces in `src/control.rs` and `src/ask.rs`. These are the only parts reachable from outside the machine.
-3. Check the Windows-only code (`src/hotkeys.rs`, `src/applog.rs`, `installer/`, `.github/workflows/windows.yml`). It has been type-checked but never run.
+3. Check the Windows-only code (`src/hotkeys.rs`, `src/applog.rs`, `installer/`, `.github/workflows/avatar.yml`). It has been type-checked but never run.
 4. Answer the questions in the review checklist, and add any risks the known-issues list misses.
 
 **Conventions.** Paths are relative to the project root. "Command" means a control-page command string such as `throw:tomato`. "User folder" means where settings, clips and logs are written (see Build and distribution). Line counts and test counts are as of the date above.
@@ -424,8 +424,8 @@ Profiles: dev builds the crate at `opt-level=1` and dependencies at 3. Release u
   - offers an optional firewall rule, which is pointless (see Security finding 1);
   - registers uninstall information. The uninstaller leaves `%APPDATA%\Block Avatar` alone.
   - It was compiled with `makensis` on Linux against a stub exe, with no warnings; the output was about 2.5 MB.
-- **`.github/workflows/windows.yml`:** runs on `avatar-v*` tags or by hand, on `windows-latest`. It runs `cargo test --release`, `cargo build --release`, installs NSIS through Chocolatey, runs `makensis` with the tag's version, makes a portable zip, and uploads both as artifacts. On a pushed tag, a second `release` job downloads them and attaches them to the GitHub release (the only job that can write to it).
-- **Code signing:** none. Windows SmartScreen will warn on first run. An Authenticode certificate is needed before public distribution.
+- **`.github/workflows/avatar.yml`:** runs on `avatar-v*` tags or by hand. The app ships as **vox-avatar**. On `windows-latest` it runs `cargo test --release`, `cargo build --release`, builds the NSIS installer (`vox-avatar-v<version>-windows-x64-setup.exe`) and stages the portable folder; on Linux it builds in the Steam Linux Runtime SDK. On a pushed tag, the `release` job packs `vox-avatar-v<version>-windows-x64.zip` and `…-linux-x64.tar.gz` (`tools/release/pack.py`, a `MANIFEST.sha256` inside), signs their `SHA256SUMS` with cosign, attests them, and publishes the release. A `steam` job uploads the Windows build to vox-avatar's own Steam app once `STEAM_AVATAR_APP_ID` is set.
+- **Code signing:** no Authenticode signature (downloads are signed with Sigstore and attested, which proves where they came from but doesn't satisfy SmartScreen). Windows SmartScreen will warn on first run. An Authenticode certificate is needed before public distribution.
 - **Type-checking Windows code on Linux:** `RUSTFLAGS="--cfg winchk" cargo check` compiles the `#[cfg(any(windows, winchk))]` paths against `windows-sys`. It passes with no errors or warnings. It cannot catch runtime behaviour or link errors.
 
 ### First run, user folder and logging

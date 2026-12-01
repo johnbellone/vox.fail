@@ -8,3 +8,7 @@ It uses the same characters and blocks as Vox. For the full manual, including it
 chat and viewer features, see:
 
 [Block Avatar manual](../avatar/manual.md)
+
+It is released as **vox-avatar**, for Windows (an installer or a zip) and Linux, on the
+project's GitHub releases tagged `avatar-v…`. To check a download is genuine, see
+[Checking a download](verify-downloads.md).
