@@ -71,7 +71,7 @@ use rusqlite::{Connection, params};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use vox_core::{
     Bounds, Chunk, ChunkKey, Why, World,
-    edit::Role,
+    edit::{MAX_FILL_CELLS, Role},
     entity::{Component, EntityId},
     weather::{Climate, Weather},
     wire::{self, Applied, MAX_MESSAGE, PROTOCOL, ToClient, ToServer},
@@ -93,6 +93,9 @@ const VOICE_BURST: f32 = 100.0;
 const HELLO_WITHIN: Duration = Duration::from_secs(10);
 /// Entity edits (`Put`, `Remove`) per second per player, and the burst allowed.
 const EDIT_RATE: f32 = 10.0;
+/// Cells a player's box fills may touch per minute, on average (one full-size fill, 64 × 64 × 64,
+/// a minute); a small fill costs little of it and the bucket's burst is one full-size fill.
+pub(crate) const FILL_CELLS_PER_MINUTE: u32 = 262_144;
 /// How long a directory answer on advanced rights (world editors) is kept. Negative answers
 /// are kept as long as positive ones: a newly granted editor waits up to this long for
 /// advanced edits, and a revoked one keeps them up to this long. Failures (no answer, a non-200,
@@ -604,6 +607,8 @@ struct Player {
     reported_at: Option<[f32; 3]>,
     /// entity edits they may still make (a rate of their own, apart from block edits)
     edits: Bucket,
+    /// cells of box fills they may still touch (`FILL_CELLS_PER_MINUTE`), a fill's cost in cells
+    fill_cells: Bucket,
     /// the entity edit held while the directory answers on advanced rights (one at a time)
     pending: Option<Pending>,
     /// their last finished builds, oldest first, for `ToServer::Unbuild` (kept for their account

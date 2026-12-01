@@ -170,8 +170,13 @@ In order; the first that fails refuses the whole fill:
    cells from a new per-player cell bucket: 262,144 cells burst, refilled at 262,144 a minute
    (`FILL_CELLS_PER_MINUTE`). Over either: `TooFast`. A single-block fill costs one op and one
    cell, so drag-painting at a few blocks a second never notices.
-7. **One at a time**: a player with a fill, build or undo still running gets `Unavailable`
-   (as `start_unbuild` does).
+7. **One at a time**: a player (an account, when signed in, so several connections do not
+   multiply it) with a fill, build or undo still running gets `Unavailable` (as `start_unbuild`
+   does).
+
+`Replace` picks its cells when the fill is queued: a cell someone changes while the job waits is
+still written (undo stays safe, as it checks each cell). A batch is at most `BUILD_PER_TICK` cells
+looked at, changed or not, so a fill that changes nothing cannot run whole in one tick.
 
 A cell where a colliding prop stands keeps its block for a solid fill (as `build_step` already
 skips them) and counts in `left`. Air written over air, and a block written where that block

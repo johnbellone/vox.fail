@@ -541,6 +541,21 @@ impl Bucket {
             false
         }
     }
+    /// Take `n` tokens at time `now` (seconds) all at once, or none: false, and nothing taken, if
+    /// fewer than `n` are there. A fill takes its cell count this way, so a big one is refused
+    /// rather than cut short.
+    pub fn take_n(&mut self, now: f64, n: f32) -> bool {
+        if !self.last.is_nan() {
+            self.tokens = (self.tokens + (now - self.last).max(0.0) as f32 * self.rate).min(self.burst);
+        }
+        self.last = now;
+        if self.tokens >= n {
+            self.tokens -= n;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -767,6 +782,18 @@ mod tests {
         assert_eq!(w.ground(2, 2, 10), Some(4));
         assert_eq!(w.ground(2, 2, 2), Some(0));
         assert_eq!(w.ground(3, 2, 10), None);
+    }
+
+    #[test]
+    fn bucket_take_n_takes_all_or_nothing() {
+        let mut b = Bucket::new(100.0, 100.0);
+        assert!(!b.take_n(0.0, 101.0), "more than the burst is refused");
+        assert!(b.take_n(0.0, 60.0));
+        assert!(!b.take_n(0.0, 60.0), "40 are left, not enough, and nothing is taken");
+        assert!(b.take_n(0.0, 40.0), "the refused take took nothing");
+        assert!(!b.take_n(0.1, 11.0), "10 come back in 0.1 s");
+        assert!(b.take_n(0.1, 10.0));
+        assert!(b.take_n(1000.0, 100.0), "a long pause refills to the burst");
     }
 
     #[test]
