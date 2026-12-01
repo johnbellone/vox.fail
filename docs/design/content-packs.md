@@ -26,7 +26,7 @@ are different (launcher.md, "Resource packs"). This note supersedes launcher.md:
 - A block entry uses the keys `data/blocks.json` uses today: `name`, `top`, `side`, `bottom`,
   `side_covered`, `roughness`, `bump`, `relief`, `soak`, `metallic`, `burn`, `glow`, `glass`,
   `liquid`, `flame`, `snow_hold` (read from its first 40 lines). A new flag needs code.
-- A pack's `blocks.json` does not repeat `block_size`. The base's size applies, and a palette that
+- A pack's `blocks.json` has no `block_size` key (one is refused, whatever its value). The base's size applies, and a palette that
   names another size is refused (`vox_core::block_size`, `crates/vox-core/src/lib.rs:84-93`).
 - No code, no scripts, no shaders, no sound files in v1.
 
@@ -145,14 +145,14 @@ inert `{ "name": "" }` placeholders in the holes. Every consumer takes these:
 | `World::new(bounds, palette.len())` and `World::check` (`b > self.kinds`, `crates/vox-core/src/world.rs:448-454`) | `bins/vox-server/src/world.rs:124` and `snapshot.rs:166` | `kinds` = the highest reserved id, so loading a chunk or a restore accepts a removed pack's ids. But an **edit** (checked by `World::check`, the only gate on a client edit: `bins/vox-server/src/world.rs:3030`) may only name an id a currently required pack defines: the world keeps a bitset of defined ids and `ToServer::Edit`, `Fill` and Build check it, refusing others with `Why::NoSuchBlock` (`crates/vox-core/src/world.rs:452-454`). The high `kinds` is for loading chunks and restore only. |
 | Far classes, `Classes::from_blocks_json` (id = index + 1, `crates/vox-core/src/octree.rs:65-82`) | `bins/vox-server/src/main.rs:50` | the merged JSON, or pack blocks are missing from distant terrain |
 | `sim::Rules::from_palette(&palette, blocks_json)` (`bins/vox-server/src/sim.rs:152-165`) | `world.rs:200` | the merged names and JSON, for burn, snow and water rules |
-| `vox_graph::entity::build_palette(&palette)` | `bins/vox-server/src/world.rs:199` | the **defined** blocks only, as `(name, id)` pairs: `build_palette` changes signature to `&[(String, u16)]` and stops deriving `id = index + 1` (`crates/vox-graph/src/entity.rs:38-44`), so no placeholder ever reaches `vox_art::Palette`, which refuses empty and duplicate names (`crates/vox-art/src/palette.rs:86-96`) |
+| `vox_graph::entity::build_palette(&palette)` | `bins/vox-server/src/world.rs:199` | the **defined** blocks only, as `(name, id)` pairs: `build_palette` changes signature to `&[(String, u16)]` and stops deriving `id = index + 1` (`crates/vox-graph/src/entity.rs:38-44`), so no placeholder ever reaches `vox_art::Palette`, which refuses empty and duplicate names (`crates/vox-art/src/palette.rs`, `validate`) |
 | Level fill (`vox_core::level::fill(&mut world, level, &cfg.palette)`) | `world.rs:131` | the merged names, so a level may name `pack:name` |
 | `vox-host`'s own config: `hosted_config` builds `Config` from the blocks text | `bins/vox-host/src/lib.rs:52-56` | the same merge, per world, from that world's required list |
 
 `--blocks` and `palette_names` (`bins/vox-server/src/main.rs:43-46`) stay the base; the merge runs
 after them. A placeholder must be inert in each consumer (step 1 proves it with tests). The merged JSON keeps the base's `block_size` (`vox_core::block_size` reads the top-level key, `crates/vox-core/src/lib.rs:84-93`).
 
-`vox-art` takes at most 64 materials and 255 colours (`crates/vox-art/src/palette.rs:11,17`; the count check is at `:81-83`), so base + required packs' defined blocks must fit within that: raise `MAX_MATERIALS` to 255 (one colour each keeps the 255-colour ceiling) in its own `vox-art` bead (step 3b), and refuse Build with a logged reason past it (step 4a). Today `vox-server` keeps the `build_palette` result as an `Option` and refuses every Build when it is `None` (`bins/vox-server/src/lib.rs:743-746`, `world.rs:2529`), so that refusal must not be silent.
+`vox-art` took at most 64 materials and takes 255 colours; step 3b raised `MAX_MATERIALS` to 255 (`crates/vox-art/src/palette.rs:13,17`; the count check is at `:84`), so base + required packs' defined blocks must fit within that: raise `MAX_MATERIALS` to 255 (one colour each keeps the 255-colour ceiling) in its own `vox-art` bead (step 3b), and refuse Build with a logged reason past it (step 4a). Today `vox-server` keeps the `build_palette` result as an `Option` and refuses every Build when it is `None` (`bins/vox-server/src/lib.rs:743-746`, `world.rs:2529`), so that refusal must not be silent.
 
 ## f. On the wire
 
