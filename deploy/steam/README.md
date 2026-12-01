@@ -274,10 +274,22 @@ cargo run -p vox-dist -- keygen
 ```
 
 It prints a `seed` line and a `public` line, once. Keep the seed only in the `VOX_RELEASE_KEY`
-secret. Put the public value in `VOX_RELEASE_PUBKEY`. The launcher must be built with the same
-public key, because it checks `index.json` with the key built into it (docs/design/launcher.md).
-Nothing in this repository reads `VOX_RELEASE_PUBKEY` at build time yet. A new key means launchers
-built with the old public key can't check the new index.
+secret. Put the public value in `VOX_RELEASE_PUBKEY`. The launcher checks `index.json` with the key
+built into it, so the launcher's release build must have `VOX_RELEASE_PUBKEY` set at build time:
+the launcher reads it with `option_env!` (`bins/vox-launcher/src/dl.rs`). Without it a release build
+has no key and refuses every install and refresh. Phase 4's launcher workflow (`launcher.yml`,
+docs/design/launcher.md) will require it. A new key means launchers built with the old public key
+can't check the new index.
+
+**Channels.** A tag with a dash (`v0.4.0-rc1`) moves only `beta`. Any other tag moves `beta` and
+`stable`. A channel never moves to a version released earlier than the one it names now. Such a
+publish is refused before anything is uploaded. `dl_publish.py --allow-older-channel` does it on
+purpose and warns. The version is listed either way. `released` is the tag's commit time, which
+`dl_publish.py` reads from the tag (`--released` gives it).
+
+**A failed run.** If the job fails after it uploaded some files or manifests, re-run the failed job.
+It finds the same bytes and doesn't send them again. A rebuild that changes a manifest's bytes is
+refused for that tag, because a published version doesn't change: publish a new tag.
 
 The objects and manifests go up first, then `index.json`, then `index.json.sig`. Between those two
 uploads a launcher can see a new index with the old signature. Its check fails there, and it

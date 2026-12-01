@@ -32,6 +32,9 @@ const SIG_MAX: usize = 200;
 const VERSION_JSON_MAX: usize = 4096;
 /// How long a document or the connection may take. Objects get more, by size (see `get_object`).
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `/api/version` may take. The directory's container may be asleep; the page then shows
+/// the protocol as unknown rather than wait for it.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 /// The slowest link an object download is still expected to finish on, in bytes a second.
 const SLOWEST_BYTES_PER_SEC: u64 = 256 * 1024;
 /// `index.json` is uploaded just before its signature (docs/design/launcher.md), so a read in
@@ -76,6 +79,11 @@ impl Dirs {
 
     fn last_file(&self) -> PathBuf {
         self.manifests().join("last.txt")
+    }
+
+    /// The `generated` of the newest index accepted so far.
+    fn generation_file(&self) -> PathBuf {
+        self.manifests().join("index-generated.txt")
     }
 }
 
@@ -220,7 +228,17 @@ impl Dl {
     /// A small document, read up to `max` bytes. One byte more is read to tell "exactly `max`"
     /// from "too long", so a server cannot make the launcher hold an unbounded body.
     fn get_capped(&self, client: &Client, path: &str, max: usize) -> Result<Vec<u8>, String> {
-        let response = self.get(client, path, TIMEOUT)?;
+        self.get_capped_within(client, path, max, TIMEOUT)
+    }
+
+    fn get_capped_within(
+        &self,
+        client: &Client,
+        path: &str,
+        max: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let response = self.get(client, path, timeout)?;
         let mut bytes = Vec::new();
         response
             .take(max as u64 + 1)
@@ -247,26 +265,30 @@ impl Dl {
         Index::parse_verified(&bytes, &sig, &self.key).map_err(IndexError::Bad)
     }
 
-    /// The signed index. On a signature failure it waits and reads both files once more (they
+    /// The signed index, refused if it is older than one this launcher has already accepted (see
+    /// `accept_generation`). On a signature failure it waits and reads both files once more (they
     /// are uploaded one after the other), then gives up.
-    pub fn fetch_index(&self) -> Result<Index, String> {
+    pub fn fetch_index(&self, dirs: &Dirs) -> Result<Index, String> {
         let client = self.client()?;
         let mut result = self.fetch_index_once(&client);
         if matches!(result, Err(IndexError::Bad(vox_dist::Error::Signature(_)))) {
             std::thread::sleep(self.retry_wait);
             result = self.fetch_index_once(&client);
         }
-        result.map_err(|e| match e {
+        let index = result.map_err(|e| match e {
             IndexError::Net(msg) => msg,
             IndexError::Bad(e) => format!("the version index was refused: {e}"),
-        })
+        })?;
+        accept_generation(dirs, index.generated)?;
+        Ok(index)
     }
 
     /// The protocol the worlds speak, from the directory. An error means "unknown"; the caller
     /// does not stop play for it.
     pub fn fetch_protocol(&self) -> Result<u32, String> {
         let client = self.client()?;
-        let bytes = self.get_capped(&client, "/api/version", VERSION_JSON_MAX)?;
+        let bytes =
+            self.get_capped_within(&client, "/api/version", VERSION_JSON_MAX, VERSION_TIMEOUT)?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| format!("/api/version: {e}"))?;
         value
@@ -357,12 +379,18 @@ pub fn state(
             return state;
         }
     };
-    state.server_protocol = dl.fetch_protocol().ok();
-    match dl.fetch_index().and_then(|index| {
+    // The index first: `/api/version` may wake a sleeping container, and the page should not wait
+    // for that before it knows the channel.
+    let found = dl.fetch_index(dirs).and_then(|index| {
         channel_version(&index, channel, platform).map(|v| (v.id.clone(), v.protocol))
-    }) {
+    });
+    state.server_protocol = dl.fetch_protocol().ok();
+    match found {
         Ok((id, protocol)) => {
-            state.current_installed = install::is_installed(&dirs.versions(), &id);
+            // A version with no kept manifest cannot start (`load_installed`), so it is not
+            // offered as Play.
+            state.current_installed =
+                install::is_installed(&dirs.versions(), &id) && dirs.manifest_file(&id).is_file();
             state.compatible = state.server_protocol.map(|p| p == protocol);
             state.version = Some(VersionInfo { id, protocol });
         }
@@ -420,6 +448,32 @@ fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
+}
+
+/// The `generated` of the newest index accepted so far; 0 if there is none, or the file cannot be
+/// read (the next accepted index then sets it again).
+fn index_generation(dirs: &Dirs) -> u64 {
+    fs::read_to_string(dirs.generation_file())
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Refuses an index older than the newest one accepted, so an old signed index replayed from the
+/// edge cannot point a channel back at an older version. Equal is accepted: the same index may be
+/// read again. A newer one is recorded, and if that fails the index is refused, because the record
+/// is what protects the next read.
+fn accept_generation(dirs: &Dirs, generated: u64) -> Result<(), String> {
+    let seen = index_generation(dirs);
+    if generated < seen {
+        return Err("the download index is older than one already seen".to_string());
+    }
+    if generated > seen {
+        fs::create_dir_all(dirs.manifests()).map_err(|e| format!("the manifest folder: {e}"))?;
+        write_replacing(&dirs.generation_file(), generated.to_string().as_bytes())
+            .map_err(|e| format!("could not record the index's age: {e}"))?;
+    }
+    Ok(())
 }
 
 /// The id of the version started last, if one was and it is a valid id.
@@ -621,27 +675,38 @@ mod tests {
         };
     }
 
-    /// The release tree for one linux-x64 version: an executable entry and a data file.
-    fn tree() -> HashMap<String, Vec<u8>> {
+    /// The manifest of the one linux-x64 version: an executable entry and a data file.
+    fn manifest_bytes() -> Vec<u8> {
         let (entry_sha, data_sha) = (vox_dist::sha256_hex(ENTRY), vox_dist::sha256_hex(DATA));
-        let manifest = serde_json::to_vec(&serde_json::json!({
+        serde_json::to_vec(&serde_json::json!({
             "schema": 1, "version": ID, "platform": "linux-x64", "entry": "vox-client",
             "files": [
                 { "path": "vox-client", "sha256": entry_sha, "size": ENTRY.len(), "exec": true },
                 { "path": "data/blocks.json", "sha256": data_sha, "size": DATA.len(), "exec": false },
             ],
         }))
-        .unwrap();
-        let index = serde_json::to_vec(&serde_json::json!({
-            "schema": 1, "generated": 1795700000,
+        .unwrap()
+    }
+
+    /// An index dated `generated`, with stable pointing at the version whose manifest is `manifest`.
+    fn index_doc(generated: u64, manifest: &[u8]) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "generated": generated,
             "channels": { "stable": ID },
             "versions": [{
                 "id": ID, "protocol": 14, "released": 1795700000,
                 "platforms": { "linux-x64": {
-                    "sha256": vox_dist::sha256_hex(&manifest), "size": manifest.len() } },
+                    "sha256": vox_dist::sha256_hex(manifest), "size": manifest.len() } },
             }],
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    /// The release tree for one linux-x64 version: its index, manifest, objects and the API answer.
+    fn tree() -> HashMap<String, Vec<u8>> {
+        let (entry_sha, data_sha) = (vox_dist::sha256_hex(ENTRY), vox_dist::sha256_hex(DATA));
+        let manifest = manifest_bytes();
+        let index = index_doc(1795700000, &manifest);
         let sig = hex(&signing_key().sign(&index).to_bytes());
         HashMap::from([
             ("/dl/index.json".to_string(), index),
@@ -663,7 +728,7 @@ mod tests {
     }
 
     fn install_stable(dl: &Dl, dirs: &Dirs) -> Result<Option<String>, String> {
-        let index = dl.fetch_index()?;
+        let index = dl.fetch_index(dirs)?;
         install_version(dl, dirs, &index, ID, Platform::LinuxX64, &|_| {})
     }
 
@@ -674,7 +739,7 @@ mod tests {
         let dirs = Dirs::new(tmp.0.clone());
         let dl = dl_for(&server);
         let progress = Mutex::new(Vec::new());
-        let index = dl.fetch_index().unwrap();
+        let index = dl.fetch_index(&dirs).unwrap();
         let note = install_version(&dl, &dirs, &index, ID, Platform::LinuxX64, &|p| {
             lock(&progress).push(p)
         })
@@ -726,7 +791,9 @@ mod tests {
         let server = Server::start(tree());
         let other = hex(&signing_key().sign(b"something else").to_bytes());
         server.set("/dl/index.json.sig", other.into_bytes());
-        let err = dl_for(&server).fetch_index().unwrap_err();
+        let tmp = TempDir::new();
+        let dirs = Dirs::new(tmp.0.clone());
+        let err = dl_for(&server).fetch_index(&dirs).unwrap_err();
         assert!(err.contains("signature"), "{err}");
         assert_eq!(
             server.hits_on("/dl/index.json"),
@@ -748,7 +815,9 @@ mod tests {
             lock(&routes).insert("/dl/index.json.sig".to_string(), good);
         });
         dl.retry_wait = Duration::from_millis(400);
-        assert!(dl.fetch_index().is_ok());
+        let tmp = TempDir::new();
+        let dirs = Dirs::new(tmp.0.clone());
+        assert!(dl.fetch_index(&dirs).is_ok());
         fixer.join().unwrap();
     }
 
@@ -756,8 +825,35 @@ mod tests {
     fn an_index_over_the_cap_is_refused() {
         let server = Server::start(tree());
         server.set("/dl/index.json", vec![b' '; INDEX_MAX + 1]);
-        let err = dl_for(&server).fetch_index().unwrap_err();
+        let tmp = TempDir::new();
+        let dirs = Dirs::new(tmp.0.clone());
+        let err = dl_for(&server).fetch_index(&dirs).unwrap_err();
         assert!(err.contains("longer than"), "{err}");
+    }
+
+    #[test]
+    fn an_index_older_than_one_seen_is_refused() {
+        let server = Server::start(tree());
+        let tmp = TempDir::new();
+        let dirs = Dirs::new(tmp.0.clone());
+        let dl = dl_for(&server);
+        let manifest = manifest_bytes();
+        let serve = |generated: u64| {
+            let index = index_doc(generated, &manifest);
+            let sig = hex(&signing_key().sign(&index).to_bytes());
+            server.set("/dl/index.json", index);
+            server.set("/dl/index.json.sig", sig.into_bytes());
+        };
+        serve(100);
+        dl.fetch_index(&dirs).unwrap();
+        serve(99);
+        let err = dl.fetch_index(&dirs).unwrap_err();
+        assert!(err.contains("older than one already seen"), "{err}");
+        serve(100);
+        dl.fetch_index(&dirs).unwrap();
+        serve(101);
+        dl.fetch_index(&dirs).unwrap();
+        assert_eq!(index_generation(&dirs), 101);
     }
 
     #[test]
@@ -815,6 +911,9 @@ mod tests {
         let after = state(Ok(&dl), &dirs, "stable", Platform::LinuxX64);
         assert!(after.current_installed);
         assert_eq!(after.installed, vec![ID.to_string()]);
+        // Without the kept manifest a start would fail, so the page must offer Install.
+        fs::remove_file(dirs.manifest_file(ID)).unwrap();
+        assert!(!state(Ok(&dl), &dirs, "stable", Platform::LinuxX64).current_installed);
 
         server.set(
             "/api/version",

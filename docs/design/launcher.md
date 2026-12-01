@@ -1,6 +1,6 @@
 # Design: the desktop launcher
 
-- **Status:** proposed, 2026-12-01
+- **Status:** being built (phases 1 and 2 built; see the phase list), 2026-12-01
 - **Decisions:** [ADR 0007](../decisions/0007-launcher-updates-and-links.md) (release key, `vox://`)
 - **Builds on:** [signed release downloads](../help/verify-downloads.md) (`tools/release/pack.py`),
   [cloudflare-hosting.md](cloudflare-hosting.md) (the edge Worker, R2), the launch code
@@ -45,7 +45,8 @@ Tauri is locked down:
 
 - Capabilities allow only the launcher's own commands.
 - The webview loads only the bundled pages, under a strict content security policy.
-- There is no shell plugin. One Rust command starts `versions/<id>/vox-client` with arguments the
+- There is no shell plugin. One Rust command starts the version's entry (from its manifest:
+  `versions/<id>/vox-client`, or `Vox.app/Contents/MacOS/vox-client` on macOS) with arguments the
   launcher builds itself, never text from the page.
 
 ## Updates

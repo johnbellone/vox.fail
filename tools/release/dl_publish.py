@@ -3,6 +3,7 @@
 platform, and a new signed index.json (docs/design/launcher.md, "Formats (as built)").
 
     dl_publish.py --tag vX --protocol N --dest <dest> --vox-dist <vox-dist> [--key <public hex>]
+                  [--released <unix>] [--allow-older-channel]
                   --platform <p>=<folder>:<entry> [--platform ...]
 
     --dest s3://<bucket>  R2 through the aws CLI: --endpoint-url $R2_ENDPOINT, credentials from
@@ -12,10 +13,22 @@ platform, and a new signed index.json (docs/design/launcher.md, "Formats (as bui
                           before a new one is built on it, and the new index is checked after it
                           is signed. Required once an index exists: nothing is built on an index
                           that can't be checked.
+    --released <unix>     when the version was made. Default: the commit time of the tag (git log),
+                          so give it when the tag is not in the checkout.
+    --allow-older-channel let a channel move back to a version released later than this one. It
+                          warns. Without it, such a publish is refused before anything is uploaded.
     VOX_RELEASE_KEY       the seed that signs the index (vox-dist sign reads it; never printed).
 
-Order: the files, then the manifests, then index.json, then index.json.sig. Objects are named
-by their SHA-256 and never change; the index is short-lived (max-age 60). Standard library only.
+Channels: a tag with a dash (a pre-release, such as v0.4.0-rc1) moves only the beta channel; any
+other tag moves beta and stable. The new version is always listed.
+
+Order: the index already published is checked first; then the files, then the manifests, then
+index.json, then index.json.sig. Objects are named by their SHA-256 and never change; the index is
+short-lived (max-age 60). Standard library only.
+
+If a run fails after it uploaded files or manifests, re-run the failed job: the same bytes are
+found there and are not sent again. A rebuild that changes a manifest's bytes (a re-signed macOS
+app, say) is refused for that tag, because a published version doesn't change: publish a new tag.
 """
 
 import argparse
@@ -188,6 +201,34 @@ def source_of(folder, rel):
     return folder.joinpath(*parts)
 
 
+def tag_time(tag):
+    """The tag's commit time, in unix seconds: when the version was made. The channel rule
+    compares these, so it uses the tag's own time, not the time of this publish."""
+    proc = subprocess.run(["git", "log", "-1", "--format=%ct", tag, "--"],
+                          capture_output=True, text=True)
+    text = proc.stdout.strip()
+    if proc.returncode != 0 or not text.isdigit():
+        fail(f"no commit time for {tag} (the tag is not in this checkout): give --released <unix>")
+    return int(text)
+
+
+def check_channels(index_bytes, tag, released, allow_older):
+    """The channel rule. A channel never moves to a version released later than this one, unless
+    allow_older is given (then it warns). Runs on an index already checked with the key."""
+    index = json.loads(index_bytes)
+    released_of = {v["id"]: v["released"] for v in index["versions"]}
+    moves = ["beta"] if "-" in tag else ["beta", "stable"]
+    for channel in moves:
+        target = index["channels"].get(channel)
+        if target is None or target == tag:
+            continue
+        if released_of[target] > released:
+            message = f"{channel} is on {target}, released after {tag}"
+            if not allow_older:
+                fail(f"{message}; refusing to move it back (give --allow-older-channel to do it)")
+            print(f"warning: {message}; moving {channel} back to {tag} (--allow-older-channel)")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Publish the launcher's downloads (/dl).")
     ap.add_argument("--tag", required=True)
@@ -195,6 +236,8 @@ def main():
     ap.add_argument("--dest", required=True)
     ap.add_argument("--vox-dist", required=True)
     ap.add_argument("--key")
+    ap.add_argument("--released", type=int, metavar="UNIX")
+    ap.add_argument("--allow-older-channel", action="store_true")
     ap.add_argument("--platform", action="append", required=True, metavar="P=FOLDER:ENTRY")
     args = ap.parse_args()
 
@@ -208,6 +251,9 @@ def main():
     vox_dist = Path(args.vox_dist)
     if not vox_dist.is_file():
         fail(f"--vox-dist {vox_dist} is not a file")
+    released = args.released if args.released is not None else tag_time(args.tag)
+    if not 0 <= released < 1 << 64:
+        fail("--released must be a whole number of unix seconds")
     platforms = [parse_platform(spec) for spec in args.platform]
     names = [name for name, _, _ in platforms]
     if len(set(names)) != len(names):
@@ -220,6 +266,27 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="dl-publish-") as d:
         tmp = Path(d)
+
+        # 0. the index already published, checked before anything is built on it or uploaded. A
+        # refused channel move stops the run here, before any upload.
+        old_index = store.get("index.json")
+        old_sig = store.get("index.json.sig")
+        old_path = None
+        if old_index is not None or old_sig is not None:
+            if key is None:
+                fail("index.json is already published: give --key so it can be checked first")
+            if old_index is None or old_sig is None:
+                fail("index.json and index.json.sig must both be there")
+            old_path = tmp / "old-index.json"
+            old_sig_path = tmp / "old-index.json.sig"
+            old_path.write_bytes(old_index)
+            old_sig_path.write_bytes(old_sig)
+            run([str(vox_dist), "verify", str(old_path), str(old_sig_path), "--key", key],
+                "checking the current index.json", show=True)
+            print("index.json: checked")
+            check_channels(old_index, tag, released, args.allow_older_channel)
+        else:
+            print("no index.json yet: starting one")
 
         # a. one manifest per platform, from the staged folder
         manifests = {}
@@ -260,29 +327,10 @@ def main():
             else:
                 fail(f"{key_name} is published with other bytes; a published version doesn't change")
 
-        # d. the index now there, checked before a new one is built on it
-        old_index = store.get("index.json")
-        old_sig = store.get("index.json.sig")
-        old_path = None
-        if old_index is not None or old_sig is not None:
-            if key is None:
-                fail("index.json is already published: give --key so it can be checked first")
-            if old_index is None or old_sig is None:
-                fail("index.json and index.json.sig must both be there")
-            old_path = tmp / "old-index.json"
-            old_sig_path = tmp / "old-index.json.sig"
-            old_path.write_bytes(old_index)
-            old_sig_path.write_bytes(old_sig)
-            run([str(vox_dist), "verify", str(old_path), str(old_sig_path), "--key", key],
-                "checking the current index.json", show=True)
-            print("index.json: checked")
-        else:
-            print("no index.json yet: starting one")
-
-        # e. the new index, signed; checked again when a key is given
+        # d. the new index, signed; checked again when a key is given
         index_out = tmp / "index.json"
         cmd = [str(vox_dist), "index", "--out", str(index_out), "--add", tag,
-               "--protocol", str(args.protocol)]
+               "--protocol", str(args.protocol), "--released", str(released)]
         if old_path is not None:
             cmd += ["--old", str(old_path)]
         for name in names:
@@ -299,7 +347,7 @@ def main():
                 "checking the new index", show=True)
         print("index.json: built and signed")
 
-        # f. the index, then its signature. Between the two uploads a launcher can read the new
+        # e. the index, then its signature. Between the two uploads a launcher can read the new
         # index with the old signature: the check fails there, and the launcher retries
         # (docs/design/launcher.md).
         store.put("index.json", index_out, INDEX_CACHE, "application/json")

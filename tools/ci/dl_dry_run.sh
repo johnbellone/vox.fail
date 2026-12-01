@@ -2,11 +2,13 @@
 # The launcher downloads' dry run, with no bucket: what the docs job of .github/workflows/ci.yml
 # runs, and what to run by hand to try tools/release/dl_publish.py before the first real publish.
 #
-# It makes a dry-run release key, stages three fake platform folders (linux, windows, macos),
-# and publishes two versions into a folder (dir:, not R2): v0.0.1 (stable and beta), then
+# It makes a dry-run release key, stages fake platform folders (linux, windows, macos),
+# and publishes versions into a folder (dir:, not R2): v0.0.1 (stable and beta), then
 # v0.0.2-rc1 (beta only), which shares one unchanged file with the first. Then it checks the
 # index (both versions, the channels), vox-dist verify, that the shared file is one object, and
-# that every object is named by the SHA-256 of its bytes. Uploads nothing.
+# that every object is named by the SHA-256 of its bytes. Then the channel rule: an older tag
+# (v0.0.0, released before both) is refused and uploads nothing; with --allow-older-channel it
+# is listed and moves the channels back, with a warning, in a copy of the folder. Uploads nothing.
 #
 # Needs bash, python3, cargo (to build vox-dist), GNU sed and awk.
 set -euo pipefail
@@ -45,19 +47,22 @@ stage() {  # stage <folder> <version>
 }
 
 dl="$tmp/dl"
-publish() {  # publish <tag> <folder>
-  python3 tools/release/dl_publish.py --tag "$1" --protocol "$protocol" --dest "dir:$dl" \
-    --vox-dist "$vox" --key "$public" \
-    --platform "linux-x64=$2/linux:vox-client" \
-    --platform "windows-x64=$2/windows:vox-client.exe" \
-    --platform "macos-universal=$2/macos:Vox.app/Contents/MacOS/vox-client"
+publish() {  # publish <tag> <folder> <released-unix> <dest-folder> [extra dl_publish.py flags]
+  local tag=$1 folder=$2 released=$3 dest=$4
+  shift 4
+  python3 tools/release/dl_publish.py --tag "$tag" --protocol "$protocol" --dest "dir:$dest" \
+    --vox-dist "$vox" --key "$public" --released "$released" "$@" \
+    --platform "linux-x64=$folder/linux:vox-client" \
+    --platform "windows-x64=$folder/windows:vox-client.exe" \
+    --platform "macos-universal=$folder/macos:Vox.app/Contents/MacOS/vox-client"
 }
 
+# the release times are given: the dry run's tags are not in git
 stage "$tmp/stage-1" v0.0.1
-publish v0.0.1 "$tmp/stage-1" || fail "dl_publish.py failed for v0.0.1"
+publish v0.0.1 "$tmp/stage-1" 1700000000 "$dl" || fail "dl_publish.py failed for v0.0.1"
 
 stage "$tmp/stage-2" v0.0.2-rc1
-publish v0.0.2-rc1 "$tmp/stage-2" > "$tmp/second.log" || { cat "$tmp/second.log" >&2; fail "dl_publish.py failed for v0.0.2-rc1"; }
+publish v0.0.2-rc1 "$tmp/stage-2" 1700000100 "$dl" > "$tmp/second.log" || { cat "$tmp/second.log" >&2; fail "dl_publish.py failed for v0.0.2-rc1"; }
 cat "$tmp/second.log"
 grep -qF "already there" "$tmp/second.log" || fail "the second publish sent the shared file again"
 echo "publish: two versions published; the shared file was not sent twice"
@@ -92,5 +97,37 @@ assert uses == 6, uses
 assert objects.count(blocks) == 1
 print(f"objects: {len(objects)}, named by sha256; the shared data/blocks.json is one object used {uses} times")
 PY
+
+# an older tag after a newer one: beta and stable would move back, so the publish is refused
+# before anything is uploaded, and the channels stay where they were
+stage "$tmp/stage-3" v0.0.0
+if publish v0.0.0 "$tmp/stage-3" 1690000000 "$dl" > "$tmp/older.log" 2>&1; then
+  cat "$tmp/older.log" >&2
+  fail "an older tag moved a channel back without --allow-older-channel"
+fi
+grep -qF "refusing to move it back" "$tmp/older.log" || { cat "$tmp/older.log" >&2; fail "the refusal did not say why"; }
+[[ ! -e "$dl/v/v0.0.0" ]] || fail "a refused publish uploaded manifests"
+python3 - "$dl" <<'PY' || fail "the refused publish changed the index"
+import json, pathlib, sys
+index = json.loads((pathlib.Path(sys.argv[1]) / "index.json").read_text())
+assert index["channels"] == {"stable": "v0.0.1", "beta": "v0.0.2-rc1"}, index["channels"]
+PY
+echo "publish: an older tag was refused; nothing uploaded; the channels stay"
+
+# the same older tag with --allow-older-channel, into a copy of the folder: it is listed, the
+# channels move back, and the publish says so
+cp -r "$dl" "$tmp/dl-old"
+publish v0.0.0 "$tmp/stage-3" 1690000000 "$tmp/dl-old" --allow-older-channel > "$tmp/flag.log" 2>&1 \
+  || { cat "$tmp/flag.log" >&2; fail "dl_publish.py failed with --allow-older-channel"; }
+grep -qF "warning: stable is on v0.0.1" "$tmp/flag.log" || { cat "$tmp/flag.log" >&2; fail "no warning with --allow-older-channel"; }
+"$vox" verify "$tmp/dl-old/index.json" "$tmp/dl-old/index.json.sig" --key "$public" || fail "vox-dist verify failed on the copy"
+python3 - "$tmp/dl-old" <<'PY' || fail "--allow-older-channel did not list the version and move the channels"
+import json, pathlib, sys
+index = json.loads((pathlib.Path(sys.argv[1]) / "index.json").read_text())
+ids = sorted(v["id"] for v in index["versions"])
+assert ids == ["v0.0.0", "v0.0.1", "v0.0.2-rc1"], ids
+assert index["channels"] == {"stable": "v0.0.0", "beta": "v0.0.0"}, index["channels"]
+PY
+echo "publish: --allow-older-channel listed v0.0.0 and warned; the channels moved back"
 
 echo "dl_dry_run: ok"

@@ -232,7 +232,7 @@ async fn install_channel(app: AppHandle, channel: String) -> Result<(), String> 
             return Err("close the game before installing".to_string());
         }
         let config = dl::config()?;
-        let index = config.fetch_index()?;
+        let index = config.fetch_index(&dirs)?;
         let id = dl::channel_version(&index, &channel, platform)?.id.clone();
         log_line(
             &handle,
@@ -310,7 +310,7 @@ fn start_channel(
         return Err("the game is already running".to_string());
     }
     let config = dl::config()?;
-    let index = config.fetch_index()?;
+    let index = config.fetch_index(dirs)?;
     let version = dl::channel_version(&index, channel, platform)?;
     // An unknown protocol (offline, or the directory is down) does not stop play.
     if let Ok(worlds) = config.fetch_protocol()
