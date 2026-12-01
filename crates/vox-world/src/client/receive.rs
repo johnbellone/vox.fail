@@ -442,10 +442,15 @@ pub fn receive(
                     }
                     // an applied Put or Remove: the editor (edit mode only) tells the page
                     ToClient::EntityDone { id, entity, seq } => {
-                        if let (Some(out), Some(st)) = (editor.as_mut(), editing.as_mut())
-                            && let Some(ev) = st.done(id, entity, seq)
-                        {
-                            out.0.push(ev);
+                        if let (Some(out), Some(st)) = (editor.as_mut(), editing.as_mut()) {
+                            // the entity's state as the server now has it, before its echo: a new
+                            // portal's key (the directory's) is learned for the undo steps
+                            if let Some((_, now)) = entities.map.get(&entity) {
+                                st.applied_as(id, now);
+                            }
+                            if let Some(ev) = st.done(id, entity, seq) {
+                                out.0.push(ev);
+                            }
                         }
                     }
                     ToClient::Notice { text } => {

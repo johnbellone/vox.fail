@@ -680,7 +680,8 @@ pub(crate) struct UpdatePortal {
     yaw: f32,
 }
 
-/// Removing one of the account's own portals (`/api/world/portal/remove`). Nothing is refunded.
+/// Removing one of the account's own portals (`/api/world/portal/remove`). A portal the account
+/// placed within `REFUND_WITHIN` seconds is refunded its Authority; an older one is not.
 #[derive(Deserialize)]
 pub(crate) struct RemovePortal {
     world: String,
@@ -957,24 +958,29 @@ pub(crate) async fn update_portal(State(d): State<Directory>, h: HeaderMap, Json
 }
 
 /// Removes one of a player's own portals in a world: the portal, its key and the pointers at it
-/// go, and nothing is refunded (a portal taken back within a minute is `refund_portal`'s). A
-/// portal that is someone else's, or gone, is `removed: false`.
+/// go. A portal the account placed within the last `REFUND_WITHIN` seconds is refunded its
+/// Authority, in the same transaction, so a repeat finds nothing and pays nothing (`refunded`
+/// says which). An older one is removed with no refund. A portal that is someone else's, or
+/// gone, is `removed: false`.
 pub(crate) async fn remove_portal(State(d): State<Directory>, h: HeaderMap, Json(r): Json<RemovePortal>) -> Res<Json<Value>> {
     d.from_world(&h)?;
     d.world(&r.world)?;
     let mut db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
     let tx = db.transaction().map_err(oops)?;
-    let mine = tx
-        .query_row("SELECT 1 FROM portals WHERE id = ?1 AND world = ?2 AND owner = ?3", params![r.key, r.world, r.account as i64], |_| Ok(()))
+    let created: Option<i64> = tx
+        .query_row("SELECT created FROM portals WHERE id = ?1 AND world = ?2 AND owner = ?3", params![r.key, r.world, r.account as i64], |row| row.get(0))
         .optional()
-        .map_err(oops)?
-        .is_some();
-    if !mine {
+        .map_err(oops)?;
+    let Some(created) = created else {
         return Ok(Json(json!({ "removed": false })));
-    }
+    };
+    let refunded = created >= now().saturating_sub(REFUND_WITHIN) as i64;
     drop_portal(&tx, r.account, r.key)?;
+    if refunded {
+        mint(&tx, r.account, AUTH, COST_PORTAL, &format!("portal {} taken back within a minute: refunded", r.key)).map_err(oops)?;
+    }
     tx.commit().map_err(oops)?;
-    Ok(Json(json!({ "removed": true })))
+    Ok(Json(json!({ "removed": true, "refunded": refunded })))
 }
 
 /// Takes back a portal a world made a moment ago (its plot or rights went before the answer
