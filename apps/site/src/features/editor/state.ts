@@ -110,9 +110,11 @@ export interface Rights {
   plots: number;
 }
 
-/** The editor's tool state. The fill, brush, view and play choices are the page's own (the client
- *  sends no event back for them), so the page sets them when it sends them; the slice, box, last
- *  fill and rights are the client's, and the page takes them from its events. */
+/** The editor's tool state. The fill mode and brush are the page's own (the client sends no event
+ *  back for them), so the page sets them when it sends them. The slice, view, play, box, last fill
+ *  and rights are the client's: the page takes them from its events (the keys V, P and the slice
+ *  change them too). The page also sets the view and play when it sends them, so the header does
+ *  not wait for the echo. */
 export interface ToolState {
   fillMode: FillChoice;
   /** the block a Replace fill writes over; null until one is chosen */
@@ -144,17 +146,25 @@ export function startTools(): ToolState {
 }
 
 /** The tool state after an event. Any other event leaves it as it was (the same object). A new world
- *  (`ready`) drops the box and the last fill, since both belong to the world they were made in. */
+ *  (`ready`) drops the box and the last fill, since both belong to the world they were made in, and
+ *  goes back to a Solid fill with no Replace block: the new palette may not have the old one. */
 export function toolStateOf(t: ToolState, e: Event): ToolState {
   switch (e.type) {
     case "ready":
-      return { ...t, box: null, lastFill: null };
+      return { ...t, fillMode: "solid", replaceFrom: null, box: null, lastFill: null };
     case "box":
       return { ...t, box: { min: e.min, max: e.max, cells: e.cells, why: e.why } };
+    case "no_box":
+      return { ...t, box: null };
     case "fill_done":
-      return { ...t, lastFill: { changed: e.changed, left: e.left } };
+      // an undo or redo answers with a null ref: it is not the page's fill, so it has no count to show
+      return e.ref === null ? t : { ...t, lastFill: { changed: e.changed, left: e.left } };
     case "slice":
       return { ...t, slice: e.top };
+    case "view":
+      return { ...t, view: e.mode };
+    case "play":
+      return { ...t, playing: e.on };
     case "rights":
       return { ...t, rights: { editor: e.editor, plots: e.plots } };
     default:

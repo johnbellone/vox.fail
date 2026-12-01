@@ -28,7 +28,7 @@ pub mod slice;
 pub mod undo;
 pub mod view;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bevy::prelude::*;
 use crate::client::HAND_REQUESTS;
@@ -97,6 +97,11 @@ pub struct EditorState {
     pub fill_request: Option<Option<u32>>,
     /// the page's `ref` for each box fill sent and not yet answered, by the client's number
     fill_refs: BTreeMap<u32, u32>,
+    /// the box fills sent and not yet answered, by the client's number (the Box tool waits on them)
+    fills_out: BTreeSet<u32>,
+    /// the answers to `fills_out` since the Box tool last looked: the number, and true when the fill
+    /// was finished (false when it was refused). Taken by the Box tool each frame.
+    pub(crate) fill_answers: Vec<(u32, bool)>,
     pub selected: Option<u32>,
     /// an entity the camera should fly to; taken by the edit camera
     pub fly_to: Option<u32>,
@@ -166,6 +171,8 @@ impl EditorState {
         self.fill_from = None;
         self.fill_request = None;
         self.fill_refs.clear();
+        self.fills_out.clear();
+        self.fill_answers.clear();
     }
 
     /// The world says it has sent everything it has: tell the page the whole list next.
@@ -223,6 +230,9 @@ impl EditorState {
             }
             undo::Refusal::Kept | undo::Refusal::NoStep => why.to_string(),
         };
+        if self.fills_out.remove(&id) {
+            self.fill_answers.push((id, false));
+        }
         // a box fill is not tracked with the entity edits: its page ref is kept apart
         let mut page = self.fill_refs.remove(&id);
         if let Some(i) = self.tracked.iter().position(|t| t.id == id) {
@@ -250,8 +260,11 @@ impl EditorState {
     /// keeps it (see `History::fill_done`); the page hears `FillDone` with the `ref` it was sent
     /// under, if any. None for an id this client does not track.
     pub(crate) fn fill_done(&mut self, id: u32, changed: u32, left: u32) -> Option<Event> {
-        if !self.history.fill_done(id) {
+        if !self.history.fill_done(id, changed) {
             return None;
+        }
+        if self.fills_out.remove(&id) {
+            self.fill_answers.push((id, true));
         }
         let page = self.fill_refs.remove(&id);
         Some(Event::FillDone { r#ref: page, changed, left })
@@ -284,6 +297,8 @@ impl Plugin for EditorPlugin {
             // the layer slice: its keys after the view has moved the focus, and its layer copied to the
             // client before the controls read the pointer's ray
             .add_systems(Update, (slice::slice_keys, slice::sync_pick_top).chain().after(view::view_input).before(crate::client::controls))
+            // what the page mirrors from the keys: the slice, the view's mode and play mode
+            .add_systems(Update, (report_slice, report_view).after(EditorSystems).after(view::view_input).after(slice::slice_keys).after(view::play_key))
             .add_systems(Update, slice::draw_grid)
             // the slice's height into the block and fluid materials, after the slice has been set this frame
             .add_systems(Update, slice::apply_slice.after(slice::slice_keys).after(view::view_input))
@@ -462,9 +477,9 @@ fn apply_commands(
                 continue;
             }
             Command::Slice { top } => {
+                // the page hears the slice from `report_slice`, whichever way it changed
                 if let Some(s) = editor_slice.as_deref_mut() {
                     s.top = *top;
-                    outbox.0.push(Event::Slice { top: *top });
                 }
                 continue;
             }
@@ -570,11 +585,11 @@ fn fill_message(id: u32, spec: FillSpec) -> ToServer {
 
 /// Sends a box fill as the author's own change: numbered like an edit, kept as a fill step when
 /// the server finishes it (`fill_done`), and answered to the page under `page_ref` when it has
-/// one. Returns the `Offline` refusal for the page when there is no link to send it on; nothing
-/// is sent then.
-pub fn send_fill(w: &WorldClient, state: &mut EditorState, spec: FillSpec, page_ref: Option<u32>) -> Option<Event> {
+/// one. Returns the number it was sent under (the Box tool waits on that answer). Returns the
+/// `Offline` refusal for the page when there is no link to send it on; nothing is sent then.
+pub fn send_fill(w: &WorldClient, state: &mut EditorState, spec: FillSpec, page_ref: Option<u32>) -> Result<u32, Event> {
     if !w.linked() {
-        return Some(Event::Refused {
+        return Err(Event::Refused {
             id: 0,
             r#ref: page_ref,
             why: "Offline".into(),
@@ -583,6 +598,10 @@ pub fn send_fill(w: &WorldClient, state: &mut EditorState, spec: FillSpec, page_
     }
     let id = state.fresh_id();
     state.history.sent_fill(id, spec);
+    state.fills_out.insert(id);
+    while state.fills_out.len() > MAX_TRACKED {
+        state.fills_out.pop_first();
+    }
     if let Some(page) = page_ref {
         state.fill_refs.insert(id, page);
         while state.fill_refs.len() > MAX_TRACKED {
@@ -590,7 +609,7 @@ pub fn send_fill(w: &WorldClient, state: &mut EditorState, spec: FillSpec, page_
         }
     }
     w.send_entity(&fill_message(id, spec));
-    None
+    Ok(id)
 }
 
 /// The palette's id of the block called `name`, if this world has one.
@@ -677,6 +696,32 @@ fn send_presence(w: Res<WorldClient>, mut state: ResMut<EditorState>, mut outbox
     if let Some(up) = link_news(state.link_sent, w.linked()) {
         state.link_sent = Some(up);
         outbox.0.push(Event::Link { up });
+    }
+}
+
+/// Tells the page the layer slice whenever it changes, however it changed: the page's command, or
+/// the keys (`slice_keys`). Compared with the last value told, not by change detection, since the
+/// view and the slice are borrowed mutably on frames they do not change.
+fn report_slice(slice: Res<slice::EditorSlice>, mut told: Local<Option<Option<i32>>>, mut outbox: ResMut<EditorOutbox>) {
+    if *told != Some(slice.top) {
+        *told = Some(slice.top);
+        outbox.0.push(Event::Slice { top: slice.top });
+    }
+}
+
+/// Tells the page the view's mode and play mode, each when it changes (the page mirrors V and P).
+fn report_view(view: Res<view::EditorView>, mut told: Local<(Option<ViewChoice>, Option<bool>)>, mut outbox: ResMut<EditorOutbox>) {
+    let mode = match view.mode {
+        view::ViewMode::Orbit => ViewChoice::Orbit,
+        view::ViewMode::Plan => ViewChoice::Plan,
+    };
+    if told.0 != Some(mode) {
+        told.0 = Some(mode);
+        outbox.0.push(Event::View { mode });
+    }
+    if told.1 != Some(view.playing) {
+        told.1 = Some(view.playing);
+        outbox.0.push(Event::Play { on: view.playing });
     }
 }
 

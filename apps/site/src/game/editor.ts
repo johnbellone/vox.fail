@@ -186,9 +186,15 @@ export type Event =
   /** a box fill ended: the page's ref for it (null for an undo or redo), cells written and cells left */
   | { type: "fill_done"; ref: number | null; changed: number; left: number }
   /** the Box tool's box: its corners, its cell count, and the reason the rules refuse it (null: they allow it) */
-  | { type: "box"; min: [number, number, number]; max: [number, number, number]; cells: number; why: string | null }
+  | { type: "box"; min: [number, number, number]; max: [number, number, number]; cells: number; why: string | null; reason?: string | null }
   /** the layer slice is at this top layer, or off (null) */
   | { type: "slice"; top: number | null }
+  /** the view's mode, when it changes (V) */
+  | { type: "view"; mode: ViewChoice }
+  /** play mode, when it changes (P) */
+  | { type: "play"; on: boolean }
+  /** the Box tool's box is gone: the page drops the box it was told of */
+  | { type: "no_box" }
   /** the author's rights: may edit any box, and how many plots they may build in */
   | { type: "rights"; editor: boolean; plots: number };
 
@@ -593,15 +599,21 @@ export function readEvent(v: unknown): Event | null {
         ? { type: "fill_done", ref: v.ref, changed: v.changed, left: v.left }
         : null;
     case "box":
-      return has(v, ["min", "max", "cells", "why"]) &&
+      return has(v, ["min", "max", "cells", "why", "reason"]) &&
         isIntVec3(v.min) &&
         isIntVec3(v.max) &&
         isU32(v.cells) &&
-        isOpt(v.why, isStr)
-        ? { type: "box", min: v.min, max: v.max, cells: v.cells, why: v.why }
+        isOpt(v.why, isStr) && isOpt(v.reason, isStr)
+        ? { type: "box", min: v.min, max: v.max, cells: v.cells, why: v.why, reason: v.reason }
         : null;
     case "slice":
       return has(v, ["top"]) && isOpt(v.top, isI32) ? { type: "slice", top: v.top } : null;
+    case "view":
+      return has(v, ["mode"]) && isViewChoice(v.mode) ? { type: "view", mode: v.mode } : null;
+    case "play":
+      return has(v, ["on"]) && typeof v.on === "boolean" ? { type: "play", on: v.on } : null;
+    case "no_box":
+      return { type: "no_box" };
     case "rights":
       return has(v, ["editor", "plots"]) && typeof v.editor === "boolean" && isU32(v.plots)
         ? { type: "rights", editor: v.editor, plots: v.plots }

@@ -188,8 +188,10 @@ export function EditorPage() {
           // a new world opens on the Select tool: the page and the client both go back to it, so the
           // rail's highlight and the client's tool agree
           setTool("select");
+          // and a Solid fill, the one the reset state above holds (the client's fill mode starts there too)
           try {
             sendCommand({ type: "tool", tool: "select" });
+            sendCommand(fillModeCommand("solid", null));
           } catch (err) {
             setNotice(messageOf(err));
           }
@@ -232,8 +234,11 @@ export function EditorPage() {
           setNodePreview({ node: e.node, blocks: e.blocks, tooBig: e.too_big });
           break;
         case "box":
+        case "no_box":
         case "fill_done":
         case "slice":
+        case "view":
+        case "play":
         case "rights":
           setTools((prev) => toolStateOf(prev, e));
           break;

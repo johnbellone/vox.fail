@@ -20,11 +20,11 @@ interface Props {
   onProp: (hash: string) => void;
   /** the catalogue the page loaded */
   catalogue: Catalogue;
-  /** the fill mode the Box tool and the Blocks tool write with, and the block Replace writes over */
+  /** the fill mode the Box tool writes with, and the block Replace writes over */
   fillMode: FillChoice;
   replaceFrom: string | null;
   onFillMode: (mode: FillChoice, from: string | null) => void;
-  /** the Blocks tool's brush size */
+  /** the Blocks tool's brush size (the fill mode does not apply to a brush) */
   brush: Brush;
   onBrush: (size: Brush) => void;
 }
@@ -82,16 +82,7 @@ export function ToolRail({
         );
       })}
       {active === "blocks" ? (
-        <BlockPalette
-          palette={palette}
-          chosen={block}
-          onChoose={onBlock}
-          fillMode={fillMode}
-          replaceFrom={replaceFrom}
-          onFillMode={onFillMode}
-          brush={brush}
-          onBrush={onBrush}
-        />
+        <BlockPalette palette={palette} chosen={block} onChoose={onBlock} brush={brush} onBrush={onBrush} />
       ) : active === "box" ? (
         <FillModes palette={palette} fillMode={fillMode} replaceFrom={replaceFrom} onFillMode={onFillMode} />
       ) : active === "prop" ? (

@@ -1,8 +1,8 @@
-// The block palette, shown in the left column while the Blocks tool is held: the fill mode (what a
-// box fill writes, and the block a Replace fill writes over), the brush size, then every block of the
-// world (the names the client sent with `ready`), in a scrollable grid. Choosing one tells the
-// client to paint with it; the choice is the page's, the client checks the name against the
-// world's palette again. The fill mode alone is also shown while the Box tool is held (FillModes).
+// The block palette, shown in the left column while the Blocks tool is held: the brush size, then
+// every block of the world (the names the client sent with `ready`), in a scrollable grid. Choosing
+// one tells the client to paint with it; the choice is the page's, the client checks the name against
+// the world's palette again. The fill mode is shown only while the Box tool is held (FillModes): a
+// brush always fills solid (or only air), so the mode does not apply to it.
 
 import { Box, Button, SegmentedControl, Select, SimpleGrid, Stack, Text } from "@mantine/core";
 import type { Brush, Command, FillChoice } from "../../game/editor";
@@ -72,18 +72,14 @@ interface Props {
   palette: string[];
   chosen?: string;
   onChoose: (name: string) => void;
-  fillMode: FillChoice;
-  replaceFrom: string | null;
-  onFillMode: (mode: FillChoice, from: string | null) => void;
   brush: Brush;
   onBrush: (size: Brush) => void;
 }
 
-export function BlockPalette({ palette, chosen, onChoose, fillMode, replaceFrom, onFillMode, brush, onBrush }: Props) {
+export function BlockPalette({ palette, chosen, onChoose, brush, onBrush }: Props) {
   return (
     <Box>
-      <FillModes palette={palette} fillMode={fillMode} replaceFrom={replaceFrom} onFillMode={onFillMode} />
-      <Text fw={700} fz="sm" mt="md" mb="xs">
+      <Text fw={700} fz="sm" mb="xs">
         Brush
       </Text>
       <SegmentedControl

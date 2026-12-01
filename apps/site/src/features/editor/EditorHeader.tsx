@@ -3,9 +3,53 @@
 // undo), and whether the link to the world is up, with who else is here.
 
 import { Badge, Button, Group, NumberInput, SegmentedControl, Switch, Text } from "@mantine/core";
+import { useEffect, useState } from "react";
 import type { ViewChoice } from "../../game/editor";
 
 export type Mode = "basic" | "advanced";
+
+/** The slice's layer range: whole layers, as the client takes them. */
+const SLICE_MIN = -100000;
+const SLICE_MAX = 100000;
+
+/** The slice layer field. It holds its text as typed, and sends the layer on blur or Enter, not on
+ *  every keystroke (each send is a command to the client). An out-of-range or blank entry is put back
+ *  to the layer the client has. */
+function SliceLayer({ slice, onSlice }: { slice: number | null; onSlice: (top: number) => void }) {
+  const [draft, setDraft] = useState(slice === null ? "" : String(slice));
+  // the client's own layer (its key presses, or the Switch) replaces what was typed
+  useEffect(() => {
+    setDraft(slice === null ? "" : String(slice));
+  }, [slice]);
+  const commit = () => {
+    const n = Number(draft.trim());
+    if (draft.trim() !== "" && Number.isInteger(n) && n >= SLICE_MIN && n <= SLICE_MAX && n !== slice) {
+      onSlice(n);
+    } else {
+      setDraft(slice === null ? "" : String(slice));
+    }
+  };
+  return (
+    <NumberInput
+      size="xs"
+      w={90}
+      aria-label="Slice layer"
+      disabled={slice === null}
+      allowDecimal={false}
+      allowNegative
+      min={SLICE_MIN}
+      max={SLICE_MAX}
+      // no clamping as the field loses focus: an out-of-range entry is put back by commit, not moved
+      clampBehavior="none"
+      value={draft}
+      onChange={(v) => setDraft(String(v))}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") commit();
+      }}
+    />
+  );
+}
 
 interface Props {
   world: string;
@@ -75,17 +119,7 @@ export function EditorHeader({
           checked={slice !== null}
           onChange={(e) => onSlice(e.currentTarget.checked ? 0 : null)}
         />
-        <NumberInput
-          size="xs"
-          w={90}
-          aria-label="Slice layer"
-          disabled={slice === null}
-          allowDecimal={false}
-          value={slice ?? ""}
-          onChange={(v) => {
-            if (typeof v === "number") onSlice(v);
-          }}
-        />
+        <SliceLayer slice={slice} onSlice={onSlice} />
         <SegmentedControl
           size="xs"
           value={view}

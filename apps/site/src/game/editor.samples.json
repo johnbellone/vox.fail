@@ -397,6 +397,7 @@
         0,
         0
       ],
+      "reason": null,
       "type": "box",
       "why": null
     },
@@ -412,8 +413,12 @@
         0,
         0
       ],
+      "reason": "TooBig",
       "type": "box",
-      "why": "TooBig"
+      "why": "that's too big"
+    },
+    {
+      "type": "no_box"
     },
     {
       "top": 4,
@@ -422,6 +427,14 @@
     {
       "top": null,
       "type": "slice"
+    },
+    {
+      "mode": "plan",
+      "type": "view"
+    },
+    {
+      "on": true,
+      "type": "play"
     },
     {
       "editor": true,

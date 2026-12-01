@@ -2698,7 +2698,6 @@ impl WorldState {
     /// destinations, place, caps), then the world's own: the old place is in reach too (so a
     /// far entity cannot be dragged), and at most one Objective and one Settings. Reach is the
     /// player's streamed view when they have one, else 8 m from their eyes.
-
     fn judge(&self, edit: &Edit, role: Role, account: Option<u64>, at: Option<[f32; 3]>, view: Option<&Interest>) -> Result<(), EntityWhy> {
         let plots: Vec<PlotArea> = self.plots.iter().map(Plot::area).collect();
         let ground = |c: [i32; 3]| self.world.get(c) != 0;

@@ -37,8 +37,8 @@ pub fn anchor(choice: FillChoice, hit: Cell, normal: [i32; 3]) -> Cell {
 /// The cube a brush click fills: `size` blocks on a side, aligned to its own grid, and holding
 /// the target cell. The target is the hit cell's outer neighbour when `outer` (a place), else the
 /// hit cell itself (a break). `div_euclid` floors negative cells, so the grid holds across zero.
-/// The cube overwrites every block in it, so a 2 m or 4 m brush can replace blocks beside the
-/// one it points at.
+/// A place fills only the air in the cube (see `brush_spec`), so a 2 m or 4 m brush never replaces
+/// the blocks beside the one it points at.
 pub fn brush_box(hit: Cell, normal: [i32; 3], size: i32, outer: bool) -> (Cell, Cell) {
     let size = size.max(1);
     let target: Cell = std::array::from_fn(|i| {
@@ -95,6 +95,16 @@ pub fn step_height(min: Cell, max: Cell, delta: i32) -> Cell {
     let height = i64::from(max[1]) - i64::from(min[1]) + 1;
     let height = (height + i64::from(delta)).clamp(1, i64::from(MAX_FILL_SIDE)) as i32;
     [max[0], min[1].saturating_add(height - 1), max[2]]
+}
+
+/// The fill a brush click sends. A place writes `block` into the air of its cube and leaves every
+/// block that is there (`Replace` from air, `from: 0`). A break is solid air over the cube.
+pub fn brush_spec(min: Cell, max: Cell, place: bool, block: u16) -> FillSpec {
+    if place {
+        FillSpec { min, max, block, mode: FillMode::Replace { from: 0 } }
+    } else {
+        FillSpec { min, max, block: 0, mode: FillMode::Solid }
+    }
 }
 
 /// The fill the page's mode asks for, over the box `min..=max` (in any order). Clear is a Solid
@@ -157,6 +167,9 @@ pub enum BoxState {
     Dragging { start: Cell, end: Cell },
     /// the box's corners, in order, with its height set by the keys
     Sized { min: Cell, max: Cell },
+    /// a box sent as fill `id`, shown until that fill's answer: finished clears it, refused brings
+    /// it back to `Sized`. Nothing is edited meanwhile (Esc still drops it).
+    Sent { id: u32, min: Cell, max: Cell },
 }
 
 /// The Box tool's box and what the page was last told of it (so the page hears only changes).
@@ -186,6 +199,28 @@ fn chosen_block(w: &WorldClient, state: &EditorState) -> u16 {
         .unwrap_or_else(|| w.selected())
 }
 
+/// The sentence the page shows for a place the author stands in. It is the one `WorldClient::edit`
+/// shows for a block placed on the player.
+const STANDING: &str = "You're standing there";
+
+/// The local reason a fill is refused before the server sees it: a place (a block, not air) that
+/// would stand where the author does. None when the spec does not put a block on them.
+fn standing(w: &WorldClient, spec: &FillSpec) -> Option<(EntityWhy, String)> {
+    (spec.block != 0 && w.stands_in(spec.min, spec.max)).then(|| (EntityWhy::Blocked, STANDING.to_string()))
+}
+
+/// The cells the fill writes, and why it is refused: the rules' reason as the client judges it, or
+/// the local one (`standing`). The reason is with its sentence, as the page shows it.
+fn refusal(w: &WorldClient, spec: &FillSpec) -> (u32, Option<(EntityWhy, String)>) {
+    match judged(w, spec) {
+        (cells, Some(why)) => {
+            let text = why.to_string();
+            (cells, Some((why, text)))
+        }
+        (cells, None) => (cells, standing(w, spec)),
+    }
+}
+
 /// The `Box` event for the box `min..=max` as the page's mode and block would fill it.
 fn box_event(w: &WorldClient, state: &EditorState, min: Cell, max: Cell) -> Event {
     let (cells, why) = match spec_for(
@@ -195,17 +230,18 @@ fn box_event(w: &WorldClient, state: &EditorState, min: Cell, max: Cell) -> Even
         min,
         max,
     ) {
-        Some(spec) => judged(w, &spec),
+        Some(spec) => refusal(w, &spec),
         None => (
             fill_count(min, max, FillMode::Solid),
-            Some(EntityWhy::Invalid),
+            Some((EntityWhy::Invalid, EntityWhy::Invalid.to_string())),
         ),
     };
     Event::Box {
         min,
         max,
         cells,
-        why: why.map(|why| format!("{why:?}")),
+        why: why.as_ref().map(|(_, text)| text.clone()),
+        reason: why.map(|(why, _)| format!("{why:?}")),
     }
 }
 
@@ -217,7 +253,7 @@ fn send_box(
     min: Cell,
     max: Cell,
     page: Option<u32>,
-) -> Result<(), Event> {
+) -> Result<u32, Event> {
     let Some(spec) = spec_for(
         state.fill_mode,
         state.fill_from,
@@ -231,10 +267,18 @@ fn send_box(
             "a Replace needs the block it replaces",
         ));
     };
-    if let (_, Some(why)) = judged(w, &spec) {
-        return Err(refused(page, format!("{why:?}"), why.to_string()));
+    if let (_, Some((why, text))) = refusal(w, &spec) {
+        return Err(refused(page, format!("{why:?}"), text));
     }
-    send_fill(w, state, spec, page).map_or(Ok(()), Err)
+    send_fill(w, state, spec, page)
+}
+
+/// The box is gone: nothing is held, and the page hears `NoBox` if it had been told of the box.
+fn drop_box(tool: &mut BoxTool, outbox: &mut EditorOutbox) {
+    tool.state = BoxState::Idle;
+    if tool.told.take().is_some() {
+        outbox.0.push(Event::NoBox {});
+    }
 }
 
 /// Draws the box as an outline: green where the rules allow it, red where they refuse it.
@@ -271,6 +315,7 @@ pub fn box_tool(
     mut draw: Gizmos,
 ) {
     // a Fill from the page is taken whatever the tool: with no box held it is refused
+    let answers = std::mem::take(&mut state.fill_answers);
     let request = state.fill_request.take();
     let active = state.tool == Some(Tool::Box)
         && view.as_ref().is_some_and(|v| v.active)
@@ -278,9 +323,9 @@ pub fn box_tool(
         && w.ready
         && *mode != UiMode::Menu;
     if !active {
-        // the box goes with the tool, the view or the menu; nothing is sent
-        tool.state = BoxState::Idle;
-        tool.told = None;
+        // the box goes with the tool, the view or the menu; nothing is sent (a fill already sent
+        // is still answered, and its answer is then nothing here)
+        drop_box(&mut tool, &mut outbox);
         if let Some(page) = request {
             outbox
                 .0
@@ -295,6 +340,15 @@ pub fn box_tool(
     let target = w.target.map(|h| anchor(state.fill_mode, h.cell, h.normal));
     // the Box tool takes the click (controls does not repeat it), and claimed mouse is no press
     let press = actions.just_pressed(Action::Break) && !state.pointer_claimed;
+    // the answer to the box that waits for it: finished clears it, refused brings it back to adjust
+    for (id, ok) in answers {
+        match tool.state {
+            BoxState::Sent { id: held, min, max } if held == id => {
+                tool.state = if ok { BoxState::Idle } else { BoxState::Sized { min, max } };
+            }
+            _ => {}
+        }
+    }
     tool.state = match tool.state {
         BoxState::Idle => match target {
             Some(t) if press => BoxState::Dragging { start: t, end: t },
@@ -308,6 +362,7 @@ pub fn box_tool(
             let (min, max) = box_from_drag(start, target.unwrap_or(end), 1);
             BoxState::Sized { min, max }
         }
+        BoxState::Sent { .. } => tool.state,
         BoxState::Sized { min, max } => match target {
             Some(t) if press => BoxState::Dragging { start: t, end: t },
             _ => {
@@ -337,7 +392,7 @@ pub fn box_tool(
     let shown = match tool.state {
         BoxState::Idle => None,
         BoxState::Dragging { start, end } => Some(box_from_drag(start, end, 1)),
-        BoxState::Sized { min, max } => Some((min, max)),
+        BoxState::Sized { min, max } | BoxState::Sent { min, max, .. } => Some((min, max)),
     };
     match shown {
         Some((min, max)) => {
@@ -350,7 +405,11 @@ pub fn box_tool(
                 outbox.0.push(event);
             }
         }
-        None => tool.told = None,
+        None => {
+            if tool.told.take().is_some() {
+                outbox.0.push(Event::NoBox {});
+            }
+        }
     }
 
     // Enter sends without a `ref`; the page's Fill sends with its own. A Fill with no box is refused
@@ -358,9 +417,12 @@ pub fn box_tool(
     if let Some(page) = send {
         match tool.state {
             BoxState::Sized { min, max } => match send_box(&w, &mut state, min, max, page) {
-                Ok(()) => tool.state = BoxState::Idle,
+                Ok(id) => tool.state = BoxState::Sent { id, min, max },
                 Err(event) => outbox.0.push(event),
             },
+            BoxState::Sent { .. } if request.is_some() => {
+                outbox.0.push(refused(page, "Busy", "that box is already on its way"));
+            }
             _ if request.is_some() => {
                 outbox.0.push(refused(
                     page,
@@ -374,7 +436,8 @@ pub fn box_tool(
 }
 
 /// A click in edit mode with the Blocks tool, or no tool, is one fill of the brush's cube: placed
-/// on the clicked face's outer side with `block` (`place`), or broken to air. Returns false when
+/// on the clicked face's outer side with `block` (`place`, into the air only: see `brush_spec`), or
+/// broken to air. A place where the author stands is refused here (see `standing`). Returns false when
 /// the click is not the brush's (no editor, or another tool), and the caller edits as before.
 /// A refusal from the send goes to the page's outbox when there is one, else it is dropped.
 pub fn brush_click(
@@ -392,14 +455,16 @@ pub fn brush_click(
     }
     let size = brush_blocks(state.brush, w.block_size());
     let (min, max) = brush_box(hit, normal, size, place);
-    let spec = FillSpec {
-        min,
-        max,
-        block: if place { block } else { 0 },
-        mode: FillMode::Solid,
-    };
-    let refusal = send_fill(w, state, spec, None);
-    if let (Some(event), Some(outbox)) = (refusal, outbox) {
+    let spec = brush_spec(min, max, place, block);
+    if let Some((why, text)) = standing(w, &spec) {
+        if let Some(outbox) = outbox {
+            outbox.0.push(refused(None, format!("{why:?}"), text));
+        }
+        return true;
+    }
+    if let Err(event) = send_fill(w, state, spec, None)
+        && let Some(outbox) = outbox
+    {
         outbox.0.push(event);
     }
     true
@@ -467,6 +532,15 @@ mod tests {
         assert_eq!(brush_blocks(Brush::M1, 0.5), 2);
         // no block size: one block, not a division by zero
         assert_eq!(brush_blocks(Brush::M4, 0.0), 1);
+    }
+
+    #[test]
+    fn brush_place_fills_only_air_and_break_is_solid_air() {
+        let place = brush_spec([0, 0, 0], [3, 3, 3], true, 7);
+        assert_eq!(place.block, 7);
+        assert_eq!(place.mode, FillMode::Replace { from: 0 });
+        let brk = brush_spec([0, 0, 0], [3, 3, 3], false, 7);
+        assert_eq!((brk.block, brk.mode), (0, FillMode::Solid));
     }
 
     #[test]

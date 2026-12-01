@@ -1248,6 +1248,13 @@ impl WorldClient {
         self.meshes.iter().map(|(k, e)| (*k, *e))
     }
 
+    /// Whether the body stands in the box `min..=max`: one of its cells is one the body occupies.
+    /// A place there would put a block on the player, which `edit` refuses too. Only the body's
+    /// few cells are tested, so a big box costs no more than a small one.
+    pub fn stands_in(&self, min: [i32; 3], max: [i32; 3]) -> bool {
+        self.body.blocked(&|c| (0..3).all(|i| c[i] >= min[i] && c[i] <= max[i]), self.body.pos)
+    }
+
     /// Make an edit: shown now, sent to the server.
     fn edit(&mut self, cell: [i32; 3], block: u16) {
         if block != 0 && self.body.blocked(&|c| c == cell, self.body.pos) {
@@ -1681,8 +1688,7 @@ mod tests {
 
     #[test]
     fn view_from_loses_to_an_arrival() {
-        let mut w = WorldClient::default();
-        w.view_from = Some([200.5, 0.0, 0.5]);
+        let mut w = WorldClient { view_from: Some([200.5, 0.0, 0.5]), ..Default::default() };
         let a = w.arrival([10.5, 0.0, 10.5], 0.0);
         w.arrival = Some(a);
         assert_eq!(w.view_now().centre, ChunkKey::of([10, 0, 10]), "the arrival is where the world puts us");

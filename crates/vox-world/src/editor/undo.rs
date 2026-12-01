@@ -194,8 +194,9 @@ impl History {
     /// The server finished the box fill `id`, or the undo or redo of one (`FillDone`). A new fill
     /// becomes the newest undo step and clears redo, as an own change does. The answer to an
     /// undo moves the step to redo; the answer to a redo makes it the newest undo step again, under
-    /// the new number. False when `id` is not a fill this history tracks.
-    pub fn fill_done(&mut self, id: u32) -> bool {
+    /// the new number. A new fill that wrote no cell (`changed` is 0) is no step: nothing to undo,
+    /// and redo is left as it was. False when `id` is not a fill this history tracks.
+    pub fn fill_done(&mut self, id: u32, changed: u32) -> bool {
         let is_fill = match self.sent.get(&id) {
             Some(Sent::Fill { .. }) => true,
             Some(Sent::Taken { step, .. }) => step.fill.is_some(),
@@ -206,6 +207,9 @@ impl History {
         }
         match self.sent.remove(&id) {
             Some(Sent::Fill { spec }) => {
+                if changed == 0 {
+                    return true;
+                }
                 self.redo.clear();
                 self.push_undo(Step {
                     entity: EntityId(0),
@@ -904,15 +908,15 @@ mod tests {
     fn editor_undo_a_finished_fill_is_undone_by_unbuild_and_is_redoable() {
         let mut h = History::default();
         h.sent_fill(2, box_spec(4));
-        assert!(h.fill_done(2));
+        assert!(h.fill_done(2, 1));
         assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
         assert!(h.in_flight());
         // the Unbuild's answer is a FillDone under its number: the step moves to redo
-        assert!(h.fill_done(3));
+        assert!(h.fill_done(3, 1));
         assert!(!h.in_flight());
         // redo sends the same box under a new number, which becomes a new step
         assert_eq!(h.take_next(4, false), Some(Next::Fill(box_spec(4))));
-        assert!(h.fill_done(4));
+        assert!(h.fill_done(4, 1));
         assert_eq!(h.take_next(5, true), Some(Next::Unbuild(4)));
     }
 
@@ -920,7 +924,7 @@ mod tests {
     fn editor_undo_a_fill_is_never_taken_as_an_entity_change() {
         let mut h = History::default();
         h.sent_fill(2, box_spec(4));
-        h.fill_done(2);
+        h.fill_done(2, 1);
         assert!(h.take(3, true).is_none());
         assert!(h.take(3, false).is_none());
     }
@@ -930,7 +934,7 @@ mod tests {
         let mut h = History::default();
         h.sent_fill(2, box_spec(4));
         assert_eq!(h.refused(2, EntityWhy::TooBig), Refusal::NoStep);
-        assert!(!h.fill_done(2));
+        assert!(!h.fill_done(2, 1));
         assert!(h.take_next(3, true).is_none());
     }
 
@@ -938,13 +942,13 @@ mod tests {
     fn editor_undo_a_refused_fill_undo_is_dropped_or_kept_as_for_a_build() {
         let mut h = History::default();
         h.sent_fill(2, box_spec(4));
-        h.fill_done(2);
+        h.fill_done(2, 1);
         assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
         assert_eq!(h.refused(3, EntityWhy::Changed), Refusal::Dropped { undo: true });
         assert!(h.take_next(4, false).is_none());
 
         h.sent_fill(5, box_spec(7));
-        h.fill_done(5);
+        h.fill_done(5, 1);
         assert_eq!(h.take_next(6, true), Some(Next::Unbuild(5)));
         assert_eq!(h.refused(6, EntityWhy::Unavailable), Refusal::Kept);
         assert_eq!(h.take_next(7, true), Some(Next::Unbuild(5)));
@@ -954,11 +958,11 @@ mod tests {
     fn editor_undo_a_new_fill_clears_redo() {
         let mut h = History::default();
         h.sent_fill(2, box_spec(4));
-        h.fill_done(2);
+        h.fill_done(2, 1);
         assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
-        assert!(h.fill_done(3));
+        assert!(h.fill_done(3, 1));
         h.sent_fill(4, box_spec(9));
-        h.fill_done(4);
+        h.fill_done(4, 1);
         assert!(h.take_next(5, false).is_none());
         assert_eq!(h.take_next(6, true), Some(Next::Unbuild(4)));
     }
@@ -969,9 +973,9 @@ mod tests {
         h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
         h.done(1, EntityId(4), 5);
         h.sent_fill(2, box_spec(4));
-        h.fill_done(2);
+        h.fill_done(2, 1);
         assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
-        assert!(h.fill_done(3));
+        assert!(h.fill_done(3, 1));
         assert_eq!(h.take_next(4, true), Some(Next::Command(set(4, at(1.0), 5))));
     }
 
@@ -979,7 +983,7 @@ mod tests {
     fn editor_undo_link_lost_during_a_fill_undo_puts_it_back() {
         let mut h = History::default();
         h.sent_fill(2, box_spec(4));
-        h.fill_done(2);
+        h.fill_done(2, 1);
         assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
         h.link_lost();
         assert!(!h.in_flight());
@@ -990,9 +994,9 @@ mod tests {
     fn editor_undo_link_lost_during_a_fill_redo_puts_it_back() {
         let mut h = History::default();
         h.sent_fill(2, box_spec(4));
-        h.fill_done(2);
+        h.fill_done(2, 1);
         assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
-        assert!(h.fill_done(3));
+        assert!(h.fill_done(3, 1));
         assert_eq!(h.take_next(4, false), Some(Next::Fill(box_spec(4))));
         h.link_lost();
         assert_eq!(h.take_next(5, false), Some(Next::Fill(box_spec(4))));
@@ -1002,9 +1006,20 @@ mod tests {
     fn editor_undo_a_fill_is_kept_across_a_rejoin_like_a_build() {
         let mut h = History::default();
         h.sent_fill(2, box_spec(4));
-        h.fill_done(2);
+        h.fill_done(2, 1);
         h.keep_builds();
         assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
+    }
+
+    #[test]
+    fn editor_undo_a_fill_that_changed_nothing_is_no_step() {
+        let mut h = History::default();
+        h.sent_own(1, Some(at(1.0)), Some(at(2.0)));
+        h.done(1, EntityId(4), 5);
+        h.sent_fill(2, box_spec(4));
+        // answered, but it wrote no cell: the undo on top is still the entity change
+        assert!(h.fill_done(2, 0));
+        assert_eq!(h.take_next(3, true), Some(Next::Command(set(4, at(1.0), 5))));
     }
 
     #[test]

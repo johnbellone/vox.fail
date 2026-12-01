@@ -940,10 +940,51 @@ describe("box, fill, slice and rights", () => {
     expect(refused.box?.why).toBe("TooBig");
   });
 
-  test("fill_done sets the last fill; a null ref (an undo) is reduced the same way", () => {
-    const t = toolStateOf(startTools(), { type: "fill_done", ref: null, changed: 0, left: 4 });
-    expect(t.lastFill).toEqual({ changed: 0, left: 4 });
-    expect(toolStateOf(t, { type: "fill_done", ref: 5, changed: 16, left: 0 }).lastFill).toEqual({ changed: 16, left: 0 });
+  test("fill_done sets the last fill for the page's own fill (a ref)", () => {
+    const t = toolStateOf(startTools(), { type: "fill_done", ref: 5, changed: 16, left: 0 });
+    expect(t.lastFill).toEqual({ changed: 16, left: 0 });
+  });
+
+  test("a fill_done with a null ref (an undo or redo answer) leaves the last fill as it was", () => {
+    const none = toolStateOf(startTools(), { type: "fill_done", ref: null, changed: 0, left: 4 });
+    expect(none.lastFill).toBe(null);
+    const t = toolStateOf(startTools(), { type: "fill_done", ref: 5, changed: 16, left: 0 });
+    expect(toolStateOf(t, { type: "fill_done", ref: null, changed: 3, left: 0 })).toBe(t);
+  });
+
+  test("no_box drops the box and leaves the rest of the state alone", () => {
+    const boxed = toolStateOf(startTools(), box);
+    const t = toolStateOf(boxed, { type: "no_box" });
+    expect(t.box).toBe(null);
+    expect(t).toEqual({ ...boxed, box: null });
+    expect(toolStateOf(startTools(), { type: "no_box" }).box).toBe(null);
+    expect(readEvent({ type: "no_box" })).toEqual({ type: "no_box" });
+  });
+
+  test("the client's view and play events are read, and a bad view is refused", () => {
+    expect(readEvent({ type: "view", mode: "plan" })).toEqual({ type: "view", mode: "plan" });
+    expect(readEvent({ type: "view", mode: "top" })).toBe(null);
+    expect(readEvent({ type: "play", on: true })).toEqual({ type: "play", on: true });
+    expect(readEvent({ type: "play", on: "yes" })).toBe(null);
+  });
+
+  test("view takes the client's mode (V), and play its on flag (P)", () => {
+    const plan = toolStateOf(startTools(), { type: "view", mode: "plan" });
+    expect(plan.view).toBe("plan");
+    expect(toolStateOf(plan, { type: "view", mode: "orbit" }).view).toBe("orbit");
+    const playing = toolStateOf(startTools(), { type: "play", on: true });
+    expect(playing.playing).toBe(true);
+    expect(toolStateOf(playing, { type: "play", on: false }).playing).toBe(false);
+  });
+
+  test("a new world goes back to a Solid fill with no Replace block", () => {
+    let t = toolStateOf(startTools(), { type: "fill_done", ref: 2, changed: 4, left: 0 });
+    t = { ...t, fillMode: "replace", replaceFrom: "old_block" };
+    const next = toolStateOf(t, { type: "ready", world: "islands", palette: ["stone"] });
+    expect(next.fillMode).toBe("solid");
+    expect(next.replaceFrom).toBe(null);
+    expect(next.lastFill).toBe(null);
+    expect(next.brush).toBe(t.brush);
   });
 
   test("a slice event sets the layer, and null turns it off", () => {

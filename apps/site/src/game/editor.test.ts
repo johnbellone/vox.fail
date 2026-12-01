@@ -27,7 +27,7 @@ describe("editor samples", () => {
       ["block", "brush", "build", "create", "fill", "fill_mode", "fly_to", "play", "prop", "redo", "remove", "select", "set", "slice", "tool", "undo", "view"],
     );
     expect([...types(samples.events)].sort()).toEqual(
-      ["box", "done", "entities", "fill_done", "here", "link", "node_preview", "picked", "prop_spot", "ready", "refused", "rights", "selected", "slice", "spot"],
+      ["box", "done", "entities", "fill_done", "here", "link", "no_box", "node_preview", "picked", "play", "prop_spot", "ready", "refused", "rights", "selected", "slice", "spot", "view"],
     );
   });
 });

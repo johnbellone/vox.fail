@@ -203,16 +203,25 @@ pub enum Event {
         changed: u32,
         left: u32,
     },
-    /// the Box tool's box: its corners (min at most max), its cell count, and the reason the rules
-    /// refuse it (a name, as `Refused`'s `why`), or null when they allow it
+    /// the Box tool's box: its corners (min at most max), its cell count, and why the rules
+    /// refuse it: `why` is the sentence the page shows, `reason` the name (as `Refused`'s `why`);
+    /// both null when they allow it
     Box {
         min: [i32; 3],
         max: [i32; 3],
         cells: u32,
         why: Option<String>,
+        reason: Option<String>,
     },
+    /// the Box tool's box is gone: Esc, a tool change, a menu, the view off, or its fill answered.
+    /// Sent only after a `Box` the page was told of.
+    NoBox {},
     /// the layer slice is at this top layer, or off
     Slice { top: Option<i32> },
+    /// the view's mode, when it changes (the page mirrors V)
+    View { mode: ViewChoice },
+    /// play mode, when it changes (the page mirrors P)
+    Play { on: bool },
     /// the author's rights: whether they may edit any box, and how many plots they may build in
     Rights { editor: bool, plots: u32 },
 }
@@ -280,7 +289,7 @@ pub fn event_json(e: &Event) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vox_core::entity::{Dest, Portal};
+    use vox_core::entity::{Dest, EntityWhy, Portal};
 
     const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/site/src/game/editor.samples.json");
 
@@ -359,10 +368,19 @@ mod tests {
             Event::Link { up: false },
             Event::FillDone { r#ref: Some(5), changed: 16, left: 0 },
             Event::FillDone { r#ref: None, changed: 0, left: 4 },
-            Event::Box { min: [0, 0, 0], max: [3, 1, 3], cells: 32, why: None },
-            Event::Box { min: [0, 0, 0], max: [63, 1, 3], cells: 512, why: Some("TooBig".into()) },
+            Event::Box { min: [0, 0, 0], max: [3, 1, 3], cells: 32, why: None, reason: None },
+            Event::Box {
+                min: [0, 0, 0],
+                max: [63, 1, 3],
+                cells: 512,
+                why: Some(EntityWhy::TooBig.to_string()),
+                reason: Some("TooBig".into()),
+            },
+            Event::NoBox {},
             Event::Slice { top: Some(4) },
             Event::Slice { top: None },
+            Event::View { mode: ViewChoice::Plan },
+            Event::Play { on: true },
             Event::Rights { editor: true, plots: 2 },
         ]
     }
