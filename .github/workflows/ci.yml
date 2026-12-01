@@ -29,7 +29,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          lfs: true
           # Full history: the clippy check diffs against the base branch.
           fetch-depth: 0
       - name: System packages
@@ -41,6 +40,9 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Only main writes the cache, so a pull request cannot evict main's entries.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Force a rebuild of avatar-voice
         # Its tests run on the real recordings in testdata/real; rebuild it so they run against
         # this checkout, not a cached build.
@@ -93,38 +95,28 @@ jobs:
           fetch-depth: 0
       - name: Markdown links
         run: bash tools/dev/check_links.sh
-      - name: Install okf v0.9.0 (checked against the release's checksums)
+      - name: Install okf v0.9.0 (checked against a sha256 pinned here)
         env:
           OKF_RELEASE: https://github.com/okf-memory/okf-agent-memory/releases/download/v0.9.0
         run: |
           work="$RUNNER_TEMP/okf"
           mkdir -p "$work" "$RUNNER_TEMP/bin"
-          curl -fsSL -o "$work/okf" "$OKF_RELEASE/okf-linux-amd64"
-          curl -fsSL -o "$work/checksums.txt" "$OKF_RELEASE/checksums.txt"
-          # The checksums file names the binary bin/okf-linux-amd64; match on its base name.
-          expected=$(awk '$2 ~ /(^|\/)okf-linux-amd64$/ { print $1 }' "$work/checksums.txt")
-          if [ -z "$expected" ]; then
-            echo "okf-linux-amd64 is not listed in checksums.txt" >&2
-            exit 1
-          fi
-          echo "$expected  $work/okf" | sha256sum -c -
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$work/okf" "$OKF_RELEASE/okf-linux-amd64"
+          # The sha256 is pinned in this file. A checksum fetched from the same release would
+          # not catch a replaced binary.
+          echo "9f866288c53c9acf157b3875aecb5d3acc6de118782b7d76a503a0251a83977f  $work/okf" | sha256sum -c -
           install -m 0755 "$work/okf" "$RUNNER_TEMP/bin/okf"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: okf validate
         run: okf validate knowledge --strict --drift
-      - name: Install actionlint v1.7.12 (checked against the release's checksums)
+      - name: Install actionlint v1.7.12 (checked against a sha256 pinned here)
         run: |
           base=https://github.com/rhysd/actionlint/releases/download/v1.7.12
           work="$RUNNER_TEMP/actionlint"
           mkdir -p "$work" "$RUNNER_TEMP/bin"
-          curl -fsSL -o "$work/actionlint.tar.gz" "$base/actionlint_1.7.12_linux_amd64.tar.gz"
-          curl -fsSL -o "$work/checksums.txt" "$base/actionlint_1.7.12_checksums.txt"
-          expected=$(awk '$2 ~ /(^|\/)actionlint_1\.7\.12_linux_amd64\.tar\.gz$/ { print $1 }' "$work/checksums.txt")
-          if [ -z "$expected" ]; then
-            echo "actionlint_1.7.12_linux_amd64.tar.gz is not listed in checksums.txt" >&2
-            exit 1
-          fi
-          echo "$expected  $work/actionlint.tar.gz" | sha256sum -c -
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$work/actionlint.tar.gz" "$base/actionlint_1.7.12_linux_amd64.tar.gz"
+          # The sha256 is pinned in this file (see the okf step).
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $work/actionlint.tar.gz" | sha256sum -c -
           tar -xzf "$work/actionlint.tar.gz" -C "$work" actionlint
           install -m 0755 "$work/actionlint" "$RUNNER_TEMP/bin/actionlint"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
