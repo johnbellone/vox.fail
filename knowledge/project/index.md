@@ -3,7 +3,7 @@
 * [Project History and Timeline](history.md) - The 35 git commits so far (2026-11-25 to 26): the Block Avatar snapshot, the Vox online stack, then the 29-commit restructure and follow-on work.
 * [Repository Layout](repository-layout.md) - Every top-level directory of the restructured repository (crates/, bins/, apps/), what it holds, sizes, and the old-to-new path map.
 * [Block Avatar: Feature Inventory](block-avatar-features.md) - The roughly 45 user-facing features of the streaming app, grouped by area, with the source file that owns each.
-* [Characters, Props, Sets and Content Licences](characters-and-content.md) - The 38 original rigged characters, the props, sets and sounds, how they share one rig, and where every third-party asset comes from.
+* [Characters, Props, Sets and Content Licences](characters-and-content.md) - The 65 original rigged characters (including the 25-cat family), the props, sets and sounds, how they share one rig, and where every third-party asset comes from.
 * [Vox Online: Player Journey and Worlds](vox-online.md) - How a player gets from the vox.fail web page into a world, what they can do there, and which worlds exist today.
 * [Prop Catalogue: Seventy Props and the Twelve-Prop First Wave](prop-catalogue.md) - The proposed props by world and purpose, with sizes and behaviours, and the twelve first-wave props chosen to exercise every part of the pipeline.
 * [Game Modes Only This Project Could Do (Ideas, 2026-11-28)](game-mode-ideas.md) - Ten game types and objectives built on what Vox has that other voxel games lack: server-run physics as a judge, a live editor, snapshots, relayed voice, forecastable weather, portals and the streamer app; none started.

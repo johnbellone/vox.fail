@@ -1,4 +1,8 @@
 ## 2026-12-01
+* **Relate** [2026-12-01T22:58:24Z]: Linked `project/characters-and-content.md` to `decisions/cat-family.md` (Why the cats are a family with shared emotes and props).
+* **Creation** [2026-12-01T22:58:21Z]: Documented concept `decisions/cat-family.md` (Decision: The Cat Family (25 Cats, Shared Cat Props and Emotes)).
+* **Update** [2026-12-01T22:58:03Z]: Updated concept `architecture/asset-pipeline.md`. — Add build_cats.py (the cat family) and its place in the pipeline.
+* **Update** [2026-12-01T22:57:36Z]: Updated concept `project/characters-and-content.md`. — Add the cat family: 25 cats, shared cat props and emotes, wardrobe cat props.
 * **Update** [2026-12-01T14:06:32Z]: Updated concept `status/roadmap.md`. — Release 0.3.0: editor camera, slice, box fills, protocol 14.
 * **Update** [2026-12-01T12:57:10Z]: Updated concept `decisions/editor-camera-and-fills.md`. — As built: rights, reach by view, queue rules, WebGPU uniform limit, e2e.
 * **Update** [2026-12-01T01:54:40Z]: Updated concept `decisions/editor-camera-and-fills.md`. — Related concepts linked.

@@ -193,6 +193,30 @@
    "file": "props/cast/gavel.glb"
   },
   {
+   "id": "tuna",
+   "label": "a can of tuna",
+   "slot": "hand",
+   "file": "props/cats/tuna.glb"
+  },
+  {
+   "id": "fish",
+   "label": "a fish",
+   "slot": "hand",
+   "file": "props/cats/fish.glb"
+  },
+  {
+   "id": "yarn",
+   "label": "a ball of yarn",
+   "slot": "hand",
+   "file": "props/cats/yarn.glb"
+  },
+  {
+   "id": "catnip",
+   "label": "a catnip mouse",
+   "slot": "hand",
+   "file": "props/cats/mouse.glb"
+  },
+  {
    "id": "flashlight",
    "label": "a flashlight",
    "slot": "hand",
