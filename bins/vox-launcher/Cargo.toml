@@ -1,0 +1,28 @@
+# The launcher is a Tauri app with its own workspace: its Tauri tree stays out of the
+# game's workspace (the root Cargo.toml excludes this folder).
+[package]
+name = "vox-launcher"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Vox Launcher: installs and starts the Vox desktop client, and updates itself. Tauri shell; the page is apps/launcher."
+
+[lib]
+name = "vox_launcher_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "vox-launcher"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+tauri = "2"
+tauri-plugin-updater = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vox-dist = { path = "../../crates/vox-dist" }
+
+[build-dependencies]
+tauri-build = "2"

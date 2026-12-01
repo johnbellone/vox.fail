@@ -2,6 +2,8 @@
 [workspace]
 # Rust libraries in crates/, Rust programs in bins/ (Bun web apps are in apps/, see package.json).
 members = ["bins/*", "crates/*"]
+# bins/vox-launcher is a Tauri app with its own [workspace] (see its Cargo.toml).
+exclude = ["bins/vox-launcher"]
 resolver = "3"
 
 [workspace.package]
