@@ -165,8 +165,8 @@ after them. A placeholder must be inert in each consumer (step 1 proves it with 
   messages keep their numbers", `wire.rs:264-269`; the test at `wire.rs:496-504` pins old first
   bytes, and a new one pins this variant's). It is sent after `Welcome` and before any chunk. The
   client does not mesh a chunk until `Packs` has been handled.
-- A `PackRef` is under 100 bytes and a world requires at most 16 packs, so one message is under
-  2 KiB; a test pins the worst case under `MAX_MESSAGE`. Past 16, split as `ENTITIES_PER_MESSAGE`
+- A `PackRef` is typically under 100 bytes and at most about 140, and a world requires at most 16
+  packs, so one message is at most about 2.2 KiB; a test pins the worst case under `MAX_MESSAGE`. Past 16, split as `ENTITIES_PER_MESSAGE`
   splits entities (`wire.rs:101`). Names are not sent: the client reads them from the pack.
 
 **The client's name map.** Base names still go through the existing remap with its `stone`

@@ -369,7 +369,8 @@ pub fn receive(
                         w.status = if w.travel.is_some() { format!("Can't reach the world: {why}") } else { why };
                         w.ready = false;
                     }
-                    ToClient::Travel { url, ticket, arrive, motion, frame } => w.travelled(&url, ticket, arrive, motion, frame),
+                    // `packs` is ignored until bead vox-85x.12 makes the client fetch and check them
+                    ToClient::Travel { url, ticket, arrive, motion, frame, packs: _ } => w.travelled(&url, ticket, arrive, motion, frame),
                     // what a doorway shows about where it leads: kept by name for its look and for
                     // whether it lets you through (a name from the network: short, plain, and
                     // only so many)
@@ -495,6 +496,9 @@ pub fn receive(
                             }
                         }
                     }
+                    // the world's required packs (protocol 15): heard and left until bead
+                    // vox-85x.12 loads them and refuses the join when one is missing
+                    ToClient::Packs { .. } => {}
                 }
             }
         }

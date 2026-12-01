@@ -169,7 +169,7 @@ prefix. The launcher's own updates are under `launcher/` (`launcher/latest.json`
 
 ### Matching the servers
 
-Servers and client ship from the same tag (wire `PROTOCOL`, 14 today).
+Servers and client ship from the same tag (wire `PROTOCOL`, 15 since content packs).
 
 - **New:** `GET /api/version` on the directory answers `{protocol, current}`.
 - The launcher won't start a version with another protocol for vox.fail's worlds; it updates first.

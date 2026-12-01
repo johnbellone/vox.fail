@@ -432,7 +432,7 @@ impl WorldState {
                 }
                 Event::Ticket { conn, url, ticket, arrive, motion, frame } => {
                     if let Some(p) = self.players.get(&conn) {
-                        let _ = Self::send_to(&p.tx, &ToClient::Travel { url, ticket, arrive, motion, frame });
+                        let _ = Self::send_to(&p.tx, &ToClient::Travel { url, ticket, arrive, motion, frame, packs: Vec::new() });
                     }
                 }
                 Event::Editor { conn, account, editor } => self.editor_answer(conn, account, editor),
@@ -841,12 +841,12 @@ impl WorldState {
                 let trip = Trip { conn, account, to: url.clone(), arrive, motion, frame };
                 if trips.try_send(trip).is_err() {
                     // the directory is far behind: go on without a ticket
-                    let _ = Self::send_to(tx, &ToClient::Travel { url, ticket: None, arrive, motion, frame });
+                    let _ = Self::send_to(tx, &ToClient::Travel { url, ticket: None, arrive, motion, frame, packs: Vec::new() });
                 }
             }
             // no directory here, or a guest: no ticket to be had
             _ => {
-                let _ = Self::send_to(tx, &ToClient::Travel { url, ticket: None, arrive, motion, frame });
+                let _ = Self::send_to(tx, &ToClient::Travel { url, ticket: None, arrive, motion, frame, packs: Vec::new() });
             }
         }
     }
