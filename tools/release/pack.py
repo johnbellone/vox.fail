@@ -44,7 +44,10 @@ from pathlib import Path, PurePosixPath
 MANIFEST = "MANIFEST.sha256"
 # zip can't go before 1980; a fixed date keeps archives byte-identical between builds
 DEFAULT_EPOCH = 946684800  # 2000-01-01T00:00:00Z
-VERSION_RE = re.compile(r"v[A-Za-z0-9._-]{1,63}")
+# A version id is a folder name, and its marker is <id>.ok, so it ends in a letter or digit and
+# not in a suffix that another id's marker, staging or backup name uses (vox-dist's valid_version_id).
+VERSION_RE = re.compile(r"v[A-Za-z0-9._-]{0,62}[A-Za-z0-9]")
+VERSION_BAD_ENDS = (".ok", ".tmp", ".old")
 PLATFORMS = ("windows-x64", "linux-x64", "macos-universal")
 # Windows reserves these names with or without an extension, so a file can't be unpacked as one
 DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -261,8 +264,8 @@ def cmd_manifest(args: list[str]) -> None:
             forced.append(PurePosixPath(rest.pop(0)).as_posix())
         else:
             sys.exit(f"manifest: unknown argument {flag!r}")
-    if version is None or not VERSION_RE.fullmatch(version):
-        sys.exit(f"manifest: --version {version!r} doesn't match ^v[A-Za-z0-9._-]{{1,63}}$")
+    if version is None or not VERSION_RE.fullmatch(version) or version.lower().endswith(VERSION_BAD_ENDS):
+        sys.exit(f"manifest: --version {version!r} doesn't match ^v[A-Za-z0-9._-]{{1,63}}$, ends in a letter or digit, or ends in .ok, .tmp or .old")
     if platform not in PLATFORMS:
         sys.exit(f"manifest: --platform {platform!r} isn't one of {', '.join(PLATFORMS)}")
     if not folder.is_dir():

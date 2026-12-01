@@ -199,6 +199,19 @@ class Pack(unittest.TestCase):
         paths = [f["path"] for f in json.loads(out.read_text())["files"]]
         self.assertEqual(paths, ["COM10.txt", "console.txt", "data/ok name.json", "vox-avatar"])
 
+    def test_manifest_refuses_version_ids_that_collide_with_markers(self):
+        for version in ["v1.ok", "v1.TMP", "v1.old", "v1.", "v1-"]:
+            with self.subTest(version):
+                out = self.root / "v.json"
+                r = run("manifest", self.stage, out, "--version", version, "--platform", "linux-x64",
+                        "--entry", "vox-avatar", ok=False)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertFalse(out.exists())
+        out = self.root / "ok.json"
+        run("manifest", self.stage, out, "--version", "v0.3.1-RC1", "--platform", "linux-x64",
+            "--entry", "vox-avatar")
+        self.assertEqual(json.loads(out.read_text())["version"], "v0.3.1-RC1")
+
     def test_manifest_refuses_paths_equal_ignoring_case(self):
         r = run("manifest", self.folder_with("Assets/icon.png", "assets/icon.png"),
                 self.root / "c.json", *self.GOOD, ok=False)

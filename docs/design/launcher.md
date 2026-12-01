@@ -72,6 +72,7 @@ GET /dl/o/<sha256>           objects, by hash
 - On a `v*` tag, `steam.yml` uploads the objects and manifests to R2. A last job signs and uploads
   the new `index.json` once every platform is there. Objects are uploaded before the index that
   names them.
+- Executables are always copied, not linked, so setting their mode can't change a shared object.
 - Objects are stored by hash, so a file that hasn't changed isn't downloaded again. The assets
   rarely change; the executable does. Binary diffs (`zstd --patch-from`) can come later.
 
@@ -86,10 +87,61 @@ profiles.json, launcher.log
 ```
 
 - A version is staged in `versions/.<id>.tmp`, checked, then renamed into place: all or nothing.
+  Reinstalling an id moves the old folder to `versions/.<id>.old` first and puts it back if the
+  swap fails.
 - The last two versions are kept, for rollback.
 - **macOS:** `versions/<id>/` holds the `Vox.app` that `deploy/steam/macos/make-app.sh` builds.
   Files the launcher writes itself get no quarantine flag, but the binary must still be
   code-signed (at least ad hoc) to run on Apple Silicon.
+
+### Formats (as built)
+
+All JSON is UTF-8. Hashes are lowercase hex SHA-256 (64 characters). Unknown fields are ignored;
+a `schema` other than 1 is refused.
+
+`/dl/index.json`:
+
+```json
+{ "schema": 1, "generated": 1795700000,
+  "channels": { "stable": "v0.3.0", "beta": "v0.3.1" },
+  "versions": [ { "id": "v0.3.0", "protocol": 14, "released": 1795700000,
+                  "platforms": { "linux-x64": { "sha256": "<manifest hash>", "size": 12345 } } } ] }
+```
+
+- `index.json` is uploaded just before `index.json.sig`, so a launcher can read a new index with
+  the old signature. On a signature failure it fetches both again once, a few seconds later,
+  before giving up.
+- `/dl/index.json.sig` is the Ed25519 signature over the exact bytes of `index.json`, as 128 hex
+  characters (a trailing newline is allowed).
+- The release key's seed is 64 hex characters in the CI secret `VOX_RELEASE_KEY`; its public key
+  is 64 hex characters, built into the launcher (`vox_core::auth::public_hex` form).
+- A version id matches `^v[A-Za-z0-9._-]{1,63}$`, it ends in a letter or digit, and it doesn't end in `.ok`, `.tmp` or `.old` (ignoring case). Platforms: `windows-x64`, `linux-x64`,
+  `macos-universal`. A channel's name is 1 to 32 of `a-z`, `0-9` and `-`, and it names a listed
+  version exactly. No two version ids may be equal ignoring case (each is a folder).
+
+`/dl/v/<id>/<platform>.json` (the manifest):
+
+```json
+{ "schema": 1, "version": "v0.3.0", "platform": "linux-x64", "entry": "vox-client",
+  "files": [ { "path": "vox-client", "sha256": "...", "size": 98765, "exec": true } ] }
+```
+
+- `entry` is the program to start, and is one of `files`. On macOS it is
+  `Vox.app/Contents/MacOS/vox-client`.
+- `/dl/o/<sha256>` is a file's bytes, uncompressed.
+
+Limits (the launcher refuses anything larger): index 1 MiB, 256 versions; manifest 4 MiB,
+20,000 files; one file 1 GiB; one version 4 GiB in total.
+
+A file's `path` must be relative POSIX: at most 1,024 bytes; components of 1 to 255 bytes; no
+empty, `.` or `..` component; no `\`, `:`, control characters or NUL; no component ending in `.`
+or space; no Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, with
+or without an extension, any case). No two paths may be equal ignoring case, and no path may be
+both a file and a folder.
+
+R2 layout (bucket `vox-dl`, bound to the edge Worker as `DL`): the same keys without the `/dl/`
+prefix. The launcher's own updates are under `launcher/` (`launcher/latest.json`,
+`launcher/<version>/<file>`).
 
 ### Matching the servers
 

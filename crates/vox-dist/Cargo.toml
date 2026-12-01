@@ -1,0 +1,11 @@
+[package]
+name = "vox-dist"
+version.workspace = true
+edition.workspace = true
+description = "The launcher's download format: the signed index of game versions, the per-platform manifests, and the path, size and hash rules that check them. No Bevy and no network."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ed25519-dalek = "2"
+sha2 = "0.10"
