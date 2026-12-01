@@ -70,8 +70,13 @@ pub struct Ctx<'a> {
     pub role: Role,
     /// None for a guest, who may edit nothing.
     pub account: Option<u64>,
-    /// The player's feet, if known. Reach is measured from here.
+    /// The player's feet, if known. Used for the height a painted biome is placed at; reach is
+    /// `reach`.
     pub at: Option<[f32; 3]>,
+    /// Is this cell within what the player may edit from where they are: their streamed view, or
+    /// 8 m from their eyes when they stream nothing. The caller decides (a body that stands still,
+    /// as in the editor, reaches what it streams). [`reach_from`] is the 8 m rule.
+    pub reach: &'a dyn Fn(Cell) -> bool,
     pub bounds: Bounds,
     pub plots: &'a [PlotArea],
     /// Entities already in the target zone.
@@ -177,8 +182,6 @@ fn cell_of(at: [f32; 3]) -> Cell {
     [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32]
 }
 
-/// Is the cell within reach of the player's eyes? Measured from the middle of the cell.
-/// Without a known position nothing is in reach.
 /// Where a painted biome counts as placed: its middle, at the height of the editor's feet (it
 /// lies on the ground plane, so how high you fly over it doesn't put it out of reach).
 fn paint_cell(ctx: &Ctx, b: &crate::entity::BiomePaint) -> Cell {
@@ -187,11 +190,16 @@ fn paint_cell(ctx: &Ctx, b: &crate::entity::BiomePaint) -> Cell {
     [m[0].floor() as i32, y, m[1].floor() as i32]
 }
 
-fn within_reach(at: Option<[f32; 3]>, cell: Cell) -> bool {
-    let Some(at) = at else { return false };
-    let eye = [at[0], at[1] + EYES, at[2]];
-    let d2: f32 = (0..3).map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2)).sum();
-    d2 <= REACH * REACH
+/// The 8 m rule: is the cell's middle within [`REACH`] of the player's eyes, with the feet at
+/// `at`? Without a known position nothing is in reach, so the check fails closed. A player who
+/// streams no view is judged by this.
+pub fn reach_from(at: Option<[f32; 3]>) -> impl Fn(Cell) -> bool {
+    move |cell| {
+        let Some(at) = at else { return false };
+        let eye = [at[0], at[1] + EYES, at[2]];
+        let d2: f32 = (0..3).map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2)).sum();
+        d2 <= REACH * REACH
+    }
 }
 
 /// Is the cell inside a plot where `account` builds?
@@ -211,7 +219,7 @@ fn check_cell(ctx: &Ctx, cell: Cell) -> Result<(), EntityWhy> {
     if !ctx.bounds.contains(cell) {
         return Err(EntityWhy::Outside);
     }
-    if !within_reach(ctx.at, cell) {
+    if !(ctx.reach)(cell) {
         return Err(EntityWhy::TooFar);
     }
     Ok(())
@@ -288,8 +296,8 @@ fn valid_dungeon(name: &str) -> bool {
 /// keeps the owner it had, so nobody hands a prop over or takes one. Editors place props
 /// anywhere in reach; the plot cap then applies to a prop only when it lies in a plot.
 ///
-/// Reach applies to every role ("anywhere in the world, within reach of where you stand"). With
-/// no known position (`ctx.at` None) nothing is in reach, so the check fails closed.
+/// Reach applies to every role ("anywhere in the world, within reach of where you stand"): the
+/// caller's `ctx.reach` decides it, and a position it cannot place fails closed.
 pub fn check_put(ctx: &Ctx, old: Option<&Component>, new: &Component) -> Result<(), EntityWhy> {
     new.validate()?;
     let Some(account) = ctx.account else {
@@ -689,6 +697,9 @@ mod tests {
             role,
             account,
             at,
+            // the test's closure lives as long as the test; leaking it is how a helper hands a
+            // `&'a` to the Ctx it returns
+            reach: &*Box::leak(Box::new(reach_from(at))),
             bounds: Bounds::default(),
             plots,
             zone_entities: 0,
@@ -892,6 +903,19 @@ mod tests {
         let plots: [PlotArea; 0] = [];
         let c = ctx(Role::Editor, Some(1), Some([0.0, 0.0, 0.0]), &plots, &floor);
         let p = Component::Portal(portal([100.5, 0.0, 0.5], world_dest()));
+        assert_eq!(check_put(&c, None, &p), Err(EntityWhy::TooFar));
+    }
+
+    #[test]
+    fn reach_is_the_callers_to_say() {
+        let plots: [PlotArea; 0] = [];
+        // a far cell (100 blocks along x from a feet at the origin): the view decides, not the 8 m
+        let p = Component::Portal(portal([100.5, 0.0, 0.5], world_dest()));
+        let held = |_: Cell| true;
+        let not_held = |_: Cell| false;
+        let c = Ctx { reach: &held, ..ctx(Role::Editor, Some(1), Some([0.0, 0.0, 0.0]), &plots, &floor) };
+        assert_eq!(check_put(&c, None, &p), Ok(()));
+        let c = Ctx { reach: &not_held, ..ctx(Role::Editor, Some(1), Some([0.0, 0.0, 0.0]), &plots, &floor) };
         assert_eq!(check_put(&c, None, &p), Err(EntityWhy::TooFar));
     }
 

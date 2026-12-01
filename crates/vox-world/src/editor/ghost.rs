@@ -43,7 +43,7 @@ use vox_core::body::{Occupancy, prop_footprint_cells, with_props};
 use vox_art::prop::Surface;
 use vox_core::edit::{Around, Ctx, Role, Support, prop_stands};
 use vox_core::entity::{Axis, Component, Dest, EntityId, EntityWhy, PROP_UNITS_PER_BLOCK, PROP_YAWS, Portal, Prop};
-use vox_core::world::{Bounds, Cell};
+use vox_core::world::{Bounds, Cell, ChunkKey};
 use vox_format::Hash;
 use vox_format::prop::PropBlob;
 
@@ -108,6 +108,10 @@ pub struct Known<'a> {
     pub bounds: Bounds,
     pub entities: &'a BTreeMap<EntityId, (u64, Component)>,
     pub solid: &'a dyn Fn(Cell) -> bool,
+    /// Is the cell's chunk loaded here, which is the client's view of what the server streams to
+    /// it. Reach is this (`Ctx::reach`), as the server judges it by the streamed view. The server
+    /// makes the real call.
+    pub loaded: &'a dyn Fn(Cell) -> bool,
 }
 
 /// Would `vox_core::edit::check_put` allow this new portal? The rules are the server's, run on
@@ -125,6 +129,7 @@ pub fn check_portal(known: &Known, portal: &Component) -> Result<(), EntityWhy> 
         role: Role::Editor,
         account,
         at: known.at,
+        reach: known.loaded,
         bounds: known.bounds,
         plots: &[],
         zone_entities: 0,
@@ -323,6 +328,7 @@ pub fn check_prop(
         role: Role::Editor,
         account,
         at: known.at,
+        reach: known.loaded,
         bounds: known.bounds,
         plots: &[],
         zone_entities: 0,
@@ -426,11 +432,13 @@ fn prop_ghost(
         let blocked = with_props(&solid, props);
         let cells = |p: &Prop| prop_footprint_cells(p.at, p.yaw, &shape.footprint, shape.height);
         let footprint_free = |p: &Prop| cells(p).into_iter().all(|c| !blocked(c));
+        let loaded = |c: Cell| w.view.confirmed.chunk(ChunkKey::of(c)).is_some();
         let known = Known {
             at: Some(w.body.pos),
             bounds: w.view.confirmed.bounds,
             entities: &entities.map,
             solid: &solid,
+            loaded: &loaded,
         };
         // what holds a prop up here: what the client walks on (not water), water by its block's
         // flag, and for a table any prop, since the client does not know the server's tags (the
@@ -557,11 +565,13 @@ pub fn ghost(
         Axis::X => Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
     };
 
+    let loaded = |c: Cell| w.view.confirmed.chunk(ChunkKey::of(c)).is_some();
     let known = Known {
         at: Some(w.body.pos),
         bounds: w.view.confirmed.bounds,
         entities: &entities.map,
         solid: &solid,
+        loaded: &loaded,
     };
     let verdict = tint(check_portal(&known, &doorway(&g, &w.world)));
     // the solid test borrows the world, and the reason below is a notice on it
@@ -623,6 +633,7 @@ mod tests {
             bounds: Bounds::default(),
             entities: &empty,
             solid: &no_blocks,
+            loaded: &vox_core::edit::reach_from(Some([0.5, 0.0, -2.0])),
         };
         // a guest is not refused here: a world started with --editors-all lets guests edit, and
         // the client cannot tell that world from the others, so the server decides
@@ -643,6 +654,7 @@ mod tests {
             bounds: Bounds::default(),
             entities: &empty,
             solid: &no_blocks,
+            loaded: &vox_core::edit::reach_from(Some([outside as f32, 0.0, 0.0])),
         };
         let out = doorway(&ghost_for([outside, 0, 0], [0.0, 0.0, 1.0]), "yard");
         assert_eq!(check_portal(&known, &out), Err(EntityWhy::Outside));
@@ -685,6 +697,7 @@ mod tests {
             bounds: Bounds::default(),
             entities: &empty,
             solid: &no_blocks,
+            loaded: &vox_core::edit::reach_from(Some([0.5, 0.0, -2.0])),
         };
         assert_eq!(check_prop(&known, &ghost_prop([5, 0, -20]), &pivot, &free, &held), Ok(()));
         // out of reach: half as far again as the reach from the feet
@@ -701,6 +714,7 @@ mod tests {
             bounds: Bounds::default(),
             entities: &empty,
             solid: &no_blocks,
+            loaded: &vox_core::edit::reach_from(Some([0.5, 0.0, -2.0])),
         };
         let blocked = |_: &Prop| false;
         let pivot = |p: &Prop| prop_footprint_cells(p.at, p.yaw, &[[0, 0]], 1);
@@ -715,7 +729,13 @@ mod tests {
         let empty = BTreeMap::new();
         // grass at y = -1 only
         let ground = |c: Cell| c[1] == -1;
-        let known = Known { at: Some([0.5, 0.0, -2.0]), bounds: Bounds::default(), entities: &empty, solid: &ground };
+        let known = Known {
+            at: Some([0.5, 0.0, -2.0]),
+            bounds: Bounds::default(),
+            entities: &empty,
+            solid: &ground,
+            loaded: &vox_core::edit::reach_from(Some([0.5, 0.0, -2.0])),
+        };
         let pivot = |p: &Prop| prop_footprint_cells(p.at, p.yaw, &[[0, 0]], 1);
         let free = |_: &Prop| true;
         let none = |_: Cell| false;

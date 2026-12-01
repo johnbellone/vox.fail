@@ -1737,7 +1737,17 @@ impl WorldState {
     /// number goes out. Judged as the edits are (`apply_entity_edit`): a guest is its local
     /// account on an `--editors-all` world.
     fn rights_for(&self, account: Option<u64>, conn: u64) -> ToClient {
-        let editor = self.cfg.editors_all || account.is_some_and(|a| self.role_of(a) == Some(Role::Editor));
+        // an answer no longer kept (EDITOR_CACHE) is not a change: what was last said stands, so a
+        // rules poll after the cache expires does not tell an editor they are none
+        let said = self.players.get(&conn).and_then(|p| match &p.last_rights {
+            Some(ToClient::Rights { editor, .. }) => Some(*editor),
+            _ => None,
+        });
+        let editor = self.cfg.editors_all
+            || account.is_some_and(|a| match self.role_of(a) {
+                Some(role) => role == Role::Editor,
+                None => said.unwrap_or(false),
+            });
         let judged = account.or_else(|| self.cfg.editors_all.then(|| guest_account(conn)));
         let plots = self
             .plots
@@ -1802,7 +1812,7 @@ impl WorldState {
         let Some(p) = self.players.get(&conn) else { return };
         let (signed_in, at, tx) = (p.account, p.at, p.tx.clone());
         let judged = signed_in.or_else(|| self.cfg.editors_all.then(|| guest_account(conn)));
-        if let Err(why) = self.judge(&edit, role, judged, at) {
+        if let Err(why) = self.judge(&edit, role, judged, at, self.view_of(conn)) {
             return self.refuse_entity(conn, &tx, id, why);
         }
         // only a signed-in player has a directory account to ask about portals
@@ -1964,7 +1974,7 @@ impl WorldState {
                 }
                 // judged as the builder proposed it (with no key, as a new portal must be), now
                 let proposed = Edit::Put { entity: None, expect: None, component: Component::Portal(made.clone()) };
-                if let Err(why) = self.judge(&proposed, role, Some(account), at) {
+                if let Err(why) = self.judge(&proposed, role, Some(account), at, self.view_of(conn)) {
                     self.refund_portal(account, key);
                     return self.refuse_entity(conn, &tx, id, why);
                 }
@@ -2005,7 +2015,7 @@ impl WorldState {
     fn commit_after_directory(&mut self, conn: u64, id: u32, edit: Edit, role: Role) {
         let Some(p) = self.players.get(&conn) else { return };
         let (account, at, tx) = (p.account, p.at, p.tx.clone());
-        if let Err(why) = self.judge(&edit, role, account, at) {
+        if let Err(why) = self.judge(&edit, role, account, at, self.view_of(conn)) {
             return self.refuse_entity(conn, &tx, id, why);
         }
         self.commit_edit(conn, id, edit);
@@ -2681,10 +2691,23 @@ impl WorldState {
     /// The rules for an edit, in order: staleness, then `vox_core::edit`'s checks (rights,
     /// destinations, place, caps), then the world's own: the old place is in reach too (so a
     /// far entity cannot be dragged), and at most one Objective and one Settings.
-    fn judge(&self, edit: &Edit, role: Role, account: Option<u64>, at: Option<[f32; 3]>) -> Result<(), EntityWhy> {
+    /// The streamed view of `conn`, if it has sent one (`ToServer::View`). Entity edits are
+    /// judged by it: a body that stands still (the editor's camera) reaches what it streams.
+    fn view_of(&self, conn: u64) -> Option<&Interest> {
+        self.players.get(&conn).and_then(|p| p.interest.as_ref())
+    }
+
+    fn judge(&self, edit: &Edit, role: Role, account: Option<u64>, at: Option<[f32; 3]>, view: Option<&Interest>) -> Result<(), EntityWhy> {
         let plots: Vec<PlotArea> = self.plots.iter().map(Plot::area).collect();
         let ground = |c: [i32; 3]| self.world.get(c) != 0;
         let spawns = self.entities.map.values().filter(|(_, c)| matches!(c, Component::Spawn(_))).count();
+        // in reach: a chunk of the player's view when they stream one (as a fill is checked), else
+        // 8 m from their eyes
+        let eight_m = edit::reach_from(at);
+        let reach = |c: [i32; 3]| match view {
+            Some(i) => i.in_view(ChunkKey::of(c)),
+            None => eight_m(c),
+        };
         match edit {
             Edit::Put { entity, expect, component } => {
                 // the values first: the zone and plot helpers below read the component's position
@@ -2715,6 +2738,7 @@ impl WorldState {
                     plot_portals: plot_portals_at(&plots, component, &self.entities),
                     spawns,
                     ground: &ground,
+                    reach: &reach,
                 };
                 edit::check_put(&ctx, old, component)?;
                 // a tile's Settings may close its edges (see over_edge), but may name only the
@@ -2737,7 +2761,7 @@ impl WorldState {
                     }
                 }
                 if let Some(from) = old.and_then(entities::position)
-                    && !within_reach(at, cell_of(from))
+                    && !reach(cell_of(from))
                 {
                     return Err(EntityWhy::TooFar);
                 }
@@ -2757,7 +2781,7 @@ impl WorldState {
                 }
                 match self.entities.map.get(node) {
                     None => return Err(EntityWhy::Changed),
-                    Some((_, Component::Node(n))) if within_reach(at, n.at) => {}
+                    Some((_, Component::Node(n))) if reach(n.at) => {}
                     Some((_, Component::Node(_))) => return Err(EntityWhy::TooFar),
                     // building a painted biome regrows the natural ground under it
                     // (`terrain::regrow`); its middle is measured at the editor's height, as
@@ -2765,7 +2789,7 @@ impl WorldState {
                     Some((_, Component::BiomePaint(b))) => {
                         let m = b.middle();
                         let y = at.map_or(0, |a| a[1].floor() as i32);
-                        if !within_reach(at, [m[0].floor() as i32, y, m[1].floor() as i32]) {
+                        if !reach([m[0].floor() as i32, y, m[1].floor() as i32]) {
                             return Err(EntityWhy::TooFar);
                         }
                     }
@@ -2795,6 +2819,7 @@ impl WorldState {
                     plot_portals: 0,
                     spawns,
                     ground: &ground,
+                    reach: &reach,
                 };
                 edit::check_remove(&ctx, old)
             }
@@ -3506,6 +3531,47 @@ mod build_queue_tests {
         assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 51, why: EntityWhy::TooFar })));
     }
 
+    /// An objective at `x` (blocks) on the ground, for an entity edit's position.
+    fn goal_at(x: f32) -> Component {
+        Component::Objective(vox_core::entity::Objective { name: "goal".into(), at: [x, 3.0, 0.5], radius: 1.0 })
+    }
+
+    #[test]
+    fn entity_edits_are_checked_by_the_streamed_view() {
+        let mut s = open("entity-view");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, 7);
+        let mut rx_far = join(&mut s, 2, 8);
+        // a view of chunks within 2 of the origin (32 blocks each); the body stands at x 0.5
+        s.message(1, ToServer::View(wire::View { centre: ChunkKey([0, 0, 0]), radius: 2, rings: 0, budget_kbps: 0 }));
+        // 80 blocks (20 m) along x: chunk 2, in the view, so placing it is in reach
+        s.message(1, ToServer::Put { id: 70, entity: None, expect: None, component: goal_at(80.5) });
+        let got = drain(&mut rx);
+        let (entity, seq) = got
+            .iter()
+            .find_map(|m| match m {
+                ToClient::EntityDone { id: 70, entity, seq } => Some((*entity, *seq)),
+                _ => None,
+            })
+            .expect("a goal in view is placed");
+        // moving it within the view is in reach too
+        s.message(1, ToServer::Put { id: 71, entity: Some(entity), expect: Some(seq), component: goal_at(40.5) });
+        let moved = drain(&mut rx);
+        let seq = moved
+            .iter()
+            .find_map(|m| match m {
+                ToClient::EntityDone { id: 71, seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("a goal moved within the view is accepted");
+        // chunk 9 along x (300 blocks) is past the view: a move there is too far
+        s.message(1, ToServer::Put { id: 72, entity: Some(entity), expect: Some(seq), component: goal_at(300.5) });
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::EntityRefused { id: 72, why: EntityWhy::TooFar })));
+        // a player who has sent no view keeps the 8 m reach: 20 m away is too far for them
+        s.message(2, ToServer::Put { id: 73, entity: None, expect: None, component: goal_at(80.5) });
+        assert!(drain(&mut rx_far).iter().any(|m| matches!(m, ToClient::EntityRefused { id: 73, why: EntityWhy::TooFar })));
+    }
+
     #[test]
     fn fill_past_the_cell_bucket_is_too_fast() {
         let mut s = open("fill-rate");
@@ -3634,6 +3700,12 @@ mod build_queue_tests {
         assert_eq!(rights_sent(&mut rx), vec![(false, vec![])]);
         s.editor_answer(1, 7, Some(true));
         assert_eq!(rights_sent(&mut rx), vec![(true, vec![])]);
+        // the kept answer runs out, then the plots change: still an editor, as last said
+        s.editor_cache.clear();
+        s.set_plots(vec![Plot { x0: 0, z0: 0, x1: 4, z1: 4, builders: vec![] }]);
+        let sent = rights_sent(&mut rx);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0, "the plots changing does not take the editor's rights away");
     }
 }
 
