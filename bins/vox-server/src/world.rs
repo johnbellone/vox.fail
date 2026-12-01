@@ -38,6 +38,9 @@ const BUILD_EVERY: Duration = Duration::from_secs(10);
 /// Blocks a build applies each tick (ticks come every 100 ms), so other players' edits
 /// interleave with a big build.
 const BUILD_PER_TICK: usize = 4_096;
+/// A fill of at most this many blocks is applied in the message's own handling, one batch, so a
+/// click is not held behind other players' big jobs (docs/design/editor-camera-and-volumes.md).
+const FILL_AT_ONCE: usize = 64;
 /// A chunk that one tick's batch changes by more than this many blocks is sent whole (`Chunk`)
 /// rather than as a run of `Applied` entries.
 const BULK_CHUNK: usize = 256;
@@ -409,7 +412,7 @@ impl WorldState {
                     }));
                 }
                 Event::Rules(plots, portals, parties, started) => {
-                    self.plots = plots;
+                    self.set_plots(plots);
                     // a list fetched before this world last changed a keyed portal predates that
                     // change, and would undo it: it is not applied, and the fetch the change woke
                     // brings the portals up to date
@@ -811,12 +814,20 @@ impl WorldState {
         }
         let voice = Bucket::new(MAX_VOICE_PER_SECOND, VOICE_BURST);
         let edits = Bucket::new(EDIT_RATE, EDIT_RATE);
+        let fill_cells = Bucket::new(FILL_CELLS_PER_MINUTE as f32 / 60.0, MAX_FILL_CELLS as f32);
         // the builds this account kept before it left, if it is signed in and left with some
         let kept = match account {
             Some(a) => self.take_away(a),
             None => VecDeque::new(),
         };
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, pending: None, kept, doors: HashMap::new(), interest, far });
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None });
+        // their rights, after the world (so after `Welcome`). A signed-in account whose role is not
+        // known is asked of the directory now, so the answer (`editor_answer`) comes soon.
+        let ask = account.filter(|&a| self.role_of(a).is_none());
+        if let (Some(a), Some(asks)) = (ask, &self.editors) {
+            let _ = asks.try_send(Asking { conn, account: a });
+        }
+        self.send_rights(conn, false);
     }
 
     /// Send `conn` on to `url`, arriving at `arrive` moving as `motion` (both in the arriving
@@ -1711,12 +1722,78 @@ impl WorldState {
             .map(|(_, editor)| if *editor { Role::Editor } else { Role::Builder })
     }
 
+    /// The plots changed (the directory's rules). Each player is sent their rights again, but
+    /// only those whose rights changed.
+    fn set_plots(&mut self, plots: Vec<Plot>) {
+        self.plots = plots;
+        let conns: Vec<u64> = self.players.keys().copied().collect();
+        for conn in conns {
+            self.send_rights(conn, true);
+        }
+    }
+
+    /// What `conn` may do with plots, as the client judges its previews (`ToClient::Rights`):
+    /// whether they may edit any box, and each plot, with whether they build there. No account
+    /// number goes out. Judged as the edits are (`apply_entity_edit`): a guest is its local
+    /// account on an `--editors-all` world.
+    fn rights_for(&self, account: Option<u64>, conn: u64) -> ToClient {
+        // an answer no longer kept (EDITOR_CACHE) is not a change: what was last said stands, so a
+        // rules poll after the cache expires does not tell an editor they are none
+        let said = self.players.get(&conn).and_then(|p| match &p.last_rights {
+            Some(ToClient::Rights { editor, .. }) => Some(*editor),
+            _ => None,
+        });
+        let editor = self.cfg.editors_all
+            || account.is_some_and(|a| match self.role_of(a) {
+                Some(role) => role == Role::Editor,
+                None => said.unwrap_or(false),
+            });
+        let judged = account.or_else(|| self.cfg.editors_all.then(|| guest_account(conn)));
+        let plots = self
+            .plots
+            .iter()
+            // a plot the client would refuse the whole list for (`wire::sane_rights`) is left out;
+            // `holds` never matches it either
+            .filter(|pl| pl.x0 <= pl.x1 && pl.z0 <= pl.z1)
+            .take(wire::MAX_RIGHTS_PLOTS)
+            .map(|pl| wire::PlotRect { x0: pl.x0, z0: pl.z0, x1: pl.x1, z1: pl.z1, mine: judged.is_some_and(|a| pl.builders.contains(&a)) })
+            .collect();
+        ToClient::Rights { editor, plots }
+    }
+
+    /// Sends `conn` its rights as they are now. With `only_changed`, only when they differ from
+    /// what was last sent to them.
+    fn send_rights(&mut self, conn: u64, only_changed: bool) {
+        let Some(p) = self.players.get(&conn) else { return };
+        let (account, tx) = (p.account, p.tx.clone());
+        let rights = self.rights_for(account, conn);
+        if only_changed && p.last_rights.as_ref() == Some(&rights) {
+            return;
+        }
+        if !Self::send_to(&tx, &rights) {
+            return self.leave(conn);
+        }
+        if let Some(p) = self.players.get_mut(&conn) {
+            p.last_rights = Some(rights);
+        }
+    }
+
     /// The directory answered whether `account` may make advanced edits (`None`: it did not
     /// answer, which refuses the held edit). A held edit is then judged, as it would have been.
     fn editor_answer(&mut self, conn: u64, account: u64, editor: Option<bool>) {
         if let Some(e) = editor {
             self.editor_cache.retain(|_, (at, _)| at.elapsed() < EDITOR_CACHE);
             self.editor_cache.insert(account, (Instant::now(), e));
+        }
+        // the answer may change their rights, whether or not an edit waits on it
+        self.send_rights(conn, false);
+        // a fill held for this answer is judged now (with the answer kept), or refused without one
+        if let Some((id, min, max, block, mode)) = self.players.get_mut(&conn).and_then(|p| p.pending_fill.take()) {
+            if editor.is_some() {
+                self.start_fill(conn, id, min, max, block, mode);
+            } else if let Some(tx) = self.players.get(&conn).map(|p| p.tx.clone()) {
+                self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
+            }
         }
         let Some(p) = self.players.get_mut(&conn) else { return };
         let Some(pending) = p.pending.take() else { return };
@@ -1743,7 +1820,7 @@ impl WorldState {
         let Some(p) = self.players.get(&conn) else { return };
         let (signed_in, at, tx) = (p.account, p.at, p.tx.clone());
         let judged = signed_in.or_else(|| self.cfg.editors_all.then(|| guest_account(conn)));
-        if let Err(why) = self.judge(&edit, role, judged, at) {
+        if let Err(why) = self.judge(&edit, role, judged, at, self.view_of(conn)) {
             return self.refuse_entity(conn, &tx, id, why);
         }
         // only a signed-in player has a directory account to ask about portals
@@ -1905,7 +1982,7 @@ impl WorldState {
                 }
                 // judged as the builder proposed it (with no key, as a new portal must be), now
                 let proposed = Edit::Put { entity: None, expect: None, component: Component::Portal(made.clone()) };
-                if let Err(why) = self.judge(&proposed, role, Some(account), at) {
+                if let Err(why) = self.judge(&proposed, role, Some(account), at, self.view_of(conn)) {
                     self.refund_portal(account, key);
                     return self.refuse_entity(conn, &tx, id, why);
                 }
@@ -1946,7 +2023,7 @@ impl WorldState {
     fn commit_after_directory(&mut self, conn: u64, id: u32, edit: Edit, role: Role) {
         let Some(p) = self.players.get(&conn) else { return };
         let (account, at, tx) = (p.account, p.at, p.tx.clone());
-        if let Err(why) = self.judge(&edit, role, account, at) {
+        if let Err(why) = self.judge(&edit, role, account, at, self.view_of(conn)) {
             return self.refuse_entity(conn, &tx, id, why);
         }
         self.commit_edit(conn, id, edit);
@@ -2162,7 +2239,7 @@ impl WorldState {
         self.builds.push_back(BuildJob {
             conn,
             id,
-            node,
+            node: Some(node),
             player,
             name,
             account,
@@ -2170,6 +2247,7 @@ impl WorldState {
             last_seq: self.seq,
             undo: None,
             changed: Vec::new(),
+            left: 0,
         });
         true
     }
@@ -2194,11 +2272,15 @@ impl WorldState {
     }
 
     /// Adds a finished build to a player's kept list: once per build number, and at most
-    /// `KEPT_BUILDS`, the oldest dropped first.
+    /// `KEPT_BUILDS`, the oldest dropped first. Then the oldest go while the list holds more than
+    /// `KEPT_CELLS_PER_PLAYER` cells, but never the newest build.
     fn put_kept(list: &mut VecDeque<KeptBuild>, kept: KeptBuild) {
         list.retain(|k| k.build != kept.build);
         list.push_back(kept);
         while list.len() > KEPT_BUILDS {
+            list.pop_front();
+        }
+        while list.len() > 1 && list.iter().map(|k| k.changed.len()).sum::<usize>() > KEPT_CELLS_PER_PLAYER {
             list.pop_front();
         }
     }
@@ -2299,7 +2381,7 @@ impl WorldState {
             return self.refuse_entity(conn, &tx, id, EntityWhy::Changed);
         };
         let Some(kept) = p.kept.remove(i) else { return };
-        let (player, name) = (p.id, p.name.clone());
+        let (player, name, fill) = (p.id, p.name.clone(), kept.fill);
         let mut blocks = VecDeque::with_capacity(kept.changed.len());
         let mut expect = VecDeque::with_capacity(kept.changed.len());
         let mut left = 0;
@@ -2314,7 +2396,8 @@ impl WorldState {
         self.builds.push_back(BuildJob {
             conn,
             id,
-            node: EntityId(0),
+            // an undo of a fill is answered as one (`FillDone`); an undo of a build has no node
+            node: if fill { None } else { Some(EntityId(0)) },
             player,
             name,
             account,
@@ -2322,7 +2405,116 @@ impl WorldState {
             last_seq: self.seq,
             undo: Some(Undo { expect, restored: 0, left }),
             changed: Vec::new(),
+            left: 0,
         });
+    }
+
+    /// A box fill (`ToServer::Fill`, protocol 14), judged by `vox_core::edit::check_fill` and queued
+    /// as a build with no node, so `build_step` applies it like a build and answers `FillDone`. The
+    /// rules are docs/design/editor-camera-and-volumes.md, section 3. A fill of at most one batch is
+    /// applied at once, so a click is not held behind other players' big jobs. A refusal goes to
+    /// its sender alone.
+    fn start_fill(&mut self, conn: u64, id: u32, min: [i32; 3], max: [i32; 3], block: u16, mode: edit::FillMode) {
+        let now = self.started.elapsed().as_secs_f64();
+        let Some(p) = self.players.get(&conn) else { return };
+        let (player, name, account, tx, at) = (p.id, p.name.clone(), p.account, p.tx.clone(), p.at);
+        // who is judged, and as what: a guest is an editor only on a local `--editors-all` world
+        // (judged as its local account, see `guest_account`); a signed-in account whose rights are
+        // not known (the kept answer lasts EDITOR_CACHE) is asked of the directory, and the fill is
+        // held until it answers, as an entity edit is (one held fill at a time)
+        let (role, judged) = match account {
+            None if self.cfg.editors_all => (Role::Editor, Some(guest_account(conn))),
+            None => return self.refuse_entity(conn, &tx, id, EntityWhy::NotYours),
+            Some(a) => match self.role_of(a) {
+                Some(role) => (role, Some(a)),
+                None => {
+                    // one held fill at a time, checked before asking, so a flood of fills cannot become a
+                    // flood of directory calls
+                    let free = self.players.get(&conn).is_some_and(|p| p.pending_fill.is_none());
+                    if !free {
+                        return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
+                    }
+                    let asked = self.editors.as_ref().is_some_and(|asks| asks.try_send(Asking { conn, account: a }).is_ok());
+                    if !asked {
+                        return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
+                    }
+                    if let Some(p) = self.players.get_mut(&conn) {
+                        p.pending_fill = Some((id, min, max, block, mode));
+                    }
+                    return;
+                }
+            },
+        };
+        let plots: Vec<PlotArea> = self.plots.iter().map(Plot::area).collect();
+        let check = edit::FillCheck { role, account: judged, bounds: self.cfg.bounds, plots: &plots, palette_len: self.cfg.palette.len() };
+        let (min, max, count) = match edit::check_fill(&check, min, max, block, mode) {
+            Ok(ok) => ok,
+            Err(why) => return self.refuse_entity(conn, &tx, id, why),
+        };
+        // in view: a chunk of the box that the player's interest holds. A box of at most 64 cells
+        // a side covers at most 3 chunks an axis, so every chunk it covers is checked (27 at most). With no
+        // view, the box's nearest cell must be in reach, as an edit's is
+        let (lo, hi) = (ChunkKey::of(min).0, ChunkKey::of(max).0);
+        let mut probes = Vec::new();
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    probes.push(ChunkKey([x, y, z]));
+                }
+            }
+        }
+        let seen = match self.players.get(&conn).map(|p| p.interest.as_ref()) {
+            Some(Some(i)) => probes.iter().any(|k| i.in_view(*k)),
+            _ => {
+                let nearest = at.map(|a| [0, 1, 2].map(|i| (a[i].floor() as i32).clamp(min[i], max[i])));
+                nearest.is_some_and(|c| within_reach(at, c))
+            }
+        };
+        if !seen {
+            return self.refuse_entity(conn, &tx, id, EntityWhy::TooFar);
+        }
+        // one job at a time, as `start_unbuild` allows: checked before the rate, so a refusal here
+        // costs no tokens. Per account when signed in, so one account's many connections still
+        // queue one fill (each connection has its own buckets)
+        if self.builds.iter().any(|j| j.conn == conn || (account.is_some() && j.account == account)) {
+            return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
+        }
+        let Some(p) = self.players.get_mut(&conn) else { return };
+        if !p.edits.take(now) || !p.fill_cells.take_n(now, count as f32) {
+            return self.refuse_entity(conn, &tx, id, EntityWhy::TooFast);
+        }
+        // the cells the mode touches, each with the block it gets (Hollow clears its inside). A
+        // Replace keeps only the cells holding `from`. Cells in a plot the account does not build
+        // in are left out and counted, for an editor (a builder's were all checked above).
+        // reserved up front: a full box is 262,144 cells, and growing by doubling would copy it
+        let mut blocks: VecDeque<([i32; 3], u16)> = VecDeque::with_capacity(count as usize);
+        let mut left = 0u32;
+        for (cell, shell) in edit::fill_cells(min, max, mode) {
+            if let edit::FillMode::Replace { from } = mode
+                && self.world.get(cell) != from
+            {
+                continue;
+            }
+            if self.plots.iter().any(|pl| pl.holds(cell) && !judged.is_some_and(|a| pl.builders.contains(&a))) {
+                left += 1;
+                continue;
+            }
+            blocks.push_back((cell, if shell { block } else { 0 }));
+        }
+        if blocks.is_empty() {
+            if !Self::send_to(&tx, &ToClient::FillDone { id, seq: self.seq, changed: 0, left }) {
+                self.leave(conn);
+            }
+            return;
+        }
+        let small = blocks.len() <= FILL_AT_ONCE;
+        let job = BuildJob { conn, id, node: None, player, name, account, blocks, last_seq: self.seq, undo: None, changed: Vec::new(), left };
+        if small {
+            self.builds.push_front(job);
+            self.build_step();
+        } else {
+            self.builds.push_back(job);
+        }
     }
 
     /// The blocks a node's recipe builds, as (cell, block id), or why they can't be built: the
@@ -2372,12 +2564,17 @@ impl WorldState {
         Ok(cells.into_iter().filter(|&(at, _)| !self.plots.iter().any(|pl| pl.holds(at) && !account.is_some_and(|a| pl.builders.contains(&a)))).collect())
     }
 
-    /// Applies the next batch of the first queued build, once a tick: up to `BUILD_PER_TICK`
-    /// blocks, each an ordinary edit made by the builder (a new edit number, a log row, a change
-    /// to the chunk for the next save). Other players' edits made meanwhile are in the same order.
-    /// A chunk this batch changes by more than `BULK_CHUNK` blocks is sent whole; the rest go out
-    /// as `Applied`. When the last block is in, the builder is answered with `EntityDone`, if
-    /// they are still here. A build keeps going when its builder leaves; when the world closes
+    /// Applies the next batch of the queued build at the front, once a tick: up to
+    /// `BUILD_PER_TICK` blocks, each an ordinary edit made by the builder (a new edit number, a log
+    /// row, a change to the chunk for the next save). Other players' edits made meanwhile are in the
+    /// same order. A chunk this batch changes by more than `BULK_CHUNK` blocks is sent whole; the
+    /// rest go out as `Applied`. When the last block is in, the builder is answered with
+    /// `EntityDone` (a node's build or its undo), or `FillDone` (a box fill or its undo), if they
+    /// are still here. A job with blocks left goes to the back of the queue, so jobs take turns:
+    /// a big fill does not hold up a small one or another player's build. A batch is at most
+    /// `BUILD_PER_TICK` cells looked at, changed or not.
+    ///
+    /// A build keeps going when its builder leaves; when the world closes
     /// mid-build, the blocks already applied are saved like any edit and the rest are lost, so
     /// the build is left part done.
     pub(super) fn build_step(&mut self) {
@@ -2388,8 +2585,12 @@ impl WorldState {
         let mut changed_cells: Vec<[i32; 3]> = Vec::new();
         // cells this build found already holding the block it would put there (see `rely_on`)
         let mut relied: HashSet<[i32; 3]> = HashSet::new();
-        while made.len() < BUILD_PER_TICK {
+        // cells looked at this tick, changed or skipped: a fill that changes nothing (clearing an
+        // empty box) must not run all its cells in one tick either
+        let mut examined = 0usize;
+        while made.len() < BUILD_PER_TICK && examined < BUILD_PER_TICK {
             let Some((cell, block)) = job.blocks.pop_front() else { break };
+            examined += 1;
             // an undo puts the old block back only where the cell still holds what the build put
             if let Some(u) = job.undo.as_mut()
                 && u.expect.pop_front() != Some(self.world.get(cell))
@@ -2405,8 +2606,9 @@ impl WorldState {
                     _ => None,
                 })
             {
-                if let Some(u) = job.undo.as_mut() {
-                    u.left += 1;
+                match job.undo.as_mut() {
+                    Some(u) => u.left += 1,
+                    None => job.left += 1,
                 }
                 continue;
             }
@@ -2465,34 +2667,66 @@ impl WorldState {
             self.drop_unsupported(&job.name, job.account, changed_cells);
         }
         if job.blocks.is_empty() {
+            // counts are taken before `changed` may move into the kept build below
+            let sat = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+            let (changed, left) = match &job.undo {
+                Some(u) => (sat(u.restored), sat(u.left)),
+                None => (sat(job.changed.len()), job.left),
+            };
+            let fill = job.node.is_none();
             // a build that changed nothing has nothing to undo, and would take a kept slot
             if job.undo.is_none() && !job.changed.is_empty() {
-                let kept = KeptBuild { build: job.id, changed: std::mem::take(&mut job.changed) };
+                let kept = KeptBuild { build: job.id, changed: std::mem::take(&mut job.changed), fill };
                 self.keep_build(job.conn, job.account, kept);
             }
             if let Some(tx) = self.players.get(&job.conn).map(|p| p.tx.clone()) {
-                let done = ToClient::EntityDone { id: job.id, entity: job.node, seq: job.last_seq };
-                let mut sent = Self::send_to(&tx, &done);
-                if let Some(u) = &job.undo {
-                    let text = format!("Undid the build: {} blocks back; {} changed since were left", u.restored, u.left);
-                    sent = sent && Self::send_to(&tx, &ToClient::Notice { text });
-                }
+                let sent = match job.node {
+                    Some(entity) => {
+                        let done = ToClient::EntityDone { id: job.id, entity, seq: job.last_seq };
+                        let mut sent = Self::send_to(&tx, &done);
+                        if let Some(u) = &job.undo {
+                            let text = format!("Undid the build: {} blocks back; {} changed since were left", u.restored, u.left);
+                            sent = sent && Self::send_to(&tx, &ToClient::Notice { text });
+                        }
+                        sent
+                    }
+                    None => {
+                        let done = ToClient::FillDone { id: job.id, seq: job.last_seq, changed, left };
+                        Self::send_to(&tx, &done)
+                    }
+                };
                 if !sent {
                     self.leave(job.conn);
                 }
             }
         } else {
-            self.builds.push_front(job);
+            // to the back, not the front: each job takes one batch per turn, so a big fill does not
+            // hold up the others (a one-block fill waits at most one batch per other running job)
+            self.builds.push_back(job);
         }
+    }
+
+    /// The streamed view of `conn`, if it has sent one (`ToServer::View`). Entity edits are
+    /// judged by it: a body that stands still (the editor's camera) reaches what it streams.
+    fn view_of(&self, conn: u64) -> Option<&Interest> {
+        self.players.get(&conn).and_then(|p| p.interest.as_ref())
     }
 
     /// The rules for an edit, in order: staleness, then `vox_core::edit`'s checks (rights,
     /// destinations, place, caps), then the world's own: the old place is in reach too (so a
-    /// far entity cannot be dragged), and at most one Objective and one Settings.
-    fn judge(&self, edit: &Edit, role: Role, account: Option<u64>, at: Option<[f32; 3]>) -> Result<(), EntityWhy> {
+    /// far entity cannot be dragged), and at most one Objective and one Settings. Reach is the
+    /// player's streamed view when they have one, else 8 m from their eyes.
+    fn judge(&self, edit: &Edit, role: Role, account: Option<u64>, at: Option<[f32; 3]>, view: Option<&Interest>) -> Result<(), EntityWhy> {
         let plots: Vec<PlotArea> = self.plots.iter().map(Plot::area).collect();
         let ground = |c: [i32; 3]| self.world.get(c) != 0;
         let spawns = self.entities.map.values().filter(|(_, c)| matches!(c, Component::Spawn(_))).count();
+        // in reach: a chunk of the player's view when they stream one (as a fill is checked), else
+        // 8 m from their eyes
+        let eight_m = edit::reach_from(at);
+        let reach = |c: [i32; 3]| match view {
+            Some(i) => i.in_view(ChunkKey::of(c)),
+            None => eight_m(c),
+        };
         match edit {
             Edit::Put { entity, expect, component } => {
                 // the values first: the zone and plot helpers below read the component's position
@@ -2523,6 +2757,7 @@ impl WorldState {
                     plot_portals: plot_portals_at(&plots, component, &self.entities),
                     spawns,
                     ground: &ground,
+                    reach: &reach,
                 };
                 edit::check_put(&ctx, old, component)?;
                 // a tile's Settings may close its edges (see over_edge), but may name only the
@@ -2545,7 +2780,7 @@ impl WorldState {
                     }
                 }
                 if let Some(from) = old.and_then(entities::position)
-                    && !within_reach(at, cell_of(from))
+                    && !reach(cell_of(from))
                 {
                     return Err(EntityWhy::TooFar);
                 }
@@ -2565,7 +2800,7 @@ impl WorldState {
                 }
                 match self.entities.map.get(node) {
                     None => return Err(EntityWhy::Changed),
-                    Some((_, Component::Node(n))) if within_reach(at, n.at) => {}
+                    Some((_, Component::Node(n))) if reach(n.at) => {}
                     Some((_, Component::Node(_))) => return Err(EntityWhy::TooFar),
                     // building a painted biome regrows the natural ground under it
                     // (`terrain::regrow`); its middle is measured at the editor's height, as
@@ -2573,7 +2808,7 @@ impl WorldState {
                     Some((_, Component::BiomePaint(b))) => {
                         let m = b.middle();
                         let y = at.map_or(0, |a| a[1].floor() as i32);
-                        if !within_reach(at, [m[0].floor() as i32, y, m[1].floor() as i32]) {
+                        if !reach([m[0].floor() as i32, y, m[1].floor() as i32]) {
                             return Err(EntityWhy::TooFar);
                         }
                     }
@@ -2603,6 +2838,7 @@ impl WorldState {
                     plot_portals: 0,
                     spawns,
                     ground: &ground,
+                    reach: &reach,
                 };
                 edit::check_remove(&ctx, old)
             }
@@ -2627,6 +2863,8 @@ impl WorldState {
             }
             ToServer::Build { id, node } => self.entity_edit(conn, id, Edit::Build { node }),
             ToServer::Unbuild { id, build } => self.start_unbuild(conn, id, build),
+            // a box fill (protocol 14): judged and queued by `start_fill`
+            ToServer::Fill { id, min, max, block, mode } => self.start_fill(conn, id, min, max, block, mode),
             // where they are and how far they see: what comes into view is queued, nearest first;
             // a player who starts streaming only now is sent what's in view again
             ToServer::View(v) => {
@@ -3000,7 +3238,7 @@ mod kept_tests {
 
     /// A finished build that changed one cell at each `x` of `xs` (on the floor, at z 0).
     fn build(n: u32, xs: std::ops::Range<i32>) -> KeptBuild {
-        KeptBuild { build: n, changed: xs.map(|x| ([x, 0, 0], 0u16, 1u16)).collect() }
+        KeptBuild { build: n, changed: xs.map(|x| ([x, 0, 0], 0u16, 1u16)).collect(), fill: false }
     }
 
     /// The build numbers kept for an account, oldest first.
@@ -3045,6 +3283,495 @@ mod kept_tests {
         assert!(!w.kept_away.contains_key(&5), "the emptied list is removed");
         assert_eq!(w.kept_away_order.iter().copied().collect::<Vec<_>>(), vec![6], "and leaves the order");
         assert_eq!(ids(&w, 6), vec![2], "the other account keeps its build");
+    }
+}
+
+#[cfg(test)]
+mod build_queue_tests {
+    //! The build queue: node builds and box fills share it and take turns a batch at a time. A
+    //! node's build is answered with `EntityDone`, a fill with `FillDone`, and a finished build is
+    //! kept for its undo within `KEPT_CELLS_PER_PLAYER`. No socket: jobs are queued directly and
+    //! `build_step` is run by hand, as the tick runs it.
+
+    use super::*;
+
+    fn open(name: &str) -> WorldState {
+        let dir = std::env::temp_dir().join(format!("vox-build-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        let mut c = Config::new(p.to_str().unwrap(), vec!["grass".into(), "stone".into()]);
+        c.name = "unit".into();
+        WorldState::open(c).unwrap()
+    }
+
+    /// A signed-in player joins on `conn`. The receiver must live as long as the test: a player
+    /// whose channel is closed is removed.
+    fn join(s: &mut WorldState, conn: u64, account: u64) -> mpsc::Receiver<Message> {
+        let (tx, rx) = mpsc::channel(16_384);
+        s.join(conn, tx, PROTOCOL, format!("P{conn}"), vec![], Some(account), Some([0.5, 3.0, 0.5]), None);
+        rx
+    }
+
+    /// A job of `cells` set to `block`, made by `conn`'s player.
+    fn job(s: &WorldState, conn: u64, id: u32, node: Option<EntityId>, cells: Vec<[i32; 3]>, block: u16) -> BuildJob {
+        BuildJob {
+            conn,
+            id,
+            node,
+            player: s.players[&conn].id,
+            name: s.players[&conn].name.clone(),
+            account: s.players[&conn].account,
+            blocks: cells.into_iter().map(|c| (c, block)).collect(),
+            last_seq: s.seq,
+            undo: None,
+            changed: Vec::new(),
+            left: 0,
+        }
+    }
+
+    /// `n` cells in rows of 128 along x, at z 100 (apart from `cells_b`).
+    fn cells_a(n: usize) -> Vec<[i32; 3]> {
+        (0..n).map(|i| [(i % 128) as i32, (i / 128) as i32 + 1, 100]).collect()
+    }
+
+    /// `n` cells in a row along x, at z 200.
+    fn cells_b(n: usize) -> Vec<[i32; 3]> {
+        (0..n).map(|i| [i as i32, 1, 200]).collect()
+    }
+
+    /// Everything waiting in a player's channel, decoded.
+    fn drain(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                out.push(wire::decode(&b).unwrap());
+            }
+        }
+        out
+    }
+
+    /// A kept build of `cells` cells (a fill, or not).
+    fn kept(n: u32, cells: usize, fill: bool) -> KeptBuild {
+        KeptBuild { build: n, changed: (0..cells).map(|i| ([i as i32, 0, 0], 0u16, 1u16)).collect(), fill }
+    }
+
+    #[test]
+    fn build_jobs_take_turns_a_batch_at_a_time() {
+        let mut s = open("turns");
+        let mut rx_a = join(&mut s, 1, 7);
+        let mut rx_b = join(&mut s, 2, 8);
+        // A needs three batches; B, queued second, needs one
+        s.builds.push_back(job(&s, 1, 11, None, cells_a(2 * BUILD_PER_TICK + 10), 1));
+        s.builds.push_back(job(&s, 2, 12, None, cells_b(5), 1));
+
+        s.build_step();
+        assert_eq!(s.builds.front().map(|j| j.id), Some(12), "after A's first batch, B is next in turn");
+        s.build_step();
+        let b_done = drain(&mut rx_b);
+        assert!(b_done.iter().any(|m| matches!(m, ToClient::FillDone { id: 12, changed: 5, left: 0, .. })), "B finishes before A");
+        assert_eq!(s.builds.len(), 1);
+        assert_eq!(s.builds[0].id, 11);
+        assert_eq!(s.builds[0].blocks.len(), BUILD_PER_TICK + 10, "A has its last batch left");
+        assert!(!drain(&mut rx_a).iter().any(|m| matches!(m, ToClient::FillDone { .. })), "A is not answered yet");
+
+        while !s.builds.is_empty() {
+            s.build_step();
+        }
+        let a_done = drain(&mut rx_a);
+        assert!(a_done.iter().any(|m| matches!(m, ToClient::FillDone { id: 11, changed: 8202, left: 0, .. })));
+    }
+
+    #[test]
+    fn a_node_build_is_answered_with_entity_done_and_kept() {
+        let mut s = open("node");
+        let mut rx = join(&mut s, 1, 7);
+        s.builds.push_back(job(&s, 1, 21, Some(EntityId(9)), cells_b(3), 1));
+        s.build_step();
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityDone { id: 21, entity: EntityId(9), .. })));
+        assert!(!got.iter().any(|m| matches!(m, ToClient::FillDone { .. })));
+        assert!(s.builds.is_empty());
+        let kept = &s.players[&1].kept;
+        assert_eq!(kept.len(), 1);
+        assert!(!kept[0].fill, "a node's build is not kept as a fill");
+    }
+
+    #[test]
+    fn a_fill_is_answered_with_fill_done_and_its_counts() {
+        let mut s = open("fill");
+        let mut rx = join(&mut s, 1, 7);
+        let mut j = job(&s, 1, 31, None, cells_b(5), 1);
+        // as if two cells had been skipped for props in the way (the skip itself is not tested here)
+        j.left = 2;
+        s.builds.push_back(j);
+        s.build_step();
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 31, changed: 5, left: 2, .. })));
+        assert!(!got.iter().any(|m| matches!(m, ToClient::EntityDone { .. })));
+        let kept = &s.players[&1].kept;
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].fill);
+        assert_eq!(kept[0].build, 31);
+    }
+
+    #[test]
+    fn kept_build_cells_are_capped_per_player_but_never_the_newest() {
+        let ids = |l: &VecDeque<KeptBuild>| l.iter().map(|k| k.build).collect::<Vec<_>>();
+        let mut list = VecDeque::new();
+        for n in 1..=3 {
+            WorldState::put_kept(&mut list, kept(n, 200_000, true));
+        }
+        // 600,000 cells is over KEPT_CELLS_PER_PLAYER: the oldest goes
+        assert_eq!(ids(&list), vec![2, 3]);
+        // one build over the cap on its own is still kept: the newest is never dropped
+        WorldState::put_kept(&mut list, kept(4, 600_000, true));
+        assert_eq!(ids(&list), vec![4]);
+    }
+
+    /// Runs `build_step` until no job is queued (the tick, without the clock).
+    fn finish(s: &mut WorldState) {
+        for _ in 0..10_000 {
+            if s.builds.is_empty() {
+                return;
+            }
+            s.build_step();
+        }
+        panic!("the queue did not empty");
+    }
+
+    /// A solid box of `block` from `min` to `max`, sent by `conn` as request `id`.
+    fn fill(s: &mut WorldState, conn: u64, id: u32, min: [i32; 3], max: [i32; 3], block: u16) {
+        s.message(conn, ToServer::Fill { id, min, max, block, mode: edit::FillMode::Solid });
+    }
+
+    #[test]
+    fn fill_an_editors_box_is_applied_and_answered() {
+        let mut s = open("fill-editor");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, 7);
+        fill(&mut s, 1, 40, [0, 1, 0], [3, 4, 3], 1);
+        finish(&mut s);
+        for x in 0..4 {
+            for y in 1..5 {
+                for z in 0..4 {
+                    assert_eq!(s.world.get([x, y, z]), 1);
+                }
+            }
+        }
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 40, changed: 64, left: 0, .. })));
+    }
+
+    #[test]
+    fn fill_that_changes_nothing_still_takes_a_batch_a_tick() {
+        let mut s = open("fill-noop");
+        s.cfg.editors_all = true;
+        let _rx = join(&mut s, 1, 7);
+        // clearing 8,192 cells of air: nothing changes, but a tick looks at only one batch
+        s.message(1, ToServer::Fill { id: 41, min: [0, 1, 0], max: [15, 32, 15], block: 0, mode: edit::FillMode::Solid });
+        assert_eq!(s.builds.len(), 1);
+        s.build_step();
+        assert_eq!(s.builds.len(), 1, "the second half waits for the next tick");
+        s.build_step();
+        assert!(s.builds.is_empty());
+    }
+
+    #[test]
+    fn fill_a_builder_outside_their_plot_is_not_yours() {
+        let mut s = open("fill-outside");
+        let mut rx = join(&mut s, 1, 7);
+        fill(&mut s, 1, 41, [0, 1, 0], [3, 4, 3], 1);
+        assert!(s.builds.is_empty(), "nothing is queued");
+        assert_eq!(s.world.get([0, 1, 0]), 0);
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 41, why: EntityWhy::NotYours })));
+    }
+
+    #[test]
+    fn fill_a_builder_fills_inside_their_plot() {
+        let mut s = open("fill-builder");
+        s.plots = vec![Plot { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![7] }];
+        let mut rx = join(&mut s, 1, 7);
+        fill(&mut s, 1, 42, [0, 1, 0], [3, 4, 3], 1);
+        finish(&mut s);
+        assert_eq!(s.world.get([3, 4, 3]), 1);
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 42, changed: 64, left: 0, .. })));
+    }
+
+    #[test]
+    fn fill_an_editor_leaves_other_plots_out_and_counts_them() {
+        let mut s = open("fill-plots");
+        s.cfg.editors_all = true;
+        // a plot of someone else's: x 0 and 1 of this box, at z 0 to 3
+        s.plots = vec![Plot { x0: 0, z0: 0, x1: 2, z1: 4, builders: vec![99] }];
+        let mut rx = join(&mut s, 1, 7);
+        fill(&mut s, 1, 43, [0, 1, 0], [3, 1, 3], 1);
+        finish(&mut s);
+        assert_eq!(s.world.get([0, 1, 0]), 0, "left as it was");
+        assert_eq!(s.world.get([2, 1, 2]), 1);
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 43, changed: 8, left: 8, .. })));
+    }
+
+    #[test]
+    fn fill_replace_touches_only_the_cells_holding_from() {
+        let mut s = open("fill-replace");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, 7);
+        s.world.edit([1, 1, 1], 2).unwrap();
+        s.world.edit([2, 1, 2], 2).unwrap();
+        s.world.edit([0, 1, 0], 1).unwrap();
+        s.message(1, ToServer::Fill { id: 44, min: [0, 1, 0], max: [3, 1, 3], block: 1, mode: edit::FillMode::Replace { from: 2 } });
+        finish(&mut s);
+        assert_eq!(s.world.get([1, 1, 1]), 1);
+        assert_eq!(s.world.get([2, 1, 2]), 1);
+        assert_eq!(s.world.get([3, 1, 3]), 0, "air is not stone: left alone");
+        assert_eq!(s.world.get([0, 1, 0]), 1);
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 44, changed: 2, left: 0, .. })));
+    }
+
+    #[test]
+    fn fill_outside_the_view_is_too_far() {
+        let mut s = open("fill-view");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, 7);
+        s.message(1, ToServer::View(wire::View { centre: ChunkKey([0, 0, 0]), radius: 2, rings: 0, budget_kbps: 0 }));
+        fill(&mut s, 1, 50, [0, 1, 0], [3, 4, 3], 1);
+        finish(&mut s);
+        // chunk 9 along x: 300 blocks is 9 chunks of 32 out, past a radius of 2
+        fill(&mut s, 1, 51, [300, 1, 300], [303, 4, 303], 1);
+        assert!(s.builds.is_empty());
+        assert_eq!(s.world.get([300, 1, 300]), 0);
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 50, changed: 64, .. })));
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 51, why: EntityWhy::TooFar })));
+    }
+
+    /// An objective at `x` (blocks) on the ground, for an entity edit's position.
+    fn goal_at(x: f32) -> Component {
+        Component::Objective(vox_core::entity::Objective { name: "goal".into(), at: [x, 3.0, 0.5], radius: 1.0 })
+    }
+
+    #[test]
+    fn entity_edits_are_checked_by_the_streamed_view() {
+        let mut s = open("entity-view");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, 7);
+        let mut rx_far = join(&mut s, 2, 8);
+        // a view of chunks within 2 of the origin (32 blocks each); the body stands at x 0.5
+        s.message(1, ToServer::View(wire::View { centre: ChunkKey([0, 0, 0]), radius: 2, rings: 0, budget_kbps: 0 }));
+        // 80 blocks (20 m) along x: chunk 2, in the view, so placing it is in reach
+        s.message(1, ToServer::Put { id: 70, entity: None, expect: None, component: goal_at(80.5) });
+        let got = drain(&mut rx);
+        let (entity, seq) = got
+            .iter()
+            .find_map(|m| match m {
+                ToClient::EntityDone { id: 70, entity, seq } => Some((*entity, *seq)),
+                _ => None,
+            })
+            .expect("a goal in view is placed");
+        // moving it within the view is in reach too
+        s.message(1, ToServer::Put { id: 71, entity: Some(entity), expect: Some(seq), component: goal_at(40.5) });
+        let moved = drain(&mut rx);
+        let seq = moved
+            .iter()
+            .find_map(|m| match m {
+                ToClient::EntityDone { id: 71, seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("a goal moved within the view is accepted");
+        // chunk 9 along x (300 blocks) is past the view: a move there is too far
+        s.message(1, ToServer::Put { id: 72, entity: Some(entity), expect: Some(seq), component: goal_at(300.5) });
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::EntityRefused { id: 72, why: EntityWhy::TooFar })));
+        // a player who has sent no view keeps the 8 m reach: 20 m away is too far for them
+        s.message(2, ToServer::Put { id: 73, entity: None, expect: None, component: goal_at(80.5) });
+        assert!(drain(&mut rx_far).iter().any(|m| matches!(m, ToClient::EntityRefused { id: 73, why: EntityWhy::TooFar })));
+    }
+
+    #[test]
+    fn a_builders_wide_view_does_not_widen_their_rights() {
+        // no directory and not --editors-all: everyone is a builder
+        let mut s = open("entity-view-builder");
+        let mut rx = join(&mut s, 1, 7);
+        s.message(1, ToServer::View(wire::View { centre: ChunkKey([0, 0, 0]), radius: 2, rings: 0, budget_kbps: 0 }));
+        // in view, 20 m away, but an objective is an editor's to place: the view gives no rights
+        s.message(1, ToServer::Put { id: 74, entity: None, expect: None, component: goal_at(80.5) });
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::EntityRefused { id: 74, why: EntityWhy::NotYours })));
+    }
+
+    #[test]
+    fn fill_past_the_cell_bucket_is_too_fast() {
+        let mut s = open("fill-rate");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, 7);
+        // a full-size fill (64 cubed) takes the whole burst; a second one has nothing left
+        let now = s.started.elapsed().as_secs_f64();
+        assert!(s.players.get_mut(&1).unwrap().fill_cells.take_n(now, MAX_FILL_CELLS as f32));
+        s.message(1, ToServer::Fill { id: 60, min: [0, 1, 0], max: [63, 64, 63], block: 1, mode: edit::FillMode::Solid });
+        assert!(s.builds.is_empty());
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 60, why: EntityWhy::TooFast })));
+    }
+
+    #[test]
+    fn fill_a_second_one_at_a_time_is_unavailable() {
+        let mut s = open("fill-busy");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, 7);
+        s.builds.push_back(job(&s, 1, 61, None, cells_b(100), 1));
+        fill(&mut s, 1, 62, [0, 1, 0], [3, 4, 3], 1);
+        assert_eq!(s.builds.len(), 1);
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 62, why: EntityWhy::Unavailable })));
+    }
+
+    #[test]
+    fn fill_a_small_fill_is_applied_before_a_big_one_finishes() {
+        let mut s = open("fill-small");
+        s.cfg.editors_all = true;
+        let _rx_a = join(&mut s, 1, 7);
+        let mut rx_b = join(&mut s, 2, 8);
+        s.builds.push_back(job(&s, 1, 51, None, cells_a(100_000), 1));
+        fill(&mut s, 2, 60, [2, 1, 2], [2, 1, 2], 1);
+        assert_eq!(s.world.get([2, 1, 2]), 1, "applied at once");
+        let got = drain(&mut rx_b);
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 60, changed: 1, left: 0, .. })));
+        assert_eq!(s.builds.len(), 1, "the big job is still queued");
+        assert_eq!(s.builds[0].id, 51);
+        assert_eq!(s.builds[0].blocks.len(), 100_000);
+    }
+
+    #[test]
+    fn fill_an_undo_puts_back_only_the_cells_still_as_filled() {
+        let mut s = open("fill-undo");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, 7);
+        fill(&mut s, 1, 40, [0, 1, 0], [1, 2, 1], 1);
+        finish(&mut s);
+        // someone changes one cell since: the undo leaves it
+        s.world.edit([0, 1, 0], 2).unwrap();
+        s.message(1, ToServer::Unbuild { id: 70, build: 40 });
+        finish(&mut s);
+        assert_eq!(s.world.get([0, 1, 0]), 2, "left as it was");
+        assert_eq!(s.world.get([1, 2, 1]), 0, "put back to air");
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 40, changed: 8, .. })));
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 70, changed: 7, left: 1, .. })));
+    }
+
+    /// The `Rights` messages in a player's channel, as (editor, plots), in order.
+    fn rights_sent(rx: &mut mpsc::Receiver<Message>) -> Vec<(bool, Vec<wire::PlotRect>)> {
+        drain(rx)
+            .into_iter()
+            .filter_map(|m| match m {
+                ToClient::Rights { editor, plots } => Some((editor, plots)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rights_make_a_guest_an_editor_on_an_editors_all_world() {
+        let mut s = open("rights-editors-all");
+        s.cfg.editors_all = true;
+        let (tx, mut rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Guest".into(), vec![], None, Some([0.5, 3.0, 0.5]), None);
+        assert_eq!(rights_sent(&mut rx), vec![(true, vec![])]);
+    }
+
+    #[test]
+    fn rights_mark_the_plots_a_player_builds_in() {
+        let mut s = open("rights-mine");
+        s.plots = vec![
+            Plot { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![7] },
+            Plot { x0: 20, z0: 0, x1: 30, z1: 10, builders: vec![8] },
+        ];
+        // no directory here: a signed-in account is a builder, so not an editor
+        let mut rx = join(&mut s, 1, 7);
+        assert_eq!(
+            rights_sent(&mut rx),
+            vec![(
+                false,
+                vec![
+                    wire::PlotRect { x0: 0, z0: 0, x1: 10, z1: 10, mine: true },
+                    wire::PlotRect { x0: 20, z0: 0, x1: 30, z1: 10, mine: false },
+                ],
+            )]
+        );
+    }
+
+    #[test]
+    fn rights_are_sent_again_only_when_a_plot_change_alters_them() {
+        let mut s = open("rights-rules");
+        let plots = vec![Plot { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![7] }];
+        s.set_plots(plots.clone());
+        let mut rx = join(&mut s, 1, 7);
+        assert_eq!(rights_sent(&mut rx).len(), 1);
+        s.set_plots(plots);
+        assert!(rights_sent(&mut rx).is_empty(), "the same plots change nothing");
+        s.set_plots(vec![Plot { x0: 0, z0: 0, x1: 12, z1: 10, builders: vec![7] }]);
+        let sent = rights_sent(&mut rx);
+        assert_eq!(sent.len(), 1, "different plots send new rights");
+        assert_eq!(sent[0].1[0].x1, 12);
+    }
+
+    #[test]
+    fn a_fill_waits_for_the_directory_answer_then_applies() {
+        let mut s = open("fill-held");
+        let (asks_tx, mut asks) = mpsc::channel(16);
+        s.editors = Some(asks_tx);
+        let mut rx = join(&mut s, 1, 7);
+        while asks.try_recv().is_ok() {}
+        // the kept answer has run out: the fill is held while the directory is asked again
+        s.editor_cache.clear();
+        fill(&mut s, 1, 50, [0, 1, 0], [1, 1, 1], 1);
+        assert!(asks.try_recv().is_ok(), "the directory is asked");
+        let held = drain(&mut rx);
+        assert!(!held.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 50, .. } | ToClient::FillDone { id: 50, .. })));
+        // a second fill while one is held is refused, and the directory is not asked again
+        fill(&mut s, 1, 51, [0, 1, 0], [1, 1, 1], 1);
+        assert!(asks.try_recv().is_err(), "no second ask");
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::EntityRefused { id: 51, why: EntityWhy::Unavailable })));
+        s.editor_answer(1, 7, Some(true));
+        finish(&mut s);
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::FillDone { id: 50, changed: 4, .. })));
+    }
+
+    #[test]
+    fn a_held_fill_is_refused_when_the_directory_does_not_answer() {
+        let mut s = open("fill-held-none");
+        let (asks_tx, mut asks) = mpsc::channel(16);
+        s.editors = Some(asks_tx);
+        let mut rx = join(&mut s, 1, 7);
+        while asks.try_recv().is_ok() {}
+        s.editor_cache.clear();
+        fill(&mut s, 1, 52, [0, 1, 0], [1, 1, 1], 1);
+        s.editor_answer(1, 7, None);
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::EntityRefused { id: 52, why: EntityWhy::Unavailable })));
+        assert!(s.builds.is_empty());
+    }
+
+    #[test]
+    fn rights_follow_the_directory_answer() {
+        let mut s = open("rights-answer");
+        let (asks_tx, mut asks) = mpsc::channel(16);
+        s.editors = Some(asks_tx);
+        let mut rx = join(&mut s, 1, 7);
+        // the role is not known yet, so the join asked the directory
+        let ask = asks.try_recv().unwrap();
+        assert_eq!((ask.conn, ask.account), (1, 7));
+        assert_eq!(rights_sent(&mut rx), vec![(false, vec![])]);
+        s.editor_answer(1, 7, Some(true));
+        assert_eq!(rights_sent(&mut rx), vec![(true, vec![])]);
+        // the kept answer runs out, then the plots change: still an editor, as last said
+        s.editor_cache.clear();
+        s.set_plots(vec![Plot { x0: 0, z0: 0, x1: 4, z1: 4, builders: vec![] }]);
+        let sent = rights_sent(&mut rx);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0, "the plots changing does not take the editor's rights away");
     }
 }
 

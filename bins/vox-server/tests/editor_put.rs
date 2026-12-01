@@ -482,6 +482,8 @@ async fn editor_put_rights_are_asked_once_and_refused_without_an_answer() {
     // account 7 is an editor (the directory says so): asked once, then kept for a few seconds
     let mut a = join(&url, "Ann", Some(token(7, "Ann"))).await;
     send(&mut a.ws, &pose(a.spawn)).await;
+    // her join asked; `join` drains the socket until it is quiet for 200 ms, so the answer (and
+    // her Rights) is in before her first Put
     for id in 1..=2u32 {
         let at = [1.5 + id as f32, 0.0, 2.5];
         send(&mut a.ws, &ToServer::Put { id, entity: None, expect: None, component: portal("p", at, url_to(":7781")) }).await;
@@ -495,7 +497,8 @@ async fn editor_put_rights_are_asked_once_and_refused_without_an_answer() {
         send(&mut n.ws, &ToServer::Put { id, entity: None, expect: None, component: portal("q", [2.5, 0.0, 2.5], url_to(":7781")) }).await;
         assert_eq!(next_refusal(&mut n.ws).await, (id, EntityWhy::Unavailable));
     }
-    assert_eq!(asks.load(Ordering::SeqCst), 3);
+    // each join asks too while the role is not known: Nia's join, then her two tries (Ann's one ask came before)
+    assert_eq!(asks.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test(flavor = "multi_thread")]

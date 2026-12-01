@@ -1,26 +1,96 @@
-// The block palette, shown in the left column while the Blocks tool is held: every block of the
-// world (the names the client sent with `ready`), in a scrollable grid. Choosing one tells the
-// client to paint with it; the choice is the page's, the client checks the name against the
-// world's palette again.
+// The block palette, shown in the left column while the Blocks tool is held: the brush size, then
+// every block of the world (the names the client sent with `ready`), in a scrollable grid. Choosing
+// one tells the client to paint with it; the choice is the page's, the client checks the name against
+// the world's palette again. The fill mode is shown only while the Box tool is held (FillModes): a
+// brush always fills solid (or only air), so the mode does not apply to it.
 
-import { Box, Button, SimpleGrid, Text } from "@mantine/core";
-import type { Command } from "../../game/editor";
+import { Box, Button, SegmentedControl, Select, SimpleGrid, Stack, Text } from "@mantine/core";
+import type { Brush, Command, FillChoice } from "../../game/editor";
 
 /** The command that makes `name` the block to paint with. */
 export function chooseBlock(name: string): Command {
   return { type: "block", name };
 }
 
+const FILL_MODES: { value: FillChoice; label: string }[] = [
+  { value: "solid", label: "Solid" },
+  { value: "hollow", label: "Hollow" },
+  { value: "walls", label: "Walls" },
+  { value: "replace", label: "Replace" },
+  { value: "clear", label: "Clear" },
+];
+
+const BRUSHES: { value: Brush; label: string }[] = [
+  { value: "block", label: "1 block" },
+  { value: "m1", label: "1 m" },
+  { value: "m2", label: "2 m" },
+  { value: "m4", label: "4 m" },
+];
+
+interface FillProps {
+  palette: string[];
+  fillMode: FillChoice;
+  /** the block a Replace fill writes over, or null until one is chosen */
+  replaceFrom: string | null;
+  /** the page's choice of mode and, for Replace, the block it writes over */
+  onFillMode: (mode: FillChoice, from: string | null) => void;
+}
+
+/** The fill-mode picker. Replace shows a second select for the block it replaces. */
+export function FillModes({ palette, fillMode, replaceFrom, onFillMode }: FillProps) {
+  return (
+    <Stack gap="xs">
+      <Text fw={700} fz="sm">
+        Fill
+      </Text>
+      <Select
+        size="xs"
+        aria-label="Fill mode"
+        allowDeselect={false}
+        data={FILL_MODES}
+        value={fillMode}
+        onChange={(v) => {
+          if (v !== null) onFillMode(v as FillChoice, replaceFrom);
+        }}
+      />
+      {fillMode === "replace" && (
+        <Select
+          size="xs"
+          label="Replace from"
+          placeholder="Choose a block"
+          searchable
+          data={palette}
+          value={replaceFrom}
+          onChange={(v) => onFillMode("replace", v)}
+        />
+      )}
+    </Stack>
+  );
+}
+
 interface Props {
   palette: string[];
   chosen?: string;
   onChoose: (name: string) => void;
+  brush: Brush;
+  onBrush: (size: Brush) => void;
 }
 
-export function BlockPalette({ palette, chosen, onChoose }: Props) {
+export function BlockPalette({ palette, chosen, onChoose, brush, onBrush }: Props) {
   return (
     <Box>
       <Text fw={700} fz="sm" mb="xs">
+        Brush
+      </Text>
+      <SegmentedControl
+        size="xs"
+        fullWidth
+        aria-label="Brush size"
+        data={BRUSHES}
+        value={brush}
+        onChange={(v) => onBrush(v as Brush)}
+      />
+      <Text fw={700} fz="sm" mt="md" mb="xs">
         Blocks
       </Text>
       {palette.length === 0 ? (

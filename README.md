@@ -66,8 +66,11 @@ an owner, with separate rights to use it, copy it and change it.
 ![A character at home in the yard](docs/screenshots/yard.png)
 
 **An editor in the browser.** At vox.fail/edit you change a running world in place: add
-doorways and props, paint the kind of land, set where people arrive, and undo. The server checks
-every change, and what you may do depends on whether you own a plot or the whole world.
+doorways and props, paint the kind of land, set where people arrive, and undo. The editor has its
+own camera (orbit, pan, zoom, a top-down plan view) and a layer slice to see inside buildings, and
+builds with boxes: fill, hollow, walls, replace or clear up to 16 m a side in one step, or paint
+with 1 to 4 m brushes. The server checks every change, and what you may do depends on whether you
+own a plot or the whole world.
 
 **Voice where you stand.** Talk to whoever is nearby (voices fade with distance and come from
 where the speaker is) or to your raid party anywhere. The world's server passes voices on, at
@@ -88,9 +91,9 @@ is a visual-test reference, refreshed with `tools/test/visual_test.py --update`.
 
 ## Where it stands
 
-The latest version is 0.2.1 (see its [release notes](docs/releases/0.2.1.md)). Version 0.2.0 shipped before it; its
-[release notes](docs/releases/0.2.0.md) list what changes for players, server runners and
-developers. Tagging a version builds the desktop game for Windows and Linux and deploys vox.fail.
+The latest version is 0.3.0 (see its [release notes](docs/releases/0.3.0.md)). Earlier:
+[0.2.1](docs/releases/0.2.1.md) and [0.2.0](docs/releases/0.2.0.md); each lists what changes for
+players, server runners and developers. Tagging a version builds the desktop game for Windows and Linux and deploys vox.fail.
 
 **What you can do today.** Walk through five worlds (the Void, the yard, the floating islands,
 the Dark Sea and orbit) and one dungeon (the Crypt). If you host worlds yourself you can also
@@ -105,12 +108,12 @@ for plots and doorways.
   health, nothing to collect and nothing that fights back, and the one dungeon is a short walk.
 - **Things you can use.** Props light up and move, but doors, switches, seats and signs are
   designed, not built.
-- **Faster building.** You place one block a click. Filling, replacing, and copy and paste are
-  planned for the editor.
+- **Copy and paste.** The editor fills, hollows and replaces boxes; copying, pasting, turning and
+  mirroring a box are planned.
 - **Crowds.** A world should be comfortable with a few dozen players at once. That is an
   estimate from the code; nobody has tested it with a real crowd.
-- **Checks on every change.** The game's and servers' tests are run by hand before a change
-  goes in, not automatically.
+- **Browser tests in CI.** Every pull request runs the tests, the browser build check and the
+  site's checks; the browser end-to-end tests (`tools/test/*_e2e.py`) are still run by hand.
 
 Known bugs are in [GitHub Issues](https://github.com/johnbellone/vox.fail/issues).
 
@@ -186,7 +189,7 @@ contributors and AI agents, and where the project's long-term notes are kept, is
   by doorways, the far view, kinds of land, props, the editor, controls, hosting.
 - [docs/decisions](docs/decisions/README.md): decisions that are hard to undo, and why they were
   made.
-- [docs/releases](docs/releases): release notes, latest [0.2.1](docs/releases/0.2.1.md), and [0.2.0](docs/releases/0.2.0.md).
+- [docs/releases](docs/releases): release notes, latest [0.3.0](docs/releases/0.3.0.md), then [0.2.1](docs/releases/0.2.1.md) and [0.2.0](docs/releases/0.2.0.md).
 - [AGENTS.md](AGENTS.md): for contributors and AI agents: layout, commands, conventions.
 
 ## Sources

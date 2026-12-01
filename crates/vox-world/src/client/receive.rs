@@ -157,6 +157,8 @@ pub fn receive(
                 if s == "Connected" {
                     w.granted_radius = None;
                     w.granted_rings = None;
+                    // the rights are the last connection's until the server says them again
+                    w.rights = None;
                     w.forget_view();
                     // a new connection may be another world: its far tiles are not these
                     w.far.clear();
@@ -469,6 +471,30 @@ pub fn receive(
                         }
                     }
                     ToClient::Voice { player, packet } => w.push_voice(player, packet),
+                    // a box fill's answer (protocol 14): the editor (edit mode only) keeps it as an
+                    // undo step, or as the redo of its undo, and tells the page under the fill's ref
+                    ToClient::FillDone { id, changed, left, .. } => {
+                        if let (Some(out), Some(st)) = (editor.as_mut(), editing.as_mut())
+                            && let Some(ev) = st.fill_done(id, changed, left)
+                        {
+                            out.0.push(ev);
+                        }
+                    }
+                    // the player's rights (protocol 14): a list over the cap or with an inverted plot is
+                    // refused whole. Otherwise the editor's previews judge with it from now on, and the
+                    // page hears the answer (edit mode only): whether they may edit any box, and how many
+                    // plots they build in (vox-6iq.4.10)
+                    ToClient::Rights { editor: may_edit, plots } => {
+                        if !vox_core::wire::sane_rights(&plots) {
+                            crate::note!("[world] {} plots of rights refused: over the cap or inverted", plots.len());
+                        } else {
+                            let mine = plots.iter().filter(|p| p.mine).count() as u32;
+                            w.rights = Some(Rights { editor: may_edit, plots });
+                            if let Some(out) = editor.as_mut() {
+                                out.0.push(crate::editor::bridge::Event::Rights { editor: may_edit, plots: mine });
+                            }
+                        }
+                    }
                 }
             }
         }

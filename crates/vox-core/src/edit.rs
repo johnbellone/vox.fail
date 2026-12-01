@@ -11,6 +11,7 @@
 use crate::body::{prop_base_cells, prop_behind_cell};
 use crate::entity::{Component, Dest, EntityWhy, Prop, prop_cell};
 use crate::world::{Bounds, Cell};
+use serde::{Deserialize, Serialize};
 
 /// Most entities one zone holds.
 pub const MAX_ZONE_ENTITIES: usize = 4_000;
@@ -69,8 +70,13 @@ pub struct Ctx<'a> {
     pub role: Role,
     /// None for a guest, who may edit nothing.
     pub account: Option<u64>,
-    /// The player's feet, if known. Reach is measured from here.
+    /// The player's feet, if known. Used for the height a painted biome is placed at; reach is
+    /// `reach`.
     pub at: Option<[f32; 3]>,
+    /// Is this cell within what the player may edit from where they are: their streamed view, or
+    /// 8 m from their eyes when they stream nothing. The caller decides (a body that stands still,
+    /// as in the editor, reaches what it streams). [`reach_from`] is the 8 m rule.
+    pub reach: &'a dyn Fn(Cell) -> bool,
     pub bounds: Bounds,
     pub plots: &'a [PlotArea],
     /// Entities already in the target zone.
@@ -176,8 +182,6 @@ fn cell_of(at: [f32; 3]) -> Cell {
     [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32]
 }
 
-/// Is the cell within reach of the player's eyes? Measured from the middle of the cell.
-/// Without a known position nothing is in reach.
 /// Where a painted biome counts as placed: its middle, at the height of the editor's feet (it
 /// lies on the ground plane, so how high you fly over it doesn't put it out of reach).
 fn paint_cell(ctx: &Ctx, b: &crate::entity::BiomePaint) -> Cell {
@@ -186,11 +190,16 @@ fn paint_cell(ctx: &Ctx, b: &crate::entity::BiomePaint) -> Cell {
     [m[0].floor() as i32, y, m[1].floor() as i32]
 }
 
-fn within_reach(at: Option<[f32; 3]>, cell: Cell) -> bool {
-    let Some(at) = at else { return false };
-    let eye = [at[0], at[1] + EYES, at[2]];
-    let d2: f32 = (0..3).map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2)).sum();
-    d2 <= REACH * REACH
+/// The 8 m rule: is the cell's middle within [`REACH`] of the player's eyes, with the feet at
+/// `at`? Without a known position nothing is in reach, so the check fails closed. A player who
+/// streams no view is judged by this.
+pub fn reach_from(at: Option<[f32; 3]>) -> impl Fn(Cell) -> bool {
+    move |cell| {
+        let Some(at) = at else { return false };
+        let eye = [at[0], at[1] + EYES, at[2]];
+        let d2: f32 = (0..3).map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2)).sum();
+        d2 <= REACH * REACH
+    }
 }
 
 /// Is the cell inside a plot where `account` builds?
@@ -210,7 +219,7 @@ fn check_cell(ctx: &Ctx, cell: Cell) -> Result<(), EntityWhy> {
     if !ctx.bounds.contains(cell) {
         return Err(EntityWhy::Outside);
     }
-    if !within_reach(ctx.at, cell) {
+    if !(ctx.reach)(cell) {
         return Err(EntityWhy::TooFar);
     }
     Ok(())
@@ -287,8 +296,8 @@ fn valid_dungeon(name: &str) -> bool {
 /// keeps the owner it had, so nobody hands a prop over or takes one. Editors place props
 /// anywhere in reach; the plot cap then applies to a prop only when it lies in a plot.
 ///
-/// Reach applies to every role ("anywhere in the world, within reach of where you stand"). With
-/// no known position (`ctx.at` None) nothing is in reach, so the check fails closed.
+/// Reach applies to every role ("anywhere in the world, within reach of where you stand"): the
+/// caller's `ctx.reach` decides it, and a position it cannot place fails closed.
 pub fn check_put(ctx: &Ctx, old: Option<&Component>, new: &Component) -> Result<(), EntityWhy> {
     new.validate()?;
     let Some(account) = ctx.account else {
@@ -492,6 +501,143 @@ pub fn check_remove(ctx: &Ctx, old: &Component) -> Result<(), EntityWhy> {
     Ok(())
 }
 
+/// How a box fill writes its cells (docs/design/editor-camera-and-volumes.md, section 3). The
+/// server sends one of these with a `Fill`; `fill_cells` gives the cells it touches.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillMode {
+    /// every cell becomes the block (block 0 clears the box to air)
+    Solid,
+    /// the shell becomes the block and the inside becomes air
+    Hollow,
+    /// the four vertical sides only; the top and bottom are left alone
+    Walls,
+    /// only cells now holding `from` become the block; `fill_cells` yields the whole box, and
+    /// the caller compares each cell with `from`
+    Replace { from: u16 },
+}
+
+/// Most blocks along one side of a box fill. With [`MAX_FILL_CELLS`] it keeps one message from
+/// writing more than a zone's worth of blocks.
+pub const MAX_FILL_SIDE: i32 = 64;
+/// Most cells one box fill may touch: 64 × 64 × 64 (a box of [`MAX_FILL_SIDE`] on each side).
+pub const MAX_FILL_CELLS: u32 = 64 * 64 * 64;
+
+/// Orders two inclusive corners per axis into (min, max). `None` if a side is less than one block
+/// or more than [`MAX_FILL_SIDE`]. Sides are worked out in i64, so corners at i32::MIN and
+/// i32::MAX refuse cleanly: wasm32 wraps on overflow, and a client can send any numbers.
+pub fn fill_box(a: Cell, b: Cell) -> Option<(Cell, Cell)> {
+    let ordered: [(i32, i32); 3] = std::array::from_fn(|i| (a[i].min(b[i]), a[i].max(b[i])));
+    let fits = ordered.iter().all(|&(lo, hi)| {
+        let side = i64::from(hi) - i64::from(lo) + 1;
+        (1..=i64::from(MAX_FILL_SIDE)).contains(&side)
+    });
+    fits.then(|| (ordered.map(|p| p.0), ordered.map(|p| p.1)))
+}
+
+/// What a box fill is checked against: the player's role and account, the world's bounds, its
+/// plots, and how many palette entries it has. The fill check reads no other state, so the
+/// server and the tests run the same rules.
+pub struct FillCheck<'a> {
+    pub role: Role,
+    /// None for a guest, who may fill nothing
+    pub account: Option<u64>,
+    pub bounds: Bounds,
+    pub plots: &'a [PlotArea],
+    /// Palette ids 1 to `palette_len` exist; 0 is air
+    pub palette_len: usize,
+}
+
+/// Checks a box fill and returns its ordered corners and the number of cells the mode touches.
+/// Rules in order; the first failure wins (docs/design/editor-camera-and-volumes.md, section 3):
+/// the size (`TooBig`), the block ids (`Invalid`), the world's bounds (`Outside`), then rights
+/// (`NotYours`). Reach, rate and what the client streams are the server's to check. An editor may
+/// fill any box in the world; a builder needs every column of the box to lie in a plot where they
+/// build, so a box may span touching plots. Leaving out cells in other people's plots for an
+/// editor is the caller's job, not a refusal.
+pub fn check_fill(
+    c: &FillCheck,
+    a: Cell,
+    b: Cell,
+    block: u16,
+    mode: FillMode,
+) -> Result<(Cell, Cell, u32), EntityWhy> {
+    let (min, max) = fill_box(a, b).ok_or(EntityWhy::TooBig)?;
+    let valid_id = |id: u16| id == 0 || usize::from(id) <= c.palette_len;
+    if !valid_id(block) {
+        return Err(EntityWhy::Invalid);
+    }
+    if let FillMode::Replace { from } = mode {
+        // replacing a block with itself changes nothing, so the request is malformed
+        if !valid_id(from) || from == block {
+            return Err(EntityWhy::Invalid);
+        }
+    }
+    // corners inside a box-shaped world means the whole box is inside it
+    if !c.bounds.contains(min) || !c.bounds.contains(max) {
+        return Err(EntityWhy::Outside);
+    }
+    let Some(account) = c.account else {
+        return Err(EntityWhy::NotYours);
+    };
+    if c.role == Role::Builder {
+        for x in min[0]..=max[0] {
+            for z in min[2]..=max[2] {
+                if !in_own_plot(c.plots, account, [x, min[1], z]) {
+                    return Err(EntityWhy::NotYours);
+                }
+            }
+        }
+    }
+    Ok((min, max, fill_count(min, max, mode)))
+}
+
+/// Whether `mode` touches cell `c` of the box, and if so whether the cell gets the block
+/// (`Some(true)`) or is cleared to air (`Some(false)`).
+fn fill_touch(min: Cell, max: Cell, mode: FillMode, c: Cell) -> Option<bool> {
+    let on_shell = (0..3).any(|i| c[i] == min[i] || c[i] == max[i]);
+    match mode {
+        FillMode::Solid | FillMode::Replace { .. } => Some(true),
+        FillMode::Hollow => Some(on_shell),
+        FillMode::Walls => {
+            let on_side = c[0] == min[0] || c[0] == max[0] || c[2] == min[2] || c[2] == max[2];
+            on_side.then_some(true)
+        }
+    }
+}
+
+/// The cells `mode` touches in the box `min..=max`, each with `shell`: true when the cell gets
+/// the block, false when Hollow clears it. The order is x outer, then z, then y innermost, so a
+/// column's changes reach one chunk at a time. Expects an ordered box (from [`fill_box`]).
+pub fn fill_cells(min: Cell, max: Cell, mode: FillMode) -> impl Iterator<Item = (Cell, bool)> {
+    (min[0]..=max[0]).flat_map(move |x| {
+        (min[2]..=max[2]).flat_map(move |z| {
+            (min[1]..=max[1]).filter_map(move |y| {
+                let c = [x, y, z];
+                fill_touch(min, max, mode, c).map(|shell| (c, shell))
+            })
+        })
+    })
+}
+
+/// How many cells `fill_cells(min, max, mode)` yields, worked out from the sides without walking
+/// the box (`check_fill` returns it before any cell is touched). Expects an ordered box from
+/// [`fill_box`]; larger boxes give a saturated, meaningless count.
+pub fn fill_count(min: Cell, max: Cell, mode: FillMode) -> u32 {
+    let side = |i: usize| (i64::from(max[i]) - i64::from(min[i]) + 1).max(0);
+    let (sx, sy, sz) = (side(0), side(1), side(2));
+    // Walls touch the columns on the x and z faces; the columns inside them are left alone
+    let inner_x = (sx - 2).max(0);
+    let inner_z = (sz - 2).max(0);
+    let volume = sx.saturating_mul(sy).saturating_mul(sz);
+    let columns = sx.saturating_mul(sz).saturating_sub(inner_x.saturating_mul(inner_z));
+    let n = match mode {
+        // Hollow touches every cell too: the inside is cleared to air, not skipped
+        FillMode::Solid | FillMode::Hollow | FillMode::Replace { .. } => volume,
+        FillMode::Walls => sy.saturating_mul(columns),
+    };
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,6 +697,9 @@ mod tests {
             role,
             account,
             at,
+            // the test's closure lives as long as the test; leaking it is how a helper hands a
+            // `&'a` to the Ctx it returns
+            reach: &*Box::leak(Box::new(reach_from(at))),
             bounds: Bounds::default(),
             plots,
             zone_entities: 0,
@@ -754,6 +903,19 @@ mod tests {
         let plots: [PlotArea; 0] = [];
         let c = ctx(Role::Editor, Some(1), Some([0.0, 0.0, 0.0]), &plots, &floor);
         let p = Component::Portal(portal([100.5, 0.0, 0.5], world_dest()));
+        assert_eq!(check_put(&c, None, &p), Err(EntityWhy::TooFar));
+    }
+
+    #[test]
+    fn reach_is_the_callers_to_say() {
+        let plots: [PlotArea; 0] = [];
+        // a far cell (100 blocks along x from a feet at the origin): the view decides, not the 8 m
+        let p = Component::Portal(portal([100.5, 0.0, 0.5], world_dest()));
+        let held = |_: Cell| true;
+        let not_held = |_: Cell| false;
+        let c = Ctx { reach: &held, ..ctx(Role::Editor, Some(1), Some([0.0, 0.0, 0.0]), &plots, &floor) };
+        assert_eq!(check_put(&c, None, &p), Ok(()));
+        let c = Ctx { reach: &not_held, ..ctx(Role::Editor, Some(1), Some([0.0, 0.0, 0.0]), &plots, &floor) };
         assert_eq!(check_put(&c, None, &p), Err(EntityWhy::TooFar));
     }
 
@@ -1367,5 +1529,153 @@ mod tests {
     #[test]
     fn prop_cell_is_the_block_for_a_negative_position() {
         assert_eq!(prop_cell([-1, -PROP_UNITS_PER_BLOCK, -PROP_UNITS_PER_BLOCK - 1]), [-1, -1, -2]);
+    }
+
+    fn fill_ctx(role: Role, account: Option<u64>, plots: &[PlotArea]) -> FillCheck<'_> {
+        FillCheck { role, account, bounds: Bounds::default(), plots, palette_len: 5 }
+    }
+
+    #[test]
+    fn fill_box_orders_corners_and_refuses_bad_sides() {
+        assert_eq!(fill_box([3, 0, 3], [1, 0, 1]), Some(([1, 0, 1], [3, 0, 3])));
+        assert_eq!(fill_box([0, 0, 0], [63, 0, 63]), Some(([0, 0, 0], [63, 0, 63])));
+        assert_eq!(fill_box([0, 0, 0], [64, 0, 0]), None, "a side of 65");
+        assert_eq!(fill_box([i32::MIN, 0, 0], [i32::MAX, 0, 0]), None);
+        assert_eq!(fill_box([i32::MAX, 0, 0], [i32::MIN, 0, 0]), None);
+    }
+
+    #[test]
+    fn fill_too_big_is_refused_first() {
+        let plots: [PlotArea; 0] = [];
+        let guest = fill_ctx(Role::Editor, None, &plots);
+        // a bad block and a guest do not matter once the size is wrong
+        assert_eq!(check_fill(&guest, [0, 0, 0], [64, 0, 0], 99, FillMode::Solid), Err(EntityWhy::TooBig));
+        let c = fill_ctx(Role::Editor, Some(1), &plots);
+        assert_eq!(check_fill(&c, [i32::MIN; 3], [i32::MAX; 3], 1, FillMode::Solid), Err(EntityWhy::TooBig));
+        assert_eq!(check_fill(&c, [0, 0, 0], [63, 0, 63], 1, FillMode::Solid).map(|r| r.2), Ok(64 * 64));
+    }
+
+    #[test]
+    fn fill_block_ids_are_checked() {
+        let plots: [PlotArea; 0] = [];
+        let c = fill_ctx(Role::Editor, Some(1), &plots);
+        assert_eq!(check_fill(&c, [0, 0, 0], [1, 0, 0], 6, FillMode::Solid), Err(EntityWhy::Invalid));
+        assert_eq!(check_fill(&c, [0, 0, 0], [1, 0, 0], 5, FillMode::Solid).map(|r| r.2), Ok(2));
+        assert_eq!(check_fill(&c, [0, 0, 0], [1, 0, 0], 0, FillMode::Solid).map(|r| r.2), Ok(2), "air clears");
+        let replace = |from: u16, block: u16| check_fill(&c, [0, 0, 0], [1, 0, 0], block, FillMode::Replace { from });
+        assert_eq!(replace(6, 1), Err(EntityWhy::Invalid), "from not in the palette");
+        assert_eq!(replace(2, 6), Err(EntityWhy::Invalid), "block not in the palette");
+        assert_eq!(replace(3, 3), Err(EntityWhy::Invalid), "replacing a block with itself");
+        assert_eq!(replace(2, 1).map(|r| r.2), Ok(2));
+    }
+
+    #[test]
+    fn fill_outside_the_world_is_refused() {
+        let plots: [PlotArea; 0] = [];
+        let c = fill_ctx(Role::Editor, Some(1), &plots);
+        assert_eq!(check_fill(&c, [511, 0, 0], [512, 0, 0], 1, FillMode::Solid), Err(EntityWhy::Outside));
+        assert_eq!(check_fill(&c, [511, 0, 0], [511, 0, 0], 1, FillMode::Solid).map(|r| r.2), Ok(1));
+        // bounds come before rights: a guest outside the world is Outside
+        let guest = fill_ctx(Role::Editor, None, &plots);
+        assert_eq!(check_fill(&guest, [511, 0, 0], [512, 0, 0], 1, FillMode::Solid), Err(EntityWhy::Outside));
+    }
+
+    #[test]
+    fn fill_guest_is_not_yours() {
+        let plots = [plot(&[7])];
+        let guest = fill_ctx(Role::Builder, None, &plots);
+        assert_eq!(check_fill(&guest, [0, 0, 0], [1, 0, 1], 1, FillMode::Solid), Err(EntityWhy::NotYours));
+        let editor = fill_ctx(Role::Editor, None, &plots);
+        assert_eq!(check_fill(&editor, [0, 0, 0], [1, 0, 1], 1, FillMode::Solid), Err(EntityWhy::NotYours));
+    }
+
+    #[test]
+    fn fill_builder_outside_their_plot_is_not_yours() {
+        let plots = [plot(&[7])];
+        let c = fill_ctx(Role::Builder, Some(7), &plots);
+        assert_eq!(check_fill(&c, [0, 0, 0], [1, 0, 1], 1, FillMode::Solid).map(|r| r.2), Ok(4));
+        // the plot is 0..10 on x and z: column (10, 10) is out
+        assert_eq!(check_fill(&c, [9, 0, 9], [10, 0, 10], 1, FillMode::Solid), Err(EntityWhy::NotYours));
+        // a plot where someone else builds
+        let other = fill_ctx(Role::Builder, Some(8), &plots);
+        assert_eq!(check_fill(&other, [0, 0, 0], [1, 0, 1], 1, FillMode::Solid), Err(EntityWhy::NotYours));
+    }
+
+    #[test]
+    fn fill_builder_may_span_two_touching_own_plots() {
+        let both = [
+            PlotArea { x0: 0, z0: 0, x1: 5, z1: 10, builders: vec![7] },
+            PlotArea { x0: 5, z0: 0, x1: 10, z1: 10, builders: vec![7] },
+        ];
+        let c = fill_ctx(Role::Builder, Some(7), &both);
+        assert_eq!(check_fill(&c, [3, 0, 2], [7, 2, 4], 1, FillMode::Solid), Ok(([3, 0, 2], [7, 2, 4], 45)));
+        // the second plot is someone else's: the box is then not all theirs
+        let first_only = [
+            PlotArea { x0: 0, z0: 0, x1: 5, z1: 10, builders: vec![7] },
+            PlotArea { x0: 5, z0: 0, x1: 10, z1: 10, builders: vec![8] },
+        ];
+        let c = fill_ctx(Role::Builder, Some(7), &first_only);
+        assert_eq!(check_fill(&c, [3, 0, 2], [7, 2, 4], 1, FillMode::Solid), Err(EntityWhy::NotYours));
+    }
+
+    #[test]
+    fn fill_editor_may_fill_anywhere_in_the_world() {
+        let plots: [PlotArea; 0] = [];
+        let c = fill_ctx(Role::Editor, Some(1), &plots);
+        let far = check_fill(&c, [-500, -60, -500], [-437, -60, -437], 1, FillMode::Solid);
+        assert_eq!(far.map(|r| r.2), Ok(64 * 64));
+    }
+
+    #[test]
+    fn fill_reversed_corners_are_ordered() {
+        let plots: [PlotArea; 0] = [];
+        let c = fill_ctx(Role::Editor, Some(1), &plots);
+        assert_eq!(check_fill(&c, [3, 0, 3], [1, 0, 1], 1, FillMode::Solid), Ok(([1, 0, 1], [3, 0, 3], 9)));
+    }
+
+    #[test]
+    fn fill_cells_run_x_then_z_then_y() {
+        let cells: Vec<Cell> = fill_cells([0, 0, 0], [1, 1, 1], FillMode::Solid).map(|(c, _)| c).collect();
+        assert_eq!(
+            cells,
+            vec![
+                [0, 0, 0], [0, 1, 0], [0, 0, 1], [0, 1, 1],
+                [1, 0, 0], [1, 1, 0], [1, 0, 1], [1, 1, 1],
+            ]
+        );
+    }
+
+    #[test]
+    fn fill_hollow_clears_only_the_inside() {
+        let cells: Vec<(Cell, bool)> = fill_cells([0, 0, 0], [2, 2, 2], FillMode::Hollow).collect();
+        assert_eq!(cells.len(), 27);
+        let air: Vec<Cell> = cells.iter().filter(|(_, shell)| !shell).map(|(c, _)| *c).collect();
+        assert_eq!(air, vec![[1, 1, 1]]);
+    }
+
+    #[test]
+    fn fill_walls_leave_the_middle_column_and_the_top_and_bottom_alone() {
+        let cells: Vec<(Cell, bool)> = fill_cells([0, 0, 0], [2, 2, 2], FillMode::Walls).collect();
+        assert_eq!(cells.len(), 24);
+        assert!(cells.iter().all(|(_, shell)| *shell));
+        assert!(cells.iter().all(|(c, _)| !(c[0] == 1 && c[2] == 1)));
+    }
+
+    #[test]
+    fn fill_count_matches_fill_cells_for_every_mode() {
+        let modes = [FillMode::Solid, FillMode::Hollow, FillMode::Walls, FillMode::Replace { from: 2 }];
+        // 1 x 1 x 1, 3 x 3 x 3, and 2 x 5 x 4 (x, y, z sides)
+        let boxes = [([0, 0, 0], [0, 0, 0]), ([0, 0, 0], [2, 2, 2]), ([-1, 4, 7], [0, 8, 10])];
+        for (a, b) in boxes {
+            let (min, max) = fill_box(a, b).unwrap();
+            for mode in modes {
+                assert_eq!(
+                    fill_count(min, max, mode) as usize,
+                    fill_cells(min, max, mode).count(),
+                    "{mode:?} over {a:?}..{b:?}"
+                );
+            }
+        }
+        assert_eq!(fill_count([0, 0, 0], [63, 63, 63], FillMode::Solid), MAX_FILL_CELLS);
     }
 }

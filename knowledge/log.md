@@ -1,4 +1,9 @@
 ## 2026-12-01
+* **Update** [2026-12-01T14:06:32Z]: Updated concept `status/roadmap.md`. — Release 0.3.0: editor camera, slice, box fills, protocol 14.
+* **Update** [2026-12-01T12:57:10Z]: Updated concept `decisions/editor-camera-and-fills.md`. — As built: rights, reach by view, queue rules, WebGPU uniform limit, e2e.
+* **Update** [2026-12-01T01:54:40Z]: Updated concept `decisions/editor-camera-and-fills.md`. — Related concepts linked.
+* **Update** [2026-12-01T01:54:33Z]: Updated concept `decisions/editor-camera-and-fills.md`. — Related concepts linked.
+* **Creation** [2026-12-01T01:54:03Z]: Documented concept `decisions/editor-camera-and-fills.md` (Decision: The Editor Gets Its Own Camera, a Layer Slice and Box Fills). — Owner chose: free camera + box fills; plot builders included; 64^3 cap.
 * **Update** [2026-12-01T06:37:08Z]: Updated concept `status/roadmap.md`. — Roadmap after 0.2.1 and the open-issue sweep: done, waiting on the owner, unmeasured
 * **Creation** [2026-12-01T04:41:16Z]: Documented concept `decisions/signed-release-downloads.md` (Signed release downloads: vox-client, vox-server, vox-avatar). — signed release downloads (vox-wb9)
 * **Update** [2026-12-01T04:41:01Z]: Updated concept `status/verification-gaps.md`. — windows.yml became avatar.yml (vox-avatar); signed release downloads (vox-wb9)

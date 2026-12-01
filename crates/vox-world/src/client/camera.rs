@@ -31,6 +31,8 @@ pub fn camera(
     mut cams: Query<&mut Transform, With<crate::WorldCamera>>,
     mut gizmos: Gizmos,
     mut clear: ResMut<ClearColor>,
+    // in edit mode the editor's own view (orbit, pan, zoom) stands in for the follow camera
+    editor_view: Option<Res<crate::editor::view::EditorView>>,
 ) {
     if !w.active() || !w.ready {
         return;
@@ -54,6 +56,19 @@ pub fn camera(
         w.cam_dir = dir;
         for mut c in &mut cams {
             *c = Transform::from_translation(at).looking_to(dir, Vec3::Y);
+        }
+        return;
+    }
+    if let Some(v) = editor_view.as_deref().filter(|v| v.active) {
+        let (at, dir) = v.eye();
+        w.cam_at = at;
+        w.cam_dir = dir;
+        for mut c in &mut cams {
+            *c = Transform::from_translation(at).looking_to(dir, Vec3::Y);
+        }
+        if let Some(h) = w.target {
+            let centre = (IVec3::from(h.cell).as_vec3() + Vec3::splat(0.5)) * size;
+            gizmos.cube(Transform::from_translation(centre).with_scale(Vec3::splat(size * 1.02)), Color::srgba(1.0, 1.0, 1.0, 0.8));
         }
         return;
     }

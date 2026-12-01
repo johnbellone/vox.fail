@@ -8,6 +8,10 @@
 //! drag is dropped, and nothing is sent. If the cursor ray is lost, a drag ends when the Break
 //! button is up, and sends nothing.
 //!
+//! While a drag is held, its target is judged as a placed entity is (see [`refusal`]): an outline
+//! the rules refuse is drawn red before release, as the ghost is red. Release still sends the change;
+//! the server makes the real call.
+//!
 //! Gizmo edits are sent with no `ref`. They only move, turn or resize an entity that already
 //! exists, which never charges (only making a new portal does), so a drag refused as Unavailable
 //! can simply be made again under a new edit id.
@@ -35,8 +39,10 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use vox_core::entity::{Axis, Component, EntityId, EntityWhy, PROP_UNITS_PER_BLOCK, PROP_YAWS, Portal, Prop};
+use vox_core::world::{Cell, ChunkKey};
 
 use super::bridge::{Command, Tool};
+use super::ghost::{Known, check_change};
 use super::pick::{self, PICK_REACH};
 use super::{EditorOutbox, EditorState, send_edit};
 use crate::WorldCamera;
@@ -81,9 +87,6 @@ struct Drag {
     start: Component,
     now: Component,
     angle0: f32,
-    /// the drag cannot be made from where the player stands (see [`in_reach`]): it is shown red,
-    /// and nothing is sent on release
-    far: bool,
 }
 
 /// The drag in progress, if any. Dropped when the selection changes or the Select tool is put
@@ -162,39 +165,6 @@ pub fn ray_plane(origin: [f32; 3], dir: [f32; 3], axis: usize, at: f32) -> Optio
     }
     let hit = std::array::from_fn(|i| origin[i] + dir[i] * t);
     hit.iter().all(|v| v.is_finite()).then_some(hit)
-}
-
-/// Is a block at `at` (blocks) within reach of the player's feet? The server's own measure
-/// (`vox_core::edit`'s `within_reach`): the centre of the block's cell, from the eyes (the feet
-/// raised by `EYES`), at most `REACH` away. The client stops a drag here, so the server never
-/// refuses one it has shown. Picking is not limited by this (see `pick::PICK_REACH`).
-pub fn in_reach(feet: [f32; 3], at: [f32; 3]) -> bool {
-    let cell = at.map(f32::floor);
-    let eye = [feet[0], feet[1] + vox_core::edit::EYES, feet[2]];
-    let d2: f32 = (0..3).map(|i| (cell[i] + 0.5 - eye[i]).powi(2)).sum();
-    d2 <= vox_core::edit::REACH * vox_core::edit::REACH
-}
-
-/// The furthest point of the way from `from` to `to` that `finish` turns into a place the
-/// player can reach from `feet`, checked on what `pos` says that place is. `to` itself when it is
-/// in reach; otherwise a bisection back towards `from` (the last point found in reach). None when
-/// no point on the way is in reach (for instance `from`, the entity's own place, is not).
-fn reach_clamp<T: Copy>(feet: [f32; 3], from: [f32; 3], to: [f32; 3], finish: impl Fn([f32; 3]) -> Option<T>, pos: impl Fn(T) -> [f32; 3]) -> Option<T> {
-    let at = |t: f32| finish(std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t));
-    let ok = |t: f32| at(t).filter(|a| in_reach(feet, pos(*a)));
-    if let Some(a) = ok(1.0) {
-        return Some(a);
-    }
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    for _ in 0..16 {
-        let mid = (lo + hi) * 0.5;
-        if ok(mid).is_some() {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    ok(lo)
 }
 
 /// `hit` pulled back onto the circle of [`MAX_MOVE`] round `from` when it lies beyond it, so one
@@ -282,28 +252,16 @@ pub fn grab(c: &Component, origin: [f32; 3], dir: [f32; 3]) -> Option<(Handle, f
 /// The component a drag on `handle` makes now, from the component it began with. `angle0` is the
 /// pointer's angle round the centre when the turn began. None when the ray misses the handle's
 /// plane or the result would not be a sensible value (the caller then keeps the last change).
-///
-/// Reach is the server's: the entity's place as it is now must be in reach of `feet`, and a move's
-/// new place is pulled back along the drag until it is (see [`reach_clamp`]). The turn and resize
-/// handles keep the place, so only the first check applies to them.
-pub fn drag_to(handle: Handle, start: &Component, angle0: f32, feet: [f32; 3], origin: [f32; 3], dir: [f32; 3]) -> Option<Component> {
-    if !in_reach(feet, layout(start)?.centre) {
-        return None;
-    }
+pub fn drag_to(handle: Handle, start: &Component, angle0: f32, origin: [f32; 3], dir: [f32; 3]) -> Option<Component> {
     match (handle, start) {
         (Handle::Move, Component::Portal(p)) => {
-            let from = layout(start)?.centre;
-            let hit = clamp_move(ray_plane(origin, dir, 1, p.at[1])?, from);
-            let at = reach_clamp(feet, from, hit, |h| Some(snap_move(h)), |a| a)?;
-            Some(Component::Portal(Portal { at, ..p.clone() }))
+            let hit = clamp_move(ray_plane(origin, dir, 1, p.at[1])?, layout(start)?.centre);
+            Some(Component::Portal(Portal { at: snap_move(hit), ..p.clone() }))
         }
         (Handle::Move, Component::Prop(p)) => {
-            let from = layout(start)?.centre;
             let hit = ray_plane(origin, dir, 1, p.at[1] as f32 / PROP_UNITS_PER_BLOCK as f32)?;
-            let hit = clamp_move(hit, from);
-            let height = p.at[1];
-            let unit = PROP_UNITS_PER_BLOCK as f32;
-            let at = reach_clamp(feet, from, hit, |h| snap_prop_move([h[0], h[2]], height), |u: [i32; 3]| u.map(|v| v as f32 / unit))?;
+            let hit = clamp_move(hit, layout(start)?.centre);
+            let at = snap_prop_move([hit[0], hit[2]], p.at[1])?;
             Some(Component::Prop(Prop { at, ..p.clone() }))
         }
         (Handle::Turn, Component::Portal(p)) => {
@@ -333,20 +291,52 @@ pub fn drag_to(handle: Handle, start: &Component, angle0: f32, feet: [f32; 3], o
     }
 }
 
-/// Draws the handles of `c` (blocks scaled to world units by `size`), and the outline of a
-/// doorway. A dragged doorway is drawn yellow, a resting one white.
-fn draw_handles(draw: &mut Gizmos, c: &Component, size: f32, dragging: bool, far: bool) {
-    let Some(l) = layout(c) else { return };
-    let world = |p: [f32; 3]| Vec3::from_array(p) * size;
-    let flat = Quat::from_rotation_x(FRAC_PI_2);
-    // a drag the player cannot make from here is red; a dragged one yellow; a resting one white
-    let outline = if far {
-        Color::srgba(1.0, 0.25, 0.2, 0.95)
+/// The outline of a handle: white at rest, yellow while it is dragged, and red while the drag's
+/// target is refused (the ghost is red for a refusal too, so the two read the same).
+fn outline_for(dragging: bool, refused: bool) -> Color {
+    if refused {
+        Color::srgba(0.95, 0.25, 0.2, 0.95)
     } else if dragging {
         Color::srgba(1.0, 0.9, 0.2, 0.95)
     } else {
         Color::srgba(1.0, 1.0, 1.0, 0.8)
+    }
+}
+
+/// Why the rules refuse a drag's target: `now`, in place of the `start` it began from, judged on
+/// what the client knows (see [`Known`]). None when they allow it. A prop is judged for reach, the
+/// world's bounds at its pivot and its plot. Its footprint and support are not: they need the
+/// prop's blob and the blocks round it, which a drag does not read, so the server checks those on
+/// release.
+pub fn refusal(known: &Known, start: &Component, now: &Component) -> Option<EntityWhy> {
+    check_change(known, Some(start), now, &|_: &Prop| true, &|_: &Prop| Vec::<Cell>::new(), &|_: &Prop| true).err()
+}
+
+/// [`refusal`] for the world as the client has it now: the player's rights (`judge_as`), and reach
+/// as the ghost has it (the chunks loaded here).
+fn judge_drag(w: &WorldClient, entities: &WorldEntities, start: &Component, now: &Component) -> Option<EntityWhy> {
+    let (role, account, plots) = w.judge_as();
+    let solid = pick::solid(w);
+    let loaded = |c: Cell| w.view.confirmed.chunk(ChunkKey::of(c)).is_some();
+    let known = Known {
+        at: Some(w.body.pos),
+        bounds: w.view.confirmed.bounds,
+        entities: &entities.map,
+        solid: &solid,
+        loaded: &loaded,
+        role,
+        account,
+        plots: &plots,
     };
+    refusal(&known, start, now)
+}
+
+/// Draws the handles of `c` (blocks scaled to world units by `size`), and the outline of a
+/// doorway in `outline` (see [`outline_for`]).
+fn draw_handles(draw: &mut Gizmos, c: &Component, size: f32, outline: Color) {
+    let Some(l) = layout(c) else { return };
+    let world = |p: [f32; 3]| Vec3::from_array(p) * size;
+    let flat = Quat::from_rotation_x(FRAC_PI_2);
     if let Component::Portal(p) = c {
         let f = pick::frame_box(p.at, p.axis, p.size);
         let centre = [0, 1, 2].map(|i| (f.min[i] + f.max[i]) * 0.5);
@@ -368,7 +358,7 @@ fn draw_handles(draw: &mut Gizmos, c: &Component, size: f32, dragging: bool, far
 pub fn gizmo(
     actions: Res<Actions>,
     mode: Res<UiMode>,
-    mut w: ResMut<WorldClient>,
+    w: Res<WorldClient>,
     entities: Res<WorldEntities>,
     mut state: ResMut<EditorState>,
     mut outbox: ResMut<EditorOutbox>,
@@ -407,23 +397,11 @@ pub fn gizmo(
         if actions.just_pressed(Action::Place) {
             // cancelled: the drag is dropped and nothing is sent
         } else if actions.pressed(Action::Break) {
-            // the feet are where reach is measured from (the server's rule), this frame
-            let feet = w.body.pos;
-            let was_far = d.far;
-            match drag_to(d.handle, &d.start, d.angle0, feet, origin, dir) {
-                Some(now) => {
-                    d.now = now;
-                    d.far = false;
-                }
-                // no move from here: the drag is far when its own place is out of reach
-                None => d.far = layout(&d.start).is_some_and(|l| !in_reach(feet, l.centre)),
-            }
-            if d.far && !was_far {
-                // the reason is said when it starts, before the release
-                w.notice(EntityWhy::TooFar.to_string());
+            if let Some(now) = drag_to(d.handle, &d.start, d.angle0, origin, dir) {
+                d.now = now;
             }
             drag.0 = Some(d);
-        } else if d.now != d.start && !d.far {
+        } else if d.now != d.start {
             // released: one Set, expecting the seq the page last saw, so a change made by
             // someone else in the meantime is refused rather than overwritten
             send_edit(&w, &entities, &mut state, &mut outbox, &Command::Set { entity: d.entity.0, component: d.now, expect: Some(d.seq), r#ref: None });
@@ -433,13 +411,14 @@ pub fn gizmo(
         && let Some((handle, angle0)) = grab(&current, origin, dir)
     {
         state.pointer_claimed = true;
-        drag.0 = Some(Drag { entity: id, seq, handle, start: current.clone(), now: current.clone(), angle0, far: false });
+        drag.0 = Some(Drag { entity: id, seq, handle, start: current.clone(), now: current.clone(), angle0 });
     }
 
     let dragging = drag.0.is_some();
     let shown = drag.0.as_ref().map_or(current, |d| d.now.clone());
-    let far = drag.0.as_ref().is_some_and(|d| d.far);
-    draw_handles(&mut draw, &shown, w.block_size(), dragging, far);
+    // a drag whose target the rules refuse is drawn red before release, as the ghost is red
+    let refused = drag.0.as_ref().is_some_and(|d| judge_drag(&w, &entities, &d.start, &d.now).is_some());
+    draw_handles(&mut draw, &shown, w.block_size(), outline_for(dragging, refused));
 }
 
 #[cfg(test)]
@@ -525,33 +504,10 @@ mod tests {
         let start = portal([0.0, 0.0, 0.0], Axis::Z, [4.0, 6.0]);
         // a ray straight down half as far again as the limit is pulled back to the limit, from
         // the drag's start
-        // and from the feet at the origin it is also pulled in to what the player can reach
-        let moved = drag_to(Handle::Move, &start, 0.0, [0.0, 0.0, 0.0], [MAX_MOVE * 1.5, 5.0, 0.0], [0.0, -1.0, 0.0]);
-        let Some(Component::Portal(p)) = moved else { panic!("a move within reach is made") };
-        assert!(p.at[0] > 0.0 && p.at[0] < MAX_MOVE && in_reach([0.0, 0.0, 0.0], p.at), "{:?}", p.at);
+        let moved = drag_to(Handle::Move, &start, 0.0, [MAX_MOVE * 1.5, 5.0, 0.0], [0.0, -1.0, 0.0]);
+        assert_eq!(moved, Some(portal([MAX_MOVE, 0.0, 0.0], Axis::Z, [4.0, 6.0])));
         // a ray that misses the reach entirely gives nothing
-        assert_eq!(drag_to(Handle::Move, &start, 0.0, [0.0, 0.0, 0.0], [1.3, PICK_REACH * 1.5, 0.0], [0.0, -1.0, 0.0]), None);
-    }
-
-    #[test]
-    fn editor_gizmo_drag_beyond_reach_is_pulled_back_into_reach() {
-        // the doorway is 0.5 blocks from the feet; the pointer is far along +x, and the move is
-        // pulled back to where the player can reach it (not refused, and not carried off)
-        let start = portal([0.5, 1.0, 0.5], Axis::Z, [2.0, 3.0]);
-        let feet = [0.0, 0.0, 0.0];
-        let Some(Component::Portal(p)) = drag_to(Handle::Move, &start, 0.0, feet, [40.0, 10.0, 0.5], [0.0, -1.0, 0.0]) else {
-            panic!("a move within reach is made");
-        };
-        assert!(in_reach(feet, p.at), "{:?} is out of reach", p.at);
-        assert!(p.at[0] > 0.5 && p.at[0] < 40.0, "{:?}", p.at);
-    }
-
-    #[test]
-    fn editor_gizmo_a_doorway_out_of_reach_is_not_dragged() {
-        // the doorway itself is 100 blocks (25 m) away: the server would refuse even the old place
-        let start = portal([100.5, 1.0, 0.5], Axis::Z, [2.0, 3.0]);
-        assert!(!in_reach([0.0, 0.0, 0.0], [100.5, 1.0, 0.5]));
-        assert_eq!(drag_to(Handle::Move, &start, 0.0, [0.0, 0.0, 0.0], [100.5, 10.0, 0.5], [0.0, -1.0, 0.0]), None);
+        assert_eq!(drag_to(Handle::Move, &start, 0.0, [1.3, PICK_REACH * 1.5, 0.0], [0.0, -1.0, 0.0]), None);
     }
 
     #[test]
@@ -574,7 +530,7 @@ mod tests {
     fn editor_gizmo_drag_moves_a_doorway_to_the_half_block() {
         let start = portal([0.0, 0.0, 10.0], Axis::Z, [4.0, 6.0]);
         // straight down onto the ground at (1.3, 0, 0): snapped to (1.5, 0, 0)
-        let moved = drag_to(Handle::Move, &start, 0.0, [0.0, 0.0, 0.0], [1.3, 5.0, 0.0], [0.0, -1.0, 0.0]);
+        let moved = drag_to(Handle::Move, &start, 0.0, [1.3, 5.0, 0.0], [0.0, -1.0, 0.0]);
         assert_eq!(moved, Some(portal([1.5, 0.0, 0.0], Axis::Z, [4.0, 6.0])));
     }
 
@@ -582,7 +538,7 @@ mod tests {
     fn editor_gizmo_drag_resizes_a_doorway_from_its_corner() {
         let start = portal([0.0, 0.0, 10.0], Axis::Z, [4.0, 6.0]);
         // a pointer at x 3, height 2 on the doorway's plane: width 6, height 2
-        let resized = drag_to(Handle::Resize, &start, 0.0, [0.0, 0.0, 0.0], [3.0, 2.0, 0.0], [0.0, 0.0, 1.0]);
+        let resized = drag_to(Handle::Resize, &start, 0.0, [3.0, 2.0, 0.0], [0.0, 0.0, 1.0]);
         assert_eq!(resized, Some(portal([0.0, 0.0, 10.0], Axis::Z, [6.0, 2.0])));
     }
 
@@ -593,7 +549,7 @@ mod tests {
         // z grows): one quarter, so the axis flips to x and the yaw is kept at 0
         let angle0 = 0.0;
         let to = [0.0, 0.0, 11.5]; // on the ring, angle pi/2
-        let turned = drag_to(Handle::Turn, &start, angle0, [0.0, 0.0, 0.0], [to[0], 5.0, to[2]], [0.0, -1.0, 0.0]);
+        let turned = drag_to(Handle::Turn, &start, angle0, [to[0], 5.0, to[2]], [0.0, -1.0, 0.0]);
         assert_eq!(turned, Some(portal_yaw([0.0, 0.0, 10.0], Axis::X, [4.0, 6.0], 0.0)));
     }
 
@@ -617,24 +573,58 @@ mod tests {
         let at = [-3 * u, 2 * u, 4 * u];
         let p = prop(at, 0);
         // the ground point (-2.4, 4.2) snaps to units (-12, 21), height kept
-        let moved = drag_to(Handle::Move, &p, 0.0, [0.0, 0.0, 0.0], [-2.4, 9.0, 4.2], [0.0, -1.0, 0.0]);
+        let moved = drag_to(Handle::Move, &p, 0.0, [-2.4, 9.0, 4.2], [0.0, -1.0, 0.0]);
         assert_eq!(moved, Some(prop([-12, at[1], 21], 0)));
         // a clockwise swing (seen from above) of one ring step, 15 degrees from the start angle 0,
         // turns the prop clockwise: yaw goes down, since +yaw is counter-clockwise
         let step = TAU / 24.0;
         let ring = [-3.0 + PROP_RING * step.cos(), 2.0, 4.0 + PROP_RING * step.sin()];
-        let turned = drag_to(Handle::Turn, &p, 0.0, [0.0, 0.0, 0.0], [ring[0], 9.0, ring[2]], [0.0, -1.0, 0.0]);
+        let turned = drag_to(Handle::Turn, &p, 0.0, [ring[0], 9.0, ring[2]], [0.0, -1.0, 0.0]);
         assert_eq!(turned, Some(prop(at, 23)));
         // and a counter-clockwise swing turns it counter-clockwise: yaw goes up
         let ccw = [-3.0 + PROP_RING * step.cos(), 2.0, 4.0 - PROP_RING * step.sin()];
-        let turned = drag_to(Handle::Turn, &p, 0.0, [0.0, 0.0, 0.0], [ccw[0], 9.0, ccw[2]], [0.0, -1.0, 0.0]);
+        let turned = drag_to(Handle::Turn, &p, 0.0, [ccw[0], 9.0, ccw[2]], [0.0, -1.0, 0.0]);
         assert_eq!(turned, Some(prop(at, 1)));
     }
 
     #[test]
     fn editor_gizmo_props_have_no_resize_and_other_entities_no_handles() {
         let p = prop([0, 0, 0], 0);
-        assert!(drag_to(Handle::Resize, &p, 0.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).is_none());
+        assert!(drag_to(Handle::Resize, &p, 0.0, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).is_none());
         assert!(grab(&Component::Spawn(vox_core::entity::Spawn { at: [0.0; 3], yaw: 0.0 }), [0.0; 3], [0.0, 1.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn editor_ghost_gizmo_drag_the_rules_refuse_is_marked_before_release() {
+        use std::collections::BTreeMap;
+        use vox_core::edit::Role;
+        use vox_core::world::Bounds;
+        let empty = BTreeMap::new();
+        let no_blocks = |_: Cell| false;
+        // the loaded chunks end at x 50: a doorway past them is out of the streamed view
+        let loaded = |c: Cell| c[0] < 50;
+        let known = Known {
+            at: Some([10.5, 0.0, 0.5]),
+            bounds: Bounds::default(),
+            entities: &empty,
+            solid: &no_blocks,
+            loaded: &loaded,
+            role: Role::Editor,
+            account: Some(0),
+            plots: &[],
+        };
+        let start = portal([10.5, 0.0, 0.5], Axis::Z, [4.0, 6.0]);
+        // a target in the loaded chunks is allowed: no refusal, a white outline
+        let near = portal([20.5, 0.0, 0.5], Axis::Z, [4.0, 6.0]);
+        assert_eq!(refusal(&known, &start, &near), None);
+        // a target past them is TooFar, so the drag is drawn red while it is held
+        let past = portal([60.5, 0.0, 0.5], Axis::Z, [4.0, 6.0]);
+        let why = refusal(&known, &start, &past);
+        assert_eq!(why, Some(EntityWhy::TooFar));
+        let red = outline_for(true, why.is_some()).to_srgba();
+        assert!(red.red > 0.5 && red.green < 0.5, "a refused drag is red");
+        // and a drag the rules allow is yellow, not red
+        let yellow = outline_for(true, false).to_srgba();
+        assert!(yellow.red > 0.5 && yellow.green > 0.5 && yellow.blue < 0.5, "an allowed drag is yellow");
     }
 }

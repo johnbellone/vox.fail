@@ -160,6 +160,13 @@ impl Interest {
         self.sent.contains(&k) || (self.wanted.contains(&k) && !self.queued.contains(&k))
     }
 
+    /// Whether chunk `k` is in the current view: the same set `set_view` works out (the centre and
+    /// radius, clamped as it clamps them, cut to the world's height). A fill is checked against
+    /// it, so a client fills only what it is streaming.
+    pub fn in_view(&self, k: ChunkKey) -> bool {
+        self.wanted.contains(&k)
+    }
+
     /// The radius granted, in chunks.
     pub fn radius(&self) -> u16 {
         self.view.radius
@@ -237,6 +244,22 @@ mod tests {
         let free = Interest::new(View { budget_kbps: u32::MAX, ..view([0, 0, 0], 2) }, LIMITS, bounds());
         assert_eq!(free.view().budget_kbps, MOST_KBPS);
         assert_eq!(Interest::new(view([0, 0, 0], 2), LIMITS, bounds()).view().budget_kbps, DEFAULT_KBPS);
+    }
+
+    #[test]
+    fn in_view_is_the_sphere_the_view_wants() {
+        let i = Interest::new(view([0, 0, 0], 4), LIMITS, bounds());
+        assert!(i.in_view(ChunkKey([0, 0, 0])) && i.in_view(ChunkKey([4, 0, 0])));
+        assert!(!i.in_view(ChunkKey([3, 0, 3])), "18 chunks away squared, past 4 squared");
+        assert!(!i.in_view(ChunkKey([5, 0, 0])));
+        // the world is -64..32 blocks high: chunks -2..=0 only
+        let short = Bounds { lo: [-10_000, -64, -10_000], hi: [10_000, 32, 10_000] };
+        let mut low = Interest::new(view([0, 0, 0], 4), LIMITS, short);
+        assert!(!low.in_view(ChunkKey([0, 1, 0])), "nothing is wanted above the world");
+        assert!(low.in_view(ChunkKey([0, 0, 0])));
+        low.set_view(view([100, 0, 0], 4), LIMITS, short);
+        assert!(!low.in_view(ChunkKey([0, 0, 0])), "the old view is gone");
+        assert!(low.in_view(ChunkKey([100, 0, 0])));
     }
 
     #[test]

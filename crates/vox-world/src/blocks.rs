@@ -1079,7 +1079,7 @@ pub fn setup(
                     atlas: Vec4::new(w as f32, h as f32, CELL as f32, PAD as f32),
                     height,
                     // none until a world asks for it (`outdoors::relief_to_blocks`)
-                    relief: Vec4::new(0.0, pal.size, 0.0, 0.0),
+                    relief: Vec4::new(0.0, pal.size, f32::INFINITY, 0.0),
                     relief_at: UVec4::ZERO,
                     water: Vec4::ZERO,
                     snow: 0.0,
@@ -1145,7 +1145,9 @@ pub struct BlockExt {
     #[sampler(103)]
     pub height: Handle<Image>,
     /// ground relief (`vox_core::relief`): x the deepest dip in blocks (0: none in this world),
-    /// y the block size in metres
+    /// y the block size in metres; z the editor's layer slice in metres, faces above it cut away
+    /// (`f32::INFINITY` when off, the default; set by `editor::slice::apply_slice`). The slice
+    /// rides here because WebGPU allows 12 uniform buffers a stage and the material uses them all.
     #[uniform(104)]
     pub relief: Vec4,
     /// ground relief: the world's seed, its origin on the map (x, z blocks, as two's-complement

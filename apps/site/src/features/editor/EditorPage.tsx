@@ -10,7 +10,7 @@ import { useApi } from "../../api/hooks";
 import type { Inventory, Me, Token, WorldEntry, Worlds } from "../../api/types";
 import { loadClient, webgpuProblem } from "../../game/wasm";
 import { setPageContext } from "../../report/context";
-import { type Command, type NodePreview, type Tool, isCurrentWorld, onEvent, rulesCommand, sendCommand } from "../../game/editor";
+import { type Brush, type Command, type FillChoice, type NodePreview, type Tool, type ViewChoice, onEvent, sendCommand } from "../../game/editor";
 import { chooseBlock } from "./BlockPalette";
 import { EditorHeader, type Mode } from "./EditorHeader";
 import { EntityList } from "./EntityList";
@@ -50,6 +50,15 @@ import {
   settleEdit,
   sortedRows,
   type Spot,
+  brushCommand,
+  fillCommand,
+  fillModeCommand,
+  playCommand,
+  sliceCommand,
+  startTools,
+  type ToolState,
+  toolStateOf,
+  viewCommand,
 } from "./state";
 import { ToolRail } from "./ToolRail";
 import { shortcutFor, targetOf } from "./shortcuts";
@@ -101,27 +110,6 @@ function useEditorShortcuts(actions: ShortcutActions) {
   }, []);
 }
 
-/** Sends the player's rights in `world` to the client, from the directory's `GET /api/plots/mine`.
- *  Once per ready; a failure leaves the client with its defaults (the server still decides every
- *  edit), and is only noted in the console. `current` is the world the client is in now: an answer
- *  that arrives after the player has moved on is dropped, not sent. */
-async function sendRights(world: string, current: { readonly current: string | undefined }): Promise<void> {
-  try {
-    const res = await fetch(`/api/plots/mine?world=${encodeURIComponent(world)}`, { cache: "no-store" });
-    if (!res.ok) {
-      console.warn(`editor: the rights for ${world} did not load (${res.status})`);
-      return;
-    }
-    const body: unknown = await res.json();
-    if (!isCurrentWorld(world, current.current)) return;
-    const c = rulesCommand(body);
-    if (c) sendCommand(c);
-    else console.warn(`editor: the rights for ${world} were not read`);
-  } catch (err) {
-    console.warn("editor: the rights were not sent", err);
-  }
-}
-
 export function EditorPage() {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [world, setWorld] = useState<WorldEntry>();
@@ -147,6 +135,8 @@ export function EditorPage() {
   const [block, setBlock] = useState<string>();
   // the catalogue prop the Prop tool places, by hash
   const [prop, setProp] = useState<string>();
+  // the fill, brush, slice, view and play, and the box and last fill the client reports (see state.ts)
+  const [tools, setTools] = useState<ToolState>(startTools);
   // the open portal edits, by ref (see state.ts); refs are numbered here and never reused
   const [edits, setEdits] = useState<Edits>(() => new Map());
   const editsRef = useRef(edits);
@@ -154,8 +144,6 @@ export function EditorPage() {
     editsRef.current = edits;
   }, [edits]);
   const nextRef = useRef(1);
-  // the world the client's last `ready` named: a rights answer for any other world is dropped
-  const readyWorld = useRef<string | undefined>(undefined);
   // stable, so the new-portal form's close effect runs when its edit settles, not on every render
   const closeSpot = useCallback(() => setSpot(undefined), []);
   // where the Prop tool last marked a spot: a place-prop form opens there, keyed by its number
@@ -203,17 +191,17 @@ export function EditorPage() {
           setPalette(e.palette);
           setBlock(undefined);
           setProp(undefined);
+          setTools((prev) => toolStateOf(prev, e));
           // a new world opens on the Select tool: the page and the client both go back to it, so the
           // rail's highlight and the client's tool agree
           setTool("select");
+          // and a Solid fill, the one the reset state above holds (the client's fill mode starts there too)
           try {
             sendCommand({ type: "tool", tool: "select" });
+            sendCommand(fillModeCommand("solid", null));
           } catch (err) {
             setNotice(messageOf(err));
           }
-          // the player's rights here, so the ghost is red where the server would refuse (see sendRights)
-          readyWorld.current = e.world;
-          void sendRights(e.world, readyWorld);
           break;
         case "entities":
           setEntities((prev) => applyChanges(prev, e.changes));
@@ -254,6 +242,15 @@ export function EditorPage() {
           break;
         case "node_preview":
           setNodePreview({ node: e.node, blocks: e.blocks, tooBig: e.too_big });
+          break;
+        case "box":
+        case "no_box":
+        case "fill_done":
+        case "slice":
+        case "view":
+        case "play":
+        case "rights":
+          setTools((prev) => toolStateOf(prev, e));
           break;
         default:
           break;
@@ -423,6 +420,33 @@ export function EditorPage() {
     pickTool("prop");
   };
 
+  // the fill mode and the brush: the page's own choices, set here and sent (the client sends no event
+  // back for them)
+  const pickFillMode = (mode: FillChoice, from: string | null) => {
+    setTools((prev) => ({ ...prev, fillMode: mode, replaceFrom: from }));
+    send(fillModeCommand(mode, from));
+  };
+  const pickBrush = (size: Brush) => {
+    setTools((prev) => ({ ...prev, brush: size }));
+    send(brushCommand(size));
+  };
+  // the slice comes back from the client as an event; the view and play are the page's own choices
+  const pickSlice = (top: number | null) => send(sliceCommand(top));
+  const pickView = (mode: ViewChoice) => {
+    setTools((prev) => ({ ...prev, view: mode }));
+    send(viewCommand(mode));
+  };
+  const pickPlay = (on: boolean) => {
+    setTools((prev) => ({ ...prev, playing: on }));
+    send(playCommand(on));
+  };
+  // sends the Box tool's box as a fill, with a fresh ref; the client answers with fill_done carrying it
+  const fillBox = () => {
+    const ref = nextRef.current;
+    nextRef.current += 1;
+    send(fillCommand(ref));
+  };
+
   // the Node tool is hidden in Basic, so leaving Advanced while it is active puts the Select tool back
   const changeMode = (m: Mode) => {
     setMode(m);
@@ -485,6 +509,12 @@ export function EditorPage() {
         history={history}
         onUndo={() => send({ type: "undo" })}
         onRedo={() => send({ type: "redo" })}
+        slice={tools.slice}
+        onSlice={pickSlice}
+        view={tools.view}
+        onView={pickView}
+        playing={tools.playing}
+        onPlay={pickPlay}
       />
       {notice && (
         <Alert color="ember" role="alert" mx="sm" withCloseButton onClose={() => setNotice(undefined)}>
@@ -512,6 +542,11 @@ export function EditorPage() {
           prop={prop}
           onProp={pickProp}
           catalogue={catalogue}
+          fillMode={tools.fillMode}
+          replaceFrom={tools.replaceFrom}
+          onFillMode={pickFillMode}
+          brush={tools.brush}
+          onBrush={pickBrush}
         />
         <Box flex={1} mih={420} pos="relative" style={{ minWidth: 0 }}>
           <canvas
@@ -642,6 +677,10 @@ export function EditorPage() {
             submit={submit}
             retry={retry}
             forget={forget}
+            tool={tool}
+            box={tools.box}
+            lastFill={tools.lastFill}
+            onFill={fillBox}
           />
         )}
       </Flex>

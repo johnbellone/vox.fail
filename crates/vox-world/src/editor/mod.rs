@@ -19,21 +19,24 @@
 
 pub mod bridge;
 pub mod camera;
+pub mod fill;
 pub mod gizmo;
 pub mod ghost;
 pub mod node;
 pub mod pick;
+pub mod slice;
 pub mod undo;
+pub mod view;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bevy::prelude::*;
 use crate::client::HAND_REQUESTS;
-use vox_core::edit::{PlotArea, Role};
 use vox_core::entity::{Component, EntityId, EntityWhy};
 use vox_core::wire::ToServer;
 
-use bridge::{Change, Command, Event, Tool};
+use bridge::{Brush, Change, Command, Event, FillChoice, Tool, ViewChoice};
+use undo::{FillSpec, Next};
 
 use crate::client::{WorldClient, receive};
 use crate::entities::WorldEntities;
@@ -83,6 +86,22 @@ pub struct EditorState {
     pub block: Option<String>,
     /// the catalogue prop the prop tool places (its version hash), chosen on the page
     pub prop: Option<[u8; 16]>,
+    /// how a box fill writes its cells, and the block a Replace takes (a block of this world's
+    /// palette, `None` when the page named none)
+    pub fill_mode: FillChoice,
+    pub fill_from: Option<u16>,
+    /// the Blocks tool's brush size
+    pub brush: Brush,
+    /// a `Fill` from the page, taken by the Box tool with the page's `ref` for it (the outer
+    /// `Option` is whether one is waiting)
+    pub fill_request: Option<Option<u32>>,
+    /// the page's `ref` for each box fill sent and not yet answered, by the client's number
+    fill_refs: BTreeMap<u32, u32>,
+    /// the box fills sent and not yet answered, by the client's number (the Box tool waits on them)
+    fills_out: BTreeSet<u32>,
+    /// the answers to `fills_out` since the Box tool last looked: the number, and true when the fill
+    /// was finished (false when it was refused). Taken by the Box tool each frame.
+    pub(crate) fill_answers: Vec<(u32, bool)>,
     pub selected: Option<u32>,
     /// an entity the camera should fly to; taken by the edit camera
     pub fly_to: Option<u32>,
@@ -116,47 +135,15 @@ pub struct EditorState {
     /// the world the last Welcome named (None: none yet). A Welcome naming it again is a
     /// reconnect, which keeps the author's build undo (see `reset`).
     last_world: Option<String>,
-    /// the player's rights in this world, as the page sent them (`Command::Rules`). None until it
-    /// does: the rights are then unknown, and the preview judges as it always did (see
-    /// [`EditorState::rights`]). Kept across a reconnect to the same world only.
-    pub rules: Option<PlayerRules>,
     /// this frame's click captured the mouse (set by `client::controls`, which runs first):
     /// that click is not a pick. Cleared at the start of each frame's controls.
     pub pointer_claimed: bool,
 }
 
-/// A player's rights in a world as the directory answered (`Command::Rules`). The client never
-/// decides these: they only let the preview refuse what the server would, before the click.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PlayerRules {
-    pub account: u64,
-    pub role: Role,
-    pub plots: Vec<PlotArea>,
-}
-
-impl PlayerRules {
-    /// From the command's fields. An unknown role is the stricter one (a builder), and each plot
-    /// is the account's own (its builders are just the account).
-    pub fn new(account: u64, role: &str, plots: &[[i32; 4]]) -> PlayerRules {
-        let role = if role == "editor" { Role::Editor } else { Role::Builder };
-        let plots = plots
-            .iter()
-            .take(bridge::MAX_RULE_PLOTS)
-            .map(|&[x0, z0, x1, z1]| PlotArea { x0, z0, x1, z1, builders: vec![account] })
-            .collect();
-        PlayerRules { account, role, plots }
-    }
-}
-
 impl EditorState {
-    /// The rights the rules are judged with: the page's rules when it has sent them. Until then
-    /// the old placeholder stands (an Editor with no plots, and the account 0 the Editor rule
-    /// does not read), so a doorway is never refused on rights the client has not been told.
-    pub fn rights(&self) -> (Role, Option<u64>, &[PlotArea]) {
-        match &self.rules {
-            Some(r) => (r.role, Some(r.account), &r.plots),
-            None => (Role::Editor, Some(0), &[]),
-        }
+    /// Whether the fill sent as `id` still waits for its answer.
+    pub fn fill_pending(&self, id: u32) -> bool {
+        self.fills_out.contains(&id) || self.fill_answers.iter().any(|a| a.0 == id)
     }
 
     /// A Welcome into `world`: what the page heard and what it waits on is about the last world,
@@ -173,10 +160,6 @@ impl EditorState {
         } else {
             self.history.clear();
         }
-        // the rights are the last world's: the page sends them again for this one
-        if self.last_world.as_deref() != Some(world) {
-            self.rules = None;
-        }
         self.last_world = Some(world.to_string());
         self.preview.clear();
         self.live = false;
@@ -192,6 +175,13 @@ impl EditorState {
         // the selection and a pending fly-to name entities of the last world
         self.selected = None;
         self.fly_to = None;
+        // a fill's block is a palette id of the last world; a fill in flight is forgotten with
+        // its refs, as the page drops its pending refs on `ready`
+        self.fill_from = None;
+        self.fill_request = None;
+        self.fill_refs.clear();
+        self.fills_out.clear();
+        self.fill_answers.clear();
     }
 
     /// The world says it has sent everything it has: tell the page the whole list next.
@@ -249,7 +239,11 @@ impl EditorState {
             }
             undo::Refusal::Kept | undo::Refusal::NoStep => why.to_string(),
         };
-        let mut page = None;
+        if self.fills_out.remove(&id) {
+            self.fill_answers.push((id, false));
+        }
+        // a box fill is not tracked with the entity edits: its page ref is kept apart
+        let mut page = self.fill_refs.remove(&id);
         if let Some(i) = self.tracked.iter().position(|t| t.id == id) {
             page = Some(self.tracked[i].page);
             if why == EntityWhy::Unavailable {
@@ -275,6 +269,20 @@ impl EditorState {
         let t = self.tracked.remove(i)?;
         Some(Event::Done { r#ref: t.page, entity: entity.0, seq })
     }
+
+    /// The server finished the box fill (or the undo or redo of one) numbered `id`. The history
+    /// keeps it (see `History::fill_done`); the page hears `FillDone` with the `ref` it was sent
+    /// under, if any. None for an id this client does not track.
+    pub(crate) fn fill_done(&mut self, id: u32, changed: u32, left: u32) -> Option<Event> {
+        if !self.history.fill_done(id, changed) {
+            return None;
+        }
+        if self.fills_out.remove(&id) {
+            self.fill_answers.push((id, true));
+        }
+        let page = self.fill_refs.remove(&id);
+        Some(Event::FillDone { r#ref: page, changed, left })
+    }
 }
 
 /// The editor's systems, so the page's callbacks can run before and after them.
@@ -291,13 +299,29 @@ impl Plugin for EditorPlugin {
             .init_resource::<EditorOutbox>()
             .insert_resource(EditorState::with_base(session_base()))
             .init_resource::<camera::EditFly>()
+            .init_resource::<view::EditorView>()
+            .init_resource::<slice::EditorSlice>()
             .init_resource::<gizmo::GizmoDrag>()
+            .init_resource::<fill::BoxTool>()
             .add_systems(Update, (apply_commands, send_changes, send_presence, send_depths).chain().in_set(EditorSystems).after(receive))
             .add_systems(Update, camera::fly_to.after(EditorSystems).before(crate::client::controls))
+            // the editor's view: started when the world is ready, then fed the pointer and keys before
+            // the controls, which leave the body alone while it is on
+            .add_systems(Update, (view::start_view, view::play_key, view::view_input).chain().after(EditorSystems).before(crate::client::controls))
+            // the layer slice: its keys after the view has moved the focus, and its layer copied to the
+            // client before the controls read the pointer's ray
+            .add_systems(Update, (slice::slice_keys, slice::sync_pick_top).chain().after(view::view_input).before(crate::client::controls))
+            // what the page mirrors from the keys: the slice, the view's mode and play mode
+            .add_systems(Update, (report_slice, report_view).after(EditorSystems).after(view::view_input).after(slice::slice_keys).after(view::play_key))
+            .add_systems(Update, slice::draw_grid)
+            // the slice's height into the block and fluid materials, after the slice has been set this frame
+            .add_systems(Update, slice::apply_slice.after(slice::slice_keys).after(view::view_input))
             // after the controls, so the click that captures the mouse is known (pointer_claimed)
             // gizmos before the pick, so a press on a handle claims the click and is not a pick
             .add_systems(Update, gizmo::gizmo.after(EditorSystems).after(crate::client::controls).before(pick::select))
             .add_systems(Update, pick::select.after(EditorSystems).after(crate::client::controls))
+            // the Box tool takes the click (its press is `pointer_claimed`-checked), so it runs after the controls
+            .add_systems(Update, fill::box_tool.after(EditorSystems).after(crate::client::controls))
             .add_systems(Update, ghost::ghost.after(EditorSystems).after(crate::client::controls))
             .add_systems(Update, (node::outlines, node::paint_outlines, node::node_preview).after(EditorSystems));
     }
@@ -403,6 +427,8 @@ fn apply_commands(
     mut outbox: ResMut<EditorOutbox>,
     w: ResMut<WorldClient>,
     entities: Res<WorldEntities>,
+    mut editor_view: Option<ResMut<view::EditorView>>,
+    mut editor_slice: Option<ResMut<slice::EditorSlice>>,
 ) {
     // a link that dropped takes its undo or redo on its way back: the answer will not come
     if !w.linked() {
@@ -434,12 +460,74 @@ fn apply_commands(
                 state.prop = Some(*prop);
                 continue;
             }
+            Command::FillMode { mode, from } => {
+                // the block a Replace takes is the page's text: checked against the palette, as a paint block is
+                let from_id = match from.as_deref() {
+                    None => None,
+                    Some(name) => match block_named(&w, name) {
+                        Some(id) => Some(id),
+                        None => {
+                            outbox.0.push(Event::Refused {
+                                id: 0,
+                                r#ref: None,
+                                why: "Invalid".into(),
+                                text: format!("there's no block called {}", shown(name)),
+                            });
+                            continue;
+                        }
+                    },
+                };
+                state.fill_mode = *mode;
+                state.fill_from = from_id;
+                continue;
+            }
+            Command::Brush { size } => {
+                state.brush = *size;
+                continue;
+            }
+            Command::Fill { r#ref } => {
+                // the Box tool sends the box with this ref (see `send_fill`)
+                state.fill_request = Some(*r#ref);
+                continue;
+            }
+            Command::Slice { top } => {
+                // the page hears the slice from `report_slice`, whichever way it changed
+                if let Some(s) = editor_slice.as_deref_mut() {
+                    s.top = *top;
+                }
+                continue;
+            }
+            Command::View { mode } => {
+                if let Some(v) = editor_view.as_deref_mut() {
+                    v.mode = match mode {
+                        ViewChoice::Orbit => view::ViewMode::Orbit,
+                        ViewChoice::Plan => view::ViewMode::Plan,
+                    };
+                }
+                continue;
+            }
+            Command::Play { on } => {
+                // play mode: the view lets go of the camera, so the controls drive the body again
+                if let Some(v) = editor_view.as_deref_mut() {
+                    v.set_playing(*on);
+                }
+                continue;
+            }
             Command::Select { entity } => {
                 state.selected = *entity;
                 continue;
             }
             Command::FlyTo { entity } => {
-                state.fly_to = Some(*entity);
+                // with the editor's view on, the focus moves to the entity and the body stands
+                // still; otherwise the body flies there (camera::fly_to)
+                match editor_view.as_deref_mut().filter(|v| v.active) {
+                    Some(v) => {
+                        if let Some(t) = entities.map.get(&EntityId(*entity)).and_then(|(_, c)| camera::fly_target(c)) {
+                            v.focus = Vec3::from(t) * w.block_size();
+                        }
+                    }
+                    None => state.fly_to = Some(*entity),
+                }
                 continue;
             }
             Command::Undo {} => {
@@ -456,10 +544,6 @@ fn apply_commands(
                     outbox.0.push(refusal);
                     continue;
                 }
-            }
-            Command::Rules { account, role, plots } => {
-                state.rules = Some(PlayerRules::new(*account, role, plots));
-                continue;
             }
             Command::Create { .. } | Command::Set { .. } | Command::Remove { .. } => {}
         }
@@ -490,19 +574,61 @@ fn send_history(w: &WorldClient, state: &mut EditorState, outbox: &mut EditorOut
         return;
     }
     let id = state.fresh_id();
-    if undo && let Some(build) = state.history.take_build(id) {
-        // the server undoes a build (a client would be held to the edit rate); its notice says how it went
-        w.send_entity(&ToServer::Unbuild { id, build });
-        return;
-    }
-    let Some(command) = state.history.take(id, undo) else {
+    let Some(next) = state.history.take_next(id, undo) else {
         let text = if undo { "nothing to undo" } else { "nothing to redo" };
         outbox.0.push(Event::Refused { id: 0, r#ref: None, why: "Nothing".into(), text: text.into() });
         return;
     };
-    if let Some(msg) = to_server(&command, id) {
-        w.send_entity(&msg);
+    match next {
+        // the server undoes a build or a fill (a client would be held to the edit rate); its answer says how it went
+        Next::Unbuild(build) => w.send_entity(&ToServer::Unbuild { id, build }),
+        // a redo of a fill sends the same box again, under a new number
+        Next::Fill(spec) => w.send_entity(&fill_message(id, spec)),
+        Next::Command(command) => {
+            if let Some(msg) = to_server(&command, id) {
+                w.send_entity(&msg);
+            }
+        }
     }
+}
+
+/// The server message for a box fill, numbered `id`.
+fn fill_message(id: u32, spec: FillSpec) -> ToServer {
+    ToServer::Fill { id, min: spec.min, max: spec.max, block: spec.block, mode: spec.mode }
+}
+
+/// Sends a box fill as the author's own change: numbered like an edit, kept as a fill step when
+/// the server finishes it (`fill_done`), and answered to the page under `page_ref` when it has
+/// one. Returns the number it was sent under (the Box tool waits on that answer). Returns the
+/// `Offline` refusal for the page when there is no link to send it on; nothing is sent then.
+pub fn send_fill(w: &WorldClient, state: &mut EditorState, spec: FillSpec, page_ref: Option<u32>) -> Result<u32, Event> {
+    if !w.linked() {
+        return Err(Event::Refused {
+            id: 0,
+            r#ref: page_ref,
+            why: "Offline".into(),
+            text: "the world isn't connected right now".into(),
+        });
+    }
+    let id = state.fresh_id();
+    state.history.sent_fill(id, spec);
+    state.fills_out.insert(id);
+    while state.fills_out.len() > MAX_TRACKED {
+        state.fills_out.pop_first();
+    }
+    if let Some(page) = page_ref {
+        state.fill_refs.insert(id, page);
+        while state.fill_refs.len() > MAX_TRACKED {
+            state.fill_refs.pop_first();
+        }
+    }
+    w.send_entity(&fill_message(id, spec));
+    Ok(id)
+}
+
+/// The palette's id of the block called `name`, if this world has one.
+fn block_named(w: &WorldClient, name: &str) -> Option<u16> {
+    w.block_ids().find(|&id| w.block_name(id) == name)
 }
 
 /// Sends an entity command (`Create`, `Set`, `Remove` or `Build`) to the server, numbered for its `ref`
@@ -601,6 +727,32 @@ fn send_presence(w: Res<WorldClient>, mut state: ResMut<EditorState>, mut outbox
     if let Some(up) = link_news(state.link_sent, w.linked()) {
         state.link_sent = Some(up);
         outbox.0.push(Event::Link { up });
+    }
+}
+
+/// Tells the page the layer slice whenever it changes, however it changed: the page's command, or
+/// the keys (`slice_keys`). Compared with the last value told, not by change detection, since the
+/// view and the slice are borrowed mutably on frames they do not change.
+fn report_slice(slice: Res<slice::EditorSlice>, mut told: Local<Option<Option<i32>>>, mut outbox: ResMut<EditorOutbox>) {
+    if *told != Some(slice.top) {
+        *told = Some(slice.top);
+        outbox.0.push(Event::Slice { top: slice.top });
+    }
+}
+
+/// Tells the page the view's mode and play mode, each when it changes (the page mirrors V and P).
+fn report_view(view: Res<view::EditorView>, mut told: Local<(Option<ViewChoice>, Option<bool>)>, mut outbox: ResMut<EditorOutbox>) {
+    let mode = match view.mode {
+        view::ViewMode::Orbit => ViewChoice::Orbit,
+        view::ViewMode::Plan => ViewChoice::Plan,
+    };
+    if told.0 != Some(mode) {
+        told.0 = Some(mode);
+        outbox.0.push(Event::View { mode });
+    }
+    if told.1 != Some(view.playing) {
+        told.1 = Some(view.playing);
+        outbox.0.push(Event::Play { on: view.playing });
     }
 }
 
@@ -736,6 +888,34 @@ mod tests {
             Event::Refused { id: 5, r#ref: None, why: "Changed".into(), text: "undo step dropped: that changed since you looked".into() },
         );
         assert!(st.history.take(6, true).is_none());
+    }
+
+    fn fill_spec() -> FillSpec {
+        FillSpec { min: [0; 3], max: [1; 3], block: 4, mode: vox_core::edit::FillMode::Solid }
+    }
+
+    #[test]
+    fn editor_fill_is_answered_under_its_page_ref() {
+        let mut st = EditorState::default();
+        st.history.sent_fill(3, fill_spec());
+        st.fill_refs.insert(3, 7);
+        assert_eq!(st.fill_done(3, 16, 0), Some(Event::FillDone { r#ref: Some(7), changed: 16, left: 0 }));
+        // a fill with no ref, and an answer for a fill this client never sent, are told without one
+        st.history.sent_fill(4, fill_spec());
+        assert_eq!(st.fill_done(4, 2, 1), Some(Event::FillDone { r#ref: None, changed: 2, left: 1 }));
+        assert_eq!(st.fill_done(9, 0, 0), None);
+    }
+
+    #[test]
+    fn editor_refused_fill_gives_its_page_ref_back_and_forgets_it() {
+        let mut st = EditorState::default();
+        st.history.sent_fill(5, fill_spec());
+        st.fill_refs.insert(5, 11);
+        assert_eq!(
+            st.refused(5, EntityWhy::TooBig),
+            Event::Refused { id: 5, r#ref: Some(11), why: "TooBig".into(), text: EntityWhy::TooBig.to_string() },
+        );
+        assert!(st.fill_refs.is_empty());
     }
 
     #[test]
@@ -904,28 +1084,6 @@ mod tests {
         assert_eq!(link_news(Some(true), false), Some(false));
         assert_eq!(link_news(Some(false), false), None);
         assert_eq!(link_news(Some(false), true), Some(true));
-    }
-
-    #[test]
-    fn rules_are_kept_for_the_same_world_and_forgotten_for_another() {
-        let mut s = EditorState::default();
-        s.reset("yard");
-        // with no rules sent, the old placeholder stands
-        assert_eq!(s.rights(), (Role::Editor, Some(0), &[][..]));
-        s.rules = Some(PlayerRules::new(7, "builder", &[[0, 0, 4, 4]]));
-        assert_eq!(s.rights().0, Role::Builder);
-        assert_eq!(s.rights().1, Some(7));
-        assert_eq!(s.rights().2[0].builders, vec![7]);
-        s.reset("yard");
-        assert!(s.rules.is_some(), "a reconnect to the same world keeps the rights");
-        s.reset("void");
-        assert!(s.rules.is_none(), "another world's rights are not carried over");
-    }
-
-    #[test]
-    fn an_unknown_role_is_the_stricter_builder() {
-        assert_eq!(PlayerRules::new(7, "owner", &[]).role, Role::Builder);
-        assert_eq!(PlayerRules::new(7, "editor", &[]).role, Role::Editor);
     }
 
     #[test]

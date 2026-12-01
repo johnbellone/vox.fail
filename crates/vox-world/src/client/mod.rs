@@ -352,6 +352,9 @@ pub struct WorldClient {
     weather_task: Option<bevy::tasks::Task<Weather>>,
     /// an endless floor: everything below this block height is solid (the void)
     pub floor: Option<i32>,
+    /// the editor's layer slice: cells above this block height are ignored by pointer rays (the
+    /// pick and the cursor's ray); None outside the slice. Physics does not read it.
+    pub pick_top: Option<i32>,
     // ---- the camera
     pub cam_mode: CamMode,
     /// how far the Diablo camera stands back, m (wanted and now)
@@ -385,6 +388,10 @@ pub struct WorldClient {
     pub stream_radius: u16,
     /// the chunk the last view was centred on (None: none sent on this connection yet)
     last_view: Option<ChunkKey>,
+    /// the editor view's focus (blocks) while the editor view is active: the view streams round
+    /// it, not the body. None follows the body. Set by `editor::view` each frame, so the chunks
+    /// you are looking at arrive while you orbit the far side of a plot.
+    pub view_from: Option<[f32; 3]>,
     /// the radius this world granted (from its welcome): chunks are dropped where it forgets them
     pub granted_radius: Option<u16>,
     /// the rings this world granted (from its welcome): the far field asks for no more
@@ -453,7 +460,25 @@ pub struct WorldClient {
     /// how far nearby voice carries in this world, blocks (the server's `--voice-radius`, sent
     /// with the world's settings)
     pub voice_radius: f32,
+    /// the player's rights here, as the server last said (`ToClient::Rights`, protocol 14). None until
+    /// it says, and again after a new connection or world: the editor's previews judge with it (see
+    /// [`WorldClient::judge_as`]).
+    pub rights: Option<Rights>,
 }
+
+/// The editing rights the server gave this player (`ToClient::Rights`): whether they may edit any
+/// box (`editor`), and their plots. The server never sends account numbers, so `mine` says the
+/// player builds in a plot (see [`ME`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rights {
+    pub editor: bool,
+    pub plots: Vec<vox_core::wire::PlotRect>,
+}
+
+/// The account the client judges its own edits as. The server never sends account numbers, so
+/// this stands in for the player's: a plot the server says is theirs (`mine`) is judged as built in
+/// by `ME`. The server stamps the real owner and makes the real call.
+pub const ME: u64 = 1;
 
 /// Coming out of a portal: where you stand (blocks) and which way you and the camera face.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -506,6 +531,7 @@ impl Default for WorldClient {
             #[cfg(not(target_arch = "wasm32"))]
             weather_task: None,
             floor: None,
+            pick_top: None,
             cam_mode: CamMode::First,
             zoom: 13.0,
             zoom_now: 13.0,
@@ -527,6 +553,7 @@ impl Default for WorldClient {
             door_states: HashMap::new(),
             stream_radius: stream_radius(crate::detail::Detail::default().view_m),
             last_view: None,
+            view_from: None,
             granted_radius: None,
             granted_rings: None,
             far: FarStore::default(),
@@ -563,6 +590,7 @@ impl Default for WorldClient {
             watch: false,
             voice_in: Vec::new(),
             voice_radius: crate::voice::plugin::NEARBY_RADIUS,
+            rights: None,
         }
     }
 }
@@ -849,7 +877,8 @@ impl WorldClient {
     /// The view to send: centred on where you are (or are about to arrive), the radius the device
     /// asks for, a small one when only watching.
     pub fn view_now(&self) -> vox_core::wire::View {
-        let at = self.arrival.as_ref().map_or(self.body.pos, |a| a.pos);
+        // an arrival still wins: its place is where the world will put us, before the view moves
+        let at = self.arrival.as_ref().map_or_else(|| self.view_from.unwrap_or(self.body.pos), |a| a.pos);
         let asked = if self.watch { WATCH_RADIUS } else { self.stream_radius };
         let radius = self.granted_radius.map_or(asked, |g| asked.min(g.max(1)));
         let rings = self.granted_rings.map_or(self.far_rings, |g| self.far_rings.min(g));
@@ -860,6 +889,29 @@ impl WorldClient {
     /// it grants.
     pub fn forget_view(&mut self) {
         self.last_view = None;
+    }
+
+    /// The role, account and plots the editor's previews judge an edit with. With no rights from
+    /// the server yet this is the Editor with no plots, as before the server spoke, so nothing is
+    /// refused on a guess. With rights: a Builder unless the player may edit any box, and each plot
+    /// lists [`ME`] as its builder when the server says it is theirs.
+    pub fn judge_as(&self) -> (vox_core::edit::Role, Option<u64>, Vec<vox_core::edit::PlotArea>) {
+        let Some(r) = &self.rights else {
+            return (vox_core::edit::Role::Editor, Some(ME), Vec::new());
+        };
+        let role = if r.editor { vox_core::edit::Role::Editor } else { vox_core::edit::Role::Builder };
+        let plots = r
+            .plots
+            .iter()
+            .map(|p| vox_core::edit::PlotArea {
+                x0: p.x0,
+                z0: p.z0,
+                x1: p.x1,
+                z1: p.z1,
+                builders: if p.mine { vec![ME] } else { Vec::new() },
+            })
+            .collect();
+        (role, Some(ME), plots)
     }
 
     /// The world's welcome said what radius and rings it grants (`view_radius` and `view_rings`
@@ -1017,6 +1069,12 @@ impl WorldClient {
     /// Something the mouse or crosshair stops at (any block, or the endless floor).
     fn solid_at(&self, c: [i32; 3]) -> bool {
         self.floor.is_some_and(|f| c[1] < f) || self.view.solid(c)
+    }
+
+    /// What a pointer's ray stops at: [`WorldClient::solid_at`], except that nothing above the
+    /// editor's layer slice (`pick_top`) is solid, so a pick sees the layer you are working on.
+    pub fn pick_solid_at(&self, c: [i32; 3]) -> bool {
+        !self.pick_top.is_some_and(|t| c[1] > t) && self.solid_at(c)
     }
 
     /// How the biome you're standing in changes moving (`vox_core::biome::rules`): its speed
@@ -1199,6 +1257,13 @@ impl WorldClient {
         self.meshes.iter().map(|(k, e)| (*k, *e))
     }
 
+    /// Whether the body stands in the box `min..=max`: one of its cells is one the body occupies.
+    /// A place there would put a block on the player, which `edit` refuses too. Only the body's
+    /// few cells are tested, so a big box costs no more than a small one.
+    pub fn stands_in(&self, min: [i32; 3], max: [i32; 3]) -> bool {
+        self.body.blocked(&|c| (0..3).all(|i| c[i] >= min[i] && c[i] <= max[i]), self.body.pos)
+    }
+
     /// Make an edit: shown now, sent to the server.
     fn edit(&mut self, cell: [i32; 3], block: u16) {
         if block != 0 && self.body.blocked(&|c| c == cell, self.body.pos) {
@@ -1251,6 +1316,8 @@ impl WorldClient {
         self.hand_prop = None;
         // what this world's doorways show, the world says again
         self.door_states.clear();
+        // the last world's rights are not this one's; the server says them again after Welcome
+        self.rights = None;
         self.you = Some(you);
         self.world = world;
         // the last world's air stays behind: this one sends its own, or has none (orbit)
@@ -1595,5 +1662,56 @@ mod tests {
         let mut w = WorldClient::default();
         w.watch = true;
         assert_eq!(w.view_now().radius, WATCH_RADIUS);
+    }
+
+    #[test]
+    fn judge_as_is_the_editor_with_no_plots_until_the_server_speaks() {
+        use vox_core::edit::{PlotArea, Role};
+        let mut w = WorldClient::default();
+        assert_eq!(w.judge_as(), (Role::Editor, Some(ME), Vec::<PlotArea>::new()));
+        // a builder's rights: one plot of theirs, one that is not, and no edit of any box
+        w.rights = Some(Rights {
+            editor: false,
+            plots: vec![
+                vox_core::wire::PlotRect { x0: 0, z0: 0, x1: 10, z1: 10, mine: true },
+                vox_core::wire::PlotRect { x0: 10, z0: 0, x1: 20, z1: 10, mine: false },
+            ],
+        });
+        let (role, account, plots) = w.judge_as();
+        assert_eq!(role, Role::Builder);
+        assert_eq!(account, Some(ME));
+        assert_eq!(
+            plots,
+            vec![
+                PlotArea { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![ME] },
+                PlotArea { x0: 10, z0: 0, x1: 20, z1: 10, builders: vec![] },
+            ]
+        );
+        w.rights = Some(Rights { editor: true, plots: vec![] });
+        assert_eq!(w.judge_as().0, Role::Editor);
+    }
+
+    #[test]
+    fn view_from_moves_the_centre_off_the_body_while_set() {
+        let mut w = WorldClient::default();
+        w.body.pos = [0.5, 0.0, 0.5];
+        assert_eq!(w.view_now().centre, ChunkKey::of([0, 0, 0]));
+        // the editor view's focus, 200 blocks away on x: the centre is that chunk
+        w.view_from = Some([200.5, 40.0, -70.5]);
+        assert_eq!(w.view_now().centre, ChunkKey::of([200, 40, -71]));
+        assert_eq!(w.view_now().radius, w.stream_radius, "the radius is the same as on the body");
+        // cleared (play mode): the body's chunk again
+        w.view_from = None;
+        assert_eq!(w.view_now().centre, ChunkKey::of([0, 0, 0]));
+    }
+
+    #[test]
+    fn view_from_loses_to_an_arrival() {
+        let mut w = WorldClient { view_from: Some([200.5, 0.0, 0.5]), ..Default::default() };
+        let a = w.arrival([10.5, 0.0, 10.5], 0.0);
+        w.arrival = Some(a);
+        assert_eq!(w.view_now().centre, ChunkKey::of([10, 0, 10]), "the arrival is where the world puts us");
+        w.arrival = None;
+        assert_eq!(w.view_now().centre, ChunkKey::of([200, 0, 0]), "after it, the view's focus again");
     }
 }

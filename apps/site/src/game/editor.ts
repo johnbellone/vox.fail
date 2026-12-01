@@ -23,7 +23,13 @@
 import { editorCommand } from "./wasm";
 
 export type Vec3 = [number, number, number];
-export type Tool = "select" | "blocks" | "portal" | "prop" | "node";
+export type Tool = "select" | "blocks" | "portal" | "prop" | "node" | "box";
+/** How a box fill writes its cells; `clear` is a solid fill of air (`FillChoice`). */
+export type FillChoice = "solid" | "hollow" | "walls" | "replace" | "clear";
+/** The Blocks tool's brush: one block, or a cube one, two or four metres on a side (`Brush`). */
+export type Brush = "block" | "m1" | "m2" | "m4";
+/** The editor's view mode (`ViewChoice`). */
+export type ViewChoice = "orbit" | "plan";
 export type Axis = "X" | "Z";
 
 /** Where a doorway leads (`vox-core::entity::Dest`, externally tagged). */
@@ -141,12 +147,12 @@ export type Command =
   | { type: "undo" }
   | { type: "redo" }
   | { type: "build"; node: number }
-  /** the player's rights in this world (the directory's answer, see `rulesCommand`): its account,
-   *  its role (`editor` or `builder`) and its plots as x0, z0, x1, z1 (lo inclusive, hi exclusive) */
-  | { type: "rules"; account: number; role: string; plots: [number, number, number, number][] };
-
-/** Most plot rectangles a rules command carries (the bridge's MAX_RULE_PLOTS). */
-export const MAX_RULE_PLOTS = 64;
+  | { type: "fill_mode"; mode: FillChoice; from: string | null }
+  | { type: "brush"; size: Brush }
+  | { type: "slice"; top: number | null }
+  | { type: "view"; mode: ViewChoice }
+  | { type: "play"; on: boolean }
+  | { type: "fill"; ref?: number | null };
 
 /** One entity's change: its new component, or null when it was removed. */
 export interface Change {
@@ -177,6 +183,20 @@ export type Event =
   | { type: "link"; up: boolean }
   /** the selected node's preview: blocks its recipe builds (null: it does not build), and over the cap */
   | { type: "node_preview"; node: number; blocks: number | null; too_big: boolean }
+  /** a box fill ended: the page's ref for it (null for an undo or redo), cells written and cells left */
+  | { type: "fill_done"; ref: number | null; changed: number; left: number }
+  /** the Box tool's box: its corners, its cell count, and the reason the rules refuse it (null: they allow it) */
+  | { type: "box"; min: [number, number, number]; max: [number, number, number]; cells: number; why: string | null; reason?: string | null }
+  /** the layer slice is at this top layer, or off (null) */
+  | { type: "slice"; top: number | null }
+  /** the view's mode, when it changes (V) */
+  | { type: "view"; mode: ViewChoice }
+  /** play mode, when it changes (P) */
+  | { type: "play"; on: boolean }
+  /** the Box tool's box is gone: the page drops the box it was told of */
+  | { type: "no_box" }
+  /** the author's rights: may edit any box, and how many plots they may build in */
+  | { type: "rights"; editor: boolean; plots: number }
   /** the undo and redo depths, and what the next undo and the next redo would do to a paid portal:
    *  a new purchase (`buys`), or a Remove that refunds only inside its first minute (`takes_back`) */
   | {
@@ -236,7 +256,10 @@ const isPropText = (v: unknown): v is string =>
   typeof v === "string" && [...v].length <= 140 && !/\p{Cc}/u.test(v);
 /** A command's optional `ref`: absent, null or a u32. */
 const isRef = (v: unknown): boolean => v === undefined || v === null || isU32(v);
-const isTool = (v: unknown): v is Tool => ["select", "blocks", "portal", "prop", "node"].includes(v as string);
+const isTool = (v: unknown): v is Tool => ["select", "blocks", "portal", "prop", "node", "box"].includes(v as string);
+const isFillChoice = (v: unknown): v is FillChoice => ["solid", "hollow", "walls", "replace", "clear"].includes(v as string);
+const isBrush = (v: unknown): v is Brush => ["block", "m1", "m2", "m4"].includes(v as string);
+const isViewChoice = (v: unknown): v is ViewChoice => v === "orbit" || v === "plan";
 const isAxis = (v: unknown): v is Axis => v === "X" || v === "Z";
 
 /** An externally tagged value: one key, the tag, whose body must have its fields. Commands. */
@@ -510,15 +533,18 @@ export function isCommand(v: unknown): v is Command {
       return exact(v, ["type"]);
     case "build":
       return exact(v, ["type", "node"]) && isU32(v.node);
-    case "rules":
-      return (
-        exact(v, ["type", "account", "role", "plots"]) &&
-        isU64(v.account) &&
-        isStr(v.role) &&
-        Array.isArray(v.plots) &&
-        v.plots.length <= MAX_RULE_PLOTS &&
-        v.plots.every((p) => Array.isArray(p) && p.length === 4 && p.every((n) => Number.isInteger(n) && Math.abs(n) <= 2 ** 31 - 1))
-      );
+    case "fill_mode":
+      return exact(v, ["type", "mode", "from"]) && isFillChoice(v.mode) && isOpt(v.from, isStr);
+    case "brush":
+      return exact(v, ["type", "size"]) && isBrush(v.size);
+    case "slice":
+      return exact(v, ["type", "top"]) && isOpt(v.top, isI32);
+    case "view":
+      return exact(v, ["type", "mode"]) && isViewChoice(v.mode);
+    case "play":
+      return exact(v, ["type", "on"]) && typeof v.on === "boolean";
+    case "fill":
+      return exactOr(v, ["type"], ["ref"]) && isRef(v.ref);
     default:
       return false;
   }
@@ -531,33 +557,6 @@ function readChange(v: unknown): Change | null {
   if (v.component === null) return { entity: v.entity, seq: v.seq, component: null };
   const component = readComponent(v.component);
   return component ? { entity: v.entity, seq: v.seq, component } : null;
-}
-
-/** The rules command for the directory's answer to `GET /api/plots/mine?world=`, or null when the
- *  answer is not one (the client then keeps the defaults it has). A role other than `editor` is a
- *  builder, the stricter one. A plot that is not four whole numbers is left out; the rest are kept,
- *  up to `MAX_RULE_PLOTS`. */
-export function rulesCommand(answer: unknown): Command | null {
-  if (!isObj(answer) || !isU64(answer.account) || !Array.isArray(answer.plots)) return null;
-  const whole = (n: unknown): n is number => Number.isInteger(n) && Math.abs(n as number) <= 2 ** 31 - 1;
-  const plots: [number, number, number, number][] = [];
-  for (const p of answer.plots) {
-    if (!isObj(p) || !whole(p.x0) || !whole(p.z0) || !whole(p.x1) || !whole(p.z1)) continue;
-    plots.push([p.x0, p.z0, p.x1, p.z1]);
-  }
-  return {
-    type: "rules",
-    account: answer.account,
-    role: answer.role === "editor" ? "editor" : "builder",
-    plots: plots.slice(0, MAX_RULE_PLOTS),
-  };
-}
-
-/** Is a rights answer for `asked` still for the world the client is in (`current`, the world its
- *  last `ready` named)? Not when the player has moved on: the answer would then set the rules of a
- *  world the client is no longer in. */
-export function isCurrentWorld(asked: string, current: string | undefined): boolean {
-  return current !== undefined && asked === current;
 }
 
 /** Reads one event the client sent, or null when it isn't one the bridge defines. Lenient and
@@ -605,6 +604,30 @@ export function readEvent(v: unknown): Event | null {
     case "node_preview":
       return has(v, ["node", "blocks", "too_big"]) && isU32(v.node) && isOpt(v.blocks, isU32) && typeof v.too_big === "boolean"
         ? { type: "node_preview", node: v.node, blocks: v.blocks, too_big: v.too_big }
+        : null;
+    case "fill_done":
+      return has(v, ["ref", "changed", "left"]) && isOpt(v.ref, isU32) && isU32(v.changed) && isU32(v.left)
+        ? { type: "fill_done", ref: v.ref, changed: v.changed, left: v.left }
+        : null;
+    case "box":
+      return has(v, ["min", "max", "cells", "why", "reason"]) &&
+        isIntVec3(v.min) &&
+        isIntVec3(v.max) &&
+        isU32(v.cells) &&
+        isOpt(v.why, isStr) && isOpt(v.reason, isStr)
+        ? { type: "box", min: v.min, max: v.max, cells: v.cells, why: v.why, reason: v.reason }
+        : null;
+    case "slice":
+      return has(v, ["top"]) && isOpt(v.top, isI32) ? { type: "slice", top: v.top } : null;
+    case "view":
+      return has(v, ["mode"]) && isViewChoice(v.mode) ? { type: "view", mode: v.mode } : null;
+    case "play":
+      return has(v, ["on"]) && typeof v.on === "boolean" ? { type: "play", on: v.on } : null;
+    case "no_box":
+      return { type: "no_box" };
+    case "rights":
+      return has(v, ["editor", "plots"]) && typeof v.editor === "boolean" && isU32(v.plots)
+        ? { type: "rights", editor: v.editor, plots: v.plots }
         : null;
     case "history":
       return has(v, ["undo", "redo", "undo_buys", "undo_takes_back", "redo_buys", "redo_takes_back"]) &&

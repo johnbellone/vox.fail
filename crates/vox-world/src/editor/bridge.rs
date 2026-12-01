@@ -19,9 +19,6 @@ use vox_core::entity::{Axis, Component};
 
 /// Largest command the bridge accepts, in bytes of JSON.
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
-/// Most plot rectangles a `Rules` command may carry (a player holds at most a handful; the
-/// directory's plot cap is 6 per world, and shared plots add to it).
-pub const MAX_RULE_PLOTS: usize = 64;
 
 /// A tool the editor can hold.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,14 +29,46 @@ pub enum Tool {
     Portal,
     Prop,
     Node,
+    Box,
 }
 
 impl Tool {
     /// Whether a click with this tool is the tool's own: it picks or places something, so the
     /// click neither breaks a block nor walks the player to the point under the pointer.
     pub fn consumes_click(self) -> bool {
-        matches!(self, Tool::Select | Tool::Portal | Tool::Prop)
+        matches!(self, Tool::Select | Tool::Portal | Tool::Prop | Tool::Box)
     }
+}
+
+/// How a box fill writes its cells. `Clear` is a solid fill of air.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FillChoice {
+    #[default]
+    Solid,
+    Hollow,
+    Walls,
+    Replace,
+    Clear,
+}
+
+/// The Blocks tool's brush: one block, or a cube one, two or four metres on a side.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Brush {
+    #[default]
+    Block,
+    M1,
+    M2,
+    M4,
+}
+
+/// The editor's view: orbit around the focus, or plan (straight down, north up).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewChoice {
+    Orbit,
+    Plan,
 }
 
 /// What the page asks the editor to do.
@@ -86,11 +115,25 @@ pub enum Command {
     Redo {},
     /// build a node; of a painted biome, regrow the natural ground under it (`terrain::regrow`)
     Build { node: u32 },
-    /// the player's rights in this world, as the directory gave them: its account, its role
-    /// (`editor` for the owner and editors, anything else a builder) and the plots it may build in
-    /// as x0, z0, x1, z1 (lo inclusive, hi exclusive, in blocks). The editor's preview judges with
-    /// them; the server still decides every edit.
-    Rules { account: u64, role: String, plots: Vec<[i32; 4]> },
+    /// how a box fill writes its cells; `from` is the block a Replace takes (a name from the
+    /// palette, checked as `Block`'s is)
+    FillMode {
+        mode: FillChoice,
+        from: Option<String>,
+    },
+    /// the Blocks tool's brush size
+    Brush { size: Brush },
+    /// set the layer slice to this top layer, or off
+    Slice { top: Option<i32> },
+    /// the view's mode
+    View { mode: ViewChoice },
+    /// play mode: on gives the body back to the controls, off gives the view back
+    Play { on: bool },
+    /// send the Box tool's box as a fill; `ref` is the page's number for it, echoed on `FillDone`
+    Fill {
+        #[serde(rename = "ref", default)]
+        r#ref: Option<u32>,
+    },
 }
 
 /// One entity's change: its new component, or None when it was removed.
@@ -152,6 +195,35 @@ pub enum Event {
     /// the link to the world is up (the world has said Ready) or down (it dropped, or is
     /// reconnecting). Sent when it changes, and once after the editor starts.
     Link { up: bool },
+    /// a box fill ended: the page's `ref` for it (none for an undo or redo, or a fill the page did
+    /// not number), the cells written, and the cells left alone (in plots the author may not build in)
+    FillDone {
+        #[serde(rename = "ref")]
+        r#ref: Option<u32>,
+        changed: u32,
+        left: u32,
+    },
+    /// the Box tool's box: its corners (min at most max), its cell count, and why the rules
+    /// refuse it: `why` is the sentence the page shows, `reason` the name (as `Refused`'s `why`);
+    /// both null when they allow it
+    Box {
+        min: [i32; 3],
+        max: [i32; 3],
+        cells: u32,
+        why: Option<String>,
+        reason: Option<String>,
+    },
+    /// the Box tool's box is gone: Esc, a tool change, a menu, the view off, or its fill answered.
+    /// Sent only after a `Box` the page was told of.
+    NoBox {},
+    /// the layer slice is at this top layer, or off
+    Slice { top: Option<i32> },
+    /// the view's mode, when it changes (the page mirrors V)
+    View { mode: ViewChoice },
+    /// play mode, when it changes (the page mirrors P)
+    Play { on: bool },
+    /// the author's rights: whether they may edit any box, and how many plots they may build in
+    Rights { editor: bool, plots: u32 },
     /// the undo and redo depths, and what the next undo and the next redo would do to a paid
     /// portal (see `undo::Depths`): `buys` is a new purchase, `takes_back` a Remove that refunds
     /// only in the portal's first minute. Sent when any of them changes, once after the editor
@@ -169,9 +241,6 @@ pub fn parse_command(text: &str) -> Result<Command, String> {
     match &command {
         Command::Create { component, .. } | Command::Set { component, .. } => {
             component.validate().map_err(|why| why.to_string())?;
-        }
-        Command::Rules { plots, .. } if plots.len() > MAX_RULE_PLOTS => {
-            return Err(format!("rules name more than {MAX_RULE_PLOTS} plots"));
         }
         _ => {}
     }
@@ -225,7 +294,7 @@ pub fn event_json(e: &Event) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vox_core::entity::{Dest, Portal};
+    use vox_core::entity::{Dest, EntityWhy, Portal};
 
     const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/site/src/game/editor.samples.json");
 
@@ -267,7 +336,17 @@ mod tests {
             Command::Undo {},
             Command::Redo {},
             Command::Build { node: 4 },
-            Command::Rules { account: 7, role: "builder".into(), plots: vec![[49, 49, 113, 113]] },
+            Command::Tool { tool: Tool::Box },
+            Command::FillMode { mode: FillChoice::Replace, from: Some("stone".into()) },
+            Command::FillMode { mode: FillChoice::Clear, from: None },
+            Command::Brush { size: Brush::M1 },
+            Command::Brush { size: Brush::Block },
+            Command::Slice { top: Some(4) },
+            Command::Slice { top: None },
+            Command::View { mode: ViewChoice::Plan },
+            Command::Play { on: true },
+            Command::Fill { r#ref: Some(5) },
+            Command::Fill { r#ref: None },
         ]
     }
 
@@ -292,6 +371,22 @@ mod tests {
             Event::NodePreview { node: 4, blocks: Some(482), too_big: false },
             Event::NodePreview { node: 4, blocks: None, too_big: true },
             Event::Link { up: false },
+            Event::FillDone { r#ref: Some(5), changed: 16, left: 0 },
+            Event::FillDone { r#ref: None, changed: 0, left: 4 },
+            Event::Box { min: [0, 0, 0], max: [3, 1, 3], cells: 32, why: None, reason: None },
+            Event::Box {
+                min: [0, 0, 0],
+                max: [63, 1, 3],
+                cells: 512,
+                why: Some(EntityWhy::TooBig.to_string()),
+                reason: Some("TooBig".into()),
+            },
+            Event::NoBox {},
+            Event::Slice { top: Some(4) },
+            Event::Slice { top: None },
+            Event::View { mode: ViewChoice::Plan },
+            Event::Play { on: true },
+            Event::Rights { editor: true, plots: 2 },
             Event::History { undo: 2, redo: 1, undo_buys: false, undo_takes_back: true, redo_buys: true, redo_takes_back: false },
         ]
     }
@@ -399,27 +494,9 @@ mod tests {
         assert!(Tool::Portal.consumes_click());
         // placing a prop takes its click too, so it does not break the block under the pointer
         assert!(Tool::Prop.consumes_click());
+        assert!(Tool::Box.consumes_click());
         assert!(!Tool::Blocks.consumes_click());
         assert!(!Tool::Node.consumes_click());
-    }
-
-    #[test]
-    fn rules_with_too_many_plots_are_refused() {
-        let plots = vec![[0, 0, 1, 1]; MAX_RULE_PLOTS + 1];
-        let text = serde_json::to_string(&Command::Rules { account: 7, role: "editor".into(), plots }).expect("serialises");
-        assert!(parse_command(&text).unwrap_err().contains("more than"));
-        let plots = vec![[0, 0, 1, 1]; MAX_RULE_PLOTS];
-        let text = serde_json::to_string(&Command::Rules { account: 7, role: "editor".into(), plots: plots.clone() }).expect("serialises");
-        assert_eq!(parse_command(&text), Ok(Command::Rules { account: 7, role: "editor".into(), plots }));
-    }
-
-    #[test]
-    fn rules_read_the_page_text_and_refuse_bad_fields() {
-        let text = r#"{"type":"rules","account":7,"role":"builder","plots":[[1,2,3,4]]}"#;
-        assert_eq!(parse_command(text), Ok(Command::Rules { account: 7, role: "builder".into(), plots: vec![[1, 2, 3, 4]] }));
-        assert!(parse_command(r#"{"type":"rules","account":-1,"role":"builder","plots":[]}"#).is_err());
-        assert!(parse_command(r#"{"type":"rules","account":7,"role":"builder","plots":[[1,2,3]]}"#).is_err());
-        assert!(parse_command(r#"{"type":"rules","account":7,"role":"builder","plots":[],"extra":1}"#).is_err());
     }
 
     #[test]

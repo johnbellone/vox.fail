@@ -10,8 +10,15 @@ fn fall_step(vy: f32, gravity: f32, dt: f32, size: f32) -> f32 {
     (vy - GRAVITY * gravity / size * dt).max(-vox_core::moves::TERMINAL_FALL / size)
 }
 
-/// The optional resources the walk reads: the wheels, the prop cells and the plant cells.
-type Overlay<'w> = (Option<Res<'w, crate::wheel::Wheels>>, Option<Res<'w, crate::props::PropOccupancy>>, Option<Res<'w, crate::plants::PlantCells>>);
+/// The optional resources the walk reads: the wheels, the prop cells, the plant cells, the
+/// editor's view and its outbox (in edit mode; the outbox takes a brush's refusal).
+type Overlay<'w> = (
+    Option<Res<'w, crate::wheel::Wheels>>,
+    Option<Res<'w, crate::props::PropOccupancy>>,
+    Option<Res<'w, crate::plants::PlantCells>>,
+    Option<Res<'w, crate::editor::view::EditorView>>,
+    Option<ResMut<'w, crate::editor::EditorOutbox>>,
+);
 
 /// The most a player is pushed by the others, in blocks a second (1 m/s), and the overlap it
 /// takes before the push starts (a dead zone of 0.1 m, so players can stand close).
@@ -80,7 +87,7 @@ pub fn controls(
     overlay: Overlay<'_>,
     mut editor: Option<ResMut<crate::editor::EditorState>>,
 ) {
-    let (wheels, props, plant_cells) = overlay;
+    let (wheels, props, plant_cells, editor_view, mut outbox) = overlay;
     // a wheel open has the mouse and the right stick, and you stand still while you choose
     let wheel_open = wheels.as_ref().is_some_and(|q| q.is_open());
     // in the emote wheel the left stick looks round, to aim at what to lock on to (the right
@@ -124,10 +131,16 @@ pub fn controls(
     // edit mode is the editor's state being there (EditorPlugin is added only then): the player
     // always flies, at the edit flight's speed (editor::camera)
     let edit = editor.is_some();
+    // the editor's view (editor::view) is on once the world is ready: the camera is its, and the
+    // body stands still (no walking, flying, turning or mouse look). Clicks still build and pick.
+    let view_on = editor_view.as_ref().is_some_and(|v| v.active);
+    // a right or middle press that moved is an orbit or a pan, not a click (see EditorView)
+    let view_dragged = editor_view.as_ref().is_some_and(|v| v.dragged_this_press);
     let fly_speed = if edit { crate::editor::camera::EDIT_FLY } else { FLY };
     // with an editor tool that takes the click (Select picks, Portal places a doorway: see
     // Tool::consumes_click) a click neither breaks a block nor walks to the point
-    let click_taken = editor.as_ref().and_then(|e| e.tool).is_some_and(|t| t.consumes_click());
+    // in play mode (the editor's view let go) the clicks are the player's own again
+    let click_taken = view_on && editor.as_ref().and_then(|e| e.tool).is_some_and(|t| t.consumes_click());
     // no props in the world (or none loaded): the blocks alone stop the body
     let no_props = Occupancy::default();
     let occupancy = props.as_ref().map_or(&no_props, |p| &p.0);
@@ -135,7 +148,7 @@ pub fn controls(
     let no_trunks = Occupancy::default();
     let trunks = plant_cells.as_ref().map_or(&no_trunks, |p| &p.trunks);
     let slow_at = |c: Cell| plant_cells.as_ref().map_or(1.0, |p| p.slow_at(c));
-    if actions.just_pressed(A::View) {
+    if actions.just_pressed(A::View) && !view_on {
         w.cam_mode = w.cam_mode.next();
         let s = w.cam_mode.label();
         w.notice(s);
@@ -156,7 +169,7 @@ pub fn controls(
     let mut swallowed = false;
     let mut cursor_at = None;
     if let Ok((win, mut c)) = windows.single_mut() {
-        if diablo {
+        if diablo || view_on {
             if w.captured {
                 c.grab_mode = CursorGrabMode::None;
                 c.visible = true;
@@ -191,7 +204,7 @@ pub fn controls(
         let m = actions.movement;
         let y = if diablo { 0.0 } else if settings.invert_y { -m.y } else { m.y };
         Vec2::new(m.x, y)
-    } else if wheel_open {
+    } else if wheel_open || view_on {
         Vec2::ZERO
     } else {
         actions.look_stick
@@ -248,7 +261,9 @@ pub fn controls(
     }
     let mut cycle = if wheel_open { 0 } else { actions.just_pressed(A::HotbarNext) as i32 - actions.just_pressed(A::HotbarPrev) as i32 };
     if actions.scroll.abs() > 0.0 && !wheel_open {
-        if diablo && !shift {
+        if view_on && !shift {
+            // the editor's view zooms on the wheel (editor::view); Shift+wheel still cycles
+        } else if diablo && !shift {
             // the wheel zooms the camera in and out
             w.zoom = (w.zoom * (1.0 - actions.scroll.signum() * 0.12)).clamp(4.0, 45.0);
         } else {
@@ -281,10 +296,13 @@ pub fn controls(
         // a wheel's choosing is not building; a button held as it closes doesn't count
         repeat.held = None;
         repeat.armed = false;
-    } else if diablo && !pad_active {
-        // from above, the pointer builds: right click places, shift and right click removes
-        place = clicked.1 && !shift;
-        remove = clicked.1 && shift;
+    } else if (diablo || view_on) && !pad_active {
+        // from above, the pointer builds: right click places, shift and right click removes. In
+        // the editor's view a right press may start an orbit, so its click counts on the release,
+        // and not when the press moved
+        let click = if view_on { mouse.just_released(MouseButton::Right) && !view_dragged } else { clicked.1 };
+        place = click && !shift;
+        remove = click && shift;
     } else if !swallowed {
         let mut held = (actions.pressed(A::Break), actions.pressed(A::Place));
         let mut just = (actions.just_pressed(A::Break), actions.just_pressed(A::Place));
@@ -296,7 +314,9 @@ pub fn controls(
         }
         (remove, place) = repeat.step(held, just, now, turned);
     }
-    let pick = actions.just_pressed(A::Pick) && !wheel_open;
+    // in the editor's view a middle press that became a pan is not a pick: the pick counts on the release
+    let pick = if view_on { actions.just_released(A::Pick) && !view_dragged } else { actions.just_pressed(A::Pick) };
+    let pick = pick && !wheel_open;
     // ---- where to walk
     let stick = stick.clamp_length_max(1.0);
     // "forward" is up the screen: the camera's direction on the ground; through a cut to a
@@ -320,6 +340,7 @@ pub fn controls(
         && mouse.pressed(MouseButton::Left)
         && !shift
         && !click_taken
+        && !view_on
         && let Some((o, d)) = w.pick
         && let Some(h) = ray::raycast_with(|c| w.solid_at(c), o.to_array(), d.to_array(), 160.0)
     {
@@ -355,8 +376,9 @@ pub fn controls(
     let speed = if w.fly { fly_speed } else { (if run { RUN } else { WALK }) * rules.speed } / size;
     // in steps of at most 50 ms, so a slow frame (or a slow machine) still moves in real time
     let frame = real.delta_secs().min(0.25);
-    let steps = (frame / 0.05).ceil().max(1.0) as usize;
-    let dt = frame / steps as f32;
+    // (none while the editor's view is on: the body stands still)
+    let steps = if view_on { 0 } else { (frame / 0.05).ceil().max(1.0) as usize };
+    let dt = frame / steps.max(1) as f32;
     let mut jump = jump;
     let before = w.body.pos;
     // a walk is slowed where the body stands in a crown or cover (not while flying, which passes
@@ -412,15 +434,17 @@ pub fn controls(
         }
     }
     // at a tile's edge that leads on: over it
-    w.edge_check();
-    if w.body.pos[1] < w.view.confirmed.bounds.lo[1] as f32 - vox_core::in_blocks(10.0) {
+    if !view_on {
+        w.edge_check();
+    }
+    if !view_on && w.body.pos[1] < w.view.confirmed.bounds.lo[1] as f32 - vox_core::in_blocks(10.0) {
         w.body.pos = w.spawn;
         w.vy = 0.0;
         w.notice("Back to the start");
     }
     // ---- face where you walk; walk while moving
-    let moving = dir.length() > 0.1;
-    if w.cam_mode == CamMode::First {
+    let moving = dir.length() > 0.1 && !view_on;
+    if w.cam_mode == CamMode::First && !view_on {
         // in first person you face where you look
         w.yaw = screen_yaw + std::f32::consts::PI;
     } else if moving {
@@ -444,18 +468,22 @@ pub fn controls(
     // controller from above, the spot in front of your feet
     let head = Vec3::from(w.body.pos) + Vec3::Y * EYES;
     let in_reach = |h: &Hit| {
-        let d2: f32 = (0..3).map(|i| (h.cell[i] as f32 + 0.5 - head[i]).powi(2)).sum();
-        d2 <= REACH * REACH
+        // the editor's view reaches as far as the pointer's ray does, not only as far as the body
+        view_on
+            || {
+                let d2: f32 = (0..3).map(|i| (h.cell[i] as f32 + 0.5 - head[i]).powi(2)).sum();
+                d2 <= REACH * REACH
+            }
     };
-    w.target = if diablo {
+    w.target = if diablo || view_on {
         let from_pad = pad_active || cursor_at.is_none();
         if from_pad {
             let ahead = Vec3::new(w.yaw.sin(), 0.0, w.yaw.cos());
             let o = head;
             let d = (ahead * 2.2 - Vec3::Y * 1.6).normalize();
-            ray::raycast_with(|c| w.solid_at(c), o.to_array(), d.to_array(), vox_core::in_blocks(4.0))
+            ray::raycast_with(|c| w.pick_solid_at(c), o.to_array(), d.to_array(), vox_core::in_blocks(4.0))
         } else if let Some((o, d)) = w.pick {
-            ray::raycast_with(|c| w.solid_at(c), o.to_array(), d.to_array(), crate::editor::pick::PICK_REACH).filter(in_reach)
+            ray::raycast_with(|c| w.pick_solid_at(c), o.to_array(), d.to_array(), crate::editor::pick::PICK_REACH).filter(in_reach)
         } else {
             None
         }
@@ -464,11 +492,14 @@ pub fn controls(
         let cam = w.cam_at / size;
         // start the ray level with the head, so blocks between the camera and you don't count
         let start = cam + f * (head - cam).dot(f).max(0.0);
-        ray::raycast_with(|c| w.solid_at(c), start.to_array(), f.to_array(), REACH + vox_core::in_blocks(2.0)).filter(in_reach)
+        ray::raycast_with(|c| w.pick_solid_at(c), start.to_array(), f.to_array(), REACH + vox_core::in_blocks(2.0)).filter(in_reach)
     };
     if let Some(h) = w.target {
         if remove {
-            w.edit(h.cell, 0);
+            // edit mode's brush breaks by a fill; otherwise the block is edited as it always was
+            if !crate::editor::fill::brush_click(&w, editor.as_deref_mut(), outbox.as_deref_mut(), h.cell, h.normal, false, 0) {
+                w.edit(h.cell, 0);
+            }
         } else if place && !edit && w.hand_prop.is_some() {
             // a prop in your hand: put it down on the face you point at, facing you
             let c = [h.cell[0] + h.normal[0], h.cell[1] + h.normal[1], h.cell[2] + h.normal[2]];
@@ -482,7 +513,9 @@ pub fn controls(
                 |n| w.block_id(n),
                 w.selected(),
             );
-            w.edit(c, b);
+            if !crate::editor::fill::brush_click(&w, editor.as_deref_mut(), outbox.as_deref_mut(), h.cell, h.normal, true, b) {
+                w.edit(c, b);
+            }
         } else if pick {
             let b = w.view.get(h.cell);
             w.pick_block(b);
