@@ -8,6 +8,10 @@
 //! drag is dropped, and nothing is sent. If the cursor ray is lost, a drag ends when the Break
 //! button is up, and sends nothing.
 //!
+//! While a drag is held, its target is judged as a placed entity is (see [`refusal`]): an outline
+//! the rules refuse is drawn red before release, as the ghost is red. Release still sends the change;
+//! the server makes the real call.
+//!
 //! Gizmo edits are sent with no `ref`. They only move, turn or resize an entity that already
 //! exists, which never charges (only making a new portal does), so a drag refused as Unavailable
 //! can simply be made again under a new edit id.
@@ -34,9 +38,11 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use vox_core::entity::{Axis, Component, EntityId, PROP_UNITS_PER_BLOCK, PROP_YAWS, Portal, Prop};
+use vox_core::entity::{Axis, Component, EntityId, EntityWhy, PROP_UNITS_PER_BLOCK, PROP_YAWS, Portal, Prop};
+use vox_core::world::{Cell, ChunkKey};
 
 use super::bridge::{Command, Tool};
+use super::ghost::{Known, check_change};
 use super::pick::{self, PICK_REACH};
 use super::{EditorOutbox, EditorState, send_edit};
 use crate::WorldCamera;
@@ -285,13 +291,52 @@ pub fn drag_to(handle: Handle, start: &Component, angle0: f32, origin: [f32; 3],
     }
 }
 
+/// The outline of a handle: white at rest, yellow while it is dragged, and red while the drag's
+/// target is refused (the ghost is red for a refusal too, so the two read the same).
+fn outline_for(dragging: bool, refused: bool) -> Color {
+    if refused {
+        Color::srgba(0.95, 0.25, 0.2, 0.95)
+    } else if dragging {
+        Color::srgba(1.0, 0.9, 0.2, 0.95)
+    } else {
+        Color::srgba(1.0, 1.0, 1.0, 0.8)
+    }
+}
+
+/// Why the rules refuse a drag's target: `now`, in place of the `start` it began from, judged on
+/// what the client knows (see [`Known`]). None when they allow it. A prop is judged for reach, the
+/// world's bounds at its pivot and its plot. Its footprint and support are not: they need the
+/// prop's blob and the blocks round it, which a drag does not read, so the server checks those on
+/// release.
+pub fn refusal(known: &Known, start: &Component, now: &Component) -> Option<EntityWhy> {
+    check_change(known, Some(start), now, &|_: &Prop| true, &|_: &Prop| Vec::<Cell>::new(), &|_: &Prop| true).err()
+}
+
+/// [`refusal`] for the world as the client has it now: the player's rights (`judge_as`), and reach
+/// as the ghost has it (the chunks loaded here).
+fn judge_drag(w: &WorldClient, entities: &WorldEntities, start: &Component, now: &Component) -> Option<EntityWhy> {
+    let (role, account, plots) = w.judge_as();
+    let solid = pick::solid(w);
+    let loaded = |c: Cell| w.view.confirmed.chunk(ChunkKey::of(c)).is_some();
+    let known = Known {
+        at: Some(w.body.pos),
+        bounds: w.view.confirmed.bounds,
+        entities: &entities.map,
+        solid: &solid,
+        loaded: &loaded,
+        role,
+        account,
+        plots: &plots,
+    };
+    refusal(&known, start, now)
+}
+
 /// Draws the handles of `c` (blocks scaled to world units by `size`), and the outline of a
-/// doorway. A dragged doorway is drawn yellow, a resting one white.
-fn draw_handles(draw: &mut Gizmos, c: &Component, size: f32, dragging: bool) {
+/// doorway in `outline` (see [`outline_for`]).
+fn draw_handles(draw: &mut Gizmos, c: &Component, size: f32, outline: Color) {
     let Some(l) = layout(c) else { return };
     let world = |p: [f32; 3]| Vec3::from_array(p) * size;
     let flat = Quat::from_rotation_x(FRAC_PI_2);
-    let outline = if dragging { Color::srgba(1.0, 0.9, 0.2, 0.95) } else { Color::srgba(1.0, 1.0, 1.0, 0.8) };
     if let Component::Portal(p) = c {
         let f = pick::frame_box(p.at, p.axis, p.size);
         let centre = [0, 1, 2].map(|i| (f.min[i] + f.max[i]) * 0.5);
@@ -371,7 +416,9 @@ pub fn gizmo(
 
     let dragging = drag.0.is_some();
     let shown = drag.0.as_ref().map_or(current, |d| d.now.clone());
-    draw_handles(&mut draw, &shown, w.block_size(), dragging);
+    // a drag whose target the rules refuse is drawn red before release, as the ghost is red
+    let refused = drag.0.as_ref().is_some_and(|d| judge_drag(&w, &entities, &d.start, &d.now).is_some());
+    draw_handles(&mut draw, &shown, w.block_size(), outline_for(dragging, refused));
 }
 
 #[cfg(test)]
@@ -545,5 +592,39 @@ mod tests {
         let p = prop([0, 0, 0], 0);
         assert!(drag_to(Handle::Resize, &p, 0.0, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).is_none());
         assert!(grab(&Component::Spawn(vox_core::entity::Spawn { at: [0.0; 3], yaw: 0.0 }), [0.0; 3], [0.0, 1.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn editor_ghost_gizmo_drag_the_rules_refuse_is_marked_before_release() {
+        use std::collections::BTreeMap;
+        use vox_core::edit::Role;
+        use vox_core::world::Bounds;
+        let empty = BTreeMap::new();
+        let no_blocks = |_: Cell| false;
+        // the loaded chunks end at x 50: a doorway past them is out of the streamed view
+        let loaded = |c: Cell| c[0] < 50;
+        let known = Known {
+            at: Some([10.5, 0.0, 0.5]),
+            bounds: Bounds::default(),
+            entities: &empty,
+            solid: &no_blocks,
+            loaded: &loaded,
+            role: Role::Editor,
+            account: Some(0),
+            plots: &[],
+        };
+        let start = portal([10.5, 0.0, 0.5], Axis::Z, [4.0, 6.0]);
+        // a target in the loaded chunks is allowed: no refusal, a white outline
+        let near = portal([20.5, 0.0, 0.5], Axis::Z, [4.0, 6.0]);
+        assert_eq!(refusal(&known, &start, &near), None);
+        // a target past them is TooFar, so the drag is drawn red while it is held
+        let past = portal([60.5, 0.0, 0.5], Axis::Z, [4.0, 6.0]);
+        let why = refusal(&known, &start, &past);
+        assert_eq!(why, Some(EntityWhy::TooFar));
+        let red = outline_for(true, why.is_some()).to_srgba();
+        assert!(red.red > 0.5 && red.green < 0.5, "a refused drag is red");
+        // and a drag the rules allow is yellow, not red
+        let yellow = outline_for(true, false).to_srgba();
+        assert!(yellow.red > 0.5 && yellow.green > 0.5 && yellow.blue < 0.5, "an allowed drag is yellow");
     }
 }

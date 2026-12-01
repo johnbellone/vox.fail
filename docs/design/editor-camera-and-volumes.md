@@ -280,6 +280,11 @@ editors (a server-side teleport for `Role::Editor`) is an open question below.
   alone, as Build does.
 - The per-player cell bucket plus "one job at a time" bound the work one player can queue; the
   round-robin queue bounds how long it can delay others.
+- Entity edits share the fills' reach: an editor (or anyone on an `--editors-all` world) may
+  place, move or remove entities anywhere their clamped view reaches, which can be anywhere in
+  the world. Rights do not change: a builder still edits only their own plots' portals and props.
+  A painted biome's middle is measured at the body's height, so it can be refused when the camera
+  is far above or below the body.
 - Streaming by the focus lets an editing client see any part of the world within its bounds.
   Worlds are public spaces; nothing secret lives in blocks.
 

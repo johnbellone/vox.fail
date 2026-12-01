@@ -460,7 +460,25 @@ pub struct WorldClient {
     /// how far nearby voice carries in this world, blocks (the server's `--voice-radius`, sent
     /// with the world's settings)
     pub voice_radius: f32,
+    /// the player's rights here, as the server last said (`ToClient::Rights`, protocol 14). None until
+    /// it says, and again after a new connection or world: the editor's previews judge with it (see
+    /// [`WorldClient::judge_as`]).
+    pub rights: Option<Rights>,
 }
+
+/// The editing rights the server gave this player (`ToClient::Rights`): whether they may edit any
+/// box (`editor`), and their plots. The server never sends account numbers, so `mine` says the
+/// player builds in a plot (see [`ME`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rights {
+    pub editor: bool,
+    pub plots: Vec<vox_core::wire::PlotRect>,
+}
+
+/// The account the client judges its own edits as. The server never sends account numbers, so
+/// this stands in for the player's: a plot the server says is theirs (`mine`) is judged as built in
+/// by `ME`. The server stamps the real owner and makes the real call.
+pub const ME: u64 = 1;
 
 /// Coming out of a portal: where you stand (blocks) and which way you and the camera face.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -572,6 +590,7 @@ impl Default for WorldClient {
             watch: false,
             voice_in: Vec::new(),
             voice_radius: crate::voice::plugin::NEARBY_RADIUS,
+            rights: None,
         }
     }
 }
@@ -861,6 +880,29 @@ impl WorldClient {
     /// it grants.
     pub fn forget_view(&mut self) {
         self.last_view = None;
+    }
+
+    /// The role, account and plots the editor's previews judge an edit with. With no rights from
+    /// the server yet this is the Editor with no plots, as before the server spoke, so nothing is
+    /// refused on a guess. With rights: a Builder unless the player may edit any box, and each plot
+    /// lists [`ME`] as its builder when the server says it is theirs.
+    pub fn judge_as(&self) -> (vox_core::edit::Role, Option<u64>, Vec<vox_core::edit::PlotArea>) {
+        let Some(r) = &self.rights else {
+            return (vox_core::edit::Role::Editor, Some(ME), Vec::new());
+        };
+        let role = if r.editor { vox_core::edit::Role::Editor } else { vox_core::edit::Role::Builder };
+        let plots = r
+            .plots
+            .iter()
+            .map(|p| vox_core::edit::PlotArea {
+                x0: p.x0,
+                z0: p.z0,
+                x1: p.x1,
+                z1: p.z1,
+                builders: if p.mine { vec![ME] } else { Vec::new() },
+            })
+            .collect();
+        (role, Some(ME), plots)
     }
 
     /// The world's welcome said what radius and rings it grants (`view_radius` and `view_rings`
@@ -1258,6 +1300,8 @@ impl WorldClient {
         self.hand_prop = None;
         // what this world's doorways show, the world says again
         self.door_states.clear();
+        // the last world's rights are not this one's; the server says them again after Welcome
+        self.rights = None;
         self.you = Some(you);
         self.world = world;
         // the last world's air stays behind: this one sends its own, or has none (orbit)
@@ -1592,6 +1636,33 @@ mod tests {
         let mut w = WorldClient::default();
         w.watch = true;
         assert_eq!(w.view_now().radius, WATCH_RADIUS);
+    }
+
+    #[test]
+    fn judge_as_is_the_editor_with_no_plots_until_the_server_speaks() {
+        use vox_core::edit::{PlotArea, Role};
+        let mut w = WorldClient::default();
+        assert_eq!(w.judge_as(), (Role::Editor, Some(ME), Vec::<PlotArea>::new()));
+        // a builder's rights: one plot of theirs, one that is not, and no edit of any box
+        w.rights = Some(Rights {
+            editor: false,
+            plots: vec![
+                vox_core::wire::PlotRect { x0: 0, z0: 0, x1: 10, z1: 10, mine: true },
+                vox_core::wire::PlotRect { x0: 10, z0: 0, x1: 20, z1: 10, mine: false },
+            ],
+        });
+        let (role, account, plots) = w.judge_as();
+        assert_eq!(role, Role::Builder);
+        assert_eq!(account, Some(ME));
+        assert_eq!(
+            plots,
+            vec![
+                PlotArea { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![ME] },
+                PlotArea { x0: 10, z0: 0, x1: 20, z1: 10, builders: vec![] },
+            ]
+        );
+        w.rights = Some(Rights { editor: true, plots: vec![] });
+        assert_eq!(w.judge_as().0, Role::Editor);
     }
 
     #[test]

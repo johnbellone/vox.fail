@@ -2688,14 +2688,16 @@ impl WorldState {
         }
     }
 
-    /// The rules for an edit, in order: staleness, then `vox_core::edit`'s checks (rights,
-    /// destinations, place, caps), then the world's own: the old place is in reach too (so a
-    /// far entity cannot be dragged), and at most one Objective and one Settings.
     /// The streamed view of `conn`, if it has sent one (`ToServer::View`). Entity edits are
     /// judged by it: a body that stands still (the editor's camera) reaches what it streams.
     fn view_of(&self, conn: u64) -> Option<&Interest> {
         self.players.get(&conn).and_then(|p| p.interest.as_ref())
     }
+
+    /// The rules for an edit, in order: staleness, then `vox_core::edit`'s checks (rights,
+    /// destinations, place, caps), then the world's own: the old place is in reach too (so a
+    /// far entity cannot be dragged), and at most one Objective and one Settings. Reach is the
+    /// player's streamed view when they have one, else 8 m from their eyes.
 
     fn judge(&self, edit: &Edit, role: Role, account: Option<u64>, at: Option<[f32; 3]>, view: Option<&Interest>) -> Result<(), EntityWhy> {
         let plots: Vec<PlotArea> = self.plots.iter().map(Plot::area).collect();
@@ -3570,6 +3572,17 @@ mod build_queue_tests {
         // a player who has sent no view keeps the 8 m reach: 20 m away is too far for them
         s.message(2, ToServer::Put { id: 73, entity: None, expect: None, component: goal_at(80.5) });
         assert!(drain(&mut rx_far).iter().any(|m| matches!(m, ToClient::EntityRefused { id: 73, why: EntityWhy::TooFar })));
+    }
+
+    #[test]
+    fn a_builders_wide_view_does_not_widen_their_rights() {
+        // no directory and not --editors-all: everyone is a builder
+        let mut s = open("entity-view-builder");
+        let mut rx = join(&mut s, 1, 7);
+        s.message(1, ToServer::View(wire::View { centre: ChunkKey([0, 0, 0]), radius: 2, rings: 0, budget_kbps: 0 }));
+        // in view, 20 m away, but an objective is an editor's to place: the view gives no rights
+        s.message(1, ToServer::Put { id: 74, entity: None, expect: None, component: goal_at(80.5) });
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::EntityRefused { id: 74, why: EntityWhy::NotYours })));
     }
 
     #[test]
