@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The launcher's window: its own commands and the core window and event calls. No plugin permissions: the updater is called from Rust only.",
+  "description": "The launcher's window: its own commands and the core window and event calls. No plugin permissions: the updater and the downloads are called from Rust only.",
   "windows": ["main"],
   "permissions": [
     "core:app:default",
@@ -9,6 +9,10 @@
     "core:window:default",
     "allow-launcher-info",
     "allow-check-update",
-    "allow-install-update"
+    "allow-install-update",
+    "allow-versions-state",
+    "allow-install-channel",
+    "allow-start-game",
+    "allow-game-log-tail"
   ]
 }

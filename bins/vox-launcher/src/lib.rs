@@ -1,14 +1,21 @@
-//! The launcher's Tauri shell: one window that shows the launcher's version and checks for
-//! and installs the launcher's own updates. The page is apps/launcher. The page can call only
-//! the three commands here (see capabilities/default.json); the updater plugin is called from
-//! Rust only, so the page never reaches the network itself.
+//! The launcher's Tauri shell: one window that shows the launcher's version, checks for and
+//! installs the launcher's own updates, and installs, checks and starts a game version. The
+//! page is apps/launcher. The page can call only the commands here (see
+//! capabilities/default.json); the updater plugin and every download are Rust only, so the page
+//! never reaches the network itself. The downloads are in `dl`, the game process in `game`.
+
+pub mod dl;
+pub mod game;
 
 use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
+use vox_dist::{Platform, install};
 
 /// The configuration file, for the tests that check its shape. At run time the key comes from
 /// the configuration the app was built with (`app.config()`), which a release build may have
@@ -58,7 +65,10 @@ fn updates_enabled(app: &AppHandle) -> bool {
 /// error shown to the page never carries a query string (which may hold a token).
 fn scrub(msg: &str) -> String {
     // control characters become spaces, so a new line still separates words
-    let clean: String = msg.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let clean: String = msg
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     clean
         .split(' ')
         // a URL, or anything with a query (`/dl/x?token=...`), loses everything from `?` or `#`
@@ -127,7 +137,10 @@ async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
         .map_err(|e| fail(&app, "update check", e))?;
     match found {
         Some(update) => {
-            log_line(&app, &format!("launcher update {} is available", update.version));
+            log_line(
+                &app,
+                &format!("launcher update {} is available", update.version),
+            );
             Ok(Some(UpdateInfo {
                 version: update.version,
                 notes: update.body,
@@ -164,13 +177,190 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
     app.restart();
 }
 
+/// What the commands share: one install at a time, and the game that may be running.
+#[derive(Default)]
+struct Launcher {
+    install: Mutex<()>,
+    game: game::Game,
+}
+
+fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_data_dir().map_err(|e| e.to_string())
+}
+
+fn this_platform() -> Result<Platform, String> {
+    Platform::current().ok_or_else(|| "there is no game build for this system".to_string())
+}
+
+/// What a channel offers, what is installed, and whether it matches the worlds. Fetches the
+/// index and `/api/version`; a failure goes in the answer's `error`, so the page can still list
+/// what is installed.
+#[tauri::command]
+async fn versions_state(app: AppHandle, channel: String) -> Result<dl::VersionsState, String> {
+    dl::valid_channel(&channel)?;
+    let platform = this_platform()?;
+    let dirs = dl::Dirs::new(data_dir(&app)?);
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = dl::config();
+        dl::state(
+            config.as_ref().map_err(Clone::clone),
+            &dirs,
+            &channel,
+            platform,
+        )
+    })
+    .await
+    .map_err(|e| fail(&app, "version check", e))
+}
+
+/// Installs the version a channel points at, for this platform. One install runs at a time, and
+/// none while the game runs (an install replaces files it is using).
+#[tauri::command]
+async fn install_channel(app: AppHandle, channel: String) -> Result<(), String> {
+    dl::valid_channel(&channel)?;
+    let platform = this_platform()?;
+    let dirs = dl::Dirs::new(data_dir(&app)?);
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let launcher = handle.state::<Launcher>();
+        let _one_at_a_time = match launcher.install.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err("an install is already running".into()),
+        };
+        if launcher.game.is_running() {
+            return Err("close the game before installing".to_string());
+        }
+        let config = dl::config()?;
+        let index = config.fetch_index()?;
+        let id = dl::channel_version(&index, &channel, platform)?.id.clone();
+        log_line(
+            &handle,
+            &format!("installing {id} for {}", platform.as_str()),
+        );
+        let note = dl::install_version(&config, &dirs, &index, &id, platform, &|progress| {
+            let _ = handle.emit("install-progress", progress);
+        })?;
+        match note {
+            Some(note) => log_line(&handle, &format!("installed {id}; tidying failed: {note}")),
+            None => log_line(&handle, &format!("installed {id}")),
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| fail(&app, "install", e))?
+    .map_err(|e| fail(&app, "install", e))
+}
+
+/// Starts the installed version of a channel, unless its protocol is known not to match the
+/// worlds'. The index is read and checked again first, so what runs is what the signed index
+/// pins.
+#[tauri::command]
+async fn start_game(app: AppHandle, channel: String) -> Result<(), String> {
+    dl::valid_channel(&channel)?;
+    let platform = this_platform()?;
+    let dirs = dl::Dirs::new(data_dir(&app)?);
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let launcher = handle.state::<Launcher>();
+        let events = handle.clone();
+        let sink: Arc<dyn Fn(game::Event) + Send + Sync> = Arc::new(move |event| match event {
+            game::Event::Line(line) => {
+                let _ = events.emit("game-line", line);
+            }
+            game::Event::Exit(exit) => {
+                match exit.code {
+                    Some(code) => log_line(&events, &format!("the game exited with code {code}")),
+                    None => log_line(&events, "the game was ended by a signal"),
+                }
+                let _ = events.emit("game-exit", exit);
+            }
+        });
+        start_channel(
+            &launcher,
+            &dirs,
+            platform,
+            &channel,
+            sink,
+            &|msg| log_line(&handle, msg),
+        )
+    })
+    .await
+    .map_err(|e| fail(&app, "start", e))?
+    .map_err(|e| fail(&app, "start", e))
+}
+
+/// The part of `start_game` that can be tested without the app: the install lock, the checks,
+/// the start. The install lock is held until the start is recorded, so an install cannot replace
+/// the version in between. `log` gets the lines for the launcher's log.
+fn start_channel(
+    launcher: &Launcher,
+    dirs: &dl::Dirs,
+    platform: Platform,
+    channel: &str,
+    sink: Arc<dyn Fn(game::Event) + Send + Sync>,
+    log: &dyn Fn(&str),
+) -> Result<(), String> {
+    let _one_at_a_time = match launcher.install.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return Err("an install is running".into()),
+    };
+    if launcher.game.is_running() {
+        return Err("the game is already running".to_string());
+    }
+    let config = dl::config()?;
+    let index = config.fetch_index()?;
+    let version = dl::channel_version(&index, channel, platform)?;
+    // An unknown protocol (offline, or the directory is down) does not stop play.
+    if let Ok(worlds) = config.fetch_protocol()
+        && worlds != version.protocol
+    {
+        return Err(format!(
+            "{} speaks protocol {}, the worlds speak {worlds}; install the update first",
+            version.id, version.protocol
+        ));
+    }
+    let manifest = dl::load_installed(dirs, &index, &version.id, platform)?;
+    let program = install::entry_path(&dirs.versions(), &manifest)
+        .map_err(|e| format!("the entry is refused: {e}"))?;
+    let cwd = dirs.versions().join(&version.id);
+    // No launch code until sign-in is built (phase 3 of docs/design/launcher.md).
+    let token: Option<String> = None;
+    let command = game::command(&program, &cwd, &game::player_dir()?, token.as_deref());
+    // Recorded before the start, so the next install keeps this version for rollback. A failure
+    // here does not stop the game: the record only decides what an install keeps.
+    if let Err(e) = dl::record_started(dirs, &version.id) {
+        log(&format!("could not record the started version: {e}"));
+    }
+    launcher.game.start(command, sink)?;
+    log(&format!("started {}", version.id));
+    Ok(())
+}
+
+/// The last lines of the game's own log, `vox.log` in the player's folder.
+#[tauri::command]
+fn game_log_tail() -> Result<String, String> {
+    game::log_tail(&game::player_dir()?, game::LOG_LINES).map(|text| scrub_text(&text))
+}
+
+/// [`scrub`] for several lines: each line on its own, so line breaks stay.
+fn scrub_text(text: &str) -> String {
+    text.lines().map(scrub).collect::<Vec<_>>().join("\n")
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(Launcher::default())
         .invoke_handler(tauri::generate_handler![
             launcher_info,
             check_update,
-            install_update
+            install_update,
+            versions_state,
+            install_channel,
+            start_game,
+            game_log_tail
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Vox launcher");
@@ -240,6 +430,10 @@ mod tests {
             "allow-launcher-info",
             "allow-check-update",
             "allow-install-update",
+            "allow-versions-state",
+            "allow-install-channel",
+            "allow-start-game",
+            "allow-game-log-tail",
         ];
         want.sort_unstable();
         assert_eq!(got, want);
@@ -252,6 +446,30 @@ mod tests {
         assert!(!pubkey_usable(Some("  ")));
         assert!(!pubkey_usable(Some(PLACEHOLDER_PUBKEY)));
         assert!(pubkey_usable(Some("dW50cnVzdGVkIGNvbW1lbnQ6")));
+    }
+
+    #[test]
+    fn a_start_is_refused_while_an_install_holds_the_lock() {
+        let launcher = Launcher::default();
+        let _install = launcher.install.lock().unwrap_or_else(|e| e.into_inner());
+        let sink: Arc<dyn Fn(game::Event) + Send + Sync> = Arc::new(|_| {});
+        // The lock is checked first, so no network or file is touched on this path.
+        let err = start_channel(
+            &launcher,
+            &dl::Dirs::new(PathBuf::new()),
+            Platform::WindowsX64,
+            "stable",
+            sink,
+            &|_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, "an install is running");
+        assert!(!launcher.game.is_running());
+    }
+
+    #[test]
+    fn scrub_text_keeps_the_line_breaks() {
+        assert_eq!(scrub_text("a\nb?x=1\nc"), "a\nb\nc");
     }
 
     #[test]

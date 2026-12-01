@@ -143,6 +143,30 @@ R2 layout (bucket `vox-dl`, bound to the edge Worker as `DL`): the same keys wit
 prefix. The launcher's own updates are under `launcher/` (`launcher/latest.json`,
 `launcher/<version>/<file>`).
 
+### Install and start (as built)
+
+- **Trust:** the release public key is built in (`VOX_RELEASE_PUBKEY` at build time); downloads
+  come from `https://vox.fail/dl/`. A debug build alone reads both again from the environment
+  (`VOX_RELEASE_PUBKEY`, `VOX_DL_BASE`), and then accepts `http://127.0.0.1` and
+  `http://localhost` too. Without a key every install and refresh says "this build has no release
+  key".
+- **Reads are capped:** the index at 1 MiB, its signature at 200 bytes, a manifest at 4 MiB. The
+  blocking HTTP client has no per-read timeout, so a document gets 30 s in all and a file gets
+  30 s plus one second for each 256 KiB.
+- **Folders:** `manifests/<id>.json` keeps each installed version's verified manifest (a start
+  reads its entry from it, and checks it against the index again) and `manifests/last.txt` the id
+  last started. After an install the launcher keeps that id and the new one, removes other
+  versions and their manifests, and removes store objects no kept manifest lists.
+- **One at a time:** a second install is refused while one runs, and an install is refused while
+  the game runs (it replaces files in use). A second game is refused while one runs.
+- **Start:** reads the signed index (so it needs the network), refuses a version whose protocol
+  differs from the worlds' (an unknown protocol does not block), and runs
+  `versions/<id>/<entry>` there with `VOX_HOME` set to the player's folder and
+  `VOX_TOKEN_NOSAVE=1`. `VOX_TOKEN` is set only once sign-in exists (phase 3).
+- **Output:** the last 500 lines of stdout and stderr, each scrubbed, are kept and sent to the page
+  as `game-line`; the exit is `game-exit` (no code when a signal ended the game). "Show vox.log"
+  reads the last 200 lines of `vox.log` in the player's folder.
+
 ### Matching the servers
 
 Servers and client ship from the same tag (wire `PROTOCOL`, 14 today).

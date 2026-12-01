@@ -1,5 +1,5 @@
-// The launcher's one window: the version and platform, and the launcher's own update. The Play
-// panel is a placeholder until the game install is built.
+// The launcher's one window: the version and platform, the launcher's own update, and the Play
+// panel (Play.tsx) that installs and starts the game.
 
 import { Alert, Button, Container, Group, Paper, Stack, Text, Title } from "@mantine/core";
 import { useEffect, useState } from "react";
@@ -11,6 +11,7 @@ import {
   type LauncherInfo,
   type UpdateInfo,
 } from "./api";
+import { Play } from "./Play";
 
 export function App() {
   const [info, setInfo] = useState<LauncherInfo | null>(null);
@@ -86,16 +87,7 @@ export function App() {
           </Stack>
         </Paper>
 
-        <Paper>
-          <Stack>
-            <Title order={2} size="h4">
-              Play
-            </Title>
-            <Text size="sm" c="dimmed">
-              Not set up yet.
-            </Text>
-          </Stack>
-        </Paper>
+        <Play />
       </Stack>
     </Container>
   );
