@@ -140,7 +140,13 @@ export type Command =
   | { type: "fly_to"; entity: number }
   | { type: "undo" }
   | { type: "redo" }
-  | { type: "build"; node: number };
+  | { type: "build"; node: number }
+  /** the player's rights in this world (the directory's answer, see `rulesCommand`): its account,
+   *  its role (`editor` or `builder`) and its plots as x0, z0, x1, z1 (lo inclusive, hi exclusive) */
+  | { type: "rules"; account: number; role: string; plots: [number, number, number, number][] };
+
+/** Most plot rectangles a rules command carries (the bridge's MAX_RULE_PLOTS). */
+export const MAX_RULE_PLOTS = 64;
 
 /** One entity's change: its new component, or null when it was removed. */
 export interface Change {
@@ -504,6 +510,15 @@ export function isCommand(v: unknown): v is Command {
       return exact(v, ["type"]);
     case "build":
       return exact(v, ["type", "node"]) && isU32(v.node);
+    case "rules":
+      return (
+        exact(v, ["type", "account", "role", "plots"]) &&
+        isU64(v.account) &&
+        isStr(v.role) &&
+        Array.isArray(v.plots) &&
+        v.plots.length <= MAX_RULE_PLOTS &&
+        v.plots.every((p) => Array.isArray(p) && p.length === 4 && p.every((n) => Number.isInteger(n) && Math.abs(n) <= 2 ** 31 - 1))
+      );
     default:
       return false;
   }
@@ -516,6 +531,33 @@ function readChange(v: unknown): Change | null {
   if (v.component === null) return { entity: v.entity, seq: v.seq, component: null };
   const component = readComponent(v.component);
   return component ? { entity: v.entity, seq: v.seq, component } : null;
+}
+
+/** The rules command for the directory's answer to `GET /api/plots/mine?world=`, or null when the
+ *  answer is not one (the client then keeps the defaults it has). A role other than `editor` is a
+ *  builder, the stricter one. A plot that is not four whole numbers is left out; the rest are kept,
+ *  up to `MAX_RULE_PLOTS`. */
+export function rulesCommand(answer: unknown): Command | null {
+  if (!isObj(answer) || !isU64(answer.account) || !Array.isArray(answer.plots)) return null;
+  const whole = (n: unknown): n is number => Number.isInteger(n) && Math.abs(n as number) <= 2 ** 31 - 1;
+  const plots: [number, number, number, number][] = [];
+  for (const p of answer.plots) {
+    if (!isObj(p) || !whole(p.x0) || !whole(p.z0) || !whole(p.x1) || !whole(p.z1)) continue;
+    plots.push([p.x0, p.z0, p.x1, p.z1]);
+  }
+  return {
+    type: "rules",
+    account: answer.account,
+    role: answer.role === "editor" ? "editor" : "builder",
+    plots: plots.slice(0, MAX_RULE_PLOTS),
+  };
+}
+
+/** Is a rights answer for `asked` still for the world the client is in (`current`, the world its
+ *  last `ready` named)? Not when the player has moved on: the answer would then set the rules of a
+ *  world the client is no longer in. */
+export function isCurrentWorld(asked: string, current: string | undefined): boolean {
+  return current !== undefined && asked === current;
 }
 
 /** Reads one event the client sent, or null when it isn't one the bridge defines. Lenient and

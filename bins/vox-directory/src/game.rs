@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1444,6 +1444,44 @@ pub struct Trip {
     /// how they were moving, in the arriving world's frame (a world that doesn't say: still)
     #[serde(default)]
     pub motion: vox_core::travel::Motion,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MineQuery {
+    world: String,
+}
+
+/// The signed-in account's own rights in one world, for the editor's preview (the page sends them
+/// to the client as `Command::Rules`): `role` is `editor` for the world's owner and its editors,
+/// `builder` otherwise, and `plots` are the plots this account may build in (its own, and those
+/// shared with a group it is in). Other accounts' plots and builder lists are not in it. 401 when
+/// not signed in, 404 for no such world.
+pub(crate) async fn mine_plots(State(d): State<Directory>, h: HeaderMap, Query(q): Query<MineQuery>) -> Res<Json<Value>> {
+    let (id, _) = d.who(&h)?;
+    d.known_world(&q.world).map_err(|_| no(StatusCode::NOT_FOUND, "there's no such world"))?;
+    let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
+    let editor = crate::editors::owner_of(&db, &q.world)? == Some(id)
+        || db
+            .query_row("SELECT 1 FROM world_editors WHERE world = ?1 AND account = ?2", params![q.world, id as i64], |_| Ok(()))
+            .optional()
+            .map_err(oops)?
+            .is_some();
+    let mut st = db
+        .prepare(
+            "SELECT x0, z0, x1, z1 FROM plots
+             WHERE world = ?1 AND (owner = ?2 OR grp IN (SELECT crew FROM crew_members WHERE account = ?2))
+             ORDER BY id",
+        )
+        .map_err(oops)?;
+    let plots: Vec<Value> = st
+        .query_map(params![q.world, id as i64], |r| {
+            Ok(json!({ "x0": r.get::<_, i64>(0)?, "z0": r.get::<_, i64>(1)?, "x1": r.get::<_, i64>(2)?, "z1": r.get::<_, i64>(3)? }))
+        })
+        .map_err(oops)?
+        .flatten()
+        .collect();
+    let role = if editor { "editor" } else { "builder" };
+    Ok(Json(json!({ "account": id, "role": role, "plots": plots })))
 }
 
 /// What tells worlds apart in an address: the `<x>` of `/w/<x>/`, else the port. Two addresses
