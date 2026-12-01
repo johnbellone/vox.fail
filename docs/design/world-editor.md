@@ -2,7 +2,7 @@
 
 Status: **built** · 2026-11-27 · see *As built* at the end for what implementation settled
 
-Next: [editor-camera-and-volumes.md](editor-camera-and-volumes.md) (proposed): the editor's own
+Next: [editor-camera-and-volumes.md](editor-camera-and-volumes.md) (built): the editor's own
 camera (not the body), a layer slice, and server-checked box fills with undo in every world.
 [world-editor-workshops.md](world-editor-workshops.md) (proposed): workshops, whole
 operations such as fill and paste, and saving as a level or structure; it also settles that
@@ -480,3 +480,7 @@ What implementation (beads `vox-tol.1` to `vox-tol.6`) settled that the sections
   undoable. A build is one step with no redo; an editor removed since may not undo their build.
 - **Local play**: `--editors-all` lets guests edit a world with no directory (each guest a local
   account); it is refused with a directory, and must never be given to a production host.
+
+The editor's own camera, the layer slice, box fills (the Box tool and the Blocks tool's brushes),
+undo of fills, play mode and the rights the server sends a player are described, as built, in
+[editor-camera-and-volumes.md](editor-camera-and-volumes.md) (protocol 14, `vox_core::wire::PROTOCOL`).

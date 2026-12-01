@@ -358,6 +358,9 @@ pub(crate) const KEPT_ACCOUNTS: usize = 1024;
 /// without it, `KEPT_ACCOUNTS` builds of `KEPT_BUILDS` blocks of 32,768 would be gigabytes.
 pub(crate) const KEPT_CELLS_AWAY: usize = 1 << 21;
 
+/// A box fill held while the directory answers on rights: request number, corners, block, mode.
+pub(crate) type HeldFill = (u32, [i32; 3], [i32; 3], u16, vox_core::edit::FillMode);
+
 /// An edit held while the directory answers, with the request id to refuse it under, and the
 /// role it is judged as. A held edit for advanced rights (`editor_answer`) has no role yet: the
 /// directory's answer sets it, so the placeholder there is never read.
@@ -611,6 +614,9 @@ struct Player {
     fill_cells: Bucket,
     /// the entity edit held while the directory answers on advanced rights (one at a time)
     pending: Option<Pending>,
+    /// a box fill held while the directory answers on their rights (one at a time): its request
+    /// number, corners, block and mode, judged again when the answer comes (`editor_answer`)
+    pending_fill: Option<HeldFill>,
     /// their last finished builds, oldest first, for `ToServer::Unbuild` (kept for their account
     /// when they leave, see `WorldState::kept_away`)
     kept: VecDeque<KeptBuild>,

@@ -1,6 +1,6 @@
 # Design: the editor's own camera, layer slice and box fills
 
-Status: **proposed** · 2026-12-01 · settles bead `vox-6iq.4.12` (block operations)
+Status: **built** · 2026-12-01 · settles bead `vox-6iq.4.12` (block operations); see *As built* at the end
 
 Builds on: [world-editor.md](world-editor.md) (the editor as built),
 [chunk-streaming.md](chunk-streaming.md) (streaming by view), [block-scale.md](block-scale.md)
@@ -104,7 +104,8 @@ whom the fill rules below already confine.
 
 `EditorSlice { top: Option<i32> }`, a block height. When set:
 
-- the block material (`assets/shaders/block.wesl`, a new uniform on `blocks::BlockExt`) and
+- the block material (`assets/shaders/block.wesl`, the spare `z` of `BlockExt::relief`: a uniform
+  of its own would be the stage's 13th, over WebGPU's limit of 12) and
   the fluid material (`assets/shaders/fluid.wesl`, `fluid::FluidMaterial`) discard fragments whose world y is above `(top + 1) ×
   BLOCK_M`. The height is a material uniform set from the resource, `f32::INFINITY` when off,
   so the shaders carry no `@if` and nothing changes when the slice is off;
@@ -313,7 +314,9 @@ editors (a server-side teleport for `Role::Editor`) is an open question below.
    cells on the client and a size cap on the wire. After fills prove out.
 4. **Predicting fills** on the client for small boxes, if the round trip feels slow.
 
-## Plan (beads)
+## Plan (beads): done
+
+All rows are done as of 2026-12-01; *As built* below lists what implementation settled.
 
 Under `vox-6iq.4.12` (`vox-6iq.4.12.1` to `.18`; `bd show` each for its files and acceptance). Writers are haiku-sized; each group ends in a sonnet review (`.5`, `.8`, `.11`, `.16`); the client bead `.12` holds the bridge and undo, `.13` the Box tool; `.17` is the end-to-end test.
 
@@ -329,3 +332,55 @@ Under `vox-6iq.4.12` (`vox-6iq.4.12.1` to `.18`; `bd show` each for its files an
 | page (`.14`) | Box tool, mode picker, brush size, slice and Plan controls, Fill button; `editor.ts` | client |
 | play (`.15`) | play toggle (`P`, page button) | stream |
 | docs (`.18`) | `docs/help/editor.md`, `world-editor.md` *As built*, AGENTS.md protocol number | page, play |
+
+## As built (2026-12-01)
+
+What implementation settled, beyond the sections above:
+
+- **Rights** (`ToClient::Rights { editor, plots }`) are sent after `Welcome`, once the directory has
+  answered the player's role, and again only when a plot change alters them (`world.rs`,
+  `rights_for`, `send_rights`). An editor's flag is kept when the directory's answer expires
+  (`EDITOR_CACHE`, 5 s), so a poll after the cache runs out does not tell an editor they are not
+  one. A receiver refuses a list over `MAX_RIGHTS_PLOTS` (1,024) or with a reversed rectangle
+  (`sane_rights`).
+- **Entity edits** (`Put`, `Remove`, `Build`) are checked by view, as fills are: in reach when the
+  chunk is in the player's streamed view. A player who has sent no view is checked by the nearest
+  cell to their position, as an edit has always been (`vox_core::edit::Ctx::reach`, `reach_from`).
+- **Brushes** place with `Replace { from: 0 }`, so only air is written. A break is a solid fill of
+  air over the cube (`editor/fill.rs::brush_spec`).
+- **The box stays until its answer.** A refused fill brings the box back to be adjusted; a finished
+  one clears it (`BoxState::Sent`). The bridge sends `NoBox` when there is no box, and echoes
+  `Slice`, `View` and `Play` events, so the page follows the keys.
+- **Batches count examined cells.** A fill job looks at at most `BUILD_PER_TICK` (4,096) cells a
+  tick, changed or not, so a fill that changes nothing cannot run whole in one tick
+  (`world.rs`, `build_step`).
+- **One job per account.** A fill, build or undo is refused `Unavailable` while the account (or the
+  connection) has another job running (`world.rs`, the fill arm).
+- **Replace picks its cells at queue time.** A cell someone changes while the job waits is still
+  written; undo checks each cell.
+- **Undo of a fill** puts back only the cells that still hold what the fill wrote, and its answer
+  counts the rest as `left`. Redo sends the same box again under a new number (`editor/undo.rs`).
+- **Play mode keeps play across travel.** A world that becomes ready while the author is playing
+  starts in play (`EditorView::for_ready_world`).
+- **Clicks in play mode are the player's.** The editor view takes no mouse or key input while it is
+  inactive, so `client::controls` acts on them as in play.
+- **The slice rides in `BlockExt::relief.z`.** A binding of its own made the block material's
+  fragment stage use 13 uniform buffers, and WebGPU allows 12: the browser client stopped
+  drawing. The end-to-end run found it.
+- **A fill waits for the directory.** When the account's rights are not known (the kept answer
+  lasts `EDITOR_CACHE`, 5 s), the fill is held while the directory is asked, as an entity edit is,
+  and judged when the answer comes (`Player::pending_fill`, `editor_answer`).
+- **The page's Slice switch starts at layer 0** (`EditorHeader.tsx`); the layer field then sets it.
+  The `\` key starts the slice at the focus's layer instead.
+
+Known gaps:
+
+- Play mode does not bring the body to the focus (open question 1). The server's move check would
+  refuse the jump.
+- Ghost reach is approximate. The client's loaded chunks differ a little from what the server
+  streams (`editor/ghost.rs`, the `loaded` field); the server makes the real call.
+- The browser end-to-end test, `tools/test/editor_e2e.py`, is not run by any workflow in
+  `.github/workflows/`. It passed locally (2026-12-01: a portal placed and seen from a second
+  account, a 40-cell box fill, its undo, a refusal) against a directory with `--world yard` and
+  `--world void`, the yard world with the directory's key, and `--own` making the account the
+  yard's owner. With software WebGPU on a loaded machine it is slow and sometimes times out.

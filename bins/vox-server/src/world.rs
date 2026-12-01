@@ -820,7 +820,7 @@ impl WorldState {
             Some(a) => self.take_away(a),
             None => VecDeque::new(),
         };
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, kept, doors: HashMap::new(), interest, far, last_rights: None });
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None });
         // their rights, after the world (so after `Welcome`). A signed-in account whose role is not
         // known is asked of the directory now, so the answer (`editor_answer`) comes soon.
         let ask = account.filter(|&a| self.role_of(a).is_none());
@@ -1787,6 +1787,14 @@ impl WorldState {
         }
         // the answer may change their rights, whether or not an edit waits on it
         self.send_rights(conn, false);
+        // a fill held for this answer is judged now (with the answer kept), or refused without one
+        if let Some((id, min, max, block, mode)) = self.players.get_mut(&conn).and_then(|p| p.pending_fill.take()) {
+            if editor.is_some() {
+                self.start_fill(conn, id, min, max, block, mode);
+            } else if let Some(tx) = self.players.get(&conn).map(|p| p.tx.clone()) {
+                self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
+            }
+        }
         let Some(p) = self.players.get_mut(&conn) else { return };
         let Some(pending) = p.pending.take() else { return };
         let tx = p.tx.clone();
@@ -2412,18 +2420,23 @@ impl WorldState {
         let (player, name, account, tx, at) = (p.id, p.name.clone(), p.account, p.tx.clone(), p.at);
         // who is judged, and as what: a guest is an editor only on a local `--editors-all` world
         // (judged as its local account, see `guest_account`); a signed-in account whose rights are
-        // not known is asked of the directory, and this fill is refused rather than held (the next
-        // one finds the answer in the cache)
+        // not known (the kept answer lasts EDITOR_CACHE) is asked of the directory, and the fill is
+        // held until it answers, as an entity edit is (one held fill at a time)
         let (role, judged) = match account {
             None if self.cfg.editors_all => (Role::Editor, Some(guest_account(conn))),
             None => return self.refuse_entity(conn, &tx, id, EntityWhy::NotYours),
             Some(a) => match self.role_of(a) {
                 Some(role) => (role, Some(a)),
                 None => {
-                    if let Some(asks) = &self.editors {
-                        let _ = asks.try_send(Asking { conn, account: a });
+                    let asked = self.editors.as_ref().is_some_and(|asks| asks.try_send(Asking { conn, account: a }).is_ok());
+                    let free = self.players.get(&conn).is_some_and(|p| p.pending_fill.is_none());
+                    if !(asked && free) {
+                        return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
                     }
-                    return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
+                    if let Some(p) = self.players.get_mut(&conn) {
+                        p.pending_fill = Some((id, min, max, block, mode));
+                    }
+                    return;
                 }
             },
         };
@@ -3698,6 +3711,24 @@ mod build_queue_tests {
         let sent = rights_sent(&mut rx);
         assert_eq!(sent.len(), 1, "different plots send new rights");
         assert_eq!(sent[0].1[0].x1, 12);
+    }
+
+    #[test]
+    fn a_fill_waits_for_the_directory_answer_then_applies() {
+        let mut s = open("fill-held");
+        let (asks_tx, mut asks) = mpsc::channel(16);
+        s.editors = Some(asks_tx);
+        let mut rx = join(&mut s, 1, 7);
+        while asks.try_recv().is_ok() {}
+        // the kept answer has run out: the fill is held while the directory is asked again
+        s.editor_cache.clear();
+        fill(&mut s, 1, 50, [0, 1, 0], [1, 1, 1], 1);
+        assert!(asks.try_recv().is_ok(), "the directory is asked");
+        let held = drain(&mut rx);
+        assert!(!held.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 50, .. } | ToClient::FillDone { id: 50, .. })));
+        s.editor_answer(1, 7, Some(true));
+        finish(&mut s);
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::FillDone { id: 50, changed: 4, .. })));
     }
 
     #[test]

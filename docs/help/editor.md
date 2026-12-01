@@ -12,13 +12,38 @@ mode on the same canvas.
 - Everyone starts in **Basic**. The switch to **Advanced** appears only for the world's owner and
   its editors; everyone else sees just "Basic".
 
+## Moving around
+
+The editor has its own camera. Your character stands still while you move the camera, so you
+can look at the whole build from above or from the side.
+
+- **Right-drag** orbits and **middle-drag** pans. The wheel zooms, towards the pointer.
+- **W A S D** pan along the ground. **Space** and **Shift** raise and lower the focus.
+- **F** focuses on the selected thing, or else on the block under the pointer. **Home** focuses
+  on your character.
+- **V** switches Orbit and Plan (Plan looks straight down). The header's Orbit and Plan switch does
+  the same.
+- **P** plays: the camera follows your character again. **P** once more returns to the editor's
+  view, where you left it.
+
+## Seeing inside: the slice
+
+The slice hides the blocks above a layer, so you can see a floor plan or the inside of a building.
+Blocks above the slice are not drawn, and you cannot pick them.
+
+- **\** turns the slice on at the layer under the focus, or off.
+- **[** and **]** move it down and up one block. With Shift they move it a metre (4 blocks).
+- The header's **Slice** switch turns it on at layer 0. The layer field beside it sets the layer.
+
 ## Basic tools
 
 Basic lets you change your own plot. A plot is a square of 64 × 64 blocks you have claimed
 (see [Building](building.md)).
 
 - **Select** picks and moves things. Pick a thing in the world or in the list to open its panel.
-- **Blocks** shows the block palette. Choose a block, then build with it.
+- **Blocks** shows the block palette. Choose a block, then build with it. Its brush size is
+  above the palette (see Brushes below).
+- **Box** fills a box of blocks in one go (see Building with boxes below).
 - **Portal** marks a spot in your plot; a form opens there. A portal is 8 to 16 blocks wide and
   12 to 32 blocks tall (2 to 4 m wide, 3 to 8 m tall). A plot holds two of your portals at most, and each portal costs 30
   Authority.
@@ -38,6 +63,31 @@ Your own portals can be moved, turned and resized in your plot (the form keeps a
 wide and 12 to 32 tall). The name of a portal you made
 is fixed once it is made.
 
+## Building with boxes
+
+The Box tool fills a whole box in one go.
+
+1. Press the left mouse button on a block's face. Drag across to set the far corner. The box stays
+   in that layer and is one block high.
+2. **↑** and **↓** change its height, one block at a time (Shift: a metre).
+3. Pick a mode under **Fill** in the left column: **Solid**, **Hollow** (a shell, with the inside
+   emptied), **Walls** (the four
+   sides only), **Replace** (writes over the blocks of the one you choose under "Replace from"),
+   or **Clear** (empties the box). The box is filled with the block you chose under Blocks.
+4. Press **Enter**, or the **Fill** button in the inspector. **Esc** drops the box.
+
+A box is at most 64 blocks (16 m) on a side. A box the rules would refuse is drawn in red. Plot
+builders can fill inside their own plots. The world's owner and its editors can fill anywhere, and
+an editor's fill skips other people's plots. The inspector says how many cells changed and how many
+were left alone.
+
+## Brushes
+
+With the Blocks tool, the brush size sets how big one click is: **1 block**, **1 m**, **2 m** or
+**4 m** (a cube of 1, 4, 8 or 16 blocks a side). A click places a cube, lined up on the brush's own grid, that holds
+the cell in front of the face you point at. Placing fills only the air in the cube, so a big brush never writes over a block that
+is already there. Breaking clears the cube that holds the block you point at.
+
 ## Moving and turning things
 
 Select a portal or a prop and its handles appear on the ground and at the top of a portal.
@@ -53,6 +103,9 @@ Right click drops a drag without changing anything.
 Undo takes back your last change, and redo puts it back. The editor keeps the last 100 changes.
 Undo only ever takes back your own changes. If someone else has changed the same thing since,
 the undo is refused and nothing is overwritten.
+
+A box fill or a brush click is one step too. Undo puts back only the blocks that still hold what the
+fill put there. A block someone has changed since stays as it is. Redo sends the same box again.
 
 ## Advanced
 

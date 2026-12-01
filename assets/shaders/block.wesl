@@ -41,7 +41,9 @@ import bevy_pbr::render::pbr_bindings;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> atlas: vec4<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var height_tex: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(103) var height_smp: sampler;
-// ground relief: x the deepest dip in blocks (0: none in this world), y the block size (m)
+// ground relief: x the deepest dip in blocks (0: none in this world), y the block size (m); z the
+// editor's layer slice, the height (m) above which faces are cut, infinite when it is off (in this
+// vector rather than a binding of its own: WebGPU allows 12 uniform buffers a stage, all in use)
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var<uniform> relief: vec4<f32>;
 // ground relief: the seed, the world's origin on the map (x, z blocks, two's complement), the
 // version
@@ -51,8 +53,6 @@ import bevy_pbr::render::pbr_bindings;
 @group(constants::MATERIAL_BIND_GROUP) @binding(106) var<uniform> water: vec4<f32>;
 // snow cover on the ground where you are, 0 (bare) to 1 (covered): the weather's
 @group(constants::MATERIAL_BIND_GROUP) @binding(107) var<uniform> snow: f32;
-// the editor's layer slice: the height (m) above which faces are cut; infinite when it is off
-@group(constants::MATERIAL_BIND_GROUP) @binding(108) var<uniform> slice: f32;
 
 // Rain landing in a puddle at p (blocks): rings spreading from where drops fall, as a slope.
 // Two staggered layers of half-block cells, each with a drop now and then (more cells and
@@ -220,7 +220,7 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     // cut by the editor's layer slice (after the parallax, whose derivatives need every pixel of
     // the quad; before any lighting or texture sampling that the cut pixels would waste)
     // a millimetre of slack, so the working layer's own top face (exactly at the slice) stays
-    if vertex_output.world_position.y > slice + 0.001 {
+    if vertex_output.world_position.y > relief.z + 0.001 {
         discard;
     }
     var pbr_input = pbr_input_from_standard_material(in, is_front);

@@ -98,10 +98,10 @@ pub fn apply_slice(
     mut fluids: ResMut<Assets<FluidMaterial>>,
 ) {
     let want = slice_height_m(if view.active { slice.top } else { None }, w.block_size());
-    let stale: Vec<_> = blocks.iter().filter(|(_, m)| m.extension.slice != want).map(|(id, _)| id).collect();
+    let stale: Vec<_> = blocks.iter().filter(|(_, m)| m.extension.relief.z != want).map(|(id, _)| id).collect();
     for id in stale {
         if let Some(mut m) = blocks.get_mut(id) {
-            m.extension.slice = want;
+            m.extension.relief.z = want;
         }
     }
     let stale: Vec<_> = fluids.iter().filter(|(_, m)| m.extension.slice != want).map(|(id, _)| id).collect();
