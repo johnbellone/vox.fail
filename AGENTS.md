@@ -60,7 +60,8 @@ Two products share one Cargo workspace:
 | `assets/` | | Models, props, sets, sounds, fonts, shaders. |
 | `deploy/` | | vox.fail on Cloudflare: `cloudflare-setup.sh` (zone, DNS, R2, secrets), and the container's start (`docker/start.sh`, `vox-supervise`, `litestream.yml`, the args files). Self-hosting: systemd units, a Cloudflare Tunnel config, the container image (`docker/Dockerfile`) and a Helm chart (`helm/vox`). The desktop client on Steam: `steam/upload.sh` and `steam/README.md`. See `deploy/README.md`. |
 | `tools/assets/` | | Python asset builders (models, sets, wardrobe, block tiles, levels). |
-| `tools/dev/` | | `play-local.sh` (run everything locally), `build_web.sh` (the wasm client), `oxen_probe.sh` (the snapshot store against Oxen), `check_links.sh` (markdown links), `far_bench.sh` (far-field frame times), `litestream_probe.sh` and `container_probe.sh` (the container's start against a test bucket), `state_shots.sh` (the block-state scenes: burning leaves, char, snow, icicles, drawn by the real client into `/tmp/shots/`), `screenshots.sh` (the README's pictures, drawn by the real client into `docs/screenshots/`; run by hand when the look changes), `intro_lab.sh` (records the studio intro's candidates, `bins/vox-client/examples/intro_*.rs`, to videos in `target/intro-lab/`). |
+| `tools/dev/` | | `play-local.sh` (run everything locally), `build_web.sh` (the wasm client), `oxen_probe.sh` (the snapshot store against Oxen), `check_links.sh` (markdown links), `far_bench.sh` (far-field frame times), `litestream_probe.sh` and `container_probe.sh` (the container's start against a test bucket), `state_shots.sh` (the block-state scenes: burning leaves, char, snow, icicles, drawn by the real client into `/tmp/shots/`), `screenshots.sh` (the README's pictures, drawn by the real client into `docs/screenshots/`; run by hand when the look changes). |
+| `tools/ci/` | | `clippy_new.sh <base-ref>`: clippy on the lines a branch adds, read from cargo's JSON (the pull request gate's `rust` job); `--self-test` checks its parsers on canned text, no cargo. |
 | `tools/test/` | | `visual_test.py`, `web_e2e.py`, `editor_e2e.py`, `eval_voice.py`. |
 | `tools/review/` | | Avatar review: `render_sheet.mjs` (the close-up sheet, three.js), `ingame.py` (the in-game sheet, the app's snapshot mode), `avatar_pr.py` (check an avatar, write or check its pull request). See `docs/avatar/avatar-workflow.md`. |
 | `docs/` | | `help/` (player help, also shown on the site), `vox/` (worlds), `avatar/` (the avatar manual), `design/` (design documents), `decisions/` (architecture decision records, numbered), `releases/` (release notes, one file per version). |
@@ -70,7 +71,7 @@ Two products share one Cargo workspace:
 | `knowledge/` | | okf project memory. Use the `okf_*` tools, not file tools. |
 | `source/` | | `vox/`: MagicaVoxel sources for the characters and props; `props/`: prop recipes. |
 | `testdata/`, `demo/` | | Real recordings and visual-test references; demo material. |
-| `.github/workflows/` | | CI: `edge.yml` (site build, Worker tests), `visual.yml`, `avatar-review.yml`, `avatar-request.yml` on pull requests; `release.yml` and `steam.yml` on `v*` tags, `windows.yml` on `avatar-v*` tags (Block Avatar's own tag). **No workflow runs `cargo test --workspace` on a pull request** (bead `vox-6iq.1.1`). |
+| `.github/workflows/` | | CI: `ci.yml` on every pull request and push to `main` (the gate: `cargo test --workspace`, `cargo check` and the wasm32 client check, clippy warnings on the lines a pull request adds, the site and Worker tests and builds, markdown links, `okf validate`, actionlint; branch protection should require its `gate` job), `edge.yml` (site build, Worker tests), `visual.yml`, `avatar-review.yml`, `avatar-request.yml` on pull requests; `release.yml` and `steam.yml` on `v*` tags, `windows.yml` on `avatar-v*` tags (Block Avatar's own tag). |
 | `package.json` | | The Bun workspace (`apps/*`). |
 
 Dependency direction: `vox-art` depends on nothing of ours (not `vox-core`: no cycle); `vox-format` and `vox-graph` use
@@ -372,7 +373,7 @@ From the code review; none are regressions, but know they exist before relying o
   `vox-core::weather` and `vox-world::outdoors`, and the child-spawning for opaque, glass, water
   and flame meshes.
 - The 2026-11-28 audit (okf `status/project-audit-2026-11-28`, beads under `vox-6iq`, bugs #50-#58)
-  found, among others: no workflow runs the Rust tests on a pull request; every pose goes to
+  found, among others: no workflow ran the Rust tests on a pull request (`ci.yml` now does; bead `vox-6iq.1.1`); every pose goes to
   every player in a world, so a world holds about 25-40 players (okf
   `status/player-capacity-estimate`, an estimate); Authority can be farmed by placing and breaking
   one block (#50); the editor's Basic portal limits disagree between world, directory and page

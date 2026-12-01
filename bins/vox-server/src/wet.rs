@@ -509,7 +509,7 @@ mod tests {
                     s ^= s << 13;
                     s ^= s >> 17;
                     s ^= s << 5;
-                    if s % 9 == 0 {
+                    if s.is_multiple_of(9) {
                         world.set([x, y, z], stone);
                     }
                 }

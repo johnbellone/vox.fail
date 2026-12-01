@@ -166,6 +166,25 @@ adds that tag's GitHub release files. Each `v*` tag attaches the desktop game
 `SHA256SUMS.txt`, from `steam.yml`) to its GitHub release. Each `avatar-v*` tag attaches Block
 Avatar (`Block-Avatar-Setup-*.exe`, `Block-Avatar-portable.zip`, from `windows.yml`) to its own.
 
+## Pull request gate
+
+`.github/workflows/ci.yml` runs on every pull request and on each push to `main`. Its jobs:
+
+- `rust`: `cargo test --workspace`, `cargo check --workspace`, `cargo check -p vox-client` for wasm32, and clippy on the lines the pull request adds (`tools/ci/clippy_new.sh`). The check reads cargo's JSON output, not its terminal text, so a colour setting cannot hide a warning. The tree has older clippy warnings; the check ignores those. Its `--self-test` runs in CI too.
+- `site`: the site's typecheck, tests and build, and the edge Worker's tests, typecheck and build.
+- `docs`: the markdown links (`tools/dev/check_links.sh`), `okf validate knowledge --strict --drift`, actionlint on the workflow files, and `bash -n` on the scripts in `tools/ci/` and `deploy/steam/`. The okf and actionlint binaries are pinned by a sha256 literal in `ci.yml`; the step fails when the download does not match it.
+- `gate`: passes only when `rust`, `site` and `docs` all passed.
+
+To stop a pull request from merging until CI passes, a repository owner adds the job `gate` as a required status check in the branch protection (or ruleset) for `main`. Requiring `gate` alone covers the three jobs above. This repository cannot set that rule itself.
+
+The repository owner also sets these on `main` (branch protection or a ruleset, and the Actions settings):
+
+- require the `gate` status check, as above;
+- block force pushes to `main`;
+- require approval before workflows from fork contributors run.
+
+Follow-up: the third-party actions (`dtolnay/rust-toolchain`, `Swatinem/rust-cache`, `oven-sh/setup-bun` and others) are pinned by tag, not by commit SHA. Pinning them by SHA is still to do. Until then the `rust` job saves its cache only on `main`, so a pull request cannot evict main's entries.
+
 ## Hosting Vox yourself
 
 The same servers run on any Linux machine (Debian 12 / Ubuntu 22.04 or newer). Alternatives:
