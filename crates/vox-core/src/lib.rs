@@ -92,3 +92,7 @@ pub fn block_size(blocks_json: &str) -> Result<f32, String> {
     }
     Ok(size)
 }
+
+pub fn ci_probe_unused() {
+    let unused_x = 1;
+}
