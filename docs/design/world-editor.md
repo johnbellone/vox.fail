@@ -2,7 +2,9 @@
 
 Status: **built** · 2026-11-27 · see *As built* at the end for what implementation settled
 
-Next: [world-editor-workshops.md](world-editor-workshops.md) (proposed): workshops, whole
+Next: [editor-camera-and-volumes.md](editor-camera-and-volumes.md) (proposed): the editor's own
+camera (not the body), a layer slice, and server-checked box fills with undo in every world.
+[world-editor-workshops.md](world-editor-workshops.md) (proposed): workshops, whole
 operations such as fill and paste, and saving as a level or structure; it also settles that
 the worlds the game ships change through a workshop and review rather than live editing.
 

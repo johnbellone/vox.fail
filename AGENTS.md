@@ -300,6 +300,10 @@ Proposals live in `docs/design/`. Read the relevant one before large changes:
   (proposed): workshops (worlds you own for building), whole operations (fill, replace, paste)
   checked by the server with undo, and saving as a level or a structure; public worlds change
   through workshops and review.
+- [editor-camera-and-volumes.md](docs/design/editor-camera-and-volumes.md) (proposed): the
+  editor's own orbit/plan camera (not the body; streaming follows its focus), a layer slice,
+  and box fills up to 64³ blocks (`ToServer::Fill`, protocol 14) for editors anywhere and plot
+  builders in their plots, undone like Build.
 - [ground-relief.md](docs/design/ground-relief.md) (built): natural ground with generated dips of a few
   centimetres (a function of the world's seed, drawn in the block shader), and puddles that
   fill them from ground water the weather keeps.
