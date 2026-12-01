@@ -128,6 +128,8 @@ jobs:
         run: bash -n tools/ci/*.sh deploy/steam/*.sh tools/release/*.sh
       - name: Steam upload dry run (the build script and the stage; uploads nothing)
         run: bash tools/ci/steam_dry_run.sh
+      - name: Launcher downloads dry run (a dry-run key, a folder for dl_publish.py; uploads nothing)
+        run: bash tools/ci/dl_dry_run.sh
       - name: Release packaging tests (tools/release/pack.py)
         run: python3 tools/release/test_pack.py
       - name: Release packaging dry run (stage, pack twice alike, verify; signs nothing)

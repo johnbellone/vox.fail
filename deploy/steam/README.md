@@ -245,6 +245,44 @@ makes a `v*` tag's release, and adds `client-build.yml` and `nightly.yml`. Read
 [deploy/README.md](../README.md#releasing) before it merges: its release step has to make the
 release the draft-then-publish way that `steam.yml` now uses.
 
+## Launcher downloads (/dl)
+
+The `downloads` job in `steam.yml` puts the launcher's files on R2 (docs/design/launcher.md,
+"Game versions" and "Formats (as built)"): each platform's files by hash, a manifest per
+platform, and a new `index.json` signed with the release key. It runs on a `v*` tag, after the
+three client builds, and only when the variable `VOX_DL_BUCKET` is set. It doesn't touch Steam or
+the GitHub release. The steps are in `tools/release/dl_publish.py`; `tools/ci/dl_dry_run.sh`
+tries them on a folder (the docs job runs it, with no bucket).
+
+Repository variables:
+
+- `VOX_DL_BUCKET`: the R2 bucket, `vox-dl`. Setting it turns the job on.
+- `VOX_RELEASE_PUBKEY`: the release public key (64 hex digits). The job checks the index already
+  published with it, and the new one, and publishes nothing without it.
+- `R2_ENDPOINT`: the R2 S3 endpoint for the account, passed to the aws CLI as `--endpoint-url`.
+
+Secrets, in the `downloads` environment (set it to admit `v*` tags only, as the `steam` one is):
+
+- `VOX_RELEASE_KEY`: the release seed (64 hex digits). It signs `index.json` and is never printed.
+- `R2_DL_ACCESS_KEY_ID`, `R2_DL_SECRET_ACCESS_KEY`: an R2 API token with Object Read & Write on `vox-dl`
+  only.
+
+To make the key, run this on Linux or macOS (vox-dist's usage):
+
+```bash
+cargo run -p vox-dist -- keygen
+```
+
+It prints a `seed` line and a `public` line, once. Keep the seed only in the `VOX_RELEASE_KEY`
+secret. Put the public value in `VOX_RELEASE_PUBKEY`. The launcher must be built with the same
+public key, because it checks `index.json` with the key built into it (docs/design/launcher.md).
+Nothing in this repository reads `VOX_RELEASE_PUBKEY` at build time yet. A new key means launchers
+built with the old public key can't check the new index.
+
+The objects and manifests go up first, then `index.json`, then `index.json.sig`. Between those two
+uploads a launcher can see a new index with the old signature. Its check fails there, and it
+tries again (docs/design/launcher.md).
+
 ## vox-avatar
 
 vox-avatar, the streaming avatar app (the `block_avatar` crate), is its own Steam app with one
