@@ -34,6 +34,7 @@ async fn serve() -> String {
         instance_host: None,
         atlases: vec![("earth".into(), [3, 2])],
         reports: None,
+        release: None,
     };
     let d = Directory::open(cfg).unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

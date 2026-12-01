@@ -161,6 +161,7 @@ impl Directory {
                 instance_host: cfg.instance_host.map(|h| h.trim_end_matches('/').to_string()),
                 atlases: cfg.atlases,
                 reports: cfg.reports.filter(|r| !r.token.trim().is_empty()),
+                release: cfg.release,
                 sent: Mutex::new(reports::Limiter::default()),
                 tries: Mutex::new(HashMap::new()),
                 hashing: tokio::sync::Semaphore::new(HASHING_AT_ONCE),
@@ -244,6 +245,7 @@ impl Directory {
             .route("/api/token", post(token))
             .route("/api/steam/ticket", post(tickets::steam_ticket))
             .route("/api/worlds", get(worlds))
+            .route("/api/version", get(version))
             .route("/api/key", get(key))
             .route("/api/report", post(reports::report))
             .route("/api/wallet", get(game::wallet))

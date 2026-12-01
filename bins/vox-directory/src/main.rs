@@ -1,7 +1,8 @@
 //! Run the directory: `vox-directory [--listen 127.0.0.1:7700] [--db directory.db]
 //! [--key directory.key] [--web web] [--assets assets] [--data data]
 //! [--world "The Void=:7780"]... [--download "Windows=https://…"]... [--secure] [--behind-proxy]
-//! [--public-url https://vox.fail] [--steam] [--instances-at http://127.0.0.1:7790]`. With
+//! [--public-url https://vox.fail] [--steam] [--instances-at http://127.0.0.1:7790]
+//! [--release v0.3.0]`. With
 //! `--instances-at`, portals to `dungeon:<name>` lead to raid parties' instances, made by that
 //! `vox-host --instances`.
 //!
@@ -56,6 +57,16 @@ async fn main() {
             about: "Where everyone arrives: a bright, endless floor in white fog.".into(),
         });
     }
+    // the tag shows on `GET /api/version`; anything that isn't a tag is left out, not shown as is
+    let release = arg("--release").and_then(|tag| {
+        let ok = tag.strip_prefix('v').is_some_and(|rest| {
+            (1..=63).contains(&rest.len()) && rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        });
+        if !ok {
+            eprintln!("vox-directory: --release {tag} isn't a release tag (v then 1 to 63 letters, digits, dots, dashes or underscores); not shown");
+        }
+        ok.then_some(tag)
+    });
     let cfg = Config {
         db: arg("--db").unwrap_or_else(|| "directory.db".into()).into(),
         key,
@@ -99,6 +110,7 @@ async fn main() {
         // the site's Report / Suggest form files GitHub issues with this token (fine-grained,
         // Issues: read and write, on the one repository); VOX_GITHUB_REPO overrides where
         reports: env("VOX_GITHUB_TOKEN").map(|token| Reports::github(token, env("VOX_GITHUB_REPO"))),
+        release,
     };
     let offered = cfg.social.offered();
     let dir = Directory::open(cfg).unwrap_or_else(|e| panic!("{e}"));

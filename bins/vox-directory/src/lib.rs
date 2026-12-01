@@ -127,6 +127,9 @@ pub struct Config {
     /// where reports from the site's Report / Suggest form go (GitHub issues); None: the form
     /// is answered 503 and points people at GitHub themselves
     pub reports: Option<Reports>,
+    /// the release tag this deployment runs (`--release v0.3.0`), shown by `GET /api/version`;
+    /// None: not known
+    pub release: Option<String>,
 }
 
 impl WorldInfo {
@@ -214,6 +217,8 @@ struct Inner {
     instance_host: Option<String>,
     atlases: Vec<(String, [i32; 2])>,
     reports: Option<Reports>,
+    /// the release tag this deployment runs, shown by `GET /api/version`
+    release: Option<String>,
     /// reports sent lately, by who sent them (see `reports::Limiter`)
     sent: Mutex<reports::Limiter>,
     tries: Mutex<HashMap<String, (u32, Instant)>>,

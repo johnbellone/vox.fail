@@ -265,6 +265,12 @@ pub(super) async fn worlds(State(d): State<Directory>) -> Json<Value> {
     Json(json!({ "worlds": d.0.worlds, "downloads": downloads, "sign_in_with": d.0.social.offered() }))
 }
 
+/// The protocol the worlds speak and the release this deployment runs, so the launcher knows
+/// which client to fetch. `current` is null when the deployment wasn't given `--release`.
+pub(super) async fn version(State(d): State<Directory>) -> Json<Value> {
+    Json(json!({ "protocol": vox_core::wire::PROTOCOL, "current": d.0.release }))
+}
+
 pub(super) async fn key(State(d): State<Directory>) -> String {
     d.public_key()
 }
