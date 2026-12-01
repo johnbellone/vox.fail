@@ -181,17 +181,41 @@ Checked in `apps/edge/src/worker.ts`, `container.ts` and `apps/site/src/componen
 (vox-6iq.5.2):
 
 - **Not the Worker's own files:** the pages, `/pkg/`, `/assets/`, `/data/`, `/_offline/`.
-- **`/api/worlds`** (GET, exact path, no query) is answered from a copy kept a minute
-  (`caches.default`; only 200 answers are kept). The copy is per Cloudflare location:
-  `caches.default` is not shared across data centres. A fresh copy never reaches the container.
-  A miss does, and at each location a miss after the minute wakes a sleeping container: the
-  Worker can't tell asleep from awake without waking it. The one-hour copy is the most it is
-  kept; Cloudflare may evict it sooner. When the servers are down, the last copy answers with
-  `no-store` instead of the 503.
-- **`/api/me`** is not cached and goes to the container on every page view, so a page view still
-  wakes a sleeping container. Answering it without waking would need the sign-in state outside
-  the container; not done. Bead `vox-6iq.5.2` is therefore only partly met: `/api/worlds` is
-  kept, `/api/me` still wakes the container.
+- **`/api/worlds`** (GET, exact path, no query) is answered from a copy (`caches.default`; only
+  200 answers are kept, for an hour at most). The copy is per Cloudflare location: `caches.default`
+  is not shared across data centres. A copy under a minute old answers without the container. An
+  older copy also answers while the container sleeps: the Worker asks the Durable Object whether
+  the container runs (`isRunning`, which starts nothing) and forwards only when it does (then the
+  copy is refreshed). If that question fails, the Worker forwards, as it did before. A location
+  with no copy at all forwards: that one request wakes a sleeping container. When the servers
+  are down, the last copy answers with `no-store` instead of the 503.
+- **`/api/me` without a session** (GET, exact path, no query, no `vox_session` cookie) is answered
+  from that copy: `{ name: null, sign_in_with }`, the same list as the directory's, `no-store`.
+  A signed-out page view at a location with a copy never reaches the container. Without a copy,
+  or with one stored before `sign_in_with` was added, the request forwards (a wake).
+- **Still wakes a sleeping container:** the first request per location after a deploy or cache
+  eviction (no copy yet); any request with a `vox_session` cookie, even a stale one (the directory
+  checks it); sign-in and sign-out; every other `/api/` call (POST, HEAD, a query string); and a
+  world's socket under `/w/`.
+- **Not verified on Cloudflare.** The tests (`apps/edge/src/worker.test.ts`) use a stand-in
+  Cache and a stand-in Durable Object. Not checked: how the Cache API behaves per location, and
+  whether a copy past its `max-age` is still returned; that a read of `ctx.container.running`
+  (`VoxServers.isRunning`) starts nothing; the RPC call's cost. A stored copy is served for at most
+  its one-hour `max-age`, or until Cloudflare evicts it, whichever is first (not "until a request
+  wakes the container"): after a deploy that changes the world list, downloads or sign-in options, a
+  signed-out visitor can see the old ones for up to an hour. `release.yml` does not purge the cache.
+- **What visitors notice (owner to approve before a release).** (a) During a real outage a signed-out
+  visitor still sees the normal front page (sign-in form, world list); the offline page appears only
+  when they sign in, sign up or press Play (before, `/api/me` answered the offline 503 at once).
+  (b) The stale list above. (c) The first anonymous visit at a location with no copy still wakes the
+  container and waits through a cold start, as before. (d) From PR #72: 24 players and 20 watchers
+  per world, and the live hero starts on a click.
+- **Check after the release (needed before calling `vox-6iq.5.2` done).** Wait until the container
+  sleeps, open the front page in a fresh browser with no cookies, and confirm the Cloudflare logs show
+  no container start. Until then the status is "done in code, unverified on Cloudflare".
+- A signed-out `/api/me` at a location with no copy forwards (only `/api/worlds` stores a copy); the
+  home page calls both, so the effect is small.
+- Beads: `vox-6iq.5.2` and its follow-ups `vox-6iq.5.22` and `vox-6iq.5.23` cover this section.
 - **The live view** does not start on the page view. A visitor clicks "Watch live", and it
   starts only in a tab that is showing. Its watcher socket keeps the container awake while it
   runs (`container.ts` renews the timeout while sockets are open). Stopping it after ten

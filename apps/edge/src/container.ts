@@ -49,6 +49,14 @@ export class VoxServers extends DurableObject<ContainerEnv> {
     if (c?.running) void ctx.blockConcurrencyWhile(() => c.setInactivityTimeout(IDLE_MS));
   }
 
+  /**
+   * Whether the container runs now. The Worker asks this before it decides to wake the servers
+   * for a page view (worker.ts, worldsList). It must not start anything: a read of the state only.
+   */
+  isRunning(): boolean {
+    return this.ctx.container?.running ?? false;
+  }
+
   override async fetch(req: Request): Promise<Response> {
     const upgrade = isUpgrade(req);
     const ready = this.ensureReady();
