@@ -1,4 +1,5 @@
 ## 2026-12-01
+* **Update** [2026-12-01T06:37:08Z]: Updated concept `status/roadmap.md`. — Roadmap after 0.2.1 and the open-issue sweep: done, waiting on the owner, unmeasured
 * **Creation** [2026-12-01T04:41:16Z]: Documented concept `decisions/signed-release-downloads.md` (Signed release downloads: vox-client, vox-server, vox-avatar). — signed release downloads (vox-wb9)
 * **Update** [2026-12-01T04:41:01Z]: Updated concept `status/verification-gaps.md`. — windows.yml became avatar.yml (vox-avatar); signed release downloads (vox-wb9)
 * **Update** [2026-12-01T04:41:01Z]: Updated concept `technologies/windows-integration.md`. — windows.yml became avatar.yml (vox-avatar); signed release downloads (vox-wb9)
