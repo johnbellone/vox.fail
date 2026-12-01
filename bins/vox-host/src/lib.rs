@@ -45,6 +45,20 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use vox_server::{Config, Server};
 
+/// The config a world takes from the command line: what `vox-host` builds for each `--world`, for
+/// each instance's template and for each atlas. The shared flags in `args` (`--max-players`,
+/// `--max-watchers`, ...) go through here, so they reach every world the host makes. `db` is the
+/// world's file (`:memory:` for none); call with the blocks file's text and the host's listen address.
+pub fn hosted_config(db: impl Into<PathBuf>, palette: Vec<String>, blocks: &str, args: &[String], listen: &str) -> Result<Config, String> {
+    let mut cfg = Config::new(db, palette);
+    cfg.block_size = vox_core::block_size(blocks)?;
+    cfg.far_classes = vox_core::octree::Classes::from_blocks_json(blocks).unwrap_or_default();
+    cfg.blocks_json = Some(blocks.to_string());
+    vox_server::flags::apply(&mut cfg, args)?;
+    vox_server::flags::listening(&mut cfg, listen, true);
+    Ok(cfg)
+}
+
 /// A world's id: what goes in its path. Lower-case letters, digits, `-` and `_`, at most 64.
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
@@ -628,5 +642,39 @@ mod tests {
     fn secrets() {
         assert!(same("s3cret", "s3cret"));
         assert!(!same("s3cret", "s3creT") && !same("s3cret", "s3cre") && !same("", "x"));
+    }
+
+    /// The production flags (deploy/docker/host.args) reach a normal world and a dungeon instance:
+    /// the instance keeps the shared watcher cap and takes its own party size for players.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shared_caps_reach_every_world() {
+        const BLOCKS: &str = include_str!("../../../data/blocks.json");
+        const LEVEL: &str = r#"{ "world": { "sky": "void" }, "boxes": [ { "block": "grass", "from": [-4, -1, -4], "to": [4, -1, 4] } ] }"#;
+        let args: Vec<String> = ["vox-host", "--max-players", "24", "--max-watchers", "20"].map(String::from).to_vec();
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let listen = "127.0.0.1:7790";
+        let dir = std::env::temp_dir().join(format!("vox-host-caps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("crypt.json"), LEVEL).unwrap();
+
+        let mut void = hosted_config(":memory:", palette.clone(), BLOCKS, &args, listen).unwrap();
+        void.name = "void".into();
+        void.seed = Some(LEVEL.into());
+        let spec = Spec { id: "void".into(), aliases: vec![], cfg: void, keep: true };
+        let base = hosted_config(":memory:", palette, BLOCKS, &args, listen).unwrap();
+        let instances = Instances { base, templates: dir.clone(), secret: "s3cret".into(), idle: Duration::from_secs(60), most: 2, players: 8 };
+        let host = Host::start(vec![spec], Options { idle: None, instances: Some(instances), ..Default::default() }).await.unwrap();
+
+        let normal = host.world("void").expect("the void");
+        assert_eq!((normal.cfg.max_players, normal.cfg.max_watchers), (24, 20));
+        let headers = HeaderMap::from_iter([(header::AUTHORIZATION, "Bearer s3cret".parse().unwrap())]);
+        let made = Make { id: "crypt-a1".into(), template: "crypt".into(), minutes: 60, make: true };
+        let resp = make_instance(State(host.clone()), headers, Json(made)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let inst = host.world("crypt-a1").expect("the instance");
+        assert_eq!(inst.cfg.max_watchers, 20, "instances keep the shared watcher cap");
+        assert_eq!(inst.cfg.max_players, 8, "a party's size is the instance's own");
+        host.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

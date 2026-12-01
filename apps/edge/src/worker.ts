@@ -10,6 +10,14 @@ export interface Env {
   ASSETS: { fetch(req: Request | string): Promise<Response> };
   /** The Durable Object that runs the servers' container (one, named "vox"). */
   SERVERS: { idFromName(name: string): unknown; get(id: unknown): { fetch(req: Request): Promise<Response> } };
+  /** The Worker's cache for the world list; production uses `caches.default`, tests a stand-in. */
+  CACHE?: WorldsCache;
+}
+
+/** The part of the Cache API the world list uses (`caches.default` in production). */
+export interface WorldsCache {
+  match(req: Request): Promise<Response | undefined>;
+  put(req: Request, res: Response): Promise<void>;
 }
 
 const OFFLINE_PAGE = "/_offline/offline.html";
@@ -21,6 +29,16 @@ const INTERNAL = ["/api/world/", "/api/host/"];
 /** A world's link to its neighbours (`/w/<id>/link`, ADR 0005): between worlds inside the container only. */
 const LINK = /^\/w\/[^/]+\/link\/?$/;
 const internal = (path: string) => starts(path, INTERNAL) || LINK.test(path) || path === "/link";
+
+// GET /api/worlds: the directory's list of worlds and downloads, the same for every visitor. The
+// home page and the signed-in list ask for it on every visit, so a copy is kept: fresh for a
+// minute, and kept for up to an hour to answer from when the servers are down. The copy is per
+// Cloudflare location (caches.default is not shared across data centres), so each location misses
+// once a minute at most and each miss wakes a sleeping container; the hour is the most a copy is
+// kept, and Cloudflare may evict it sooner. Nothing else under /api/ is cached.
+const WORLDS_PATH = "/api/worlds";
+const WORLDS_FRESH_MS = 60 * 1000;
+const WORLDS_KEPT_S = 60 * 60;
 
 // What says the servers aren't there: 530 (the container didn't start), 502 (it can't be
 // reached), 504 and the 52x errors. Not 503: the directory itself says 503 when it's busy, and
@@ -127,20 +145,62 @@ async function offline(req: Request, env: Env, url: URL, upstream: Response | un
  * On to the servers; when they can't be reached, the offline answers. The visitor's address goes
  * with it: the directory counts sign-in tries by cf-connecting-ip (--behind-proxy).
  */
-async function toServers(req: Request, env: Env, url: URL): Promise<Response> {
+async function reach(req: Request, env: Env): Promise<Response | undefined> {
   const forward = new Request(req);
   const ip = req.headers.get("cf-connecting-ip");
   if (ip) forward.headers.set("cf-connecting-ip", ip);
   // the directory's fallback when cf-connecting-ip is missing; never let a visitor choose it
   forward.headers.delete("x-forwarded-for");
-  let upstream: Response | undefined;
   try {
-    upstream = await env.SERVERS.get(env.SERVERS.idFromName("vox")).fetch(forward);
+    return await env.SERVERS.get(env.SERVERS.idFromName("vox")).fetch(forward);
   } catch {
-    upstream = undefined;
+    return undefined;
   }
+}
+
+async function toServers(req: Request, env: Env, url: URL): Promise<Response> {
+  const upstream = await reach(req, env);
   if (upstream && !isDown(upstream.status)) return upstream;
   return offline(req, env, url, upstream);
+}
+
+/**
+ * GET /api/worlds. A miss goes to the servers, and that wakes the container if it is asleep: the
+ * Worker doesn't ask the Durable Object whether the container runs (every request to it starts
+ * the servers, and it has no check that doesn't). A fresh copy answers without touching the
+ * servers at all. When they are down, the last copy answers (marked no-store) instead of the 503.
+ */
+async function worldsList(req: Request, env: Env, url: URL): Promise<Response> {
+  const cache = env.CACHE ?? (caches as unknown as { default: WorldsCache }).default;
+  const key = new Request(new URL("/__cache" + WORLDS_PATH, url.origin).toString());
+  const kept = await cache.match(key).catch(() => undefined);
+  const storedAt = Number(kept?.headers.get("x-vox-stored") ?? NaN);
+  if (kept && Date.now() - storedAt < WORLDS_FRESH_MS) {
+    return worldsAnswer(await kept.text(), kept.headers.get("content-type"), "public, max-age=60");
+  }
+  const upstream = await reach(req, env);
+  if (upstream?.status === 200) {
+    const body = await upstream.text();
+    const type = upstream.headers.get("content-type");
+    const copy = new Response(body, {
+      headers: { "content-type": type ?? "application/json", "cache-control": `public, max-age=${WORLDS_KEPT_S}`, "x-vox-stored": String(Date.now()) },
+    });
+    await cache.put(key, copy).catch(() => {});
+    return worldsAnswer(body, type, "public, max-age=60");
+  }
+  if (kept && (!upstream || isDown(upstream.status))) {
+    return worldsAnswer(await kept.text(), kept.headers.get("content-type"), "no-store");
+  }
+  // the directory's own answer (a 404 or its 503) goes to the visitor as it is, never cached
+  if (upstream && !isDown(upstream.status)) return upstream;
+  return offline(req, env, url, upstream);
+}
+
+function worldsAnswer(body: string, type: string | null, cacheControl: string): Response {
+  return new Response(body, {
+    status: 200,
+    headers: { ...SECURITY, "content-type": type ?? "application/json", "cache-control": cacheControl },
+  });
 }
 
 export default {
@@ -150,6 +210,7 @@ export default {
     if (internal(path)) {
       return Response.json({ error: "not found" }, { status: 404, headers: { ...SECURITY, "cache-control": "no-store" } });
     }
+    if (path === WORLDS_PATH && req.method === "GET" && url.search === "") return worldsList(req, env, url);
     if (starts(path, DYNAMIC)) return toServers(req, env, url);
 
     // the site's files
