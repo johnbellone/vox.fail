@@ -1,3 +1,6 @@
+## 2026-12-01
+* **Update** [2026-12-01T01:11:58Z]: Updated concept `architecture/testing-and-ci.md`. — The pull request gate (ci.yml) exists; what it runs and how it was proved
+
 ## 2026-11-30
 * **Update** [2026-11-30T16:23:36Z]: Updated concept `decisions/block-state-fire-snow-collision.md`. — 0.2.1 adds the Wet state kind; wording of the snow decision corrected
 * **Update** [2026-11-30T23:13:31Z]: Updated concept `decisions/studio-intro-drawn-live.md`. — Paths after the move into the library; input held and aspect-aware framing

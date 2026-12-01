@@ -3,7 +3,7 @@ type: Process
 title: Testing and Continuous Integration
 description: "What the tests cover, how to run them (unit, integration, visual, browser end-to-end) and what CI does."
 tags: [process, testing, ci, github-actions]
-generated: { by: agent/cli, at: "2026-11-30T00:52:20Z" }
+generated: { by: agent/cli, at: "2026-12-01T01:11:58Z" }
 status: stable
 code_refs: [.github/workflows/visual.yml, .github/workflows/windows.yml, tools/test/visual_test.py, tools/test/web_e2e.py, testdata/]
 ---
@@ -42,7 +42,8 @@ Tests write into the project folder; `web_e2e.py` is not in CI; no test of the c
 ## CI (`.github/workflows/`)
 - **visual.yml**: push to `main`, pull requests, manual. Ubuntu 24.04, Mesa software Vulkan, Xvfb, `cargo build --release -p block_avatar`, `visual_test.py`; uploads the report. References came from Linux software rendering.
 - **windows.yml**: on `avatar-v*` tags (Block Avatar has its own releases; Vox uses `v*`): `cargo test --release -p block_avatar`, build, NSIS installer (`bins/block-avatar/installer/block-avatar.nsi`), portable zip (copies `docs/avatar/manual.md` as README). Never run.
-- **No workflow runs `cargo test --workspace`**, the site's tests, or the browser end-to-end test.
+- **ci.yml (the pull request gate)**: every pull request, every push to `main`, manual. Jobs `rust` (`cargo test --workspace --locked` after touching avatar-voice, `cargo check --workspace`, the wasm32 `vox-client` check, and `tools/ci/clippy_new.sh`: cargo's JSON clippy output intersected with the lines the PR adds, so old warnings do not block), `site` (site typecheck, tests and build; the edge Worker's tests, typecheck and build), `docs` (link check, `okf validate knowledge --strict --drift`, actionlint, `bash -n` of the scripts; okf v0.9.0 and actionlint v1.7.12 pinned by sha256), and `gate`, which passes only when the three passed. The owner must require `gate` on `main` in branch protection; until then it is advisory. Proved on GitHub: green on the real PR, red on a scratch branch with a failing test, red on one with a planted clippy warning.
+- **Still not run in CI**: the browser end-to-end test (`tools/test/web_e2e.py`, `editor_e2e.py`).
 
 Related: `status/test-results`, `status/verification-gaps`.
 
