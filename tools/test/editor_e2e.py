@@ -25,8 +25,18 @@ import re
 import sys
 from pathlib import Path
 
-GPU = ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-vulkan=swiftshader",
-       "--use-webgpu-adapter=swiftshader", "--use-angle=swiftshader", "--ignore-gpu-blocklist"]
+import os
+
+# Real WebGPU on the machine's GPU by default (Chrome); set VOX_E2E_SWIFTSHADER=1 for the software
+# renderer CI-style machines use. VOX_E2E_CHROME names a Chrome/Chromium binary to use instead of
+# playwright's own.
+if os.environ.get("VOX_E2E_SWIFTSHADER"):
+    GPU = ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-vulkan=swiftshader",
+           "--use-webgpu-adapter=swiftshader", "--use-angle=swiftshader", "--ignore-gpu-blocklist"]
+else:
+    GPU = ["--enable-unsafe-webgpu", "--enable-features=Vulkan,UseSkiaRenderer", "--use-angle=vulkan",
+           "--ignore-gpu-blocklist"]
+CHROME = os.environ.get("VOX_E2E_CHROME") or None
 DEFAULT_BASE = "http://127.0.0.1:7700"
 EDIT = "/edit?world=yard"
 # the editor's entity buttons read `Portal "<name>"` (labelOf in features/editor/state.ts)
@@ -86,7 +96,7 @@ async def run(out: Path, base: str) -> None:
 
     async with async_playwright() as p:
         # headed, as in web_e2e.py: headless Chromium does not put WebGPU canvases in screenshots
-        b = await p.chromium.launch(args=GPU, headless=False)
+        b = await p.chromium.launch(args=GPU, headless=False, executable_path=CHROME)
         ctx1 = await b.new_context(viewport={"width": 1280, "height": 800})
         ctx2 = await b.new_context(viewport={"width": 1280, "height": 800})
         pg = await ctx1.new_page()

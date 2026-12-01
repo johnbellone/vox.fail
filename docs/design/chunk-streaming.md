@@ -37,6 +37,9 @@ as world-scaling.md has them.
 
 ## Where we are (measured 2026-11-27)
 
+Browser numbers from a real Chrome with WebGPU (60 fps in the sea, yard and islands, joins in 1.3 to 1.7 s, the void the outlier) are in [browser-measurements-2026-12-01.md](browser-measurements-2026-12-01.md). They are from a desktop GPU, so the weak-GPU question below is still open.
+
+
 Release builds of `vox-server`; a fresh world made from each level; numbers from
 `/proc/<pid>/status` and the stored chunks.
 
