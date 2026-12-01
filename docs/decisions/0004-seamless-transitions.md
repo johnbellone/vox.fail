@@ -1,7 +1,10 @@
 # ADR 0004: Seamless transitions between worlds: falling from orbit into the sea
 
 - **Status:** proposed; amended 2026-11-28 (preparing by time, waking the destination, the live
-  echo, doorways that show their destination's state); traversing servers in general is [ADR 0005](0005-traversing-servers.md)
+  echo, doorways that show their destination's state); traversing servers in general is [ADR 0005](0005-traversing-servers.md);
+  **amended by [ADR 0007](0007-the-planet-and-limbo.md) (2026-12-02): the fall lands on the planet
+  `home` (the yard, generated), not in the sea.** Read "the sea" in decisions 5 to 10 as `home`;
+  the dark sea stays a hand-built world reached from the station.
 - **Date:** 2026-11-28
 - **Decider:** the owner
 - **Builds on:** [world-network.md](../design/world-network.md) (tickets, atlas edges);

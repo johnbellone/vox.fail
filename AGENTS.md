@@ -334,11 +334,15 @@ Proposals live in `docs/design/`. Read the relevant one before large changes:
   [far-bench-2026-11-28.md](docs/design/far-bench-2026-11-28.md) (why the march is off),
   [render-hot-path.md](docs/design/render-hot-path.md) (measured meshing costs).
 - [vehicles.md](docs/design/vehicles.md) (proposed, ADR 0006): vehicles simulated by their driver.
+- [planet.md](docs/design/planet.md) (proposed, ADR 0007): the yard becomes `home`, a generated
+  planet of tiles wrapping east to west (generator layers, places, edits-only storage), the view
+  across tile edges, planet weather with seasons and storms over local simulations, worlds as
+  RON files, the Void renamed Limbo (the white place before you spawn), the fall landing on it.
 - [name-change.md](docs/design/name-change.md) (built): changing your name, with names held.
 
-Decisions that are hard to undo are in [docs/decisions](docs/decisions/README.md) (ADRs 0001-0006:
+Decisions that are hard to undo are in [docs/decisions](docs/decisions/README.md) (ADRs 0001-0007:
 simulation in the octree, BSN scenes, Lua triggers, seamless transitions, traversing servers,
-vehicles). 0004 and 0005 step 2 are partly in code (`vox-core::travel`, `vox-server/src/doors.rs`,
+vehicles, the planet and Limbo). 0004 and 0005 step 2 are partly in code (`vox-core::travel`, `vox-server/src/doors.rs`,
 `neighbours.rs`).
 
 ## Known gaps (not yet done)

@@ -3,7 +3,7 @@ type: Decision
 title: "Decision (proposed): Seamless Transitions, Falling from Orbit into the Sea"
 description: "ADR 0004: make-before-break crossings between worlds (Prepare, a second connection, streaming through a frame, velocity in the ticket, fail safe); orbit to sea by falling through a shared planet frame, orbit's compressed high descent, edge:down and the sea's tall sky."
 tags: [decision, proposed, travel, worlds, orbit, streaming, physics]
-generated: { by: agent/mcp, at: "2026-11-28T07:04:06Z" }
+generated: { by: agent/mcp, at: "2026-12-01T21:23:16Z" }
 status: draft
 ---
 
@@ -66,6 +66,9 @@ status: draft
 
 ## Depends on
 Streaming (vox-cti.7, .8) and the far-field octree (vox-cti.12, .13).
+
+## Amended (2026-12-02)
+ADR 0007 ([the planet and Limbo](the-planet-and-limbo.md)): the fall from orbit lands on **home** (the yard as a generated planet), not the sea; read the sea in decisions 5-10 as home. The dark sea stays hand-built, reached from the station.
 
 # Related Concepts
 - [Chunks, streaming and draw distance](../architecture/chunk-streaming-design.md): streaming the far side before crossing

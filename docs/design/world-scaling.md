@@ -3,7 +3,8 @@
 Status: **partly built** · proposed 2026-11-25 · built since: zones and regions (`vox-format`),
 generated terrain and atlases of 256 m tiles, streaming by view radius (protocol 12), and
 quarter-metre blocks ([block-scale.md](block-scale.md); this document was written at 0.5 m).
-Not built: one world of 60 km, simulation owners.
+Not built: one world of 60 km, simulation owners. The planet ([planet.md](planet.md), ADR 0007)
+builds on this: stored edits only, weather in two layers, and generated ground across tile edges.
 
 ## Summary
 

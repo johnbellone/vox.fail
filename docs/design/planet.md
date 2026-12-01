@@ -1,0 +1,297 @@
+# Design: the planet, Limbo, and worlds as files (proposed)
+
+Status: **proposed**, 2026-12-02. Decision: [ADR 0007](../decisions/0007-the-planet-and-limbo.md).
+Epic: `vox-pln` (see *Beads*).
+
+Related: [world-network.md](world-network.md) (the atlas), [world-scaling.md](world-scaling.md)
+(generated terrain, stored edits, weather in two layers), [world-format.md](world-format.md)
+(levels as files), [biomes.md](biomes.md), [far-field-octree.md](far-field-octree.md),
+[ADR 0004](../decisions/0004-seamless-transitions.md) (the fall), [ADR 0005](../decisions/0005-traversing-servers.md)
+(the border margin).
+
+## Summary
+
+The yard becomes `home`, a planet made of generated 256 m tiles that wraps east to west. You see
+across tile edges, weather with seasons and storms runs over it, and you fall onto it from the
+station. The Void becomes Limbo, the white place where you wait before you spawn. Worlds are
+described in RON with binary blocks instead of JSON.
+
+## Decisions
+
+| Question | Decision |
+| --- | --- |
+| Which world | The yard becomes the planet `home`; the hand-built yard is its first place. |
+| Size | A setting. First release 200 × 200 tiles (51.2 km); raised later. |
+| Shape | Wraps east to west; ice caps end it north and south. |
+| Height | About 500 m of relief in the first release, a tall sky over the landing tile. |
+| Edge view | Generated ground across edges, plus edits within 32 m of an edge. |
+| Weather | Planet weather as a function (seasons, storms); local simulation per tile; a global simulation later. |
+| Format | RON world files, binary blocks; JSON loader kept until converted. |
+| The Void | Renamed Limbo: endless white, the place before (re)spawning. |
+| Sea | Stays a hand-built world, reached from the station. |
+| Station | Fixed above the yard. |
+
+## Coordinates
+
+- A tile is 1,024 blocks (256 m), as now (`terrain::TILE`, `octree::TILE_BLOCKS`). Tile `(i, j)`'s
+  block `(x, z)` is map block `(i * TILE + x, j * TILE + z)`, with `x, z` in `-512..512`.
+- **Wrap:** map x is taken modulo the circumference `C = width * TILE`. Every noise layer is made
+  periodic by taking its lattice index modulo `C / step`, so `C` must be a multiple of the
+  largest lattice step (the planet map's cell). The east edge of the last column of tiles leads
+  to the first.
+- **Poles:** the first and last rows of tiles are ice caps; their outer edges stay closed, as an
+  atlas edge off the map is today.
+- **Latitude** for climate and sun: `lat = (z_map / (height * TILE) - 0.5) * 180°` on a 2:1 map,
+  scaled for a square one (a setting: the map covers a band of latitudes, not necessarily the
+  whole globe).
+- Map coordinates fit `i32` blocks up to a circumference of 2.1 billion blocks (536,000 km);
+  noise works in `i64` as now.
+- **The two grids:** an atlas tile spans `-512..512`, far tiles are aligned on multiples of
+  1,024, so a tile covers parts of four far tiles. Generation doesn't care. If neighbours' far
+  tiles are ever forwarded byte for byte, align the far grid for planet worlds first (decide
+  before the planet's first release; recorded as an open question).
+
+## The generator
+
+All in `vox-core` (wasm-safe, no engine), integer or exactly rounded `f32` (`+ - * /` only), with
+golden tests natively and on wasm.
+
+### Layers
+
+1. **Planet map** (`vox-core::planet`), built once per (seed, version, size) and cached
+   (`OnceLock` per key on the server; the client builds it lazily for the orbit view):
+   - a grid of cells a few km across (for 51.2 km, 128 × 128 cells of 400 m; for larger
+     planets, cells grow so the grid stays about 4,096 × 2,048 or smaller);
+   - **continents:** very low-frequency warped noise, thresholded to a land fraction from
+     `planet.ron`;
+   - **mountains:** ridges along the borders of cellular (Voronoi) cells standing for plates,
+     height from the plates' assigned motion;
+   - **erosion:** a fixed number of integer hydraulic-erosion passes on the grid only;
+   - **rivers:** flow directions and accumulation on the eroded grid; cells past a threshold
+     are river courses;
+   - **climate base:** temperature from latitude and height; moisture from distance to the sea
+     along the prevailing wind, reduced behind ridges.
+2. **Regional:** the planet map interpolated smoothly to blocks, plus hills and valleys tens of
+   km across; river channels cut along the courses, so they line up across tiles.
+3. **Local:** today's `base_height` octaves (256 m, 64 m, 16 m) added on top, then the biome
+   shaping (`biome::shape`, blended on the 16 m grid as now), then ground relief (shader).
+4. **Biomes:** chosen from temperature, moisture, height and distance to the coast. New in
+   `data/biomes.json`: mountain (stone, gravel), alpine (snow over stone, low pines), ice cap,
+   jungle, savanna, deep ocean. Plants as now (`biome::plant`, `vox-art::grow`).
+5. **Blocks:** `terrain::chunk(gen, key) -> Chunk` makes one chunk; `terrain::fill` becomes a
+   loop over chunks, and a test holds them equal. Chunks wholly below `surface - depth` are
+   stone and made only when asked for (someone digging).
+
+### Places
+
+A place is a hand-made piece set into the ground: `places/<name>.ron` names its map position,
+its size, its blocks (zone blobs), how it meets the ground (`flatten` within its footprint,
+`blend` radius to the generated ground outside), and its entities (portals, spawn, props). The
+generator applies places after the local layer, so the yard stands on flattened ground that
+eases into the hills round it. Places are listed in `world.ron`; a tile asks the list which
+places touch it.
+
+### Versions and tuning
+
+- `planet.ron` holds the numbers (land fraction, mountain height, erosion passes, river
+  threshold, climate bands, tilt, storm frequency and strength).
+- `terrain::VERSION` (new), `biome::VERSION` (now 1, becomes 2), `relief::VERSION` pin the code.
+  A tile's settings record the versions it was made with; a tile made by an older version keeps
+  its stored edits but its unbuilt ground follows the version it records.
+- Tooling: `cargo run -p vox-core --example planet_map -- --seed 7 --out /tmp/planet.png`
+  writes the map (height, biomes, rivers, climate) for review; statistics tests hold the land
+  fraction, biome shares and highest peak within ranges.
+
+## Storage: edits only
+
+- A planet tile's database stores the blocks that differ from generation (chunk by chunk: a
+  chunk is stored only once edited; on load, stored chunks replace generated ones).
+- Snapshots (`vox-format`) store the same: edited chunks only.
+- Per-block state (snow, char, wet) is stored as now; snow and wet on unedited chunks come from
+  the catch-up (below).
+
+## Seeing across edges
+
+### Layer A: generated ground
+
+- **Server:** for a planet world, `interest.rs` and `far.rs` stop cutting the view at the
+  world's bounds and cut it at the map instead. Chunks outside the bounds are generated
+  (`terrain::chunk`) and sent as **borrowed** chunks (a flag in the chunk message, or a new
+  message: a protocol bump). Far tiles outside the bounds are built from generated chunks or
+  straight from the height field.
+- **Cost:** generation runs off the world thread (a task per request, results back over a
+  channel), and a cache per planet in `vox-host` holds generated far tiles by map key, so the
+  tiles round one edge share them. Bandwidth stays within the view's budget (`FAR_SHARE`).
+- **Client:** keeps borrowed chunks in the view but not in the world's edit rules: drawn, no
+  collision (you cross before reaching them), no picking. Biomes and plants already work from
+  map coordinates (`"biomes": {"origin"}`), so they carry on across the edge; check it.
+
+### Layer B: edits within 32 m
+
+- Over the neighbour link (`vox-server/src/neighbours.rs`, now heartbeat only), each tile sends
+  its neighbour the edited chunks within 32 m of their shared edge on connect, and each edit
+  there as it happens. The receiving tile lays them over its generated borrowed chunks and
+  sends them to its players. This is the chunk part of `vox-7jh.2`.
+- A neighbour that isn't running has no link; its stored edits are read from its database
+  (read-only) when the link can't be made, so a stopped tile's builds still show.
+
+## Weather
+
+### Planet weather (a function)
+
+`vox-core::planet_weather`, behind a trait:
+
+```rust
+pub trait PlanetWeather {
+    /// The large-scale air at map column (x, z), time t (planet seconds).
+    fn at(&self, x: i32, z: i32, t: i64) -> Synoptic;
+}
+pub struct Synoptic { temperature, humidity, wind: [f32; 2], cloud, rain, snow, storm, lightning }
+```
+
+- **Climate:** the planet map's base, shifted by **season** (axial tilt; the year length from
+  `world.ron`) and time of day (sun height from latitude and local time).
+- **Winds:** prevailing by latitude band (easterlies near the equator, westerlies in the middle
+  latitudes, polar easterlies), turned by systems.
+- **Systems:** highs and lows placed by a seeded hash on a coarse space-time lattice, each with
+  a strength and life, carried by the band's wind; fronts along the boundaries between warm and
+  cold air masses; rain where air rises (lows, fronts, windward slopes), dry in rain shadows.
+- **Severe:** storms (strong lows with lightning), blizzards (cold lows), high winds; their
+  frequency and strength from `planet.ron`, by season.
+- Deterministic and cheap: evaluated for 32 × 32 columns per local step, for the far field's
+  clouds, and for the orbit shader.
+
+### Local weather (the simulation)
+
+`vox-core::weather` keeps its physics. For planet worlds:
+
+- **Forcing:** the pull towards the climate uses `Synoptic` at each column, not one `Climate`.
+- **Open edges:** air enters from the planet layer on the side the wind comes from; out-flowing
+  edges are free. Over the link, neighbours swap edge columns each step (`vox-7jh.2`'s weather
+  part), blended with the planet layer.
+- **Ground-following grid:** each column's bottom is the ground height there (from the
+  generator), so the 50 m of air follows hills.
+- **Hand-built worlds** keep the periodic grid and one climate (a setting: `"weather": {"edges":
+  "wrap"}`, the default).
+
+### Severe weather in the game
+
+- **Lightning:** the local simulation turns `lightning` into strikes at seeded points on the top
+  block; a strike on something that burns lights it through the fire rules (`sim.rs`, `may_burn`
+  keeps fire out of plots its starter couldn't build in; a strike has no starter, so it never
+  starts fire in a plot).
+- **Blizzards** lower visibility through the existing fog (`weather::visibility`).
+- **High winds** push the flames, water and plants that already follow the wind.
+- No damage to players until health exists.
+
+### The clock
+
+- One planet clock: `t = now - epoch` in planet seconds, scaled by the day length in
+  `world.ron`. Local time of day from longitude; the sun from local time, latitude and season.
+- Every tile, the orbit world and the client agree because it comes from wall time and the
+  world file; the server sends the epoch and scales in the world's settings.
+
+### Catching up
+
+A tile that wakes works out its snow cover, puddles and ground wetness from the planet layer
+over the time it was stopped (integrated on a coarse time step), instead of resuming as left.
+
+### Later: the global simulation
+
+A coarse simulation (2D, cells of the planet map) owned by `vox-host`, stepped continuously,
+saved, sent to its worlds, implementing `PlanetWeather`; chosen with `weather: Simulation` in
+`world.ron`. Not in this build.
+
+## Worlds as files
+
+```
+data/worlds/
+  home/
+    world.ron          name, about, generator: Planet { version, seed, size, wrap },
+                       clock { day_s, year_days, epoch, tilt }, sky, falling { gravity,
+                       terminal, max_fall }, weather: Formula { version } | Simulation,
+                       hotbar, places: ["yard", "crypt-gate"]
+    planet.ron         the generator's numbers
+    places/yard.ron    { at: (tile, offset), size, flatten, blend, entities }
+    places/yard.blocks zone blobs (vox-format)
+  limbo/  islands/  sea/  orbit/
+    world.ron          settings and entities
+    zones/<x>_<z>.ron  entities by zone
+    zones/<x>_<z>.blocks
+```
+
+- **Reader:** `vox-format::level` (world-format.md's crate plan), used by `vox-server` and
+  `vox-host` instead of `vox-core::level` for converted worlds; `--seed` takes a world folder.
+- **Converter:** `cargo run -p vox-format --bin vox-convert -- data/levels/islands.json
+  data/worlds/islands/` reads the JSON level through `vox-core::level::apply` and writes the
+  folder; round-trip test: the same blocks and entities.
+- The Python builders stay until each world has a Rust or hand-edited source; their output is
+  converted.
+
+## Limbo
+
+- **Look:** floor, fog and sky the same white, so there is no horizon; soft shadows under
+  players; no moons, pillars, monoliths, stair or doorways. A `limbo` sky style replaces `void`
+  (`outdoors.rs` `Style::Void`); `"sky": "void"` is read as `limbo`.
+- **World:** a flat floor, no building (no hotbar, edits refused), shared.
+- **Flow:** join, fall out, `/respawn` (and later death) send you to Limbo with a ticket; a
+  Respawn button is enabled after a short wait (5 s to start), and you are respawned
+  automatically after a longer one (60 s to start). Limbo asks the directory where you go
+  (`POST /api/world/respawn`, world secret): the station, then the fall, when you have no
+  respawn point; your respawn point otherwise.
+- **Rename:** world id `void` → `limbo` everywhere (about seventy files: servers, host, directory,
+  site, tests, deploy, docs). `/w/void/ws` and port 7780 stay as aliases for a release. On
+  vox.fail: `void.db` is restored once and renamed `limbo.db` (start.sh), and the directory's
+  stored references to `void` are rewritten in a migration.
+- **The hub moves:** the islands' and sea's doorways to the station's hub; the Crypt's Low Door
+  becomes a place on the planet near the yard. The front page watches the landing tile.
+
+## The fall
+
+ADR 0004 decisions 5 to 10 with `home` for the sea: `orbit` and `home` share the planet frame;
+the station hangs over the yard's place; the landing tile's bounds reach 2 km up; `edge:down`
+leads there; the orbit sky shader draws the planet map's colours and the planet weather's
+clouds for the true altitude. Its beads stay in `vox-81l`, retargeted.
+
+## Deployment
+
+- `deploy/docker/start.sh` restores only `<name>.db`; planet tiles live in
+  `<data>/atlas-home/<i>-<j>.db`. Restore those folders too (Litestream replicates each
+  database), and measure the cost of many small databases in R2 before raising the planet size.
+- `host.args`: `--atlas home=200x200@<seed>` (or the world file), `--world limbo@7780`; the
+  directory gets the same.
+- The front page's live view (`LiveWorld.tsx`) and `play-local.sh` follow the new names.
+
+## Budgets (to measure)
+
+| What | First target |
+| --- | --- |
+| Planet map build (51.2 km) | under 1 s, once per process |
+| One generated chunk | under 0.2 ms native |
+| One generated far tile at depth 9 | under 20 ms, off the world thread |
+| Planet weather for 32 × 32 columns | under 0.5 ms a step |
+| Waking a tile (catch-up) | under 50 ms |
+
+## Phases
+
+1. **Limbo:** rename, look, respawn flow, hub moved. (Independent of the rest.)
+2. **Format:** world files, reader, converter, every level converted, JSON loader kept.
+3. **Generator:** planet map, layers, chunks, wrap, poles, versions, map tool.
+4. **Planet:** `home` from its world file, the yard as a place, edits-only storage, directory,
+   deploy, front page.
+5. **Edge view A**, then **B**.
+6. **Weather:** clock, planet weather, local forcing, open edges, ground-following grid,
+   severe weather, catch-up, client drawing.
+7. **The fall** (`vox-81l`, retargeted to `home`).
+
+## Beads
+
+Epic `vox-pln`, one child per phase; each phase is split into writer-sized beads (files,
+steps, acceptance command) when it starts. The fall's beads stay in `vox-81l`.
+
+## Open questions
+
+- Align the far-tile grid to atlas tiles on planet worlds (only needed to forward far tiles)?
+- The planet's full size, and storage cost of many tile databases in R2.
+- Respawn points (beds, beacons) and health.
+- The global weather simulation's grid and owner.

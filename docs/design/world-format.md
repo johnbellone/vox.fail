@@ -340,6 +340,9 @@ having. What changed from the measurements:
 
 ## Levels as files
 
+Taken further by [planet.md](planet.md) (ADR 0007): world folders with `world.ron`, a
+generator's `planet.ron` and *places* (hand-made pieces set into generated ground).
+
 The hand-built levels become authored zones:
 
 ```

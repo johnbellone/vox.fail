@@ -3,7 +3,7 @@ type: Fact
 title: "Worlds, Levels and Blocks"
 description: "The level file format, the block palette, the three shipped worlds and how portals connect them."
 tags: [worlds, levels, blocks, portals]
-generated: { by: agent/mcp, at: "2026-11-28T03:21:57Z" }
+generated: { by: agent/mcp, at: "2026-12-01T21:23:16Z" }
 status: stable
 code_refs: [data/levels/, data/blocks.json, assets/blocks/tiles/, tools/assets/build_void.py, tools/assets/build_islands.py, tools/assets/build_blocks.py]
 ---
@@ -37,6 +37,9 @@ User levels go in `levels/` in the user folder (`set:<file>` in the avatar app).
 - **The yard** (`yard.json`): a back-yard set with an earth sky, and a doorway back.
 - **The islands** (`islands.json`, `tools/assets/build_islands.py`): the Threshold, Ember Wastes, Crystal Hollow, Shattered Keep, The Dark, Magma Falls, bridges, and 44 islets.
 - **The dark sea** (`sea.json`) and **orbit** (`orbit.json`), plus the Crypt dungeon (`dungeons/crypt.json`).
+
+## Planned (ADR 0007, not built)
+The Void is to be renamed **Limbo** (white, no doorways, the place before spawning); the yard becomes **home**, a generated planet with the yard as its first place; the islands and sea doorways move to the station. See [the planet and Limbo](../decisions/the-planet-and-limbo.md).
 
 ## Portals
 - Walk towards a doorway and an echo fades in; walk through and you arrive at the matching point, facing on.
