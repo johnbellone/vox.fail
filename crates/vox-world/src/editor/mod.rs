@@ -139,6 +139,11 @@ pub struct EditorState {
 }
 
 impl EditorState {
+    /// Whether the fill sent as `id` still waits for its answer.
+    pub fn fill_pending(&self, id: u32) -> bool {
+        self.fills_out.contains(&id) || self.fill_answers.iter().any(|a| a.0 == id)
+    }
+
     /// A Welcome into `world`: what the page heard and what it waits on is about the last world,
     /// so forget it. The entities arrive again and are all reported as new. Edits still in flight
     /// are dropped without a refusal: the page drops its pending refs on `ready`, so there is

@@ -45,11 +45,19 @@ interface Props {
 
 /** The Box tool's box: its size, its cells, why the rules refuse it (if they do), and the Fill button. */
 function BoxSection({ box, lastFill, onFill }: { box: BoxSpan | null; lastFill: FillDone | null; onFill: () => void }) {
+  const filled = lastFill && (
+    <Text fz="sm" aria-live="polite">
+      {`Filled: ${lastFill.changed} changed, ${lastFill.left} left`}
+    </Text>
+  );
   if (box === null) {
     return (
-      <Text c="moon.5" fz="sm">
-        Press on a block face and drag to mark a box.
-      </Text>
+      <Stack gap="xs">
+        <Text c="moon.5" fz="sm">
+          Press on a block face and drag to mark a box.
+        </Text>
+        {filled}
+      </Stack>
     );
   }
   const [w, h, d] = boxSize(box);
@@ -67,11 +75,7 @@ function BoxSection({ box, lastFill, onFill }: { box: BoxSpan | null; lastFill: 
       <Button size="sm" onClick={onFill} disabled={box.why !== null}>
         Fill
       </Button>
-      {lastFill && (
-        <Text fz="sm" aria-live="polite">
-          {`Filled: ${lastFill.changed} changed, ${lastFill.left} left`}
-        </Text>
-      )}
+      {filled}
     </Stack>
   );
 }

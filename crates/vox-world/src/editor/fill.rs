@@ -362,6 +362,8 @@ pub fn box_tool(
             let (min, max) = box_from_drag(start, target.unwrap_or(end), 1);
             BoxState::Sized { min, max }
         }
+        // a fill whose answer can no longer come (the editor forgot it on a new link) lets go
+        BoxState::Sent { id, .. } if !state.fill_pending(id) => BoxState::Idle,
         BoxState::Sent { .. } => tool.state,
         BoxState::Sized { min, max } => match target {
             Some(t) if press => BoxState::Dragging { start: t, end: t },

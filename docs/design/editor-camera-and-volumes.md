@@ -231,9 +231,10 @@ becomes a new step. The page's undo and redo cover block work at last.
   come across the bridge from `vox-6iq.4.10`). Enter or the page's Fill button sends it with
   the page's mode and block; Esc drops it.
 - **The Blocks tool, as brushes**: a brush size of 1 block, 1 m, 2 m or 4 m. A click is one
-  `Fill` (Solid, the size's cube aligned to its own grid, on the clicked face's outer side;
-  break is the same with block 0); holding and dragging sends one per new cell under the
-  pointer. A 1-block brush is a 1 × 1 × 1 fill, so blocks too have no reach limit in edit mode
+  `Fill` of the size's cube aligned to its own grid, on the clicked face's outer side. A place
+  fills only the cube's air (`Replace { from: 0 }`), so a big brush never overwrites what is
+  there; a break is Solid with block 0 on the clicked side. Holding repeats the click at the
+  build repeat's pace, one fill each. A 1-block brush is a 1 × 1 × 1 fill, so blocks too have no reach limit in edit mode
   and can be undone.
 - **The bridge** (`editor/bridge.rs`, mirrored in `apps/site/src/game/editor.ts` and
   `editor.samples.json`): commands `Tool { tool: "box" }`, `FillMode { mode, from? }`,

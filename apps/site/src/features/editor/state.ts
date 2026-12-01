@@ -153,7 +153,8 @@ export function toolStateOf(t: ToolState, e: Event): ToolState {
     case "ready":
       return { ...t, fillMode: "solid", replaceFrom: null, box: null, lastFill: null };
     case "box":
-      return { ...t, box: { min: e.min, max: e.max, cells: e.cells, why: e.why } };
+      // a new box (none was shown) starts afresh: the last fill's count belongs to the old one
+      return { ...t, box: { min: e.min, max: e.max, cells: e.cells, why: e.why }, lastFill: t.box === null ? null : t.lastFill };
     case "no_box":
       return { ...t, box: null };
     case "fill_done":

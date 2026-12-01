@@ -139,7 +139,8 @@ pub fn controls(
     let fly_speed = if edit { crate::editor::camera::EDIT_FLY } else { FLY };
     // with an editor tool that takes the click (Select picks, Portal places a doorway: see
     // Tool::consumes_click) a click neither breaks a block nor walks to the point
-    let click_taken = editor.as_ref().and_then(|e| e.tool).is_some_and(|t| t.consumes_click());
+    // in play mode (the editor's view let go) the clicks are the player's own again
+    let click_taken = view_on && editor.as_ref().and_then(|e| e.tool).is_some_and(|t| t.consumes_click());
     // no props in the world (or none loaded): the blocks alone stop the body
     let no_props = Occupancy::default();
     let occupancy = props.as_ref().map_or(&no_props, |p| &p.0);

@@ -226,9 +226,12 @@ impl History {
                 self.redo.push_back(step);
             }
             Some(Sent::Taken { step, undo: false }) => {
-                // the fill is redone under `id`: its undo names this number now
+                // the fill is redone under `id`: its undo names this number now. A redo that wrote
+                // nothing is kept by the server for no undo, so it is no step here either
                 self.flight = None;
-                self.push_undo(Step { build: Some(id), ..step });
+                if changed > 0 {
+                    self.push_undo(Step { build: Some(id), ..step });
+                }
             }
             _ => {}
         }
@@ -1020,6 +1023,20 @@ mod tests {
         // answered, but it wrote no cell: the undo on top is still the entity change
         assert!(h.fill_done(2, 0));
         assert_eq!(h.take_next(3, true), Some(Next::Command(set(4, at(1.0), 5))));
+    }
+
+    #[test]
+    fn editor_undo_a_redo_that_changed_nothing_is_no_step() {
+        let mut h = History::default();
+        h.sent_fill(2, box_spec(4));
+        assert!(h.fill_done(2, 1));
+        assert_eq!(h.take_next(3, true), Some(Next::Unbuild(2)));
+        assert!(h.fill_done(3, 1));
+        assert_eq!(h.take_next(4, false), Some(Next::Fill(box_spec(4))));
+        // someone filled the box meanwhile: the redo writes nothing, and the server keeps nothing
+        assert!(h.fill_done(4, 0));
+        assert!(!h.in_flight());
+        assert_eq!(h.take_next(5, true), None);
     }
 
     #[test]

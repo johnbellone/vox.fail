@@ -14,7 +14,10 @@ The flow: sign up an account and make a character; open /edit?world=yard; hold t
 mark a spot on the canvas and create a portal toward the void (or pair it with one of the
 account's own portals when no world is allowed); see its row in the entity list. A second
 browser context signs up another account and sees that row on its own /edit?world=yard page.
-Then the first account marks a spot outside the plot and the refusal's reason shows in the form.
+The first account then marks a box with the Box tool (a drag on the canvas), raises it twice with
+ArrowUp, and fills it: the Inspector's "Filled: N changed, M left" shows N > 0. Undo puts the
+blocks back. Last, the first account marks a spot outside the plot and the refusal's reason shows
+in the form.
 
 Writes a screenshot of each step and console.log to OUT_DIR. Exits non-zero if a step fails.
 With no arguments it prints this usage and exits 0; playwright is imported only for a run.
@@ -72,6 +75,22 @@ async def mark_spot(pg, dx: float = 0, dy: float = 0) -> None:
     await pg.mouse.move(x, y)
     await pg.wait_for_timeout(800)
     await pg.mouse.click(x, y)
+
+
+async def drag_box(pg, dx: float = 40, dy: float = 40, steps: int = 8) -> None:
+    """Presses the mouse at the canvas centre (on a block face, for the Box tool), drags dx, dy
+    pixels in a few steps, and releases."""
+    box = await pg.locator("#editor-game").bounding_box()
+    x = box["x"] + box["width"] / 2
+    y = box["y"] + box["height"] / 2
+    await pg.mouse.move(x, y)
+    await pg.wait_for_timeout(300)
+    await pg.mouse.down()
+    for i in range(1, steps + 1):
+        await pg.mouse.move(x + dx * i / steps, y + dy * i / steps)
+        await pg.wait_for_timeout(50)
+    await pg.mouse.up()
+    await pg.wait_for_timeout(500)
 
 
 async def run(out: Path, base: str) -> None:
@@ -133,7 +152,29 @@ async def run(out: Path, base: str) -> None:
             await other.get_by_role("button", name=f'Portal "{portal}"').wait_for(state="visible", timeout=30000)
             await other.screenshot(path=str(out / "4_second_page.png"))
 
-            # 6. a refusal: a portal outside the plot is refused, and the reason shows in the form
+            # 6. a box fill and its undo: the Box tool marks a box, ArrowUp raises it, Fill writes
+            #    it (the form reports the cells changed), and Undo puts the blocks back
+            await pg.get_by_role("button", name="Box", exact=True).click()
+            await drag_box(pg)
+            await pg.keyboard.press("ArrowUp")
+            await pg.wait_for_timeout(300)
+            await pg.keyboard.press("ArrowUp")
+            await pg.wait_for_timeout(500)
+            await pg.screenshot(path=str(out / "6_box.png"))
+            await pg.get_by_role("button", name="Fill", exact=True).click()
+            filled = pg.get_by_text(re.compile(r"Filled:")).first
+            await filled.wait_for(state="visible", timeout=15000)
+            text = (await filled.inner_text()).strip()
+            m = re.search(r"Filled: (\d+) changed", text)
+            if not m or int(m.group(1)) <= 0:
+                raise AssertionError(f"the fill changed no blocks: {text!r}")
+            print("fill:", text)
+            await pg.screenshot(path=str(out / "6_filled.png"))
+            await pg.get_by_role("button", name="Undo", exact=True).click()
+            await pg.wait_for_timeout(3000)
+            await pg.screenshot(path=str(out / "6_undone.png"))
+
+            # 7. a refusal: a portal outside the plot is refused, and the reason shows in the form
             await mark_spot(pg, dx=60, dy=60)
             dialog = pg.get_by_role("dialog", name="New portal")
             await dialog.wait_for(state="visible", timeout=15000)
@@ -148,7 +189,7 @@ async def run(out: Path, base: str) -> None:
             if not text:
                 raise AssertionError("the refusal shows no reason")
             print("refusal:", text)
-            await pg.screenshot(path=str(out / "5_refused.png"))
+            await pg.screenshot(path=str(out / "7_refused.png"))
             print("ok")
         except Exception as e:  # noqa: BLE001 - every failure is a failed run
             await pg.screenshot(path=str(out / "failed.png"))
