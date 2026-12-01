@@ -15,11 +15,18 @@
 //! `--steam-sign-in` (or Steam starting the game) signs in with the Steam client's ticket instead
 //! of a token, through the directory (`--directory`, default `https://vox.fail`). It needs the
 //! `steam` feature (`steam.rs`); without it the start says so and goes on as a guest.
+//!
+//! Without a token on the command line, the client uses a `vox://login/<code>` link if one is
+//! given (the site's "Open in the desktop app" button), else the code saved by an earlier start
+//! (`launch.rs`). A code given by `--token` or `VOX_TOKEN` is saved for the next start; a link's
+//! code is used for that start only. An expired code is ignored and the next source is tried.
 
 // a release build on Windows opens no console window beside the game (as block_avatar)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod applog;
+#[cfg(not(target_arch = "wasm32"))]
+mod launch;
 #[cfg(not(target_arch = "wasm32"))]
 mod steam;
 
@@ -34,14 +41,17 @@ const DEFAULT_DIRECTORY: &str = "https://vox.fail";
 fn main() {
     // first, so that what happens after it (and any panic) reaches vox.log
     applog::init();
+    // settings, bindings and levels share vox.log's folder (the program's, or the player's own
+    // for a Steam or macOS install: applog::user_dir)
+    vox_world::files::set_user_dir(applog::user_dir());
     let args: Vec<String> = std::env::args().collect();
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned());
     let root = find_root();
     vox_world::files::set_base(root.clone());
-    let token = arg("--token").or_else(|| std::env::var("VOX_TOKEN").ok()).filter(|t| !t.trim().is_empty());
-    // no token given: a Steam player signs in with Steam, if asked (or Steam started the game)
     #[cfg(not(target_arch = "wasm32"))]
-    let token = token.or_else(|| steam::sign_in_if_asked(&args, &arg("--directory").unwrap_or_else(|| DEFAULT_DIRECTORY.into())));
+    let token = launch_token(&args, arg("--token"), std::env::var("VOX_TOKEN").ok(), &arg("--directory").unwrap_or_else(|| DEFAULT_DIRECTORY.into()));
+    #[cfg(target_arch = "wasm32")]
+    let token = arg("--token").or_else(|| std::env::var("VOX_TOKEN").ok()).filter(|t| !t.trim().is_empty());
     let start = vox_client::Start {
         url: vox_world::client::ws_url(&arg("--world").unwrap_or_else(|| DEFAULT_WORLD.into())),
         token,
@@ -59,6 +69,40 @@ fn main() {
     }
     .from_token();
     vox_client::app(start, root.join("assets").to_string_lossy().into_owned()).run();
+}
+
+/// The launch code for this start, in order: `--token`, `VOX_TOKEN`, a `vox://login` link anywhere
+/// on the command line, the Steam sign-in (when asked, or Steam started the game), and the code an
+/// earlier start saved. A code from `--token` or `VOX_TOKEN` is saved for the next start; a link's
+/// is not, because any web page can open a link. Each code is checked for its expiry first (in
+/// `launch::first_good`), so an expired one is skipped and the next source is tried.
+#[cfg(not(target_arch = "wasm32"))]
+fn launch_token(args: &[String], flag: Option<String>, env: Option<String>, directory: &str) -> Option<String> {
+    let dir = vox_world::files::user_dir();
+    let now = launch::now_unix();
+    let mut handed = Vec::new();
+    for (source, code) in [("--token", flag), ("VOX_TOKEN", env)] {
+        if let Some(code) = code.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()) {
+            handed.push(launch::Handed { source, code, link: false });
+        }
+    }
+    for code in args.iter().filter_map(|a| launch::parse_launch_url(a)) {
+        handed.push(launch::Handed { source: "a link", code, link: true });
+    }
+    let mut notes = Vec::new();
+    let good = launch::first_good(&handed, now, &mut notes);
+    for note in &notes {
+        vox_world::note!("{note}");
+    }
+    if let Some((h, name)) = good {
+        if h.link {
+            vox_world::note!("[launch] signing in as {name} from a link");
+        } else {
+            launch::remember(&dir, &h.code);
+        }
+        return Some(h.code);
+    }
+    steam::sign_in_if_asked(args, directory).or_else(|| launch::load_saved(&dir, now))
 }
 
 /// The far-field overrides as `key=value` pairs: `--far-<key>` on the command line, else the

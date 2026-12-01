@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { api, findCast, messageOf, post } from "../../api/client";
 import { useApi } from "../../api/hooks";
 import type { Catalogue, Me, Token, Wallet, Worlds } from "../../api/types";
+import { launchUrl } from "./launchUrl";
 import { NameChange } from "./NameChange";
 import { SITES } from "./SignIn";
 
@@ -61,7 +62,7 @@ export function SignedIn({ me, onSignOut, onChanged }: { me: Me; onSignOut: () =
         </Title>
         <Text c="moon.5" fz="sm">
           {downloads.length
-            ? "The desktop app looks better and runs faster. Download it, then paste your launch code into it."
+            ? "The desktop app looks better and runs faster. Download it, then copy your launch code and paste it after --token when you start it."
             : "Running the desktop app from source? Copy your launch code and start it with: vox-client --token <code>"}
         </Text>
         {downloads.length > 0 && (
@@ -102,51 +103,81 @@ export function SignedIn({ me, onSignOut, onChanged }: { me: Me; onSignOut: () =
   );
 }
 
-/** Fetch a launch code (a sign-in token for the desktop app) and copy it. */
+/**
+ * A launch code (a sign-in token for the desktop app). Copying it is the main way in: the app
+ * takes it after --token. The app button is secondary, and only works where the installer has
+ * registered the vox:// link.
+ */
 function LaunchCode() {
   const [code, setCode] = useState<string>();
   const [note, setNote] = useState<string>();
-  if (code) {
-    return (
-      <Group gap="sm">
-        <CopyButton value={code}>
-          {({ copied, copy }) => (
-            <Button variant="default" size="xs" onClick={copy}>
-              {copied ? "Copied" : "Copy launch code"}
-            </Button>
-          )}
-        </CopyButton>
-        <Text c="moon.5" fz="sm">
-          It works for a day.
-        </Text>
-      </Group>
-    );
-  }
+  // one code per visit: the first button to need it fetches it, the others reuse it
+  const fetchCode = async () => {
+    if (code) return code;
+    const t = await post<Token>("/api/token");
+    setCode(t.token);
+    return t.token;
+  };
   return (
-    <Group gap="sm">
-      <Button
-        variant="default"
-        size="xs"
-        onClick={async () => {
-          try {
-            const t = await post<Token>("/api/token");
-            await navigator.clipboard.writeText(t.token).then(
-              () => setNote("Copied. It works for a day."),
-              () => setNote(undefined),
-            );
-            setCode(t.token);
-          } catch (err) {
-            setNote(messageOf(err));
-          }
-        }}
-      >
-        Copy launch code
-      </Button>
+    <Stack gap="xs">
+      <Group gap="sm">
+        {code ? (
+          <CopyButton value={code}>
+            {({ copied, copy }) => (
+              <Button size="xs" onClick={copy}>
+                {copied ? "Copied" : "Copy launch code"}
+              </Button>
+            )}
+          </CopyButton>
+        ) : (
+          <Button
+            size="xs"
+            onClick={async () => {
+              try {
+                const token = await fetchCode();
+                await navigator.clipboard.writeText(token);
+                setNote("Copied.");
+              } catch (err) {
+                setNote(messageOf(err));
+              }
+            }}
+          >
+            Copy launch code
+          </Button>
+        )}
+        <Button
+          variant="default"
+          size="xs"
+          onClick={async () => {
+            try {
+              const url = launchUrl(await fetchCode());
+              if (!url) {
+                setNote("This code can't be opened in the app. Copy it and run vox-client --token <code>.");
+                return;
+              }
+              setNote("If nothing happens, copy the code instead.");
+              window.location.href = url;
+            } catch (err) {
+              setNote(messageOf(err));
+            }
+          }}
+        >
+          Open in the desktop app (if installed)
+        </Button>
+        {code && (
+          <Text c="moon.5" fz="sm">
+            It works for a day.
+          </Text>
+        )}
+      </Group>
+      <Text c="moon.5" fz="sm">
+        The open button works only where the desktop app's installer has registered the vox:// link.
+      </Text>
       {note && (
         <Text c="moon.5" fz="sm">
           {note}
         </Text>
       )}
-    </Group>
+    </Stack>
   );
 }

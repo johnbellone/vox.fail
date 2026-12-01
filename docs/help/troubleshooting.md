@@ -40,8 +40,16 @@ open the page again.
 
 **Cause:** a launch code lasts a day. An older code is no longer valid.
 
+A code you gave with `--token` or `VOX_TOKEN` is saved in `launch-code.txt`, in the Vox folder
+(see [Where is the log?](#where-is-the-log)). The next start uses it when you give no code. An
+expired saved code is ignored, and you join as a guest. A code that came in by a `vox://` link is
+used for that start only and is not saved.
+
 **Fix:** open the start page again and copy a new code. Then run
 `vox-client --token <code>`.
+
+To forget a saved code, close the game and delete `launch-code.txt` from the Vox folder. The next
+start then joins as a guest unless you give a code.
 
 ## I walked into a portal and I am back where I started
 
@@ -96,11 +104,18 @@ is a crash. The file stops growing at 8 MB, after one line that says `log full`.
 
 The Vox folder is:
 
-- the folder that holds `vox-client`, when you can write to it (a portable copy, or running from
-  source);
+- for a Steam install (Windows, Linux or macOS), or the macOS app (`Vox.app`): your own folder,
+  `%APPDATA%\Vox` on Windows, `~/Library/Application Support/Vox` on macOS, and
+  `$XDG_DATA_HOME/vox` (or `~/.local/share/vox`) on Linux. Steam replaces the game's folder on an
+  update, and a Mac app's contents are signed, so neither is used for your files;
+- otherwise, the folder that holds `vox-client`, when you can write to it (a portable copy, or
+  running from source);
 - otherwise, for an installed copy: `%APPDATA%\Vox` on Windows, `~/Library/Application Support/Vox`
   on macOS, and `$XDG_DATA_HOME/vox` (or `~/.local/share/vox`) elsewhere.
 - `VOX_HOME`, if it is set, is always used instead.
+
+Your key bindings, voice and emote settings, and your own levels are kept in the same folder as
+`vox.log`.
 
 The Windows build has no console window, so this file is the only place its messages go. If a
 problem happened and you have started the game again since, the problem is in `vox.prev.log`.

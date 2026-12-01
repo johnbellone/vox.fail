@@ -193,8 +193,10 @@ pub fn app(start: Start, assets: String) -> App {
         detail
     })
     .insert_resource(
+        // the start decides the token: on the desktop a launch code refused as expired is
+        // `None` here, and must not fall back to the one `new` read from `--token`/`VOX_TOKEN`
         world::WorldClient::new(Some(start.url.clone()), start.name.clone())
-            .with_token(start.token.clone())
+            .with_start_token(start.token.clone())
             .watching(start.watch),
     )
     .insert_resource(WorldRender { level, shadows: true, outdoors: false, env_maps: !cfg!(target_arch = "wasm32") })
@@ -862,6 +864,17 @@ mod tests {
         // nothing to go on: someone to be anyway
         let s = Start { url: "ws://x/ws".into(), ..default() }.from_token();
         assert_eq!(s.model, "models/reporter.glb");
+    }
+
+    #[test]
+    fn the_browser_start_token_reaches_the_world() {
+        // the page sends `token` in its Start JSON (`start` above); it goes through `from_token`
+        // and then `with_start_token`, as on the desktop
+        let s: Start = serde_json::from_str(r#"{"url":"ws://x/ws","token":"page-token"}"#).unwrap();
+        let s = s.from_token();
+        assert_eq!(world::WorldClient::default().with_start_token(s.token.clone()).token.as_deref(), Some("page-token"));
+        let s: Start = serde_json::from_str(r#"{"url":"ws://x/ws"}"#).unwrap();
+        assert_eq!(world::WorldClient::default().with_start_token(s.from_token().token).token, None);
     }
 }
 

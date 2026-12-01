@@ -585,11 +585,20 @@ impl WorldClient {
         self
     }
 
-    /// With a sign-in token (for worlds that ask for one).
+    /// With a sign-in token (for worlds that ask for one). `None` keeps the token from the
+    /// command line or `VOX_TOKEN` that [`WorldClient::new`] read.
     pub fn with_token(mut self, token: Option<String>) -> Self {
         if token.is_some() {
             self.token = token;
         }
+        self
+    }
+
+    /// The token the start chose, exactly: `None` means none. Unlike [`WorldClient::with_token`],
+    /// this drops the one [`WorldClient::new`] read from the environment, so a launch code the
+    /// client refused as expired (`launch::first_good`) is not sent to the world.
+    pub fn with_start_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
         self
     }
 
@@ -1566,6 +1575,16 @@ mod tests {
         w.grant(&serde_json::json!({}));
         assert_eq!(w.granted_rings(), None, "a world that says nothing");
         assert_eq!(w.view_now().rings, 3);
+    }
+
+    #[test]
+    fn the_starting_client_decides_the_token() {
+        let kept = WorldClient { token: Some("from the environment".into()), ..Default::default() };
+        assert_eq!(kept.with_token(None).token.as_deref(), Some("from the environment"), "with_token keeps it");
+        let cleared = WorldClient { token: Some("expired".into()), ..Default::default() };
+        assert_eq!(cleared.with_start_token(None).token, None, "None means no token");
+        let set = WorldClient::default().with_start_token(Some("new".into()));
+        assert_eq!(set.token.as_deref(), Some("new"));
     }
 
     #[test]
