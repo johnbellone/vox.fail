@@ -1,0 +1,20 @@
+<!doctype html>
+<!-- Browser measurements (see README.md): the browser client in watch mode on ?world=, with the
+     numbers window.stats() reports. The page is plain; harness.js does the work. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Vox browser measurements</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+    canvas#view { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+    #status { position: fixed; left: 8px; top: 8px; color: #ddd; font: 14px monospace;
+              background: rgba(0, 0, 0, 0.5); padding: 2px 6px; }
+  </style>
+</head>
+<body>
+  <canvas id="view"></canvas>
+  <div id="status">Starting…</div>
+  <script src="harness.js"></script>
+</body>
+</html>
