@@ -86,7 +86,7 @@ jobs:
         run: |
           tar -xf vox-site.tar
           docker run --rm -v "$PWD:/src" -w /src -e CARGO_HOME=/src/.server-build/cargo "$RUST_IMAGE" bash -euo pipefail -c '
-            # cargo itself stays on the image's PATH; only the downloaded crates live here, for the cache
+            # cargo itself stays where the image installs it; only the downloaded crates live here, for the cache
             mkdir -p "$CARGO_HOME"
             cargo build --release --locked -p vox-directory -p vox-server -p vox-host -p vox-relay
             { objdump -T target/release/vox-server | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1; } || echo "(could not read the glibc versions)"
