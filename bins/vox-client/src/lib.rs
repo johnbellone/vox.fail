@@ -28,6 +28,50 @@ use vox_world::{
 #[cfg(not(target_arch = "wasm32"))]
 pub mod intro;
 
+/// Resource packs for Bevy's asset server: a file a pack replaces (`vox_world::files::overlay_path`)
+/// is read from the pack, anything else from the assets folder as usual.
+#[cfg(not(target_arch = "wasm32"))]
+mod overlay_reader {
+    use std::path::Path;
+
+    use bevy::asset::io::{AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceId, PathStream, Reader, VecReader, file::FileAssetReader};
+
+    pub struct PackReader {
+        base: FileAssetReader,
+    }
+
+    impl PackReader {
+        /// The asset source for the default (unnamed) source, over the assets folder `assets`.
+        pub fn source(assets: String) -> (AssetSourceId<'static>, AssetSourceBuilder) {
+            let builder = AssetSourceBuilder::new(move || Box::new(PackReader { base: FileAssetReader::new(&assets) }));
+            (AssetSourceId::Default, builder)
+        }
+    }
+
+    impl AssetReader for PackReader {
+        async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+            let packed = path.to_str().and_then(|p| vox_world::files::overlay_path(&p.replace('\\', "/"))).and_then(|o| std::fs::read(o).ok());
+            Ok(match packed {
+                Some(bytes) => Box::new(VecReader::new(bytes)) as Box<dyn Reader + 'a>,
+                None => Box::new(self.base.read(path).await?) as Box<dyn Reader + 'a>,
+            })
+        }
+
+        // packs hold no .meta files: the base's apply
+        async fn read_meta<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+            self.base.read_meta(path).await
+        }
+
+        async fn read_directory<'a>(&'a self, path: &'a Path) -> Result<Box<PathStream>, AssetReaderError> {
+            self.base.read_directory(path).await
+        }
+
+        async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> {
+            self.base.is_directory(path).await
+        }
+    }
+}
+
 /// How to start: which world, who you are and what you look like.
 #[derive(Deserialize, Clone, Debug, Default, Resource)]
 pub struct Start {
@@ -156,6 +200,12 @@ pub fn app(start: Start, assets: String) -> App {
     let steam_env = SteamEnv::default();
     let present_mode = if frame_log.is_some() { bevy::window::PresentMode::AutoNoVsync } else { bevy::window::PresentMode::AutoVsync };
     let mut app = App::new();
+    // before AssetPlugin builds the default source; only with `--pack`, so a plain start is unchanged
+    #[cfg(not(target_arch = "wasm32"))]
+    if vox_world::files::has_overlays() {
+        let (id, source) = overlay_reader::PackReader::source(assets.clone());
+        app.register_asset_source(id, source);
+    }
     app.add_plugins(
         DefaultPlugins
             .set(WindowPlugin {

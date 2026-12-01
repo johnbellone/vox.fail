@@ -113,6 +113,10 @@ a `schema` other than 1 is refused.
   before giving up.
 - `/dl/index.json.sig` is the Ed25519 signature over the exact bytes of `index.json`, as 128 hex
   characters (a trailing newline is allowed).
+- Channels: a tag with a dash (a pre-release) moves only `beta`; any other tag moves `beta` and
+  `stable`. A channel never moves to a version whose `released` is earlier than its current one
+  unless the publish gives `--allow-older-channel` (it warns); such a publish is refused before
+  anything is uploaded. `released` is the tag's commit time, unix seconds.
 - The release key's seed is 64 hex characters in the CI secret `VOX_RELEASE_KEY`; its public key
   is 64 hex characters, built into the launcher (`vox_core::auth::public_hex` form).
 - A version id matches `^v[A-Za-z0-9._-]{1,63}$`, it ends in a letter or digit, and it doesn't end in `.ok`, `.tmp` or `.old` (ignoring case). Platforms: `windows-x64`, `linux-x64`,
@@ -258,9 +262,10 @@ names zones. Packs never contain code.
   `<name>.glow.png`, each 128 by 128 pixels), ambience (`sounds/ambience/<name>.wav`) and fonts
   (`fonts/<name>.ttf`), where `<name>` is 1 to 64 of `a-z`, `0-9` and `_` (a font's may also hold
   capitals and `-`, as the base font's does). Nothing else may be named. Shaders are not allowed: a bad shader can hang the GPU driver.
-- **New:** `vox-client --pack <dir>`, repeatable. Bevy's asset reader and `vox-world::files` look
-  in the pack folders, last first, then in `assets/`.
-- A pack can only replace files the base ships.
+- **Built:** `vox-client --pack <dir>`, repeatable (desktop only). Each folder is checked
+  (`pack.json`, kind resource, the protocol, `check_dir`); a bad one is left out with a note.
+  Bevy's asset reader and `vox-world::files` look in the packs, last first, then in `assets/`.
+- A pack can only replace files the base ships, and only the files its `pack.json` lists.
 
 ### Content packs (a world requires them)
 

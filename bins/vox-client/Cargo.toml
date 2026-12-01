@@ -22,6 +22,8 @@ bevy.workspace = true
 # steamworks is the Steam SDK, used only with the `steam` feature (off by default; deploy/steam/README.md).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = "3"
+# `--pack <dir>`: reads and checks a resource pack's pack.json and folder (pack.rs)
+vox-dist = { path = "../../crates/vox-dist" }
 steamworks = { version = "0.13", optional = true }
 
 [features]

@@ -9,6 +9,12 @@
 //! as `--far-march 0` or `--far-march_m 1500`; `VOX_FAR_<KEY>` in the environment does the same,
 //! and the command line wins. The keys are in `vox_world::detail::OVERRIDE_KEYS`.
 //!
+//! `--pack <dir>` (repeatable, or `--pack=<dir>`) puts an unpacked resource pack folder, one holding
+//! a `pack.json`, over the game's files: block tiles, ambience and fonts that a pack lists are read
+//! from it instead of `assets/`, the last `--pack` first. A pack that is not a resource pack, is
+//! for another protocol, or does not match its `pack.json` is left out, and `vox.log` says why.
+//! The browser client takes no packs.
+//!
 //! The studio intro plays first, over the world while it loads (`vox_client::intro`); any key,
 //! click or button skips it, and `--no-intro` (or `VOX_NO_INTRO=1`) leaves it out.
 //!
@@ -50,6 +56,8 @@ fn main() {
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned());
     let root = find_root();
     vox_world::files::set_base(root.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    vox_world::files::set_overlays(load_packs(&pack_args(&args), &root));
     #[cfg(not(target_arch = "wasm32"))]
     let token = {
         let nosave = launch::nosave(std::env::var("VOX_TOKEN_NOSAVE").ok().as_deref());
@@ -135,6 +143,63 @@ fn far_overrides(args: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The folders given as `--pack <dir>` or `--pack=<dir>`, in order. A following flag is not a value.
+#[cfg(not(target_arch = "wasm32"))]
+fn pack_args(args: &[String]) -> Vec<String> {
+    let mut dirs = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if a == "--pack" {
+            if let Some(v) = args.get(i + 1).filter(|v| !v.starts_with("--")) {
+                dirs.push(v.clone());
+            }
+        } else if let Some(v) = a.strip_prefix("--pack=").filter(|v| !v.is_empty()) {
+            dirs.push(v.to_string());
+        }
+    }
+    dirs
+}
+
+/// The resource packs to put over `assets/`, in the order given. A folder that fails any check is
+/// skipped with a note naming it and why; the game starts either way.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_packs(dirs: &[String], root: &std::path::Path) -> Vec<vox_world::files::PackOverlay> {
+    let mut packs = Vec::new();
+    for d in dirs {
+        match load_pack(std::path::Path::new(d), root) {
+            Ok(p) => packs.push(p),
+            Err(why) => vox_world::note!("[pack] {d}: left out: {why}"),
+        }
+    }
+    packs
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_pack(dir: &std::path::Path, root: &std::path::Path) -> Result<vox_world::files::PackOverlay, String> {
+    use vox_dist::pack::{PackKind, PackManifest, check_dir, resource_path_ok};
+    let bytes = std::fs::read(dir.join("pack.json")).map_err(|e| format!("can't read pack.json: {e}"))?;
+    let (m, _name) = PackManifest::parse(&bytes).map_err(|e| e.to_string())?;
+    if m.kind != PackKind::Resource {
+        return Err(format!("{:?} is not a resource pack", m.id));
+    }
+    if !m.supports(vox_core::wire::PROTOCOL) {
+        return Err(format!("{:?} is not for protocol {}", m.id, vox_core::wire::PROTOCOL));
+    }
+    check_dir(dir, &m).map_err(|e| e.to_string())?;
+    // only what the base ships can be replaced, and only the kinds of file a resource pack may name
+    // (the manifest check already holds to that; this keeps the reader safe on its own)
+    let assets = root.join("assets");
+    let mut files = std::collections::HashSet::new();
+    for f in &m.files {
+        if resource_path_ok(&f.path) && assets.join(&f.path).is_file() {
+            files.insert(f.path.clone());
+        } else {
+            vox_world::note!("[pack] {}: {} is not a file the game ships, ignored", m.id, f.path);
+        }
+    }
+    vox_world::note!("[pack] {} {}: {} files over the game's", m.id, m.version, files.len());
+    Ok(vox_world::files::PackOverlay { dir: dir.to_path_buf(), files })
+}
+
 /// The folder holding data/ and assets/: here, or above the executable.
 fn find_root() -> PathBuf {
     let mut tries = vec![PathBuf::from(".")];
@@ -148,4 +213,33 @@ fn find_root() -> PathBuf {
         .find(|p| p.join("data/blocks.json").exists() && p.join("assets").is_dir())
         .map(|p| p.canonicalize().unwrap_or(p))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn pack_args_are_collected_in_order() {
+        let a = args(&["vox-client", "--pack", "one", "--name", "Sam", "--pack=two", "--pack", "three"]);
+        assert_eq!(pack_args(&a), ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn pack_args_skip_a_missing_value() {
+        assert!(pack_args(&args(&["vox-client", "--pack"])).is_empty());
+        assert!(pack_args(&args(&["vox-client", "--pack", "--watch"])).is_empty());
+        assert!(pack_args(&args(&["vox-client", "--pack="])).is_empty());
+    }
+
+    #[test]
+    fn a_bad_pack_folder_is_left_out() {
+        let none = std::env::temp_dir().join("vox-client-no-such-pack");
+        let packs = load_packs(&[none.to_string_lossy().into_owned()], &find_root());
+        assert!(packs.is_empty());
+    }
 }

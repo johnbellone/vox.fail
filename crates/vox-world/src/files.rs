@@ -3,6 +3,9 @@
 //! On the desktop they're read from disk, under [`base`]. In the browser there is no disk:
 //! the files a world needs are fetched before it starts ([`put`]), and others on demand
 //! ([`want`], then [`read`] again on a later frame).
+//!
+//! Resource packs (`vox-client --pack <dir>`) sit over `assets/`: a file under it that a pack lists
+//! is read from the pack instead ([`set_overlays`], [`overlay_path`]), the last pack first.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -12,6 +15,7 @@ use std::{
 
 static BASE: OnceLock<PathBuf> = OnceLock::new();
 static USER: OnceLock<PathBuf> = OnceLock::new();
+static OVERLAYS: OnceLock<Vec<PackOverlay>> = OnceLock::new();
 static LOGGER: OnceLock<fn(&str)> = OnceLock::new();
 static FETCHED: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
 static WANTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -31,6 +35,50 @@ pub fn base() -> PathBuf {
 
 pub fn set_base(p: PathBuf) {
     let _ = BASE.set(p);
+}
+
+/// A resource pack's folder and the paths, relative to `assets/`, it replaces. Only those paths are
+/// served from it: the folder's other contents are never looked at.
+#[derive(Clone, Debug)]
+pub struct PackOverlay {
+    pub dir: PathBuf,
+    pub files: HashSet<String>,
+}
+
+/// Put resource packs over `assets/`, in the order they were given (the last one wins). Set once,
+/// before anything reads a file.
+pub fn set_overlays(packs: Vec<PackOverlay>) {
+    let _ = OVERLAYS.set(packs);
+}
+
+/// Whether any pack is in use (the asset server's reader is only replaced when one is).
+pub fn has_overlays() -> bool {
+    OVERLAYS.get().is_some_and(|o| !o.is_empty())
+}
+
+/// Where `rel` (a path under `assets/`, with `/`, like `blocks/tiles/grass_top.png`) is read from
+/// when a pack replaces it: the last pack that lists it. `None` means the base file.
+pub fn overlay_path(rel: &str) -> Option<PathBuf> {
+    lookup(OVERLAYS.get()?, rel)
+}
+
+/// [`overlay_path`] over a given list. Exact match on the listed path, so `..` never gets through.
+fn lookup(packs: &[PackOverlay], rel: &str) -> Option<PathBuf> {
+    packs.iter().rev().find(|p| p.files.contains(rel)).map(|p| p.dir.join(rel))
+}
+
+/// `p` relative to `assets/`, if it is under the base's `assets/` folder.
+fn assets_rel(p: &Path) -> Option<String> {
+    let rel = p.strip_prefix(base().join("assets")).or_else(|_| p.strip_prefix("assets")).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// The pack's file for `p`, if a pack replaces it.
+fn overlaid(p: &Path) -> Option<PathBuf> {
+    if !has_overlays() {
+        return None;
+    }
+    overlay_path(&assets_rel(p)?)
 }
 
 /// The player's own folder (their own levels), if any.
@@ -73,6 +121,10 @@ pub fn read(p: &Path) -> Option<Vec<u8>> {
     if cfg!(target_arch = "wasm32") {
         return None;
     }
+    // a pack file that can't be read falls back to the base's
+    if let Some(b) = overlaid(p).and_then(|o| std::fs::read(o).ok()) {
+        return Some(b);
+    }
     std::fs::read(p).ok()
 }
 
@@ -88,7 +140,7 @@ pub fn exists(p: &Path) -> bool {
     if cfg!(target_arch = "wasm32") {
         return key(p).starts_with("data/levels/");
     }
-    p.exists()
+    overlaid(p).is_some() || p.exists()
 }
 
 /// Ask for a file that isn't here yet (in the browser; on the desktop everything is).
@@ -113,5 +165,48 @@ mod tests {
         assert_eq!(read_string(&base().join("data/test-fetched.txt")).as_deref(), Some("hello"));
         assert!(exists(Path::new("data/test-fetched.txt")));
         assert!(read(Path::new("data/no-such-file.txt")).is_none());
+    }
+
+    fn pack(dir: &str, files: &[&str]) -> PackOverlay {
+        PackOverlay { dir: PathBuf::from(dir), files: files.iter().map(|f| f.to_string()).collect() }
+    }
+
+    #[test]
+    fn overlay_last_pack_wins() {
+        let packs = [pack("/a", &["blocks/tiles/x.png", "fonts/f.ttf"]), pack("/b", &["blocks/tiles/x.png"])];
+        assert_eq!(lookup(&packs, "blocks/tiles/x.png"), Some(PathBuf::from("/b/blocks/tiles/x.png")));
+        // only the first pack lists the font
+        assert_eq!(lookup(&packs, "fonts/f.ttf"), Some(PathBuf::from("/a/fonts/f.ttf")));
+    }
+
+    #[test]
+    fn overlay_unlisted_path_falls_through() {
+        let packs = [pack("/a", &["blocks/tiles/x.png"])];
+        assert_eq!(lookup(&packs, "blocks/tiles/y.png"), None);
+        assert_eq!(lookup(&packs, "blocks/tiles/../tiles/x.png"), None);
+        assert_eq!(lookup(&[], "blocks/tiles/x.png"), None);
+    }
+
+    #[test]
+    fn overlay_only_under_assets() {
+        let b = base();
+        assert_eq!(assets_rel(&b.join("assets/blocks/tiles/x.png")).as_deref(), Some("blocks/tiles/x.png"));
+        assert_eq!(assets_rel(Path::new("assets/fonts/f.ttf")).as_deref(), Some("fonts/f.ttf"));
+        assert_eq!(assets_rel(&b.join("data/blocks.json")), None);
+        assert_eq!(assets_rel(Path::new("/elsewhere/assets/blocks/tiles/x.png")), None);
+    }
+
+    #[test]
+    fn overlay_replaces_reads_and_exists() {
+        let dir = std::env::temp_dir().join(format!("vox-overlay-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("blocks/tiles")).unwrap();
+        std::fs::write(dir.join("blocks/tiles/overlay_test_only.png"), b"from the pack").unwrap();
+        set_overlays(vec![pack(&dir.to_string_lossy(), &["blocks/tiles/overlay_test_only.png"])]);
+        let p = base().join("assets/blocks/tiles/overlay_test_only.png");
+        assert!(exists(&p));
+        assert_eq!(read(&p).as_deref(), Some(&b"from the pack"[..]));
+        // a path outside assets/ with the same tail is not overlaid
+        assert!(read(&base().join("data/blocks/tiles/overlay_test_only.png")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
