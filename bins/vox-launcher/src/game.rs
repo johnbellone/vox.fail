@@ -4,7 +4,8 @@
 //! text from the page), keeps its output, and reports when it stops. Only one game runs at a
 //! time. The game's own log, `vox.log`, lives in the player's folder; the launcher passes that
 //! folder as `VOX_HOME` so it is the same one the game would pick for itself, and never the
-//! version folder, which an update replaces wholesale.
+//! version folder, which an update replaces wholesale. A profile may name another folder
+//! instead (`profiles::home_for`); its arguments come from `profiles::game_args`.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -82,11 +83,19 @@ pub fn player_dir() -> Result<PathBuf, String> {
 
 /// The command that starts the game. `token` is the launch code (`VOX_TOKEN`) from
 /// `account::launch_token`, or None for a guest start. The code goes in the environment because the command line
-/// shows in `ps`. `VOX_TOKEN_NOSAVE` keeps the client from saving it to disk.
-pub fn command(program: &Path, cwd: &Path, player_dir: &Path, token: Option<&str>) -> Command {
+/// shows in `ps`. `VOX_TOKEN_NOSAVE` keeps the client from saving it to disk. `home` is
+/// `VOX_HOME`; `args` are the checked flags of the selected profile (`profiles::game_args`).
+pub fn command(
+    program: &Path,
+    cwd: &Path,
+    home: &Path,
+    token: Option<&str>,
+    args: &[std::ffi::OsString],
+) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(cwd)
-        .env("VOX_HOME", player_dir)
+        .args(args)
+        .env("VOX_HOME", home)
         .env("VOX_TOKEN_NOSAVE", "1");
     if let Some(token) = token {
         cmd.env("VOX_TOKEN", token);
@@ -336,12 +345,13 @@ mod tests {
     }
 
     #[test]
-    fn the_command_sets_the_environment_and_no_arguments() {
+    fn the_command_sets_the_environment_and_takes_the_arguments_given() {
         let cmd = command(
             Path::new("/v/x/vox-client"),
             Path::new("/v/x"),
             Path::new("/home/a/vox"),
             None,
+            &[],
         );
         assert_eq!(cmd.get_program(), "/v/x/vox-client");
         assert_eq!(cmd.get_args().count(), 0);
@@ -356,6 +366,11 @@ mod tests {
             Path::new("/"),
             Path::new("/h"),
             Some("code"),
+            &["--no-intro".into(), "--pack".into(), "/p/aa".into()],
+        );
+        assert_eq!(
+            with.get_args().collect::<Vec<_>>(),
+            ["--no-intro", "--pack", "/p/aa"]
         );
         assert!(
             with.get_envs()

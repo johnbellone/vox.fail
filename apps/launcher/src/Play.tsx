@@ -1,8 +1,8 @@
-// The Play panel: pick a channel, install or update its version, start the game, and read what
-// it prints. All network work and the game process are in Rust; this only calls the commands
-// in api.ts and listens to their events.
+// The Play panel: pick a profile, install or update its channel's version, start the game with
+// the profile's options, and read what it prints. All network work and the game process are in
+// Rust; this only calls the commands in api.ts and listens to their events.
 
-import { Alert, Button, Code, Group, Paper, Progress, ScrollArea, SegmentedControl, Stack, Text, Title } from "@mantine/core";
+import { Alert, Button, Code, Group, Paper, Progress, ScrollArea, Select, Stack, Text, Title } from "@mantine/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   describeExit,
@@ -12,14 +12,17 @@ import {
   onGameLine,
   onInstallProgress,
   percent,
+  packNote,
   playButton,
+  selectedProfile,
   startGame,
   versionsState,
   type InstallProgress,
+  type PackInfo,
+  type Profiles,
   type VersionsState,
 } from "./api";
 
-const CHANNELS = ["stable", "beta"];
 /** The lines of game output the page keeps; the launcher keeps the same number. */
 const KEEP_LINES = 500;
 
@@ -28,10 +31,22 @@ interface Props {
   signedIn: boolean;
   /** A sign-in is waiting in the browser: Play waits too. */
   locked: boolean;
+  /** The profiles; null until they are read. */
+  book: Profiles | null;
+  /** Installed packs, for the notes about the selected profile's. */
+  packs: PackInfo[];
+  /** Picks the profile Play uses. */
+  onSelect: (id: string) => void;
+  /** Tells the app the game's protocol on the selected profile's channel (null if unknown). */
+  onProtocol: (protocol: number | null) => void;
+  /** Tells the app whether the game is running (packs cannot be removed meanwhile). */
+  onRunning: (running: boolean) => void;
 }
 
-export function Play({ signedIn, locked }: Props) {
-  const [channel, setChannel] = useState("stable");
+export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRunning }: Props) {
+  const profile = selectedProfile(book);
+  // The channel is the profile's; a profile that is not read yet shows the stable one.
+  const channel = profile?.channel ?? "stable";
   const [state, setState] = useState<VersionsState | null>(null);
   const [installing, setInstalling] = useState<InstallProgress | null>(null);
   const [running, setRunning] = useState(false);
@@ -47,11 +62,14 @@ export function Play({ signedIn, locked }: Props) {
     setState(null);
     try {
       const next = await versionsState(name);
-      if (latest.current === name) setState(next);
+      if (latest.current === name) {
+        setState(next);
+        onProtocol(next.version?.protocol ?? null);
+      }
     } catch (e) {
       if (latest.current === name) setError(String(e));
     }
-  }, []);
+  }, [onProtocol]);
 
   useEffect(() => {
     void refresh(channel);
@@ -83,6 +101,10 @@ export function Play({ signedIn, locked }: Props) {
     };
   }, [showLog]);
 
+  useEffect(() => {
+    onRunning(running);
+  }, [running, onRunning]);
+
   const button = playButton(state, running);
 
   async function press() {
@@ -104,7 +126,7 @@ export function Play({ signedIn, locked }: Props) {
       // Set before the call: the game can exit (and send game-exit) before the call returns.
       setRunning(true);
       try {
-        await startGame(channel);
+        await startGame();
       } catch (e) {
         setRunning(false);
         setError(String(e));
@@ -119,18 +141,28 @@ export function Play({ signedIn, locked }: Props) {
           <Title order={2} size="h4">
             Play
           </Title>
-          <SegmentedControl
-            value={channel}
-            onChange={setChannel}
-            data={CHANNELS}
-            disabled={running || installing !== null}
-          />
+          {book && (
+            <Select
+              aria-label="Profile"
+              value={book.selected}
+              onChange={(id) => id && onSelect(id)}
+              data={book.profiles.map((p) => ({ value: p.id, label: p.name }))}
+              allowDeselect={false}
+              disabled={running || installing !== null}
+              w={200}
+            />
+          )}
         </Group>
 
         <Text size="sm" c="dimmed">
           {summary(state)}
         </Text>
         {button.note && <Text size="sm">{button.note}</Text>}
+        {packWarnings(profile?.packs ?? [], packs, state?.version?.protocol ?? null).map((w) => (
+          <Text size="sm" c="ember" key={w}>
+            {w}
+          </Text>
+        ))}
         {!signedIn && (
           <Text size="sm">You are not signed in. Sign in above to play as your character; without it you can join guest worlds only.</Text>
         )}
@@ -179,4 +211,15 @@ function summary(state: VersionsState | null): string {
         ? "matches the worlds"
         : "does not match the worlds";
   return `${state.version.id}: ${here}, ${worlds}.`;
+}
+
+/** One line for each enabled pack that may not work with the game's protocol. */
+function packWarnings(enabled: string[], packs: PackInfo[], protocol: number | null): string[] {
+  const out: string[] = [];
+  for (const hash of enabled) {
+    const pack = packs.find((p) => p.hash === hash);
+    const note = pack && packNote(pack, protocol);
+    if (pack && note) out.push(`${pack.name}: ${note}.`);
+  }
+  return out;
 }

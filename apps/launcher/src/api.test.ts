@@ -4,8 +4,16 @@ import {
   accountView,
   describeExit,
   describeUpdate,
+  farFromRows,
+  farValueOk,
+  moveItem,
+  newProfile,
+  packNote,
   percent,
   playButton,
+  selectedProfile,
+  type PackInfo,
+  type Profiles,
   type VersionsState,
 } from "./api";
 
@@ -128,5 +136,48 @@ describe("accountName", () => {
   test("falls back when the name is missing or blank", () => {
     expect(accountName({ signed_in: true, name: null })).toBe("your account");
     expect(accountName({ signed_in: true, name: "  " })).toBe("your account");
+  });
+});
+
+describe("profile helpers", () => {
+  const pack: PackInfo = { hash: "a", id: "cosy-tiles", version: "1", name: "Cosy", protocol_min: 14, protocol_max: 15 };
+
+  test("a pack outside the protocol range gets a note, one inside or unknown does not", () => {
+    expect(packNote(pack, 14)).toBeNull();
+    expect(packNote(pack, 15)).toBeNull();
+    expect(packNote(pack, 16)).toBe("may not work with this version");
+    expect(packNote(pack, 13)).toBe("may not work with this version");
+    expect(packNote(pack, null)).toBeNull();
+  });
+
+  test("far values are digits and dots, 1 to 16 of them", () => {
+    expect(farValueOk("0")).toBe(true);
+    expect(farValueOk("1500")).toBe(true);
+    expect(farValueOk("0.5")).toBe(true);
+    expect(farValueOk("")).toBe(false);
+    expect(farValueOk("1e3")).toBe(false);
+    expect(farValueOk("-1")).toBe(false);
+    expect(farValueOk("1".repeat(17))).toBe(false);
+  });
+
+  test("far rows become an object and the last row of a key wins", () => {
+    expect(farFromRows([["march", "0"], ["march_m", "1500"], ["march", "1"]])).toEqual({ march: "1", march_m: "1500" });
+    expect(farFromRows([])).toEqual({});
+  });
+
+  test("moveItem swaps neighbours and stays in range", () => {
+    expect(moveItem(["a", "b", "c"], 0, 1)).toEqual(["b", "a", "c"]);
+    expect(moveItem(["a", "b", "c"], 2, -1)).toEqual(["a", "c", "b"]);
+    expect(moveItem(["a", "b"], 0, -1)).toEqual(["a", "b"]);
+    expect(moveItem(["a", "b"], 1, 1)).toEqual(["a", "b"]);
+    expect(moveItem(["a"], 5, 1)).toEqual(["a"]);
+  });
+
+  test("the selected profile is found by id; a new profile has no id", () => {
+    const book: Profiles = { schema: 1, selected: "b", profiles: [{ ...newProfile(), id: "a" }, { ...newProfile(), id: "b", name: "Beta" }] };
+    expect(selectedProfile(book)?.name).toBe("Beta");
+    expect(selectedProfile(null)).toBeNull();
+    expect(selectedProfile({ ...book, selected: "zz" })).toBeNull();
+    expect(newProfile().id).toBe("");
   });
 });

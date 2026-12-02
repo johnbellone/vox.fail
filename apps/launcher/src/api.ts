@@ -81,12 +81,15 @@ export function installChannel(channel: string): Promise<void> {
   return invoke<void>("install_channel", { channel });
 }
 
-/** Starts the installed version of the channel. Output arrives as `game-line` and `game-exit`. */
-export function startGame(channel: string): Promise<void> {
-  return invoke<void>("start_game", { channel });
+/**
+ * Starts the installed version of the selected profile's channel, with that profile's options.
+ * Output arrives as `game-line` and `game-exit`.
+ */
+export function startGame(): Promise<void> {
+  return invoke<void>("start_game");
 }
 
-/** The last 200 lines of vox.log, in the player's folder. */
+/** The last 200 lines of vox.log, in the folder the selected profile uses. */
 export function gameLogTail(): Promise<string> {
   return invoke<string>("game_log_tail");
 }
@@ -189,4 +192,134 @@ export function describeExit(exit: GameExit): string | null {
 export function percent(done: number, total: number): number {
   if (total <= 0) return 0;
   return Math.max(0, Math.min(100, Math.floor((done / total) * 100)));
+}
+
+/** The channels the index offers. */
+export const CHANNELS = ["stable", "beta"];
+/** The detail names the client's --detail takes. */
+export const DETAILS = ["desktop", "browser", "mobile"];
+/** The far-field settings the client's --far-<key> takes (vox-world's OVERRIDE_KEYS). */
+export const FAR_KEYS = [
+  "far",
+  "view_m",
+  "march",
+  "march_m",
+  "march_steps",
+  "footprint_px",
+  "tree_mb",
+  "far_depth",
+  "far_kbps",
+  "far_mb",
+  "far_ambient",
+];
+
+/** One profile, as profiles.json keeps it (bins/vox-launcher/src/profiles.rs). */
+export interface Profile {
+  /** Empty for a profile that is not saved yet: Rust makes the id. */
+  id: string;
+  name: string;
+  channel: string;
+  world: string | null;
+  detail: string | null;
+  far: Record<string, string>;
+  intro: boolean;
+  game_dir: string | null;
+  /** Installed pack hashes, in order. */
+  packs: string[];
+}
+
+export interface Profiles {
+  schema: number;
+  selected: string;
+  profiles: Profile[];
+}
+
+/** An installed resource pack. */
+export interface PackInfo {
+  hash: string;
+  id: string;
+  version: string;
+  name: string;
+  protocol_min: number;
+  protocol_max: number;
+}
+
+export function listProfiles(): Promise<Profiles> {
+  return invoke<Profiles>("list_profiles");
+}
+
+/** Adds a profile (empty id) or replaces one. Rejects with the reason if a check fails. */
+export function saveProfile(profile: Profile): Promise<Profiles> {
+  return invoke<Profiles>("save_profile", { profile });
+}
+
+export function deleteProfile(id: string): Promise<Profiles> {
+  return invoke<Profiles>("delete_profile", { id });
+}
+
+export function selectProfile(id: string): Promise<Profiles> {
+  return invoke<Profiles>("select_profile", { id });
+}
+
+export function listPacks(): Promise<PackInfo[]> {
+  return invoke<PackInfo[]>("list_packs");
+}
+
+/** Opens the system file dialog for a zip and installs it; null when the dialog is cancelled. */
+export function addPack(): Promise<PackInfo | null> {
+  return invoke<PackInfo | null>("add_pack");
+}
+
+/** Deletes a pack and drops it from every profile. */
+export function removePack(hash: string): Promise<Profiles> {
+  return invoke<Profiles>("remove_pack", { hash });
+}
+
+/** A profile the editor starts a new one from. */
+export function newProfile(): Profile {
+  return {
+    id: "",
+    name: "New profile",
+    channel: "stable",
+    world: null,
+    detail: null,
+    far: {},
+    intro: true,
+    game_dir: null,
+    packs: [],
+  };
+}
+
+/** The selected profile, if the list has it. */
+export function selectedProfile(book: Profiles | null): Profile | null {
+  return book?.profiles.find((p) => p.id === book.selected) ?? null;
+}
+
+/** Whether a far setting's value is acceptable: 1 to 16 digits or dots (Rust checks again). */
+export function farValueOk(value: string): boolean {
+  return /^[0-9.]{1,16}$/.test(value);
+}
+
+/** The far rows the editor shows as the object the profile keeps; a repeated key keeps its last row. */
+export function farFromRows(rows: [string, string][]): Record<string, string> {
+  const far: Record<string, string> = {};
+  for (const [key, value] of rows) far[key] = value;
+  return far;
+}
+
+/** `list` with the item at `index` moved by `by` places (1 down, -1 up), never out of range. */
+export function moveItem<T>(list: T[], index: number, by: number): T[] {
+  const to = index + by;
+  if (index < 0 || index >= list.length || to < 0 || to >= list.length) return list;
+  const next = [...list];
+  const [item] = next.splice(index, 1);
+  next.splice(to, 0, item as T);
+  return next;
+}
+
+/** A note for a pack whose protocol range leaves out the game's; null when it fits or is unknown. */
+export function packNote(pack: PackInfo, protocol: number | null): string | null {
+  if (protocol === null) return null;
+  if (protocol >= pack.protocol_min && protocol <= pack.protocol_max) return null;
+  return "may not work with this version";
 }

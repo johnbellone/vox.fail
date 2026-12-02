@@ -1,6 +1,6 @@
 # Design: the desktop launcher
 
-- **Status:** being built (phases 1 and 2 built, phase 3's sign-in built; see the phase list), 2026-12-01
+- **Status:** being built (phases 1 and 2 built, phase 3's sign-in and profiles built, phase 5's local pack install built; see the phase list), 2026-12-01
 - **Decisions:** [ADR 0007](../decisions/0007-launcher-updates-and-links.md) (release key, `vox://`)
 - **Builds on:** [signed release downloads](../help/verify-downloads.md) (`tools/release/pack.py`),
   [cloudflare-hosting.md](cloudflare-hosting.md) (the edge Worker, R2), the launch code
@@ -250,19 +250,42 @@ could (it reads only its command line; `deploy/steam/README.md`, "The vox:// lin
 
 ## Profiles and settings
 
+### Profiles (as built)
+
+`profiles.json` in the launcher's data folder:
+
 ```json
-{ "name": "Main", "version": "stable", "world": "wss://vox.fail/w/void/ws",
-  "detail": "desktop", "far": { "march": "0" }, "intro": true,
-  "packs": ["<blake3>"], "game_dir": null }
+{ "schema": 1, "selected": "main",
+  "profiles": [ { "id": "main", "name": "Main", "channel": "stable",
+    "world": "wss://vox.fail/w/void/ws", "detail": "desktop", "far": { "march": "0" },
+    "intro": true, "game_dir": null, "packs": ["<blake3>"] } ] }
 ```
 
-- **First:** the launcher turns a profile into the flags `vox-client` already takes (`--world`,
-  `--detail`, `--far-<key>`, `--no-intro`). No client change.
-- **Later:**
-  - A `settings.toml` in the player's folder, for key bindings (`vox-world::input`), audio and
-    voice, which flags handle badly. Its types live in one engine-free crate, so the launcher's
-    form and the client's parser can't drift apart.
-  - **New** `--data-dir <path>` so a profile can have its own folder and pack sets don't mix.
+- The launcher turns the selected profile into the flags `vox-client` already takes, in this order:
+  `--world <url>`, `--detail <name>`, `--far-<key> <value>` (by key), `--no-intro` when `intro` is
+  false, and `--pack <data>/packs/<blake3>` for each pack in order. No client change.
+  `VOX_HOME` is `game_dir` when it is set (the launcher makes the folder), else the player's folder.
+  Play and the log tail use the selected profile.
+- Checked on load and on save, in Rust (`bins/vox-launcher/src/profiles.rs`): `id` and `channel` are
+  1 to 32 of `a-z`, `0-9` and `-`; `name` is 1 to 40 printable characters; `world` is a `ws://` or
+  `wss://` URL of at most 256 bytes without spaces; `detail` is `desktop`, `browser` or `mobile`;
+  `far` keys are the client's override keys (`vox_world::detail::OVERRIDE_KEYS`) with values of 1 to
+  16 of `0-9` and `.`; `game_dir` is an absolute path with no `..`, outside the launcher's data
+  folder, an existing folder or one that can be made; `packs` are installed hashes, each once.
+  At most 64 profiles. Arguments are built only from checked values.
+- A file that fails the checks is renamed to `profiles.json.bad` and replaced by one "Default"
+  profile (stable channel, no options). A pack that is no longer installed (its folder removed by
+  hand) is dropped from the profiles on load; it does not make the file bad. Writes go to a
+  temporary file that is renamed into place.
+- The last profile cannot be deleted. The page has a profile picker beside Play, a Profiles tab to
+  edit one, and a Packs tab. The page calls `list_profiles`, `save_profile`, `delete_profile` and
+  `select_profile`; none of them needs a plugin permission.
+
+### Later
+- A `settings.toml` in the player's folder, for key bindings (`vox-world::input`), audio and
+  voice, which flags handle badly. Its types live in one engine-free crate, so the launcher's
+  form and the client's parser can't drift apart.
+- **New** `--data-dir <path>` so a profile can have its own folder and pack sets don't mix.
 
 ## Packs
 
@@ -297,6 +320,17 @@ names zones. Packs never contain code.
   `<name>.glow.png`, each 128 by 128 pixels), ambience (`sounds/ambience/<name>.wav`) and fonts
   (`fonts/<name>.ttf`), where `<name>` is 1 to 64 of `a-z`, `0-9` and `_` (a font's may also hold
   capitals and `-`, as the base font's does). Nothing else may be named. Shaders are not allowed: a bad shader can hang the GPU driver.
+- **Local install (built):** the Packs tab's Add button opens the system file dialog from Rust
+  (a zip filter; the page has no dialog permission). The launcher reads the file (at most 16 MiB)
+  and unpacks it with `vox_format::pack::unpack_kind(.., PackKind::Resource)` into
+  `<data>/packs/<blake3>/`. That reader refuses any file `resource_path_ok` does not name (a shader
+  among them), checks sizes, hashes and PNG headers, and stages the folder privately before it
+  renames it into place. A height or glow map may be 8-bit grayscale; a plain tile must be 8-bit
+  RGBA; all are 128 by 128. One ambience `.wav` may be up to 8 MiB and one font up to 4 MiB. The
+  folder is the only record: the list is read from each folder's `pack.json`, and a folder not
+  named by its own hash is ignored. Removing a pack deletes its folder and drops it from every
+  profile (not while the game runs). A pack whose protocol range leaves out the current game's
+  protocol is shown as "may not work with this version"; it is not blocked.
 - **Built:** `vox-client --pack <dir>`, repeatable (desktop only). Each folder is checked
   (`pack.json`, kind resource, the protocol, `check_dir`); a bad one is left out with a note.
   Bevy's asset reader and `vox-world::files` look in the packs, last first, then in `assets/`.
@@ -331,13 +365,31 @@ The directory keeps packs, next to `structures`:
 
 ## Packaging
 
-- A `launcher.yml` workflow on `launcher-v*` tags, like `avatar-v*`.
-- Windows: NSIS. macOS: a notarized dmg. Linux: AppImage and deb.
-- Packed and listed by `pack.py`, signed and attested like the other products.
+As built (`.github/workflows/launcher.yml`, `bins/vox-launcher/tauri.conf.json`; the workflow has
+not run on a real tag yet):
+
+- The workflow runs on `launcher-v*` tags, like `avatar-v*`. The tag must be `launcher-v` plus the
+  version in `Cargo.toml`, which must equal `tauri.conf.json`'s.
+- Windows: an NSIS setup.exe. macOS: a dmg of a universal app (`--target universal-apple-darwin`),
+  notarised when the Apple secrets `steam.yml` uses are all set, otherwise unsigned. Linux: an
+  AppImage and a deb, built on Ubuntu 22.04.
+- Files are named `vox-launcher-<version>-<platform>.<ext>` (for example
+  `vox-launcher-v0.1.0-windows-x64-setup.exe`). The bundle settings are in `tauri.conf.json`
+  (`createUpdaterArtifacts`); the real updater public key (`TAURI_UPDATER_PUBKEY`) is put in by the
+  workflow, which also needs `VOX_RELEASE_PUBKEY` and stops without it.
+- The updater files are the setup.exe, the app's tar.gz (macOS) and the AppImage, each with a
+  `.sig` Tauri made with `TAURI_SIGNING_PRIVATE_KEY`. The `r2` job uploads them to
+  `launcher/<version>/` and then `launcher/latest.json`, which `tools/release/launcher_latest.py`
+  builds with a URL `https://vox.fail/dl/launcher/<version>/<file>` per system (the macOS file
+  serves both `darwin-aarch64` and `darwin-x86_64`). A pre-release version doesn't move
+  `latest.json`.
+- Listed in `vox-launcher-<version>-SHA256SUMS.txt` by `pack.py`, signed with cosign and attested
+  like the other products, and attached to the tag's release by `publish.sh` (product
+  `vox-launcher`).
 - Windows has no Authenticode signing yet, so SmartScreen will warn about the installer (a known
   gap).
-- `deploy/steam/macos/Info.plist` stops declaring `vox`, so the launcher's app is the only one
-  that does (ADR 0007).
+- Still to do: `deploy/steam/macos/Info.plist` stops declaring `vox`, so the launcher's app is the
+  only one that does (ADR 0007).
 
 ## Phases
 
@@ -351,9 +403,9 @@ The directory keeps packs, next to `structures`:
    - the Tauri shell and self-update;
    - install, check and start a version, and show its logs;
    - `VOX_TOKEN_NOSAVE` in the client.
-3. **Sign-in and profiles:** (sign-in, the keychain and `vox://` built; profiles not) the loopback flow and device credentials, the keychain, `vox://`,
+3. **Sign-in and profiles:** (built) the loopback flow and device credentials, the keychain, `vox://`,
    profiles as flags.
 4. **Packaging:** `launcher.yml` and installers; the scheme moves off the client's Info.plist.
-5. **Resource packs:** `--pack`, the pack format, local install.
+5. **Resource packs:** (built: `--pack`, the pack format, local install and per-profile use; not built: the registry)
 6. **Content packs:** the palette design, `required_packs`, the registry and review.
 7. **Settings:** `settings.toml`, `--data-dir`, bindings in the launcher.

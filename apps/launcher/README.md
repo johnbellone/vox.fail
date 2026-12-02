@@ -22,13 +22,17 @@ The page calls only the commands in `bins/vox-launcher/src/lib.rs` (`src/api.ts`
 
 - `launcher_info`, `check_update`, `install_update`: the launcher's own version and updates.
 - `versions_state`, `install_channel`, `start_game`, `game_log_tail`: the game (`src/Play.tsx`).
+- `list_profiles`, `save_profile`, `delete_profile`, `select_profile`: profiles, which decide the
+  channel and the flags the game starts with (`src/Profiles.tsx`; the picker is in `src/Play.tsx`).
+- `list_packs`, `add_pack`, `remove_pack`: resource packs (`src/Packs.tsx`). `add_pack` opens the
+  file dialog from Rust, so the page needs no dialog permission.
 - `account_state`, `sign_in`, `cancel_sign_in`, `sign_out`: the account (`src/Account.tsx`). Sign-in
   opens the system browser; the credential is kept in the system keychain by Rust and never
   reaches the page.
 
 It listens to four events from Rust: `install-progress`, `game-line`, `game-exit` and
 `signed-out`. It makes no network requests of its own; the updater, the sign-in and every
-download run in Rust. The page has no plugin permissions: the browser opener, the `vox://` deep
+download run in Rust. The page has no plugin permissions: the browser opener, the file dialog, the `vox://` deep
 link and the single-instance plugin are used from Rust only.
 
 ## Trying the Play panel against a local server

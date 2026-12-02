@@ -1,5 +1,7 @@
-//! Content packs from a zip: the native reader that unpacks a stranger's pack into a folder,
-//! and only if it passes every rule of `docs/design/content-packs.md` section i.
+//! Packs from a zip: the native reader that unpacks a stranger's pack into a folder, and only if
+//! it passes every rule. A content pack follows `docs/design/content-packs.md` section i; a
+//! resource pack may hold only the files `vox_dist::pack::resource_path_ok` names (block tiles,
+//! ambience sounds, fonts), so a shader or any other file is refused.
 //!
 //! Nothing in the zip is trusted before it is checked. The entries' names, types and declared
 //! sizes are checked first; then each entry is read with a cap and its bytes are counted, since a
@@ -48,6 +50,10 @@ pub const VOXP_MAX: u64 = 1024 * 1024;
 /// One prop thumbnail PNG, in bytes; its side in pixels.
 pub const THUMB_MAX: u64 = 128 * 1024;
 pub const THUMB_PX: u32 = 256;
+/// One ambience `.wav` and one font `.ttf` of a resource pack, in bytes. The base game's own are
+/// 400 KiB and 120 KiB; these leave room without letting one file fill the zip.
+pub const AMBIENCE_MAX: u64 = 8 * 1024 * 1024;
+pub const FONT_MAX: u64 = 4 * 1024 * 1024;
 
 const PACK_JSON: &str = "pack.json";
 const BLOCKS_JSON: &str = "blocks.json";
@@ -62,9 +68,15 @@ const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFLNK: u32 = 0o120000;
 
-/// Unpack the content pack in `zip_bytes` into a folder named by its BLAKE3 inside
+/// Unpack the content pack in `zip_bytes`: [`unpack_kind`] with [`PackKind::Content`].
+pub fn unpack(zip_bytes: &[u8], dest_parent: &Path) -> Result<(String, PathBuf), Error> {
+    unpack_kind(zip_bytes, dest_parent, PackKind::Content)
+}
+
+/// Unpack the pack of `kind` in `zip_bytes` into a folder named by its BLAKE3 inside
 /// `dest_parent`, and return that name and the folder's path. The folder holds exactly the
-/// files `pack.json` lists, and each has the size and SHA-256 it pins.
+/// files `pack.json` lists, and each has the size and SHA-256 it pins. A pack of the other kind
+/// is refused.
 ///
 /// If a folder of that name already holds the same pack and passes the checks, it is kept and
 /// returned. Any refusal leaves nothing behind in `dest_parent`.
@@ -72,7 +84,11 @@ const S_IFLNK: u32 = 0o120000;
 /// Callers must serialise unpacks into one `dest_parent`. Each unpack first removes the staging
 /// folders of earlier unpacks that are over an hour old, and two unpacks of the same pack at once
 /// can remove each other's folders.
-pub fn unpack(zip_bytes: &[u8], dest_parent: &Path) -> Result<(String, PathBuf), Error> {
+pub fn unpack_kind(
+    zip_bytes: &[u8],
+    dest_parent: &Path,
+    kind: PackKind,
+) -> Result<(String, PathBuf), Error> {
     if zip_bytes.len() > ZIP_MAX {
         return refuse(format!(
             "the zip is {} bytes, the limit is {ZIP_MAX}",
@@ -90,11 +106,11 @@ pub fn unpack(zip_bytes: &[u8], dest_parent: &Path) -> Result<(String, PathBuf),
             zip.len()
         ));
     }
-    let files = scan(&mut zip, zip_bytes.len() as u64)?;
+    let files = scan(&mut zip, zip_bytes.len() as u64, kind)?;
     fs::create_dir_all(dest_parent)?;
     sweep_stale_staging(dest_parent);
     let staging = staging_dir(dest_parent)?;
-    let placed = stage(&mut zip, &files, &staging)
+    let placed = stage(&mut zip, &files, &staging, kind)
         .and_then(|(hash, m, pack_json)| place(&staging, dest_parent, &hash, &m, &pack_json));
     if placed.is_err() {
         // the staging folder is ours and may hold partial files; it goes whatever failed
@@ -137,8 +153,13 @@ struct Entry {
 
 /// Pass one: every entry's name, type, declared size and declared data range, before any byte
 /// is read. Returns the file entries; folders are checked and dropped (they are implied by the
-/// files under them). `zip_len` is the zip's length in bytes.
-fn scan(zip: &mut ZipArchive<Cursor<&[u8]>>, zip_len: u64) -> Result<Vec<Entry>, Error> {
+/// files under them). `zip_len` is the zip's length in bytes; `kind` decides which names are
+/// allowed.
+fn scan(
+    zip: &mut ZipArchive<Cursor<&[u8]>>,
+    zip_len: u64,
+    kind: PackKind,
+) -> Result<Vec<Entry>, Error> {
     if zip.len() > ENTRIES_MAX {
         return refuse(format!(
             "the pack has {} entries, the limit is {ENTRIES_MAX}",
@@ -186,16 +207,16 @@ fn scan(zip: &mut ZipArchive<Cursor<&[u8]>>, zip_len: u64) -> Result<Vec<Entry>,
         if raw.starts_with('/') {
             return refuse(format!("{raw:?} is an absolute path"));
         }
-        let kind = mode.map(|m| m & S_IFMT);
-        if kind == Some(S_IFLNK) {
+        let file_type = mode.map(|m| m & S_IFMT);
+        if file_type == Some(S_IFLNK) {
             return refuse(format!("{raw:?} is a link; a pack cannot contain links"));
         }
-        if let Some(t) = kind.filter(|&t| t != 0 && t != S_IFREG && t != S_IFDIR) {
+        if let Some(t) = file_type.filter(|&t| t != 0 && t != S_IFREG && t != S_IFDIR) {
             return refuse(format!(
                 "{raw:?} is not a regular file or folder (type {t:o})"
             ));
         }
-        let is_dir = raw.ends_with('/') || kind == Some(S_IFDIR);
+        let is_dir = raw.ends_with('/') || file_type == Some(S_IFDIR);
         let name = raw.strip_suffix('/').unwrap_or(&raw).to_owned();
         path::check(&name).map_err(|e| Error(format!("entry {raw:?}: {e}")))?;
         if !exact.insert(name.clone()) {
@@ -211,10 +232,15 @@ fn scan(zip: &mut ZipArchive<Cursor<&[u8]>>, zip_len: u64) -> Result<Vec<Entry>,
             folders.push(name);
             continue;
         }
-        let Some(cap) = cap_of(&name) else {
-            return refuse(format!(
-                "{name:?} is not a file a content pack may hold (docs/design/content-packs.md, i)"
-            ));
+        let Some(cap) = cap_of(kind, &name) else {
+            return refuse(match kind {
+                PackKind::Content => format!(
+                    "{name:?} is not a file a content pack may hold (docs/design/content-packs.md, i)"
+                ),
+                PackKind::Resource => format!(
+                    "{name:?} is not a file a resource pack may hold (block tiles, ambience sounds and fonts only)"
+                ),
+            });
         };
         if size > cap {
             return refuse(format!("{name:?} is {size} bytes, the limit is {cap}"));
@@ -256,9 +282,19 @@ fn scan(zip: &mut ZipArchive<Cursor<&[u8]>>, zip_len: u64) -> Result<Vec<Entry>,
     Ok(files)
 }
 
-/// The largest file a content pack may hold under `name`, or `None` if the name is not one of
-/// the paths in docs/design/content-packs.md section i.
-fn cap_of(name: &str) -> Option<u64> {
+/// The largest file a pack of `kind` may hold under `name`, or `None` if the name is not one it
+/// may hold: for content the paths in docs/design/content-packs.md section i, for a resource
+/// pack the paths `resource_path_ok` accepts.
+fn cap_of(kind: PackKind, name: &str) -> Option<u64> {
+    if kind == PackKind::Resource {
+        return match name {
+            PACK_JSON => Some(PACK_JSON_MAX),
+            _ if !resource_path_ok(name) => None,
+            _ if name.starts_with("blocks/tiles/") => Some(TILE_MAX),
+            _ if name.starts_with("sounds/") => Some(AMBIENCE_MAX),
+            _ => Some(FONT_MAX),
+        };
+    }
     match name {
         PACK_JSON => Some(PACK_JSON_MAX),
         BLOCKS_JSON => Some(BLOCKS_JSON_MAX),
@@ -321,6 +357,7 @@ fn stage(
     zip: &mut ZipArchive<Cursor<&[u8]>>,
     files: &[Entry],
     staging: &Path,
+    kind: PackKind,
 ) -> Result<(String, PackManifest, Vec<u8>), Error> {
     let pj = files
         .iter()
@@ -329,10 +366,15 @@ fn stage(
     let pack_json = read_entry(zip, pj)?;
     let (m, hash) =
         PackManifest::parse(&pack_json).map_err(|e| Error(format!("pack.json: {e}")))?;
-    if m.kind != PackKind::Content {
-        return refuse(
-            "the pack is a resource pack; the content reader takes content packs only".into(),
-        );
+    if m.kind != kind {
+        return refuse(match kind {
+            PackKind::Content => {
+                "the pack is a resource pack; the content reader takes content packs only".into()
+            }
+            PackKind::Resource => {
+                "the pack is a content pack; the resource reader takes resource packs only".into()
+            }
+        });
     }
 
     // the zip's files and the manifest's must be the same set: no unknown file, none missing
@@ -352,7 +394,7 @@ fn stage(
     }
     for f in &m.files {
         // the zip's entry already passed its cap; the pinned size must too
-        let cap = cap_of(&f.path).unwrap_or(0);
+        let cap = cap_of(kind, &f.path).unwrap_or(0);
         if f.size > cap {
             return refuse(format!(
                 "{:?} is pinned at {} bytes, the limit is {cap}",
@@ -495,12 +537,14 @@ fn write_file(staging: &Path, name: &str, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// A block tile is 128 by 128 pixels in 8-bit RGBA, as the loader takes it; a prop thumbnail is
-/// 256 by 256 (its size only). Their PNG headers are read, not decoded, so a small file cannot
-/// stand for a huge picture.
+/// A block tile is 128 by 128 pixels in 8-bit RGBA, as the loader takes it; a height or glow map
+/// beside it is 128 by 128 in any colour type (the base game's are 8-bit grayscale), in either kind
+/// of pack, since the loader expands them. A prop thumbnail is 256 by 256 (its size only). Their
+/// PNG headers are read, not decoded, so a small file cannot stand for a huge picture.
 fn check_image(name: &str, bytes: &[u8]) -> Result<(), Error> {
-    let tile = name.starts_with("blocks/tiles/");
-    let want = if tile {
+    let block_tile = name.starts_with("blocks/tiles/");
+    let map = block_tile && (name.ends_with(".height.png") || name.ends_with(".glow.png"));
+    let want = if block_tile {
         TILE_PX
     } else if name.starts_with("props/") && name.ends_with(".png") {
         THUMB_PX
@@ -517,7 +561,7 @@ fn check_image(name: &str, bytes: &[u8]) -> Result<(), Error> {
         ));
     }
     // colour type 6 is RGBA; bit depth 8 is what the loader expects of it
-    if tile && (h.depth, h.colour) != (8, 6) {
+    if block_tile && !map && (h.depth, h.colour) != (8, 6) {
         return refuse(format!(
             "{name:?} is {}-bit, colour type {}; a tile must be 8-bit RGBA (colour type 6)",
             h.depth, h.colour
@@ -857,6 +901,53 @@ mod tests {
     }
 
     #[test]
+    fn pack_good_resource_unpacks_with_unpack_kind() {
+        let tile = png(128, 128, 32);
+        // the base game's height maps are 8-bit grayscale (colour type 0)
+        let height = png_fmt(128, 128, 32, 8, 0);
+        let files: Vec<(&str, &[u8])> = vec![
+            ("blocks/tiles/stone.png", tile.as_slice()),
+            ("blocks/tiles/stone.height.png", height.as_slice()),
+            ("sounds/ambience/wind.wav", b"RIFF....WAVE"),
+            ("fonts/My-Font.ttf", b"font bytes"),
+        ];
+        let z = zip_pack("resource", &files, &files);
+        let d = scratch("resource-good");
+        let (hash, path) = unpack_kind(&z, &d, PackKind::Resource).unwrap();
+        assert_eq!(path, d.join(&hash));
+        assert!(path.join("fonts/My-Font.ttf").is_file());
+        assert!(path.join("pack.json").is_file());
+        // the content reader refuses the same zip
+        let err = unpack(&z, &d).unwrap_err();
+        assert!(err.0.contains("content pack may hold"), "{err}");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn pack_resource_with_a_shader_refused() {
+        let tile = png(128, 128, 0);
+        let files: Vec<(&str, &[u8])> = vec![
+            ("blocks/tiles/stone.png", tile.as_slice()),
+            ("shaders/block.wesl", b"fn main() {}"),
+        ];
+        let d = scratch("resource-shader");
+        let z = zip_pack("resource", &files, &files);
+        let err = unpack_kind(&z, &d.join("packs"), PackKind::Resource).unwrap_err();
+        assert!(err.0.contains("resource pack may hold"), "{err}");
+        assert!(!d.join("packs").exists() || fs::read_dir(d.join("packs")).unwrap().next().is_none());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn pack_content_pack_refused_as_resource() {
+        let d = scratch("content-as-resource");
+        let err = unpack_kind(&good_zip(), &d.join("packs"), PackKind::Resource).unwrap_err();
+        // blocks.json is not a resource file
+        assert!(err.0.contains("resource pack may hold"), "{err}");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn pack_bad_tile_size_refused() {
         let small = png(64, 64, 0);
         let listed = [("blocks/tiles/stone.png", small.as_slice())];
@@ -908,6 +999,33 @@ mod tests {
         let claim = u32::try_from(next - start + 1).unwrap();
         set_cd_compressed(&mut z, PACK_JSON, claim);
         refused("overlap", &z, "overlap");
+    }
+
+    #[test]
+    fn pack_content_maps_may_be_grayscale() {
+        // a content pack's height and glow maps take the colour types a resource pack's do
+        let mut files = good_files();
+        files.push(("blocks/tiles/stone.height.png", png_fmt(128, 128, 32, 8, 0)));
+        files.push(("blocks/tiles/stone.glow.png", png_fmt(128, 128, 32, 8, 4)));
+        let z = zip_pack("content", &refs(&files), &refs(&files));
+        let d = scratch("content-maps");
+        let (hash, path) = unpack(&z, &d).unwrap();
+        assert_eq!(path, d.join(&hash));
+        assert!(path.join("blocks/tiles/stone.height.png").is_file());
+        assert!(path.join("blocks/tiles/stone.glow.png").is_file());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn pack_grayscale_plain_tile_refused_in_content() {
+        // only the maps may be grayscale; a plain tile is still 8-bit RGBA
+        let gray = png_fmt(128, 128, 64, 8, 0);
+        let listed = [("blocks/tiles/stone.png", gray.as_slice())];
+        refused(
+            "gray-tile",
+            &zip_pack("content", &listed, &listed),
+            "8-bit RGBA",
+        );
     }
 
     #[test]
