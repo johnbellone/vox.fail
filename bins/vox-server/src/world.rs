@@ -749,8 +749,9 @@ impl WorldState {
                 Event::Portal { conn, account, id, call, status, body } => self.portal_answer(conn, account, id, call, status, body),
                 Event::FarBuilt { key, made: Some(made) } => {
                     let tick = self.far.current_tick();
+                    let now = self.started.elapsed().as_secs_f64();
                     let dists = self.far_dists();
-                    self.far.insert_remote(key, made, tick, far::MAX_REMOTE_BYTES, &dists);
+                    self.far.insert_remote(key, made, tick, now, far::MAX_REMOTE_BYTES, &dists);
                 }
                 Event::FarBuilt { key, made: None } => {
                     eprintln!("far tile {key:?}: its build panicked; it is not asked for again for a minute");
@@ -2219,8 +2220,10 @@ impl WorldState {
     /// the job's box are cloned before the thread starts: where the world holds a chunk it is the
     /// ground, and where it holds none the chunk is air. The rest is made on the thread from the planet
     /// (`build_far_column`), and each tile comes back as `Event::FarBuilt`. An edit made after the clone
-    /// is caught by `FarField::edit`, which drops that tile's build. Takes a process-wide build slot
-    /// (`far::BuildSlot`); with none free nothing is started, and the tile is picked again later.
+    /// is caught by `FarField::edit`, which drops that tile's build. A held remote tile due a rebuild is
+    /// built the same way, and its result replaces the bytes it holds (`FarField::insert_remote`). Takes a
+    /// process-wide build slot (`far::BuildSlot`); with none free nothing is started, and the tile is picked
+    /// again later.
     fn start_far_build(&mut self, key: TileKey, mates: Vec<TileKey>, now: f64) {
         let Some(tile) = self.cfg.tile.clone() else { return };
         let Some(planet) = tile.planet.clone() else { return };
@@ -2248,14 +2251,27 @@ impl WorldState {
             })
         };
         let (c0, c1) = (scratch.lo.map(|v| v.div_euclid(size)), scratch.hi.map(|v| v.div_euclid(size)));
+        // only the chunks the world holds are cloned (an absent one is air, see `FarJob::own`). A planet's
+        // box can have far more keys than the world has chunks, so the world's chunks are walked when there
+        // are fewer than the box's keys: a hash lookup for each empty key would cost more than that walk.
+        let box_keys: i64 = (0..3).map(|i| (i64::from(c1[i]) - i64::from(c0[i])).max(0)).product();
         let mut own = Vec::new();
-        for x in c0[0]..c1[0] {
-            for y in c0[1]..c1[1] {
-                for z in c0[2]..c1[2] {
-                    let ck = ChunkKey([x, y, z]);
-                    if inside(ck) {
-                        own.push((ck, self.world.chunk(ck).cloned().unwrap_or_default()));
+        if box_keys <= self.world.chunk_count() as i64 {
+            for x in c0[0]..c1[0] {
+                for y in c0[1]..c1[1] {
+                    for z in c0[2]..c1[2] {
+                        let ck = ChunkKey([x, y, z]);
+                        if let Some(c) = self.world.chunk(ck).filter(|_| inside(ck)) {
+                            own.push((ck, c.clone()));
+                        }
                     }
+                }
+            }
+        } else {
+            for ck in self.world.chunk_keys() {
+                let in_box = (0..3).all(|i| ck.0[i] >= c0[i] && ck.0[i] < c1[i]);
+                if let Some(c) = self.world.chunk(ck).filter(|_| in_box && inside(ck)) {
+                    own.push((ck, c.clone()));
                 }
             }
         }

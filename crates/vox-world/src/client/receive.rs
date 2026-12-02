@@ -524,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn a_state_is_kept_only_in_a_held_chunk_inside_the_world() {
+    fn a_state_past_the_bounds_is_kept_when_its_chunk_is_held() {
         let mut view = View::new(World::new(Bounds::default(), 4));
         // a block in a held chunk, a cell in a chunk this client doesn't hold, and a held chunk's
         // cell past the world's bounds (borrowed ground on a planet tile: its states are kept)

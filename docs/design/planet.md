@@ -180,6 +180,31 @@ river, ice), `chunk.rs` (`Planet::chunk`, `Planet::fill`). What settled:
   collision (you cross before reaching them), no picking. Biomes and plants already work from
   map coordinates (`"biomes": {"origin"}`), so they carry on across the edge; check it.
 
+*As built (vox-pln.5):*
+
+- **No protocol change:** borrowed chunks are ordinary `ToClient::Chunk`s with keys past the
+  bounds. The server makes the ones a view wants (`Interest::wanted_outside`) with
+  `Planet::chunk` from its own tile (keys past the tile are the neighbours' ground, the wrap
+  included), laying the places of the tile a chunk falls in (only where the chunk meets a
+  place's footprint and blend), within 4 ms a tick; a wanted borrowed chunk is never dropped, and
+  all are forgotten when nobody is viewing. Edits past the bounds are refused (`Why::Outside`).
+- **Far tiles:** a planet tile's far interest reaches over the map's rows. Every far tile of a
+  planet tile is built on a thread and held as its encodings only: the tiles are aligned to 0
+  and the bounds are -512..512, so none lies wholly inside them (`far_tile_is_remote`). They are
+  built a column at a time from one `Planet::fill`, at most two builds at once in the whole
+  process, with a minute's back-off after a failure, and at most 256 MB of encodings a world.
+  An edit inside the bounds does not change those encodings in place: the tiles over it are
+  rebuilt from the chunks, at most every 30 s per tile, and the old encodings are served until
+  the new ones land. Tiles empty for sure (above the ground, or outside the world's height or
+  the map's rows) are held empty, never built. The figures are from the ignored
+  `measure_planet_column` test in `vox-server/src/world.rs` (release, on the developer's
+  machine): about 3.5 s for a column's first tile, 0.3 s for the next, and about 1-2.4 MB of
+  encodings for a busy tile. Generation is per world: there is no shared cache in `vox-host` yet.
+- **Client:** keeps and draws chunks and far tiles past the bounds and collides with them (you
+  walk to the edge on the neighbour's ground); no break, place or hover target is offered past
+  the bounds. Biomes come from the planet (vox-pln.4.6), so they continue across.
+- **Not yet:** edits on the neighbour (Layer B); the editor's own pick is not cut at the bounds.
+
 ### Layer B: edits within 32 m
 
 - Over the neighbour link (`vox-server/src/neighbours.rs`, now heartbeat only), each tile sends
