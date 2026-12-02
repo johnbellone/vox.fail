@@ -70,6 +70,11 @@ pub struct Start {
     /// `--no-intro` (or `VOX_NO_INTRO`) or `--watch`; the browser never plays it
     #[serde(default)]
     pub intro: bool,
+    /// the directory (`https://vox.fail`), where the signed publisher list is read
+    /// (resource-packs.md section 5). The desktop sets it from `--directory`; the browser leaves it
+    /// out and uses the page's own origin, which is the directory
+    #[serde(default)]
+    pub directory: Option<String>,
 }
 
 impl Start {
@@ -130,6 +135,8 @@ struct Me {
 
 /// The app, ready to run.
 pub fn app(start: Start, assets: String) -> App {
+    // taken before `start` moves into the app
+    let pack_driver = pack_driver(start.directory.clone());
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     let start_edit = start.edit;
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
@@ -208,7 +215,7 @@ pub fn app(start: Start, assets: String) -> App {
     .init_resource::<outdoors::Outdoors>()
     // the packs the world names, and the driver that fetches them (packs.rs, R4.5)
     .init_resource::<vox_world::packs::WorldPacks>()
-    .insert_non_send(pack_driver())
+    .insert_non_send(pack_driver)
     .init_resource::<portals::Portals>()
     .init_resource::<vox_world::entities::WorldEntities>()
     .init_resource::<world::FarDraw>()
@@ -623,14 +630,17 @@ fn queue_admits(count: usize, bytes: usize, size: usize) -> bool {
 }
 
 /// The pack driver for this target, with its fetcher (packs.rs; resource-packs.md, step R4.5).
-fn pack_driver() -> vox_world::packs::PackDriver {
+fn pack_driver(directory: Option<String>) -> vox_world::packs::PackDriver {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        vox_world::packs::PackDriver::desktop(Box::new(native_packs::NativeFetcher::default()))
-    }
+    let driver = vox_world::packs::PackDriver::desktop(Box::new(native_packs::NativeFetcher::default()));
     #[cfg(target_arch = "wasm32")]
-    {
-        vox_world::packs::PackDriver::browser(Box::new(web::WebFetcher::default()))
+    let driver = vox_world::packs::PackDriver::browser(Box::new(web::WebFetcher::default()));
+    // the page's origin is the directory in the browser
+    #[cfg(target_arch = "wasm32")]
+    let directory = directory.or_else(|| web_sys::window().and_then(|w| w.location().origin().ok()));
+    match directory.filter(|d| !d.trim().is_empty()) {
+        Some(d) => driver.with_directory(d.trim_end_matches('/')),
+        None => driver,
     }
 }
 
