@@ -19,7 +19,7 @@ const LEVELS: [&str; 4] = ["sea", "islands", "void", "orbit"];
 /// A level whose loading takes longer than this is skipped. (Checked once loading returns: a
 /// load cannot be stopped part way.)
 const LIMIT: Duration = Duration::from_secs(120);
-/// The packed solid vertex (`into_packed_mesh`): position 12, tile UV 4, face word 4 bytes.
+/// The packed solid vertex (`into_packed_mesh`): position 12, material slot 4, face word 4 bytes.
 const PACKED_VERTEX_BYTES: usize = 20;
 /// The standard vertex (`into_mesh`, used for glass, water and flames): position 12, normal 12,
 /// UV 8, tangent 16, colour 16 bytes.
@@ -357,7 +357,7 @@ fn main() {
         .expect("block tiles");
     let rects = blocks::build_atlas(&pal, &tiles).rects;
     // the tables mesh_cells reads, built once for every level (the client builds them once too)
-    let tables = blocks::MeshTables::new(&pal, &rects);
+    let tables = blocks::MeshTables::new(&pal, &rects, &vox_world::materials::MaterialIndex::empty());
 
     println!("mesh_profile: block {} m, chunk {} blocks, levels from data/levels", BLOCK_M, CHUNK);
     // MESH_PROFILE_LEVELS=sea,void runs only those levels; unset or empty runs all of them

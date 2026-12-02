@@ -1,11 +1,11 @@
 // The world's block faces, packed: 20 bytes a vertex instead of 64. The position comes as
-// usual; the corner of the face's tile in the atlas as two 16-bit fractions; and one number
+// usual; the face's material slot (its layer in the material arrays) as one u32; and one number
 // holds which of the six faces this is (bits 0-2, in the mesher's FACES order), the wet level
 // (bits 3-4), the corner's shading (bits 8-15) and where the vertex is across the face, in
 // blocks (bits 16-21 along u, 22-27 along v: a merged face spans several). The normal and
 // tangent are the face's, rebuilt here; the shading and the mood (bits 28-31) become the vertex
 // colour, with the wet level folded into the char's green; `uv` carries the place across the
-// face and `uv_b` the tile, for block.wesl to repeat the tile across the face.
+// face and `uv_b` the slot as a float (block.wesl still reads it as an atlas corner until P2.7).
 
 import bevy_pbr::render::{
     mesh_functions,
@@ -16,7 +16,7 @@ import bevy_pbr::render::{
 struct BlockVertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
-    @location(1) tile: vec2<f32>,
+    @location(1) slot: u32,
     @location(2) face: u32,
 };
 
@@ -55,7 +55,7 @@ fn vertex(v: BlockVertex) -> VertexOutput {
     out.world_normal = mesh_functions::mesh_normal_local_to_world(face_normal(f), v.instance_index);
     out.world_tangent = mesh_functions::mesh_tangent_local_to_world(world_from_local, face_tangent(f), v.instance_index);
     out.uv = vec2<f32>(f32((v.face >> 16u) & 63u), f32((v.face >> 22u) & 63u));
-    out.uv_b = v.tile;
+    out.uv_b = vec2<f32>(f32(v.slot), 0.0);
     // the mood: the char level 0-3 and the wet level 0-3 in green, as (char + 4 * wet) / 15 (the
     // fragment stage reads it back by rounding), the sky-exposed top in blue, snow in alpha
     let mood = (v.face >> 28u) & 15u;

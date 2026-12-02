@@ -363,7 +363,7 @@ fn covers(region: &vox_core::Bounds, arrive: Vec3, radius_m: f32) -> bool {
 
 /// Mesh a level's `region` in the background, once its file is here (in the browser it's
 /// fetched first: None means ask again next frame).
-fn load(level: &str, region: vox_core::Bounds, rects: &HashMap<String, [f32; 4]>) -> Option<Arc<Mutex<Option<Loaded>>>> {
+fn load(level: &str, region: vox_core::Bounds, rects: &HashMap<String, [f32; 4]>, materials: &crate::materials::MaterialIndex) -> Option<Arc<Mutex<Option<Loaded>>>> {
     let slot = Arc::new(Mutex::new(None));
     let Some(path) = crate::blocks::level_path(level) else {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!("no level called {level}")));
@@ -373,14 +373,14 @@ fn load(level: &str, region: vox_core::Bounds, rects: &HashMap<String, [f32; 4]>
         crate::files::want(&path);
         return None;
     };
-    let (out, level, rects) = (slot.clone(), level.to_string(), rects.clone());
+    let (out, level, rects, materials) = (slot.clone(), level.to_string(), rects.clone(), materials.clone());
     bevy::tasks::AsyncComputeTaskPool::get()
         .spawn(async move {
             let made = (|| -> Loaded {
                 let pal = crate::blocks::Palette::load(&crate::files::base().join("data/blocks.json"))?;
                 let world = crate::blocks::load_level_world(&text, &pal, Some(region))?;
                 let settings = serde_json::from_str(&vox_core::level::settings(&text)).unwrap_or(Value::Null);
-                Ok((crate::blocks::mesh_world(&world, &pal, &rects), settings))
+                Ok((crate::blocks::mesh_world(&world, &pal, &rects, &materials), settings))
             })();
             if let Err(e) = &made {
                 crate::note!("[portal] echo of {level}: {e}");
@@ -478,7 +478,7 @@ pub fn update(
                         layer: slot + 1,
                         offset: Vec3::new(AWAY + APART * slot as f32, 0.0, 0.0),
                         look: None,
-                        loading: load(&def.level, region, &blocks.rects),
+                        loading: load(&def.level, region, &blocks.rects, &blocks.materials),
                         env: None,
                         failed: false,
                     });
@@ -546,7 +546,7 @@ pub fn update(
     // ---- echoes arriving from the background
     for s in &mut p.scenes {
         if s.loading.is_none() && s.look.is_none() && !s.failed {
-            s.loading = load(&s.level, s.region, &blocks.rects);
+            s.loading = load(&s.level, s.region, &blocks.rects, &blocks.materials);
         }
         let Some(slot) = &s.loading else { continue };
         let Some(made) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };

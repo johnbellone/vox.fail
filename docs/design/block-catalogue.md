@@ -960,7 +960,7 @@ All of P2 tests against the fixture set of P1.9. Nothing in P2 needs the real ph
    with fake packs, no GPU).
 
 P2.7 to P4.6 change what the client draws and the old atlas is no longer read by the shader after
-P2.7, so the client does not look right between P2.7 and P4.6. Land P2.7 to P4.7 on one branch and
+P2.7, so the client does not look right between P2.6 and P4.6. Land P2.7 to P4.7 on one branch and
 merge it when P4.6 has been looked at.
 
 ### P3: the block texture pack

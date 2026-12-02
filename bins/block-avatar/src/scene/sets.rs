@@ -32,7 +32,7 @@ pub fn build(
                 continue;
             }
         };
-        let Meshes { opaque, glass: clear, water, flame } = mesh_world(&cells, pal, &blocks.rects);
+        let Meshes { opaque, glass: clear, water, flame } = mesh_world(&cells, pal, &blocks.rects, &blocks.materials);
         crate::note!("[blocks] level {}: {} blocks, {} faces", root.0, cells.count(), opaque.faces() + clear.faces() + water.faces());
         commands.entity(e).with_children(|c| {
             c.spawn((Mesh3d(meshes.add(opaque.into_mesh())), MeshMaterial3d(blocks.solid.clone()), crate::bevel::NoBevel, Name::new("level")));

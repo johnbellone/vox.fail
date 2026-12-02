@@ -372,7 +372,7 @@ From the code review; none are regressions, but know they exist before relying o
   old build, `--update`, then compare the new one).
 - Remeshing copies voxels chunk by chunk and runs within a per-frame budget (8 ms desktop,
   5 ms browser, 3 ms mobile), nearest first; the far rings take a second budget of the same size
-  (bead `vox-6iq.3.4`). World faces use a packed 20-byte vertex (`blocks::ATTRIBUTE_BLOCK_UV`
+  (bead `vox-6iq.3.4`). World faces use a packed 20-byte vertex (`blocks::ATTRIBUTE_BLOCK_SLOT`, the material slot,
   and `ATTRIBUTE_BLOCK_FACE`, unpacked by `assets/shaders/block_vertex.wesl`); neighbouring
   solid faces with the same tile and even light are merged (`mesh_cells(.., merge: true)`), and
   `assets/shaders/block.wesl` repeats the tile across them, sampling every texture with the
