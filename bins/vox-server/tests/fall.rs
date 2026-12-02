@@ -131,6 +131,37 @@ async fn high_above_the_bottom_nothing_happens() {
     assert!(wait_for(&mut ws, 0.5, travel).await.is_none(), "sent on from high up");
 }
 
+/// A real fall, checked by position (no trust): poses 16 blocks apart, one every 40 ms (120 m/s is
+/// 480 blocks a second, and the check refills at the world's max fall), from 522 blocks above the
+/// bottom down to 10 above it. The way down is taken from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_fall_is_let_down_from_its_last_pose() {
+    let (_s, url) = serve(config("orbit", ORBIT, false)).await;
+    let mut ws = join(&url).await;
+    let lo = -32064.0_f32;
+    for k in (0..=32).rev() {
+        let y = lo + 10.0 + 16.0 * k as f32;
+        send(&mut ws, &ToServer::Pose { at: [3.0, y, -4.0], blob: vec![] }).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    fall_through(&mut ws, [3.0, lo + 10.0, -4.0], -120.0).await;
+    let (to, ticket, arrive, motion, _) = wait_for(&mut ws, 2.0, travel).await.expect("no way down from a real fall");
+    assert_eq!(to, ":7781");
+    assert_eq!(ticket, None, "a guest has no ticket");
+    assert_eq!(arrive, [3.0, 8000.0, -4.0]);
+    assert!((motion.velocity[1] + 280.0).abs() < 1e-3, "velocity {:?}", motion.velocity);
+}
+
+/// The way down is taken from within 40 metres of the bottom (the last pose of a fast fall lags
+/// the body), not from 50 metres up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_way_down_is_not_taken_from_200_blocks_up() {
+    let (_s, url) = serve(config("orbit", ORBIT, false)).await;
+    let mut ws = join(&url).await;
+    fall_through(&mut ws, [3.0, -32064.0 + 200.0, -4.0], -120.0).await;
+    assert!(wait_for(&mut ws, 0.5, travel).await.is_none(), "sent on from 200 blocks up");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_world_with_no_way_down_sends_nobody_on() {
     let (_s, url) = serve(config("void", NO_DOWN, true)).await;

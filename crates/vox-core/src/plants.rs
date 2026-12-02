@@ -101,18 +101,31 @@ pub fn place_cell(src: &biome::Lookup, seed: u64, cell: [i32; 2], root: &impl Fn
 /// The client and the server both call this, with their own blocks (`get`), liquids (`liquid`)
 /// and block names (`name`, of an id). Natural ground is the biome's `ground.top`, and sand or
 /// gravel under the sea.
+///
+/// `held` says whether the chunk of a cell may hold blocks (false: it holds none, so `get` is 0 all
+/// through it). The scan passes such a chunk a whole chunk at a time: a planet tile is 8192 blocks
+/// tall, and a cell-by-cell scan of it is about 8000 lookups a column.
 pub fn natural_root(
     get: &impl Fn(Cell) -> u16,
+    held: &impl Fn(Cell) -> bool,
     liquid: &impl Fn(u16) -> bool,
     name: &impl Fn(u16) -> String,
     bounds: Bounds,
-    x: i32,
-    z: i32,
+    column: [i32; 2],
     biome: biome::BiomeId,
 ) -> Option<i32> {
+    let [x, z] = column;
     let (lo, hi) = (bounds.lo[1], bounds.hi[1]);
+    let ch = crate::world::CHUNK;
     // exclusive of `lo`: a column is at most the bounds' height, so a scan costs that much at most
-    for y in (lo.saturating_add(1)..hi).rev() {
+    let floor = lo.saturating_add(1);
+    let mut y = hi.saturating_sub(1);
+    while y >= floor {
+        if !held([x, y, z]) {
+            // down to the top of the chunk below
+            y = y.div_euclid(ch) * ch - 1;
+            continue;
+        }
         let b = get([x, y, z]);
         if b != 0 && !liquid(b) {
             let t = biome::table().get(biome);
@@ -120,6 +133,7 @@ pub fn natural_root(
             let natural = t.ground.top.contains(&name) || (t.id == "sea" && (name == "sand" || name == "gravel"));
             return natural.then_some(y + 1);
         }
+        y -= 1;
     }
     None
 }
@@ -458,7 +472,16 @@ mod tests {
     /// The root of column (0, 0) of `bounds` when it holds `blocks` (`(y, id)`), air elsewhere.
     fn root_of(blocks: &[(i32, u16)], bounds: Bounds, biome: biome::BiomeId) -> Option<i32> {
         let get = |c: Cell| blocks.iter().find(|(y, _)| *y == c[1]).map_or(0, |(_, b)| *b);
-        natural_root(&get, &wet, &name, bounds, 0, 0, biome)
+        // a chunk is held when one of the blocks is in it (the column is the same all the way up)
+        let ch = crate::world::CHUNK;
+        let held = |c: Cell| blocks.iter().any(|(y, _)| y.div_euclid(ch) == c[1].div_euclid(ch));
+        natural_root(&get, &held, &wet, &name, bounds, [0, 0], biome)
+    }
+
+    /// The same, with every chunk held: a cell-by-cell scan, as it was before chunks were skipped.
+    fn root_of_every_cell(blocks: &[(i32, u16)], bounds: Bounds, biome: biome::BiomeId) -> Option<i32> {
+        let get = |c: Cell| blocks.iter().find(|(y, _)| *y == c[1]).map_or(0, |(_, b)| *b);
+        natural_root(&get, &|_| true, &wet, &name, bounds, [0, 0], biome)
     }
 
     #[test]
@@ -489,6 +512,35 @@ mod tests {
         let tall = Bounds { lo: [0, 0, 0], hi: [1, 3, 1] };
         assert_eq!(root_of(&[(2, 1)], tall, forest), Some(3));
         assert_eq!(root_of(&[(3, 1)], tall, forest), None);
+    }
+
+    #[test]
+    fn skipping_empty_chunks_gives_the_same_roots_as_every_cell() {
+        let forest = biome::table().id("forest").unwrap();
+        let desert = biome::table().id("desert").unwrap();
+        let sea = biome::table().id("sea").unwrap();
+        // a planet tile's height: a few blocks far apart, with whole empty chunks between them
+        let tall = Bounds { lo: [0, -100, 0], hi: [1, 8192, 1] };
+        let cases: [&[(i32, u16)]; 7] = [
+            &[(5000, 1)],
+            &[(5000, 1), (5003, 3)],
+            &[(40, 1), (3000, 1)],
+            &[(40, 1), (70, 2)],
+            &[(7000, 2), (100, 4)],
+            &[(31, 1), (32, 1)],
+            &[(-100, 1), (-99, 4)],
+        ];
+        for blocks in cases {
+            for b in [forest, desert, sea] {
+                assert_eq!(root_of(blocks, tall, b), root_of_every_cell(blocks, tall, b), "{blocks:?}");
+            }
+        }
+        // and the answers themselves, on the gaps
+        assert_eq!(root_of(&[(5000, 1)], tall, forest), Some(5001));
+        assert_eq!(root_of(&[(5000, 1), (5003, 3)], tall, forest), Some(5001));
+        assert_eq!(root_of(&[(40, 1), (3000, 1)], tall, forest), Some(3001));
+        assert_eq!(root_of(&[(7000, 2), (100, 4)], tall, forest), None);
+        assert_eq!(root_of(&[(-100, 1), (-99, 4)], tall, forest), None);
     }
 
     #[test]

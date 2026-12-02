@@ -452,6 +452,8 @@ pub fn controls(
     if !view_on {
         w.edge_check();
     }
+    // asked the way down and not answered yet: hold the fall above the reset below
+    w.hold_for_answer();
     if !view_on && w.body.pos[1] < w.view.confirmed.bounds.lo[1] as f32 - vox_core::in_blocks(10.0) {
         w.body.pos = w.spawn;
         w.vy = 0.0;
@@ -648,6 +650,27 @@ mod tests {
         let solid = walk_solid(&inside, open, &no_props, &trunks);
         inside.travel(solid, [-2.0, 0.0, 0.0], 0.0);
         assert!(inside.pos[0] < 5.0, "{:?}", inside.pos);
+    }
+
+    #[test]
+    fn a_way_down_asked_holds_the_fall_a_block_above_the_bottom() {
+        let mut w = WorldClient::new(None, "Ann".into());
+        w.view.confirmed.bounds = vox_core::world::Bounds { lo: [-512, -32064, -512], hi: [512, 192, 512] };
+        w.body.pos = [0.0, -32070.0, 0.0];
+        w.vy = -480.0;
+        // asked the way down and not answered: held at a block above the bottom, the speed kept
+        w.asked_door = Some("edge:down".into());
+        w.hold_for_answer();
+        assert_eq!(w.body.pos[1], -32063.0);
+        assert_eq!(w.vy, -480.0);
+        // a fall that is not held (no ask, or another doorway) goes on past the bottom
+        w.asked_door = None;
+        w.body.pos[1] = -32070.0;
+        w.hold_for_answer();
+        assert_eq!(w.body.pos[1], -32070.0);
+        w.asked_door = Some("edge:east".into());
+        w.hold_for_answer();
+        assert_eq!(w.body.pos[1], -32070.0);
     }
 
     #[test]

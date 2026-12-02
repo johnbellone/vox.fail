@@ -1021,13 +1021,27 @@ impl WorldClient {
             "west" => p[0] <= b.lo[0] as f32 + vox_core::in_blocks(0.5),
             "south" => p[2] >= b.hi[2] as f32 - vox_core::in_blocks(0.5),
             "north" => p[2] <= b.lo[2] as f32 + vox_core::in_blocks(0.5),
-            // the bottom of a world with a way down (`"down"` in its settings), within half a metre
-            "down" => p[1] <= b.lo[1] as f32 + vox_core::in_blocks(0.5),
+            // the bottom of a world with a way down (`"down"` in its settings), within 16 metres: a
+            // fall is fast, so the ask goes out well before the bottom (the world takes it from 40)
+            "down" => p[1] <= b.lo[1] as f32 + vox_core::in_blocks(16.0),
             _ => false,
         };
         if let Some(e) = self.edges.iter().find(|e| at(e)).cloned() {
             let a = self.arrival(p, 0.0);
             self.through(&format!("edge:{e}"), 1.0, "", a);
+        }
+    }
+
+    /// Asked the way down and not yet answered: hold the body a block above the bottom, so it does
+    /// not fall past the reset (`controls`) while the world decides. Its velocity stays, so the
+    /// crossing carries on at the same speed.
+    pub fn hold_for_answer(&mut self) {
+        if self.asked_door.as_deref() != Some("edge:down") {
+            return;
+        }
+        let lo = self.view.confirmed.bounds.lo[1] as f32;
+        if self.body.pos[1] < lo + 1.0 {
+            self.body.pos[1] = lo + 1.0;
         }
     }
 

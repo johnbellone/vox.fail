@@ -321,7 +321,7 @@ mod tests {
     #[test]
     fn wanted_outside_is_the_wanted_chunks_past_the_bounds_nearest_first() {
         // a planet tile's own chunks: -16..16 across, as its bounds are -512..512 blocks
-        let tile = Bounds { lo: [-512, -512, -512], hi: [512, 2560, 512] };
+        let tile = Bounds { lo: [-512, -512, -512], hi: [512, 8192, 512] };
         let i = Interest::new(view([15, 0, 0], 4), LIMITS, tile);
         let out = i.wanted_outside(tile);
         assert_eq!(out[0], ChunkKey([16, 0, 0]), "nearest first");

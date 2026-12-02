@@ -154,7 +154,8 @@ impl Flora {
         let seed = self.seed?;
         // ids are 1-based in the palette; air (0) is never a ground or a liquid
         let name = |id: u16| if id == 0 { String::new() } else { palette.get(usize::from(id) - 1).cloned().unwrap_or_default() };
-        let root = |x: i32, z: i32, b: biome::BiomeId| plants::natural_root(&|c| world.get(c), &skips_root, &name, world.bounds, x, z, b);
+        let held = |c: Cell| world.chunk(vox_core::world::ChunkKey::of(c)).is_some_and(|k| !k.is_empty());
+        let root = |x: i32, z: i32, b: biome::BiomeId| plants::natural_root(&|c| world.get(c), &held, &skips_root, &name, world.bounds, [x, z], b);
         let placed = plants::place_cell(&self.lookup, seed, cell, &root)?;
         let grown = self.grown.entry((placed.species as u8, placed.variant)).or_insert_with(|| plants::grow(&placed));
         let cells: Arc<[Cell]> = plants::cells(&placed, grown).into_keys().collect();

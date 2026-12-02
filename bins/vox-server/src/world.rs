@@ -33,9 +33,14 @@ use vox_core::octree::TileKey;
 /// How far from a doorway's plane (blocks) a player may be and still go through it: their last
 /// checked pose can be a step or two behind the client's.
 const THROUGH_SLACK: f32 = vox_core::in_blocks(1.5);
+/// How far above the bottom (blocks) a player may be and still go down. A fast faller's last checked
+/// pose lags the body: at 120 m/s poses come about every 0.05 s, so it can be about 50 blocks above
+/// the body. Wider than the doorways' slack, so the way down is not refused to a real fall.
+const DOWN_SLACK: f32 = vox_core::in_blocks(40.0);
 /// The way down from a world (`"down": {"url", "y"}` in its settings, ADR 0004 decision 8): the url
 /// to go on to and the height there, in blocks. None when there is none, or the height is not a
-/// number.
+/// number. The settings' `"level"` (the name of the level below) is for the echo only: nothing here
+/// reads it.
 fn down_of(settings: &serde_json::Value) -> Option<(String, f32)> {
     let d = settings.get("down")?;
     let url = d.get("url")?.as_str()?.to_string();
@@ -1477,7 +1482,7 @@ impl WorldState {
         if !at.iter().all(|v| v.is_finite()) {
             return;
         }
-        let near = at[1] <= self.cfg.bounds.lo[1] as f32 + THROUGH_SLACK;
+        let near = at[1] <= self.cfg.bounds.lo[1] as f32 + DOWN_SLACK.max(THROUGH_SLACK);
         if !self.cfg.trust_moves && !near {
             return;
         }
