@@ -40,6 +40,12 @@ credits file (assets/blocks/materials/CREDITS.md): one row per material.
 
     python3 tools/assets/build_materials.py check
     python3 tools/assets/build_materials.py credits [--out PATH]
+
+fixture builds the engine's test set (P1.9): fix_stone, fix_wood and fix_glow, made from our own
+noise, through own maps, fallback, index and a raw 128 pack, into crates/vox-world/testdata/materials/.
+It needs the same tools as pack.
+
+    python3 tools/assets/build_materials.py fixture [--out DIR]
 """
 import argparse
 import io
@@ -931,6 +937,88 @@ def credits(manifest_path=materials.MANIFEST, out_path=CREDITS_OUT):
     return text
 
 
+# ---------------------------------------------------------------- fixture (P1.9)
+
+# The engine's test set: three materials made from our own noise, run through the same steps as the
+# real ones, so the engine's tests read what this tool builds and not data/materials.json (which is
+# empty until P4.2). fix_wood is noise too (seed 2), not a wood photo.
+FIXTURE_OUT = ROOT / "crates" / "vox-world" / "testdata" / "materials"
+FIXTURE_MATERIALS = (("fix_stone", 1), ("fix_wood", 2), ("fix_glow", 3))
+FIXTURE_KIND = "stone_noise"
+FIXTURE_GLOW = "fix_glow"
+# One block per fixture material, each with values away from the defaults, so every column of the
+# index is tested with a value that a swapped or misread column would get wrong.
+FIXTURE_BLOCKS = (
+    {"name": "fix_stone", "material": "fix_stone", "bump": 2.0, "relief": 0.7, "soak": 0.3},
+    {"name": "fix_wood", "material": "fix_wood", "tint": [0.8, 0.6, 0.4], "relief": 0.5, "metallic": 0.1},
+    {"name": "fix_glow", "material": "fix_glow", "glow": 2.0},
+)
+# own_maps makes no glow map, so fix_glow's glow is its height map's top: lit (FIXTURE_GLOW_RGB) where
+# the height is at least this (0 to 1), black elsewhere.
+FIXTURE_GLOW_THRESHOLD = 0.75
+FIXTURE_GLOW_RGB = (255, 160, 60)
+FIXTURE_SIZES = (FALLBACK_PX,)
+FIXTURE_FORMATS = ("raw",)
+# The manifest's retrieved field is required by the validator; no fixture output contains it.
+FIXTURE_DATE = "2026-12-01"
+
+
+def _fixture_manifest():
+    """The fixture's manifest: three own materials, built in memory (data/materials is not touched)."""
+    return {
+        "version": 1,
+        "materials": [
+            {
+                "name": name,
+                "source": "own",
+                "asset_id": "own",
+                "licence": materials.LICENCE,
+                "licence_url": "https://vox.fail",
+                "retrieved": FIXTURE_DATE,
+                "files": [],
+                "normal_convention": "gl",
+                "tileable": True,
+                "overlay": None,
+                "notes": f"fixture: {FIXTURE_KIND} noise, seed {seed}",
+            }
+            for name, seed in FIXTURE_MATERIALS
+        ],
+    }
+
+
+def _fixture_glow(maps_dir, name):
+    """Write a 128 px glow map for one material from its height map. Returns the path written."""
+    folder = Path(maps_dir) / name / str(FALLBACK_PX)
+    with Image.open(folder / "height.png") as im:
+        h = np.asarray(im.convert("L"), dtype=np.float32) / 255
+    lit = (h >= FIXTURE_GLOW_THRESHOLD).astype(np.float32)[..., None]
+    rgb = np.round(lit * np.array(FIXTURE_GLOW_RGB, dtype=np.float32)).astype(np.uint8)
+    return _write(folder, "glow.png", rgb)
+
+
+def fixture(out_dir=FIXTURE_OUT):
+    """Build the engine's test set into out_dir: each material's 128 px PNGs (<name>.<map>.png), the
+    index materials.json (three rows; fix_glow glows), and the raw 128 packs with packs.json in
+    out_dir/packs. The maps are made in a temporary folder. Every step is deterministic, so two runs
+    give the same bytes. Returns the files under out_dir, relative and sorted."""
+    out = Path(out_dir)
+    manifest = _fixture_manifest()
+    blocks = {"blocks": [dict(b) for b in FIXTURE_BLOCKS]}
+    with tempfile.TemporaryDirectory() as tmp:
+        maps_dir = Path(tmp) / "maps"
+        for name, seed in FIXTURE_MATERIALS:
+            own_maps(name, seed, FIXTURE_KIND, maps_dir, sizes=FIXTURE_SIZES)
+        _fixture_glow(maps_dir, FIXTURE_GLOW)
+        for name, _ in FIXTURE_MATERIALS:
+            fallback(name, maps_dir, out)
+        index_path = out / "materials.json"
+        index(manifest, blocks, maps_dir, index_path)
+        # Packs are named by hash, so an old pack would stay beside a new one; the folder is rebuilt.
+        shutil.rmtree(out / "packs", ignore_errors=True)
+        pack(index_path, maps_dir, out / "packs", sizes=FIXTURE_SIZES, formats=FIXTURE_FORMATS)
+    return sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Make block material maps (see the module docstring).")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -976,6 +1064,9 @@ def main(argv=None):
     r.add_argument("--manifest", type=Path, default=materials.MANIFEST)
     r.add_argument("--out", type=Path, default=CREDITS_OUT)
 
+    x = sub.add_parser("fixture", help="build the engine's test set of three materials into testdata")
+    x.add_argument("--out", type=Path, default=FIXTURE_OUT)
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "maps":
@@ -1005,6 +1096,9 @@ def main(argv=None):
         elif args.cmd == "credits":
             credits(args.manifest, args.out)
             print(f"{args.out}: written")
+        elif args.cmd == "fixture":
+            written = fixture(args.out)
+            print(f"{args.out}: {len(written)} files")
         else:
             table = index(args.manifest, args.blocks, args.maps, args.out)
             print(f"{args.out}: {len(table['materials'])} materials")

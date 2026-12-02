@@ -1,0 +1,46 @@
+{
+  "materials": 3,
+  "packs": [
+    {
+      "blake3": "433f8f4fb03065b8eb5bf99e3a1cba4f30198c4c1b93afff15575ad033473f76",
+      "bytes": 98841,
+      "format": "raw",
+      "layers": 3,
+      "map": "colour",
+      "size": 128
+    },
+    {
+      "blake3": "e39fa491ddd07bae99b185d199809213b3fc2047b1eb531926ca428d0654dc04",
+      "bytes": 6983,
+      "format": "raw",
+      "layers": 1,
+      "map": "glow",
+      "size": 128
+    },
+    {
+      "blake3": "531fa4fd6fdb6f7dfa4af51eb80c9f3ce2e1975ddbdbc6eb1af4c3ce07d662f4",
+      "bytes": 61035,
+      "format": "raw",
+      "layers": 3,
+      "map": "height",
+      "size": 128
+    },
+    {
+      "blake3": "dfcbb9969265eba01e567086d61e3ae5dac8a6c9bdd30e50fda8b7d198af62fd",
+      "bytes": 85175,
+      "format": "raw",
+      "layers": 3,
+      "map": "normal",
+      "size": 128
+    },
+    {
+      "blake3": "07fc18fa2d9dcbc80dfddfaefb4382324d49484c911790a44e09e1bbc4f9c867",
+      "bytes": 501,
+      "format": "raw",
+      "layers": 3,
+      "map": "rough",
+      "size": 128
+    }
+  ],
+  "version": 1
+}

@@ -1523,6 +1523,89 @@ def test_credits_escape_a_hostile_asset_id():
         assert "\r" not in text, repr(text)
 
 
+FIXTURE_NAMES = ("fix_stone", "fix_wood", "fix_glow")
+
+
+def _tree_bytes(folder):
+    """Every file under folder, keyed by its relative path, with its bytes."""
+    root = Path(folder)
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_fixture_is_byte_identical_across_two_runs():
+    if _pack_tools() is None:
+        return
+    with tempfile.TemporaryDirectory() as d:
+        a = build_materials.fixture(Path(d) / "a")
+        b = build_materials.fixture(Path(d) / "b")
+        assert a == b, (a, b)
+        files_a = _tree_bytes(Path(d) / "a")
+        files_b = _tree_bytes(Path(d) / "b")
+        assert files_a.keys() == files_b.keys(), (sorted(files_a), sorted(files_b))
+        for name in files_a:
+            assert files_a[name] == files_b[name], f"{name} differs between two runs"
+
+
+def test_fixture_index_has_three_rows_and_packs_list_five():
+    if _pack_tools() is None:
+        return
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d) / "fixture"
+        build_materials.fixture(out)
+        table = json.loads((out / "materials.json").read_text(encoding="utf-8"))
+        rows = table["materials"]
+        assert [r["name"] for r in rows] == list(FIXTURE_NAMES), rows
+        assert [r["layer"] for r in rows] == [0, 1, 2], rows
+        assert {r["name"]: r["glow_layer"] for r in rows} == {"fix_stone": None, "fix_wood": None, "fix_glow": 0}
+        assert {r["name"]: r["glow"] for r in rows}["fix_glow"] == 2.0
+        # Each row's non-default values come from its own block (build_materials.FIXTURE_BLOCKS).
+        by_name = {r["name"]: r for r in rows}
+        assert (by_name["fix_stone"]["bump"], by_name["fix_stone"]["relief"], by_name["fix_stone"]["soak"]) == (2.0, 0.7, 0.3), rows
+        assert (by_name["fix_wood"]["tint"], by_name["fix_wood"]["relief"], by_name["fix_wood"]["metallic"]) == ([0.8, 0.6, 0.4], 0.5, 0.1), rows
+        assert by_name["fix_stone"]["tint"] == [1.0, 1.0, 1.0] and by_name["fix_wood"]["bump"] == 1.0, rows
+        packs = json.loads((out / "packs" / "packs.json").read_text(encoding="utf-8"))
+        assert packs["materials"] == 3, packs
+        assert sorted(p["map"] for p in packs["packs"]) == sorted(["colour", "normal", "height", "rough", "glow"]), packs
+        assert all(p["size"] == 128 and p["format"] == "raw" for p in packs["packs"]), packs
+        glow = [p for p in packs["packs"] if p["map"] == "glow"]
+        assert glow and glow[0]["layers"] == 1, glow
+        for p in packs["packs"]:
+            assert (out / "packs" / f"{p['blake3']}.ktx2").is_file(), p
+        for name in FIXTURE_NAMES:
+            for kind in ("colour", "normal", "height", "rough"):
+                assert (out / f"{name}.{kind}.png").is_file(), (name, kind)
+        assert (out / "fix_glow.glow.png").is_file()
+        assert not (out / "fix_stone.glow.png").exists()
+
+
+def test_committed_fixture_matches_a_fresh_build():
+    # The engine's tests read the committed tree, so it must be what the generator makes now. Files are
+    # compared byte for byte, except the KTX2 arrays: their names are their BLAKE3 hashes, so packs.json
+    # must list the same hashes as a fresh build, each committed file must be named by its own hash, and
+    # no file may be left over.
+    tools = _pack_tools()
+    if tools is None:
+        return
+    committed = Path(build_materials.FIXTURE_OUT)
+    with tempfile.TemporaryDirectory() as d:
+        fresh = Path(d) / "fresh"
+        build_materials.fixture(fresh)
+        plain_committed = {k: v for k, v in _tree_bytes(committed).items() if Path(k).parts[0] != "packs"}
+        plain_fresh = {k: v for k, v in _tree_bytes(fresh).items() if Path(k).parts[0] != "packs"}
+        assert plain_committed.keys() == plain_fresh.keys(), (sorted(plain_committed), sorted(plain_fresh))
+        for name in plain_fresh:
+            assert plain_committed[name] == plain_fresh[name], f"{name} differs from a fresh build; run build_materials.py fixture"
+        packs_committed = json.loads((committed / "packs" / "packs.json").read_text(encoding="utf-8"))
+        packs_fresh = json.loads((fresh / "packs" / "packs.json").read_text(encoding="utf-8"))
+        assert packs_committed == packs_fresh, "packs.json differs from a fresh build; run build_materials.py fixture"
+        hashes = {p["blake3"] for p in packs_fresh["packs"]}
+        on_disk = {p.name for p in (committed / "packs").glob("*.ktx2")}
+        assert on_disk == {h + ".ktx2" for h in hashes}, (sorted(on_disk), sorted(hashes))
+        for h in hashes:
+            got = build_materials.blake3_hex(tools, committed / "packs" / (h + ".ktx2"))
+            assert got == h, f"{h}.ktx2 hashes to {got}"
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
 
 
