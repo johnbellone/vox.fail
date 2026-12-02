@@ -23,7 +23,7 @@ use std::{
 use reqwest::{Url, header::LOCATION, redirect::Policy};
 
 use vox_core::pack::{
-    self, FileCheck, HighWater, MAX_BODY_BYTES, MAX_MARK_BYTES, PackRef, Trust, Verified,
+    self, FileCheck, HighWater, MAX_BODY_BYTES, MAX_MARK_BYTES, PackRef, PackUse, Trust, Verified,
     check_name, key_hex,
 };
 
@@ -756,6 +756,18 @@ pub struct Resolved {
     pub urls: Vec<String>,
 }
 
+/// A resolved pack as a `Welcome` carries it (`PackUse`): the same fields, in the same order.
+/// The world's list goes to every player, so the client checks its fetch against these.
+pub fn to_use(r: &Resolved) -> PackUse {
+    PackUse {
+        name: r.name.clone(),
+        publisher: r.publisher.clone(),
+        version: r.version,
+        id: r.id.clone(),
+        urls: r.urls.clone(),
+    }
+}
+
 /// Whether a world's Settings JSON has a `packs` key.
 fn names_packs(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v.get("packs").is_some())
@@ -869,6 +881,10 @@ fn open_here(
         eprintln!("{world}: default packs are not loaded ({e}); the world uses its built-in data");
         return Ok(Vec::new());
     }
+    // the list is what a Welcome will carry: one that fails the checks a received list gets is a
+    // bug in the resolution above, so the world does not open with it
+    let uses: Vec<PackUse> = resolved.iter().map(to_use).collect();
+    pack::check_uses(&uses).map_err(|e| format!("{world}: the packs do not check: {e}"))?;
     let names: Vec<String> = resolved.iter().map(|p| format!("{} {}", p.name, p.version)).collect();
     eprintln!("{world}: packs {}", if names.is_empty() { "none".into() } else { names.join(", ") });
     Ok(resolved)
@@ -1768,7 +1784,7 @@ mod world {
     }
 
     /// The folder holds the official `vox` and `vox-textures` (signed, headed), as a host would.
-    fn with_defaults(tag: &str) -> PathBuf {
+    pub(super) fn with_defaults(tag: &str) -> PathBuf {
         let dir = scratch(tag);
         let key = official();
         for name in ["vox", "vox-textures"] {
@@ -1779,7 +1795,7 @@ mod world {
         dir
     }
 
-    fn official_bytes() -> [u8; 32] {
+    pub(super) fn official_bytes() -> [u8; 32] {
         official().verifying_key().to_bytes()
     }
 
@@ -1935,5 +1951,59 @@ mod world {
         let judged = |json: &str| s.judge(&put_settings(json), Role::Editor, None, None, None);
         assert_eq!(judged(r#"{"packs":[]}"#), Err(EntityWhy::NotYours));
         assert_eq!(judged(r#"{"packs":[{"name":"x","publisher":"00"}]}"#), Err(EntityWhy::NotYours));
+    }
+}
+
+/// The packs a world's `Welcome` carries (`WorldState::send_world`). Named `packs::welcome` so
+/// `cargo test -p vox-server packs::welcome` runs them.
+#[cfg(test)]
+mod welcome {
+    use super::world::{official_bytes, with_defaults};
+    use super::*;
+    use crate::{Config, WorldState};
+    use axum::extract::ws::Message;
+    use tokio::sync::mpsc;
+    use vox_core::wire::{self, ToClient};
+
+    #[test]
+    fn to_use_keeps_every_field_in_order() {
+        let r = Resolved {
+            name: "vox".into(),
+            publisher: "ab".repeat(32),
+            version: 3,
+            id: "cd".repeat(32),
+            urls: vec!["https://packs.test/vox".into()],
+        };
+        let u = to_use(&r);
+        assert_eq!(
+            (u.name.as_str(), u.publisher.as_str(), u.version, u.id.as_str(), u.urls.clone()),
+            (r.name.as_str(), r.publisher.as_str(), r.version, r.id.as_str(), r.urls.clone())
+        );
+        assert!(u.check().is_ok());
+    }
+
+    #[test]
+    fn a_world_opened_with_packs_sends_them_in_its_welcome() {
+        let dir = with_defaults("welcome");
+        let mut c = Config::new(dir.with_extension("db"), vec!["grass".into()]);
+        c.name = "welcome".into();
+        c.packs = Some(dir.clone());
+        c.official_key = Some(official_bytes());
+        let s = WorldState::open(c).unwrap();
+        // the list the world keeps, as a Welcome must carry it: the defaults, in their order
+        let expected: Vec<PackUse> = s.packs.iter().map(to_use).collect();
+        let names: Vec<&str> = expected.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["vox", "vox-textures"]);
+        let (tx, mut rx) = mpsc::channel::<Message>(64);
+        let _ = s.send_world(&tx, 7, "tester", false, [0.0; 3], None);
+        let Ok(Message::Binary(first)) = rx.try_recv() else {
+            panic!("the world sent no message first");
+        };
+        match wire::decode::<ToClient>(&first).unwrap() {
+            ToClient::Welcome { packs, .. } => assert_eq!(packs, expected),
+            _ => panic!("the first message is not a Welcome"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(dir.with_extension("db"));
     }
 }

@@ -730,8 +730,9 @@ impl WorldState {
                 spawn: self.spawn,
                 settings,
                 name: name.to_string(),
-                // R4.2 fills this with the world's resolved packs
-                packs: Vec::new(),
+                // the world's resolved packs, as the client checks what it fetched against them
+                // (packs.rs `to_use`; the list was checked when the world opened)
+                packs: self.packs.iter().map(crate::packs::to_use).collect(),
             },
         );
         let keys = match interest {
