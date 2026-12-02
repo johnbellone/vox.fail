@@ -672,6 +672,8 @@ struct Player {
     auto_sent: bool,
     /// fell out of the world and sent to Limbo for it; cleared once they are back in bounds
     fell: bool,
+    /// the sim tick they were last told of a lightning strike near them (`tell_struck`)
+    struck_told: Option<u64>,
 }
 
 /// A player held at a waking doorway's sill until the world it leads to is up (ADR 0004

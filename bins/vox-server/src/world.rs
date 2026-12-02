@@ -1241,7 +1241,7 @@ impl WorldState {
             Some(a) => self.take_away(a),
             None => VecDeque::new(),
         };
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None, joined_at: now, auto_sent: false, fell: false });
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None, joined_at: now, auto_sent: false, fell: false, struck_told: None });
         // their rights, after the world (so after `Welcome`). A signed-in account whose role is not
         // known is asked of the directory now, so the answer (`editor_answer`) comes soon.
         let ask = account.filter(|&a| self.role_of(a).is_none());
@@ -1888,6 +1888,11 @@ impl WorldState {
         for _ in 0..ticks {
             self.sim_tick += 1;
             let tick = self.sim_tick;
+            // lightning is rolled before the fire's tick, so a strike that lights a block is stepped
+            // the same tick it is lit
+            if self.cfg.fire {
+                self.lightning_one(tick);
+            }
             if !self.fire.is_empty() {
                 self.sim_one(tick);
             }
@@ -2139,6 +2144,71 @@ impl WorldState {
             if !self.kindle(at, value) {
                 self.fire.forget(at);
             }
+        }
+    }
+
+    /// The lightning over a planet tile's centre now, in strikes per km² a minute; None when this
+    /// world is not a planet's tile, or its air has no forcing (only a planet tile's air has one).
+    fn tile_lightning(&self) -> Option<f32> {
+        let tile = self.cfg.tile.as_ref().filter(|t| t.planet.is_some())?;
+        let w = self.weather.as_ref()?;
+        let f = w.forcing.as_ref()?;
+        // a tile's own cells are centred on 0, so its centre is map (at * TILE, at * TILE)
+        let centre = tile.at.map(|v| v.saturating_mul(vox_core::terrain::TILE));
+        Some(f.sky.sky(centre[0], centre[1], f.t0 + w.time).lightning)
+    }
+
+    /// One second of lightning on a planet tile (`docs/design/planet.md`, "Severe weather in the
+    /// game"; ADR 0007 decision 9). The expected strikes a second are the sky's lightning times the
+    /// tile's area, at most `MAX_STRIKES`. Each strike lands on a seeded column in the tile's bounds,
+    /// on its top block. A block that burns is lit with no starter, by the fire's own rules, and only
+    /// where the plot rule lets anyone burn (`may_burn` with no account): a plot never burns from
+    /// lightning. Runs only with fire on.
+    fn lightning_one(&mut self, tick: u64) {
+        if !tick.is_multiple_of(LIGHTNING_EVERY) {
+            return;
+        }
+        let Some(lightning) = self.tile_lightning() else { return };
+        let side_km = f64::from(vox_core::terrain::TILE) * f64::from(vox_core::BLOCK_M) / 1000.0;
+        // `max` takes the other value for a NaN, so a NaN reading is no lightning
+        let per_second = f64::from(lightning.max(0.0)) * side_km * side_km / 60.0;
+        let (lo, hi) = (self.world.bounds.lo, self.world.bounds.hi);
+        let span = |a: i32, b: i32| (i64::from(b) - i64::from(a)).clamp(1, i64::from(u32::MAX)) as u32;
+        let (wx, wz) = (span(lo[0], hi[0]), span(lo[2], hi[2]));
+        let seed = self.sim_seed;
+        for strike in 0..MAX_STRIKES {
+            // strike k happens with the part of a whole strike that is left over after k strikes
+            let chance = (per_second - f64::from(strike)).clamp(0.0, 1.0);
+            if lightning_roll(seed, tick, strike, SALT_STRIKE) >= (chance * 65_536.0) as u32 {
+                continue;
+            }
+            let x = lo[0].saturating_add((lightning_roll(seed, tick, strike, SALT_COL_X) % wx) as i32);
+            let z = lo[2].saturating_add((lightning_roll(seed, tick, strike, SALT_COL_Z) % wz) as i32);
+            let Some(top) = self.world.ground(x, z, hi[1].saturating_sub(1)) else { continue };
+            let cell = [x, top - 1, z];
+            if may_burn(&self.plots, cell, None)
+                && let Some(sim::Change::Burning { cell: at, value }) = self.fire.ignite(cell, None, &self.world, &self.rules, tick, seed)
+                && !self.kindle(at, value)
+            {
+                self.fire.forget(at);
+            }
+            self.tell_struck(cell, tick);
+        }
+    }
+
+    /// Tells each player within `LIGHTNING_NEAR` of a strike at `cell` that lightning struck nearby,
+    /// at most once every `LIGHTNING_TELL_TICKS` ticks each: a storm strikes often, and one line
+    /// each time would flood the chat.
+    fn tell_struck(&mut self, cell: [i32; 3], tick: u64) {
+        let c = cell.map(|v| v as f32 + 0.5);
+        for p in self.players.values_mut() {
+            let Some(at) = p.at else { continue };
+            let d2: f32 = (0..3).map(|i| (at[i] - c[i]).powi(2)).sum();
+            if d2 > LIGHTNING_NEAR * LIGHTNING_NEAR || p.struck_told.is_some_and(|t| tick.saturating_sub(t) < LIGHTNING_TELL_TICKS) {
+                continue;
+            }
+            p.struck_told = Some(tick);
+            let _ = Self::send_to(&p.tx, &ToClient::Notice { text: "Lightning struck nearby".into() });
         }
     }
 
@@ -5815,6 +5885,26 @@ fn env_at(weather: Option<&Weather>, over: Option<sim::Env>, k: ChunkKey, block_
     sim::Env::from_air(a.temperature, a.humidity, a.wind, a.rain)
 }
 
+/// Lightning is rolled once a second of sim time (`sim::TICK_MS` is half a second, so every other tick).
+const LIGHTNING_EVERY: u64 = 1000 / sim::TICK_MS;
+/// Most strikes a second on a tile, so a storm cannot flood one tile's fire.
+const MAX_STRIKES: i32 = 2;
+/// A strike is told to players this near: 64 m, in blocks.
+const LIGHTNING_NEAR: f32 = vox_core::in_blocks(64.0);
+/// A player is told of a strike at most this often: 10 s of sim ticks.
+const LIGHTNING_TELL_TICKS: u64 = 10_000 / sim::TICK_MS;
+/// The salts of lightning's dice (`lightning_roll`), apart from the fire's, snow's and wet's.
+const SALT_STRIKE: u8 = 160;
+const SALT_COL_X: u8 = 161;
+const SALT_COL_Z: u8 = 162;
+
+/// A 16-bit seeded roll for lightning: strike `strike` (0 or 1 in a second) and `which` (its chance,
+/// or its column x or z). Two of the sim's byte rolls, one for each byte, so it is as deterministic
+/// as the fire's rolls.
+fn lightning_roll(seed: u32, tick: u64, strike: i32, which: u8) -> u32 {
+    (u32::from(sim::roll(seed, tick, [strike, 0, 0], which)) << 8) | u32::from(sim::roll(seed, tick, [strike, 1, 0], which))
+}
+
 /// The plot rule for fire (docs/design/block-state.md §4): fire never enters a cell in a plot its
 /// igniter cannot build in. The same test the edit path makes (`Why::Claimed`).
 fn may_burn(plots: &[Plot], cell: [i32; 3], account: Option<u64>) -> bool {
@@ -6768,6 +6858,137 @@ mod fire_tests {
         s.ignite_around([1, 10, 0], None);
         assert!(s.fire.is_empty());
         assert_eq!(s.world.state(log_cell, Kind::Burning), 0);
+    }
+}
+
+#[cfg(test)]
+mod lightning_tests {
+    //! Lightning from a planet tile's sky (`lightning_one`): strikes light what burns, no lightning
+    //! lights nothing, and no plot ever burns from it. The sky is a fake with the same lightning
+    //! everywhere; the air is pinned to dry, so only the strikes change anything.
+
+    use super::*;
+    use std::sync::Arc;
+    use vox_core::planet::{Params, Planet, PlanetWeather, Sky};
+    use vox_core::terrain::{Tile, tile_id};
+    use vox_core::weather::Forcing;
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+    /// A storm: 100 000 strikes per km² a minute, so two strikes a second (the most).
+    const STORM: f32 = 100_000.0;
+
+    /// A sky with the same lightning everywhere and no other weather.
+    struct Sheet(f32);
+
+    impl PlanetWeather for Sheet {
+        fn sky(&self, _x: i32, _z: i32, _t: f64) -> Sky {
+            Sky { climate: Climate::default(), cloud: 0.0, rain: 0.0, snow: false, storm: 0.0, blizzard: 0.0, lightning: self.0, sun: 0.0 }
+        }
+    }
+
+    /// A database file of its own for one test.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-lightning-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    /// A world 32 by 8 by 32 blocks (x and z -16..16) that is the planet tile at the origin, with fire
+    /// on, dry air, and the sky `lightning`.
+    fn storm(name: &str, lightning: f32) -> WorldState {
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let mut c = Config::new(&db(name), palette);
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        c.fire = true;
+        c.bounds = vox_core::Bounds { lo: [-16, 0, -16], hi: [16, 8, 16] };
+        let mut s = WorldState::open(c).unwrap();
+        s.sim_env_override = Some(sim::Env::dry());
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        s.cfg.tile = Tile::of_planet(&tile_id("earth", [0, 0]), "earth", planet);
+        let w = s.weather.as_mut().expect("a world with air");
+        w.set_forcing(Some(Forcing { sky: Arc::new(Sheet(lightning)), corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        s
+    }
+
+    fn id(s: &WorldState, name: &str) -> u16 {
+        (s.cfg.palette.iter().position(|n| n == name).unwrap() + 1) as u16
+    }
+
+    /// The whole patch is leaves on the floor at y 0: every strike lands on something that burns.
+    fn leaves_floor(s: &mut WorldState) -> u16 {
+        let leaves = id(s, "leaves");
+        for x in -16..16 {
+            for z in -16..16 {
+                s.world.set([x, 0, z], leaves);
+            }
+        }
+        leaves
+    }
+
+    /// Whether every cell of the patch's floor is still leaves.
+    fn floor_is(s: &WorldState, leaves: u16) -> bool {
+        (-16..16).all(|x| (-16..16).all(|z| s.world.get([x, 0, z]) == leaves))
+    }
+
+    #[test]
+    fn a_strike_lights_leaves_on_a_planet_tile() {
+        let mut s = storm("strike", STORM);
+        leaves_floor(&mut s);
+        let mut burned = false;
+        for _ in 0..200 {
+            s.sim_run(1);
+            burned |= !s.fire.is_empty();
+        }
+        assert!(burned, "no strike lit the leaves in 200 ticks");
+    }
+
+    #[test]
+    fn no_lightning_lights_nothing() {
+        let mut s = storm("dark", 0.0);
+        let leaves = leaves_floor(&mut s);
+        for _ in 0..200 {
+            s.sim_run(1);
+            assert!(s.fire.is_empty(), "fire with no lightning");
+        }
+        assert!(floor_is(&s, leaves));
+    }
+
+    #[test]
+    fn lightning_never_burns_a_plot() {
+        let mut s = storm("plot", STORM);
+        let leaves = leaves_floor(&mut s);
+        // a plot of someone else's covering the whole patch: no one but builders 99 may burn in it
+        s.plots = vec![Plot { x0: -16, z0: -16, x1: 16, z1: 16, builders: vec![99] }];
+        for _ in 0..200 {
+            s.sim_run(1);
+            assert!(s.fire.is_empty(), "lightning lit a plot");
+        }
+        assert!(floor_is(&s, leaves), "a plot's leaves changed");
+    }
+
+    #[test]
+    fn players_near_a_strike_are_told_once_in_ten_seconds() {
+        let mut s = storm("notice", STORM);
+        leaves_floor(&mut s);
+        let (tx, mut rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], Some(7), Some([0.5, 1.5, 0.5]), None);
+        for _ in 0..200 {
+            s.sim_run(1);
+        }
+        let mut told = 0;
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                let got: ToClient = wire::decode(&b).unwrap();
+                if matches!(&got, ToClient::Notice { text } if text == "Lightning struck nearby") {
+                    told += 1;
+                }
+            }
+        }
+        // 200 ticks is 100 s: at most one line every 10 s, and at least one at all
+        assert!((1..=11).contains(&told), "told {told} times");
     }
 }
 
