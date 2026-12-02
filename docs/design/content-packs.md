@@ -187,8 +187,12 @@ BLAKE3, caches, and joins again. The browser fetches `pack.json` and the files i
 **Travel.** A client cannot be dropped mid-hop. The destination's `required` packs travel before
 the hop: the directory's ticket answer (`POST /api/world/travel`, `bins/vox-directory/src/state.rs:290`)
 and its world list (`GET /api/worlds`, `routes.rs:262-266`) carry each world's `[{id, version,
-blake3}]`. `ToClient::Travel` (`wire.rs:261`) and `Prepare` (`wire.rs:282`) gain the same list as a
-trailing field in protocol 15. If a pack is missing, the client fetches it first, or stays in the
+blake3}]`. `ToClient::Travel` and `Prepare` gain that list as a trailing field in protocol 15,
+of `PackSource { id, version, blake3 }` and not `PackRef`: the id ranges (`offset`, `count`) belong
+to the destination world's own history, so neither the origin world nor the directory knows them.
+A `PackSource` has its own `valid()`, and `sane_sources` caps the list at `MAX_PACKS` with no id
+and no hash twice. The client takes the ranges from the `ToClient::Packs` the destination sends
+after it joins, which keeps full `PackRef`s. If a pack is missing, the client fetches it first, or stays in the
 old world and says why, as it does today when the destination is unreachable
 (`crates/vox-core/src/travel.rs`, module doc).
 
@@ -229,8 +233,12 @@ world whose list differs from the last one.
   minute-by-minute report, AGENTS.md "Worlds -> directory"). A **workshop or private** world is one
   whose owner is its only authority and which is not listed.
 - **Public worlds require approved packs only. A pending pack may be required only by an unlisted
-  world its uploader owns.** The directory enforces this when the owner sets the list and at every
-  world report. There is no self-approval, so approval by "the owner or a moderator" in launcher.md
+  world its uploader owns.** The owner sets the list in the world's Settings (the editor), the
+  world reports it, and the directory enforces this at each report; v1 has no separate route to set
+  a list. A report whose list breaks the gate is not refused: the rest of it is processed, the
+  stored list stays as it was, the directory logs why, and the answer says `"packs_refused":
+  "<why>"`. The pending-in-own-unlisted-world case can only happen once unlisted owned worlds
+  exist (today they are atlas tiles, which nothing gives owners). There is no self-approval, so approval by "the owner or a moderator" in launcher.md
   becomes a moderator alone.
 - **Serving.** Accepted packs live in R2: the zip under `p/<blake3>` (64 hex digits), and its unpacked files under `p/<blake3>/<path>`. The Worker serves the zip at `/dl/p/<blake3>` for the launcher, and the files at `/dl/p/<blake3>/<path>` for the browser, so the browser never reads a zip. Both are immutable and long-cached, since the name is the hash (launcher.md, "Formats (as built)"). The routes need new entries in `DL_KEYS` (`apps/edge/src/worker.ts:300-307`): `^p\/[0-9a-f]{64}$` for the zip, and one for the files, matching the paths in i. Same-origin from the site, so no CORS.
 - **Uploads and moderation** use the directory's authenticated `/api/packs/*`, never
@@ -306,7 +314,7 @@ One bead each, in dependency order, each with its own check. Step 8's fetch depe
    ranges, merged palette and blocks JSON with placeholders, checks of e's consumers on
    placeholders. `cargo test -p vox-core pack`.
 2. **Protocol 15.** `crates/vox-core/src/wire.rs`: `PROTOCOL` 15, `PackRef`, `ToClient::Packs`
-   last, packs on `Travel` and `Prepare`, byte-pin tests, history comment. `cargo test -p vox-core wire`.
+   last, packs (`PackSource`) on `Travel` and `Prepare`, byte-pin tests, history comment. `cargo test -p vox-core wire`.
 3. **Zip checks.** New `crates/vox-format/src/pack.rs`: the path, entry, IHDR and size rules of i,
    pack hash (BLAKE3 of `pack.json`'s bytes, and each file's SHA-256 pin), with tests on hostile zips. The zip reader is native only: the servers and the launcher read zips, and the browser never does (it fetches the unpacked files, h), so no zip reader is needed in wasm. `cargo test -p vox-format pack`.
 3b. **vox-art material limit.** `crates/vox-art/src/palette.rs`: `MAX_MATERIALS` (`:11`) goes from 64 to 255, one colour per block, so a world's defined blocks fit under the 255-colour ceiling (`:17`); its test at `:157` follows. Needed by 4a. `cargo test -p vox-art palette`.

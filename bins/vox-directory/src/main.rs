@@ -2,7 +2,7 @@
 //! [--key directory.key] [--web web] [--assets assets] [--data data]
 //! [--world "The Void=:7780"]... [--download "Windows=https://…"]... [--secure] [--behind-proxy]
 //! [--public-url https://vox.fail] [--steam] [--instances-at http://127.0.0.1:7790]
-//! [--release v0.3.0]`. With
+//! [--release v0.3.0] [--packs-dir packs] [--pack-moderator "Sam Hill"]...`. With
 //! `--instances-at`, portals to `dungeon:<name>` lead to raid parties' instances, made by that
 //! `vox-host --instances`.
 //!
@@ -16,6 +16,11 @@
 //!
 //! Operators: `vox-directory --db … admin own-world void "Sam Hill"` makes Sam the Void's
 //! owner (who may issue its currency); `admin grant "Sam Hill" 50` gives authority.
+//!
+//! Content packs: `--packs-dir <path>` is where uploaded packs are kept (default `packs` next to
+//! the database; the pack routes answer 503 until it is set, which `main` always does).
+//! `--pack-moderator <name>` (repeat it) makes that account a pack moderator at each start; the
+//! account must exist, or the flag is reported and skipped.
 //!
 //! Signing in with Steam needs only `--steam` (and `--public-url`, where Steam sends people
 //! back); with `VOX_STEAM_KEY` (a Steam Web API key) in the environment, new accounts take
@@ -113,6 +118,8 @@ async fn main() {
         release,
     };
     let offered = cfg.social.offered();
+    // packs live beside the database unless told otherwise
+    let packs_dir = arg("--packs-dir").map(PathBuf::from).unwrap_or_else(|| cfg.db.parent().unwrap_or(std::path::Path::new("")).join("packs"));
     let dir = Directory::open(cfg).unwrap_or_else(|e| panic!("{e}"));
     // jobs for the operators, on the same database: `vox-directory --db … admin own-world void "Sam"`
     if let Some(i) = args.iter().position(|a| a == "admin") {
@@ -130,6 +137,13 @@ async fn main() {
             }
         }
         return;
+    }
+    dir.set_packs_dir(packs_dir);
+    for name in all("--pack-moderator") {
+        match dir.add_pack_moderator(&name) {
+            Ok(s) => eprintln!("vox-directory: {s}"),
+            Err(e) => eprintln!("vox-directory: --pack-moderator {name}: {e}"),
+        }
     }
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| panic!("can't listen on {listen}: {e}"));
     eprintln!("vox-directory on http://{listen}/ (public key {public}, in {})", pub_path.display());

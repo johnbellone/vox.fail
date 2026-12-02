@@ -294,8 +294,9 @@ function worldsAnswer(body: string, type: string | null, cacheControl: string): 
 }
 
 // /dl/: the launcher's downloads, from the R2 bucket DL (docs/design/launcher.md, "Formats (as
-// built)"). Read only, and never sent to the servers. A key must match one of these in full, so
-// nothing else in the bucket can be asked for.
+// built)"), and the content packs' files (docs/design/content-packs.md, section h). Read only, and
+// never sent to the servers. A key must match one of these in full, so nothing else in the bucket
+// can be asked for.
 const DL_PATH = "/dl/";
 const DL_KEYS: RegExp[] = [
   /^index\.json$/,
@@ -304,6 +305,10 @@ const DL_KEYS: RegExp[] = [
   /^o\/[0-9a-f]{64}$/,
   /^launcher\/latest\.json$/,
   /^launcher\/v[A-Za-z0-9._-]{1,63}\/[A-Za-z0-9._-]{1,128}$/,
+  // a content pack's zip, named by the BLAKE3 of its pack.json
+  /^p\/[0-9a-f]{64}$/,
+  // and the files a pack may hold, unpacked, for the browser (section i's names, and no others)
+  /^p\/[0-9a-f]{64}\/(pack\.json|blocks\.json|props\/catalogue\.json|props\/palette\.json|blocks\/tiles\/[a-z0-9_]{1,64}(\.height|\.glow)?\.png|props\/[0-9a-f]{32}\.(voxp|png))$/,
 ];
 /** The index and the launcher's pointer change; everything else is named by a hash or a version. */
 const DL_SHORT = new Set(["index.json", "index.json.sig", "launcher/latest.json"]);

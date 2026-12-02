@@ -261,8 +261,25 @@ pub(super) fn launch_token(d: &Directory, id: u64, name: String) -> Res<Json<Val
 
 pub(super) async fn worlds(State(d): State<Directory>) -> Json<Value> {
     let downloads: Vec<Value> = d.0.downloads.iter().map(|(label, url)| json!({ "label": label, "url": url })).collect();
+    // each world with the packs it requires (and `needs_review` if one was rejected since), so a
+    // client can fetch them before it goes
+    let worlds: Vec<Value> = {
+        let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
+        d.0.worlds
+            .iter()
+            .map(|w| {
+                let (packs, review) = packs::required_of(&db, &w.id).unwrap_or_default();
+                let mut v = json!(w);
+                v["packs"] = json!(packs);
+                if review {
+                    v["needs_review"] = json!(true);
+                }
+                v
+            })
+            .collect()
+    };
     // the same sign-in list /api/me gives: the Worker answers a signed-out /api/me from this copy
-    Json(json!({ "worlds": d.0.worlds, "downloads": downloads, "sign_in_with": d.0.social.offered() }))
+    Json(json!({ "worlds": worlds, "downloads": downloads, "sign_in_with": d.0.social.offered() }))
 }
 
 /// The protocol the worlds speak and the release this deployment runs, so the launcher knows

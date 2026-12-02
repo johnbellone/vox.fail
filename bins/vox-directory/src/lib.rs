@@ -16,6 +16,8 @@
 //! - The desktop launcher's sign-in (`launcher`): a browser signs it in once, and it keeps a
 //!   device credential it trades for a launch token before each start. Devices are listed and
 //!   revoked under `/api/launcher/devices` and `/api/launcher/revoke`.
+//! - Content packs ([`packs`]): uploads checked by the pack rules, review by moderators, the gate
+//!   on which worlds may require which, and the packs in the travel answer and the world list.
 //! - Signing in from the game ([`tickets`]): `POST /api/steam/ticket` checks a Steam ticket with
 //!   Steam's Web API and answers a token like `POST /api/token`.
 //! - The web pages (`web/`): sign in or up, make your character, play in the browser (the
@@ -49,7 +51,7 @@ use argon2::{
 };
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -65,6 +67,7 @@ pub mod game;
 mod editors;
 pub mod people;
 mod launcher;
+pub mod packs;
 mod rescale;
 pub mod reports;
 mod structures;
@@ -223,6 +226,10 @@ struct Inner {
     reports: Option<Reports>,
     /// the release tag this deployment runs, shown by `GET /api/version`
     release: Option<String>,
+    /// where content packs are kept (`set_packs_dir`); unset: the pack routes answer 503
+    packs_dir: std::sync::OnceLock<PathBuf>,
+    /// held while a pack is unpacked, since `unpack` wants its folder to itself
+    packs_busy: tokio::sync::Mutex<()>,
     /// reports sent lately, by who sent them (see `reports::Limiter`)
     sent: Mutex<reports::Limiter>,
     tries: Mutex<HashMap<String, (u32, Instant)>>,

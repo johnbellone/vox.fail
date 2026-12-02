@@ -479,6 +479,9 @@ describe("downloads under /dl/", () => {
     [`o/${HASH}`]: "file bytes",
     "launcher/latest.json": '{"schema":1}',
     "launcher/v0.3.0/vox-launcher": "launcher bytes",
+    [`p/${HASH}`]: "zip bytes",
+    [`p/${HASH}/pack.json`]: '{"schema":1}',
+    [`p/${HASH}/blocks/tiles/cave_stone.height.png`]: "png bytes",
   };
 
   /** A stand-in for the R2 bucket DL: `objects` by key; `asked` lists every key it was read for. */
@@ -543,6 +546,53 @@ describe("downloads under /dl/", () => {
     const launcher = await worker.fetch(get("/dl/launcher/v0.3.0/vox-launcher"), withBucket);
     expect(await launcher.text()).toBe("launcher bytes");
     expect(launcher.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+  });
+
+  test("a content pack's zip and files are served immutable", async () => {
+    const seen = servers(200);
+    const zip = await worker.fetch(get(`/dl/p/${HASH}`), withBucket);
+    expect(await zip.text()).toBe("zip bytes");
+    expect(zip.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(zip.headers.get("etag")).toBe(`"p/${HASH}"`);
+    const json = await worker.fetch(get(`/dl/p/${HASH}/pack.json`), withBucket);
+    expect(await json.text()).toBe('{"schema":1}');
+    expect(json.headers.get("content-type")).toBe("application/json");
+    expect(json.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    const tile = await worker.fetch(get(`/dl/p/${HASH}/blocks/tiles/cave_stone.height.png`), withBucket);
+    expect(await tile.text()).toBe("png bytes");
+    expect(tile.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(seen).toEqual([]);
+  });
+
+  test("only the names a pack may hold are asked of the bucket under p/", async () => {
+    servers(200);
+    const voxp = `props/${"0123456789abcdef".repeat(2)}.voxp`;
+    for (const name of ["blocks.json", "props/catalogue.json", "props/palette.json", "blocks/tiles/a.png", "blocks/tiles/a.glow.png", voxp]) {
+      const r = await worker.fetch(get(`/dl/p/${HASH}/${name}`), withBucket);
+      expect([name, r.status]).toEqual([name, 404]); // allowed, and absent from the stand-in bucket
+    }
+    expect(dl.asked.length).toBe(6);
+    dl.asked.length = 0;
+    for (const path of [
+      `/dl/p/${"a".repeat(63)}`,
+      `/dl/p/${"a".repeat(65)}`,
+      `/dl/p/${"A".repeat(64)}`,
+      `/dl/p/${HASH}/`,
+      `/dl/p/${HASH}/..`,
+      `/dl/p/${HASH}/../pack.json`,
+      `/dl/p/${HASH}/other.json`,
+      `/dl/p/${HASH}/blocks/tiles/Bad.png`,
+      `/dl/p/${HASH}/blocks/tiles/a/b.png`,
+      `/dl/p/${HASH}/blocks/tiles/a.txt`,
+      `/dl/p/${HASH}/props/${"a".repeat(31)}.voxp`,
+      `/dl/p/${HASH}/props/${"a".repeat(32)}.exe`,
+      `/dl/p/${HASH}/props/other.json`,
+      `/dl/p/${HASH}/pack.json/x`,
+    ]) {
+      const r = await worker.fetch(get(path), withBucket);
+      expect([path, r.status]).toEqual([path, 404]);
+    }
+    expect(dl.asked).toEqual([]);
   });
 
   test("HEAD reads the head, not the body, and sends none", async () => {

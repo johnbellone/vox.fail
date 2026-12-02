@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 /// docs/design/block-state.md); 14: box fills and rights (`ToServer::Fill`, `ToClient::FillDone`,
 /// `ToClient::Rights`; docs/design/editor-camera-and-volumes.md); 15: content packs
 /// (`ToClient::Packs`, `PackRef`, and a trailing `packs` list on `ToClient::Travel` and
-/// `ToClient::Prepare`, which changes their encoding, so this is a hard bump;
+/// `ToClient::Prepare`, of `PackSource`s, which changes their encoding, so this is a hard bump;
 /// docs/design/content-packs.md section f).
 pub const PROTOCOL: u32 = 15;
 
@@ -56,7 +56,8 @@ pub const MAX_STATE_CHANGES: usize = 4096;
 
 /// Most packs a world requires at once, and so most in one [`ToClient::Packs`] (or on a
 /// [`ToClient::Travel`] or [`ToClient::Prepare`]). The receivers' cap: a longer list is refused
-/// whole. (A [`PackRef`] is at most about 140 bytes, so this stays far under [`MAX_MESSAGE`].)
+/// whole. (A [`PackRef`] is at most about 140 bytes and a [`PackSource`] about 110, so this stays
+/// far under [`MAX_MESSAGE`].)
 pub const MAX_PACKS: usize = 16;
 /// Ids in the base's range: 0 is air, 1 to 255 are base blocks (content-packs.md section c).
 /// The same numbers as [`crate::pack`], which owns them.
@@ -102,6 +103,37 @@ impl PackRef {
         let count_ok = (1..=PACK_RANGE).contains(&(self.count as u32));
         id_ok && version_ok && hash_ok && offset_ok && count_ok
     }
+}
+
+/// Where to fetch one pack a world requires, with no id range: the form on
+/// [`ToClient::Travel`] and [`ToClient::Prepare`]. The ranges belong to the destination world's
+/// own history, so only it knows them; it sends full [`PackRef`]s in [`ToClient::Packs`] after
+/// the client joins. Check a value from the network with [`PackSource::valid`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PackSource {
+    /// as [`PackRef::id`]
+    pub id: String,
+    /// as [`PackRef::version`]
+    pub version: String,
+    /// as [`PackRef::blake3`]
+    pub blake3: String,
+}
+
+impl PackSource {
+    /// Checks the lengths and characters, exactly as [`PackRef::valid`] does for these three
+    /// fields. Nothing from a rejected value may be used (not as a path, not as a hash).
+    pub fn valid(&self) -> bool {
+        // a PackRef with a legal range, so one set of rules judges the shared fields
+        PackRef { id: self.id.clone(), version: self.version.clone(), blake3: self.blake3.clone(), offset: PACK_BASE_IDS as u16, count: 1 }.valid()
+    }
+}
+
+/// Whether a [`ToClient::Travel`] or [`ToClient::Prepare`] list is one to use: no longer than
+/// [`MAX_PACKS`], every source valid, and no pack id twice and no hash twice.
+pub fn sane_sources(v: &[PackSource]) -> bool {
+    v.len() <= MAX_PACKS
+        && v.iter().all(PackSource::valid)
+        && v.iter().enumerate().all(|(i, a)| v[..i].iter().all(|b| a.id != b.id && a.blake3 != b.blake3))
 }
 
 /// Whether a [`ToClient::Packs`] list is one to use: no longer than [`MAX_PACKS`], every
@@ -320,8 +352,8 @@ pub enum ToClient {
     /// moving as `motion` says (already in that world's frame). `frame` is how this world meets
     /// that one (a point here is `frame.point(p)` there).
     /// `packs` (protocol 15) are the packs the world there requires, so the client can fetch any
-    /// it lacks before the hop; at most [`MAX_PACKS`] (see [`sane_packs`]).
-    Travel { url: String, ticket: Option<String>, arrive: [f32; 3], motion: Motion, frame: Frame, packs: Vec<PackRef> },
+    /// it lacks before the hop; at most [`MAX_PACKS`] (see [`sane_sources`]).
+    Travel { url: String, ticket: Option<String>, arrive: [f32; 3], motion: Motion, frame: Frame, packs: Vec<PackSource> },
     /// Something everyone here should know (a dungeon's objective reached), shown for a moment.
     Notice { text: String },
     /// Speech from `player`, passed on by the server. Added last, so older messages keep
@@ -343,7 +375,7 @@ pub enum ToClient {
     /// when there is one, lets you watch it ahead of time; the crossing itself still comes as a
     /// [`ToClient::Travel`]. `packs` (protocol 15) are as on [`ToClient::Travel`]. Added last, so
     /// older messages keep their numbers.
-    Prepare { url: String, ticket: Option<String>, frame: Frame, packs: Vec<PackRef> },
+    Prepare { url: String, ticket: Option<String>, frame: Frame, packs: Vec<PackSource> },
     /// What the doorway called `portal` shows about where it leads: sent when it changes, and
     /// for every doorway checked so far after the welcome. Added last, so older messages keep
     /// their numbers.
@@ -419,6 +451,10 @@ mod tests {
         PackRef { id: id.into(), version: "1.0.0".into(), blake3: "ab".repeat(32), offset: 256 + 255 * k, count: 5 }
     }
 
+    fn source(id: &str) -> PackSource {
+        PackSource { id: id.into(), version: "1.0.0".into(), blake3: format!("{:0>64}", id.len() * 7 + id.bytes().map(|b| b as usize).sum::<usize>()) }
+    }
+
     fn spawn() -> Component {
         Component::Spawn(Spawn { at: [1.0, 2.0, 3.0], yaw: 90.0 })
     }
@@ -451,7 +487,7 @@ mod tests {
                 arrive: [0.0, 0.0, 11.5],
                 motion: Motion { velocity: [0.0, -40.0, 1.0], yaw: 1.5 },
                 frame: Frame { offset: [4096.0, -8000.0, 0.0], turn: 0.5 },
-                packs: vec![pack("cave-stone", 0)],
+                packs: vec![source("cave-stone")],
             },
             ToClient::Notice { text: "The altar: reached".into() },
             ToClient::Entities(vec![
@@ -461,7 +497,7 @@ mod tests {
             ToClient::EntityRefused { id: 5, why: EntityWhy::Changed },
             ToClient::EntityDone { id: 6, entity: EntityId(3), seq: (1 << 40) | 2 },
             ToClient::Prepare { url: "/w/sea/ws".into(), ticket: None, frame: Frame::moved([0.0, -8000.0, 0.0]), packs: vec![] },
-            ToClient::Prepare { url: "/w/sea/ws".into(), ticket: None, frame: Frame::SAME, packs: vec![pack("lunar-dust", 1)] },
+            ToClient::Prepare { url: "/w/sea/ws".into(), ticket: None, frame: Frame::SAME, packs: vec![source("lunar-dust")] },
             ToClient::DoorState { portal: "Down Gate".into(), state: DoorState::Restricted(crate::travel::Restriction::Party) },
             ToClient::FarTile { key: [-1, 0, 3], depth: 6, bytes: vec![0xff, 3, 0, 1] },
             ToClient::ChunkState { key: ChunkKey([0, -2, 5]), data: vec![1, 2, 3] },
@@ -646,24 +682,51 @@ mod tests {
     }
 
     #[test]
+    fn pack_sources_are_held_to_limits_and_have_no_repeats() {
+        assert!(source("cave-stone").valid());
+        for bad in [
+            PackSource { id: "ab".into(), ..source("cave-stone") },
+            PackSource { id: "../cave".into(), ..source("cave-stone") },
+            PackSource { version: "1/2".into(), ..source("cave-stone") },
+            PackSource { version: String::new(), ..source("cave-stone") },
+            PackSource { blake3: "AB".repeat(32), ..source("cave-stone") },
+            PackSource { blake3: "ab".repeat(31), ..source("cave-stone") },
+        ] {
+            assert!(!bad.valid(), "{bad:?}");
+        }
+        let list: Vec<PackSource> = (0..MAX_PACKS).map(|k| source(&format!("pack-{k}"))).collect();
+        assert!(sane_sources(&[]));
+        assert!(sane_sources(&list));
+        let mut long = list.clone();
+        long.push(source("one-more"));
+        assert!(!sane_sources(&long));
+        assert!(!sane_sources(&[source("same"), PackSource { blake3: "cd".repeat(32), ..source("same") }]), "one id twice");
+        assert!(!sane_sources(&[source("one-one"), PackSource { id: "two-two".into(), ..source("one-one") }]), "one hash twice");
+    }
+
+    #[test]
     fn the_largest_packs_message_stays_a_frame() {
         let big = PackRef { id: "a".repeat(32), version: "9".repeat(32), blake3: "f".repeat(64), offset: u16::MAX, count: u16::MAX };
         let m = ToClient::Packs { required: vec![big.clone(); MAX_PACKS] };
         let bytes = encode(&m);
         assert!(bytes.len() < MAX_MESSAGE, "a full Packs is {} bytes", bytes.len());
         assert_eq!(decode::<ToClient>(&bytes).unwrap(), m);
-        // Travel and Prepare carry the same list
+        // Travel and Prepare carry the same list, without ranges
+        let big_source = PackSource { id: big.id.clone(), version: big.version.clone(), blake3: big.blake3.clone() };
         let t = ToClient::Travel {
             url: "x".repeat(200),
             ticket: Some("t".repeat(2000)),
             arrive: [0.0; 3],
             motion: Motion::default(),
             frame: Frame::SAME,
-            packs: vec![big; MAX_PACKS],
+            packs: vec![big_source.clone(); MAX_PACKS],
         };
         assert!(encode(&t).len() < MAX_MESSAGE);
+        let p = ToClient::Prepare { url: "x".repeat(200), ticket: Some("t".repeat(2000)), frame: Frame::SAME, packs: vec![big_source; MAX_PACKS] };
+        assert!(encode(&p).len() < MAX_MESSAGE);
         // a typical PackRef is under 100 bytes; the longest allowed is about 140
         assert!(encode(&pack("cave-stone", 0)).len() < 100);
+        assert!(encode(&source("cave-stone")).len() < 100);
     }
 
     #[test]
