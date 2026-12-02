@@ -62,6 +62,14 @@
     { "name": "cherry_leaves", "material": "cherry_leaves", "top": "cherry_leaves", "snow_hold": 10, "roughness": 0.75, "bump": 1.2, "burn": { "ticks": 24, "spread": 140, "leaves": "air" }, "group": "wood" },
     { "name": "walnut_log", "material": "walnut_bark", "top": "log_cut", "side": "walnut_bark", "roughness": 0.9, "bump": 1.4, "burn": { "ticks": 120, "spread": 60, "leaves": "char" }, "group": "wood" },
     { "name": "walnut_planks", "material": "walnut_planks", "top": "walnut_planks", "roughness": 0.7, "bump": 1.0, "burn": { "ticks": 90, "spread": 90, "leaves": "char" }, "group": "wood" },
-    { "name": "walnut_leaves", "material": "walnut_leaves", "top": "walnut_leaves", "snow_hold": 10, "roughness": 0.75, "bump": 1.2, "burn": { "ticks": 24, "spread": 140, "leaves": "air" }, "group": "wood" }
+    { "name": "walnut_leaves", "material": "walnut_leaves", "top": "walnut_leaves", "snow_hold": 10, "roughness": 0.75, "bump": 1.2, "burn": { "ticks": 24, "spread": 140, "leaves": "air" }, "group": "wood" },
+    { "name": "coal_ore", "material": "coal_ore", "top": "coal_ore", "roughness": 0.8, "bump": 1.0, "relief": 0.7, "group": "ore" },
+    { "name": "iron_ore", "material": "iron_ore", "top": "iron_ore", "roughness": 0.8, "bump": 1.0, "relief": 0.7, "group": "ore" },
+    { "name": "copper_ore", "material": "copper_ore", "top": "copper_ore", "roughness": 0.8, "bump": 1.0, "relief": 0.7, "group": "ore" },
+    { "name": "gold_ore", "material": "gold_ore", "top": "gold_ore", "roughness": 0.8, "bump": 1.0, "relief": 0.7, "group": "ore" },
+    { "name": "azurite_ore", "material": "azurite_ore", "top": "azurite_ore", "roughness": 0.8, "bump": 1.0, "relief": 0.7, "group": "ore" },
+    { "name": "diamond_ore", "material": "diamond_ore", "top": "diamond_ore", "roughness": 0.8, "bump": 1.0, "relief": 0.7, "group": "ore" },
+    { "name": "emerald_ore", "material": "emerald_ore", "top": "emerald_ore", "roughness": 0.8, "bump": 1.0, "relief": 0.7, "group": "ore" },
+    { "name": "cinnabar_ore", "material": "cinnabar_ore", "top": "cinnabar_ore", "roughness": 0.8, "bump": 1.0, "relief": 0.7, "group": "ore" }
   ]
 }

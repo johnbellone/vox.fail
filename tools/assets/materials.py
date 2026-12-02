@@ -117,6 +117,24 @@ def tint_ok(value):
     return True
 
 
+def rgb_ok(value):
+    """True for a list of three integers from 0 to 255 (an sRGB colour). A bool is an int in Python, so it is refused."""
+    if not isinstance(value, list) or len(value) != 3:
+        return False
+    return all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 255 for c in value)
+
+
+def _check_ore(where, entry, bases, errors):
+    """The fields an own ore carries (`of`, `mineral`): build_materials.own_maps lays a vein of `mineral`
+    over the photo `of`, so both are needed together, and `of` must be a non-variant material earlier in
+    the manifest (the same rule a variant's base follows)."""
+    of = entry.get("of")
+    if not (isinstance(of, str) and of in bases):
+        errors.append(f"{where}: an ore's 'of' must name a non-variant material earlier in the manifest, not {of!r}")
+    if not rgb_ok(entry.get("mineral")):
+        errors.append(f"{where}: an ore's mineral must be three integers from 0 to 255, not {entry.get('mineral')!r}")
+
+
 def _check_variant(where, entry, bases, errors):
     """The fields only a variant has (`of`, `tint`), and the rules a variant's own fields must keep.
     `bases` is the set of the non-variant names earlier in the manifest: a variant of anything else
@@ -197,8 +215,10 @@ def _check_entry(index, entry, names, errors, bases):
 
     if source == "variant":
         _check_variant(where, entry, bases, errors)
-    elif "of" in entry or "tint" in entry:
-        errors.append(f"{where}: 'of' and 'tint' are for a variant only")
+    elif source == "own" and ("of" in entry or "mineral" in entry):
+        _check_ore(where, entry, bases, errors)
+    elif "of" in entry or "tint" in entry or "mineral" in entry:
+        errors.append(f"{where}: 'of' and 'tint' are for a variant only; 'of' and 'mineral' for an own ore only")
 
     if "files" in entry:
         files = entry["files"]

@@ -8,6 +8,7 @@ All the block materials here are CC0 1.0 (no rights reserved). Each row names wh
 | acacia_leaves | ambientcg | Grass003 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | acacia_planks | ambientcg | Planks035A | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | ash_grey | ambientcg | Ground099 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
+| azurite_ore | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | basalt_banded | ambientcg | Rock022 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | basalt_smooth | ambientcg | Rock020 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | birch_bark | ambientcg | Bark009 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
@@ -17,19 +18,26 @@ All the block materials here are CC0 1.0 (no rights reserved). Each row names wh
 | cherry_bark | ambientcg | Bark003 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | cherry_leaves | ambientcg | Moss001 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | cherry_planks | ambientcg | Wood008 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
+| cinnabar_ore | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | clay_smooth | ambientcg | Ground026 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
+| coal_ore | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | cobblestone_moss | ambientcg | PavingStones139 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | cobblestone_old | ambientcg | PavingStones119 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | concrete_grey | ambientcg | Concrete016 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
+| copper_ore | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | crystal_ice | ambientcg | Ice002 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
+| diamond_ore | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | dirt_earth | ambientcg | Ground103 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | dirt_gritty | ambientcg | Ground079S | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
+| emerald_ore | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | fire_hearth | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | glass_clear | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| gold_ore | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | granite_pink | ambientcg | Granite001A | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | grass_meadow | ambientcg | Grass004 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | gravel_pebbles | ambientcg | Gravel023 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | ice_dense | ambientcg | Ice003 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
+| iron_ore | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | lamp_brass | ambientcg | Metal042A | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | leaves_green | ambientcg | Moss003 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | limestone_pale | ambientcg | Rock019 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |

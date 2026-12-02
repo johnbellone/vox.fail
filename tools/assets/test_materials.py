@@ -893,7 +893,8 @@ def _own_bytes(kind, seed):
 
 
 def test_own_maps_are_byte_identical_for_a_seed():
-    for kind in build_materials.OWN_KINDS:
+    # Ore needs a built base to lay its vein over; test_ore_* cover it.
+    for kind in (k for k in build_materials.OWN_KINDS if k != "ore"):
         first = _own_bytes(kind, 7)
         assert first and first == _own_bytes(kind, 7), kind
         # Four maps at each of two sizes; fire also has a glow map at each size.
@@ -946,6 +947,109 @@ def test_own_normals_are_unit_length():
         n = _decode_normal(Path(d) / "ore" / "128" / "normal.png")
         length = np.sqrt((n * n).sum(axis=-1))
         assert np.abs(length - 1).max() <= 0.02, np.abs(length - 1).max()
+
+
+def _write_base(base_dir, name, size):
+    """A built stone at one size, as maps() leaves it. Its roughness is a flat 200, so a vein (which lowers
+    the roughness) shows as exactly the pixels below 200."""
+    folder = Path(base_dir) / name / str(size)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "colour.png").write_bytes(_png_bytes(_noise_rgb(size)))
+    (folder / "normal.png").write_bytes(_png_bytes(_gl_normal(size)))
+    (folder / "height.png").write_bytes(_png_bytes(_noise_rgb(size, seed=5)[..., 0]))
+    (folder / "rough.png").write_bytes(_png_bytes(np.full((size, size), 200, dtype=np.uint8)))
+
+
+def test_ore_builds_from_a_fake_base_at_128_and_256():
+    with tempfile.TemporaryDirectory() as d:
+        base = Path(d) / "base"
+        out = Path(d) / "out"
+        for size in (128, 256):
+            _write_base(base, "fake_stone", size)
+        build_materials.own_maps("azurite_ore", 501, "ore", out, sizes=(128, 256),
+                                 of="fake_stone", mineral=[40, 80, 200], base_dir=base)
+        for size in (128, 256):
+            folder = out / "azurite_ore" / str(size)
+            assert sorted(p.name for p in folder.iterdir()) == [
+                "colour.png", "height.png", "normal.png", "rough.png"], sorted(p.name for p in folder.iterdir())
+            for name in ("colour.png", "normal.png", "height.png", "rough.png"):
+                assert Image.open(folder / name).size == (size, size), (size, name)
+            col = np.asarray(Image.open(folder / "colour.png").convert("RGB"), dtype=np.float64)
+            before = np.asarray(Image.open(base / "fake_stone" / str(size) / "colour.png").convert("RGB"),
+                                dtype=np.float64)
+            changed = np.abs(col - before).sum(axis=-1) > 0
+            assert changed.any(), size
+            # Where the vein is, the colour leans to the mineral: its blue is up, its red down.
+            assert (col[changed][:, 2] - col[changed][:, 0]).mean() > (before[changed][:, 2] - before[changed][:, 0]).mean(), size
+
+
+def test_ore_vein_covers_10_to_25_percent():
+    with tempfile.TemporaryDirectory() as d:
+        base = Path(d) / "base"
+        out = Path(d) / "out"
+        for size in (128, 256):
+            _write_base(base, "fake_stone", size)
+        build_materials.own_maps("coal_ore", 501, "ore", out, sizes=(128, 256),
+                                 of="fake_stone", mineral=[28, 28, 30], base_dir=base)
+        for size in (128, 256):
+            rough = np.asarray(Image.open(out / "coal_ore" / str(size) / "rough.png"))
+            cover = float((rough < 200).mean())
+            assert 0.10 <= cover <= 0.25, (size, cover)
+            # Glints: the vein's roughness is 40 per cent lower, 200 * 0.6 = 120.
+            assert set(np.unique(rough).tolist()) == {120, 200}, (size, np.unique(rough))
+
+
+def test_ore_is_byte_stable_and_the_seed_changes_it():
+    with tempfile.TemporaryDirectory() as d:
+        base = Path(d) / "base"
+        _write_base(base, "fake_stone", 128)
+
+        def run(seed, name):
+            out = Path(d) / name
+            build_materials.own_maps("iron_ore", seed, "ore", out, sizes=(128,),
+                                     of="fake_stone", mineral=[196, 160, 128], base_dir=base)
+            return {p.name: p.read_bytes() for p in sorted((out / "iron_ore" / "128").iterdir())}
+
+        first = run(501, "a")
+        assert first == run(501, "b"), "the same seed must give the same bytes"
+        assert first["colour.png"] != run(502, "c")["colour.png"], "another seed must give another vein"
+
+
+def test_ore_without_its_base_or_mineral_is_an_error():
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            build_materials.own_maps("coal_ore", 501, "ore", Path(d) / "out", sizes=(128,),
+                                     of="absent_stone", mineral=[28, 28, 30], base_dir=Path(d) / "base")
+        except ValueError as e:
+            assert "build the base first" in str(e), str(e)
+        else:
+            raise AssertionError("an ore whose base is not built must be refused")
+        try:
+            build_materials.own_maps("coal_ore", 501, "ore", Path(d) / "out", sizes=(128,),
+                                     of="absent_stone", base_dir=Path(d) / "base")
+        except ValueError as e:
+            assert "mineral" in str(e), str(e)
+        else:
+            raise AssertionError("an ore without a mineral colour must be refused")
+
+
+def _ore_entry(name, **changes):
+    return entry(**{"name": name, "source": "own", "asset_id": "own-ore-501", "files": [],
+                    "normal_convention": "gl", **changes})
+
+
+def test_own_ore_needs_of_and_mineral_together():
+    stone = _ore_entry("stone_fake")
+    ok = _ore_entry("coal_ore", of="stone_fake", mineral=[28, 28, 30])
+    assert materials.validate(manifest(stone, ok)) == [], materials.validate(manifest(stone, ok))
+    errors = materials.validate(manifest(stone, _ore_entry("coal_ore", of="stone_fake")))
+    assert any("mineral" in e for e in errors), errors
+    errors = materials.validate(manifest(stone, _ore_entry("coal_ore", of="nowhere", mineral=[28, 28, 30])))
+    assert any("'of'" in e for e in errors), errors
+    errors = materials.validate(manifest(stone, _ore_entry("coal_ore", of="stone_fake", mineral=[28, 28, 300])))
+    assert any("mineral" in e for e in errors), errors
+    errors = materials.validate(manifest(stone, entry(name="glass_tint", of="stone_fake")))
+    assert any("own ore only" in e for e in errors), errors
 
 
 def test_zip_member_with_a_path_is_refused():

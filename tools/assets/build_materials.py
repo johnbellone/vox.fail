@@ -28,6 +28,11 @@ glass, water and fire are build_blocks.py's own tiles: glass keeps its alpha, fi
 
     python3 tools/assets/build_materials.py own --name glass_clear --seed 141 --kind glass
 
+An ore lays a mineral vein over a stone photo that is already built. Its `of` and `mineral` come from
+the manifest, so build the stone first (maps --name stone_grey). The vein is 16 per cent of the tile.
+
+    python3 tools/assets/build_materials.py own --name coal_ore --seed 501 --kind ore
+
 fallback copies each material's 128 px maps into assets/blocks/materials (the copies the engine
 loads first), and index writes data/materials.json, the table the engine reads (one row per material,
 in manifest order, from the manifest and blocks.json).
@@ -122,9 +127,20 @@ IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
 LUMA = np.array([0.299, 0.587, 0.114])
 # The own ore's speckle colour: a rusty brown we chose by eye, not taken from any source.
 ORE_RGB = (150, 120, 70)
-OWN_KINDS = ("stone_noise", "ore_overlay", "tint", "glass", "water", "fire")
+OWN_KINDS = ("stone_noise", "ore_overlay", "tint", "glass", "water", "fire", "ore")
 # The roughness of the own kinds that are not the default: the values blocks.json gives their blocks.
 OWN_ROUGHNESS = {"glass": 0.05, "water": 0.04, "fire": 1.0}
+# Ore: a mineral vein laid over a built stone photo (see _ore_maps). The share of a tile the vein covers,
+# the crystal sites per 128 px tile and each crystal's radius in those pixels.
+ORE_KIND = "ore"
+ORE_COVERAGE = 0.16
+ORE_SITES = 90
+ORE_RADIUS = 4.5
+# How far the vein is blended to the mineral colour, how far it lifts the height, and how much its
+# roughness drops (minerals glint).
+ORE_BLEND = 0.85
+ORE_LIFT = 0.25
+ORE_GLINT = 0.4
 
 # File-name patterns on the lower-cased stem. The alternatives end before "_" or the end of the
 # name, so "_disp" does not match "_displacement" half way. Order matters: first match wins.
@@ -533,14 +549,80 @@ OWN_MAKERS = {"stone_noise": _own_stone, "ore_overlay": _own_ore, "tint": _own_t
               "glass": _own_glass, "water": _own_water, "fire": _own_fire}
 
 
-def own_maps(name, seed, kind, out_dir=MAPS, sizes=SIZES):
+def _ore_field(seed):
+    """The vein's field at the tile size, 0 to 1: a small disc round each crystal site, weighted by a smooth
+    cluster noise so the crystals gather in clusters. _ore_mask thresholds it, which gives crisp rims."""
+    f1, _, _ = bb.voronoi(seed + 3, ORE_SITES)
+    crystal = np.clip(1 - f1 / ORE_RADIUS, 0, 1)
+    cluster = bb.norm(bb.fbm(seed + 4, 1.6))
+    return crystal * (0.2 + cluster)
+
+
+def _ore_mask(seed, size):
+    """The vein at one size: 1 where the field is among the top ORE_COVERAGE, else 0. The field is made at
+    128 px and resized, so every size shows the same veins; the threshold is taken at each size so the
+    coverage holds there too."""
+    field = _resize(_ore_field(seed), size)
+    t = np.quantile(field, 1 - ORE_COVERAGE)
+    return (field >= t).astype(np.float64)
+
+
+def _ore_maps(name, seed, of, mineral, base_dir, out_dir, sizes):
+    """An ore: the built stone `of` (its maps under base_dir/<of>/<size>/) with a mineral vein laid over it.
+    Colour is the stone's, blended toward `mineral` inside the vein and lit by the stone's luminance so the
+    vein looks embedded. Height rises where the vein is, the normal takes the vein's slope, and the
+    roughness drops where it is. The same seed, base and mineral give the same bytes."""
+    if not (isinstance(of, str) and of):
+        raise ValueError(f"{name}: an ore needs 'of', the stone it lies in")
+    if not materials.rgb_ok(mineral):
+        raise ValueError(f"{name}: an ore's mineral must be three integers from 0 to 255, not {mineral!r}")
+    _check_name(of)
+    mineral_rgb = np.array(mineral, dtype=np.float64) / 255
+    written = []
+    for size in sizes:
+        base = Path(base_dir) / of / str(size)
+        for kind in ("colour", "normal", "height", "rough"):
+            if not (base / f"{kind}.png").is_file():
+                raise ValueError(f"{name}: base {of} has no {kind}.png at {size} px in {base}; build the base first")
+        rgb = _read_map(base / "colour.png", size, "RGB") / 255
+        n0 = _read_map(base / "normal.png", size, "RGB") / 255 * 2 - 1
+        h = _read_map(base / "height.png", size, "L").astype(np.float64) / 255
+        r = _read_map(base / "rough.png", size, "L").astype(np.float64) / 255
+
+        m = _ore_mask(seed, size)
+        lum = rgb @ LUMA
+        # The stone's luminance shades the mineral, so a dark stone gives a dark vein.
+        lit = np.clip(mineral_rgb * (0.5 + lum[..., None]), 0, 1)
+        k = (ORE_BLEND * m)[..., None]
+        col = rgb * (1 - k) + lit * k
+        h1 = np.clip(h + ORE_LIFT * m, 0, 1)
+        slope = _sobel_normal(m, _depth(size))
+        # The vein's slope tilts the stone's normal sideways; z stays, and the result is renormalised.
+        n1 = _unit(np.stack([n0[..., 0] + slope[..., 0], n0[..., 1] + slope[..., 1], n0[..., 2]], axis=-1))
+        r1 = r * (1 - ORE_GLINT * m)
+
+        folder = Path(out_dir) / name / str(size)
+        folder.mkdir(parents=True, exist_ok=True)
+        written.append(_write(folder, "colour.png", np.round(np.clip(col, 0, 1) * 255).astype(np.uint8)))
+        written.append(_write(folder, "normal.png", _encode(n1)))
+        written.append(_write(folder, "height.png", np.round(h1 * 255).astype(np.uint8)))
+        written.append(_write(folder, "rough.png", np.round(r1 * 255).astype(np.uint8)))
+    return {"name": name, "kind": ORE_KIND, "seed": int(seed), "of": of, "mineral": list(mineral),
+            "written": written}
+
+
+def own_maps(name, seed, kind, out_dir=MAPS, sizes=SIZES, of=None, mineral=None, base_dir=MAPS):
     """Make one material from our own noise, the same layout as maps(). The noise is made at
     build_blocks' tile size (128 px) and resized up for the larger sizes, so the larger colour and
     height maps are smooth, not sharp. The same seed and kind give the same bytes. A maker may also
-    return an alpha plane (the colour map becomes RGBA) and a glow plane (written as glow.png)."""
+    return an alpha plane (the colour map becomes RGBA) and a glow plane (written as glow.png).
+    Kind ore is the exception: it lays a vein over the built material `of` (read from base_dir) in
+    `mineral` colour, so it needs both."""
     _check_name(name)
-    if kind not in OWN_MAKERS:
+    if kind not in OWN_KINDS:
         raise ValueError(f"kind must be one of {', '.join(OWN_KINDS)}, not {kind!r}")
+    if kind == ORE_KIND:
+        return _ore_maps(name, int(seed), of, mineral, base_dir, out_dir, sizes)
     rgb, h0, alpha, glow = (list(OWN_MAKERS[kind](int(seed))) + [None, None])[:4]
     rgb8 = np.round(np.clip(rgb, 0, 1) * 255).astype(np.uint8)
     if alpha is not None:
@@ -1277,6 +1359,21 @@ def _manifest_roughness_mean(name):
     return None
 
 
+def _manifest_ore(name):
+    """The (of, mineral) the manifest gives an own ore. ValueError if the name is not listed or has no
+    `of` and `mineral` (the own ore's two fields)."""
+    manifest = materials.load()
+    errors = materials.validate(manifest)
+    if errors:
+        raise ValueError("invalid materials manifest: " + "; ".join(errors))
+    for entry in manifest["materials"]:
+        if entry["name"] == name:
+            if "of" not in entry or "mineral" not in entry:
+                raise ValueError(f"{name}: an ore needs 'of' and 'mineral' in the manifest")
+            return entry["of"], entry["mineral"]
+    raise ValueError(f"{name} is not in the manifest")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Make block material maps (see the module docstring).")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1338,7 +1435,8 @@ def main(argv=None):
             report = maps(args.name, args.originals, args.out, glow_mask=glow_mask, roughness_mean=roughness_mean)
             print(f"{args.name}: {len(report['written'])} files, edge difference {report['edge_diff']:.3f}")
         elif args.cmd == "own":
-            report = own_maps(args.name, args.seed, args.kind, args.out)
+            of, mineral = _manifest_ore(args.name) if args.kind == ORE_KIND else (None, None)
+            report = own_maps(args.name, args.seed, args.kind, args.out, of=of, mineral=mineral)
             print(f"{args.name}: {len(report['written'])} files ({args.kind}, seed {args.seed})")
         elif args.cmd == "fallback":
             written = fallback(args.name, args.maps, args.out)
