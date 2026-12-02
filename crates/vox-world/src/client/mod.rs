@@ -1323,8 +1323,7 @@ impl WorldClient {
         // the last world's air stays behind: this one sends its own, or has none (orbit)
         self.set_weather(None);
         self.view = View::new(vox_core::World::new(bounds, palette.len() as u16));
-        let fallback = local.id("stone").unwrap_or(1);
-        self.remap = std::iter::once(0).chain(palette.iter().map(|n| local.id(n).unwrap_or(fallback))).collect();
+        self.remap = remap_palette(local, &palette);
         self.names = palette;
         if (block_size - local.size).abs() > 1e-4 {
             crate::note!("[world] the world's blocks are {block_size} m, this app's {} m", local.size);
@@ -1391,9 +1390,28 @@ fn away_from_doorway(portals: &[crate::portals::PortalDef], pos: Vec3, facing: f
     Some((-out.x).atan2(-out.z))
 }
 
+/// The world's palette ids as this app's ids, by name, with air (0) first. A name this app does
+/// not have becomes stone, so the block shows up instead of vanishing.
+pub(crate) fn remap_palette(local: &crate::blocks::Palette, names: &[String]) -> Vec<u16> {
+    let fallback = local.id("stone").unwrap_or(1);
+    std::iter::once(0).chain(names.iter().map(|n| local.id(n).unwrap_or(fallback))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remap_palette_by_name() {
+        let local = crate::blocks::Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json");
+        // a Welcome palette in another order, with a name this app does not have
+        let names: Vec<String> = ["dirt", "no-such-block", "stone", "grass"].iter().map(|s| s.to_string()).collect();
+        let remap = remap_palette(&local, &names);
+        let stone = local.id("stone").unwrap();
+        assert_eq!(remap, vec![0, local.id("dirt").unwrap(), stone, stone, local.id("grass").unwrap()]);
+        // air stays air, whatever the palette says
+        assert_eq!(remap[0], 0);
+    }
 
     #[test]
     fn coming_out_of_a_doorway_faces_away_from_it() {

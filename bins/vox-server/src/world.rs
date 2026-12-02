@@ -5453,3 +5453,44 @@ mod wet_tests {
         assert!(s.world.states(ChunkKey::of(top)).unwrap().len() <= 4096);
     }
 }
+
+#[cfg(test)]
+mod palette_tests {
+    //! A saved world keeps its ids. The chunks store palette ids, so the palette a world was made
+    //! with is the one it reopens with: a name a later palette lists in another place does not
+    //! move the ids the world already has, and new names are added at the end.
+
+    use super::*;
+
+    /// A database file of its own for one test.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-palette-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    fn open(db: &str, palette: &[&str]) -> WorldState {
+        let mut c = Config::new(db, palette.iter().map(|n| n.to_string()).collect());
+        c.name = "unit".into();
+        WorldState::open(c).unwrap()
+    }
+
+    #[test]
+    fn palette_keeps_stored_order() {
+        let path = db("palette-order");
+        let cell = [1, -1, 1];
+        {
+            let mut s = open(&path, &["stone", "dirt"]);
+            s.world.set(cell, 1);
+            s.dirty.insert(ChunkKey::of(cell));
+            s.flush().unwrap();
+        }
+        // the code now lists the names in another order, with a new one at the end
+        let s = open(&path, &["dirt", "stone", "glass"]);
+        assert_eq!(s.cfg.palette, ["stone", "dirt", "glass"]);
+        assert_eq!(s.world.get(cell), 1);
+        assert_eq!(s.cfg.palette[usize::from(s.world.get(cell)) - 1], "stone");
+    }
+}
