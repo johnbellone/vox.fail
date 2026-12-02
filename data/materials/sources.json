@@ -370,6 +370,7 @@
           "url": "https://ambientcg.com/get?file=Metal042A_4K-PNG.zip"
         }
       ],
+      "glow_mask": "full",
       "licence": "CC0-1.0",
       "licence_url": "https://docs.ambientcg.com/license/",
       "name": "lamp_brass",
@@ -410,6 +411,7 @@
           "url": "https://ambientcg.com/get?file=Plaster004_4K-PNG.zip"
         }
       ],
+      "glow_mask": "full",
       "licence": "CC0-1.0",
       "licence_url": "https://docs.ambientcg.com/license/",
       "name": "lumen_plaster",
@@ -430,6 +432,7 @@
           "url": "https://ambientcg.com/get?file=Ice002_4K-PNG.zip"
         }
       ],
+      "glow_mask": "bright",
       "licence": "CC0-1.0",
       "licence_url": "https://docs.ambientcg.com/license/",
       "name": "crystal_ice",

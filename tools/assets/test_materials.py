@@ -739,6 +739,76 @@ def test_maps_from_zip_writes_all_sizes():
                 assert Image.open(path).size == (size, size), (path, Image.open(path).size)
 
 
+def test_glow_mask_full_is_white_at_every_size():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "src" / "lamp"
+        src.mkdir(parents=True)
+        (src / "lamp_diff_1k.png").write_bytes(_png_bytes(_noise_rgb(256)))
+        out = Path(d) / "out"
+        with contextlib.redirect_stderr(io.StringIO()):
+            build_materials.maps("lamp", Path(d) / "src", out, sizes=(256, 128), glow_mask="full")
+        for size in (256, 128):
+            glow = np.asarray(Image.open(out / "lamp" / str(size) / "glow.png").convert("RGB"))
+            assert glow.shape == (size, size, 3), glow.shape
+            assert (glow == 255).all(), (size, np.unique(glow))
+
+
+def test_glow_mask_bright_lights_the_brightest_and_is_byte_stable():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "src" / "ice"
+        src.mkdir(parents=True)
+        (src / "ice_diff_1k.png").write_bytes(_png_bytes(_noise_rgb(256)))
+        runs = []
+        for run in ("a", "b"):
+            out = Path(d) / f"out_{run}"
+            with contextlib.redirect_stderr(io.StringIO()):
+                build_materials.maps("ice", Path(d) / "src", out, sizes=(256, 128), glow_mask="bright")
+            runs.append(out)
+        for size in (256, 128):
+            a = (runs[0] / "ice" / str(size) / "glow.png").read_bytes()
+            b = (runs[1] / "ice" / str(size) / "glow.png").read_bytes()
+            assert a == b, f"glow.png at {size} differs between two builds"
+        # Between the 70th and 90th percentile the mask ramps, so about 30% of pixels are lit at all
+        # and about 10% are fully lit. Checked on the largest size, where the ramp was set.
+        rgb = np.asarray(Image.open(runs[0] / "ice" / "256" / "glow.png").convert("RGB"))
+        # The mask is grey: the three channels are equal.
+        assert (rgb[..., 0] == rgb[..., 1]).all() and (rgb[..., 1] == rgb[..., 2]).all()
+        lit = (rgb[..., 0] > 0).mean()
+        full = (rgb[..., 0] == 255).mean()
+        assert 0.25 <= lit <= 0.35, lit
+        assert 0.05 <= full <= 0.15, full
+
+
+def test_emission_map_wins_over_glow_mask():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "src" / "magma"
+        src.mkdir(parents=True)
+        (src / "magma_diff_1k.png").write_bytes(_png_bytes(_noise_rgb(256)))
+        emission = _noise_rgb(256, 6)
+        (src / "magma_emission.png").write_bytes(_png_bytes(emission))
+        out = Path(d) / "out"
+        with contextlib.redirect_stderr(io.StringIO()):
+            build_materials.maps("magma", Path(d) / "src", out, sizes=(128,), glow_mask="full")
+        glow = np.asarray(Image.open(out / "magma" / "128" / "glow.png").convert("RGB"))
+        assert not (glow == 255).all(), "the emission map was replaced by the glow mask"
+
+
+def test_glow_mask_bad_value_is_refused():
+    errors = materials.validate(manifest(entry(glow_mask="half")))
+    assert any("glow_mask" in e for e in errors), errors
+    for good in ("full", "bright"):
+        assert materials.validate(manifest(entry(glow_mask=good))) == [], good
+    errors = materials.validate(manifest(entry(glow_mask=["full"])))
+    assert any("glow_mask" in e for e in errors), errors
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            build_materials.maps("granite", Path(d), Path(d) / "out", sizes=(128,), glow_mask="half")
+        except ValueError as e:
+            assert "glow_mask" in str(e), str(e)
+        else:
+            raise AssertionError("maps() must refuse a glow_mask that is not full or bright")
+
+
 def test_normals_are_unit_length():
     with tempfile.TemporaryDirectory() as d:
         src = Path(d) / "src" / "rock"

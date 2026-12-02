@@ -11,9 +11,12 @@ one is used and the dx one is reported as not used. A zip's other files (the usd
 a preview and an occlusion map) are skipped.
 
 Each size goes to out/<name>/<size>/{colour,normal,height,rough}.png, plus glow.png when the
-material has an emission map.
+material has an emission map or a glow mask. A glow mask (--glow-mask full|bright, or the manifest's
+glow_mask field when the flag is not given) makes glow.png where there is no emission map: full is
+white, bright lights the brightest colours. An emission map always wins.
 
     python3 tools/assets/build_materials.py maps --name granite
+    python3 tools/assets/build_materials.py maps --name lamp_brass --glow-mask full
     python3 tools/assets/build_materials.py own --name glass_tint --seed 7 --kind tint
 
 The own kinds are noise from build_blocks.py (its fbm, voronoi and ramp), not from any game or photo.
@@ -308,12 +311,15 @@ def _warn_edges(name, edge):
         _say(f"warning: {name}: colour edges differ by {edge:.3f} (over {EDGE_WARN}); it may not tile")
 
 
-def maps(name, originals_dir=ORIGINALS, out_dir=MAPS, sizes=SIZES):
+def maps(name, originals_dir=ORIGINALS, out_dir=MAPS, sizes=SIZES, glow_mask=None):
     """Build one material's maps from its originals. Returns a report: name, sources (map kind ->
     file), notes (what was derived or constant), edge_diff (the seams' difference, measured on the
-    largest size) and written (the PNG paths)."""
+    largest size) and written (the PNG paths). glow_mask is None, "full" or "bright" (see the module
+    docstring); it applies only when the originals have no emission map."""
     _check_name(name)
     sizes = tuple(sizes)
+    if glow_mask is not None and glow_mask not in materials.GLOW_MASKS:
+        raise ValueError(f"{name}: glow_mask must be one of {', '.join(materials.GLOW_MASKS)}, not {glow_mask!r}")
     found, notes = _find_inputs(name, originals_dir)
     if "colour" not in found:
         raise ValueError(f"{name}: no colour map in {Path(originals_dir) / name}")
@@ -354,6 +360,20 @@ def maps(name, originals_dir=ORIGINALS, out_dir=MAPS, sizes=SIZES):
         notes.append("normal derived from height")
 
     glow = _rgb(found["emission"][1]) if "emission" in found else None
+    glow_range = None
+    if glow is not None and glow_mask is not None:
+        notes.append(f"glow mask {glow_mask} ignored: the originals have an emission map")
+    elif glow is None and glow_mask == "full":
+        notes.append("glow mask full: white")
+    elif glow is None and glow_mask == "bright":
+        # The ramp is set on the largest size and used at every size, so the sizes agree on what glows.
+        top = max(sizes)
+        top_lum = (np.asarray(colour.resize((top, top), Image.LANCZOS), dtype=np.float64) / 255.0) @ LUMA
+        glow_range = tuple(float(v) for v in np.percentile(top_lum, [70, 90]))
+        notes.append(
+            f"glow mask bright: lit from luminance {glow_range[0]:.3f} to {glow_range[1]:.3f} "
+            "(70th to 90th percentile)"
+        )
 
     edge = 0.0
     written = []
@@ -391,6 +411,15 @@ def maps(name, originals_dir=ORIGINALS, out_dir=MAPS, sizes=SIZES):
         written.append(_write(folder, "rough.png", np.round(r * 255).astype(np.uint8)))
         if glow is not None:
             written.append(_write(folder, "glow.png", np.asarray(glow.resize((size, size), Image.LANCZOS), dtype=np.uint8)))
+        elif glow_mask == "full":
+            written.append(_write(folder, "glow.png", np.full((size, size, 3), 255, dtype=np.uint8)))
+        elif glow_mask == "bright":
+            # A smooth ramp from the 70th to the 90th percentile of luminance: 0 below, 255 above.
+            lo, hi = glow_range
+            lum = (col / 255.0) @ LUMA
+            ramp = np.clip((lum - lo) / max(hi - lo, 1e-9), 0, 1)
+            g = np.round(ramp * 255).astype(np.uint8)
+            written.append(_write(folder, "glow.png", np.repeat(g[..., None], 3, axis=-1)))
 
     for note in notes:
         _say(f"{name}: {note}")
@@ -1122,6 +1151,18 @@ def fixture(out_dir=FIXTURE_OUT):
     return sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
 
 
+def _manifest_glow_mask(name):
+    """The glow_mask the manifest gives a material, or None when it has none or is not listed."""
+    manifest = materials.load()
+    errors = materials.validate(manifest)
+    if errors:
+        raise ValueError("invalid materials manifest: " + "; ".join(errors))
+    for entry in manifest["materials"]:
+        if entry["name"] == name:
+            return entry.get("glow_mask")
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Make block material maps (see the module docstring).")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1130,6 +1171,8 @@ def main(argv=None):
     m.add_argument("--name", required=True)
     m.add_argument("--originals", type=Path, default=ORIGINALS)
     m.add_argument("--out", type=Path, default=MAPS)
+    m.add_argument("--glow-mask", choices=materials.GLOW_MASKS, default=None,
+                   help="glow map when there is no emission map; default: the manifest's glow_mask")
 
     o = sub.add_parser("own", help="maps made from our own noise")
     o.add_argument("--name", required=True)
@@ -1173,7 +1216,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.cmd == "maps":
-            report = maps(args.name, args.originals, args.out)
+            glow_mask = args.glow_mask if args.glow_mask is not None else _manifest_glow_mask(args.name)
+            report = maps(args.name, args.originals, args.out, glow_mask=glow_mask)
             print(f"{args.name}: {len(report['written'])} files, edge difference {report['edge_diff']:.3f}")
         elif args.cmd == "own":
             report = own_maps(args.name, args.seed, args.kind, args.out)

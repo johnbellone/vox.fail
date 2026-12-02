@@ -26,3 +26,6 @@ apps/edge/.env*
 
 # materials build output (tools/assets/build_materials.py)
 /build/
+
+# built block packs (tools/assets/build_materials.py pack): served from R2 and shipped in the Steam depot, never in git
+/assets/blocks/packs/

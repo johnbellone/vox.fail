@@ -25,6 +25,9 @@ FETCHED_SOURCES = {"ambientcg", "polyhaven"}
 # The largest file the manifest may declare (2 GiB), so no entry can ask for an unbounded download.
 MAX_BYTES = 2 << 30
 NORMAL_CONVENTIONS = {"gl", "dx"}
+# How a material without an emission map gets its glow map (build_materials.maps): "full" glows
+# everywhere; "bright" glows where the colour is brightest. Optional; absent means no glow map.
+GLOW_MASKS = ("full", "bright")
 LICENCE = "CC0-1.0"
 
 REQUIRED = (
@@ -134,6 +137,9 @@ def _check_entry(index, entry, names, errors):
 
     if "notes" in entry and not isinstance(entry["notes"], str):
         errors.append(f"{where}: notes must be a string")
+
+    if "glow_mask" in entry and entry["glow_mask"] not in GLOW_MASKS:
+        errors.append(f"{where}: glow_mask must be one of {', '.join(GLOW_MASKS)}, not {entry['glow_mask']!r}")
 
     if "files" in entry:
         files = entry["files"]
