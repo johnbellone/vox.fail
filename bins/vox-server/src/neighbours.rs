@@ -16,7 +16,7 @@
 //! single owner of the world's state.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -27,7 +27,7 @@ use std::{
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
-use vox_core::neighbour::{self, Answer, Hail, LINK_PROTOCOL, Side};
+use vox_core::neighbour::{self, Answer, Border, Hail, LINK_PROTOCOL, Side};
 
 /// How often the dialler pings, and how long without hearing from the far end counts as down.
 const PING_EVERY: Duration = Duration::from_secs(5);
@@ -41,8 +41,11 @@ const AFTER_REFUSAL: Duration = Duration::from_secs(5);
 /// long a name found is trusted before it is looked up again.
 const LOOKUP_EVERY: Duration = Duration::from_secs(5);
 const LOOKUP_KEPT: Duration = Duration::from_secs(30);
-/// How often the link task looks at its links.
+/// How often the link task looks at its links (and sends what the world queued).
 const STEP: Duration = Duration::from_millis(50);
+/// The most borders queued for one neighbour. Each may be up to 4 MiB, so the queue is kept short;
+/// past this the oldest is dropped (a neighbour that stays away must not fill memory).
+const OUTBOX_MOST: usize = 256;
 
 /// A world this one meets: its id when known (an atlas tile), or a status page that names it
 /// (a doorway's url may be an alias, such as a port), and where its `/link` answers.
@@ -103,6 +106,8 @@ pub struct Neighbour {
     /// this world dials it (its id sorts after ours); otherwise it dials us
     pub dials: bool,
     pub linked: bool,
+    /// borders received from it over its link since this world started
+    pub borders_in: u64,
 }
 
 #[derive(Debug, Default)]
@@ -111,6 +116,7 @@ struct Entry {
     linked: bool,
     /// which link set `linked` (a listener that ends late mustn't mark a newer link down)
     link: u64,
+    borders_in: u64,
 }
 
 /// This world's neighbours and which are linked, shared by the link task, the `/link` handler
@@ -120,17 +126,50 @@ pub(crate) struct Links {
     /// None: no links (no world secret, or nowhere to dial from)
     pub secret: Option<String>,
     table: Mutex<BTreeMap<String, Entry>>,
+    /// the borders queued for each neighbour, sent when its link is up
+    outbox: Mutex<HashMap<String, VecDeque<Border>>>,
     next: AtomicU64,
 }
 
 impl Links {
     pub fn new(world: String, secret: Option<String>) -> Links {
-        Links { world, secret, table: Mutex::new(BTreeMap::new()), next: AtomicU64::new(1) }
+        Links { world, secret, table: Mutex::new(BTreeMap::new()), outbox: Mutex::default(), next: AtomicU64::new(1) }
     }
 
     pub fn list(&self) -> Vec<Neighbour> {
         let t = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        t.iter().map(|(w, e)| Neighbour { world: w.clone(), dials: e.dials, linked: e.linked }).collect()
+        t.iter().map(|(w, e)| Neighbour { world: w.clone(), dials: e.dials, linked: e.linked, borders_in: e.borders_in }).collect()
+    }
+
+    /// Queue `b` for neighbour `to`, sent over its link as soon as it is up. False when `to` is
+    /// not a neighbour now (nothing is queued for a world we don't link to).
+    pub fn send_border(&self, to: &str, b: Border) -> bool {
+        let known = self.table.lock().unwrap_or_else(|e| e.into_inner()).contains_key(to);
+        if !known {
+            return false;
+        }
+        let mut o = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        let q = o.entry(to.to_string()).or_default();
+        if q.len() >= OUTBOX_MOST {
+            q.pop_front();
+            eprintln!("{}: the border queue to {to} is full; dropped its oldest", self.world);
+        }
+        q.push_back(b);
+        true
+    }
+
+    /// The next border queued for `to`, if any.
+    fn next_border(&self, to: &str) -> Option<Border> {
+        let mut o = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        o.get_mut(to)?.pop_front()
+    }
+
+    /// A border came in from `from` over its link.
+    fn heard_border(&self, from: &str) {
+        let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = t.get_mut(from) {
+            e.borders_in += 1;
+        }
     }
 
     /// The neighbours now: new ones are added (not linked), gone ones forgotten.
@@ -143,6 +182,9 @@ impl Links {
             next.insert(id, Entry { dials, ..e });
         }
         *t = next;
+        // a gone neighbour's queue goes with it
+        let mut o = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        o.retain(|id, _| t.contains_key(id));
     }
 
     /// May `from` dial us? Only a neighbour whose id sorts before ours: one link per pair.
@@ -184,6 +226,14 @@ fn nonce() -> Option<[u8; 32]> {
 
 fn binary(m: &Answer) -> Message {
     Message::Binary(neighbour::encode(m).into())
+}
+
+/// Tell the world something a link brought. Never waits: the link task must keep answering its
+/// far end, so a full queue drops the message (with a log).
+fn tell(me: &str, world: &mpsc::Sender<crate::Event>, ev: crate::Event) {
+    if let Err(mpsc::error::TrySendError::Full(_)) = world.try_send(ev) {
+        eprintln!("{me}: the world's queue is full; dropped a message from a neighbour");
+    }
 }
 
 /// The listening end of a link (`GET /link`): check the hail, prove ourselves, check the
@@ -271,12 +321,24 @@ pub(crate) async fn listen(links: Arc<Links>, world: mpsc::Sender<crate::Event>,
     }
     let Some(n) = links.up(&from) else { return };
     eprintln!("{me}: linked with {from}");
+    tell(&me, &world, crate::Event::LinkUp { id: from.clone() });
     let mut heard = Instant::now();
     loop {
         if world.is_closed() || heard.elapsed() > SILENT {
             break;
         }
-        match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
+        // what the world queued for this neighbour goes out first
+        let mut gone = false;
+        while let Some(b) = links.next_border(&from) {
+            if sink.send(binary(&Answer::Border(b))).await.is_err() {
+                gone = true;
+                break;
+            }
+        }
+        if gone {
+            break;
+        }
+        match tokio::time::timeout(STEP, stream.next()).await {
             Err(_) => {}
             Ok(Some(Ok(Message::Binary(b)))) => match neighbour::decode_hail(&b) {
                 Ok(Hail::Ping { t }) => {
@@ -284,6 +346,11 @@ pub(crate) async fn listen(links: Arc<Links>, world: mpsc::Sender<crate::Event>,
                     if sink.send(binary(&Answer::Pong { t })).await.is_err() {
                         break;
                     }
+                }
+                Ok(Hail::Border(border)) => {
+                    heard = Instant::now();
+                    links.heard_border(&from);
+                    tell(&me, &world, crate::Event::Border { from: from.clone(), border });
                 }
                 // nothing else is spoken once linked
                 _ => break,
@@ -338,7 +405,7 @@ impl Dialler {
 
     /// Handle what has arrived and ping when due. Returns Some(why) when the link should be
     /// dropped and dialled again after [`AFTER_REFUSAL`].
-    fn step(&mut self, links: &Links, id: &str, secret: &str, clock: Instant) -> Option<String> {
+    fn step(&mut self, links: &Links, world: &mpsc::Sender<crate::Event>, id: &str, secret: &str, clock: Instant) -> Option<String> {
         let me = &links.world;
         for ev in self.link.drain() {
             match ev {
@@ -367,10 +434,15 @@ impl Dialler {
                         (Answer::Linked, Phase::Proved) => {
                             let Some(n) = links.up(id) else { return Some("no longer a neighbour".into()) };
                             eprintln!("{me}: linked with {id}");
+                            tell(me, world, crate::Event::LinkUp { id: id.to_string() });
                             self.phase = Phase::Linked(n);
                             self.pinged = Instant::now();
                         }
                         (Answer::Pong { .. }, Phase::Linked(_)) => {}
+                        (Answer::Border(border), Phase::Linked(_)) => {
+                            links.heard_border(id);
+                            tell(me, world, crate::Event::Border { from: id.to_string(), border });
+                        }
                         (Answer::Bye { why }, _) => return Some(why),
                         (a, _) => return Some(format!("{a:?} out of turn")),
                     }
@@ -380,6 +452,11 @@ impl Dialler {
         }
         if self.phase != Phase::Away && self.heard.elapsed() > SILENT {
             return Some("silent".into());
+        }
+        if matches!(self.phase, Phase::Linked(_)) {
+            while let Some(b) = links.next_border(id) {
+                self.link.send(neighbour::encode(&Hail::Border(b)));
+            }
         }
         if matches!(self.phase, Phase::Linked(_)) && self.pinged.elapsed() >= PING_EVERY {
             self.pinged = Instant::now();
@@ -473,7 +550,7 @@ pub(crate) async fn keep_links(links: Arc<Links>, plan: watch::Receiver<Vec<Targ
         }
         let mut dropped = Vec::new();
         for (id, d) in dialling.iter_mut() {
-            if let Some(why) = d.step(&links, id, &secret, clock) {
+            if let Some(why) = d.step(&links, &world, id, &secret, clock) {
                 d.lost(&links, id);
                 eprintln!("{}: link to {id} refused: {why}", links.world);
                 dropped.push(id.clone());

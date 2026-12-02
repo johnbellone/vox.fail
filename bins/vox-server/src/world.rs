@@ -758,6 +758,8 @@ impl WorldState {
                     let now = self.started.elapsed().as_secs_f64();
                     self.far.build_failed(key, now);
                 }
+                Event::Border { from, border } => self.border_in(from, border),
+                Event::LinkUp { id } => self.link_up(id),
                 Event::Shutdown => break,
             }
         }
@@ -1363,6 +1365,16 @@ impl WorldState {
             .and_then(|s| s["atlas"]["edges"].as_array().map(|e| !e.iter().any(|x| x.as_str() == Some(edge))))
             .unwrap_or(false);
         !closed
+    }
+
+    /// A border a linked neighbour sent (neighbours.rs). Nothing applies it yet.
+    pub(super) fn border_in(&mut self, from: String, border: vox_core::neighbour::Border) {
+        eprintln!("{}: a border from {from}: {} chunks", self.cfg.name, border.chunks.len());
+    }
+
+    /// A neighbour's link came up (neighbours.rs). Nothing is done with it yet.
+    pub(super) fn link_up(&mut self, id: String) {
+        eprintln!("{}: link up with {id}", self.cfg.name);
     }
 
     /// Work out this world's neighbours (neighbours.rs) and hand them to the link task if they

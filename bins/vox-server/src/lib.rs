@@ -291,6 +291,10 @@ enum Event {
     /// a far tile built off the world thread (`world.rs`, `start_far_build`); None if the build
     /// panicked
     FarBuilt { key: vox_core::octree::TileKey, made: Option<far::Encodings> },
+    /// a border a linked neighbour sent over its link (neighbours.rs)
+    Border { from: String, border: vox_core::neighbour::Border },
+    /// a neighbour's link came up (neighbours.rs)
+    LinkUp { id: String },
     Shutdown,
 }
 
@@ -585,13 +589,20 @@ impl Server {
     /// Take a neighbouring world's link, as `GET /link` does. For `vox-host`.
     pub fn accept_link(&self, ws: WebSocketUpgrade) -> Response {
         let (links, tx) = (self.links.clone(), self.tx.clone());
-        ws.max_message_size(vox_core::neighbour::MAX_LINK_MESSAGE).on_upgrade(move |socket| neighbours::listen(links, tx, socket))
+        ws.max_message_size(vox_core::neighbour::MAX_BORDER_MESSAGE).on_upgrade(move |socket| neighbours::listen(links, tx, socket))
     }
 
     /// This world's neighbours (atlas tiles over open edges, doorways' worlds on this host),
     /// and which are linked now.
     pub fn neighbours(&self) -> Vec<Neighbour> {
         self.links.list()
+    }
+
+    /// Queue a border for neighbour `to`, sent over its link once it is up. False when `to` is
+    /// not a neighbour now. For tests and the host for now: the world thread does not queue
+    /// borders yet.
+    pub fn send_border(&self, to: &str, border: vox_core::neighbour::Border) -> bool {
+        self.links.send_border(to, border)
     }
 
     pub async fn status(&self) -> Option<Status> {
