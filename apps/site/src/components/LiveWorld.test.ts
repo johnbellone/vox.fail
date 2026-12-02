@@ -6,15 +6,16 @@ import { shouldWatch, watchTarget } from "./LiveWorld";
 
 const list: Worlds = {
   worlds: [
-    { id: "void", name: "The Void", url: "/w/void/ws" },
+    { id: "limbo", name: "Limbo", url: "/w/limbo/ws" },
     { id: "yard", name: "The Yard", url: "/w/yard/ws" },
   ],
   downloads: [],
 };
 
 describe("the live view", () => {
-  test("it watches the first world the list names", () => {
-    expect(watchTarget(list)?.id).toBe("void");
+  test("it watches the first world the list names, but not Limbo", () => {
+    expect(watchTarget(list)?.id).toBe("yard");
+    expect(watchTarget({ worlds: [list.worlds[0]] })?.id).toBe("limbo");
     expect(watchTarget({ worlds: [] })).toBeUndefined();
     expect(watchTarget(undefined)).toBeUndefined();
   });

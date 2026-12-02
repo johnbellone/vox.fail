@@ -18,7 +18,7 @@ const START_LIMIT_MS = 60_000;
 export function PlayPage() {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [stage, setStage] = useState(0);
-  const [status, setStatus] = useState("Opening the Void…");
+  const [status, setStatus] = useState("Opening Limbo…");
   const [error, setError] = useState<string>();
   const [ready, setReady] = useState(false);
   const [keys, setKeys] = useState(false);

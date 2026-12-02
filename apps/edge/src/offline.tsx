@@ -11,7 +11,7 @@ import { backTo } from "./back";
 
 // build.ts copies docs/screenshots here; the captions are the README's, which the game drew
 const SHOTS: { file: string; caption: string }[] = [
-  { file: "void.png", caption: "Through the Void's doorway, the yard on the other side" },
+  { file: "void.png", caption: "Through a doorway, the yard on the other side" },
   { file: "sea.png", caption: "The pier's fires over the Dark Sea's swell" },
   { file: "islands.png", caption: "A doorway among the floating islands" },
   { file: "yard.png", caption: "A character at home in the yard" },

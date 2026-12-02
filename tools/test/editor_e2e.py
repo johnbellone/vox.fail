@@ -13,12 +13,12 @@ with Xvfb on a server), and needs playwright (pip install playwright; playwright
 --own runs COMMAND with the new account's name added as its last argument right after sign-up,
 to make it the yard's owner (so the editor opens in Advanced mode and its previews allow the
 steps below), e.g. --own "target/release/vox-directory --db dir.db --key directory.key
---world 'yard=The Yard=ws://127.0.0.1:7781/ws' --world 'void=The Void=ws://127.0.0.1:7780/ws'
-admin own-world yard" (the same --world list as the running directory: step 3 needs the void as
+--world 'yard=The Yard=ws://127.0.0.1:7781/ws' --world 'limbo=Limbo=ws://127.0.0.1:7780/ws'
+admin own-world yard" (the same --world list as the running directory: step 3 needs Limbo as
 a destination). Without it the account must already be able to edit the yard.
 
 The flow: sign up an account and make a character; open /edit?world=yard; hold the Portal tool,
-mark a spot on the canvas and create a portal toward the void (or pair it with one of the
+mark a spot on the canvas and create a portal toward Limbo (or pair it with one of the
 account's own portals when no world is allowed); see its row in the entity list. A second
 browser context signs up another account and sees that row on its own /edit?world=yard page.
 The first account then marks a box with the Box tool (a drag on the canvas), raises it twice with
@@ -201,12 +201,12 @@ async def run(out: Path, base: str, own: str | None = None) -> None:
             await dialog.get_by_label("Name", exact=True).fill(portal)
             await shot(pg, out / "2_spot.png")
 
-            # 3. its destination: a world, the void; a pair with one of the account's own portals
+            # 3. its destination: a world, Limbo; a pair with one of the account's own portals
             #    when no world is allowed (the form then offers no world to choose)
             await dialog.get_by_label("World", exact=True).click()
-            void = pg.get_by_role("option", name=re.compile("void", re.IGNORECASE))
-            if await void.count() and await void.first.is_visible():
-                await void.first.click()
+            limbo = pg.get_by_role("option", name=re.compile("limbo", re.IGNORECASE))
+            if await limbo.count() and await limbo.first.is_visible():
+                await limbo.first.click()
             else:
                 await pg.keyboard.press("Escape")
                 await dialog.get_by_label("Leads to", exact=True).click()
@@ -262,7 +262,7 @@ async def run(out: Path, base: str, own: str | None = None) -> None:
             await dialog.get_by_label("Name", exact=True).fill(far)
             await dialog.get_by_label("Position x").fill("100000")
             await dialog.get_by_label("World", exact=True).click()
-            await pg.get_by_role("option", name=re.compile("void", re.IGNORECASE)).first.click()
+            await pg.get_by_role("option", name=re.compile("limbo", re.IGNORECASE)).first.click()
             await dialog.get_by_role("button", name="Create portal").click()
             reason = dialog.get_by_role("alert")
             await reason.wait_for(state="visible", timeout=15000)
