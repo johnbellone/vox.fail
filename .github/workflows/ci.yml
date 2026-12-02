@@ -70,7 +70,14 @@ jobs:
           done
       - name: Signed pack manifests not verified (no official key variable)
         if: vars.VOX_PACKS_OFFICIAL_KEY == ''
+        # a signed manifest that nobody can check fails the job, so one never goes in unverified
         run: |
+          shopt -s nullglob
+          files=(data/packs/*.signed)
+          if (( ${#files[@]} )); then
+            echo "::error::data/packs holds signed manifests but VOX_PACKS_OFFICIAL_KEY is not set, so they cannot be verified."
+            exit 1
+          fi
           echo "::notice::Signed pack manifests are not verified. Set the repository variable VOX_PACKS_OFFICIAL_KEY to the official public key (hex)."
       - name: Clippy script self-test
         run: bash tools/ci/clippy_new.sh --self-test
