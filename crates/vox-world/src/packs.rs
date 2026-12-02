@@ -110,6 +110,7 @@ mod select {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn raw_is_capped_on_native() {
         // raw is drawn at most at 256 on native (materials::effective_px), so 1024 raw gives the 256 set
         let m = manifest();
