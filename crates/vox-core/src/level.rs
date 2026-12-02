@@ -145,7 +145,8 @@ const MAX_BOX: f32 = crate::in_blocks(200.0);
 /// A level's bounds may reach this far from 0 along x and z, in blocks (about 4,000 km: the
 /// numbers stay far from overflowing), and span at most [`MAX_HEIGHT`] up.
 const MAX_REACH: i32 = 1 << 24;
-const MAX_HEIGHT: i32 = 4096;
+/// (the orbit reaches 8 km down for its descent: ADR 0004 decision 7)
+const MAX_HEIGHT: i32 = 1 << 16;
 
 /// The size a level gives its world (`"bounds"`), if it gives a sensible one: each `lo` below
 /// its `hi`, within [`MAX_REACH`] of 0, and no taller than [`MAX_HEIGHT`].
@@ -349,7 +350,7 @@ mod tests {
         assert_eq!(bounds(r#"{"boxes": []}"#), None, "none given: the default");
         for bad in [
             r#"{"bounds": {"lo": [10, 0, 0], "hi": [10, 5, 5]}}"#,
-            r#"{"bounds": {"lo": [0, 0, 0], "hi": [5, 5000, 5]}}"#,
+            r#"{"bounds": {"lo": [0, 0, 0], "hi": [5, 70000, 5]}}"#,
             r#"{"bounds": {"lo": [0, 0, 0], "hi": [99999999, 5, 5]}}"#,
             r#"{"bounds": {"lo": [0, 0], "hi": [5, 5, 5]}}"#,
             r#"{"bounds": {"lo": [0, 0, 0.5], "hi": [5, 5, 5]}}"#,

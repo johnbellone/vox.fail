@@ -260,6 +260,10 @@ pub fn receive(
                             .as_array()
                             .map(|a| a.iter().filter_map(|e| e.as_str()).take(4).map(String::from).collect())
                             .unwrap_or_default();
+                        // a world whose settings name a way down (orbit's descent) asks at its bottom too
+                        if set.get("down").is_some() {
+                            w.edges.push("down".into());
+                        }
                         w.portals_gen = w.portals_gen.wrapping_add(1);
                         w.travel = None;
                         if let Some(a) = w.arrival.take() {

@@ -1,7 +1,10 @@
 (
     name: "Orbit",
     about: "A station 250 km above the planet, which turns slowly beneath it: the Hub under its glass dome (the Down Gate back to the dark sea, the Ember Gate to the islands, the Planet Gate down to the planet\'s yard; you arrive here from Limbo), a truss east and west with solar wings and radiators, a habitat at each end, and a lander docked to the north. Black sky, hard sunlight, stars. Made by tools/assets/build_orbit.py.",
-    bounds: None,
+    bounds: Some((
+        lo: (-512, -32064, -512),
+        hi: (512, 192, 512),
+    )),
     palette: [
         "grass",
         "dirt",
@@ -31,6 +34,15 @@
     ],
     settings: {
         "biome": "space",
+        "down": {
+            "level": "yard",
+            "url": ":7781",
+            "y": 8000,
+        },
+        "falling": {
+            "gravity": 9.81,
+            "terminal": 120,
+        },
         "hotbar": [
             "metal",
             "glass",

@@ -189,7 +189,7 @@ async fn a_place_lies_over_a_planet_tile_and_only_edits_are_saved() {
 
     let mut j = join(&url).await;
     assert_eq!(j.world.bounds.lo, [-512, -512, -512]);
-    assert_eq!(j.world.bounds.hi, [512, 2560, 512]);
+    assert_eq!(j.world.bounds.hi, [512, 8192, 512]);
     // (b) the place's slab and marker are at its offset, and the ground is there under a far column
     assert_eq!(j.world.get([0, h - 1, 0]), stone, "the slab is at the place's offset");
     assert_eq!(j.world.get([0, h, 0]), planks, "the marker stands on it");

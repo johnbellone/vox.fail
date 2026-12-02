@@ -435,7 +435,8 @@ pub struct WorldClient {
     /// this world's portals (from its settings), and a number that changes with each world
     pub portals: Vec<crate::portals::PortalDef>,
     /// on a tile of an atlas: the edges that lead on to the next tile (`east`, `west`, `south`,
-    /// `north`); walking up to one asks the world the way (`edge:<name>`)
+    /// `north`), and `down` in a world whose settings name a way down (orbit's descent); walking up
+    /// to one asks the world the way (`edge:<name>`)
     pub edges: Vec<String>,
     /// what the biome you're in does to the air where you stand: °C and humidity added
     /// (`crate::biomes`, set every frame; 0 where a world has no biomes)
@@ -1020,6 +1021,8 @@ impl WorldClient {
             "west" => p[0] <= b.lo[0] as f32 + vox_core::in_blocks(0.5),
             "south" => p[2] >= b.hi[2] as f32 - vox_core::in_blocks(0.5),
             "north" => p[2] <= b.lo[2] as f32 + vox_core::in_blocks(0.5),
+            // the bottom of a world with a way down (`"down"` in its settings), within half a metre
+            "down" => p[1] <= b.lo[1] as f32 + vox_core::in_blocks(0.5),
             _ => false,
         };
         if let Some(e) = self.edges.iter().find(|e| at(e)).cloned() {

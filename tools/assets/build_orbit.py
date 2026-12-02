@@ -245,10 +245,18 @@ def main():
                  "down to the planet's yard; you arrive here from Limbo), a truss east and west with solar wings and radiators, a habitat at each "
                  "end, and a lander docked to the north. Black sky, hard sunlight, stars. "
                  "Made by tools/assets/build_orbit.py.",
+        # written in half-metres like the rest: the descent (32000 blocks) and the default's 64 below
+        # the station come to -32064 blocks once rescaled; x, z and the top are the default's
+        "bounds": {"lo": [-256, -16032, -256], "hi": [256, 96, 256]},
         "world": {
             "biome": "space",
             "sky": "orbit",
             "time": 10.0,
+            # falling 8 km from the station: gravity, and the fastest a player falls (m/s, not scaled)
+            "falling": {"gravity": 9.81, "terminal": 120},
+            # the bottom of the descent (8000 blocks is 2 km at a quarter metre): arrive 2 km up on
+            # the yard's landing tile, at the same x and z (the station hangs over the yard's origin)
+            "down": {"url": ":7781", "level": "yard", "y": 8000},
             # no air, so no weather: the world server runs no simulation and sends none
             "weather": "none",
             "portals": [

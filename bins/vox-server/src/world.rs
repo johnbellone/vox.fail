@@ -33,6 +33,15 @@ use vox_core::octree::TileKey;
 /// How far from a doorway's plane (blocks) a player may be and still go through it: their last
 /// checked pose can be a step or two behind the client's.
 const THROUGH_SLACK: f32 = vox_core::in_blocks(1.5);
+/// The way down from a world (`"down": {"url", "y"}` in its settings, ADR 0004 decision 8): the url
+/// to go on to and the height there, in blocks. None when there is none, or the height is not a
+/// number.
+fn down_of(settings: &serde_json::Value) -> Option<(String, f32)> {
+    let d = settings.get("down")?;
+    let url = d.get("url")?.as_str()?.to_string();
+    let y = d.get("y")?.as_f64()? as f32;
+    y.is_finite().then_some((url, y))
+}
 /// How often a world starts a build (`ToServer::Build`): one per this long.
 const BUILD_EVERY: Duration = Duration::from_secs(10);
 /// Blocks a build applies each tick (ticks come every 100 ms), so other players' edits
@@ -434,10 +443,11 @@ impl WorldState {
         {
             cfg.bounds = b;
         }
-        // a planet's tile runs from 128 m (-512 blocks of 0.25 m) below the sea to 640 m (2560
-        // blocks) above it; the planet's ground stays inside
+        // a planet's tile runs from 128 m (-512 blocks of 0.25 m) below the sea to 2 km (8192
+        // blocks) above it, the tall sky the fall from orbit lands in (ADR 0007 decision 18); the
+        // planet's ground stays inside
         if cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) {
-            cfg.bounds = vox_core::Bounds { lo: [-512, -512, -512], hi: [512, 2560, 512] };
+            cfg.bounds = vox_core::Bounds { lo: [-512, -512, -512], hi: [512, 8192, 512] };
         }
         // a log from before accounts were recorded gets the column (the table is kept as it is)
         crate::entities::ensure_account_column(&db, "edits")?;
@@ -1454,6 +1464,29 @@ impl WorldState {
         let frame = Frame::moved([-(d[0] as f32) * t, 0.0, -(d[1] as f32) * t]);
         let (account, tx) = (p.account, p.tx.clone());
         self.send_on(conn, account, &tx, url, arrive, motion, frame);
+    }
+
+    /// Off the bottom of this world (`edge:down`, ADR 0004 decision 8): the settings name the world
+    /// below and the height there (`"down": {"url", "y"}`), and you arrive over the same place,
+    /// still falling. Only near the bottom, unless this world takes positions on trust.
+    fn over_down(&mut self, conn: u64, motion: Motion) {
+        let settings = serde_json::from_str::<serde_json::Value>(&self.settings_now()).unwrap_or_default();
+        let Some((url, y)) = down_of(&settings) else { return };
+        let Some(p) = self.players.get(&conn) else { return };
+        let Some(at) = p.at else { return };
+        if !at.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let near = at[1] <= self.cfg.bounds.lo[1] as f32 + THROUGH_SLACK;
+        if !self.cfg.trust_moves && !near {
+            return;
+        }
+        // the landing tile's bounds are -512..512 blocks across: stay inside them
+        let arrive = [at[0].clamp(-511.0, 511.0), y, at[2].clamp(-511.0, 511.0)];
+        // the same place, moved straight down to the height there: no turn, no sideways shift
+        let frame = Frame::moved([0.0, y - at[1], 0.0]);
+        let (account, tx) = (p.account, p.tx.clone());
+        self.send_on(conn, account, &tx, url, arrive, motion.through(&frame), frame);
     }
 
     /// Is this tile's `edge` open? An edge the Settings entity no longer lists is closed; a world
@@ -3974,6 +4007,9 @@ impl WorldState {
                 }
                 // how they say they move, held to what a player can do here
                 let motion = motion.sane(self.cfg.block_size);
+                if portal == "edge:down" {
+                    return self.over_down(conn, motion);
+                }
                 if let Some(edge) = portal.strip_prefix("edge:") {
                     return self.over_edge(conn, edge, motion);
                 }
@@ -5066,12 +5102,12 @@ mod border_tests {
     #[test]
     fn refuses_a_chunk_outside_the_tiles_rows() {
         let mut s = tile_world();
-        // a planet's tile runs from -512 to 2560 blocks on y, so its chunk rows are -16..=79
-        s.border_in("atlas-earth-0-1".into(), border([0, 1], vec![stone_at([-16, 80, 32]), stone_at([-16, -17, 32])]));
+        // a planet's tile runs from -512 to 8192 blocks on y (chunk rows -16..=255, 32 blocks a chunk)
+        s.border_in("atlas-earth-0-1".into(), border([0, 1], vec![stone_at([-16, 256, 32]), stone_at([-16, -17, 32])]));
         assert!(kept_nothing(&s));
         // and a row inside them is kept, so the refusal is the rows and nothing else
-        s.border_in("atlas-earth-0-1".into(), border([0, 1], vec![stone_at([-16, 79, 32])]));
-        assert!(s.neighbour_chunks.contains_key(&ChunkKey([16, 79, 0])));
+        s.border_in("atlas-earth-0-1".into(), border([0, 1], vec![stone_at([-16, 255, 32])]));
+        assert!(s.neighbour_chunks.contains_key(&ChunkKey([16, 255, 0])));
     }
 
     #[test]
