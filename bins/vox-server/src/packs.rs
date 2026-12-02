@@ -43,6 +43,12 @@ pub const OFFICIAL_HOST: &str = "https://vox.fail/packs";
 const CONNECT_CAP: Duration = Duration::from_secs(10);
 const FILE_CAP: Duration = Duration::from_secs(600);
 
+/// The longest wait for the headers, or for one read of the body (reqwest's client timeout covers
+/// both). A host that goes quiet for this long is given up on. The whole body is capped by
+/// [`FILE_CAP`] through [`DeadlineReader`], since a host sending a byte at a time would otherwise
+/// keep a body going for ever.
+const READ_CAP: Duration = Duration::from_secs(30);
+
 /// Redirects followed for one file, each under the same address rules (section 10).
 const MAX_REDIRECTS: usize = 3;
 
@@ -85,14 +91,7 @@ impl PackStore {
     pub fn load(&mut self, r: &PackRef, trust: &Trust) -> Result<Loaded, String> {
         // the name becomes a path under heads/, so it is checked before it is joined
         check_name(&r.name)?;
-        let manifest_path = match r.pin {
-            Some(pin) => self.dir.join(pin.to_hex()),
-            None => self
-                .dir
-                .join("heads")
-                .join(key_hex(&r.publisher))
-                .join(&r.name),
-        };
+        let manifest_path = self.manifest_path(r);
         let bytes = read_capped(&manifest_path, MAX_BODY_BYTES as u64 + SIG_BYTES)
             .map_err(|e| format!("{}: no manifest in the pack folder ({e})", r.name))?;
         let v = pack::verify(&bytes, |k| trust.trusts(k))?;
@@ -133,11 +132,33 @@ impl PackStore {
     ) -> Result<Loaded, String> {
         check_name(&r.name)?;
         let official = is_official(r, trust);
-        if let Some((v, bytes)) = self.fetch_manifest(r, trust, official, net)? {
-            self.fetch_files(r, &v, official, net)?;
-            self.store_manifest(r, &v, &bytes)?;
+        match self.fetch_manifest(r, trust, official, net)? {
+            Some((v, bytes)) => {
+                self.fetch_files(r, &v, official, net)?;
+                self.store_manifest(r, &v, &bytes)?;
+            }
+            None => {
+                // the folder holds this manifest already, but not necessarily its files: a file
+                // it lacks or holds damaged is repaired from the hosts, as for a new pack
+                let bytes = read_capped(&self.manifest_path(r), MAX_BODY_BYTES as u64 + SIG_BYTES)?;
+                let v = self.verify_manifest(r, trust, &bytes)?;
+                self.fetch_files(r, &v, official, net)?;
+            }
         }
         self.load(r, trust)
+    }
+
+    /// The file in this folder that holds the manifest `r` names: its pin's file, or the head of
+    /// its publisher and name.
+    fn manifest_path(&self, r: &PackRef) -> PathBuf {
+        match r.pin {
+            Some(pin) => self.dir.join(pin.to_hex()),
+            None => self
+                .dir
+                .join("heads")
+                .join(key_hex(&r.publisher))
+                .join(&r.name),
+        }
     }
 
     /// The manifest for `r` from the hosts, verified and accepted, with its bytes. `None` when there
@@ -517,13 +538,27 @@ fn checked_addrs(
         .collect())
 }
 
-/// The addresses a host name gives, from the system resolver. The call has no time cap of its
-/// own; the file cap does not cover it.
+/// The addresses a host name gives, from the system resolver. The lookup runs on its own thread and
+/// is given up on after [`CONNECT_CAP`]: the resolver has no timeout of its own, and a slow name
+/// server must not hold the caller. A lookup given up on finishes (or hangs) on its thread alone.
 fn system_resolve(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
-    let addrs = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("can't resolve {host}: {e}"))?;
-    Ok(addrs.map(|a| a.ip()).collect())
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = host.to_string();
+    std::thread::spawn(move || {
+        let found = (name.as_str(), port)
+            .to_socket_addrs()
+            .map(|addrs| addrs.map(|a| a.ip()).collect::<Vec<_>>());
+        // the receiver is gone after a timeout; the result is then not wanted
+        let _ = tx.send(found);
+    });
+    match rx.recv_timeout(CONNECT_CAP) {
+        Ok(Ok(ips)) => Ok(ips),
+        Ok(Err(e)) => Err(format!("can't resolve {host}: {e}")),
+        Err(_) => Err(format!(
+            "{host} did not resolve within {} seconds",
+            CONNECT_CAP.as_secs()
+        )),
+    }
 }
 
 /// Whether `ip` is a loopback address, including the IPv4-mapped form (`::ffff:127.0.0.1`).
@@ -537,8 +572,10 @@ fn is_loopback(ip: IpAddr) -> bool {
 /// Whether packs may not be fetched from `ip` (resource-packs.md section 10): loopback, private,
 /// link-local, unique-local, carrier-grade NAT (100.64.0.0/10), unspecified, multicast and
 /// broadcast. Also refused: their IPv4 forms written as IPv6 (`::ffff:a.b.c.d`, the old compatible
-/// `::a.b.c.d`, and NAT64's `64:ff9b::/96`). And `0.0.0.0/8` and the reserved `240.0.0.0/4` (which
-/// holds the broadcast address), which no route reaches.
+/// `::a.b.c.d`, and NAT64's `64:ff9b::/96`), the local-use NAT64 prefix `64:ff9b:1::/48`, and the
+/// 6to4 (`2002::/16`) and Teredo (`2001::/32`) prefixes, which carry an IPv4 address in a public
+/// prefix. And `0.0.0.0/8` and the reserved `240.0.0.0/4` (which holds the broadcast address),
+/// which no route reaches.
 pub fn forbidden(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => forbidden_v4(v4),
@@ -552,6 +589,12 @@ pub fn forbidden(ip: IpAddr) -> bool {
                 Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
             if s[..6] == [0u16; 6] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
                 return forbidden_v4(embedded);
+            }
+            // 6to4 and Teredo are transition methods being retired, and their embedded IPv4
+            // address is obfuscated or hidden in a public prefix, so they are refused whole.
+            // NAT64's local-use prefix (RFC 8215) is not routed.
+            if s[0] == 0x2002 || (s[0] == 0x2001 && s[1] == 0) || s[..3] == [0x64, 0xff9b, 0x1] {
+                return true;
             }
             // multicast ff00::/8, unique-local fc00::/7, link-local fe80::/10
             v6.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
@@ -583,6 +626,26 @@ fn read_body(body: impl Read, max: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Reads from `inner` until `deadline`, then fails. [`READ_CAP`] bounds each read, but a body
+/// trickling in one byte per read would never reach a byte cap in time, so the whole body is
+/// bounded here.
+struct DeadlineReader<R> {
+    inner: R,
+    deadline: Instant,
+}
+
+impl<R: Read> Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "the body did not finish within the time allowed",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// One GET to `url`, connected only to `addrs` (those [`checked_addrs`] passed), with no redirect
 /// followed, so each hop is checked by [`follow`]. No cookies and no headers beyond the client's own.
 fn send_once(
@@ -591,10 +654,14 @@ fn send_once(
     max_bytes: u64,
     left: Duration,
 ) -> Result<Reply, String> {
+    let deadline = Instant::now() + left;
     let mut builder = reqwest::blocking::Client::builder()
+        // A proxy from the environment (HTTPS_PROXY and the like) would connect for us and resolve
+        // the name itself, so the checked addresses below would not be the ones connected to.
+        .no_proxy()
         .redirect(Policy::none())
         .connect_timeout(CONNECT_CAP.min(left))
-        .timeout(left);
+        .timeout(READ_CAP.min(left));
     if let Some(host) = url.host_str() {
         builder =
             builder.resolve_to_addrs(host.trim_start_matches('[').trim_end_matches(']'), addrs);
@@ -618,7 +685,13 @@ fn send_once(
     if !status.is_success() {
         return Err(format!("HTTP {status}"));
     }
-    Ok(Reply::Body(read_body(resp, max_bytes)?))
+    Ok(Reply::Body(read_body(
+        DeadlineReader {
+            inner: resp,
+            deadline,
+        },
+        max_bytes,
+    )?))
 }
 
 /// Writes `bytes` to `path` through a temporary file in the same folder, then renames it over
@@ -626,7 +699,10 @@ fn send_once(
 /// temporary name is unique to this write (process id and a counter), so writers never share one.
 /// A failed write removes its temporary file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut name = path.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    let mut name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
     name.push(format!(
         ".{}-{}.tmp",
         std::process::id(),
@@ -1254,6 +1330,36 @@ mod fetch {
     }
 
     #[test]
+    fn a_held_pin_with_a_lost_file_is_repaired_from_the_hosts() {
+        let dir = scratch("fetch-repair");
+        let key = official();
+        let f = files(1);
+        let (signed, id) = build(&key, "vox-textures", 1, &f);
+        let hexes: Vec<String> = f.iter().map(|(_, b)| pack_id(b).to_hex()).collect();
+        let mut net = Fake::default().with(format!("{OFFICIAL_HOST}/{}", id.to_hex()), signed);
+        for ((_, bytes), hex) in f.iter().zip(&hexes) {
+            net = net.with(format!("{OFFICIAL_HOST}/{hex}"), bytes.clone());
+        }
+        let r = PackRef {
+            pin: Some(id),
+            ..reference(&key, "vox-textures")
+        };
+        let t = trust_for(&key);
+        PackStore::open(&dir).unwrap().fetch(&r, &t, &net).unwrap();
+        // the manifest stays in the folder; one of its files is lost
+        fs::remove_file(dir.join(&hexes[0])).unwrap();
+        let again = Fake::default().with(format!("{OFFICIAL_HOST}/{}", hexes[0]), f[0].1.clone());
+        let loaded = PackStore::open(&dir)
+            .unwrap()
+            .fetch(&r, &t, &again)
+            .unwrap();
+        assert_eq!(loaded.file("textures/a.png").unwrap(), f[0].1);
+        // the held manifest is not asked for again; only the lost file is
+        assert_eq!(again.asked(), vec![format!("{OFFICIAL_HOST}/{}", hexes[0])]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_address_rules_refuse_forbidden_hosts_before_any_request() {
         let public = resolves_to(&["8.8.8.8"]);
         let mixed = resolves_to(&["8.8.8.8", "10.0.0.1"]);
@@ -1427,6 +1533,30 @@ mod fetch {
     }
 
     #[test]
+    fn a_body_that_trickles_past_the_deadline_is_refused_by_the_deadline() {
+        use std::{cell::Cell, rc::Rc};
+        // one byte every 20 ms, never ending: far below the byte cap, so only the deadline can stop it
+        struct Trickle(Rc<Cell<usize>>);
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(20));
+                self.0.set(self.0.get() + 1);
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let reads = Rc::new(Cell::new(0));
+        let body = DeadlineReader {
+            inner: Trickle(reads.clone()),
+            deadline: Instant::now() + Duration::from_millis(100),
+        };
+        let err = read_body(body, 1 << 30).unwrap_err();
+        assert!(err.contains("within the time allowed"), "{err}");
+        // about five reads fit in 100 ms; a body read past the deadline would show here
+        assert!(reads.get() < 20, "{} reads", reads.get());
+    }
+
+    #[test]
     fn the_addresses_packs_are_not_fetched_from_are_forbidden() {
         for s in [
             "127.0.0.1",
@@ -1454,6 +1584,13 @@ mod fetch {
             "::127.0.0.1",
             "64:ff9b::7f00:1",
             "64:ff9b::c0a8:1",
+            "64:ff9b:1::1",
+            "64:ff9b:1:ffff::7f00:1",
+            "2002:7f00:1::",
+            "2002:0a00:0001::1",
+            "2002:808:808::",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001::1",
         ] {
             assert!(forbidden(s.parse().unwrap()), "{s} should be forbidden");
         }
