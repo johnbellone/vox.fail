@@ -817,7 +817,39 @@ def test_own_maps_are_byte_identical_for_a_seed():
     for kind in build_materials.OWN_KINDS:
         first = _own_bytes(kind, 7)
         assert first and first == _own_bytes(kind, 7), kind
-        assert len(first) == 8, (kind, sorted(first))
+        # Four maps at each of two sizes; fire also has a glow map at each size.
+        per_size = 5 if kind == "fire" else 4
+        assert len(first) == 2 * per_size, (kind, sorted(first))
+
+
+def test_special_own_kinds_build_at_128_and_are_byte_stable():
+    # The three blocks whose art is build_blocks' own tiles: glass (alpha kept), water, fire (glow).
+    seeds = {"glass": 141, "water": 191, "fire": 261}
+    rough = {"glass": 13, "water": 10, "fire": 255}
+    for kind, seed in seeds.items():
+        runs = []
+        for _ in range(2):
+            with tempfile.TemporaryDirectory() as d:
+                build_materials.own_maps("m", seed, kind, Path(d), sizes=(128,))
+                files = {p.name: p.read_bytes() for p in sorted((Path(d) / "m" / "128").iterdir())}
+                runs.append(files)
+                with Image.open(Path(d) / "m" / "128" / "colour.png") as colour:
+                    assert colour.size == (128, 128), colour.size
+                    # Only glass keeps alpha, and its alpha is not all opaque.
+                    assert colour.mode == ("RGBA" if kind == "glass" else "RGB"), (kind, colour.mode)
+                if kind == "glass":
+                    alpha = np.asarray(Image.open(Path(d) / "m" / "128" / "colour.png"))[..., 3]
+                    assert alpha.min() < 255 and alpha.max() == 255, (alpha.min(), alpha.max())
+                with Image.open(Path(d) / "m" / "128" / "rough.png") as rgh:
+                    assert (np.asarray(rgh) == rough[kind]).all(), kind
+                want = sorted(["colour.png", "height.png", "normal.png", "rough.png"]
+                              + (["glow.png"] if kind == "fire" else []))
+                assert sorted(files) == want, (kind, sorted(files))
+        assert runs[0] == runs[1], kind
+    # The repo's manifest lists each of them as an own entry with no files.
+    by_name = {m["name"]: m for m in materials.load()["materials"]}
+    for name in ("glass_clear", "water_clear", "fire_hearth"):
+        assert by_name[name]["source"] == "own" and by_name[name]["files"] == [], name
 
 
 def test_own_maps_seed_changes_the_result():

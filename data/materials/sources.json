@@ -459,6 +459,45 @@
       "retrieved": "2026-12-02",
       "source": "ambientcg",
       "tileable": true
+    },
+    {
+      "asset_id": "own-glass-141",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_clear",
+      "normal_convention": "gl",
+      "notes": "Own kind glass, seed 141 (build_materials.py own --kind glass --seed 141): build_blocks.glass's colour with its alpha, its height, roughness 0.05. Our own noise, not a source.",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-water-191",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "water_clear",
+      "normal_convention": "gl",
+      "notes": "Own kind water, seed 191 (build_materials.py own --kind water --seed 191): build_blocks.water's colour (RGB only), its height, roughness 0.04. Our own noise, not a source.",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-fire-261",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "fire_hearth",
+      "normal_convention": "gl",
+      "notes": "Own kind fire, seed 261 (build_materials.py own --kind fire --seed 261): build_blocks.fire's colour, its height, roughness 1.0, and its flame shape as the glow map. Our own noise, not a source.",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
     }
   ],
   "version": 1

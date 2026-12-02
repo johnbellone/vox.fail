@@ -17,6 +17,9 @@ material has an emission map.
     python3 tools/assets/build_materials.py own --name glass_tint --seed 7 --kind tint
 
 The own kinds are noise from build_blocks.py (its fbm, voronoi and ramp), not from any game or photo.
+glass, water and fire are build_blocks.py's own tiles: glass keeps its alpha, fire gives a glow map.
+
+    python3 tools/assets/build_materials.py own --name glass_clear --seed 141 --kind glass
 
 fallback copies each material's 128 px maps into assets/blocks/materials (the copies the engine
 loads first), and index writes data/materials.json, the table the engine reads (one row per material,
@@ -104,7 +107,9 @@ IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
 LUMA = np.array([0.299, 0.587, 0.114])
 # The own ore's speckle colour: a rusty brown we chose by eye, not taken from any source.
 ORE_RGB = (150, 120, 70)
-OWN_KINDS = ("stone_noise", "ore_overlay", "tint")
+OWN_KINDS = ("stone_noise", "ore_overlay", "tint", "glass", "water", "fire")
+# The roughness of the own kinds that are not the default: the values blocks.json gives their blocks.
+OWN_ROUGHNESS = {"glass": 0.05, "water": 0.04, "fire": 1.0}
 
 # File-name patterns on the lower-cased stem. The alternatives end before "_" or the end of the
 # name, so "_disp" does not match "_displacement" half way. Order matters: first match wins.
@@ -432,18 +437,41 @@ def _own_tint(seed):
     return rgb, t
 
 
-OWN_MAKERS = {"stone_noise": _own_stone, "ore_overlay": _own_ore, "tint": _own_tint}
+def _own_glass(seed):
+    # Glass keeps its alpha: the colour map is the only place the block's see-through lives.
+    rgb, h, alpha = bb.glass(seed)
+    return rgb, h, alpha
+
+
+def _own_water(seed):
+    # Water's own alpha (0.72 in build_blocks) is not kept; only glass carries alpha in its colour.
+    rgb, h, _ = bb.water(seed)
+    return rgb, h
+
+
+def _own_fire(seed):
+    # Fire's glow is its flame shape: the data map's B channel lights the bright middle of the flame.
+    rgb, h, _, glow = bb.fire(seed)
+    return rgb, h, None, glow
+
+
+OWN_MAKERS = {"stone_noise": _own_stone, "ore_overlay": _own_ore, "tint": _own_tint,
+              "glass": _own_glass, "water": _own_water, "fire": _own_fire}
 
 
 def own_maps(name, seed, kind, out_dir=MAPS, sizes=SIZES):
     """Make one material from our own noise, the same layout as maps(). The noise is made at
     build_blocks' tile size (128 px) and resized up for the larger sizes, so the larger colour and
-    height maps are smooth, not sharp. The same seed and kind give the same bytes."""
+    height maps are smooth, not sharp. The same seed and kind give the same bytes. A maker may also
+    return an alpha plane (the colour map becomes RGBA) and a glow plane (written as glow.png)."""
     _check_name(name)
     if kind not in OWN_MAKERS:
         raise ValueError(f"kind must be one of {', '.join(OWN_KINDS)}, not {kind!r}")
-    rgb, h0 = OWN_MAKERS[kind](int(seed))
+    rgb, h0, alpha, glow = (list(OWN_MAKERS[kind](int(seed))) + [None, None])[:4]
     rgb8 = np.round(np.clip(rgb, 0, 1) * 255).astype(np.uint8)
+    if alpha is not None:
+        rgb8 = np.dstack([rgb8, np.round(np.clip(alpha, 0, 1) * 255).astype(np.uint8)])
+    rough_value = OWN_ROUGHNESS.get(kind, DEFAULT_ROUGHNESS)
     written = []
     for size in sizes:
         folder = Path(out_dir) / name / str(size)
@@ -451,11 +479,14 @@ def own_maps(name, seed, kind, out_dir=MAPS, sizes=SIZES):
         col = np.asarray(Image.fromarray(rgb8).resize((size, size), Image.LANCZOS), dtype=np.uint8)
         h = bb.norm(np.clip(_resize(h0, size), 0, 1))
         n = _sobel_normal(h, _depth(size))
-        rough = np.full((size, size), round(DEFAULT_ROUGHNESS * 255), dtype=np.uint8)
+        rough = np.full((size, size), round(rough_value * 255), dtype=np.uint8)
         written.append(_write(folder, "colour.png", col))
         written.append(_write(folder, "normal.png", _encode(n)))
         written.append(_write(folder, "height.png", np.round(h * 255).astype(np.uint8)))
         written.append(_write(folder, "rough.png", rough))
+        if glow is not None:
+            g = np.round(np.clip(_resize(glow, size), 0, 1) * 255).astype(np.uint8)
+            written.append(_write(folder, "glow.png", g))
     return {"name": name, "kind": kind, "seed": int(seed), "written": written}
 
 
@@ -915,6 +946,11 @@ def check(manifest_path=materials.MANIFEST, originals_dir=ORIGINALS, index_path=
             problems.append(f"block {block.get('name')!r} names unknown material {material!r}")
         # A block that has a material draws its faces from materials too, so a face name that is not
         # one would fall back to a missing texture. Blocks with no `material` keep legacy tile names.
+        # glass, liquid and flame blocks are drawn through the standard-material path, which still
+        # reads atlas tiles: their faces keep the legacy tile names and only `material` names the
+        # material (far colours, the index)
+        if block.get("glass") or block.get("liquid") or block.get("flame"):
+            continue
         for face in FACE_FIELDS:
             if face in block and not (isinstance(block[face], str) and block[face] in names):
                 problems.append(f"block {block.get('name')!r} {face} names unknown material {block[face]!r}")
