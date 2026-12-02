@@ -640,7 +640,7 @@ fn limbo_at(_hours: f32) -> SkyLook {
 }
 
 /// How high orbit is: 250 km above a planet the Earth's size.
-pub const ORBIT_KM: f32 = 250.0;
+pub use vox_core::travel::ORBIT_KM;
 const PLANET_KM: f32 = 6371.0;
 /// Below this altitude (km) the sky is the earth's, and the planet is no longer drawn.
 pub const AIR_KM: f32 = 20.0;
@@ -1378,8 +1378,14 @@ pub fn update(
         out.fog_bake = None;
         out.planet_sky = None;
         // the planet this world hangs over, if it says so; its map is made when first drawn
-        out.below = vox_core::biome::planet_below(&s);
-        out.below_tex = None;
+        let below = vox_core::biome::planet_below(&s);
+        // the same planet again (settings sent again, an editor's change): its map is kept, since
+        // making it is tens of thousands of column samples
+        let same = matches!((&out.below, &below), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(&a.planet, &b.planet) && a.over == b.over);
+        out.below = below;
+        if !same {
+            out.below_tex = None;
+        }
     }
     // a planet's tile: its clock sets the hour and the sun, from wall time, the place's longitude
     // and latitude and the season (ADR 0007; docs/design/planet.md "The clock"). It overwrites
