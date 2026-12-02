@@ -233,15 +233,18 @@ next link-up.
 
 ### Planet weather (a function)
 
-`vox-core::planet_weather`, behind a trait:
+`vox-core::planet` (`sky.rs`), behind a trait:
 
 ```rust
-pub trait PlanetWeather {
+pub trait PlanetWeather: Send + Sync {
     /// The large-scale air at map column (x, z), time t (planet seconds).
-    fn at(&self, x: i32, z: i32, t: i64) -> Synoptic;
+    fn sky(&self, x: i32, z: i32, t: f64) -> Sky;
 }
-pub struct Synoptic { temperature, humidity, wind: [f32; 2], cloud, rain, snow, storm, lightning }
+pub struct Sky { climate: Climate, cloud, rain, snow: bool, storm, blizzard, lightning, sun }
 ```
+
+`Formula { planet: Arc<Planet> }` answers it from the rules below. A non-finite `t` is read as 0
+(the epoch), so a bad clock cannot put NaN into every field.
 
 - **Climate:** the planet map's base, shifted by **season** (axial tilt; the year length from
   `world.ron`) and time of day (sun height from latitude and local time).
@@ -252,21 +255,35 @@ pub struct Synoptic { temperature, humidity, wind: [f32; 2], cloud, rain, snow, 
   cold air masses; rain where air rises (lows, fronts, windward slopes), dry in rain shadows.
 - **Severe:** storms (strong lows with lightning), blizzards (cold lows), high winds; their
   frequency and strength from `planet.ron`, by season.
-- Deterministic and cheap: evaluated for 32 × 32 columns per local step, for the far field's
-  clouds, and for the orbit shader.
+- Deterministic and cheap: a tile's forcing evaluates its 32 × 32 columns every 10 s of weather
+  time (below), and it serves the far field's clouds and the orbit shader.
 
 ### Local weather (the simulation)
 
-`vox-core::weather` keeps its physics. For planet worlds:
+`vox-core::weather` keeps its physics. A planet tile's air takes a `Forcing` (`sky`, `corner`,
+`t0`, `every`), set with `Weather::set_forcing`:
 
-- **Forcing:** the pull towards the climate uses `Synoptic` at each column, not one `Climate`.
-- **Open edges:** air enters from the planet layer on the side the wind comes from; out-flowing
-  edges are free. Over the link, neighbours swap edge columns each step (`vox-7jh.2`'s weather
-  part), blended with the planet layer.
-- **Ground-following grid:** each column's bottom is the ground height there (from the
-  generator), so the 50 m of air follows hills.
-- **Hand-built worlds** keep the periodic grid and one climate (a setting: `"weather": {"edges":
-  "wrap"}`, the default).
+- **Forcing (built):** each column's target is the planet's `sky` at the column's centre: map
+  block `corner + (i + 0.5) × cell` (`corner` is the tile's origin plus the grid's origin, so
+  -512 blocks on the 256 m grid). The target goes through `Climate::sane`, with its ground kept as
+  the planet gives it (a planet's ground runs past `sane`'s ±100 m). Targets are worked out again
+  every `every` (10 s) of weather time, at planet time `t0 + time`. The server attaches it in
+  `weather_from` (`bins/vox-server/src/world.rs`) before the first step, and again when the
+  weather restarts from its settings; `t0` is the planet time of that moment.
+- **Open edges (built):** with forcing the grid does not wrap. Air that would come in from beyond
+  an edge column is the planet's air at that column, and the pressure solve treats the edges as
+  walls, so the planet's warm east edge and cold west edge are not joined. Air going out leaves
+  freely.
+- **Ground-following grid (built):** each column's bottom is the ground there (the planet's,
+  in m), and the air's pressure and height are measured from it, so the 50 m of air follows hills.
+- **Not built:** over the link, neighbours swapping edge columns (`vox-7jh.2`'s weather part).
+  A link carries only a heartbeat today.
+- **Client (next bead):** the client does not attach a forcing yet, and keyframes do not carry
+  one (`Weather::keyframe`).
+- **Hand-built worlds** keep the periodic grid and one climate. There is no setting for this yet.
+- **Measured:** a release test (`timing_plain_and_forced_weather`, ignored by default) takes
+  about 820 ms for 100 steps of 2 s on a plain 32 × 10 × 32 grid and about 530 ms on the same grid
+  forced by a 200 × 200 planet.
 
 ### Severe weather in the game
 

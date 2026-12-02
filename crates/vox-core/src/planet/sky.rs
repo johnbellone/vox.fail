@@ -27,7 +27,9 @@ use crate::weather::Climate;
 /// The large-scale air at one map column and moment (see [`PlanetWeather`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sky {
-    /// What the local weather simulation is pulled towards.
+    /// What the local weather simulation is pulled towards. Callers put it through
+    /// `Climate::sane` before use (its temperature and pressure can be outside sane's range, and
+    /// its ground is a planet's, which can be past sane's ±100 m: `weather.rs` keeps that).
     pub climate: Climate,
     /// How much of the sky is cloud, 0..=1.
     pub cloud: f32,
@@ -210,6 +212,8 @@ impl Formula {
     /// the point is taken back along each neighbouring row's wind to where they began: only the
     /// 3 cells either side of that place, in 3 rows, in the 2 slots alive, can reach it.
     fn anomaly(&self, qu: f64, qv: f64, t: f64) -> Anomaly {
+        // a bad time reads as the epoch, as in `sky`
+        let t = if t.is_finite() { t } else { 0.0 };
         let planet = &*self.planet;
         let params = &planet.params;
         let n = i64::from(params.systems);
@@ -218,6 +222,13 @@ impl Formula {
         let step = life / 2.0;
         let slot = (t / step).floor() as i64;
         let row = qv.floor() as i64;
+        // each row's prevailing wind, in blocks a second, does not depend on the slot: worked out
+        // once here, not once per slot
+        let rows: [(i64, f64); 3] = std::array::from_fn(|r| {
+            let j = row - 1 + r as i64;
+            let z = (((j as f64 + 0.5) * cell) as i64 - 512).clamp(-(1 << 30), 1 << 30) as i32;
+            (j, f64::from(band_wind(planet.latitude_mdeg(z))) * 4.0)
+        });
         let mut out = Anomaly::default();
         for m in slot - 1..=slot {
             let age = t - m as f64 * step;
@@ -228,9 +239,7 @@ impl Formula {
             if env <= 0.0 {
                 continue;
             }
-            for j in row - 1..=row + 1 {
-                let z = (((j as f64 + 0.5) * cell) as i64 - 512).clamp(-(1 << 30), 1 << 30) as i32;
-                let blocks_per_s = f64::from(band_wind(planet.latitude_mdeg(z))) * 4.0;
+            for &(j, blocks_per_s) in &rows {
                 let shifted = qu - blocks_per_s * age / cell;
                 let first = shifted.floor() as i64;
                 for i in first - 1..=first + 1 {
@@ -274,6 +283,8 @@ fn system_hash(seed: u64, i: i64, j: i64, m: i64) -> u64 {
 
 impl PlanetWeather for Formula {
     fn sky(&self, x: i32, z: i32, t: f64) -> Sky {
+        // a bad time (a NaN from a clock) reads as the epoch: a NaN would spread into every field
+        let t = if t.is_finite() { t } else { 0.0 };
         let planet = &*self.planet;
         let params = &planet.params;
         let (u, v) = (planet.u_of(x), planet.v_of(z));

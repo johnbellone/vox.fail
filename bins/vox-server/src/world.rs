@@ -589,7 +589,7 @@ impl WorldState {
             Some(c) if !fresh => c.sane(),
             _ => Climate::from_settings(set.get("weather"), ground),
         };
-        let weather = weather_from(climate, &set, name_seed(&cfg.name));
+        let weather = weather_from(climate, &set, name_seed(&cfg.name), cfg.tile.as_ref());
         let build_palette = vox_graph::entity::build_palette(&cfg.palette);
         let rules = sim::Rules::from_palette(&cfg.palette, cfg.blocks_json.as_deref());
         let sim_seed = name_seed(&cfg.name);
@@ -1069,7 +1069,7 @@ impl WorldState {
         let ground = ground_of(&set, self.cfg.block_size);
         if weather_changed {
             let climate = Climate::from_settings(set.get("weather"), ground);
-            self.weather = weather_from(climate, &set, name_seed(&self.cfg.name));
+            self.weather = weather_from(climate, &set, name_seed(&self.cfg.name), self.cfg.tile.as_ref());
         } else if floor_changed && let Some(w) = &mut self.weather {
             w.climate.ground = ground;
         }
@@ -5704,15 +5704,35 @@ fn sun_for(set: &serde_json::Value) -> f32 {
 /// simulate or send), else the weather with the sun the settings give, the air settled before
 /// anyone arrives. The settling is `VOX_WEATHER_PRESTEP` seconds (default 120, at most 3600): a
 /// test knob, so a shot can start with the weather already in its state (`tools/dev/state_shots.sh`).
-fn weather_from(climate: Climate, set: &serde_json::Value, seed: u32) -> Option<Weather> {
+/// A planet's tile takes the planet's air over its grid (`planet_forcing`); other worlds keep one climate.
+fn weather_from(climate: Climate, set: &serde_json::Value, seed: u32, tile: Option<&vox_core::terrain::Tile>) -> Option<Weather> {
     let airless = set.get("weather").and_then(|v| v.as_str()) == Some("none");
     (!airless).then(|| {
         let mut weather = Weather::new(climate, seed);
         weather.sun = sun_for(set);
+        // before the first step: the targets are set and the air starts at them, as a new weather does
+        if let Some(forcing) = tile.and_then(|t| planet_forcing(t, weather.origin)) {
+            weather.set_forcing(Some(forcing));
+        }
         // one step: Weather::step cuts it into pieces of 2 s itself (exact in time, unlike
         // a loop of odd-sized steps, which leaves the clock a rounding short of its total)
         weather.step(prestep_secs());
         weather
+    })
+}
+
+/// A planet tile's forcing for its weather (`vox_core::weather::Forcing`): the planet's sky over the
+/// grid, whose corner is the tile's origin plus the grid's origin (`origin`, in metres; a block is
+/// `BLOCK_M`), and the planet's time now. None for a world that is not a planet's tile.
+fn planet_forcing(tile: &vox_core::terrain::Tile, origin: [f32; 2]) -> Option<vox_core::weather::Forcing> {
+    let planet = tile.planet.as_ref()?;
+    let unix_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let grid = |m: f32| (m / vox_core::BLOCK_M).round() as i32;
+    Some(vox_core::weather::Forcing {
+        sky: std::sync::Arc::new(vox_core::planet::Formula { planet: planet.clone() }),
+        corner: [tile.at[0] * vox_core::terrain::TILE + grid(origin[0]), tile.at[1] * vox_core::terrain::TILE + grid(origin[1])],
+        t0: vox_core::planet::planet_time(&planet.params, unix_s),
+        every: 10.0,
     })
 }
 
