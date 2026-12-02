@@ -34,6 +34,18 @@ const PUSH_DEAD_ZONE: f32 = vox_core::in_blocks(0.1);
 /// Players farther apart than this are not looked at for a push, in blocks (3 m).
 const PUSH_REACH: f32 = vox_core::in_blocks(3.0);
 
+/// The shape of the block at `c` in this app's palette. A connecting block (a fence, wall, pane or
+/// stair corner) takes its arms from its four horizontal neighbours, read from the view only when
+/// it connects (`Palette::shape_around`); both the walk and the pick use this.
+fn shape_at<'a>(w: &'a WorldClient, pal: &'a crate::blocks::Palette, c: Cell) -> Option<&'a vox_core::shape::Shape> {
+    let id = w.local(w.view.get(c));
+    pal.shape_around(id, || {
+        // north, east, south, west: `vox_core::shape::Facing::ALL`
+        const AROUND: [[i32; 3]; 4] = [[0, 0, -1], [1, 0, 0], [0, 0, 1], [-1, 0, 0]];
+        AROUND.map(|d| w.local(w.view.get([c[0] + d[0], c[1] + d[1], c[2] + d[2]])))
+    })
+}
+
 /// The boxes of each cell a walking body meets: a solid block's shape (a slab, stairs, a post),
 /// or a full cube where the block has none. Air and liquids are `None`, as `stands_on` says. The
 /// cell holds the server's block id, so the shape is looked up by this app's id (`WorldClient::local`).
@@ -43,7 +55,7 @@ fn block_boxes<'a>(w: &'a WorldClient, pal: Option<&'a crate::blocks::Palette>) 
         if !w.stands_on(c) {
             return None;
         }
-        match pal.and_then(|p| p.shape(w.local(w.view.get(c)))) {
+        match pal.and_then(|p| shape_at(w, p, c)) {
             Some(s) => Some(s.boxes()),
             None => Some(FULL_CUBE),
         }
@@ -608,7 +620,7 @@ fn pick_boxes<'a>(w: &'a WorldClient, pal: Option<&'a crate::blocks::Palette>) -
         if !w.pick_solid_at(c) {
             return None;
         }
-        match pal.and_then(|p| p.shape(w.local(w.view.get(c)))) {
+        match pal.and_then(|p| shape_at(w, p, c)) {
             Some(s) => Some(s.boxes()),
             None => Some(FULL_CUBE),
         }
@@ -841,6 +853,25 @@ mod tests {
         w.view.confirmed.set([3, 0, 3], 1);
         assert_eq!(block_boxes(&w, Some(&pal))([3, 0, 3]), Some(slab.boxes()));
         assert_eq!(pick_boxes(&w, Some(&pal))([3, 0, 3]), Some(slab.boxes()));
+    }
+
+    #[test]
+    fn a_connected_fence_row_has_rails_toward_its_neighbours_in_walk_and_pick() {
+        let pal = crate::blocks::Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json");
+        let fence = pal.id("planks_fence").expect("a planks fence in the palette");
+        let post = pal.shape(fence).expect("a fence has a shape").boxes();
+        let mut w = WorldClient::new(Some("ws://x".into()), "me".into());
+        w.remap = vec![0, fence];
+        w.view = View::new(vox_core::World::new(vox_core::Bounds::default(), 2));
+        // two fences side by side along x: the first has rails toward the second
+        w.view.confirmed.set([3, 0, 3], 1);
+        w.view.confirmed.set([4, 0, 3], 1);
+        let first = block_boxes(&w, Some(&pal))([3, 0, 3]).expect("a solid fence");
+        assert_eq!(first.len(), post.len() + 2, "the post and two rails toward the next fence");
+        assert_eq!(pick_boxes(&w, Some(&pal))([3, 0, 3]).map(|b| b.len()), Some(post.len() + 2));
+        // alone, a fence is its post
+        w.view.confirmed.set([10, 0, 3], 1);
+        assert_eq!(block_boxes(&w, Some(&pal))([10, 0, 3]), Some(post));
     }
 
     #[test]

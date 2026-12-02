@@ -8,6 +8,22 @@
     {
       "family": "stairs",
       "bases": ["stone", "cobblestone", "bricks", "planks", "sandstone", "stone_bricks", "polished_stone", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "iron_block"]
+    },
+    {
+      "family": "fence",
+      "bases": ["planks", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks"]
+    },
+    {
+      "family": "wall",
+      "bases": ["cobblestone", "stone_bricks", "bricks", "sandstone"]
+    },
+    {
+      "family": "pane",
+      "bases": ["glass", "glass_white", "glass_light_grey", "glass_grey", "glass_black", "glass_brown", "glass_red", "glass_orange", "glass_yellow", "glass_lime", "glass_green", "glass_cyan", "glass_light_blue", "glass_blue", "glass_purple", "glass_magenta", "glass_pink"]
+    },
+    {
+      "family": "carpet",
+      "bases": ["cloth_white", "cloth_light_grey", "cloth_grey", "cloth_black", "cloth_brown", "cloth_red", "cloth_orange", "cloth_yellow", "cloth_lime", "cloth_green", "cloth_cyan", "cloth_light_blue", "cloth_blue", "cloth_purple", "cloth_magenta", "cloth_pink"]
     }
   ]
 }

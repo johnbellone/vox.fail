@@ -95,6 +95,11 @@ pub struct BlockDef {
     /// built-in shapes do not give one (gate). Not in the file: `Palette::load` sets it.
     #[serde(skip)]
     pub shape: Option<vox_core::shape::Shape>,
+    /// the connecting family of a variant (fence, wall, pane, stairs), whose shape depends on its
+    /// four neighbours (`vox_core::shape::connect`); None for everything else. Not in the file:
+    /// `with_variants` sets it.
+    #[serde(skip)]
+    pub connect: Option<vox_core::shape::Connect>,
 }
 
 /// Appends the shape variants to the bases, in the order `vox_core::palette_names_with` gives
@@ -112,6 +117,7 @@ fn with_variants(bases: Vec<BlockDef>, shapes: &str) -> Result<Vec<BlockDef>, St
         let mut def = defs[at].clone();
         def.name = name.clone();
         def.shape = vox_core::shape::shape_of_variant(v.family, &v.key);
+        def.connect = vox_core::shape::Connect::of_variant(v.family, &v.key);
         defs.push(def);
     }
     Ok(defs)
@@ -169,6 +175,39 @@ impl Palette {
     /// [`BlockDef::shape`]).
     pub fn shape(&self, id: u16) -> Option<&vox_core::shape::Shape> {
         self.def(id)?.shape.as_ref()
+    }
+    /// The connecting kind of a variant (see [`BlockDef::connect`]); None for other blocks.
+    pub fn connect(&self, id: u16) -> Option<vox_core::shape::Connect> {
+        self.def(id)?.connect
+    }
+    /// What a block counts as beside a connecting one (`vox_core::shape::Neighbour`): a connecting
+    /// block, a full solid cube, or None for air, see-through and liquid blocks, and any other
+    /// shape. A glass pane is a connecting block, so it is checked before the see-through test.
+    pub fn neighbour(&self, id: u16) -> Option<vox_core::shape::Neighbour> {
+        let d = self.def(id)?;
+        if let Some(c) = d.connect {
+            return Some(vox_core::shape::Neighbour::Block(c));
+        }
+        if d.glass || d.liquid || d.flame {
+            return None;
+        }
+        match &d.shape {
+            Some(s) if !s.is_full() => None,
+            _ => Some(vox_core::shape::Neighbour::Cube),
+        }
+    }
+    /// The shape of block `id` in a cell whose four horizontal neighbours have the ids `around`
+    /// (north, east, south, west: `vox_core::shape::Facing::ALL`). A connecting block takes its arms
+    /// and corners from them; any other block has its own shape ([`Palette::shape`]). `around` is
+    /// only called for a connecting block, so the caller reads the world only where it must.
+    pub fn shape_around(&self, id: u16, around: impl FnOnce() -> [u16; 4]) -> Option<&vox_core::shape::Shape> {
+        match self.connect(id) {
+            Some(kind) => {
+                let nb = around().map(|n| self.neighbour(n));
+                Some(vox_core::shape::connect(kind, nb))
+            }
+            None => self.shape(id),
+        }
     }
     /// Every tile name used, in a fixed order.
     pub fn tiles(&self) -> Vec<String> {
@@ -774,13 +813,22 @@ fn mesh_cells_roofs(
 ) -> Meshes {
     // the neighbour checks read one byte a block (`flags`); the tiles are read per drawn face
     let (flags, tiles, shapes) = (&tables.flags, &tables.tiles, &tables.shapes);
+    let (connects, nbs) = (&tables.connects, &tables.nbs);
     let flag = |id: u16, bit: u8| flags.get(id as usize).is_some_and(|f| f & bit != 0);
     // see-through: glass and water
     let clear = |id: u16| flag(id, CLEAR);
     let liquid = |id: u16| flag(id, LIQUID);
     // a side is covered when the block's shape covers it (`Shape::covers`); an id with no shape
     // is a full cube, which covers all six
-    let covers = |id: u16, side: vox_core::shape::Side| shapes.get(id as usize).and_then(Option::as_ref).is_none_or(|s| s.covers(side));
+    // a connecting block's shape depends on its neighbours, which this check does not read, so it
+    // covers no side here: its faces are still drawn box by box, and a neighbour's face it hides is
+    // drawn too (a stair's corner can leave its back open)
+    let covers = |id: u16, side: vox_core::shape::Side| {
+        if connects.get(id as usize).is_some_and(Option::is_some) {
+            return false;
+        }
+        shapes.get(id as usize).and_then(Option::as_ref).is_none_or(|s| s.covers(side))
+    };
     let solid_at = |p: IVec3| {
         let b = get(p);
         b != 0 && !clear(b)
@@ -802,7 +850,14 @@ fn mesh_cells_roofs(
             continue;
         }
         let t = tiles[id as usize];
-        let shape = shapes.get(id as usize).and_then(Option::as_ref);
+        // a connecting block's shape is built from its four horizontal neighbours, read once here
+        let shape = match connects.get(id as usize).copied().flatten() {
+            Some(kind) => {
+                let around = [IVec3::NEG_Z, IVec3::X, IVec3::Z, IVec3::NEG_X].map(|d| nbs.get(get(p + d) as usize).copied().flatten());
+                Some(vox_core::shape::connect(kind, around))
+            }
+            None => shapes.get(id as usize).and_then(Option::as_ref),
+        };
         for (fi, (dir, udir, vdir)) in FACES.into_iter().enumerate() {
             let n = p + dir;
             // hidden behind a solid block that covers the side facing this one (the opposite face
@@ -1057,12 +1112,19 @@ pub struct MeshTables {
     tiles: Vec<Tiles>,
     /// each id's shape ([`Palette::shape`]); None is a full cube, and air has none
     shapes: Vec<Option<vox_core::shape::Shape>>,
+    /// each id's connecting kind ([`Palette::connect`]); a connecting block's shape is built from
+    /// its neighbours in the mesher, not read from `shapes`
+    connects: Vec<Option<vox_core::shape::Connect>>,
+    /// each id as a neighbour of a connecting block ([`Palette::neighbour`])
+    nbs: Vec<Option<vox_core::shape::Neighbour>>,
 }
 
 impl MeshTables {
     pub fn new(pal: &Palette, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> MeshTables {
         let shapes = std::iter::once(None).chain((1..=pal.defs.len()).map(|id| pal.shape(id as u16).cloned())).collect();
-        MeshTables { size: pal.size, flags: flags(pal), tiles: tiles(pal, rects, materials), shapes }
+        let connects = std::iter::once(None).chain((1..=pal.defs.len()).map(|id| pal.connect(id as u16))).collect();
+        let nbs = std::iter::once(None).chain((1..=pal.defs.len()).map(|id| pal.neighbour(id as u16))).collect();
+        MeshTables { size: pal.size, flags: flags(pal), tiles: tiles(pal, rects, materials), shapes, connects, nbs }
     }
 }
 
@@ -2170,6 +2232,48 @@ mod shape_mesh_tests {
         let (pal, _, _) = palette();
         assert_eq!(pal.shape(3).expect("stairs").boxes().len(), 2);
         assert_eq!(mesh(&[(IVec3::ZERO, 3)], false).faces(), 12, "six faces for each of the two boxes");
+    }
+
+    /// The palette of [`palette`] plus a fence (id 4) and a glass pane (id 5), which connect.
+    fn connecting_palette() -> (Palette, HashMap<String, [f32; 4]>, MaterialIndex) {
+        let (mut pal, rects, mats) = palette();
+        let block = |json: &str| -> BlockDef { serde_json::from_str(json).expect("block def") };
+        let mut fence = block(r#"{"name": "fence", "top": "mat_a", "side": "mat_a", "bottom": "mat_a", "material": "mat_a"}"#);
+        fence.shape = Some(Shape::fence_post());
+        fence.connect = Some(vox_core::shape::Connect::Fence);
+        let mut pane = block(r#"{"name": "pane", "top": "mat_a", "side": "mat_a", "bottom": "mat_a", "material": "mat_a", "glass": true}"#);
+        pane.shape = Some(Shape::pane_center());
+        pane.connect = Some(vox_core::shape::Connect::Pane);
+        pal.defs.push(fence);
+        pal.defs.push(pane);
+        (pal, rects, mats)
+    }
+
+    /// The quads of `m` whose four corners all lie in the plane x = `x` (metres).
+    fn quads_in_plane_x(m: &MeshData, x: f32) -> usize {
+        m.pos.chunks(4).filter(|ps| ps.iter().all(|p| (p[0] - x).abs() < 1e-6)).count()
+    }
+
+    #[test]
+    fn a_fence_row_meshes_rails_across_the_seam_and_a_lone_fence_none() {
+        let (pal, rects, mats) = connecting_palette();
+        let seam = pal.size; // the edge between cell 0 and cell 1 along x
+        let cells = [(IVec3::ZERO, 4), (IVec3::X, 4)];
+        let map: HashMap<IVec3, u16> = cells.iter().copied().collect();
+        let row = mesh_cells(cells.iter().copied(), |p| map.get(&p).copied().unwrap_or(0), |_| 0, &pal, &rects, &mats, false).opaque;
+        // two rails (heights 6 to 9 and 12 to 15) end at the seam on each fence: four end faces
+        assert_eq!(quads_in_plane_x(&row, seam), 4, "the rails of both fences meet at the seam");
+        let lone = mesh_cells([(IVec3::ZERO, 4)], |p| if p == IVec3::ZERO { 4 } else { 0 }, |_| 0, &pal, &rects, &mats, false).opaque;
+        assert_eq!(quads_in_plane_x(&lone, seam), 0, "a lone fence is a post with no rails");
+        assert!(lone.pos.len() > 0, "the post is drawn");
+    }
+
+    #[test]
+    fn a_glass_pane_meshes_into_the_glass_mesh() {
+        let (pal, rects, mats) = connecting_palette();
+        let m = mesh_cells([(IVec3::ZERO, 5)], |p| if p == IVec3::ZERO { 5 } else { 0 }, |_| 0, &pal, &rects, &mats, false);
+        assert!(!m.glass.pos.is_empty(), "the pane is drawn with the glass");
+        assert!(m.opaque.pos.is_empty(), "and not with the opaque blocks");
     }
 
     /// A full cube's mesh does not depend on the shape table: the same cells with every shape

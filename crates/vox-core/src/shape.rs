@@ -4,7 +4,8 @@
 //! cover, so the mesher can leave out a face that a neighbour hides. Collision is the drawn
 //! boxes: a body meets a block where it is drawn. No built-in shape needs a separate or taller
 //! collision box (block-catalogue.md, "Scale"), so `Shape` keeps no separate list for one.
-//! The built-in shapes (slabs, stairs, posts, doors, trapdoors) are pure functions here.
+//! The built-in shapes (slabs, stairs, posts, doors, trapdoors) are pure functions here. The
+//! connected shapes (fence, wall, pane, stair corners) are [`connect`]'s, from the four neighbours.
 //! `data/shapes.json` names the families and the base blocks that take them; [`Families`] reads
 //! it, and [`expand`] makes the palette's variant names from it (block-catalogue.md, section 7).
 //!
@@ -237,7 +238,7 @@ impl Shape {
     }
 
     /// A fence post: a 4/16 square post, the full height of the block. A fence is built by
-    /// stacking cells like any wall here. (Rails to connected neighbours are not here yet.)
+    /// stacking cells like any wall here. The rails to connected neighbours are [`connect`]'s.
     pub fn fence_post() -> Shape {
         Shape::new(vec![Box16::new([6, 0, 6], [10, UNITS, 10])])
     }
@@ -625,6 +626,221 @@ fn hinge_of(s: &str) -> Option<Hinge> {
     }
 }
 
+/// How a family's shape reads its four horizontal neighbours (block-catalogue.md, section 7).
+/// Fences, walls and panes grow arms toward the neighbours they join; a stair turns a corner
+/// beside a perpendicular stair of the same half. The other families do not connect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connect {
+    Fence,
+    Wall,
+    Pane,
+    Stairs { facing: Facing, top: bool },
+}
+
+/// What a neighbour of a connecting block is: a full solid cube (fences, walls and panes attach to
+/// it), or a block that connects, with its own kind (a fence attaches to any fence, of any base).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Neighbour {
+    Cube,
+    Block(Connect),
+}
+
+impl Connect {
+    /// The kind of a variant, from its family and key (as [`variant_of`] reads them). `None` for a
+    /// family that does not connect.
+    pub fn of_variant(family: &str, key: &str) -> Option<Connect> {
+        match family {
+            "fence" => Some(Connect::Fence),
+            "wall" => Some(Connect::Wall),
+            "pane" => Some(Connect::Pane),
+            "stairs" => {
+                let (f, t) = key.split_once('_')?;
+                Some(Connect::Stairs { facing: facing_of(f)?, top: top_of(t)? })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A range along one axis in sixteenths of a block (`min..max`).
+type Span = (u8, u8);
+
+/// The shape of a connecting block with these four horizontal neighbours, in `Facing::ALL` order:
+/// north, east, south, west. Each neighbour is what [`Neighbour`] says, or `None` for air and for a
+/// block that does not join. The shapes are built once (see [`connected_table`]), so callers get a
+/// borrow that lives for the whole program: a fence, wall or pane has 16 shapes and a stair 40.
+pub fn connect(kind: Connect, nb: [Option<Neighbour>; 4]) -> &'static Shape {
+    let code = match kind {
+        Connect::Fence | Connect::Wall | Connect::Pane => {
+            let kind_index = match kind {
+                Connect::Fence => 0,
+                Connect::Wall => 1,
+                _ => 2,
+            };
+            let mask = (0..4).filter(|&i| nb[i].is_some_and(|n| joins(kind, n))).fold(0, |m, i| m | 1 << i);
+            kind_index * 16 + mask
+        }
+        Connect::Stairs { facing, top } => STAIR_CODE + (facing_index(facing) * 2 + usize::from(top)) * 5 + stair_corner(facing, top, &nb),
+    };
+    &connected_table()[code]
+}
+
+/// Where a stair's codes start in [`connected_table`]: after the 16 arm masks of each of the three
+/// arm kinds.
+const STAIR_CODE: usize = 48;
+
+/// Every connected shape: the arm masks, then the stairs by facing, half and corner.
+const CONNECTED: usize = STAIR_CODE + 4 * 2 * 5;
+
+const STRAIGHT: usize = 0;
+const OUTER_LEFT: usize = 1;
+const OUTER_RIGHT: usize = 2;
+const INNER_LEFT: usize = 3;
+const INNER_RIGHT: usize = 4;
+
+/// The shapes of [`connect`], built on first use. A `OnceLock` is safe on wasm32 (no threads).
+fn connected_table() -> &'static [Shape] {
+    static TABLE: std::sync::OnceLock<Vec<Shape>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..CONNECTED)
+            .map(|code| {
+                if code < STAIR_CODE {
+                    Shape::new(connected_boxes(code / 16, code % 16))
+                } else {
+                    let s = code - STAIR_CODE;
+                    stair_corner_shape(Facing::ALL[s / 10], (s / 5) % 2 == 1, s % 5)
+                }
+            })
+            .collect()
+    })
+}
+
+/// The index of a facing in `Facing::ALL` (and in a neighbour array).
+const fn facing_index(f: Facing) -> usize {
+    match f {
+        Facing::North => 0,
+        Facing::East => 1,
+        Facing::South => 2,
+        Facing::West => 3,
+    }
+}
+
+/// The facing a quarter turn anticlockwise seen from above (north, west, south, east).
+const fn turn_left(f: Facing) -> Facing {
+    match f {
+        Facing::North => Facing::West,
+        Facing::West => Facing::South,
+        Facing::South => Facing::East,
+        Facing::East => Facing::North,
+    }
+}
+
+/// The facing a quarter turn clockwise seen from above.
+const fn turn_right(f: Facing) -> Facing {
+    match f {
+        Facing::North => Facing::East,
+        Facing::East => Facing::South,
+        Facing::South => Facing::West,
+        Facing::West => Facing::North,
+    }
+}
+
+/// Does a neighbour join a fence, wall or pane: a full cube, or a block of the same family?
+fn joins(kind: Connect, nb: Neighbour) -> bool {
+    match nb {
+        Neighbour::Cube => true,
+        Neighbour::Block(other) => matches!((kind, other), (Connect::Fence, Connect::Fence) | (Connect::Wall, Connect::Wall) | (Connect::Pane, Connect::Pane)),
+    }
+}
+
+/// A fence, wall or pane with the arms in `mask` (bit `i` for `Facing::ALL[i]`): the post, and
+/// for each arm a box from the post to the cell's edge. Kind 0 is a fence (two rails per arm, at
+/// heights 6 to 9 and 12 to 15), 1 a wall (a body 5 to 11 thick, full height), 2 a pane (a plate 7
+/// to 9 thick, full height).
+fn connected_boxes(kind: usize, mask: usize) -> Vec<Box16> {
+    // the post's low and high corner; the arms' cross-section; where an arm starts at the post
+    // (`edge.0` toward +, `edge.1` toward -); the arms' heights
+    let (post, across, edge, bars): (Span, Span, Span, &[Span]) = match kind {
+        0 => ((6, 10), (7, 9), (10, 6), &[(6, 9), (12, 15)]),
+        1 => ((4, 12), (5, 11), (12, 4), &[(0, UNITS)]),
+        _ => ((7, 9), (7, 9), (9, 7), &[(0, UNITS)]),
+    };
+    let mut out = vec![Box16::new([post.0, 0, post.0], [post.1, UNITS, post.1])];
+    for i in 0..4 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        // north and south run along z, east and west along x
+        let axis = if i % 2 == 1 { 0 } else { 2 };
+        let along = if i == 1 || i == 2 { (edge.0, UNITS) } else { (0, edge.1) };
+        for &(y0, y1) in bars {
+            let mut min = [0, y0, 0];
+            let mut max = [0, y1, 0];
+            min[axis] = along.0;
+            max[axis] = along.1;
+            min[2 - axis] = across.0;
+            max[2 - axis] = across.1;
+            out.push(Box16::new(min, max));
+        }
+    }
+    out
+}
+
+/// A stair's corner from its neighbours: a perpendicular stair of the same half in front makes an
+/// outer corner, one behind it an inner corner. The side is left when that stair faces the way
+/// anticlockwise from this one, right otherwise. A stair in front wins over one behind.
+fn stair_corner(facing: Facing, top: bool, nb: &[Option<Neighbour>; 4]) -> usize {
+    let i = facing_index(facing);
+    let perpendicular = |n: Option<Neighbour>| match n {
+        Some(Neighbour::Block(Connect::Stairs { facing: f, top: t })) if t == top && f.front().axis() != facing.front().axis() => Some(f),
+        _ => None,
+    };
+    let left = turn_left(facing);
+    if let Some(f) = perpendicular(nb[i]) {
+        return if f == left { OUTER_LEFT } else { OUTER_RIGHT };
+    }
+    if let Some(f) = perpendicular(nb[(i + 2) % 4]) {
+        return if f == left { INNER_LEFT } else { INNER_RIGHT };
+    }
+    STRAIGHT
+}
+
+/// One piece of a stair's step: the back half (or the front half, `in_front`) of the step's
+/// height, across the whole block, or only the quarter toward `side`.
+fn stair_piece(facing: Facing, top: bool, in_front: bool, side: Option<Facing>) -> Box16 {
+    let (y0, y1) = if top { (0, UNITS / 2) } else { (UNITS / 2, UNITS) };
+    let axis = facing.front().axis();
+    // the back half is the low half when the front points high, as in `Shape::stairs`
+    let back = if facing.front().positive() { (0, UNITS / 2) } else { (UNITS / 2, UNITS) };
+    let front_half = if facing.front().positive() { (UNITS / 2, UNITS) } else { (0, UNITS / 2) };
+    let mut min = [0, y0, 0];
+    let mut max = [UNITS, y1, UNITS];
+    let half = if in_front { front_half } else { back };
+    min[axis] = half.0;
+    max[axis] = half.1;
+    if let Some(d) = side {
+        // `d` is across the stair, so its axis is the other horizontal one
+        let h = if d.front().positive() { (UNITS / 2, UNITS) } else { (0, UNITS / 2) };
+        min[2 - axis] = h.0;
+        max[2 - axis] = h.1;
+    }
+    Box16::new(min, max)
+}
+
+/// A stair with the given corner (`STRAIGHT`, `OUTER_*`, `INNER_*`). An outer corner keeps only
+/// the back quarter on its side; an inner corner adds the front quarter on its side to the step.
+fn stair_corner_shape(facing: Facing, top: bool, corner: usize) -> Shape {
+    let slab = plate(1, !top, UNITS / 2);
+    let (left, right) = (turn_left(facing), turn_right(facing));
+    match corner {
+        OUTER_LEFT => Shape::new(vec![slab, stair_piece(facing, top, false, Some(left))]),
+        OUTER_RIGHT => Shape::new(vec![slab, stair_piece(facing, top, false, Some(right))]),
+        INNER_LEFT => Shape::new(vec![slab, stair_piece(facing, top, false, None), stair_piece(facing, top, true, Some(left))]),
+        INNER_RIGHT => Shape::new(vec![slab, stair_piece(facing, top, false, None), stair_piece(facing, top, true, Some(right))]),
+        _ => Shape::stairs(facing, top),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,8 +1113,9 @@ mod tests {
         let f = families_of(SHAPES).expect("shapes.json parses against blocks.json");
         let names = expand(&b, &f);
         assert_eq!(&names[..b.len()], &b[..]);
-        // 13 bases take slab (2 variants) and stairs (8 variants): 13 * 10 = 130 more
-        assert_eq!(names.len(), b.len() + 130);
+        // 13 bases take slab (2 variants) and stairs (8 variants): 13 * 10 = 130 more; then 6 fences,
+        // 4 walls, 17 panes and 16 carpets, one variant each: 43 more
+        assert_eq!(names.len(), b.len() + 130 + 43);
     }
 
     #[test]
@@ -1091,5 +1308,116 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// Connections: a fence, wall or pane joins its neighbours, a stair turns its corners.
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+
+    const FENCE: Option<Neighbour> = Some(Neighbour::Block(Connect::Fence));
+
+    fn count_rails_on(shape: &Shape, axis: usize, positive: bool) -> usize {
+        // an arm toward +x or -x is a box from the post to the cell's edge, so its edge is at 16 or 0
+        shape.boxes().iter().filter(|b| if positive { b.max()[axis] == UNITS && b.min()[axis] >= 8 } else { b.min()[axis] == 0 && b.max()[axis] <= 8 }).count()
+    }
+
+    #[test]
+    fn shape_fence_between_two_fences_has_two_rails_each_side() {
+        // north and south are not joined; east and west are
+        let s = connect(Connect::Fence, [None, FENCE, None, FENCE]);
+        assert_eq!(s.boxes().len(), 1 + 2 + 2, "the post and two rails each side");
+        assert_eq!(count_rails_on(s, 0, true), 2);
+        assert_eq!(count_rails_on(s, 0, false), 2);
+        assert_eq!(count_rails_on(s, 2, true), 0);
+        assert!(s.boxes().contains(&Box16::new([10, 6, 7], [16, 9, 9])), "the east rail at 6 to 9");
+        assert!(s.boxes().contains(&Box16::new([0, 12, 7], [6, 15, 9])), "the west rail at 12 to 15");
+    }
+
+    #[test]
+    fn shape_fence_next_to_a_stone_block_attaches() {
+        let s = connect(Connect::Fence, [None, Some(Neighbour::Cube), None, None]);
+        assert_eq!(s.boxes().len(), 1 + 2, "the post and two rails toward the block");
+        assert!(s.boxes().contains(&Box16::new([10, 6, 7], [16, 9, 9])));
+    }
+
+    #[test]
+    fn shape_fence_does_not_join_a_wall_or_a_stair() {
+        let wall = Some(Neighbour::Block(Connect::Wall));
+        let stairs = Some(Neighbour::Block(Connect::Stairs { facing: Facing::East, top: false }));
+        assert_eq!(connect(Connect::Fence, [wall, stairs, None, None]).boxes(), Shape::fence_post().boxes());
+    }
+
+    #[test]
+    fn shape_lone_pane_is_its_post() {
+        assert_eq!(connect(Connect::Pane, [None; 4]).boxes(), Shape::pane_center().boxes());
+        assert_eq!(connect(Connect::Fence, [None; 4]).boxes(), Shape::fence_post().boxes());
+        assert_eq!(connect(Connect::Wall, [None; 4]).boxes(), Shape::wall_post().boxes());
+    }
+
+    #[test]
+    fn shape_pane_has_a_plate_toward_each_joined_side() {
+        let s = connect(Connect::Pane, [Some(Neighbour::Cube), None, Some(Neighbour::Block(Connect::Pane)), None]);
+        assert_eq!(s.boxes().len(), 3);
+        assert!(s.boxes().contains(&Box16::new([7, 0, 0], [9, 16, 7])), "the north plate runs from the edge to the post");
+        assert!(s.boxes().contains(&Box16::new([7, 0, 9], [9, 16, 16])), "the south plate runs from the post to the edge");
+    }
+
+    #[test]
+    fn shape_wall_between_two_walls_has_the_body() {
+        let wall = Some(Neighbour::Block(Connect::Wall));
+        let s = connect(Connect::Wall, [None, wall, None, wall]);
+        assert!(s.boxes().contains(&Box16::new([12, 0, 5], [16, 16, 11])), "the east body, full height, 5 to 11 thick");
+        assert!(s.boxes().contains(&Box16::new([0, 0, 5], [4, 16, 11])), "the west body");
+        assert!(s.boxes().contains(&Box16::new([4, 0, 4], [12, 16, 12])), "the post");
+        assert_eq!(s.boxes().len(), 3);
+    }
+
+    #[test]
+    fn shape_a_connected_wall_arm_covers_no_side() {
+        // a full-height wall body touches the cell's edge over 5 to 11 only, so no side is covered
+        let s = connect(Connect::Wall, [None, Some(Neighbour::Cube), None, None]);
+        assert_eq!(s.covered() & Side::PosX.bit(), 0);
+    }
+
+    #[test]
+    fn shape_stair_beside_a_perpendicular_stair_in_front_gets_an_outer_corner() {
+        // north stairs with a west stair in front (west is anticlockwise of north): the step keeps
+        // only its back-west quarter
+        let plain = Shape::stairs(Facing::North, false);
+        let s = connect(Connect::Stairs { facing: Facing::North, top: false }, [Some(Neighbour::Block(Connect::Stairs { facing: Facing::West, top: false })), None, None, None]);
+        assert_ne!(s.boxes(), plain.boxes());
+        assert_eq!(s.boxes().len(), 2, "the slab and the quarter step");
+        assert!(s.boxes().contains(&Box16::new([0, 8, 8], [8, 16, 16])));
+        assert!(!s.boxes().contains(&Box16::new([0, 8, 8], [16, 16, 16])), "the step is no longer the whole back half");
+    }
+
+    #[test]
+    fn shape_stair_beside_a_perpendicular_stair_behind_gets_an_inner_corner() {
+        // north stairs with an east stair behind (east is clockwise of north): the front-east quarter
+        // is added to the step
+        let s = connect(Connect::Stairs { facing: Facing::North, top: false }, [None, None, Some(Neighbour::Block(Connect::Stairs { facing: Facing::East, top: false })), None]);
+        assert_eq!(s.boxes().len(), 3, "the slab, the back half and the front-east quarter");
+        assert!(s.boxes().contains(&Box16::new([8, 8, 0], [16, 16, 8])));
+        assert!(s.boxes().contains(&Box16::new([0, 8, 8], [16, 16, 16])), "the back half stays");
+        assert!(!s.is_full());
+    }
+
+    #[test]
+    fn shape_stair_with_a_stair_of_the_other_half_or_facing_the_same_way_stays_straight() {
+        let stairs = Shape::stairs(Facing::North, false);
+        let top = Some(Neighbour::Block(Connect::Stairs { facing: Facing::West, top: true }));
+        let same_axis = Some(Neighbour::Block(Connect::Stairs { facing: Facing::South, top: false }));
+        assert_eq!(connect(Connect::Stairs { facing: Facing::North, top: false }, [top, None, None, None]).boxes(), stairs.boxes());
+        assert_eq!(connect(Connect::Stairs { facing: Facing::North, top: false }, [None, None, same_axis, None]).boxes(), stairs.boxes());
+    }
+
+    #[test]
+    fn shape_connect_kinds_come_from_variant_names() {
+        assert_eq!(Connect::of_variant("fence", ""), Some(Connect::Fence));
+        assert_eq!(Connect::of_variant("stairs", "e_top"), Some(Connect::Stairs { facing: Facing::East, top: true }));
+        assert_eq!(Connect::of_variant("carpet", ""), None, "carpet does not connect");
+        assert_eq!(Connect::of_variant("slab", "top"), None);
     }
 }
