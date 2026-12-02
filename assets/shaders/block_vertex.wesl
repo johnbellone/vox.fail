@@ -4,8 +4,10 @@
 // (bits 3-4), the corner's shading (bits 8-15) and where the vertex is across the face, in
 // blocks (bits 16-21 along u, 22-27 along v: a merged face spans several). The normal and
 // tangent are the face's, rebuilt here; the shading and the mood (bits 28-31) become the vertex
-// colour, with the wet level folded into the char's green; `uv` carries the place across the
-// face and `uv_b` the slot as a float (block.wesl still reads it as an atlas corner until P2.7).
+// colour, with the wet level folded into the char's green. `uv` is the place on the texture: the
+// position projected on the face's u and v, in metres, so one texture covers 1 m (4 x 4 blocks)
+// and a merged face continues across its blocks. `uv_b.x` carries the slot as a float (the layer
+// in the material arrays, block.wesl rounds it back).
 
 import bevy_pbr::render::{
     mesh_functions,
@@ -44,6 +46,9 @@ fn face_tangent(f: u32) -> vec4<f32> {
     }
 }
 
+// one block, in metres (vox_core::BLOCK_M; the mesher scales every position by it)
+const BLOCK_M: f32 = 0.25;
+
 @vertex
 fn vertex(v: BlockVertex) -> VertexOutput {
     var out: VertexOutput;
@@ -54,7 +59,18 @@ fn vertex(v: BlockVertex) -> VertexOutput {
     out.position = position_world_to_clip(out.world_position.xyz);
     out.world_normal = mesh_functions::mesh_normal_local_to_world(face_normal(f), v.instance_index);
     out.world_tangent = mesh_functions::mesh_tangent_local_to_world(world_from_local, face_tangent(f), v.instance_index);
-    out.uv = vec2<f32>(f32((v.face >> 16u) & 63u), f32((v.face >> 22u) & 63u));
+    // Positions are world metres (the chunk's transform is the identity). Built from them directly,
+    // the UV would be a large f32 (25 km is a texel at 512 px), and its interpolation across a
+    // face would swim. So the UV is rebuilt from the face's own corner: the vertex less its place
+    // across the face (bits 16-27, in blocks; the mesher's corner for each vertex of a face, so
+    // all four give the same origin). The origin's whole metres are dropped (the texture repeats
+    // every metre, so the phase is kept), and the small place is added back.
+    let tu = face_tangent(f).xyz;
+    let tv = cross(face_normal(f), tu) * face_tangent(f).w;
+    let place = vec2<f32>(f32((v.face >> 16u) & 63u), f32((v.face >> 22u) & 63u)) * BLOCK_M;
+    let origin = v.position - place.x * tu - place.y * tv;
+    let origin_uv = vec2<f32>(dot(origin, tu), dot(origin, tv));
+    out.uv = origin_uv - floor(origin_uv) + place;
     out.uv_b = vec2<f32>(f32(v.slot), 0.0);
     // the mood: the char level 0-3 and the wet level 0-3 in green, as (char + 4 * wet) / 15 (the
     // fragment stage reads it back by rounding), the sky-exposed top in blue, snow in alpha

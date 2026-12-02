@@ -1091,9 +1091,8 @@ pub fn setup(
             let normal = images.add(image(a.normal, w, h, TextureFormat::Rgba8Unorm));
             let rough = images.add(image(a.rough, w, h, TextureFormat::Rgba8Unorm));
             let glow = images.add(image(a.glow, w, h, TextureFormat::Rgba8UnormSrgb));
-            let height = images.add(image(a.heights, w, h, TextureFormat::Rgba8Unorm));
-            // the material arrays from the fallback PNGs (P2); until the shader reads them, the
-            // atlas still draws. Without the index or a PNG: one dummy layer, and a note says why.
+            // the material arrays from the fallback PNGs (P2). Without the index or a PNG: one
+            // dummy layer, and a note says why.
             let index = match crate::files::read_string(&base.join("data/materials.json")) {
                 Some(text) => crate::materials::MaterialIndex::parse(&text).unwrap_or_else(|e| {
                     crate::note!("[blocks] {e}");
@@ -1120,13 +1119,18 @@ pub fn setup(
                 emissive: LinearRgba::rgb(glow_k, glow_k, glow_k),
                 ..default()
             });
+            // no textures in the standard material: the arrays (`BlockExt`) carry them, and a
+            // texture here would be sampled with the world UVs by Bevy's own path
             let world_solid = block_mats.add(BlockMaterial {
-                base: mats.get(&solid).cloned().unwrap_or_default(),
+                base: StandardMaterial {
+                    perceptual_roughness: 1.0,
+                    metallic: 1.0,
+                    emissive: LinearRgba::rgb(glow_k, glow_k, glow_k),
+                    ..default()
+                },
                 extension: BlockExt {
                     // crevices up to 7% of a block deep, 12 steps
                     params: Vec4::new(0.09, 14.0, TILE as f32, 0.0),
-                    atlas: Vec4::new(w as f32, h as f32, CELL as f32, PAD as f32),
-                    height,
                     // none until a world asks for it (`outdoors::relief_to_blocks`)
                     relief: Vec4::new(0.0, pal.size, f32::INFINITY, 0.0),
                     relief_at: UVec4::ZERO,
@@ -1197,15 +1201,9 @@ pub type BlockMaterial = bevy::pbr::ExtendedMaterial<StandardMaterial, BlockExt>
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 pub struct BlockExt {
-    /// depth (fraction of a block face), steps, tile size in pixels
+    /// depth (fraction of a block face), steps; z and w unused
     #[uniform(100)]
     pub params: Vec4,
-    /// atlas width and height, cell and border size, in pixels
-    #[uniform(101)]
-    pub atlas: Vec4,
-    #[texture(102)]
-    #[sampler(103)]
-    pub height: Handle<Image>,
     /// ground relief (`vox_core::relief`): x the deepest dip in blocks (0: none in this world),
     /// y the block size in metres; z the editor's layer slice in metres, faces above it cut away
     /// (`f32::INFINITY` when off, the default; set by `editor::slice::apply_slice`). The slice

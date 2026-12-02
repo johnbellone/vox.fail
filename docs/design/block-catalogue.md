@@ -358,8 +358,8 @@ are Python: `build_blocks.py`). Nothing is copied by hand.
 - `source` is one of `ambientcg`, `polyhaven`, `cgbookcase`, `sharetextures`. The last two also
   carry `licence_checked: { "url", "date" }`.
 - `normal_convention` is `gl` (green up, Poly Haven `nor_gl`) or `dx`. The build flips `dx` to `gl`.
-  Which one our shader expects is **to check** against `apply_normal_mapping` and the atlas's
-  current normals (the atlas comment says +y is +v, down the image).
+  Our packs are `gl`, and the shader expects GL: `block.wesl` negates green after decoding,
+  because the tangent frame's +y runs down the image (+v), as the atlas's normals did.
 - A material made by the build from our own noise (the ore overlays, the glass tints) has
   `"source": "own"` and no files.
 
