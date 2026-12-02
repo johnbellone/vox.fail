@@ -1197,6 +1197,14 @@ impl WorldState {
         if !within_reach(at, cell) {
             return Err(Why::TooFar);
         }
+        // A plate is never toggled by hand (the tick presses it). A button is pressed by a `Use`
+        // only while circuits run, since only the circuit tick lets it up again; and a pressed one
+        // is left to come up, so a second `Use` does not cancel another player's press.
+        let block = self.world.get(cell);
+        let button = self.presses.button(block);
+        if self.presses.plate(block).is_some() || button.is_some_and(|(pressed, _)| pressed || !self.cfg.circuits) {
+            return Ok(Vec::new());
+        }
         let Some(name) = self.block_name(cell).map(str::to_string) else {
             return Ok(Vec::new());
         };

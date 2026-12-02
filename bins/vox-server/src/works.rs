@@ -6,10 +6,12 @@
 //! opens or shuts the grid of panels it is joined to ([`door_grid`]). These are pure rules: the
 //! world (`world.rs`) checks reach and rights and makes the edits.
 //!
-//! Decisions (lead, P7.2): doors, gates, trapdoors, buttons and plates may be used by anyone who
-//! can reach them. Levers need the same build rights as an edit, since they change a circuit for
+//! Decisions (lead, P7.2): doors, gates, trapdoors and buttons may be used by anyone who can
+//! reach them. Levers need the same build rights as an edit, since they change a circuit for
 //! good. Reach is an edit's (`Why::TooFar`). `works.json`'s `free` lists the bases that need no
-//! rights (buttons and plates, P7.7); panels are free by their family. Only the panel used is checked
+//! rights (buttons, P7.7); panels are free by their family. Plates are in neither list and are never
+//! used by hand: the tick presses them, and a hand toggle would flicker and give no pulse. A
+//! pressed button is not toggled by `Use` either (`world.rs`). Only the panel used is checked
 //! for reach and rights: the rest of its grid changes with it, wherever it stands (doors are free to use).
 //! A grid is walked only as far as [`GRID_VISIT_MOST`] panels, so one use stays cheap on a huge wall.
 //!
@@ -174,8 +176,8 @@ const PLATE_SLACK: f32 = 0.25;
 pub struct Presses {
     /// plate id -> (is it pressed, the id of its other state)
     plates: HashMap<u16, (bool, u16)>,
-    /// pressed button id -> the id of its released state
-    buttons: HashMap<u16, u16>,
+    /// button id -> (is it pressed, the id of its other state)
+    buttons: HashMap<u16, (bool, u16)>,
 }
 
 impl Presses {
@@ -196,7 +198,8 @@ impl Presses {
                 let is_side = side.len() == 1 && "udnesw".contains(side);
                 let up = head.strip_suffix("_button").filter(|_| is_side).and_then(|base| id_of(&format!("{base}_button_{side}_released")));
                 if let Some(up) = up {
-                    out.buttons.insert(me, up);
+                    out.buttons.insert(me, (true, up));
+                    out.buttons.insert(up, (false, me));
                 }
             }
         }
@@ -208,9 +211,14 @@ impl Presses {
         self.plates.get(&block).copied()
     }
 
+    /// For a button block: whether it is pressed, and the id of its other state.
+    pub fn button(&self, block: u16) -> Option<(bool, u16)> {
+        self.buttons.get(&block).copied()
+    }
+
     /// For a pressed button block: the id of its released state.
     pub fn button_up(&self, block: u16) -> Option<u16> {
-        self.buttons.get(&block).copied()
+        self.button(block).filter(|(pressed, _)| *pressed).map(|(_, up)| up)
     }
 }
 
@@ -684,9 +692,10 @@ mod use_tests {
 #[cfg(test)]
 mod real_tests {
     use super::*;
-    use crate::{Config, WorldState};
+    use crate::{Config, Plot, WorldState};
     use axum::extract::ws::Message;
     use tokio::sync::mpsc;
+    use vox_core::Why;
     use vox_core::circuit::{Facing, PartKind};
     use vox_core::state::Kind;
     use vox_core::wire::{self, PROTOCOL, ToClient, ToServer};
@@ -762,6 +771,18 @@ mod real_tests {
         (cells, players)
     }
 
+    /// The refusal the messages carry, if any (the messages are taken).
+    fn refusal(rx: &mut mpsc::Receiver<Message>) -> Option<Why> {
+        let mut why = None;
+        while let Ok(m) = rx.try_recv() {
+            let Message::Binary(b) = m else { continue };
+            if let ToClient::Refused { why: w, .. } = wire::decode(&b).unwrap() {
+                why = Some(w);
+            }
+        }
+        why
+    }
+
     /// Two wires along +x from `from`, then a switch lamp; returns the lamp's cell.
     fn wires_and_lamp(s: &mut WorldState, from: [i32; 3]) -> [i32; 3] {
         put(s, from, "wire_wire");
@@ -799,7 +820,7 @@ mod real_tests {
             assert!(!s.cfg.works.usable_without_rights(&off), "a lever needs build rights");
         }
         assert!(s.cfg.works.usable_without_rights("button_stone_button_n_released"));
-        assert!(s.cfg.works.usable_without_rights("plate_wood_plate_released"));
+        assert!(!s.cfg.works.usable_without_rights("plate_wood_plate_released"), "plates are in no list");
         put(&mut s, [0, 0, 0], "lever_lever_u_off");
         let (conn, mut rx) = join(&mut s);
         use_cell(&mut s, conn, [0, 0, 0]);
@@ -952,5 +973,62 @@ mod real_tests {
         put(&mut s, [0, 0, 0], "lever_lever_u_on");
         s.sim_run(4);
         assert_eq!(charged(&s, [3, 0, 0]), 0, "input on, so the output is off");
+    }
+
+    #[test]
+    fn circuit_real_lever_is_refused_and_button_accepted_in_a_claimed_plot() {
+        let mut s = open("claimed");
+        put(&mut s, [0, 0, 0], "lever_lever_u_off");
+        put(&mut s, [1, 0, 0], "button_stone_button_n_released");
+        s.plots = vec![Plot { x0: -10, z0: -10, x1: 10, z1: 10, builders: vec![99] }];
+        let (conn, mut rx) = join(&mut s);
+        use_cell(&mut s, conn, [0, 0, 0]);
+        assert_eq!(refusal(&mut rx), Some(Why::Claimed), "account 7 may not build here");
+        assert_eq!(name_at(&s, [0, 0, 0]), "lever_lever_u_off");
+        use_cell(&mut s, conn, [1, 0, 0]);
+        let (cells, _) = edited(&mut rx);
+        assert_eq!(cells, [[1, 0, 0]], "a button is free to press in a plot");
+        assert_eq!(name_at(&s, [1, 0, 0]), "button_stone_button_n_pressed");
+    }
+
+    #[test]
+    fn circuit_plates_are_not_usable_by_hand() {
+        let mut s = open("plates-by-hand");
+        put(&mut s, [0, 0, 0], "plate_stone_plate_released");
+        put(&mut s, [2, 0, 0], "plate_metal_plate_pressed");
+        let (conn, mut rx) = join(&mut s);
+        use_cell(&mut s, conn, [0, 0, 0]);
+        use_cell(&mut s, conn, [2, 0, 0]);
+        assert_eq!(refusal(&mut rx), None, "a plate does nothing, and says nothing");
+        assert!(edited(&mut rx).0.is_empty(), "no edit");
+        assert_eq!(name_at(&s, [0, 0, 0]), "plate_stone_plate_released");
+        assert_eq!(name_at(&s, [2, 0, 0]), "plate_metal_plate_pressed");
+    }
+
+    #[test]
+    fn circuit_a_pressed_button_is_not_toggled_by_a_second_use() {
+        let mut s = open("button-twice");
+        put(&mut s, [0, 0, 0], "button_wood_button_u_released");
+        let (conn, mut rx) = join(&mut s);
+        use_cell(&mut s, conn, [0, 0, 0]);
+        assert_eq!(edited(&mut rx).0, [[0, 0, 0]]);
+        use_cell(&mut s, conn, [0, 0, 0]);
+        assert!(edited(&mut rx).0.is_empty(), "a second use changes nothing");
+        assert_eq!(name_at(&s, [0, 0, 0]), "button_wood_button_u_pressed", "the press stands");
+        s.sim_run(2);
+        assert_eq!(name_at(&s, [0, 0, 0]), "button_wood_button_u_released", "and comes up on its timer");
+    }
+
+    #[test]
+    fn circuit_a_button_does_nothing_with_circuits_off() {
+        // with no circuit tick nothing would bring a pressed button up, so it is not pressed at all
+        let mut s = open("button-off");
+        s.cfg.circuits = false;
+        put(&mut s, [0, 0, 0], "button_wood_button_u_released");
+        let (conn, mut rx) = join(&mut s);
+        use_cell(&mut s, conn, [0, 0, 0]);
+        assert!(edited(&mut rx).0.is_empty(), "no edit");
+        assert_eq!(name_at(&s, [0, 0, 0]), "button_wood_button_u_released");
+        assert!(s.button_timers.is_empty());
     }
 }

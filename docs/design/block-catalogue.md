@@ -609,10 +609,10 @@ lower or upper half.
 
 **What a player does.** A new message `ToServer::Use { id, cell }` (protocol 15). The server
 checks reach (as an edit does, `Why::TooFar`), that the cell holds a usable block, and rights
-(decided 2026-12-02: doors, gates, trapdoors, buttons and plates may be used by anyone who can
+(decided 2026-12-02: doors, gates, trapdoors and buttons may be used by anyone who can
 reach them; levers need the same build rights as an edit, since they change a circuit lastingly;
 `bins/vox-server/src/works.rs`). It then acts: flips a door or gate open or shut, flips a lever,
-presses a button. The result comes back as ordinary `Edits` (the id changed) and `State` (power).
+presses a button that is up (not one already down, and not with `--circuits off`); a plate is never used by hand. The result comes back as ordinary `Edits` (the id changed) and `State` (power).
 `Use` is a new variant at the end of `ToServer` (older messages keep their numbers).
 
 **Toggles are block id swaps.** Door open, lever on, button pressed are different ids (section 7).
@@ -669,8 +669,11 @@ sensors) and are pure rules in `vox-core::circuit`:
   button release, plate checks). Without this a switch would answer up to 500 ms late. Whether the
   server loop in `bins/vox-server/src/world.rs` can run a solve between ticks is **to check**; if
   not, `Use` queues the solve for the next loop pass.
-- **Pressure plates** are on while a player or prop stands on them: the server knows poses
-  (`ToServer::Pose`), so a plate reads them on the tick (to check how `world.rs` keeps the poses).
+- **Pressure plates** are on while a player stands on them (`works::stands_on`). The server keeps
+  each player's last pose (`ToServer::Pose`), and the tick reads those poses once per 500 ms tick
+  (`sim::TICK_MS`), not as they move. A plate is one block across (a quarter metre, `vox_core::BLOCK_M`),
+  so a player who moves more than a block between two ticks can cross it unpressed. Only players
+  press plates for now; props do not.
 - **Persistence.** `Charged` is derived: on open the server clears it and solves from the sources
   (a lever's `on` id, a generator, a held plate, an inverter whose input is off), so there is no
   stale power. It is also stored with the other states for chunk joins.

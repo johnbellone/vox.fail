@@ -44,12 +44,6 @@
     "button_stone_button_s_released",
     "button_stone_button_s_pressed",
     "button_stone_button_w_released",
-    "button_stone_button_w_pressed",
-    "plate_wood_plate_released",
-    "plate_wood_plate_pressed",
-    "plate_stone_plate_released",
-    "plate_stone_plate_pressed",
-    "plate_metal_plate_released",
-    "plate_metal_plate_pressed"
+    "button_stone_button_w_pressed"
   ]
 }
