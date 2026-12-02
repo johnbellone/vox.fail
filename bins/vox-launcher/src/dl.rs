@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::blocking::{Client, Response};
@@ -448,9 +449,15 @@ pub fn install_version(
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over, so a reader sees the
-/// old file or the new one.
+/// old file or the new one. The temporary name is unique to this process and call, so two writers
+/// of the same file (the index check and a start can both run) never share one temporary file.
 fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
@@ -517,6 +524,17 @@ fn tidy(dirs: &Dirs, store: &Store, new_id: &str) -> Result<(), String> {
             if let Some(id) = name.strip_suffix(".json")
                 && valid_version_id(id)
                 && !keep.iter().any(|k| k == id)
+            {
+                let _ = fs::remove_file(entry.path());
+            } else if name.ends_with(".tmp")
+                // a temporary file left by a write that died; installs run one at a time and
+                // only an hour-old one is taken, so a write in progress is never touched
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() > 3600)
             {
                 let _ = fs::remove_file(entry.path());
             }
@@ -967,5 +985,36 @@ mod tests {
         for bad in ["", "Stable", "a b", "a/b", "a_b", &"a".repeat(33)] {
             assert!(valid_channel(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn two_writers_of_one_file_both_succeed_and_it_keeps_one_value() {
+        let dir = TempDir::new();
+        let path = dir.0.join("last");
+        let (a, b): (&[u8], &[u8]) = (b"first-version", b"second-version");
+        let writers: Vec<_> = [a, b]
+            .into_iter()
+            .map(|bytes| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        write_replacing(&path, bytes).expect("write_replacing");
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let kept = fs::read(&path).unwrap();
+        assert!(kept == a || kept == b, "{kept:?}");
+        // Nothing is left behind: every temporary file was renamed over the target.
+        let stray: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n != "last")
+            .collect();
+        assert!(stray.is_empty(), "{stray:?}");
     }
 }

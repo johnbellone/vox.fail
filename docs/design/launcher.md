@@ -259,8 +259,11 @@ could (it reads only its command line; `deploy/steam/README.md`, "The vox:// lin
 
 - The launcher captures the client's stdout and stderr, reads the tail of `vox.log` in the
   player's folder (`bins/vox-client/src/applog.rs`), and shows the exit code.
-- After a crash it offers to copy the log, and a Report button that leads to the site's Report
-  form.
+- After a crash it shows "The game stopped (code N)" and the end of `vox.log` (**Show vox.log**).
+  A copy-the-log button and a Report button leading to the site's Report form are not built yet.
+- A start needs the signed index: what runs is what the index pins, so an installed version can't
+  be started while `/dl/` can't be reached (offline, or the servers asleep and failing). A start
+  from the last started version's kept manifest when the network is down is a follow-up.
 
 ## Profiles and settings
 

@@ -649,8 +649,22 @@ pub fn sign_in(
     // Read before saving, because saving replaces the earlier credential in the keychain.
     let earlier = keychain.get().ok().flatten();
     if let Err(e) = save(keychain, root, &credential, &name) {
-        // Kept nowhere, so it would only sit on the account page. The earlier credential is left
-        // alone: if the keychain still holds it, it is still the player's.
+        // save sets the keychain before it writes the name, so a failure after that leaves the new
+        // credential in the keychain. Put the earlier one back (or remove the new one) first, and
+        // tell the server to forget the new credential only once the keychain no longer holds it:
+        // signing it out while the keychain still held it would leave a dead credential there.
+        let holds_new = keychain.get().ok().flatten().as_deref() == Some(credential.as_str());
+        if holds_new {
+            let restored = match &earlier {
+                Some(old) => keychain.set(old),
+                None => keychain.delete(),
+            };
+            if restored.is_err() {
+                return Err(format!(
+                    "{e}; the keychain still holds the new sign-in, so it is kept"
+                ));
+            }
+        }
         let _ = api.sign_out(&credential);
         return Err(e);
     }
@@ -1453,6 +1467,83 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "the system keychain: locked");
         assert_eq!(keychain.get().unwrap().as_deref(), Some(CRED));
+        let signed_out: Vec<String> = server
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/api/launcher/signout")
+            .filter_map(|r| r.authorization.clone())
+            .collect();
+        assert_eq!(signed_out, vec![format!("Bearer {cred2}")]);
+    }
+
+    /// A folder where `account.json` should be makes the name's write fail, after the keychain has
+    /// taken the new credential.
+    fn block_name_file(dir: &Path) {
+        fs::create_dir_all(dir.join(ACCOUNT_FILE)).unwrap();
+    }
+
+    #[test]
+    fn a_failed_name_write_puts_the_earlier_credential_back_and_signs_out_the_new_one() {
+        let cred2 = "vl1_0000000000000000000000000000000000000000000000000000000000000002";
+        let server = Server::start(&[
+            (
+                "/api/launcher/session",
+                200,
+                &format!("{{\"credential\":\"{cred2}\",\"name\":\"Sam\"}}"),
+            ),
+            ("/api/launcher/signout", 200, "{\"ok\":true}"),
+        ]);
+        let api = Api::new(&server.base).unwrap();
+        let (account, keychain, dir) = (Account::default(), Memory::default(), TempDir::new());
+        keychain.set(CRED).unwrap();
+        block_name_file(&dir.0);
+        let err = sign_in(
+            &account,
+            &keychain,
+            &api,
+            &dir.0,
+            &browser("onetime"),
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(err.contains("could not save the account name"), "{err}");
+        assert_eq!(keychain.get().unwrap().as_deref(), Some(CRED));
+        assert!(!account.is_pending());
+        let signed_out: Vec<String> = server
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/api/launcher/signout")
+            .filter_map(|r| r.authorization.clone())
+            .collect();
+        assert_eq!(signed_out, vec![format!("Bearer {cred2}")]);
+    }
+
+    #[test]
+    fn a_failed_name_write_with_no_earlier_credential_leaves_none_in_the_keychain() {
+        let cred2 = "vl1_0000000000000000000000000000000000000000000000000000000000000002";
+        let server = Server::start(&[
+            (
+                "/api/launcher/session",
+                200,
+                &format!("{{\"credential\":\"{cred2}\",\"name\":\"Sam\"}}"),
+            ),
+            ("/api/launcher/signout", 200, "{\"ok\":true}"),
+        ]);
+        let api = Api::new(&server.base).unwrap();
+        let (account, keychain, dir) = (Account::default(), Memory::default(), TempDir::new());
+        block_name_file(&dir.0);
+        assert!(
+            sign_in(
+                &account,
+                &keychain,
+                &api,
+                &dir.0,
+                &browser("onetime"),
+                Duration::from_secs(10),
+            )
+            .is_err()
+        );
+        assert_eq!(keychain.get().unwrap(), None);
         let signed_out: Vec<String> = server
             .requests()
             .iter()
