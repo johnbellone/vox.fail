@@ -532,10 +532,14 @@ FACE_FIELDS = NAMING_FIELDS[1:]
 
 
 def _naming_blocks(name, blocks):
-    """The blocks in blocks.json order that name this material in any NAMING_FIELDS. Several blocks may
-    name one material (grass's sides can use dirt's material); a block is listed once however many of
-    its fields name it."""
-    return [b for b in blocks if isinstance(b, dict) and any(b.get(k) == name for k in NAMING_FIELDS)]
+    """The blocks that name this material in any NAMING_FIELDS: first those whose own `material` it is
+    (in blocks.json order), then those that name it only on a face. So dirt's row takes the dirt
+    block's values, not grass's, whose sides use dirt's material. A block is listed once however
+    many of its fields name it."""
+    own = [b for b in blocks if isinstance(b, dict) and b.get("material") == name]
+    faces = [b for b in blocks if isinstance(b, dict) and b.get("material") != name
+             and any(b.get(k) == name for k in NAMING_FIELDS)]
+    return own + faces
 
 
 def _row_values(block, name):
@@ -735,6 +739,13 @@ def _read_map(path, size, mode):
         return np.asarray(im.convert(mode), dtype=np.float64 if mode == "RGB" else np.uint8)
 
 
+def _rgba_copy(src, dst):
+    """src as an RGBA PNG at dst (an image already RGBA is copied as it is decoded), deterministic."""
+    with Image.open(src) as im:
+        im.convert("RGBA").save(dst, optimize=True)
+    return Path(dst)
+
+
 def data_image(name, size, maps_dir, out_path):
     """Write one material's data map at one size to out_path, an RGBA PNG: R height, G roughness, B the
     glow mask, A 255. The glow mask is the luminance of the material's glow.png (LUMA, the same weights
@@ -800,6 +811,10 @@ def pack(index_path=INDEX_OUT, maps_dir=MAPS, out_dir=PACKS_OUT, sizes=PACK_SIZE
                         for path in inputs:
                             if not path.is_file():
                                 raise ValueError(f"no {path.name} at {size} px for a {fmt} pack: {path}")
+                        if kind == "colour":
+                            # ctt needs one pixel format for every layer: glass's colour keeps its alpha,
+                            # so every colour map goes in as RGBA (opaque ones at alpha 255)
+                            inputs = [_rgba_copy(path, Path(tmp) / f"{size}-{i}-colour.png") for i, path in enumerate(inputs)]
                         label = f"{size} px {fmt} {kind}"
                         tmp_path = Path(tmp) / f"{size}-{fmt}-{kind}.ktx2"
                         encode_array(tools, ENCODINGS[fmt][kind], inputs, tmp_path, label)

@@ -1194,12 +1194,22 @@ def test_index_takes_values_from_the_first_block_and_warns_on_disagreement():
     row, err = _index_with_blocks([
         {"name": "a", "side": "fix_stone", "bump": 0.5, "relief": 0.2},
         {"name": "b", "material": "fix_stone", "bump": 2.0, "relief": 0.2, "tint": [0.1, 0.2, 0.3]},
+        {"name": "c", "side": "fix_stone", "bump": 0.7, "relief": 0.2},
     ])
-    # The first block in order decides: its bump, and no tint, so the row's tint is white.
-    assert row["bump"] == 0.5 and row["relief"] == 0.2, row
-    assert row["tint"] == [1.0, 1.0, 1.0], row
-    assert "warning" in err and "'a'" in err and "'b'" in err and "bump" in err, err
+    # The block whose own material it is decides (b), ahead of a and c, which only name it on a face.
+    assert row["bump"] == 2.0 and row["relief"] == 0.2, row
+    assert row["tint"] == [0.1, 0.2, 0.3], row
+    assert "warning" in err and "'b'" in err and "bump" in err, err
     assert "relief" not in err, err
+
+
+def test_index_among_face_only_blocks_the_first_decides():
+    row, err = _index_with_blocks([
+        {"name": "a", "side": "fix_stone", "bump": 0.5},
+        {"name": "c", "top": "fix_stone", "bump": 0.7},
+    ])
+    assert row["bump"] == 0.5 and row["tint"] == [1.0, 1.0, 1.0], row
+    assert "warning" in err and "'a'" in err and "'c'" in err, err
 
 
 def test_index_a_face_that_names_a_material_counts_as_naming_it():

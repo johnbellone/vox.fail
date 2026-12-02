@@ -1205,8 +1205,8 @@ mod tests {
         let list = PackList::parse(PACKS).expect("fixture list parses");
         let [c, n, d] = list.pack_names(128, PackFormat::Raw).expect("raw 128 set");
         assert_eq!((c.map, n.map, d.map), (PackMap::Colour, PackMap::Normal, PackMap::Data));
-        assert_eq!(c.blake3, "433f8f4fb03065b8eb5bf99e3a1cba4f30198c4c1b93afff15575ad033473f76");
-        assert_eq!(c.bytes, 98841);
+        assert_eq!(c.blake3, "22987a949869783969dcafb36bd3c7a55900b23fea368c92cde74dfc79ccf6a7");
+        assert_eq!(c.bytes, 98820);
         assert!(list.pack_names(256, PackFormat::Raw).is_none(), "no 256 set");
         assert!(list.pack_names(128, PackFormat::Bc).is_none(), "no bc set");
     }
@@ -1283,14 +1283,14 @@ mod tests {
     #[test]
     fn a_malformed_list_is_refused() {
         // a name that is not 64 lowercase hex digits
-        let upper = PACKS.replace("433f8f4fb03065b8", "433F8F4FB03065B8");
+        let upper = PACKS.replace("22987a9498697839", "22987A9498697839");
         assert!(PackList::parse(&upper).unwrap_err().contains("hex"));
-        let short = PACKS.replace("433f8f4fb03065b8eb5bf99e3a1cba4f30198c4c1b93afff15575ad033473f76", "433f8f4f");
+        let short = PACKS.replace("22987a949869783969dcafb36bd3c7a55900b23fea368c92cde74dfc79ccf6a7", "22987a94");
         assert!(PackList::parse(&short).unwrap_err().contains("hex"));
         // a file larger than the limit, and an empty one
-        let huge = PACKS.replace("\"bytes\": 98841", "\"bytes\": 67108865");
+        let huge = PACKS.replace("\"bytes\": 98820", "\"bytes\": 67108865");
         assert!(PackList::parse(&huge).unwrap_err().contains("bytes"));
-        let empty = PACKS.replace("\"bytes\": 98841", "\"bytes\": 0");
+        let empty = PACKS.replace("\"bytes\": 98820", "\"bytes\": 0");
         assert!(PackList::parse(&empty).is_err());
         // a size and a map and a format outside the known sets
         let size = PACKS.replacen("\"size\": 128", "\"size\": 100", 1);
