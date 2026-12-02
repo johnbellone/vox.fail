@@ -1837,7 +1837,7 @@ def test_fixture_data_channels_of_glow_and_stone():
             assert (data[name][..., 0] == height).all(), name
 
 
-def test_fixture_index_has_three_rows_and_packs_list_three():
+def test_fixture_index_has_four_rows_and_packs_list_three_layers():
     if _pack_tools() is None:
         return
     with tempfile.TemporaryDirectory() as d:
@@ -1845,8 +1845,11 @@ def test_fixture_index_has_three_rows_and_packs_list_three():
         build_materials.fixture(out)
         table = json.loads((out / "materials.json").read_text(encoding="utf-8"))
         rows = table["materials"]
-        assert [r["name"] for r in rows] == list(FIXTURE_NAMES), rows
-        assert [r["layer"] for r in rows] == [0, 1, 2], rows
+        # The variant fix_stone_red is the last row; it shares fix_stone's layer 0.
+        assert [r["name"] for r in rows] == list(FIXTURE_NAMES) + ["fix_stone_red"], rows
+        assert [r["layer"] for r in rows] == [0, 1, 2, 0], rows
+        assert [r["slot"] for r in rows] == [0, 1, 2, 3], rows
+        assert rows[3]["of"] == "fix_stone" and rows[3]["tint"] == [1.0, 0.4, 0.4], rows[3]
         assert {r["name"]: r["glow"] for r in rows}["fix_glow"] == 2.0
         assert all("glow_layer" not in r for r in rows), rows
         # Each row's non-default values come from its own block (build_materials.FIXTURE_BLOCKS).
@@ -1893,6 +1896,133 @@ def test_committed_fixture_matches_a_fresh_build():
         for h in hashes:
             got = build_materials.blake3_hex(tools, committed / "packs" / (h + ".ktx2"))
             assert got == h, f"{h}.ktx2 hashes to {got}"
+
+
+# ---------------------------------------------------------------- variants (P5.6)
+
+
+def _variant_entry(name, of, **changes):
+    """A valid manifest entry for a variant of `of`: no files, its base's name as asset_id."""
+    e = entry(name=name, source="variant", of=of, asset_id=of, files=[])
+    e.update(changes)
+    return e
+
+
+def _variant_setup(d):
+    """Manifest [fix_a, fix_a_red (variant of fix_a), fix_b], their maps, and the blocks: fix_b's
+    block gives it glow, and fix_a_red's block gives it a bump but no tint. Returns the table."""
+    maps_dir = Path(d) / "maps"
+    _write_material_maps(maps_dir, "fix_a")
+    _write_material_maps(maps_dir, "fix_b", glow=True)
+    man = manifest(
+        _own_entry("fix_a"),
+        _variant_entry("fix_a_red", "fix_a", tint=[1.0, 0.4, 0.4]),
+        _own_entry("fix_b"),
+    )
+    blocks = {"blocks": [
+        {"name": "r", "material": "fix_a_red", "bump": 0.5, "relief": 0.3},
+        {"name": "b", "material": "fix_b", "glow": 1.0},
+    ]}
+    return build_materials.index(man, blocks, maps_dir, Path(d) / "materials.json")
+
+
+def test_variant_gets_its_own_row_with_the_base_layer_and_its_tint():
+    with tempfile.TemporaryDirectory() as d:
+        table = _variant_setup(d)
+        rows = table["materials"]
+        assert [r["name"] for r in rows] == ["fix_a", "fix_a_red", "fix_b"], rows
+        assert [r["slot"] for r in rows] == [0, 1, 2], rows
+        # The variant shares fix_a's layer; fix_b, the next non-variant, takes layer 1.
+        assert [r["layer"] for r in rows] == [0, 0, 1], rows
+        assert rows[1]["of"] == "fix_a" and "of" not in rows[0] and "of" not in rows[2], rows
+        assert rows[1]["tint"] == [1.0, 0.4, 0.4], rows[1]
+        assert rows[0]["tint"] == [1.0, 1.0, 1.0], rows[0]
+        # Its other values come from the block that names it; its colour (average) is its base's
+        # times its tint, as the shader draws it (so the far field shows it tinted too).
+        assert (rows[1]["bump"], rows[1]["relief"]) == (0.5, 0.3), rows[1]
+        expect = [round(a * t, 6) for a, t in zip(rows[0]["average"], [1.0, 0.4, 0.4])]
+        assert all(abs(x - y) < 1e-5 for x, y in zip(rows[1]["average"], expect)), rows
+        assert rows[2]["glow"] == 1.0, rows[2]
+
+
+def test_variant_without_a_tint_takes_the_blocks_tint_or_white():
+    with tempfile.TemporaryDirectory() as d:
+        maps_dir = Path(d) / "maps"
+        _write_material_maps(maps_dir, "fix_a")
+        man = manifest(_own_entry("fix_a"), _variant_entry("fix_a_blue", "fix_a"), _variant_entry("fix_a_pale", "fix_a"))
+        blocks = {"blocks": [{"name": "b", "material": "fix_a_blue", "tint": [0.2, 0.3, 0.9]}]}
+        rows = build_materials.index(man, blocks, maps_dir, Path(d) / "m.json")["materials"]
+        assert rows[1]["tint"] == [0.2, 0.3, 0.9], rows[1]
+        assert rows[2]["tint"] == [1.0, 1.0, 1.0], rows[2]
+        assert [r["layer"] for r in rows] == [0, 0, 0], rows
+
+
+def test_variant_of_an_unknown_or_later_material_is_refused():
+    base = [_own_entry("fix_a"), _own_entry("fix_b")]
+    refused = [
+        manifest(_variant_entry("v", "nope")),
+        manifest(_variant_entry("v", "fix_b"), _own_entry("fix_b")),
+        manifest(_variant_entry("v", "v")),
+        manifest(*base, _variant_entry("v", "fix_a"), _variant_entry("w", "v")),
+        manifest(*base, _variant_entry("v", "fix_a", asset_id="fix_b")),
+    ]
+    for man in refused:
+        assert materials.validate(man), man
+    assert materials.validate(manifest(*base, _variant_entry("v", "fix_a"))) == []
+
+
+def test_variant_fields_are_checked():
+    base = [_own_entry("fix_a")]
+    bad = {
+        "tint": [1.0, 0.4],
+        "files": [GOOD_FILE],
+        "glow_mask": "full",
+    }
+    for field, value in bad.items():
+        errors = materials.validate(manifest(*base, _variant_entry("v", "fix_a", **{field: value})))
+        assert errors, field
+    for tint in ([1.0, 2.5, 1.0], [-0.1, 1.0, 1.0], [float("nan"), 1.0, 1.0], [True, 1.0, 1.0], "red"):
+        assert materials.validate(manifest(*base, _variant_entry("v", "fix_a", tint=tint))), tint
+    assert materials.validate(manifest(*base, _variant_entry("v", "fix_a", tint=[0.0, 1.0, 2.0]))) == []
+    # 'of' and 'tint' belong to variants only.
+    assert materials.validate(manifest(*base, _own_entry("fix_b") | {"of": "fix_a"})), "of on a non-variant"
+    assert materials.validate(manifest(*base, _own_entry("fix_b") | {"tint": [1, 1, 1]})), "tint on a non-variant"
+
+
+def test_packs_and_fallback_hold_base_layers_only():
+    with tempfile.TemporaryDirectory() as d:
+        _variant_setup(d)
+        bases = build_materials._pack_rows(Path(d) / "materials.json")
+        assert [r["name"] for r in bases] == ["fix_a", "fix_b"], bases
+        assert [r["layer"] for r in bases] == [0, 1], bases
+    tools = _pack_tools()
+    if tools is None:
+        return
+    with tempfile.TemporaryDirectory() as d:
+        _variant_setup(d)
+        maps_dir = Path(d) / "maps"
+        man = build_materials.pack(Path(d) / "materials.json", maps_dir, Path(d) / "packs", sizes=(128,), formats=("raw",))
+        assert man["materials"] == 2, man
+        assert all(p["layers"] == 2 for p in man["packs"]), man["packs"]
+
+
+def test_fallback_builds_for_bases_and_check_accepts_the_variant():
+    with tempfile.TemporaryDirectory() as d:
+        maps_dir = Path(d) / "maps"
+        _write_material_maps(maps_dir, "fix_a")
+        _write_material_maps(maps_dir, "fix_b", glow=True)
+        man = manifest(_own_entry("fix_a"), _variant_entry("fix_a_red", "fix_a", tint=[1.0, 0.4, 0.4]), _own_entry("fix_b"))
+        blocks_path = _write_blocks(d, [{"name": "b", "material": "fix_b", "glow": 1.0}])
+        index_path = Path(d) / "materials.json"
+        build_materials.index(man, blocks_path, maps_dir, index_path)
+        fallback_dir = Path(d) / "fallback"
+        for name in ("fix_a", "fix_b"):
+            build_materials.fallback(name, maps_dir, fallback_dir)
+        # The variant has no PNGs, and the check does not ask for any.
+        notes = []
+        problems = build_materials.check(_write_manifest(d, *man["materials"]), Path(d) / "originals",
+                                         index_path, fallback_dir, blocks_path, notes)
+        assert problems == [], problems
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

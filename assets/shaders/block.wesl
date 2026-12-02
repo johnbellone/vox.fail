@@ -1,6 +1,7 @@
 // The world's block faces: parallax occlusion mapping on the material arrays (P2).
 //
-// Each face's textures come from the arrays by its material slot (its layer), at world UVs:
+// Each face's textures come from the arrays by its material slot's array layer (the table's row
+// for the slot says which: a variant shares its base's layer), at world UVs:
 // one texture per metre, so a texture covers 4 x 4 blocks and a face that spans several blocks
 // (the mesher merges neighbours with the same slot and light) continues across them. The UVs are
 // not wrapped, and the arrays sample with repeat addressing, so there are no tile borders and no
@@ -37,7 +38,7 @@ import bevy_pbr::render::pbr_bindings;
 
 // x: depth as a fraction of a block face, y: steps (z and w are unused)
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> params: vec4<f32>;
-// the material arrays (`materials::build_fallback_arrays`): one layer per material slot. The
+// the material arrays (`materials::build_fallback_arrays`): one layer per base material. The
 // colour is sRGB (alpha for glass); the normal's RG (z is rebuilt here); the data's R height, G
 // roughness, B glow mask. One sampler serves all three (repeat addressing). The table
 // (`materials::table_texels`) is read in `fragment` with `textureLoad`.
@@ -131,13 +132,13 @@ fn relief_depth(p: vec2<f32>) -> f32 {
     return t * t;
 }
 
-fn depth_at(uv: vec2<f32>, slot: i32, ddx: vec2<f32>, ddy: vec2<f32>) -> f32 {
-    return 1.0 - textureSampleGrad(data_array, array_smp, uv, slot, ddx, ddy).r;
+fn depth_at(uv: vec2<f32>, layer: i32, ddx: vec2<f32>, ddy: vec2<f32>) -> f32 {
+    return 1.0 - textureSampleGrad(data_array, array_smp, uv, layer, ddx, ddy).r;
 }
 
 // The place on the texture the eye sees through this point (uv, unwrapped). Repeat addressing
 // makes any uv valid, so the march has no rectangle to stay in.
-fn parallax(in: VertexOutput, uv: vec2<f32>, slot: i32, ddx: vec2<f32>, ddy: vec2<f32>, bump: f32) -> vec2<f32> {
+fn parallax(in: VertexOutput, uv: vec2<f32>, layer: i32, ddx: vec2<f32>, ddy: vec2<f32>, bump: f32) -> vec2<f32> {
     @if(VERTEX_TANGENTS) {
     let n = normalize(in.world_normal);
     let t = normalize(in.world_tangent.xyz);
@@ -156,7 +157,7 @@ fn parallax(in: VertexOutput, uv: vec2<f32>, slot: i32, ddx: vec2<f32>, ddy: vec
     let step = 1.0 / steps;
     var depth = 0.0;
     var at = uv;
-    var d = depth_at(at, slot, ddx, ddy);
+    var d = depth_at(at, layer, ddx, ddy);
     var prev_at = uv;
     var prev_gap = d;
     for (var i = 0; i < 32; i++) {
@@ -167,7 +168,7 @@ fn parallax(in: VertexOutput, uv: vec2<f32>, slot: i32, ddx: vec2<f32>, ddy: vec
         prev_gap = d - depth;
         depth += step;
         at = uv + shift * depth;
-        d = depth_at(at, slot, ddx, ddy);
+        d = depth_at(at, layer, ddx, ddy);
     }
     // between the last step above the surface and the first below it
     let gap = d - depth;
@@ -212,10 +213,13 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     // while every pixel of the quad is still in step: WebGPU insists)
     var ddx = vec2<f32>(0.0);
     var ddy = vec2<f32>(0.0);
-    // the material slot: the array layer this face uses
+    // the material slot: the table row this face names (a variant has its own row)
     var slot = 0i;
-    // the table's two texels for this slot (`materials::table_texels`): (0, slot) is [tint r, g, b,
-    // bump], (1, slot) is [relief, soak, metal, glow]. Set below, once the slot is known.
+    // the array layer that row reads (a variant shares its base's layer, so its photo)
+    var layer = 0i;
+    // the table's three texels for this slot (`materials::table_texels`): (0, slot) is [tint r, g, b,
+    // bump], (1, slot) is [relief, soak, metal, glow], (2, slot) is [layer, 0, 0, 0]. Set below, once
+    // the slot is known.
     var t0 = vec4<f32>(0.0);
     var t1 = vec4<f32>(0.0);
     @if(VERTEX_UVS_B) {
@@ -226,9 +230,11 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     let row = clamp(slot, 0, i32(textureDimensions(table).y) - 1);
     t0 = textureLoad(table, vec2<i32>(0, row), 0);
     t1 = textureLoad(table, vec2<i32>(1, row), 0);
+    // the layer is a float in texel 2 (exact for any layer below 256); the arrays are sampled at it
+    layer = i32(textureLoad(table, vec2<i32>(2, row), 0).r + 0.5);
     // the bump scales the parallax depth. The old atlas's height was bump / 1.5 (blocks.rs), so the
     // table's bump is divided by 1.5 the same way.
-    in.uv = parallax(vertex_output, vertex_output.uv, slot, ddx, ddy, clamp(t0.a / 1.5, 0.0, 1.0));
+    in.uv = parallax(vertex_output, vertex_output.uv, layer, ddx, ddy, clamp(t0.a / 1.5, 0.0, 1.0));
     }
     // cut by the editor's layer slice (after the parallax, whose derivatives need every pixel of
     // the quad; before any lighting or texture sampling that the cut pixels would waste)
@@ -247,13 +253,13 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     let uv = in.uv;
     // the colour: the shading is in red only (green is the char and wet levels, blue and alpha
     // the snow flags)
-    let colour = textureSampleGrad(colour_array, array_smp, uv, slot, ddx, ddy);
+    let colour = textureSampleGrad(colour_array, array_smp, uv, layer, ddx, ddy);
     // (set, not scaled: with VERTEX_COLORS on, Bevy has put the vertex colour, our packed flags,
     // into base_color; the world material's own base colour is white, so nothing is lost)
     // the table's tint multiplies it (alpha stays the colour's: glass)
     pbr_input.material.base_color = vec4(in.color.rrr, 1.0) * colour * vec4(t0.rgb, 1.0);
     // roughness from the data's green; the metal is the table's (texel (1, slot), blue)
-    let data = textureSampleGrad(data_array, array_smp, uv, slot, ddx, ddy);
+    let data = textureSampleGrad(data_array, array_smp, uv, layer, ddx, ddy);
     pbr_input.material.perceptual_roughness = pbr_input.material.perceptual_roughness * data.g;
     pbr_input.material.metallic = t1.b;
     // the glow: the table's glow (texel (1, slot), alpha) in the colour, where the data's blue (the
@@ -266,7 +272,7 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     // image, along +v (`FACES` in blocks.rs), so green is negated here. Without that every normal
     // map would look inverted top to bottom. It is handed to apply_normal_mapping as a
     // three-channel texel (0 to 1 each), as the atlas's was.
-    let nxy = textureSampleGrad(normal_array, array_smp, uv, slot, ddx, ddy).rg;
+    let nxy = textureSampleGrad(normal_array, array_smp, uv, layer, ddx, ddy).rg;
     // The photo normal maps are much steeper than the old height-derived ones, and full strength
     // made fine detail (grass blades, gravel) sparkle in the sun: the slope is scaled by the
     // material's bump (bump / 1.5, as its parallax depth is) and by NORMAL_STRENGTH.

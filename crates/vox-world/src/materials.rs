@@ -2,7 +2,8 @@
 //! roughness, glow) are one texture array each, one layer per material, read from the KTX2 files
 //! `ctt` writes (`docs/design/block-catalogue.md` section 5, `block-catalogue-spike-encoder.md`).
 //! `decode_array` decodes one such file. `MaterialIndex` reads `data/materials.json`: one row per
-//! material slot, with its array layer and how it looks. The pack names, the format choice and
+//! material slot, with its array layer and how it looks. A variant is a row that shares its base's
+//! layer (its photo) and has its own tint and values. The pack names, the format choice and
 //! `PackList` reads a pack list (`packs.json`), and `load_packs` reads one size and format's three
 //! packs from it, checked by hash before anything is decoded. `PackSwap` (run each frame by
 //! `swap_packs`) reads the list and this device's packs and swaps them in for the fallback arrays,
@@ -38,7 +39,8 @@ fn white() -> [f32; 3] {
 }
 
 /// One row of `data/materials.json`: a material slot, its array layer and its look. A missing
-/// field takes the default of `blocks::BlockDef`: bump 1, tint white, the rest 0.
+/// field takes the default of `blocks::BlockDef`: bump 1, tint white, the rest 0. Rows that share a
+/// `layer` are a base and its variants: they read the same photos and differ by their values.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct MaterialRow {
     pub name: String,
@@ -73,10 +75,13 @@ struct IndexFile {
     materials: Vec<MaterialRow>,
 }
 
-/// The material index: row `n` is the material in layer `n` of every array in the pack.
+/// The material index. A row is a material slot (its position is the slot a block's face names);
+/// its `layer` is the array layer of its photo in every array of the pack. The layers are `0..layers`
+/// with none missing; the first row with a layer is its base.
 #[derive(Clone, Debug)]
 pub struct MaterialIndex {
     rows: Vec<MaterialRow>,
+    layers: usize,
 }
 
 /// The rule `tools/assets/materials.py` checks a name by: `^[a-z0-9_]+$`, the whole string. A name
@@ -88,9 +93,9 @@ fn valid_name(name: &str) -> bool {
 
 impl MaterialIndex {
     /// Reads an index. Refuses anything it cannot use: another version, more than `MAX_ROWS`
-    /// rows, a layer that is not its position, a name twice or a name outside `^[a-z0-9_]+$`, or
-    /// a value that is not finite. The file comes from a pack, which is untrusted, so each check
-    /// is needed.
+    /// rows, a layer that is not below the row count, layers with a gap (the layers used must be
+    /// `0..n` with none missing), a name twice or a name outside `^[a-z0-9_]+$`, or a value that is
+    /// not finite. The file comes from a pack, which is untrusted, so each check is needed.
     pub fn parse(text: &str) -> Result<MaterialIndex, String> {
         let f: IndexFile = serde_json::from_str(text).map_err(|e| format!("materials: {e}"))?;
         if f.version != 1 {
@@ -99,12 +104,16 @@ impl MaterialIndex {
         if f.materials.len() > MAX_ROWS {
             return Err(format!("materials: {} rows, at most {MAX_ROWS}", f.materials.len()));
         }
+        // A layer is below the row count: each layer has a row, so there are at most as many
+        // layers as rows. A layer past the end is refused before it can index anything.
+        let mut used = vec![false; f.materials.len()];
         for (i, row) in f.materials.iter().enumerate() {
             if !valid_name(&row.name) {
                 return Err(format!("materials: name {:?} must match ^[a-z0-9_]+$", row.name));
             }
-            if row.layer as usize != i {
-                return Err(format!("materials: {} is row {i} but its layer is {}", row.name, row.layer));
+            match used.get_mut(row.layer as usize) {
+                Some(u) => *u = true,
+                None => return Err(format!("materials: {} is at layer {}, past the {} rows", row.name, row.layer, f.materials.len())),
             }
             if f.materials[..i].iter().any(|o| o.name == row.name) {
                 return Err(format!("materials: the name {} is used twice", row.name));
@@ -113,14 +122,25 @@ impl MaterialIndex {
                 return Err(format!("materials: {} has a value that is not finite", row.name));
             }
         }
-        Ok(MaterialIndex { rows: f.materials })
+        let layers = used.iter().position(|u| !u).unwrap_or(used.len());
+        if used[layers..].iter().any(|u| *u) {
+            return Err(format!("materials: no row has layer {layers}, so the layers have a gap"));
+        }
+        Ok(MaterialIndex { rows: f.materials, layers })
     }
 
     pub fn rows(&self) -> &[MaterialRow] {
         &self.rows
     }
 
-    /// The slot (array layer) of a material, by name.
+    /// How many array layers the index has (the arrays' depth, and a pack's `layers`): its bases,
+    /// since a variant shares its base's layer.
+    pub fn layers(&self) -> usize {
+        self.layers
+    }
+
+    /// The slot of a material, by name: its row's position. A block's face names a slot, and the
+    /// shader reads the row's array layer from the table (`table_texels`).
     pub fn slot(&self, name: &str) -> Option<u32> {
         self.rows.iter().position(|r| r.name == name).map(|i| i as u32)
     }
@@ -131,7 +151,7 @@ impl MaterialIndex {
 
     /// An index with no rows (no `data/materials.json`): the dummy arrays and table.
     pub fn empty() -> MaterialIndex {
-        MaterialIndex { rows: Vec::new() }
+        MaterialIndex { rows: Vec::new(), layers: 0 }
     }
 }
 
@@ -415,7 +435,7 @@ pub fn network_set(
 ) -> Result<[Image; 3], String> {
     let size = effective_px(px, fmt);
     let found = crate::packs::texture_entries(m, px, fmt);
-    let materials = local.rows().len();
+    let materials = local.layers();
     let mut set = Vec::with_capacity(3);
     for (name, map) in [("colour", PackMap::Colour), ("normal", PackMap::Normal), ("data", PackMap::Data)] {
         let path = format!("textures/{name}.{size}.{}.ktx2", fmt.as_str());
@@ -637,7 +657,7 @@ pub fn swap_packs(
             px,
             fmt,
             supported,
-            blocks.materials.rows().len(),
+            blocks.materials.layers(),
         );
     }
     if arrays.is_none()
@@ -694,21 +714,28 @@ pub struct FallbackArrays {
     pub normal: Image,
     /// RGBA8, linear: R height, G roughness, B glow mask, A 255
     pub data: Image,
-    /// Rgba32Float, two texels a row, one row a slot: see [`table_texels`]
+    /// Rgba32Float, three texels a row, one row a slot: see [`table_texels`]
     pub table: Image,
 }
 
-/// The table texture's values, row-major, two texels a row. Texel `(0, slot)` is `[tint r, tint g,
-/// tint b, bump]` and `(1, slot)` is `[relief, soak, metallic, glow]`. With no rows it is one row of
-/// the defaults `blocks::BlockDef` uses, so the binding is always valid.
+/// The table texture's values, row-major, three texels a row. Texel `(0, slot)` is `[tint r, tint g,
+/// tint b, bump]`, `(1, slot)` is `[relief, soak, metallic, glow]`, and `(2, slot)` is `[layer, 0, 0,
+/// 0]`: the row's array layer as a float (a variant's is its base's). With no rows it is one row of
+/// the defaults `blocks::BlockDef` uses (layer 0), so the binding is always valid.
 pub fn table_texels(index: &MaterialIndex) -> Vec<[f32; 4]> {
     if index.rows().is_empty() {
-        return vec![[1.0, 1.0, 1.0, 1.0], [0.0; 4]];
+        return vec![[1.0, 1.0, 1.0, 1.0], [0.0; 4], [0.0; 4]];
     }
     index
         .rows()
         .iter()
-        .flat_map(|r| [[r.tint[0], r.tint[1], r.tint[2], r.bump], [r.relief, r.soak, r.metallic, r.glow]])
+        .flat_map(|r| {
+            [
+                [r.tint[0], r.tint[1], r.tint[2], r.bump],
+                [r.relief, r.soak, r.metallic, r.glow],
+                [r.layer as f32, 0.0, 0.0, 0.0],
+            ]
+        })
         .collect()
 }
 
@@ -721,7 +748,8 @@ struct Layer {
     data: Vec<[u8; 4]>,
 }
 
-/// Builds the arrays from the fallback PNGs under `dir`, one layer per row of `index`, in order.
+/// Builds the arrays from the fallback PNGs under `dir`: one layer per array layer of `index`, in
+/// order, read from the first row that has the layer (the base; a variant has no PNGs of its own).
 /// Each file must be 128 by 128. The colour, normal, height and roughness PNGs are needed; the glow
 /// PNG is optional (no file: glow 0). With an empty index, one dummy layer (mid grey, flat normal,
 /// roughness 0.8), so the bindings are valid.
@@ -729,7 +757,15 @@ pub fn build_fallback_arrays(index: &MaterialIndex, dir: &Path) -> Result<Fallba
     if index.rows().is_empty() {
         return Ok(dummy_arrays());
     }
-    let layers = index.rows().iter().map(|r| load_layer(dir, &r.name)).collect::<Result<Vec<_>, _>>()?;
+    let mut layers = Vec::with_capacity(index.layers());
+    for l in 0..index.layers() {
+        let row = index
+            .rows()
+            .iter()
+            .find(|r| r.layer as usize == l)
+            .ok_or_else(|| format!("materials: no row has layer {l}"))?;
+        layers.push(load_layer(dir, &row.name)?);
+    }
     Ok(assemble(&layers, &table_texels(index)))
 }
 
@@ -923,11 +959,11 @@ fn array_image(data: Vec<u8>, format: TextureFormat, layers: u32) -> Image {
     img
 }
 
-/// The table: two texels a row, one row a slot. Read with `textureLoad`, so no filtering.
+/// The table: three texels a row, one row a slot. Read with `textureLoad`, so no filtering.
 fn table_image(texels: &[[f32; 4]]) -> Image {
     let data: Vec<u8> = texels.iter().flat_map(|t| t.iter().flat_map(|c| c.to_le_bytes())).collect();
     let mut img = Image::new_uninit(
-        Extent3d { width: 2, height: (texels.len() / 2) as u32, depth_or_array_layers: 1 },
+        Extent3d { width: 3, height: (texels.len() / 3) as u32, depth_or_array_layers: 1 },
         TextureDimension::D2,
         TextureFormat::Rgba32Float,
         RenderAssetUsages::RENDER_WORLD,
@@ -944,7 +980,8 @@ mod tests {
     /// Made by `ctt`: R8G8B8A8 sRGB, two layers, four mip levels, 8 by 8, Zstandard.
     const ARRAY2: &[u8] = include_bytes!("../testdata/array2.ktx2");
 
-    /// Made by `tools/assets/build_materials.py` from the P1.9 fixture: three rows.
+    /// Made by `tools/assets/build_materials.py` from the P1.9 fixture: three bases, and the variant
+    /// `fix_stone_red` (row 3, layer 0, shares fix_stone's photo).
     const FIXTURE: &str = include_str!("../testdata/materials/materials.json");
 
     fn approx(a: f32, b: f32) -> bool {
@@ -954,17 +991,59 @@ mod tests {
     #[test]
     fn reads_the_fixture_index() {
         let idx = MaterialIndex::parse(FIXTURE).expect("fixture parses");
-        assert_eq!(idx.rows().len(), 3);
+        assert_eq!(idx.rows().len(), 4);
+        assert_eq!(idx.layers(), 3);
         assert_eq!(idx.slot("fix_stone"), Some(0));
         assert_eq!(idx.slot("fix_wood"), Some(1));
         assert_eq!(idx.slot("fix_glow"), Some(2));
+        assert_eq!(idx.slot("fix_stone_red"), Some(3));
         assert_eq!(idx.slot("fix_missing"), None);
         let wood = idx.row(1).expect("slot 1");
         assert_eq!(wood.name, "fix_wood");
         assert!(wood.tint.iter().zip([0.8, 0.6, 0.4]).all(|(a, b)| approx(*a, b)), "{:?}", wood.tint);
         assert!(approx(wood.metallic, 0.1));
         assert!(approx(idx.row(2).expect("slot 2").glow, 2.0));
-        assert!(idx.row(3).is_none());
+        assert!(idx.row(4).is_none());
+    }
+
+    #[test]
+    fn a_variant_is_its_own_slot_on_its_base_layer() {
+        let idx = MaterialIndex::parse(FIXTURE).expect("fixture parses");
+        // the slot is the row, so the variant's slot is 3; its layer is fix_stone's, 0
+        let red = idx.row(idx.slot("fix_stone_red").expect("a slot")).expect("row");
+        assert_eq!((red.name.as_str(), red.layer), ("fix_stone_red", 0));
+        assert!(red.tint.iter().zip([1.0, 0.4, 0.4]).all(|(a, b)| approx(*a, b)), "{:?}", red.tint);
+        assert_eq!(idx.row(0).expect("row 0").layer, 0);
+    }
+
+    #[test]
+    fn shared_layers_are_fine_and_the_layer_count_counts_once() {
+        let text = r#"{"version": 1, "materials": [
+            {"name": "a", "layer": 0}, {"name": "b", "layer": 0}, {"name": "c", "layer": 1}, {"name": "d", "layer": 1}
+        ]}"#;
+        let idx = MaterialIndex::parse(text).expect("shared layers parse");
+        assert_eq!(idx.rows().len(), 4);
+        assert_eq!(idx.layers(), 2);
+        // a variant can come before its base's layer is first named by a later base: order is free
+        let out_of_order = r#"{"version": 1, "materials": [{"name": "a", "layer": 1}, {"name": "b", "layer": 0}]}"#;
+        assert_eq!(MaterialIndex::parse(out_of_order).expect("parses").layers(), 2);
+    }
+
+    #[test]
+    fn refuses_a_layer_gap_with_a_variant_sharing_the_layer_after_it() {
+        // layers 0 and 2 are used and 1 is not: the variant on 2 does not fill the gap
+        let text = r#"{"version": 1, "materials": [
+            {"name": "a", "layer": 0}, {"name": "b", "layer": 2}, {"name": "c", "layer": 2}
+        ]}"#;
+        let err = MaterialIndex::parse(text).unwrap_err();
+        assert!(err.contains("no row has layer 1") && err.contains("gap"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_layer_past_the_rows() {
+        let text = r#"{"version": 1, "materials": [{"name": "a", "layer": 1}]}"#;
+        let err = MaterialIndex::parse(text).unwrap_err();
+        assert!(err.contains("past the 1 rows"), "{err}");
     }
 
     #[test]
@@ -1014,9 +1093,10 @@ mod tests {
 
     #[test]
     fn refuses_a_layer_gap() {
+        // fix_glow moves from layer 2 to 3: layer 2 is then used by nobody, a gap
         let text = FIXTURE.replace("\"layer\": 2", "\"layer\": 3");
         let err = MaterialIndex::parse(&text).unwrap_err();
-        assert!(err.contains("layer is 3"), "{err}");
+        assert!(err.contains("no row has layer 2") && err.contains("gap"), "{err}");
     }
 
     #[test]
@@ -1113,21 +1193,44 @@ mod tests {
             assert_eq!(view, Some(TextureViewDimension::D2Array));
         }
         let t = &a.table.texture_descriptor;
-        assert_eq!((t.size.width, t.size.height), (2, 3));
+        assert_eq!((t.size.width, t.size.height), (3, 4));
         assert_eq!(t.format, TextureFormat::Rgba32Float);
-        assert_eq!(a.table.data.as_ref().map(Vec::len), Some(2 * 3 * 16));
+        assert_eq!(a.table.data.as_ref().map(Vec::len), Some(3 * 4 * 16));
     }
 
     #[test]
     fn table_has_one_row_per_slot_and_wood_tint_in_texel_0_1() {
         let idx = MaterialIndex::parse(FIXTURE).expect("fixture parses");
         let t = table_texels(&idx);
-        assert_eq!(t.len(), 6, "three rows of two texels");
-        // texel (0, 1) is row 2 of the list: wood's tint and bump
-        let wood = t[2];
+        assert_eq!(t.len(), 12, "four rows of three texels");
+        // texel (0, 1) is index 3 (row 1, texel 0, three texels a row): wood's tint and bump
+        let wood = t[3];
         assert!(wood.iter().zip([0.8, 0.6, 0.4, 1.0]).all(|(a, b)| approx(*a, b)), "{wood:?}");
-        // texel (1, 2) is glow's relief, soak, metallic and glow
-        assert!(approx(t[5][3], 2.0), "{:?}", t[5]);
+        // texel (1, 2) is index 7: glow's relief, soak, metallic and glow
+        assert!(approx(t[7][3], 2.0), "{:?}", t[7]);
+    }
+
+    #[test]
+    fn table_texel_2_holds_each_rows_layer() {
+        let idx = MaterialIndex::parse(FIXTURE).expect("fixture parses");
+        let t = table_texels(&idx);
+        // a row's layer is not its row number: the variant (row 3) reads layer 0, its base's
+        let layers: Vec<f32> = (0..4).map(|r| t[r * 3 + 2][0]).collect();
+        assert_eq!(layers, vec![0.0, 1.0, 2.0, 0.0]);
+        assert!((2..12).step_by(3).all(|i| t[i][1..] == [0.0; 3]), "the rest of texel 2 is zero");
+        // with no rows, one row of defaults on layer 0
+        let none = table_texels(&MaterialIndex::empty());
+        assert_eq!(none.len(), 3);
+        assert_eq!(none[2], [0.0; 4]);
+    }
+
+    #[test]
+    fn fallback_arrays_have_one_layer_per_base_not_per_row() {
+        // four rows, three bases: the arrays have one layer per base, and the table's rows are four
+        let idx = MaterialIndex::parse(FIXTURE).expect("fixture parses");
+        let a = build_fallback_arrays(&idx, &fixture_dir()).expect("fixture builds");
+        assert_eq!(a.colour.texture_descriptor.size.depth_or_array_layers, 3);
+        assert_eq!(a.table.texture_descriptor.size.height, 4);
     }
 
     #[test]
@@ -1165,7 +1268,7 @@ mod tests {
         assert_eq!(a.colour.texture_descriptor.size.depth_or_array_layers, 1);
         assert_eq!(a.table.texture_descriptor.size.height, 1);
         let t = table_texels(&MaterialIndex::empty());
-        assert_eq!(t, vec![[1.0, 1.0, 1.0, 1.0], [0.0; 4]]);
+        assert_eq!(t, vec![[1.0, 1.0, 1.0, 1.0], [0.0; 4], [0.0; 4]]);
     }
 
     #[test]

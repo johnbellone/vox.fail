@@ -471,8 +471,9 @@ const FACES: [(IVec3, Vec3, Vec3); 6] = [
 ];
 
 /// World chunks' packed vertex (20 bytes instead of 64): the position as usual (shadows and
-/// culling use it), the face's material slot (its layer in the material arrays, see
-/// `materials::MaterialIndex`) as one u32, and one number holding the face (which of the six, so
+/// culling use it), the face's material slot (its row in the material index, see
+/// `materials::MaterialIndex`; the shader reads the row's array layer from the table) as one u32,
+/// and one number holding the face (which of the six, so
 /// the shader can rebuild the normal and tangent), the corner's shading, and where the vertex is
 /// across the face in blocks (a merged face spans several). See `shaders/block_vertex.wesl` and
 /// `shaders/block.wesl`. Its own id, so a mesh built the old way (`BlockUv`) never binds here.
@@ -956,7 +957,7 @@ impl MeshTables {
     }
 }
 
-/// One face's tile: its material slot (the array layer the packed mesh draws) and its rectangle
+/// One face's tile: its material slot (its row in the material index, which the packed mesh draws) and its rectangle
 /// in the atlas. The rectangle stays because the glass, water and flame meshes are still drawn
 /// with the atlas (their UVs are its corners).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1269,7 +1270,7 @@ pub struct BlockExt {
     /// `outdoors::relief_to_blocks`
     #[uniform(107)]
     pub snow: f32,
-    /// the material arrays (P2, `materials::build_fallback_arrays`): one layer per material slot,
+    /// the material arrays (P2, `materials::build_fallback_arrays`): one layer per base material,
     /// colour (sRGB), normal (RG) and data (R height, G roughness, B glow). One sampler (109) serves
     /// the normal and data arrays too: WebGPU allows 16 samplers a stage.
     #[texture(108, dimension = "2d_array")]

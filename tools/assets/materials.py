@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / "data" / "materials" / "sources.json"
 
 VERSION = 1
-SOURCES = {"ambientcg", "polyhaven", "cgbookcase", "sharetextures", "own"}
+# A variant has no files of its own: it shares its base's photo (`of`) and takes its own tint.
+SOURCES = {"ambientcg", "polyhaven", "cgbookcase", "sharetextures", "own", "variant"}
 # Sources whose licence we check by hand and record in licence_checked.
 CHECKED_SOURCES = {"cgbookcase", "sharetextures"}
 # Sources fetch_materials.py downloads. Their files need a size above 0, because the download is
@@ -30,6 +31,9 @@ NORMAL_CONVENTIONS = {"gl", "dx"}
 # everywhere; "bright" glows where the colour is brightest. Optional; absent means no glow map.
 GLOW_MASKS = ("full", "bright")
 LICENCE = "CC0-1.0"
+# A variant's tint is a multiplier on its base's colour: each channel from 0 to this (2 is a brighter
+# tint, 0 a black one). The shader multiplies the colour by it, so a bigger number would blow out.
+VARIANT_TINT_MAX = 2.0
 
 REQUIRED = (
     "name",
@@ -98,8 +102,42 @@ def _check_file(where, index, entry, source, errors):
             errors.append(f"{here}: bytes must be above 0 for source {source} (the download is capped at it)")
 
 
-def _check_entry(index, entry, names, errors):
-    """Check one material. Appends an error string per problem; `names` collects seen names."""
+def tint_ok(value):
+    """True for a list of three finite numbers, each from 0 to VARIANT_TINT_MAX. A bool is an int in
+    Python, and a JSON NaN or Infinity is not finite, so both are refused."""
+    if not isinstance(value, list) or len(value) != 3:
+        return False
+    for c in value:
+        if isinstance(c, bool) or not isinstance(c, (int, float)):
+            return False
+        if isinstance(c, float) and not math.isfinite(c):
+            return False
+        if not 0 <= c <= VARIANT_TINT_MAX:
+            return False
+    return True
+
+
+def _check_variant(where, entry, bases, errors):
+    """The fields only a variant has (`of`, `tint`), and the rules a variant's own fields must keep.
+    `bases` is the set of the non-variant names earlier in the manifest: a variant of anything else
+    (an unknown name, or a later material) has no layer to share."""
+    of = entry.get("of")
+    if not (isinstance(of, str) and of in bases):
+        errors.append(f"{where}: a variant's 'of' must name a non-variant material earlier in the manifest, not {of!r}")
+    if entry.get("asset_id") != of:
+        errors.append(f"{where}: a variant's asset_id must be its base's name {of!r}, not {entry.get('asset_id')!r}")
+    if "tint" in entry and not tint_ok(entry["tint"]):
+        errors.append(f"{where}: tint must be three numbers from 0 to {VARIANT_TINT_MAX:g}, not {entry['tint']!r}")
+    if entry.get("files") != []:
+        errors.append(f"{where}: a variant has no files of its own (it shares {of!r}'s)")
+    for field in ("glow_mask", "roughness_mean"):
+        if field in entry:
+            errors.append(f"{where}: a variant has no maps of its own, so {field} does not apply")
+
+
+def _check_entry(index, entry, names, errors, bases):
+    """Check one material. Appends an error string per problem; `names` collects seen names, and
+    `bases` the names of the non-variant materials earlier in the manifest."""
     if not isinstance(entry, dict):
         errors.append(f"material {index}: not an object")
         return
@@ -157,10 +195,17 @@ def _check_entry(index, entry, names, errors):
     if "roughness_mean" in entry and not roughness_mean_ok(entry["roughness_mean"]):
         errors.append(f"{where}: roughness_mean must be a number above 0 and at most 1, not {entry['roughness_mean']!r}")
 
+    if source == "variant":
+        _check_variant(where, entry, bases, errors)
+    elif "of" in entry or "tint" in entry:
+        errors.append(f"{where}: 'of' and 'tint' are for a variant only")
+
     if "files" in entry:
         files = entry["files"]
         if not isinstance(files, list):
             errors.append(f"{where}: files must be a list")
+        elif source == "variant":
+            pass  # checked by _check_variant: a variant has none
         elif source == "own":
             if files:
                 errors.append(f"{where}: source own has no files")
@@ -187,8 +232,12 @@ def validate(manifest):
         return errors
 
     names = set()
+    bases = set()
     for i, entry in enumerate(materials):
-        _check_entry(i, entry, names, errors)
+        _check_entry(i, entry, names, errors, bases)
+        # Only a material that checked out can be a base: a bad entry is already an error.
+        if isinstance(entry, dict) and entry.get("source") != "variant" and isinstance(entry.get("name"), str):
+            bases.add(entry["name"])
     return errors
 
 

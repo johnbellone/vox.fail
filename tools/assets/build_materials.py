@@ -662,9 +662,12 @@ def _tint(block, name):
 
 def index(manifest, blocks_json=BLOCKS, maps_dir=MAPS, out_path=INDEX_OUT):
     """Write the material table: {"version": 1, "materials": [row, ...]}, one row per material in
-    manifest order. `manifest` is a parsed manifest or a path to one; `blocks_json` is a path or a
-    parsed blocks file. The average colour is read from the 128 px colour map under maps_dir.
-    Returns the dict written."""
+    manifest order, variants included. A row's `slot` is its position. Its `layer` is the array layer
+    of its photo: the non-variants take 0, 1, ... in their own order, and a variant takes its base's
+    layer. A variant's row has `of` (its base's name); the other rows have no `of`. `manifest` is a
+    parsed manifest or a path to one; `blocks_json` is a path or a parsed blocks file. The average
+    colour is read from the 128 px colour map under maps_dir (a variant's is its base's). Returns the
+    dict written."""
     if isinstance(manifest, (str, Path)):
         manifest = materials.load(Path(manifest))
     errors = materials.validate(manifest)
@@ -675,9 +678,20 @@ def index(manifest, blocks_json=BLOCKS, maps_dir=MAPS, out_path=INDEX_OUT):
     blocks = blocks_json.get("blocks", [])
 
     rows = []
-    for layer, entry in enumerate(manifest["materials"]):
+    layer_of = {}
+    for slot, entry in enumerate(manifest["materials"]):
         name = entry["name"]
         _check_name(name)
+        # validate() has checked that a variant's base is a non-variant earlier in the manifest.
+        variant = entry["source"] == "variant"
+        if variant:
+            base = entry["of"]
+            layer = layer_of[base]
+            photo = base
+        else:
+            layer = len(layer_of)
+            layer_of[name] = layer
+            photo = name
         # The row takes its values from the first naming block in blocks.json order. A later block that
         # names the same material may disagree; that is worth a warning, not an error, because the first
         # block still decides the row.
@@ -692,15 +706,25 @@ def index(manifest, blocks_json=BLOCKS, maps_dir=MAPS, out_path=INDEX_OUT):
             if differ:
                 _say(f"warning: {name}: blocks {naming[0].get('name')!r} and {later.get('name')!r} disagree "
                      f"on {', '.join(differ)}; the row uses {naming[0].get('name')!r}'s")
-        colour = Path(maps_dir) / name / str(FALLBACK_PX) / "colour.png"
+        # A variant's tint is its manifest tint when it has one (it applies after the blocks' disagreement
+        # check, which is about the blocks only); else the first naming block's, as for any row.
+        if variant and "tint" in entry:
+            values[0]["tint"] = [float(c) for c in entry["tint"]]
+        colour = Path(maps_dir) / photo / str(FALLBACK_PX) / "colour.png"
         if not colour.is_file():
-            raise FileNotFoundError(f"{name}: no {FALLBACK_PX} px colour map at {colour}")
-        rows.append({
+            raise FileNotFoundError(f"{photo}: no {FALLBACK_PX} px colour map at {colour}")
+        row = {
             "name": name,
             "layer": layer,
+            "slot": slot,
             **values[0],
-            "average": _linear_average(colour),
-        })
+            # the far field draws a block in its average colour, so the tint the shader multiplies in
+            # (linear) is in the average too: a red variant looks red from far off as well
+            "average": [round(a * t, 6) for a, t in zip(_linear_average(colour), values[0]["tint"])],
+        }
+        if variant:
+            row["of"] = base
+        rows.append(row)
 
     table = {"version": 1, "materials": rows}
     path = Path(out_path)
@@ -760,13 +784,15 @@ def _tools():
 
 
 def _pack_rows(index_path):
-    """The rows of a material table (data/materials.json), checked: names are valid and unique, and each
-    row's layer is its position."""
+    """The base rows of a material table (data/materials.json), checked: names are valid and unique,
+    the bases' layers are 0, 1, ... in row order, and each variant has its base's layer. Returns the
+    base rows in layer order. Packs and the fallback arrays hold these only: a variant has no maps."""
     table = json.loads(Path(index_path).read_text(encoding="utf-8"))
     if not isinstance(table, dict) or table.get("version") != 1 or not isinstance(table.get("materials"), list):
         raise ValueError(f"{index_path}: not a version 1 material table")
     rows = table["materials"]
     seen = set()
+    bases = {}
     for i, row in enumerate(rows):
         if not isinstance(row, dict) or not isinstance(row.get("name"), str):
             raise ValueError(f"{index_path}: row {i} has no name")
@@ -775,9 +801,16 @@ def _pack_rows(index_path):
         if name in seen:
             raise ValueError(f"{index_path}: {name} is listed twice")
         seen.add(name)
-        if row.get("layer") != i:
-            raise ValueError(f"{index_path}: {name} is at row {i} but says layer {row.get('layer')!r}")
-    return rows
+        if "of" in row:
+            continue
+        if row.get("layer") != len(bases):
+            raise ValueError(f"{index_path}: {name} is base number {len(bases)} but says layer {row.get('layer')!r}")
+        bases[name] = row
+    for row in rows:
+        if "of" in row and bases.get(row["of"], {}).get("layer") != row.get("layer"):
+            raise ValueError(f"{index_path}: variant {row['name']} says layer {row.get('layer')!r}, "
+                             f"not its base {row['of']!r}'s")
+    return list(bases.values())
 
 
 def encode_array(tools, encoding, inputs, out_path, label):
@@ -863,7 +896,7 @@ def pack(index_path=INDEX_OUT, maps_dir=MAPS, out_dir=PACKS_OUT, sizes=PACK_SIZE
     rows = _pack_rows(index_path)
     if len(rows) > PACK_MAX_LAYERS:
         raise ValueError(
-            f"{len(rows)} materials; an array holds at most {PACK_MAX_LAYERS} layers (wgpu's default)"
+            f"{len(rows)} layers; an array holds at most {PACK_MAX_LAYERS} layers (wgpu's default)"
         )
     names = [r["name"] for r in rows]
 
@@ -904,7 +937,7 @@ def pack(index_path=INDEX_OUT, maps_dir=MAPS, out_dir=PACKS_OUT, sizes=PACK_SIZE
                         packs.append({"size": size, "format": fmt, "map": kind, "layers": len(names),
                                       "bytes": nbytes, "blake3": digest})
     packs.sort(key=lambda p: (p["size"], p["format"], p["map"]))
-    manifest = {"version": PACK_VERSION, "materials": len(rows), "packs": packs}
+    manifest = {"version": PACK_VERSION, "materials": len(names), "packs": packs}
     (out / "packs.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     return manifest
 
@@ -1010,6 +1043,9 @@ def check(manifest_path=materials.MANIFEST, originals_dir=ORIGINALS, index_path=
             problems.append(f"index: name {name!r} is not a valid material name")
             continue
         names.add(name)
+        if "of" in row:
+            # A variant has no maps of its own; its base's are checked on the base's row.
+            continue
         for kind in FALLBACK_KINDS:
             _check_map(problems, fallback_dir, name, kind)
         glow = row.get("glow")
@@ -1129,6 +1165,9 @@ FIXTURE_BLOCKS = (
 # the height is at least this (0 to 1), black elsewhere.
 FIXTURE_GLOW_THRESHOLD = 0.75
 FIXTURE_GLOW_RGB = (255, 160, 60)
+# Variants: (name, base, tint). A variant shares its base's layer; the engine's tests read its row
+# (its layer is fix_stone's, its tint is this one).
+FIXTURE_VARIANTS = (("fix_stone_red", "fix_stone", [1.0, 0.4, 0.4]),)
 FIXTURE_SIZES = (FALLBACK_PX,)
 FIXTURE_FORMATS = ("raw",)
 # The manifest's retrieved field is required by the validator; no fixture output contains it.
@@ -1136,26 +1175,43 @@ FIXTURE_DATE = "2026-12-01"
 
 
 def _fixture_manifest():
-    """The fixture's manifest: three own materials, built in memory (data/materials is not touched)."""
-    return {
-        "version": 1,
-        "materials": [
-            {
-                "name": name,
-                "source": "own",
-                "asset_id": "own",
-                "licence": materials.LICENCE,
-                "licence_url": "https://vox.fail",
-                "retrieved": FIXTURE_DATE,
-                "files": [],
-                "normal_convention": "gl",
-                "tileable": True,
-                "overlay": None,
-                "notes": f"fixture: {FIXTURE_KIND} noise, seed {seed}",
-            }
-            for name, seed in FIXTURE_MATERIALS
-        ],
-    }
+    """The fixture's manifest: three own materials and the variants, built in memory (data/materials is
+    not touched)."""
+    own = [
+        {
+            "name": name,
+            "source": "own",
+            "asset_id": "own",
+            "licence": materials.LICENCE,
+            "licence_url": "https://vox.fail",
+            "retrieved": FIXTURE_DATE,
+            "files": [],
+            "normal_convention": "gl",
+            "tileable": True,
+            "overlay": None,
+            "notes": f"fixture: {FIXTURE_KIND} noise, seed {seed}",
+        }
+        for name, seed in FIXTURE_MATERIALS
+    ]
+    variants = [
+        {
+            "name": name,
+            "source": "variant",
+            "of": base,
+            "tint": list(tint),
+            "asset_id": base,
+            "licence": materials.LICENCE,
+            "licence_url": "https://vox.fail",
+            "retrieved": FIXTURE_DATE,
+            "files": [],
+            "normal_convention": "gl",
+            "tileable": True,
+            "overlay": None,
+            "notes": f"fixture: {base} with tint {tint}",
+        }
+        for name, base, tint in FIXTURE_VARIANTS
+    ]
+    return {"version": 1, "materials": own + variants}
 
 
 def _fixture_glow(maps_dir, name):
@@ -1177,7 +1233,8 @@ def _fixture_maps(maps_dir):
 
 def fixture(out_dir=FIXTURE_OUT):
     """Build the engine's test set into out_dir: each material's 128 px PNGs (<name>.<map>.png), the
-    index materials.json (three rows; fix_glow glows), and the raw 128 packs with packs.json in
+    index materials.json (three materials and their variants as rows; fix_glow glows), and the raw 128
+    packs with packs.json in
     out_dir/packs. The maps are made in a temporary folder. Every step is deterministic, so two runs
     give the same bytes. Returns the files under out_dir, relative and sorted."""
     out = Path(out_dir)
@@ -1288,7 +1345,7 @@ def main(argv=None):
             print(f"{args.name}: {len(written)} files in {args.out}")
         elif args.cmd == "pack":
             manifest = pack(args.index, args.maps, args.out, args.sizes, args.formats, args.allow_big)
-            print(f"{args.out}: {len(manifest['packs'])} packs for {manifest['materials']} materials")
+            print(f"{args.out}: {len(manifest['packs'])} packs for {manifest['materials']} layers")
         elif args.cmd == "check":
             notes = []
             problems = check(args.manifest, args.originals, args.index, args.fallback, args.blocks, notes)
