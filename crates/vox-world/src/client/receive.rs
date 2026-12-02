@@ -56,6 +56,67 @@ fn apply_state_changes(view: &mut View, changes: &[vox_core::state::StateChange]
 }
 
 impl WorldClient {
+    /// Take in what the watched far side sends (a second link, see [`WorldClient::prepare`]): its
+    /// welcome, chunks, their states and far tiles are kept; everything else is ignored. The
+    /// watcher is asked for a view when its link comes up (the world answers a watcher from the
+    /// view it sends before its Watch, and may send nothing after). `far_cap` is the far field's
+    /// byte budget, None when it is off. Dropped after [`PREPARED_FOR`] without a crossing.
+    pub(crate) fn drain_prepared(&mut self, now: f64, far_cap: Option<usize>) {
+        let view = self.prepared.as_ref().map(|p| prepared_view(self.body.pos, self.velocity, &p.frame, self.stream_radius, self.far_rings, self.far_budget_kbps));
+        let at = self.body.pos;
+        let Some(p) = self.prepared.as_mut() else { return };
+        if prepared_expired(p.since, now) {
+            crate::note!("[world] {} was not crossed to: dropped", p.url);
+            self.prepared = None;
+            return;
+        }
+        p.far.set_centre(vox_core::octree::tile_of(p.frame.point(at).map(|v| v.floor() as i32)));
+        let mut bye = false;
+        for m in p.link.drain() {
+            match m {
+                Incoming::Status(s) if s == "Connected" => {
+                    if let Some(v) = view {
+                        p.link.send(wire::encode(&ToServer::View(v)));
+                    }
+                    p.link.send(wire::encode(&ToServer::Watch { protocol: PROTOCOL }));
+                }
+                Incoming::Status(_) => {}
+                Incoming::Data(b) => {
+                    let Ok(msg) = wire::decode::<ToClient>(&b) else { continue };
+                    match msg {
+                        ToClient::Welcome { palette, bounds, settings, .. } => {
+                            p.world = vox_core::World::new(bounds, palette.len() as u16);
+                            p.names = palette;
+                            p.settings = serde_json::from_str(&settings).unwrap_or(serde_json::Value::Null);
+                            p.welcomed = true;
+                        }
+                        ToClient::Chunk { key, version, data } if p.welcomed && (p.world.chunk_count() < PREPARED_CHUNKS_MOST || p.world.chunk(key).is_some()) => {
+                            if let Ok(c) = Chunk::decode(&data, version) {
+                                p.world.put_chunk(key, c);
+                                p.chunks += 1;
+                            }
+                        }
+                        ToClient::ChunkState { key, data } if p.welcomed => {
+                            if let Ok(st) = vox_core::state::ChunkStates::decode(&data) {
+                                p.world.put_states(key, st);
+                            }
+                        }
+                        ToClient::FarTile { key, depth, bytes } if p.welcomed => {
+                            if let Some(cap) = far_cap {
+                                let _ = p.far.ingest(key, depth, &bytes, p.names.len() as u16, cap);
+                            }
+                        }
+                        ToClient::Bye { .. } => bye = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if bye {
+            self.prepared = None;
+        }
+    }
+
     /// The mesh and the lights follow the confirmed states that changed. A char or snow change
     /// remeshes the cell's chunk (the opaque mesh shows them); burning is the fire overlay's, and
     /// a burning cell is a light while it burns.
@@ -136,6 +197,7 @@ pub fn receive(
     mut far_note_at: Local<f64>,
     mut state_note_at: Local<f64>,
     mut fire_dirty: ResMut<crate::fire_draw::FireDirty>,
+    mut chunk_t: Query<&mut Transform, With<ChunkMesh>>,
 ) {
     // how far this device sees (its profile can change: the page picks one for a phone)
     let d = crate::detail::Detail::of(detail.as_deref());
@@ -156,6 +218,7 @@ pub fn receive(
         w.far.clear();
     }
     if !w.active() {
+        w.prepared = None;
         return;
     }
     // the far store keeps what is nearest the player when it runs out of room
@@ -167,6 +230,9 @@ pub fn receive(
     }
     #[cfg(target_arch = "wasm32")]
     web_link::pump();
+    let far_cap = d.far.then_some(d.far_mb as usize * 1024 * 1024);
+    let at = w.now();
+    w.drain_prepared(at, far_cap);
     let msgs: Vec<Incoming> = match &w.link {
         Some(l) => l.drain(),
         None => return,
@@ -183,8 +249,11 @@ pub fn receive(
                     // the rights are the last connection's until the server says them again
                     w.rights = None;
                     w.forget_view();
-                    // a new connection may be another world: its far tiles are not these
-                    w.far.clear();
+                    // a new connection may be another world: its far tiles are not these (a
+                    // crossing's were prepared in its own frame, and stay)
+                    if !w.crossing_scene() {
+                        w.far.clear();
+                    }
                     if let Some(v) = w.stream() {
                         w.send(&ToServer::View(v));
                     }
@@ -210,7 +279,8 @@ pub fn receive(
                         None => None,
                     };
                     w.send(&ToServer::Hello { protocol: PROTOCOL, name, avatar, token });
-                } else {
+                } else if !w.crossing_scene() {
+                    // (a crossing walks on while its link connects: `travel_check` ends that)
                     w.ready = false;
                 }
                 w.status = s;
@@ -229,19 +299,31 @@ pub fn receive(
                         if let Some(out) = editor.as_mut() {
                             out.0.push(crate::editor::bridge::Event::Ready { world: world.clone(), palette: palette.clone() });
                         }
-                        for (_, e) in w.meshes.drain() {
-                            commands.entity(e).try_despawn();
+                        // a crossing keeps its chunks and their meshes (moved through its frame
+                        // when it came); anything else starts with none
+                        let crossing = w.take_crossing();
+                        if crossing.is_none() {
+                            for (_, e) in w.meshes.drain() {
+                                commands.entity(e).try_despawn();
+                            }
+                            // (the world left behind is not one to cross to)
+                            w.prepared = None;
                         }
                         let others: Vec<_> = w.others.drain().filter_map(|(_, o)| o.entity).collect();
                         for e in others {
                             commands.entity(e).try_despawn();
                         }
-                        w.welcome(you, world, palette, block_size, bounds, spawn, local);
+                        // the camera a crossing carries is not the world's starting one
+                        let carried = (w.yaw, w.cam_yaw, w.zoom, w.zoom_now, w.move_yaw);
+                        w.welcome(you, world, palette, block_size, bounds, spawn, local, crossing);
                         w.settings = Some(serde_json::from_str(&settings).unwrap_or(serde_json::json!({})));
                         let set = w.settings.clone().unwrap_or_default();
                         w.biomes.source = vox_core::biome::Source::from_settings(&set);
                         // the endless floor, fixed cameras, the camera's starting angle and the block bar
                         w.apply_settings(&set, true);
+                        if crossing == Some(true) {
+                            (w.yaw, w.cam_yaw, w.zoom, w.zoom_now, w.move_yaw) = carried;
+                        }
                         w.settings_seen = Some(settings_key(&set));
                         w.focus = None;
                         // the last world's entities are gone; this world's come in Entities
@@ -254,8 +336,11 @@ pub fn receive(
                         w.portals = crate::portals::parse(&set);
                         // how far this world sends round you: drop chunks where it forgets them
                         w.grant(&set);
-                        // the last world's far tiles hold its palette's ids, not this one's
-                        w.far.clear();
+                        // the last world's far tiles hold its palette's ids, not this one's (a
+                        // crossing's hold this one's: they were prepared from it)
+                        if crossing.is_none() {
+                            w.far.clear();
+                        }
                         w.edges = set["atlas"]["edges"]
                             .as_array()
                             .map(|a| a.iter().filter_map(|e| e.as_str()).take(4).map(String::from).collect())
@@ -266,7 +351,9 @@ pub fn receive(
                         }
                         w.portals_gen = w.portals_gen.wrapping_add(1);
                         w.travel = None;
-                        if let Some(a) = w.arrival.take() {
+                        if let Some(a) = w.arrival.take()
+                            && crossing != Some(true)
+                        {
                             w.arrive(a);
                         }
                         w.status = format!("Loading {}", w.world);
@@ -274,21 +361,7 @@ pub fn receive(
                     ToClient::Chunk { key, version, data } => match Chunk::decode(&data, version) {
                         Ok(c) => {
                             // note its lamps and fires
-                            let o = key.origin();
-                            w.lights.retain(|l, _| ChunkKey::of(*l) != key);
-                            if !c.is_empty() {
-                                let n = vox_core::CHUNK;
-                                for y in 0..n {
-                                    for z in 0..n {
-                                        for x in 0..n {
-                                            let cell = [o[0] + x, o[1] + y, o[2] + z];
-                                            if let Some(k) = w.light_kind(c.get(cell)) {
-                                                w.lights.insert(cell, k);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            w.note_chunk_lights(key, &c);
                             w.view.chunk(key, c);
                             w.dirty.insert(key);
                             for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
@@ -414,14 +487,24 @@ pub fn receive(
                         w.status = if w.travel.is_some() { format!("Can't reach the world: {why}") } else { why };
                         w.ready = false;
                     }
-                    ToClient::Travel { url, ticket, arrive, motion, frame } => w.travelled(&url, ticket, arrive, motion, frame),
+                    ToClient::Travel { url, ticket, arrive, motion, frame } => {
+                        for act in w.travelled(local, &url, ticket, arrive, motion, frame) {
+                            match act {
+                                MeshAct::Shift(e, by) => {
+                                    if let Ok(mut t) = chunk_t.get_mut(e) {
+                                        t.translation += by;
+                                    }
+                                }
+                                MeshAct::Despawn(e) => commands.entity(e).try_despawn(),
+                            }
+                        }
+                    }
                     // what a doorway shows about where it leads: kept by name for its look and for
                     // whether it lets you through (a name from the network: short, plain, and
                     // only so many)
                     ToClient::DoorState { portal, state } => w.door_state(portal, state),
-                    // the far side drawn ahead of time comes with vox-81l.3; until then it is
-                    // heard and left
-                    ToClient::Prepare { .. } => {}
+                    // a crossing is near: watch the far side now, so it is here when you cross
+                    ToClient::Prepare { url, frame, .. } => w.prepare(&url, frame),
                     // the far field (vox-cti.13): kept for the coarser rings, which the renderer
                     // draws from the store. Off, they are heard and left.
                     ToClient::FarTile { key, depth, bytes } => {
