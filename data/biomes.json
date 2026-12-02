@@ -109,6 +109,78 @@
       "speed": 1.0,
       "sound": null,
       "gravity": 0.35
+    },
+    {
+      "id": "mountain", "name": "Mountain",
+      "ground": { "top": ["stone", "stone", "gravel"], "under": "gravel", "under_m": 1.0, "deep": "stone" },
+      "shape": { "scale": 1.0, "base_m": 0.0, "dunes_m": 0.0, "flatten": 0.0 },
+      "climate": { "temperature": -6.0, "humidity": 0.0 },
+      "look": { "fog": [1.0, 1.0, 1.0], "sky": [1.0, 1.0, 1.0], "light": 1.0, "haze": 1.0 },
+      "plants": [["pine", 0.3], ["shrub", 0.3]],
+      "cover": [],
+      "speed": 0.9,
+      "sound": "wind",
+      "gravity": 1.0
+    },
+    {
+      "id": "alpine", "name": "Alpine",
+      "ground": { "top": ["snow"], "under": "stone", "under_m": 0.5, "deep": "stone" },
+      "shape": { "scale": 1.0, "base_m": 0.0, "dunes_m": 0.0, "flatten": 0.0 },
+      "climate": { "temperature": -14.0, "humidity": 0.0 },
+      "look": { "fog": [1.04, 1.06, 1.12], "sky": [0.96, 0.98, 1.04], "light": 0.95, "haze": 0.7 },
+      "plants": [["snow pine", 0.2]],
+      "cover": [],
+      "speed": 0.85,
+      "sound": "wind",
+      "gravity": 1.0
+    },
+    {
+      "id": "ice_cap", "name": "Ice cap",
+      "ground": { "top": ["snow"], "under": "snow", "under_m": 3.0, "deep": "stone" },
+      "shape": { "scale": 1.0, "base_m": 0.0, "dunes_m": 0.0, "flatten": 0.0 },
+      "climate": { "temperature": -25.0, "humidity": 0.0 },
+      "look": { "fog": [1.04, 1.06, 1.12], "sky": [0.96, 0.98, 1.04], "light": 0.95, "haze": 0.7 },
+      "plants": [],
+      "cover": [],
+      "speed": 0.85,
+      "sound": "wind",
+      "gravity": 1.0
+    },
+    {
+      "id": "jungle", "name": "Jungle",
+      "ground": { "top": ["grass", "grass", "dirt"], "under": "dirt", "under_m": 1.5, "deep": "stone" },
+      "shape": { "scale": 1.0, "base_m": 0.0, "dunes_m": 0.0, "flatten": 0.0 },
+      "climate": { "temperature": 6.0, "humidity": 0.3 },
+      "look": { "fog": [0.86, 0.95, 0.86], "sky": [0.94, 1.0, 0.94], "light": 0.92, "haze": 0.75 },
+      "plants": [["palm", 1.5], ["swamp tree", 1.2], ["shrub", 2.0]],
+      "cover": [["fern", 0.4], ["grass", 0.3]],
+      "speed": 0.9,
+      "sound": "birds",
+      "gravity": 1.0
+    },
+    {
+      "id": "savanna", "name": "Savanna",
+      "ground": { "top": ["grass", "grass", "sand"], "under": "dirt", "under_m": 1.5, "deep": "stone" },
+      "shape": { "scale": 1.0, "base_m": 0.0, "dunes_m": 0.0, "flatten": 0.0 },
+      "climate": { "temperature": 8.0, "humidity": -0.15 },
+      "look": { "fog": [1.0, 1.0, 1.0], "sky": [1.0, 1.0, 1.0], "light": 1.0, "haze": 1.0 },
+      "plants": [["acacia", 0.4], ["shrub", 0.3]],
+      "cover": [["grass", 0.25]],
+      "speed": 1.0,
+      "sound": "crickets",
+      "gravity": 1.0
+    },
+    {
+      "id": "deep_ocean", "name": "Deep ocean",
+      "ground": { "top": ["sand", "gravel"], "under": "sand", "under_m": 1.0, "deep": "stone" },
+      "shape": { "scale": 1.0, "base_m": 0.0, "dunes_m": 0.0, "flatten": 0.0 },
+      "climate": { "temperature": 0.0, "humidity": 0.1 },
+      "look": { "fog": [0.9, 1.0, 1.06], "sky": [1.0, 1.0, 1.0], "light": 1.0, "haze": 1.0 },
+      "plants": [["kelp", 0.5]],
+      "cover": [],
+      "speed": 1.0,
+      "sound": "waves",
+      "gravity": 1.0
     }
   ]
 }

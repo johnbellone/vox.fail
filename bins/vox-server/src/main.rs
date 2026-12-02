@@ -1,5 +1,5 @@
-//! Run a world: `vox-server [--listen 127.0.0.1:7780] [--db world.db] [--name void]
-//! [--seed data/levels/void.json] [--blocks data/blocks.json] [--max-players 100] [--max-watchers 200] [--trust-moves]
+//! Run a world: `vox-server [--listen 127.0.0.1:7780] [--db world.db] [--name limbo]
+//! [--seed data/worlds/limbo | data/levels/limbo.json] [--blocks data/blocks.json] [--max-players 100] [--max-watchers 200] [--trust-moves]
 //! [--voice-radius <blocks, default 64, which is 16 m>]
 //! [--directory-key <hex or file> [--guests]] [--directory-url http://127.0.0.1:7700]
 //! [--snapshots <dir> | --no-snapshots] [--snapshot-every <seconds>] [--oxen [<binary>]]
@@ -30,7 +30,9 @@
 //! Snow (docs/design/block-state.md §2) falls on exposed tops in cold snowfall and melts or blows off;
 //! `--snow off` turns it off. Wetness (§4) wets exposed tops in rain; `--wet off` turns it off.
 //!
-//! A new database is filled from the seed level; after that the world is whatever its
+//! A new database is filled from the seed: a world folder (`--seed <folder>`, read with
+//! `vox_format::level::Level::read_dir`) or a JSON level file. The default is `data/worlds/limbo/`
+//! when that folder exists, else `data/levels/limbo.json`. After that the world is whatever its
 //! players built. Ctrl-C (or SIGTERM) saves and stops. Put it behind TLS (a reverse proxy or Cloudflare)
 //! for `wss://` on the internet.
 
@@ -50,10 +52,23 @@ async fn main() {
     cfg.block_size = vox_core::block_size(&blocks).expect("block palette");
     cfg.blocks_json = Some(blocks.clone());
     cfg.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
-    cfg.name = arg("--name").unwrap_or_else(|| "void".into());
-    // a new world starts as the void, the first world everyone enters
-    let seed = arg("--seed").map(PathBuf::from).unwrap_or_else(|| data.join("levels/void.json"));
-    cfg.seed = std::fs::read_to_string(&seed).ok();
+    cfg.name = arg("--name").unwrap_or_else(|| "limbo".into());
+    // a new world starts as Limbo, the first world everyone enters
+    let seed = arg("--seed").map(PathBuf::from).unwrap_or_else(|| {
+        let folder = data.join("worlds/limbo");
+        if folder.is_dir() { folder } else { data.join("levels/limbo.json") }
+    });
+    if seed.is_dir() {
+        match vox_format::level::Level::read_dir(&seed) {
+            Ok(folder) => cfg.seed_world = Some(std::sync::Arc::new(folder)),
+            Err(e) => {
+                eprintln!("vox-server: can't read the world folder {}: {e}", seed.display());
+                std::process::exit(2);
+            }
+        }
+    } else {
+        cfg.seed = std::fs::read_to_string(&seed).ok();
+    }
     cfg.level = seed.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     if let Err(e) = vox_server::flags::apply(&mut cfg, &args) {
         eprintln!("vox-server: {e}");

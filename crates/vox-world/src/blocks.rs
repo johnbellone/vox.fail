@@ -1916,7 +1916,10 @@ mod tests {
         for path in files {
             let t = std::fs::read_to_string(&path).unwrap();
             let cells = load_level(&t, &pal).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-            assert!(cells.len() > 100);
+            // Limbo is only its endless floor (the "floor" setting, drawn by the shader);
+            // `settings` gives compact JSON, so the key reads without spaces
+            let empty_by_design = vox_core::level::settings(&t).contains("\"limbo\":true");
+            assert!(cells.len() > 100 || empty_by_design, "{}", path.display());
             // the stage is clear: nothing where the character stands
             for y in 0..4 {
                 assert!(!cells.contains_key(&IVec3::new(0, y, 0)), "{}", path.display());

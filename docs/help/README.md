@@ -2,12 +2,12 @@
 
 Player help for Vox: how to get in, play, build and get out of trouble.
 
-- [Getting started](getting-started.md): sign in, make a character, and enter the Void.
+- [Getting started](getting-started.md): sign in, make a character, and play.
 - [Controls](controls.md): moving, building, the block and emote wheels, and the menus.
 - [Voice](voice.md): talking and hearing others, nearby or in your raid party.
 - [Building](building.md): placing and breaking blocks together with others.
 - [The editor](editor.md): changing a world in place, with portals, props and undo.
-- [Worlds](worlds.md): the Void, the yard, the islands, the Dark Sea, orbit and the Crypt, and the
+- [Worlds](worlds.md): Limbo, the yard, the islands, the Dark Sea, orbit and the Crypt, and the
   doorways between them.
 - [Accounts](accounts.md): sign-in, characters and your launch code.
 - [Avatar](avatar.md): the streaming avatar app.

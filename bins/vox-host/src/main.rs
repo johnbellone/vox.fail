@@ -11,7 +11,7 @@
 //!
 //! `--idle-stop <minutes>` (at least 1): worlds start when someone first connects and are saved and stopped
 //! after that long with nobody playing or watching. `--keep <id>` (repeatable) names worlds that
-//! start with the host and never stop, such as the Void. Without `--idle-stop` every world
+//! start with the host and never stop, such as Limbo. Without `--idle-stop` every world
 //! starts with the host.
 //!
 //! `--instances <folder>`: make private copies of dungeons for raid parties when the directory
@@ -30,23 +30,44 @@
 //! Each `--world` is one world: `<id>` is its name (for the directory too) and its path,
 //! `/w/<id>/ws`; it is kept in `<data>/<id>.db`, with snapshots in `<data>/<id>.db.snapshots/`,
 //! the same files `vox-server --db /var/lib/vox/<id>.db` uses, so worlds move over as they are.
-//! A new world is filled from its seed level, `data/levels/<id>.json` unless `=<file>` names
-//! another. `@<alias>` is another name for its path, usually its old port, so
+//! A new world is filled from its seed: the world folder `data/worlds/<id>/` when that exists,
+//! else the level `data/levels/<id>.json`. `=<path>` names another (a folder or a JSON file).
+//! `@<alias>` is another name for its path, usually its old port, so
 //! `/w/7781/ws` still reaches the yard:
 //!
 //!     vox-host --listen 127.0.0.1:7790 --data /var/lib/vox \
-//!       --world void@7780 --world yard@7781 --world islands@7782 --world sea@7783 --world orbit@7784
+//!       --world limbo@7780 --world yard@7781 --world islands@7782 --world sea@7783 --world orbit@7784
+//!
+//! A `--world` whose folder is a planet (its `world.ron` has a generator, such as `data/worlds/home`)
+//! is not one world but a map of tiles: its id and `@<port>` lead to the landing tile (the first
+//! place's), and the other tiles are made on their first visit, as with `--atlas`. `--keep <id>`
+//! keeps the landing tile running. The tiles made are listed in `<data>/atlas-<id>.db`;
+//! `vox-host --list-tiles <path.db>` prints that list, one id a line.
 //!
 //! Ctrl-C (or SIGTERM) saves every world and stops.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use vox_host::{Atlas, Host, Instances, Options, Spec, hosted_config};
+use vox_host::{Atlas, Host, Instances, Options, Seed, Spec, hosted_config, read_seed, seed_path};
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned());
+    // start.sh asks this for each planet's tile list; it reads no worlds
+    if let Some(list) = arg("--list-tiles") {
+        match vox_host::list_tiles(Path::new(&list)) {
+            Ok(ids) => ids.iter().for_each(|id| println!("{id}")),
+            Err(e) => {
+                eprintln!("vox-host: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let listen = arg("--listen").unwrap_or_else(|| "127.0.0.1:7790".into());
     let data_dir = PathBuf::from(arg("--data").unwrap_or_else(|| ".".into()));
     let game = find_data();
@@ -56,7 +77,7 @@ async fn main() {
 
     let worlds: Vec<String> = args.windows(2).filter(|w| w[0] == "--world").map(|w| w[1].clone()).collect();
     if worlds.is_empty() && !args.iter().any(|a| a == "--atlas") {
-        eprintln!("vox-host: name at least one world: --world void@7780 (or an --atlas)");
+        eprintln!("vox-host: name at least one world: --world limbo@7780 (or an --atlas)");
         std::process::exit(2);
     }
     let keep: Vec<String> = args.windows(2).filter(|w| w[0] == "--keep").map(|w| w[1].clone()).collect();
@@ -67,26 +88,69 @@ async fn main() {
         std::time::Duration::from_secs_f64(m * 60.0)
     });
     let mut specs = Vec::new();
+    // a planet is a map of tiles (an atlas), not a world: see the module doc
+    let mut planets: Vec<Atlas> = Vec::new();
     for w in &worlds {
         let (id, seed, alias) = parse_world(w).unwrap_or_else(|e| panic!("--world {w}: {e}"));
-        let seed = seed.map(PathBuf::from).unwrap_or_else(|| game.join(format!("levels/{id}.json")));
+        // a world folder (data/worlds/<id>/) is preferred over the JSON level; `=<path>` names either
+        let seed = seed_path(&game, &id, seed.map(PathBuf::from).as_deref());
+        let read = read_seed(&seed);
+        if let Ok(Seed::Folder(level)) = &read
+            && level.file.generator.is_some()
+        {
+            // the planet's ground and places come from its folder (`Level::planet`); its tiles
+            // are made from them, and its id and port lead to the landing tile
+            let (planet, placed) = level.planet(&game.join("worlds")).unwrap_or_else(|e| panic!("vox-host: the planet \"{id}\" doesn't make: {e}"));
+            let planet = Arc::new(planet);
+            // `planet.places()` and `placed` are in the same order: `Level::planet` sets them in turn
+            let places: Vec<(vox_core::planet::PlaceShape, Arc<vox_format::level::Level>)> =
+                planet.places().iter().cloned().zip(placed).map(|(shape, (_, lvl))| (shape, Arc::new(lvl))).collect();
+            let landing = places.first().map(|(shape, _)| shape.tile);
+            let base = hosted_config(data_dir.join(format!("atlas-{id}.db")), palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
+            let snapshots = base.snapshots.is_some();
+            planets.push(Atlas {
+                name: id.clone(),
+                seed: planet.seed,
+                size: planet.size,
+                base,
+                data: data_dir.clone(),
+                snapshots,
+                planet: Some(planet),
+                places,
+                landing,
+                aliases: std::iter::once(id.clone()).chain(alias).collect(),
+                keep: keep.contains(&id),
+            });
+            continue;
+        }
         // the shared flags (caps, snapshots, ...) reach every world this way, instances and tiles too
         let mut cfg = hosted_config(data_dir.join(format!("{id}.db")), palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
         cfg.name = id.clone();
-        cfg.seed = std::fs::read_to_string(&seed).ok();
-        if cfg.seed.is_none() {
-            eprintln!("vox-host: no seed level at {} for \"{id}\": a new world there starts empty", seed.display());
+        match read {
+            Ok(s) => s.into_config(&mut cfg),
+            // a world folder that is there but won't read is a broken checkout, not a missing
+            // level: a new world made from nothing would never be seeded again, so stop here
+            Err(e) if seed.is_dir() => panic!("vox-host: the world folder for \"{id}\" doesn't read: {e}"),
+            Err(e) => eprintln!("vox-host: no seed for \"{id}\" ({e}): a new world there starts empty"),
         }
         cfg.level = seed.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let keep = keep.contains(&id);
-        specs.push(Spec { id, aliases: alias.into_iter().collect(), cfg, keep });
+        let aliases = world_aliases(&id, alias);
+        specs.push(Spec { id, aliases, cfg, keep });
     }
 
     if let Some(k) = keep.iter().find(|k| !worlds.iter().any(|w| parse_world(w).is_ok_and(|(id, ..)| &id == *k))) {
         panic!("--keep {k}: there's no --world {k}");
     }
     let instances = args.iter().position(|a| a == "--instances").map(|i| {
-        let dir = args.get(i + 1).filter(|v| !v.starts_with("--")).map_or_else(|| game.join("levels/dungeons"), PathBuf::from);
+        let dir = args.get(i + 1).filter(|v| !v.starts_with("--")).map_or_else(
+            || {
+                // world folders when converted (data/worlds/dungeons), else the JSON levels
+                let folders = game.join("worlds/dungeons");
+                if folders.is_dir() { folders } else { game.join("levels/dungeons") }
+            },
+            PathBuf::from,
+        );
         let secret = std::env::var("VOX_WORLD_SECRET").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| panic!("--instances needs VOX_WORLD_SECRET (the directory's)"));
         let base = hosted_config(":memory:", palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
         let minutes = |k: &str, d: f64| arg(k).map_or(d, |v| v.parse().ok().filter(|m: &f64| m.is_finite() && *m >= 1.0).unwrap_or_else(|| panic!("{k} takes minutes, at least 1")));
@@ -100,7 +164,8 @@ async fn main() {
             players: count("--instance-players", 8),
         }
     });
-    let atlases: Vec<Atlas> = args
+    let mut atlases = planets;
+    atlases.extend(args
         .windows(2)
         .filter(|w| w[0] == "--atlas")
         .map(|w| {
@@ -111,9 +176,8 @@ async fn main() {
             let n = |s: &str| s.parse::<i32>().ok().filter(|n| *n > 0).unwrap_or_else(|| bad_atlas(a));
             let base = hosted_config(data_dir.join(format!("atlas-{name}.db")), palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
             let snapshots = base.snapshots.is_some();
-            Atlas { name: name.into(), seed: seed.parse().unwrap_or_else(|_| bad_atlas(a)), size: [n(wd), n(ht)], base, data: data_dir.clone(), snapshots }
-        })
-        .collect();
+            Atlas { name: name.into(), seed: seed.parse().unwrap_or_else(|_| bad_atlas(a)), size: [n(wd), n(ht)], base, data: data_dir.clone(), snapshots, planet: None, places: Vec::new(), landing: None, aliases: Vec::new(), keep: false }
+        }));
     let host = Host::start(specs, Options { idle, instances, atlases }).await.unwrap_or_else(|e| panic!("vox-host: {e}"));
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| panic!("can't listen on {listen}: {e}"));
     let names = if host.ids().is_empty() { "no worlds yet (an atlas's tiles are made when visited)".to_string() } else { host.ids().join(", ") };
@@ -136,6 +200,16 @@ async fn main() {
 
 fn bad_atlas(a: &str) -> ! {
     panic!("--atlas {a}: <name>=<width>x<height>[@<seed>], such as earth=40x30@7")
+}
+
+/// The names a world answers to besides its id: its `@<alias>`, and for Limbo the old name
+/// `void`, kept for one release so old links and clients still reach it (ADR 0008).
+fn world_aliases(id: &str, alias: Option<String>) -> Vec<String> {
+    let mut out: Vec<String> = alias.into_iter().collect();
+    if id == "limbo" {
+        out.push("void".into());
+    }
+    out
 }
 
 /// `<id>[=<seed>][@<alias>]`.
@@ -185,7 +259,15 @@ fn find_data() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_world;
+    use super::{parse_world, world_aliases};
+
+    #[test]
+    fn limbo_answers_to_void() {
+        assert_eq!(world_aliases("limbo", Some("7780".into())), vec!["7780".to_string(), "void".to_string()]);
+        assert_eq!(world_aliases("limbo", None), vec!["void".to_string()]);
+        assert_eq!(world_aliases("yard", Some("7781".into())), vec!["7781".to_string()]);
+        assert!(world_aliases("yard", None).is_empty());
+    }
 
     #[test]
     fn world_flags() {

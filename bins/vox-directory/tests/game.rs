@@ -357,6 +357,44 @@ async fn raid_parties_in_rules() {
     assert_eq!(parties, want);
 }
 
+/// A world's rules request with the doorway addresses it asks about (the `urls` query: a JSON array).
+async fn ask_rules(base: &str, world: &str, urls: Value) -> Value {
+    Client::new().get(format!("{base}/api/world/{world}/rules")).query(&[("urls", urls.to_string())]).bearer_auth(SECRET).send().await.unwrap().json().await.unwrap()
+}
+
+#[tokio::test]
+async fn doorways_to_other_hosts_in_rules() {
+    let (_d, base) = serve().await;
+    // the Void reports (it is live); the Yard is listed but has not reported; 7790 is listed nowhere
+    report(&base, "void", json!([])).await;
+    let r = ask_rules(
+        &base,
+        "void",
+        json!(["wss://other.example/w/7780/ws", "wss://other.example/w/7781/ws", "wss://other.example/w/7790/ws", ":7780", "/w/7780/ws"]),
+    )
+    .await;
+    // only the addresses on other hosts are answered, in the order asked
+    assert_eq!(
+        r["ways"],
+        json!([
+            { "url": "wss://other.example/w/7780/ws", "known": true, "live": true },
+            { "url": "wss://other.example/w/7781/ws", "known": true, "live": false },
+            { "url": "wss://other.example/w/7790/ws", "known": false, "live": false },
+        ])
+    );
+    // a rules request with no `urls` (an older world) asks about none, and still gets its rules
+    let r = rules(&base, "void").await;
+    assert_eq!(r["ways"], json!([]));
+    assert!(r["plots"].is_array());
+    // a `urls` that is not the list asks about none; over the caps, the rest are left out
+    let long = format!("wss://other.example/w/{}/ws", "x".repeat(600));
+    let many: Vec<String> = (0..70).map(|i| format!("wss://other.example/w/{i}/ws")).chain([long]).collect();
+    let r = ask_rules(&base, "void", json!(many)).await;
+    assert_eq!(r["ways"].as_array().unwrap().len(), 64, "at most 64 asked about");
+    let r = Client::new().get(format!("{base}/api/world/void/rules")).query(&[("urls", "not json")]).bearer_auth(SECRET).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(r["ways"], json!([]));
+}
+
 #[test]
 fn world_ids() {
     assert_eq!(vox_directory::world_id("The Void"), "void");

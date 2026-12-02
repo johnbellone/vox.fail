@@ -1,4 +1,4 @@
-// Signed in: who you are, the way into the Void, and the desktop app.
+// Signed in: who you are, the way in, and the desktop app.
 
 import { Anchor, Avatar, Button, CopyButton, Divider, Group, Stack, Text, Title } from "@mantine/core";
 import { useEffect, useState } from "react";
@@ -39,7 +39,7 @@ export function SignedIn({ me, onSignOut, onChanged }: { me: Me; onSignOut: () =
 
       <Stack gap="xs">
         <Button component="a" href="/play" size="lg">
-          Enter the Void
+          Play
         </Button>
         <Button component="a" href="/create" variant="default">
           Change your character

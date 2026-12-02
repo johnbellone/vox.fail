@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""End to end in a browser: make an account, make a character, walk into the Void.
+"""End to end in a browser: make an account, make a character, walk into Limbo.
 
-Needs a directory on :7700 and the Void on :7780 started with the directory's key, and the
+Needs a directory on :7700 and Limbo on :7780 (data/levels/limbo.json) started with the directory's key, and the
 browser client built (tools/dev/build_web.sh). Uses Chromium with WebGPU on SwiftShader, on a
 display (DISPLAY=:99 with Xvfb on a server).
 

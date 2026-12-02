@@ -56,10 +56,10 @@ async fn main() {
     let mut worlds: Vec<WorldInfo> = all("--world").iter().filter_map(|w| WorldInfo::parse(w)).collect();
     if worlds.is_empty() {
         worlds.push(WorldInfo {
-            id: "void".into(),
-            name: "The Void".into(),
+            id: "limbo".into(),
+            name: "Limbo".into(),
             url: ":7780".into(),
-            about: "Where everyone arrives: a bright, endless floor in white fog.".into(),
+            about: "Where you wait before you spawn: an endless white space.".into(),
         });
     }
     // the tag shows on `GET /api/version`; anything that isn't a tag is left out, not shown as is

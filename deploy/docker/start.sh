@@ -38,18 +38,30 @@ if [ -z "${VOX_SKIP_KEY:-}" ]; then
   unset VOX_DIRECTORY_KEY key # the servers don't need it in their environment
 fi
 
-# 2. restore: the directory, and each world named in host.args (--world <id>@<port>)
+# 2. restore: the directory, and each world named in host.args (--world <id>@<port>), and each
+# world's tile list (atlas-<id>.db, written by vox-host as tiles are made; a planet's tiles, or an
+# atlas's)
 names=(directory)
+hosts=()
 if [ -f "$ETC/host.args" ]; then
   while IFS= read -r line; do
-    [[ "$line" =~ ^[a-z0-9-]+@[0-9]+$ ]] && names+=("${line%@*}")
+    if [[ "$line" =~ ^[a-z0-9-]+@[0-9]+$ ]]; then
+      hosts+=("${line%@*}")
+      names+=("${line%@*}" "atlas-${line%@*}")
+    fi
   done < "$ETC/host.args"
 fi
-# more databases to restore by name (tests). Only top-level <name>.db: Litestream also
-# replicates folders (atlas tiles, atlas-<name>/<i>-<j>.db), which an atlas on vox.fail would
-# have to restore too.
+# more databases to restore by name (tests): top-level <name>.db only. The tiles in folders
+# (atlas-<name>/<i>-<j>.db) are restored in step 2b, from each tile list.
 read -ra extra <<<"${VOX_RESTORE_EXTRA:-}"
 names+=("${extra[@]}")
+
+# The yard became the planet home (ADR 0008): its landing tile holds the yard as a place made
+# from its level, so yard.db is no longer restored or used; its copy stays in R2 as a backup.
+# The Void became Limbo (ADR 0008, decision 13). Limbo starts new from its own level: the Void's
+# saved world (void.db in R2) would bring back its pillars and doorways and none of Limbo's
+# settings (a world is seeded once). Its copy stays in R2, untouched, as a backup.
+
 for n in "${names[@]}"; do
   [[ "$n" =~ ^[A-Za-z0-9_-]+$ ]] || die "not a database name: $n"
   db="$VOX_DATA/$n.db"
@@ -61,6 +73,27 @@ for n in "${names[@]}"; do
     "s3://$VOX_R2_BUCKET/$VOX_R2_PREFIX/$n.db?endpoint=$VOX_R2_ENDPOINT" \
     || die "restoring $n.db from R2 failed"
   if [ -e "$db" ]; then say "restored $n.db"; else say "no copy of $n.db in R2 yet: it starts new"; fi
+done
+
+# 2b. the tiles made on each world named in host.args: its tile list names the databases in
+# atlas-<id>/, and each one is restored when R2 has it. An id from the list is checked before it
+# becomes part of a path.
+for id in "${hosts[@]}"; do
+  list="$VOX_DATA/atlas-$id.db"
+  if [ ! -e "$list" ]; then continue; fi
+  tiles="$("$BIN/vox-host" --list-tiles "$list")" || die "can't read the tile list $list"
+  while IFS= read -r tile; do
+    [ -n "$tile" ] || continue
+    [[ "$tile" =~ ^atlas-$id-([0-9]+-[0-9]+)$ ]] || die "the tile list $list names a strange tile: $tile"
+    rel="${BASH_REMATCH[1]}"
+    db="$VOX_DATA/atlas-$id/$rel.db"
+    if [ -e "$db" ]; then continue; fi
+    mkdir -p "$(dirname "$db")"
+    "$BIN/litestream" restore -if-replica-exists -o "$db" \
+      "s3://$VOX_R2_BUCKET/$VOX_R2_PREFIX/atlas-$id/$rel.db?endpoint=$VOX_R2_ENDPOINT" \
+      || die "restoring atlas-$id/$rel.db from R2 failed"
+    if [ -e "$db" ]; then say "restored atlas-$id/$rel.db"; fi
+  done <<< "$tiles"
 done
 
 # 3. replicate, with the servers as Litestream's child

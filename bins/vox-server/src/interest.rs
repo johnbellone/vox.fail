@@ -42,7 +42,7 @@ impl Limits {
 }
 
 /// Squared distance between two chunks, in chunks.
-fn dist2(a: ChunkKey, b: ChunkKey) -> i64 {
+pub(crate) fn dist2(a: ChunkKey, b: ChunkKey) -> i64 {
     (0..3).map(|i| (a.0[i] as i64 - b.0[i] as i64).pow(2)).sum()
 }
 
@@ -59,12 +59,16 @@ pub struct Interest {
     sent: HashSet<ChunkKey>,
     /// bytes it may be sent now
     tokens: f64,
+    /// whether the chunks past a planet tile's bounds that this view wants are all made and queued
+    /// (`world.rs`, `stream_borrowed`). Cleared when the view moves, so they are worked out again;
+    /// a view that stands still is then not walked each tick.
+    outside_done: bool,
 }
 
 impl Interest {
     /// A view, clamped to `limits` and to what any world allows.
     pub fn new(view: View, limits: Limits, bounds: Bounds) -> Interest {
-        let mut i = Interest { view, wanted: HashSet::new(), pending: VecDeque::new(), queued: HashSet::new(), sent: HashSet::new(), tokens: 0.0 };
+        let mut i = Interest { view, wanted: HashSet::new(), pending: VecDeque::new(), queued: HashSet::new(), sent: HashSet::new(), tokens: 0.0, outside_done: false };
         i.set_view(view, limits, bounds);
         i
     }
@@ -94,6 +98,7 @@ impl Interest {
         if same {
             return false;
         }
+        self.outside_done = false;
         let r = v.radius as i32;
         let c = v.centre.0;
         // the world's height in chunks: nothing is wanted above or below it
@@ -167,6 +172,50 @@ impl Interest {
         self.wanted.contains(&k)
     }
 
+    /// Whether chunk `k`'s box lies outside `bounds` in x or z (its height is cut by the view
+    /// already). A chunk is inside only when all of it is.
+    pub fn wanted_outside(&self, bounds: Bounds) -> Vec<ChunkKey> {
+        let c = self.view.centre;
+        let inside = |v: i32, lo: i32, hi: i32| {
+            let (a, b) = (i64::from(v) * i64::from(CHUNK), (i64::from(v) + 1) * i64::from(CHUNK));
+            a >= i64::from(lo) && b <= i64::from(hi)
+        };
+        // most views lie wholly inside the bounds: the square round the centre that holds every
+        // wanted chunk is checked first, so they cost no walk over the sphere
+        let r = i32::from(self.view.radius);
+        let (x_in, z_in) = (
+            inside(c.0[0] - r, bounds.lo[0], bounds.hi[0]) && inside(c.0[0] + r, bounds.lo[0], bounds.hi[0]),
+            inside(c.0[2] - r, bounds.lo[2], bounds.hi[2]) && inside(c.0[2] + r, bounds.lo[2], bounds.hi[2]),
+        );
+        if x_in && z_in {
+            return Vec::new();
+        }
+        let mut out: Vec<ChunkKey> = self
+            .wanted
+            .iter()
+            .copied()
+            .filter(|k| !inside(k.0[0], bounds.lo[0], bounds.hi[0]) || !inside(k.0[2], bounds.lo[2], bounds.hi[2]))
+            .collect();
+        // the tie-break makes the order the same every time (the set's order is not)
+        out.sort_by_key(|k| (dist2(*k, c), k.0));
+        out
+    }
+
+    /// Whether the chunks past the bounds this view wants are all made and queued (see the field).
+    pub fn outside_done(&self) -> bool {
+        self.outside_done
+    }
+
+    /// Records whether those chunks are all made and queued.
+    pub fn set_outside_done(&mut self, done: bool) {
+        self.outside_done = done;
+    }
+
+    /// The view's centre, as `set_view` clamped it.
+    pub fn centre(&self) -> ChunkKey {
+        self.view.centre
+    }
+
     /// The radius granted, in chunks.
     pub fn radius(&self) -> u16 {
         self.view.radius
@@ -201,6 +250,13 @@ impl Interest {
             self.pending.retain(|q| *q != k);
         }
         self.sent.insert(k);
+    }
+
+    /// Chunk `k` changed where the player holds it (a neighbour's edit past a planet tile's edge):
+    /// it is forgotten as sent, and queued again if the view wants it.
+    pub fn resend(&mut self, k: ChunkKey) {
+        self.sent.remove(&k);
+        self.queue([k]);
     }
 
     /// Whether the player holds chunk `k`.
@@ -260,6 +316,26 @@ mod tests {
         low.set_view(view([100, 0, 0], 4), LIMITS, short);
         assert!(!low.in_view(ChunkKey([0, 0, 0])), "the old view is gone");
         assert!(low.in_view(ChunkKey([100, 0, 0])));
+    }
+
+    #[test]
+    fn wanted_outside_is_the_wanted_chunks_past_the_bounds_nearest_first() {
+        // a planet tile's own chunks: -16..16 across, as its bounds are -512..512 blocks
+        let tile = Bounds { lo: [-512, -512, -512], hi: [512, 8192, 512] };
+        let i = Interest::new(view([15, 0, 0], 4), LIMITS, tile);
+        let out = i.wanted_outside(tile);
+        assert_eq!(out[0], ChunkKey([16, 0, 0]), "nearest first");
+        assert!(out.iter().all(|k| k.0[0] >= 16), "only past the east edge: {out:?}");
+        assert_eq!(out.len(), i.wanted.iter().filter(|k| k.0[0] >= 16).count(), "every one wanted past it");
+        let c = ChunkKey([15, 0, 0]);
+        assert!(out.windows(2).all(|w| dist2(w[0], c) <= dist2(w[1], c)));
+        // the other sides, and a view wholly inside the bounds, give nothing
+        let south = Interest::new(view([0, 0, -15], 4), LIMITS, tile);
+        assert!(south.wanted_outside(tile).iter().all(|k| k.0[2] < -16));
+        assert!(!south.wanted_outside(tile).is_empty());
+        assert!(i.wanted_outside(bounds()).is_empty(), "nothing is past a wide world");
+        let inside = Interest::new(view([0, 0, 0], 4), LIMITS, tile);
+        assert!(inside.wanted_outside(tile).is_empty());
     }
 
     #[test]

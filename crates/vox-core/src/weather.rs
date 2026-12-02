@@ -22,11 +22,16 @@
 //!    ground's relief: `docs/design/ground-relief.md`) and warm, dry, windy air dries them.
 //!    It runs at a game's pace, not nature's: steady rain fills them in minutes, not hours.
 //!
-//! The grid repeats across x and z, so the weather has no edge (like the world's fog), and it
-//! is deterministic: the same climate, start and steps give the same weather. A world server
-//! runs it and sends keyframes; players run it too between keyframes.
+//! A plain grid repeats across x and z, so its weather has no edge (like the world's fog). A
+//! planet tile's grid (with forcing, see [`Forcing`]) has open edges instead: the air from beyond
+//! the grid is the planet's air at the nearest edge column, and each column is pulled to the
+//! planet's sky there, not to one climate. Either way it is deterministic: the same climate,
+//! start and steps give the same weather. A world server runs it and sends keyframes; players run
+//! it too between keyframes.
 
 use serde::{Deserialize, Serialize};
+
+use crate::BLOCK_M;
 
 const G: f32 = 9.81;
 /// latent heat of vaporisation, J/kg
@@ -186,6 +191,23 @@ const SNOW_FILL_SECS: f32 = 1200.0;
 /// Snow melts (a share of full, a second) per degree above 0.5 °C: a full cover goes in about
 /// fifteen minutes at +5 °C, which is 4.5 degrees above the line.
 const MELT_PER_DEG: f32 = 1.0 / (900.0 * 4.5);
+/// A planet tile's catch-up (`Weather::catch_up`) walks the closed time in steps of this many
+/// planet seconds, and looks back at most a week: a longer closed time keeps only the last week's.
+const CATCH_UP_STEP: f64 = 600.0;
+const CATCH_UP_MAX: f64 = 7.0 * 86_400.0;
+/// A catch-up reads the planet's sky on a coarse grid of this many columns a side, 16 reads a step
+/// on any grid: a week on a full 32 × 32 grid would be about a million reads otherwise, on every open.
+const CATCH_UP_SAMPLES: usize = 4;
+
+/// The column a catch-up reads for coarse block `a` of `m` blocks over `n` columns: the block's middle.
+fn coarse_column(n: usize, m: usize, a: usize) -> usize {
+    ((2 * a + 1) * n / (2 * m)).min(n - 1)
+}
+
+/// The coarse block (of `m`) that column `i` of `n` is in.
+fn coarse_block(n: usize, m: usize, i: usize) -> usize {
+    (i * m / n).min(m - 1)
+}
 
 /// How fast puddles dry (a share of full, a second) in air this warm (°C), this damp (0-1) and
 /// this windy (m/s). Frozen ones barely do.
@@ -234,6 +256,34 @@ pub struct Air {
     pub pressure: f32,
 }
 
+/// The most columns a side a forced grid may have (64 × 64 in all). Each column's planet sky is
+/// worked out every `Forcing::every` seconds, so a grid from a bad server's keyframe must not make
+/// the client compute a million columns. A server's own tile grid is 32 × 32, well under this.
+pub const MAX_FORCED_SIDE: usize = 64;
+
+/// A planet tile's forcing (ADR 0008 decision 8, `docs/design/planet.md` "Local weather"): the
+/// planet's sky over the grid, so each column is pulled to the planet's weather there instead of
+/// one climate, and the grid's edges take in the planet's air instead of wrapping. Attached with
+/// [`Weather::set_forcing`]; keyframes do not carry it.
+#[derive(Clone)]
+pub struct Forcing {
+    /// the planet's large-scale air by map column and planet time
+    pub sky: std::sync::Arc<dyn crate::planet::PlanetWeather>,
+    /// the map block of the grid's corner (x, z): the tile's origin plus the grid's origin, in
+    /// blocks. Column `i` is centred at `corner + (i + 0.5) * cell` (cell in m, a block is `BLOCK_M`).
+    pub corner: [i32; 2],
+    /// planet time at `Weather.time == 0`
+    pub t0: f64,
+    /// the column targets are worked out again every this many seconds of weather time
+    pub every: f32,
+}
+
+impl std::fmt::Debug for Forcing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Forcing").field("corner", &self.corner).field("t0", &self.t0).field("every", &self.every).finish_non_exhaustive()
+    }
+}
+
 /// The simulated air over a world.
 #[derive(Clone, Debug)]
 pub struct Weather {
@@ -262,6 +312,14 @@ pub struct Weather {
     pub ground: Vec<f32>,
     /// snow cover on the ground per column, 0-1 (the block-state snow field)
     pub snow: Vec<f32>,
+    /// the planet's forcing, when this is a planet tile's air (see [`Forcing`])
+    pub forcing: Option<Forcing>,
+    /// per column, the Climate the air is pulled to (the planet's sky there); with forcing only
+    col: Vec<Climate>,
+    /// per column, the ground's height there, m; with forcing only
+    col_ground: Vec<f32>,
+    /// the weather time the column targets were last worked out
+    col_at: f64,
     seed: u32,
 }
 
@@ -319,22 +377,13 @@ impl Weather {
             // a world whose climate keeps its ground soaked starts with water in its dips
             ground: vec![start_puddles(climate.wetness); n[0] * n[2]],
             snow: vec![0.0; n[0] * n[2]],
+            forcing: None,
+            col: Vec::new(),
+            col_ground: Vec::new(),
+            col_at: f64::NEG_INFINITY,
             seed,
         };
-        let wind = climate.wind();
-        for k in 0..w.nz {
-            for j in 0..w.ny {
-                for i in 0..w.nx {
-                    let c = w.idx(i, j, k);
-                    let (t, q) = w.climate_air(j);
-                    w.t[c] = t;
-                    w.q[c] = q;
-                    let f = w.profile(j);
-                    w.u[c] = wind[0] * f;
-                    w.v[c] = wind[1] * f;
-                }
-            }
-        }
+        w.reset_air();
         w
     }
 
@@ -347,9 +396,129 @@ impl Weather {
         (j as f32 + 0.5) * self.cell[1]
     }
 
-    /// Pressure at a layer, hPa.
-    fn pressure(&self, j: usize) -> f32 {
-        self.climate.pressure * (-(self.climate.ground + self.height(j)) / 8400.0).exp()
+    /// The column's Climate: its target with forcing (the planet's sky there), the one climate
+    /// without. Callers ask for a column, so a hand-built world and a planet's tile share one path.
+    fn climate_of(&self, i: usize, k: usize) -> &Climate {
+        if self.forcing.is_some() {
+            // a column with no target yet reads the climate (`set_forcing` makes them first)
+            self.col.get(k * self.nx + i).unwrap_or(&self.climate)
+        } else {
+            &self.climate
+        }
+    }
+
+    /// Where the ground is under a column, m: the planet's with forcing, the climate's without.
+    fn ground_of(&self, i: usize, k: usize) -> f32 {
+        if self.forcing.is_some() {
+            self.col_ground.get(k * self.nx + i).copied().unwrap_or(self.climate.ground)
+        } else {
+            self.climate.ground
+        }
+    }
+
+    /// Pressure at a layer of a column, hPa: the column's surface pressure, lowered by the height
+    /// of the layer above the column's ground.
+    fn pressure(&self, i: usize, k: usize, j: usize) -> f32 {
+        self.climate_of(i, k).pressure * (-(self.ground_of(i, k) + self.height(j)) / 8400.0).exp()
+    }
+
+    /// The column nearest a cell position (in cell units), as (i, k). Without forcing the grid
+    /// wraps in x and z. With forcing its edge columns are the nearest: the air beyond them is the
+    /// planet's, not the far side's.
+    fn nearest_column(&self, x: f32, z: f32) -> (usize, usize) {
+        let (i, k) = (x.round(), z.round());
+        if self.forcing.is_some() {
+            (i.clamp(0.0, (self.nx - 1) as f32) as usize, k.clamp(0.0, (self.nz - 1) as f32) as usize)
+        } else {
+            (i.rem_euclid(self.nx as f32) as usize, k.rem_euclid(self.nz as f32) as usize)
+        }
+    }
+
+    /// Whether this grid is small enough to be forced: at most [`MAX_FORCED_SIDE`] columns a side.
+    pub fn forcing_fits(&self) -> bool {
+        self.nx <= MAX_FORCED_SIDE && self.nz <= MAX_FORCED_SIDE
+    }
+
+    /// Attaches a planet's forcing, or takes it off (`None`, which leaves the air as it is). With
+    /// forcing the column targets are worked out now and the air starts at them, as a new weather
+    /// starts at its climate's air: call it on a new weather, before it steps. A grid over
+    /// [`MAX_FORCED_SIDE`] (see [`Weather::forcing_fits`]) is refused: nothing is attached, and this
+    /// returns false so the caller can log it. Otherwise it returns true.
+    pub fn set_forcing(&mut self, forcing: Option<Forcing>) -> bool {
+        if forcing.is_some() && !self.forcing_fits() {
+            return false;
+        }
+        self.forcing = forcing;
+        if self.forcing.is_some() {
+            self.refresh_columns();
+            // the dips start as full as the planet keeps each column (its own wetness, not one climate's)
+            for (g, c) in self.ground.iter_mut().zip(&self.col) {
+                *g = start_puddles(c.wetness);
+            }
+            self.reset_air();
+        }
+        true
+    }
+
+    /// The map block a grid column is centred on, for a forcing whose corner is `corner`.
+    fn column_block(&self, corner: [i32; 2], i: usize, k: usize) -> (i32, i32) {
+        // map blocks: the cell's size in metres over a block's length
+        let x = corner[0] + ((i as f32 + 0.5) * self.cell[0] / BLOCK_M).round() as i32;
+        let z = corner[1] + ((k as f32 + 0.5) * self.cell[2] / BLOCK_M).round() as i32;
+        (x, z)
+    }
+
+    /// Works the column targets out again once they are `every` seconds old, or when missing.
+    fn refresh_columns_if_due(&mut self) {
+        let Some(f) = &self.forcing else { return };
+        let due = self.time - self.col_at >= f64::from(f.every);
+        if due || self.col.len() != self.nx * self.nz {
+            self.refresh_columns();
+        }
+    }
+
+    /// The planet's sky at each column's centre, now, put through `Climate::sane`. The ground is
+    /// kept as the planet gives it: `sane` holds the ground to ±100 m, and a planet's ground runs
+    /// higher; the air is measured from the ground there (`ground_of`). The planet gives the ground
+    /// from sea level, but the air's heights (`to_cells`, the client's and the server's) are from
+    /// y = 0, so the ground is moved up by the sea's height here: or the air would sit that much low.
+    fn refresh_columns(&mut self) {
+        let Some(f) = &self.forcing else { return };
+        let t = f.t0 + self.time;
+        let sea = crate::terrain::SEA as f32 * BLOCK_M;
+        let mut col = Vec::with_capacity(self.nx * self.nz);
+        let mut col_ground = Vec::with_capacity(self.nx * self.nz);
+        for k in 0..self.nz {
+            for i in 0..self.nx {
+                let (x, z) = self.column_block(f.corner, i, k);
+                let raw = f.sky.sky(x, z, t).climate;
+                let ground = (if raw.ground.is_finite() { raw.ground } else { 0.0 }) + sea;
+                col.push(Climate { ground, ..raw.sane() });
+                col_ground.push(ground);
+            }
+        }
+        self.col = col;
+        self.col_ground = col_ground;
+        self.col_at = self.time;
+    }
+
+    /// Sets the air to the targets (with forcing) or to the climate's own air (without): where a
+    /// new weather starts.
+    fn reset_air(&mut self) {
+        for k in 0..self.nz {
+            for j in 0..self.ny {
+                for i in 0..self.nx {
+                    let c = self.idx(i, j, k);
+                    let (t, q) = self.climate_air(i, k, j);
+                    self.t[c] = t;
+                    self.q[c] = q;
+                    let f = self.profile(j);
+                    let wind = self.climate_of(i, k).wind();
+                    self.u[c] = wind[0] * f;
+                    self.v[c] = wind[1] * f;
+                }
+            }
+        }
     }
 
     /// The prevailing wind's share at a layer (a log profile, 1 at 10 m).
@@ -357,21 +526,26 @@ impl Weather {
         ((self.height(j) + Z0) / Z0).ln() / ((10.0 + Z0) / Z0).ln()
     }
 
-    /// The climate's temperature and vapour at a layer.
-    fn climate_air(&self, j: usize) -> (f32, f32) {
-        let t = self.climate.temperature - 0.0065 * self.height(j);
-        let q = self.climate.humidity * saturation(t, self.pressure(j));
+    /// The column's temperature and vapour at a layer (its target's, see `climate_of`).
+    fn climate_air(&self, i: usize, k: usize, j: usize) -> (f32, f32) {
+        let c = self.climate_of(i, k);
+        let t = c.temperature - 0.0065 * self.height(j);
+        let q = c.humidity * saturation(t, self.pressure(i, k, j));
         (t, q)
     }
 
-    /// Trilinear sample of a field at a position in cells (periodic in x and z).
+    /// Trilinear sample of a field at a position in cells: periodic in x and z for a plain grid,
+    /// clamped to the edge columns with forcing (open edges, see the module doc).
     fn sample_field(&self, f: &[f32], x: f32, y: f32, z: f32) -> f32 {
         let y = y.clamp(0.0, (self.ny - 1) as f32);
         let (i0, j0, k0) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
         let (fx, fy, fz) = (x - x.floor(), y - y.floor(), z - z.floor());
         let (nx, ny, nz) = (self.nx as i32, self.ny as i32, self.nz as i32);
+        // with forcing the grid does not wrap: the edge column stands for the air beyond it
+        let forced = self.forcing.is_some();
         let at = |i: i32, j: i32, k: i32| {
-            f[self.idx(i.rem_euclid(nx) as usize, j.clamp(0, ny - 1) as usize, k.rem_euclid(nz) as usize)]
+            let (i, k) = if forced { (i.clamp(0, nx - 1), k.clamp(0, nz - 1)) } else { (i.rem_euclid(nx), k.rem_euclid(nz)) };
+            f[self.idx(i as usize, j.clamp(0, ny - 1) as usize, k as usize)]
         };
         let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
         let c00 = l(at(i0, j0, k0), at(i0 + 1, j0, k0), fx);
@@ -383,11 +557,11 @@ impl Weather {
 
     /// Where a world position (m) is in cell units (cell centres at whole numbers).
     fn to_cells(&self, p: [f32; 3]) -> [f32; 3] {
-        [
-            (p[0] - self.origin[0]) / self.cell[0] - 0.5,
-            (p[1] - self.climate.ground) / self.cell[1] - 0.5,
-            (p[2] - self.origin[1]) / self.cell[2] - 0.5,
-        ]
+        let x = (p[0] - self.origin[0]) / self.cell[0] - 0.5;
+        let z = (p[2] - self.origin[1]) / self.cell[2] - 0.5;
+        // the height is measured from the ground under the column (the planet's, with forcing)
+        let (i, k) = self.nearest_column(x, z);
+        [x, (p[1] - self.ground_of(i, k)) / self.cell[1] - 0.5, z]
     }
 
     /// The air at a world position (m).
@@ -397,13 +571,11 @@ impl Weather {
         let q = self.sample_field(&self.q, x, y, z);
         let qc = self.sample_field(&self.qc, x, y, z).max(0.0);
         let j = y.clamp(0.0, (self.ny - 1) as f32) as usize;
-        let pr = self.pressure(j);
+        let (i, k) = self.nearest_column(x, z);
+        let pr = self.pressure(i, k, j);
         let rh = (q / saturation(t, pr)).clamp(0.0, 1.0);
         let lwc = qc * RHO * 1000.0;
-        let column = {
-            let (i, k) = (x.round().rem_euclid(self.nx as f32) as usize, z.round().rem_euclid(self.nz as f32) as usize);
-            k * self.nx + i
-        };
+        let column = k * self.nx + i;
         let col = self.rain.get(column).copied().unwrap_or(0.0);
         Air {
             temperature: t,
@@ -434,7 +606,8 @@ impl Weather {
         let t = self.sample_field(&self.t, x, y, z);
         let q = self.sample_field(&self.q, x, y, z);
         let j = y.clamp(0.0, (self.ny - 1) as f32) as usize;
-        (q / saturation(t, self.pressure(j))).clamp(0.0, 1.0)
+        let (i, k) = self.nearest_column(x, z);
+        (q / saturation(t, self.pressure(i, k, j))).clamp(0.0, 1.0)
     }
 
     /// Advance by `dt` seconds (any size; long steps are cut into pieces of at most 2 s).
@@ -446,6 +619,7 @@ impl Weather {
     }
 
     fn substep(&mut self, dt: f32) {
+        self.refresh_columns_if_due();
         self.force(dt);
         self.advect(dt);
         self.buoyancy(dt);
@@ -456,13 +630,74 @@ impl Weather {
         self.time += dt as f64;
     }
 
+    /// Brings the snow and puddles up to planet time `to_t`, as if a forced weather had run on from
+    /// planet time `from_t`: a planet's tile that was closed snowed and rained while nobody was
+    /// there. Walks at most a week back (`CATCH_UP_MAX`) in steps of `CATCH_UP_STEP`. The planet's
+    /// sky is read on a coarse grid of `CATCH_UP_SAMPLES` by `CATCH_UP_SAMPLES` columns (the middle
+    /// of each block of columns), and each column takes the reading of the block it is in: its rain
+    /// (mm/h) and whether it falls as snow, and the air just above the ground, under the same rules
+    /// and constants as `snowpack` and `puddles`, so a short catch-up and a long run agree in kind.
+    /// The air itself is not moved on. Pure: no clock.
+    /// Without forcing, or with `to_t` not after `from_t`, it does nothing.
+    pub fn catch_up(&mut self, from_t: f64, to_t: f64) {
+        let Some(f) = &self.forcing else { return };
+        if !from_t.is_finite() || !to_t.is_finite() || to_t <= from_t {
+            return;
+        }
+        let (sky, corner) = (f.sky.clone(), f.corner);
+        let start = from_t.max(to_t - CATCH_UP_MAX);
+        let steps = ((to_t - start) / CATCH_UP_STEP).ceil() as u64;
+        // the lowest layer, as `substep` reads it
+        let air_height = self.height(0);
+        let wind_scale = self.profile(0);
+        let (sx, sz) = (CATCH_UP_SAMPLES.min(self.nx), CATCH_UP_SAMPLES.min(self.nz));
+        // one reading a coarse block a step, rows of x within rows of z: climate, rain, snow
+        let mut samples: Vec<(Climate, f32, bool)> = Vec::with_capacity(sx * sz);
+        for n in 0..steps {
+            let t = start + n as f64 * CATCH_UP_STEP;
+            let dt = (to_t - t).min(CATCH_UP_STEP) as f32;
+            samples.clear();
+            for b in 0..sz {
+                for a in 0..sx {
+                    let (x, z) = self.column_block(corner, coarse_column(self.nx, sx, a), coarse_column(self.nz, sz, b));
+                    let s = sky.sky(x, z, t);
+                    let rain = if s.rain.is_finite() { s.rain.max(0.0) } else { 0.0 };
+                    samples.push((s.climate.sane(), rain, s.snow));
+                }
+            }
+            for k in 0..self.nz {
+                for i in 0..self.nx {
+                    let (c, rain, falls_snow) = samples[coarse_block(self.nz, sz, k) * sx + coarse_block(self.nx, sx, i)];
+                    let air = c.temperature - 0.0065 * air_height;
+                    let col = k * self.nx + i;
+                    // snow builds in falling snow and melts in air above the line (`snowpack`)
+                    let change = if falls_snow && rain > 0.05 {
+                        rain / SNOW_RAIN / SNOW_FILL_SECS * dt
+                    } else if air > 0.5 {
+                        -(air - 0.5) * MELT_PER_DEG * dt
+                    } else {
+                        0.0
+                    };
+                    let snow = self.snow[col] + change;
+                    self.snow[col] = if snow.is_finite() { snow.clamp(0.0, 1.0) } else { 0.0 };
+                    // rain fills the dips and the air dries them (`puddles`)
+                    let w = c.wind();
+                    let wind = w[0].hypot(w[1]) * wind_scale;
+                    let fill = rain / FILL_RAIN / FILL_SECS;
+                    let g = self.ground[col] + (fill - drying(air, c.humidity.clamp(0.0, 1.0), wind)) * dt;
+                    self.ground[col] = if g.is_finite() { g.clamp(0.0, 1.0) } else { 0.0 };
+                }
+            }
+        }
+    }
+
     /// Rain fills the ground's dips; warm, dry, windy air empties them (step 6).
     fn puddles(&mut self, dt: f32) {
-        let pr = self.pressure(0);
         for k in 0..self.nz {
             for i in 0..self.nx {
                 let c = self.idx(i, 0, k);
                 let (t, q) = (self.t[c], self.q[c]);
+                let pr = self.pressure(i, k, 0);
                 let rh = (q / saturation(t, pr)).clamp(0.0, 1.0);
                 let wind = self.u[c].hypot(self.v[c]);
                 let col = k * self.nx + i;
@@ -473,26 +708,46 @@ impl Weather {
         }
     }
 
+    /// The wind the gust noise is carried along by: the mean of the column targets with forcing,
+    /// the climate's own without. One wind for the whole grid keeps the gusts from tearing apart
+    /// where the planet's winds differ.
+    fn gust_wind(&self) -> [f32; 2] {
+        if self.forcing.is_none() || self.col.is_empty() {
+            let w = self.climate.wind();
+            return [w[0], w[1]];
+        }
+        let mut sum = [0.0f32; 2];
+        for c in &self.col {
+            let w = c.wind();
+            sum[0] += w[0];
+            sum[1] += w[1];
+        }
+        let n = self.col.len() as f32;
+        [sum[0] / n, sum[1] / n]
+    }
+
     fn force(&mut self, dt: f32) {
-        let c = self.climate;
-        let wind = c.wind();
         let t = self.time as f32;
         let gust_scale = 48.0; // m across a gust
         let px = (self.nx as f32 * self.cell[0] / gust_scale).round().max(1.0) as i32;
         let pz = (self.nz as f32 * self.cell[2] / gust_scale).round().max(1.0) as i32;
         let relax_wind = (dt / 40.0).min(1.0);
         let relax_climate = (dt / 1800.0).min(1.0);
-        // moist air keeps coming in when the climate is wetter than saturation (rain, storms)
-        let relax_inflow = (dt / if c.humidity > 1.0 { 400.0 } else { 1800.0 }).min(1.0);
         let relax_ground = (dt / 240.0).min(1.0);
         let relax_moist = (dt / 600.0).min(1.0);
+        let mean = self.gust_wind();
         for k in 0..self.nz {
             for j in 0..self.ny {
                 for i in 0..self.nx {
+                    // the column's own target with forcing (the planet's sky there), else the climate
+                    let c = *self.climate_of(i, k);
+                    let wind = c.wind();
+                    // moist air keeps coming in when the climate is wetter than saturation (rain, storms)
+                    let relax_inflow = (dt / if c.humidity > 1.0 { 400.0 } else { 1800.0 }).min(1.0);
                     let ci = self.idx(i, j, k);
-                    // gusts: noise carried along with the wind
-                    let gx = i as f32 / self.nx as f32 * px as f32 - wind[0] * t / gust_scale;
-                    let gz = k as f32 / self.nz as f32 * pz as f32 - wind[1] * t / gust_scale;
+                    // gusts: noise carried along with the grid's mean wind (see `gust_wind`)
+                    let gx = i as f32 / self.nx as f32 * px as f32 - mean[0] * t / gust_scale;
+                    let gz = k as f32 / self.nz as f32 * pz as f32 - mean[1] * t / gust_scale;
                     let gy = j as f32 * 0.3 + t / 25.0;
                     let g1 = noise(gx, gy, gz, px.max(pz), self.seed);
                     let g2 = noise(gx + 7.3, gy + 3.1, gz - 2.2, px.max(pz), self.seed ^ 0x9e37);
@@ -503,7 +758,7 @@ impl Weather {
                     self.u[ci] += (tu - self.u[ci]) * relax_wind;
                     self.v[ci] += (tv - self.v[ci]) * relax_wind;
                     // the air mass drifts back towards the climate
-                    let (ct, cq) = self.climate_air(j);
+                    let (ct, cq) = self.climate_air(i, k, j);
                     self.t[ci] += (ct - self.t[ci]) * relax_climate;
                     self.q[ci] += (cq - self.q[ci]) * relax_inflow;
                     if j == 0 {
@@ -511,7 +766,7 @@ impl Weather {
                         let patch = noise(i as f32 * 0.25, 0.5, k as f32 * 0.25, (self.nx / 4).max(1) as i32, self.seed ^ 0x51ed);
                         let ground_t = c.temperature + c.heating * (0.3 + 0.7 * self.sun) + patch * (0.6 + 0.4 * c.heating.abs());
                         self.t[ci] += (ground_t - self.t[ci]) * relax_ground;
-                        let qs = saturation(ground_t, self.pressure(0));
+                        let qs = saturation(ground_t, self.pressure(i, k, 0));
                         let target = c.wetness * qs;
                         if target > self.q[ci] {
                             self.q[ci] += (target - self.q[ci]) * relax_moist;
@@ -535,6 +790,22 @@ impl Weather {
                     let bx = i as f32 - self.u[c] * dt / self.cell[0];
                     let by = j as f32 - self.w[c] * dt / self.cell[1];
                     let bz = k as f32 - self.v[c] * dt / self.cell[2];
+                    // Open edges (with forcing): air from beyond the grid in x or z is the planet's air
+                    // at the nearest edge column, not the air from the far side (which wrapping would give)
+                    if self.forcing.is_some() && (bx < 0.0 || bx > (nx - 1) as f32 || bz < 0.0 || bz > (nz - 1) as f32) {
+                        let (ei, ek) = self.nearest_column(bx, bz);
+                        let (et, eq) = self.climate_air(ei, ek, j);
+                        let wind = self.climate_of(ei, ek).wind();
+                        let f = self.profile(j);
+                        out[0][c] = wind[0] * f;
+                        out[1][c] = wind[1] * f;
+                        out[2][c] = 0.0;
+                        out[3][c] = et;
+                        out[4][c] = eq;
+                        out[5][c] = 0.0;
+                        out[6][c] = 0.0;
+                        continue;
+                    }
                     out[0][c] = self.sample_field(&self.u, bx, by, bz);
                     out[1][c] = self.sample_field(&self.v, bx, by, bz);
                     out[2][c] = self.sample_field(&self.w, bx, by, bz);
@@ -621,9 +892,16 @@ impl Weather {
     fn project(&mut self, iterations: usize) {
         let (nx, ny, nz) = (self.nx as i32, self.ny as i32, self.nz as i32);
         let [dx, dy, dz] = self.cell;
+        // Without forcing the grid wraps in x and z. With forcing its edges are walls for the
+        // pressure: a neighbour past an edge is the edge cell itself (no gradient there). Wrapping
+        // would meet a planet tile's warm east edge with its cold west edge and drive a circulation
+        // between them; the edges' air is set from the planet at every step (`force`, `advect`).
+        let open = self.forcing.is_some();
         let at = |i: i32, j: i32, k: i32| -> Option<usize> {
             if j < 0 || j >= ny {
                 None
+            } else if open {
+                Some(((k.clamp(0, nz - 1) * ny + j) * nx + i.clamp(0, nx - 1)) as usize)
             } else {
                 Some(((k.rem_euclid(nz) * ny + j) * nx + i.rem_euclid(nx)) as usize)
             }
@@ -679,9 +957,9 @@ impl Weather {
     fn moisture(&mut self, dt: f32) {
         for k in 0..self.nz {
             for j in 0..self.ny {
-                let p = self.pressure(j);
                 for i in 0..self.nx {
                     let c = self.idx(i, j, k);
+                    let p = self.pressure(i, k, j);
                     let t = self.t[c];
                     let tk = t + 273.15;
                     let qs = saturation(t, p);
@@ -730,9 +1008,9 @@ impl Weather {
         let n = self.t.len() as f32;
         let mut s = [0.0f32; 5];
         for c in 0..self.t.len() {
-            let j = (c / self.nx) % self.ny;
+            let (i, j, k) = (c % self.nx, (c / self.nx) % self.ny, c / (self.nx * self.ny));
             s[0] += self.t[c];
-            s[1] += (self.q[c] / saturation(self.t[c], self.pressure(j))).min(1.0);
+            s[1] += (self.q[c] / saturation(self.t[c], self.pressure(i, k, j))).min(1.0);
             s[2] += self.qc[c] * RHO * 1000.0;
             s[3] += (self.u[c] * self.u[c] + self.v[c] * self.v[c] + self.w[c] * self.w[c]).sqrt();
         }
@@ -929,6 +1207,288 @@ mod tests {
             sum
         };
         assert!(worst < 0.05, "{worst} {total}");
+    }
+
+    #[test]
+    fn a_plain_weather_steps_as_before() {
+        // the numbers were recorded before the planet forcing was added: a weather with no
+        // forcing (every hand-built world) must not move by a bit
+        let mut w = small(Climate::preset("mist", 0.0).unwrap());
+        w.step(60.0);
+        assert_eq!(w.summary(), [10.881727, 0.96924156, 0.0, 1.6142757, 0.0]);
+        assert_eq!(
+            w.air([3.0, 4.0, -5.0]),
+            Air {
+                temperature: 11.04037,
+                humidity: 0.9658744,
+                dew_point: 10.518593,
+                wind: [0.72100705, 0.0015884262, -0.7002744],
+                cloud: 0.0,
+                rain: 0.0,
+                puddles: 0.416026,
+                snow: 0.0,
+                visibility: 7906.7783,
+                pressure: 1012.6986,
+            }
+        );
+        let mut w = small(Climate::preset("rain", 0.0).unwrap());
+        w.step(60.0);
+        assert_eq!(w.summary(), [13.620229, 1.0, 0.28636447, 5.399152, 2.7348623]);
+        let mut w = small(Climate::preset("fog", 0.0).unwrap());
+        w.step(60.0);
+        assert_eq!(w.summary(), [9.195748, 1.0, 0.17051528, 1.293193, 0.0]);
+        let mut w = Weather::new(Climate::default(), 1);
+        w.sun = 0.9;
+        w.step(120.0);
+        assert_eq!(w.summary(), [14.92388, 0.5967864, 0.0, 3.354306, 0.0]);
+        assert_eq!(w.air([10.0, 1.0, 20.0]).temperature, 15.692331);
+    }
+
+    use std::sync::Arc;
+
+    use crate::planet::{Formula, Params, Planet, PlanetWeather, Sky};
+    use crate::terrain::TILE;
+
+    /// A planet's sky for the tests: cold and wet on the west of the map (x < 0), warm and dry on
+    /// the east, with a wind of `.0` m/s from the west. The wind carries the west's air east in a
+    /// few seconds, so the pull test uses none.
+    struct Halves(f32);
+
+    impl PlanetWeather for Halves {
+        fn sky(&self, x: i32, _z: i32, _t: f64) -> Sky {
+            let west = x < 0;
+            sky_of(Climate {
+                temperature: if west { 0.0 } else { 12.0 },
+                humidity: if west { 1.0 } else { 0.3 },
+                wetness: if west { 0.9 } else { 0.1 },
+                wind_speed: self.0,
+                wind_from: 270.0,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// A planet's sky that is the same everywhere: 10 C, 1013 hPa, its ground `0` m up.
+    struct Flat(f32);
+
+    impl PlanetWeather for Flat {
+        fn sky(&self, _x: i32, _z: i32, _t: f64) -> Sky {
+            sky_of(Climate { temperature: 10.0, pressure: 1013.0, ground: self.0, ..Default::default() })
+        }
+    }
+
+    fn sky_of(climate: Climate) -> Sky {
+        Sky { climate, cloud: 0.0, rain: 0.0, snow: false, storm: 0.0, blizzard: 0.0, lightning: 0.0, sun: 0.0 }
+    }
+
+    /// A small forced weather: 8 × 4 × 8 cells of 8 × 5 × 8 m, its corner at map block (-128, -128),
+    /// so its columns are centred on x and z from -112 to 112 blocks.
+    fn forced_small(sky: impl PlanetWeather + 'static) -> Weather {
+        let mut w = Weather::with_grid(Climate::default(), 7, [8, 4, 8], [8.0, 5.0, 8.0], [-32.0, -32.0]);
+        w.set_forcing(Some(Forcing { sky: Arc::new(sky), corner: [-128, -128], t0: 0.0, every: 10.0 }));
+        w
+    }
+
+    #[test]
+    fn a_grid_over_the_cap_is_not_forced() {
+        // a grid one column over the cap: nothing is attached, and the weather is left as it was
+        let mut big = Weather::with_grid(Climate::default(), 7, [MAX_FORCED_SIDE + 1, 4, 8], [8.0, 5.0, 8.0], [-32.0, -32.0]);
+        assert!(!big.forcing_fits());
+        assert!(!big.set_forcing(Some(Forcing { sky: Arc::new(Flat(0.0)), corner: [-128, -128], t0: 0.0, every: 10.0 })));
+        assert!(big.forcing.is_none());
+        // the cap itself is allowed
+        let mut edge = Weather::with_grid(Climate::default(), 7, [MAX_FORCED_SIDE, 4, MAX_FORCED_SIDE], [8.0, 5.0, 8.0], [-32.0, -32.0]);
+        assert!(edge.forcing_fits());
+        assert!(edge.set_forcing(Some(Forcing { sky: Arc::new(Flat(0.0)), corner: [-128, -128], t0: 0.0, every: 10.0 })));
+        assert!(edge.forcing.is_some());
+    }
+
+    #[test]
+    fn forced_air_is_pulled_to_the_planets_sky() {
+        // the air starts 20 C too warm; with one sky everywhere (no contrast, so no overturning
+        // to mix it) the planet pulls every column to 10 C
+        let mut w = forced_small(Flat(0.0));
+        w.t.iter_mut().for_each(|t| *t = 30.0);
+        w.step(9000.0);
+        for k in 0..w.nz {
+            for i in 0..w.nx {
+                let t = w.t[w.idx(i, 0, k)];
+                assert!((t - 10.0).abs() < 1.0, "column {i}, {k}: {t} C against 10 C");
+            }
+        }
+    }
+
+    /// A planet's sky for the gradient test: 10 C at the map's middle, 1 K colder at its west edge
+    /// and 1 K warmer at its east (2 K across the 256 m grid, `x` in blocks), the same north to
+    /// south, with no wind and no ground heating: a slope like the planet's own, not a front.
+    struct Gradient;
+
+    impl PlanetWeather for Gradient {
+        fn sky(&self, x: i32, _z: i32, _t: f64) -> Sky {
+            let temperature = 10.0 + x.clamp(-512, 512) as f32 / 512.0;
+            sky_of(Climate { temperature, heating: 0.0, wind_speed: 0.0, ..Default::default() })
+        }
+    }
+
+    #[test]
+    fn a_gentle_gradient_holds_across_the_grid_for_ten_minutes() {
+        // a tile's grid at the planet's scale: 32 x 4 x 32 cells of 8 x 5 x 8 m, so 256 m across,
+        // its corner at map block -512 (4 layers, not 10, to keep the test quick)
+        let mut w = Weather::with_grid(Climate::default(), 7, [32, 4, 32], [8.0, 5.0, 8.0], [-128.0, -128.0]);
+        w.set_forcing(Some(Forcing { sky: Arc::new(Gradient), corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        // the air starts at each column's target
+        for k in 0..w.nz {
+            for i in 0..w.nx {
+                let (want, _) = w.climate_air(i, k, 0);
+                assert!((w.t[w.idx(i, 0, k)] - want).abs() < 1e-4, "column {i}, {k} starts at {}", w.t[w.idx(i, 0, k)]);
+            }
+        }
+        w.step(600.0);
+        // the surface stays within 1.5 K of each column's target (the ground's own patches are at
+        // most 0.6 K off it here), and the east half stays warmer than the west on average
+        let (mut east, mut west) = (0.0f32, 0.0f32);
+        for k in 0..w.nz {
+            for i in 0..w.nx {
+                let t = w.t[w.idx(i, 0, k)];
+                let (want, _) = w.climate_air(i, k, 0);
+                assert!((t - want).abs() < 1.5, "column {i}, {k}: {t} C against its target {want} C");
+                if i < w.nx / 2 {
+                    west += t;
+                } else {
+                    east += t;
+                }
+            }
+        }
+        let half = (w.nx / 2 * w.nz) as f32;
+        assert!(east / half > west / half, "east {} C, west {} C on average", east / half, west / half);
+    }
+
+    /// How long a plain grid and a forced one take for 100 steps of 2 s, for the timing notes in
+    /// `docs/design/planet.md`. Run in release: `cargo test -p vox-core --release timing -- --ignored --nocapture`.
+    /// Ignored, so it never runs in CI (its times mean nothing in a debug build).
+    #[test]
+    #[ignore = "timing: run in release with --ignored --nocapture"]
+    fn timing_plain_and_forced_weather() {
+        let mut plain = Weather::new(Climate::default(), 7);
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            plain.step(2.0);
+        }
+        let plain_s = started.elapsed().as_secs_f64();
+        let planet = Arc::new(Planet::new(7, [200, 200], Params::default()).unwrap());
+        let mut forced = Weather::new(Climate::default(), 7);
+        forced.set_forcing(Some(Forcing { sky: Arc::new(Formula { planet }), corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            forced.step(2.0);
+        }
+        let forced_s = started.elapsed().as_secs_f64();
+        println!("100 steps of 2 s, 32x10x32: plain {:.1} ms, forced by a 200x200 planet {:.1} ms", plain_s * 1e3, forced_s * 1e3);
+    }
+
+    /// A week's catch-up on a server's 32 × 32 grid, under the real Formula on a 200 × 200 planet.
+    #[test]
+    #[ignore = "timing: cargo test --release -p vox-core week_catch_up -- --ignored --nocapture"]
+    fn week_catch_up_timing() {
+        let planet = Arc::new(Planet::new(7, [200, 200], Params::default()).unwrap());
+        let mut w = Weather::new(Climate::default(), 7);
+        w.set_forcing(Some(Forcing { sky: Arc::new(Formula { planet }), corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        let started = std::time::Instant::now();
+        w.catch_up(0.0, 7.0 * 86_400.0);
+        let took = started.elapsed();
+        println!("a week's catch-up on 32x32 columns (16 sky reads a step): {took:?}");
+    }
+
+    #[test]
+    fn air_comes_in_at_an_open_edge_as_the_edge_columns_target() {
+        // 10 m/s to the east: the air at the west edge comes from beyond it
+        let mut w = forced_small(Halves(10.0));
+        w.u.iter_mut().for_each(|u| *u = 10.0);
+        w.advect(2.0);
+        let (ct, cu) = (0.0 - 0.0065 * 2.5, Halves(10.0).sky(0, 0, 0.0).climate.wind()[0] * w.profile(0));
+        for k in 0..w.nz {
+            let c = w.idx(0, 0, k);
+            assert!((w.t[c] - ct).abs() < 1e-4, "{} against {ct}", w.t[c]);
+            assert!((w.u[c] - cu).abs() < 1e-4, "{} against {cu}", w.u[c]);
+        }
+        // 10 m/s to the west: the air at the east edge comes from beyond the east edge
+        let mut w = forced_small(Halves(10.0));
+        w.u.iter_mut().for_each(|u| *u = -10.0);
+        w.advect(2.0);
+        for k in 0..w.nz {
+            let c = w.idx(w.nx - 1, 0, k);
+            assert!((w.t[c] - (12.0 - 0.0065 * 2.5)).abs() < 1e-4, "{}", w.t[c]);
+        }
+    }
+
+    #[test]
+    fn a_column_on_higher_ground_has_its_lowest_cell_that_much_higher() {
+        // column 0 is centred at x = z = -28 m; the flat planet's ground is 0 m or 10 m under it
+        let low = forced_small(Flat(0.0));
+        let high = forced_small(Flat(10.0));
+        let a = low.air([-28.0, 2.5, -28.0]);
+        let b = high.air([-28.0, 12.5, -28.0]);
+        assert!((a.temperature - b.temperature).abs() < 1e-4, "{} against {}", a.temperature, b.temperature);
+        // the pressure is the air's height above y = 0: 10 m more ground is 10 m more altitude, on
+        // top of the sea's 2 m (the planet's ground is from sea level)
+        let want = 1013.0 * (-(10.0 + 2.0 + 2.5) / 8400.0f32).exp();
+        assert!((b.pressure - want).abs() < 0.01, "{} against {want}", b.pressure);
+    }
+
+    #[test]
+    fn neighbouring_tiles_take_the_planets_air_at_their_shared_edge() {
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        let sky: Arc<dyn PlanetWeather> = Arc::new(Formula { planet: planet.clone() });
+        // a tile's grid over its whole 1024 blocks, its corner at its origin less the grid's -512
+        let grid = |at: [i32; 2]| {
+            let mut w = Weather::new(Climate::default(), 7);
+            w.set_forcing(Some(Forcing { sky: sky.clone(), corner: [at[0] * TILE - 512, at[1] * TILE - 512], t0: 0.0, every: 10.0 }));
+            w
+        };
+        let (a, b, far) = (grid([0, 0]), grid([1, 0]), grid([4, 0]));
+        let (nx, nz) = (a.nx, a.nz);
+        // four tiles round the planet is the same map: the targets repeat
+        for c in 0..nx * nz {
+            assert_eq!(far.col[c].temperature, a.col[c].temperature);
+            assert_eq!(far.col_ground[c], a.col_ground[c]);
+        }
+        for k in 0..nz {
+            let z = |k: usize| -512 + ((k as f32 + 0.5) * 8.0 / BLOCK_M).round() as i32;
+            // tile 0's east column is map column 496; tile 1's west column is 528, the next one over
+            let east = sky.sky(-512 + 31 * 32 + 16, z(k), 0.0).climate;
+            assert_eq!(a.col[k * nx + 31].temperature, east.temperature);
+            let west = sky.sky(512 + 16, z(k), 0.0).climate;
+            assert_eq!(b.col[k * nx].temperature, west.temperature);
+            assert_eq!(b.col_ground[k * nx], west.ground + crate::terrain::SEA as f32 * BLOCK_M);
+        }
+    }
+
+    #[test]
+    fn a_forced_grid_starts_its_dips_as_wet_as_the_planet_keeps_each_column() {
+        // the west is soaked (wetness 0.9) and the east dry (0.1): the dips start full and empty
+        let w = forced_small(Halves(0.0));
+        assert!((w.ground[0] - start_puddles(0.9)).abs() < 1e-6, "{}", w.ground[0]);
+        assert_eq!(w.ground[w.nx - 1], 0.0);
+    }
+
+    #[test]
+    fn a_forced_hour_stays_finite_and_gentle() {
+        // the planet's own sky (Formula) over a 4 x 3 planet, a tile's grid at its corner: an hour
+        // of weather, in two-minute steps (each cut into 2 s pieces by `step`)
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        let mut w = Weather::with_grid(Climate::default(), 7, [8, 4, 8], [8.0, 5.0, 8.0], [-32.0, -32.0]);
+        w.set_forcing(Some(Forcing { sky: Arc::new(Formula { planet }), corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        for _ in 0..30 {
+            w.step(120.0);
+        }
+        assert!((w.time - 3600.0).abs() < 1e-3, "{}", w.time);
+        let fields: [(&str, &Vec<f32>); 10] =
+            [("t", &w.t), ("q", &w.q), ("qc", &w.qc), ("qr", &w.qr), ("u", &w.u), ("v", &w.v), ("w", &w.w), ("rain", &w.rain), ("ground", &w.ground), ("snow", &w.snow)];
+        for (name, f) in fields {
+            assert!(f.iter().all(|x| x.is_finite()), "{name} is not finite");
+        }
+        let worst = w.w.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(worst < 20.0, "vertical wind {worst} m/s");
     }
 
     #[test]
@@ -1134,5 +1694,118 @@ mod tests {
             assert!(Climate::preset(n, 0.0).is_some(), "{n}");
         }
         assert!(Climate::preset("hail", 0.0).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod catch_up_tests {
+    //! `Weather::catch_up`: a planet tile that was closed gets the snow and puddles its planet's
+    //! weather would have left. The sky is a fake (one sky everywhere, counting its calls).
+
+    use super::*;
+    use crate::planet::{PlanetWeather, Sky};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// One sky everywhere: `temperature` °C, `rain` mm/h, and that rain as snow when `snow`.
+    struct Fixed {
+        temperature: f32,
+        rain: f32,
+        snow: bool,
+        calls: AtomicUsize,
+    }
+
+    impl Fixed {
+        fn new(temperature: f32, rain: f32, snow: bool) -> Arc<Fixed> {
+            Arc::new(Fixed { temperature, rain, snow, calls: AtomicUsize::new(0) })
+        }
+    }
+
+    impl PlanetWeather for Fixed {
+        fn sky(&self, _x: i32, _z: i32, _t: f64) -> Sky {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let climate = Climate { temperature: self.temperature, ..Default::default() };
+            Sky { climate, cloud: 0.0, rain: self.rain, snow: self.snow, storm: 0.0, blizzard: 0.0, lightning: 0.0, sun: 0.0 }
+        }
+    }
+
+    /// A small forced weather (4 × 4 columns) under `sky`, dry at the start.
+    fn forced(sky: Arc<dyn PlanetWeather>) -> Weather {
+        let mut w = Weather::with_grid(Climate::default(), 7, [4, 4, 4], [8.0, 5.0, 8.0], [-16.0, -16.0]);
+        w.set_forcing(Some(Forcing { sky, corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        w.snow.iter_mut().for_each(|s| *s = 0.0);
+        w
+    }
+
+    #[test]
+    fn six_hours_of_snow_at_minus_five_cover_every_column() {
+        let sky = Fixed::new(-5.0, 1.0, true);
+        let mut w = forced(sky.clone());
+        w.catch_up(0.0, 6.0 * 3600.0);
+        assert!(w.snow.iter().all(|&s| s > 0.0), "{:?}", w.snow);
+        assert!(w.snow.iter().all(|&s| s <= 1.0));
+        assert!(w.ground.iter().all(|&g| g > 0.0), "rain should fill the dips too: {:?}", w.ground);
+    }
+
+    #[test]
+    fn two_days_of_thaw_clear_the_snow_and_dry_the_ground() {
+        let mut w = forced(Fixed::new(-5.0, 1.0, true));
+        w.catch_up(0.0, 6.0 * 3600.0);
+        // the same columns, now at +10 °C with no rain: the sky is swapped in the forcing
+        if let Some(f) = w.forcing.as_mut() {
+            f.sky = Fixed::new(10.0, 0.0, false);
+        }
+        w.catch_up(6.0 * 3600.0, 6.0 * 3600.0 + 2.0 * 86_400.0);
+        assert!(w.snow.iter().all(|&s| s == 0.0), "{:?}", w.snow);
+        assert!(w.ground.iter().all(|&g| g == 0.0), "{:?}", w.ground);
+    }
+
+    #[test]
+    fn a_year_costs_no_more_sky_than_a_week() {
+        // `forced` samples each column once at setup: the counts start after that
+        let week = Fixed::new(-5.0, 1.0, true);
+        let mut a = forced(week.clone());
+        week.calls.store(0, Ordering::Relaxed);
+        a.catch_up(0.0, 7.0 * 86_400.0);
+        let year = Fixed::new(-5.0, 1.0, true);
+        let mut b = forced(year.clone());
+        year.calls.store(0, Ordering::Relaxed);
+        b.catch_up(0.0, 365.0 * 86_400.0);
+        let (w, y) = (week.calls.load(Ordering::Relaxed), year.calls.load(Ordering::Relaxed));
+        // 16 coarse samples, one sky each, 10-minute steps over a week: 1008 steps
+        assert_eq!(w, 16 * 1008);
+        assert_eq!(y, w, "a year's catch-up must look back a week at most");
+    }
+
+    #[test]
+    fn a_full_grid_reads_the_sky_on_the_coarse_grid_only() {
+        // 16 × 16 columns: 16 reads a step, not one per column (256 a step)
+        let sky = Fixed::new(-5.0, 1.0, true);
+        let mut w = Weather::with_grid(Climate::default(), 7, [16, 4, 16], [8.0, 5.0, 8.0], [-64.0, -64.0]);
+        w.set_forcing(Some(Forcing { sky: sky.clone(), corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        w.snow.iter_mut().for_each(|s| *s = 0.0);
+        sky.calls.store(0, Ordering::Relaxed);
+        w.catch_up(0.0, 7.0 * 86_400.0);
+        assert_eq!(sky.calls.load(Ordering::Relaxed), 16 * 1008);
+        assert!(w.snow.iter().all(|&s| s > 0.0), "every column is in the snowing block: {:?}", w.snow);
+    }
+
+    #[test]
+    fn without_forcing_nothing_changes() {
+        let mut w = Weather::with_grid(Climate::default(), 7, [4, 4, 4], [8.0, 5.0, 8.0], [-16.0, -16.0]);
+        w.snow.iter_mut().for_each(|s| *s = 0.5);
+        w.ground.iter_mut().for_each(|g| *g = 0.25);
+        let before = (w.snow.clone(), w.ground.clone());
+        w.catch_up(0.0, 86_400.0);
+        assert_eq!((w.snow, w.ground), before);
+    }
+
+    #[test]
+    fn a_time_not_after_the_start_changes_nothing() {
+        let mut w = forced(Fixed::new(-5.0, 1.0, true));
+        w.catch_up(100.0, 100.0);
+        w.catch_up(100.0, 50.0);
+        assert!(w.snow.iter().all(|&s| s == 0.0));
     }
 }

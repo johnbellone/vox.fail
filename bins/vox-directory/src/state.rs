@@ -156,6 +156,10 @@ impl Directory {
         if crate::rescale::migrate(&db)? {
             eprintln!("vox-directory: places converted to {} m blocks", vox_core::BLOCK_M);
         }
+        // the Void became Limbo (ADR 0008, decision 13): its stored world ids follow it once
+        if crate::rename::void_to_limbo(&db)? {
+            eprintln!("vox-directory: world ids renamed from void to limbo");
+        }
         let catalogue = Catalogue::load(&cfg.data);
         if catalogue.characters.is_empty() {
             return Err(format!("no characters in {}/characters.json (tools/assets/build_catalogue.py makes it)", cfg.data.display()));

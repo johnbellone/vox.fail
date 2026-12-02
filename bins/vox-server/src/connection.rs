@@ -244,13 +244,34 @@ fn parse_parties(v: &serde_json::Value) -> Vec<Vec<u64>> {
         .collect()
 }
 
+/// The directory's answer on the doorways' addresses on other hosts (`ways`): by address. A
+/// missing key is no answer (an older directory), so None. Capped like the request: at most 64
+/// addresses of at most 512 bytes; the rest are left out.
+fn parse_ways(v: &serde_json::Value) -> Option<std::collections::HashMap<String, doors::Remote>> {
+    const MAX_WAYS: usize = 64;
+    const MAX_URL: usize = 512;
+    let ways = v.as_array()?;
+    Some(
+        ways.iter()
+            .take(MAX_WAYS)
+            .filter_map(|w| {
+                let url = w["url"].as_str().filter(|u| u.len() <= MAX_URL)?;
+                let r = doors::Remote { known: w["known"].as_bool().unwrap_or(false), live: w["live"].as_bool().unwrap_or(false) };
+                Some((url.to_string(), r))
+            })
+            .collect(),
+    )
+}
+
 /// Talking to the directory: rules every `rules_every`, a report every `report_every`, and the
-/// rules at once when `rules_now` is woken (the directory's portals changed). A directory that's
-/// down is tried again next time; the world goes on meanwhile.
+/// rules at once when `rules_now` is woken (the directory's portals changed, or the doorways'
+/// addresses on other hosts did: `door_urls`, which the rules request asks about). A directory
+/// that's down is tried again next time; the world goes on meanwhile.
 pub(super) async fn directory_link(
     tx: mpsc::Sender<Event>,
     (url, secret, world, report_every, rules_every): (String, String, String, Duration, Duration),
     rules_now: Arc<Notify>,
+    door_urls: Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     let http = match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
         Ok(h) => h,
@@ -263,14 +284,18 @@ pub(super) async fn directory_link(
         if Instant::now() >= next_rules {
             next_rules = Instant::now() + rules_every;
             let started = Instant::now();
-            let got = http.get(format!("{url}/api/world/{world}/rules")).bearer_auth(&secret).send().await;
+            // the doorways' addresses on other hosts ride in the query (capped by the directory)
+            let asked = door_urls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let asked = serde_json::to_string(&asked).unwrap_or_default();
+            let got = http.get(format!("{url}/api/world/{world}/rules")).query(&[("urls", asked)]).bearer_auth(&secret).send().await;
             match got {
                 Ok(r) if r.status().is_success() => {
                     if let Ok(v) = r.json::<serde_json::Value>().await {
                         let plots = v["plots"].as_array().map(|a| a.iter().filter_map(Plot::from_json).collect()).unwrap_or_default();
                         let portals = v["portals"].as_array().cloned().unwrap_or_default();
                         let parties = parse_parties(&v["parties"]);
-                        if tx.send(Event::Rules(plots, portals, parties, started)).await.is_err() {
+                        let ways = parse_ways(&v["ways"]);
+                        if tx.send(Event::Rules(plots, portals, parties, ways, started)).await.is_err() {
                             return;
                         }
                         said = false;

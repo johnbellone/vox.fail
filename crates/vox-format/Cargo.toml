@@ -16,6 +16,8 @@ ruzstd = "0.8"
 # encoding on the server and the desktop (the C library: faster, better levels)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 zstd = "0.14"
+# the readable part of a world folder (`level`): reading and writing files
+ron.workspace = true
 # the content-pack reader (`pack`): unpacks a zip the directory and the launcher check
 vox-dist = { path = "../vox-dist" }
 zip = { version = "2", default-features = false, features = ["deflate"] }

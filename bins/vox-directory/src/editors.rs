@@ -5,6 +5,9 @@
 //!   `GET /api/worlds/editors?world=` (the owner or an editor sees the names).
 //! - World servers (with the world secret): `GET /api/world/{id}/editor?account=` says whether
 //!   that account may make advanced edits there: its owner, or one of its editors.
+//!
+//! Rights are kept under `rights_key`: a planet's tiles share its listed world's owner and
+//! editors (ADR 0008).
 
 use axum::{
     Json,
@@ -63,8 +66,10 @@ pub(crate) async fn change(State(d): State<Directory>, h: HeaderMap, Json(c): Js
     json_only(&h)?;
     let (me, _) = d.who(&h)?;
     d.world(&c.world)?;
+    // a planet's tiles share one owner and one set of editors (see `Directory::rights_key`)
+    let key = d.rights_key(&c.world);
     let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
-    if owner_of(&db, &c.world)? != Some(me) {
+    if owner_of(&db, &key)? != Some(me) {
         return Err(no(StatusCode::FORBIDDEN, "only the world's owner grants editors"));
     }
     let (who, name) = people::named(&db, &c.name)?;
@@ -73,21 +78,21 @@ pub(crate) async fn change(State(d): State<Directory>, h: HeaderMap, Json(c): Js
     }
     if c.grant {
         let already: bool = db
-            .query_row("SELECT 1 FROM world_editors WHERE world = ?1 AND account = ?2", params![c.world, who as i64], |_| Ok(()))
+            .query_row("SELECT 1 FROM world_editors WHERE world = ?1 AND account = ?2", params![key, who as i64], |_| Ok(()))
             .optional()
             .map_err(oops)?
             .is_some();
         if !already {
-            let count: i64 = db.query_row("SELECT COUNT(*) FROM world_editors WHERE world = ?1", params![c.world], |r| r.get(0)).map_err(oops)?;
+            let count: i64 = db.query_row("SELECT COUNT(*) FROM world_editors WHERE world = ?1", params![key], |r| r.get(0)).map_err(oops)?;
             if count as usize >= MAX_EDITORS {
                 return Err(bad(format!("a world has {MAX_EDITORS} editors at most")));
             }
-            db.execute("INSERT INTO world_editors (world, account) VALUES (?1, ?2)", params![c.world, who as i64]).map_err(oops)?;
+            db.execute("INSERT INTO world_editors (world, account) VALUES (?1, ?2)", params![key, who as i64]).map_err(oops)?;
         }
     } else {
-        db.execute("DELETE FROM world_editors WHERE world = ?1 AND account = ?2", params![c.world, who as i64]).map_err(oops)?;
+        db.execute("DELETE FROM world_editors WHERE world = ?1 AND account = ?2", params![key, who as i64]).map_err(oops)?;
     }
-    Ok(Json(json!({ "world": c.world, "changed": name, "granted": c.grant, "editors": editor_names(&db, &c.world)? })))
+    Ok(Json(json!({ "world": c.world, "changed": name, "granted": c.grant, "editors": editor_names(&db, &key)? })))
 }
 
 #[derive(Deserialize)]
@@ -99,16 +104,17 @@ pub(crate) struct WorldQuery {
 pub(crate) async fn list(State(d): State<Directory>, h: HeaderMap, Query(q): Query<WorldQuery>) -> Res<Json<Value>> {
     let (me, _) = d.who(&h)?;
     d.world(&q.world)?;
+    let key = d.rights_key(&q.world);
     let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
     let is_editor: bool = db
-        .query_row("SELECT 1 FROM world_editors WHERE world = ?1 AND account = ?2", params![q.world, me as i64], |_| Ok(()))
+        .query_row("SELECT 1 FROM world_editors WHERE world = ?1 AND account = ?2", params![key, me as i64], |_| Ok(()))
         .optional()
         .map_err(oops)?
         .is_some();
-    if owner_of(&db, &q.world)? != Some(me) && !is_editor {
+    if owner_of(&db, &key)? != Some(me) && !is_editor {
         return Err(no(StatusCode::FORBIDDEN, "only the world's owner and its editors see who edits it"));
     }
-    Ok(Json(json!({ "world": q.world, "editors": editor_names(&db, &q.world)? })))
+    Ok(Json(json!({ "world": q.world, "editors": editor_names(&db, &key)? })))
 }
 
 #[derive(Deserialize)]
@@ -125,10 +131,11 @@ pub(crate) async fn check(State(d): State<Directory>, h: HeaderMap, Path(world):
     let Some(account) = q.account else {
         return Ok(Json(json!({ "editor": false })));
     };
+    let key = d.rights_key(&world);
     let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
-    let editor = owner_of(&db, &world)? == Some(account)
+    let editor = owner_of(&db, &key)? == Some(account)
         || db
-            .query_row("SELECT 1 FROM world_editors WHERE world = ?1 AND account = ?2", params![world, account as i64], |_| Ok(()))
+            .query_row("SELECT 1 FROM world_editors WHERE world = ?1 AND account = ?2", params![key, account as i64], |_| Ok(()))
             .optional()
             .map_err(oops)?
             .is_some();

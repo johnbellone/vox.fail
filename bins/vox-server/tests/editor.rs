@@ -125,18 +125,18 @@ async fn editor_join_yard() {
     let portal = all
         .iter()
         .find_map(|c| match &c.component {
-            Some(Component::Portal(p)) if p.name == "void" => Some(p),
+            Some(Component::Portal(p)) if p.name == "station" => Some(p),
             _ => None,
         })
-        .expect("no void doorway");
-    assert_eq!(portal.to, Dest::Url { url: ":7780".into(), arrive: [0.0, 0.0, -79.0] });
+        .expect("no station doorway");
+    assert_eq!(portal.to, Dest::Url { url: ":7784".into(), arrive: [0.0, 0.0, -23.0] });
     assert!(all.iter().any(|c| matches!(c.component, Some(Component::Spawn(_)))));
     assert!(all.iter().any(|c| matches!(c.component, Some(Component::Settings(_)))));
 
     // standing in the doorway and going through still answers with the yard's way on
     let send = |m: ToServer| Message::Binary(wire::encode(&m).into());
     ws.send(send(ToServer::Pose { at: [0.0, 0.0, 23.0], blob: vec![] })).await.unwrap();
-    ws.send(send(ToServer::Through { portal: "void".into(), side: 1, motion: Motion::default() })).await.unwrap();
+    ws.send(send(ToServer::Through { portal: "station".into(), side: 1, motion: Motion::default() })).await.unwrap();
     let travel = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Message::Binary(b) = ws.next().await.unwrap().unwrap()
@@ -148,5 +148,5 @@ async fn editor_join_yard() {
     })
     .await
     .expect("no way through");
-    assert_eq!(travel, (":7780".to_string(), None, [0.0, 0.0, -79.0]));
+    assert_eq!(travel, (":7784".to_string(), None, [0.0, 0.0, -23.0]));
 }

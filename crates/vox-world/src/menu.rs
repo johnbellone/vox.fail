@@ -106,6 +106,8 @@ struct Capture {
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub enum Choice {
     Resume,
+    /// ask to respawn (in Limbo, once the wait has passed; see ADR 0008), then close the menu
+    Respawn,
     Open(Screen),
     Leave,
     Bind(Action),
@@ -336,6 +338,7 @@ fn build(
                 Screen::Pause => {
                     for (label, c) in [
                         ("Resume", Choice::Resume),
+                        ("Respawn", Choice::Respawn),
                         ("Blocks", Choice::Open(Screen::Inventory)),
                         ("Controls", Choice::Open(Screen::Controls)),
                         ("Emotes", Choice::Open(Screen::Emotes)),
@@ -738,6 +741,10 @@ fn choose(
     let Some(c) = chosen else { return };
     match c {
         Choice::Resume => menus.close(),
+        Choice::Respawn => {
+            w.respawn();
+            menus.close();
+        }
         Choice::Open(s) => menus.open(s),
         Choice::Leave => leave(&mut exit),
         Choice::Bind(a) => {

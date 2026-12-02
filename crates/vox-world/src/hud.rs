@@ -16,7 +16,7 @@ use crate::{
     client::{CamMode, WorldClient},
     voice::plugin::{VoiceSettings, VoiceState},
     input::{
-        Action, ActiveDevice, UiMode,
+        Action, ActiveDevice, Actions, UiMode,
         hints::{Hint, HintStyle, hint_node},
     },
 };
@@ -55,6 +55,17 @@ struct HandLabel;
 struct HandName;
 #[derive(Component)]
 struct HintRow;
+#[derive(Component)]
+struct RespawnRoot;
+#[derive(Component)]
+struct RespawnWait;
+#[derive(Component)]
+struct RespawnReady;
+#[derive(Component)]
+struct RespawnAuto;
+
+/// Seconds after a respawn is asked for before Jump asks again: holding the button sends one.
+const RESPAWN_GAP: f64 = 2.0;
 
 /// Block pictures by world block id: the block's side tile. They are forgotten when the blocks
 /// are rebuilt (`Blocks::generation`), as the same id can be another block in the next world.
@@ -120,6 +131,37 @@ fn spawn(mut commands: Commands, style: Res<HintStyle>) {
             Visibility::Hidden,
         ))
         .with_children(|hud| {
+            // in Limbo, centred: when you may respawn, then the button to do it
+            hud.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::Percent(38.0),
+                    left: Val::Px(0.0),
+                    right: Val::Px(0.0),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    row_gap: Val::Px(8.0),
+                    ..default()
+                },
+                Pickable::IGNORE,
+                RespawnRoot,
+                Visibility::Hidden,
+            ))
+            .with_children(|prompt| {
+                prompt.spawn((Text::new(""), font(12.0), TextColor(Color::srgb(0.98, 0.98, 1.0)), crate::input::hints::pixel_shadow(), RespawnWait));
+                prompt
+                    .spawn((
+                        Node { padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)), border_radius: BorderRadius::all(Val::Px(6.0)), ..hint_node() },
+                        BackgroundColor(FRAME),
+                        Visibility::Hidden,
+                        RespawnReady,
+                    ))
+                    .with_children(|row| {
+                        row.spawn((Text::new("Press"), font(12.0), TextColor(Color::srgb(0.98, 0.98, 1.0)), crate::input::hints::pixel_shadow()));
+                        row.spawn((hint_node(), Hint::button(Action::Jump)));
+                        row.spawn((Text::new(""), font(12.0), TextColor(Color::srgb(0.98, 0.98, 1.0)), crate::input::hints::pixel_shadow(), RespawnAuto));
+                    });
+            });
             // the hints, bottom centre
             hud.spawn((
                 Node { position_type: PositionType::Absolute, bottom: Val::Px(14.0), left: Val::Px(0.0), right: Val::Px(0.0), justify_content: JustifyContent::Center, ..default() },
@@ -273,6 +315,77 @@ fn update(
     }
 }
 
+/// The Limbo prompt before the wait is up: seconds left, rounded up (so it reads 5 at the first
+/// moment and 1 in the last second).
+pub fn respawn_wait_text(secs_left: f64) -> String {
+    format!("Respawning possible in {} s", secs_left.ceil().max(0.0) as u64)
+}
+
+/// The rest of the Limbo prompt once the wait is up, after the button: when the respawn is
+/// automatic.
+pub fn respawn_auto_text(secs_left: f64) -> String {
+    format!("to respawn (automatic in {} s)", secs_left.ceil().max(0.0) as u64)
+}
+
+/// The Limbo prompt: while you wait, when you may respawn; after the wait, the button and the
+/// time until the respawn is automatic. Hidden outside a Limbo.
+fn respawn_prompt(
+    w: Res<WorldClient>,
+    mut root: Query<&mut Visibility, (With<RespawnRoot>, Without<RespawnReady>)>,
+    mut ready: Query<&mut Visibility, With<RespawnReady>>,
+    mut wait: Query<&mut Text, (With<RespawnWait>, Without<RespawnAuto>)>,
+    mut auto: Query<&mut Text, (With<RespawnAuto>, Without<RespawnWait>)>,
+) {
+    let now = w.now();
+    let playing = w.active() && w.ready && !w.watch;
+    let limbo = w.limbo.filter(|_| playing);
+    let (wait_text, auto_text) = match limbo {
+        Some(l) if l.may_respawn(now) => (String::new(), respawn_auto_text(l.auto_left(now))),
+        Some(l) => (respawn_wait_text(l.wait_left(now)), String::new()),
+        None => (String::new(), String::new()),
+    };
+    let want = if limbo.is_some() { Visibility::Inherited } else { Visibility::Hidden };
+    for mut v in &mut root {
+        if *v != want {
+            *v = want;
+        }
+    }
+    let want_ready = if limbo.is_some_and(|l| l.may_respawn(now)) { Visibility::Inherited } else { Visibility::Hidden };
+    for mut v in &mut ready {
+        if *v != want_ready {
+            *v = want_ready;
+        }
+    }
+    for mut t in &mut wait {
+        if t.0 != wait_text {
+            t.0 = wait_text.clone();
+        }
+    }
+    for mut t in &mut auto {
+        if t.0 != auto_text {
+            t.0 = auto_text.clone();
+        }
+    }
+}
+
+/// In Limbo, once the wait has passed, Jump asks for a respawn: one ask per press, and no second
+/// one for [`RESPAWN_GAP`] seconds.
+fn respawn_press(actions: Res<Actions>, mode: Res<UiMode>, mut w: ResMut<WorldClient>, mut last: Local<Option<f64>>) {
+    if *mode != UiMode::Game || !w.active() || !w.ready || w.watch {
+        return;
+    }
+    let now = w.now();
+    let Some(l) = w.limbo else { return };
+    if !l.may_respawn(now) || !actions.just_pressed(Action::Jump) {
+        return;
+    }
+    if last.is_some_and(|t| now - t < RESPAWN_GAP) {
+        return;
+    }
+    *last = Some(now);
+    w.respawn();
+}
+
 /// "oak_planks" as "Oak planks".
 pub fn pretty(name: &str) -> String {
     let s = name.replace('_', " ");
@@ -397,7 +510,7 @@ impl Plugin for HudPlugin {
             .init_resource::<BlockIcons>()
             .init_resource::<HintStyle>()
             .add_systems(Startup, (spawn, spawn_voice_mark))
-            .add_systems(Update, (update, voice_mark));
+            .add_systems(Update, (update, voice_mark, respawn_prompt, respawn_press));
     }
 }
 
@@ -472,6 +585,15 @@ mod tests {
         assert_eq!(ui_scale_for(true, 1080.0), 1.0);
         assert_eq!(ui_scale_for(false, 540.0), 1.0, "not deck-like: unchanged");
         assert_eq!(ui_scale_for(false, 1080.0), 1.0);
+    }
+
+    #[test]
+    fn respawn_countdown_text_rounds_up_and_never_goes_negative() {
+        assert_eq!(respawn_wait_text(5.0), "Respawning possible in 5 s");
+        assert_eq!(respawn_wait_text(4.2), "Respawning possible in 5 s");
+        assert_eq!(respawn_wait_text(0.3), "Respawning possible in 1 s");
+        assert_eq!(respawn_auto_text(59.5), "to respawn (automatic in 60 s)");
+        assert_eq!(respawn_auto_text(-1.0), "to respawn (automatic in 0 s)");
     }
 
     #[test]

@@ -1,5 +1,5 @@
-// The front page's hero: the Void as it is right now, watched from a camera drifting round
-// where people arrive. The still Void backdrop shows first and stays when the live view can't
+// The front page's hero: a live world as it is right now, watched from a camera drifting round
+// where people arrive. The still backdrop shows first and stays when the live view can't
 // run (no WebGPU, reduced motion, a phone, data saver) or the world can't be reached.
 //
 // The live view wakes the servers and keeps them awake while it runs (a watcher's socket counts
@@ -13,9 +13,14 @@ import { worldUrl } from "../api/client";
 import type { WorldEntry, Worlds } from "../api/types";
 import { canShowLive, loadClient } from "../game/wasm";
 
-/** The world the live view would watch: the first one the directory lists. */
+/**
+ * The world the live view would watch: the first one the directory lists that isn't Limbo.
+ * Limbo is the empty white place before you spawn, with nothing to watch, so it is watched
+ * only when it is the one world listed.
+ */
 export function watchTarget(list: Worlds | undefined): WorldEntry | undefined {
-  return list?.worlds?.[0];
+  const worlds = list?.worlds ?? [];
+  return worlds.find((w) => w.id !== "limbo") ?? worlds[0];
 }
 
 /**

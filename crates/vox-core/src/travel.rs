@@ -151,6 +151,34 @@ impl DoorState {
     }
 }
 
+/// The orbit world's descent below the station, in blocks: 8 km at a quarter metre a block. Falling
+/// this far takes you from [`ORBIT_KM`] down to [`DESCENT_END_KM`] of true altitude (ADR 0004
+/// decision 7).
+pub const DESCENT_BLOCKS: i32 = 32_000;
+
+/// The station's true altitude, km: where the descent starts (height 0).
+pub const ORBIT_KM: f32 = 250.0;
+
+/// The true altitude at the bottom of the descent, km: where `edge:down` leads on.
+pub const DESCENT_END_KM: f32 = 2.0;
+
+/// True altitude in km at height `y` (blocks) in the orbit world. The descent is compressed on a
+/// log scale: each equal step down passes the same ratio of air, so you lose altitude fast where
+/// the air is thin and more slowly as it thickens. Heights above the station count as
+/// [`ORBIT_KM`], and below the descent as [`DESCENT_END_KM`]. For display only (the sky and the
+/// horizon), so floats are fine.
+pub fn descent_altitude_km(y: f32) -> f32 {
+    let t = (-y / DESCENT_BLOCKS as f32).clamp(0.0, 1.0);
+    ORBIT_KM * (DESCENT_END_KM / ORBIT_KM).powf(t)
+}
+
+/// The height in blocks at which the orbit world shows true altitude `km`: the inverse of
+/// [`descent_altitude_km`]. Altitudes outside 2 to 250 km are clamped to the descent's ends.
+pub fn descent_y(km: f32) -> f32 {
+    let k = km.clamp(DESCENT_END_KM, ORBIT_KM);
+    -(DESCENT_BLOCKS as f32) * (k / ORBIT_KM).ln() / (DESCENT_END_KM / ORBIT_KM).ln()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,5 +249,33 @@ mod tests {
         assert_eq!(DoorState::Open.line("the yard"), None);
         assert_eq!(DoorState::Unlinked.line("the yard").as_deref(), Some("The way to the yard is closed"));
         assert_eq!(DoorState::Restricted(Restriction::Party).line("the crypt").as_deref(), Some("The way to the crypt is for a raid party"));
+    }
+
+    #[test]
+    fn the_descent_runs_from_the_station_to_two_km_on_a_log_scale() {
+        assert!((descent_altitude_km(0.0) - 250.0).abs() < 1e-3);
+        assert!((descent_altitude_km(-32_000.0) - 2.0).abs() < 1e-3);
+        // halfway down (on a log scale) is the geometric mean of the two ends
+        assert!((descent_altitude_km(-16_000.0) - (250.0f32 * 2.0).sqrt()).abs() < 1e-2);
+        // outside the descent it is clamped
+        assert_eq!(descent_altitude_km(100.0), 250.0);
+        assert!((descent_altitude_km(-50_000.0) - 2.0).abs() < 1e-3);
+        // the air thins up high, so the first 1000 blocks lose far more altitude than the last 1000
+        let top = descent_altitude_km(0.0) - descent_altitude_km(-1_000.0);
+        let bottom = descent_altitude_km(-31_000.0) - descent_altitude_km(-32_000.0);
+        assert!(top > 10.0 * bottom, "top {top} bottom {bottom}");
+    }
+
+    #[test]
+    fn descent_heights_and_altitudes_round_trip() {
+        for y in [-32_000.0, -20_000.0, -1_000.0, -1.0, 0.0] {
+            assert!((descent_y(descent_altitude_km(y)) - y).abs() < 0.05, "height {y}");
+        }
+        for km in [2.0, 10.0, 100.0, 250.0] {
+            assert!((descent_altitude_km(descent_y(km)) - km).abs() < 1e-3 * km, "altitude {km}");
+        }
+        assert!((descent_y(250.0)).abs() < 1e-3);
+        assert!((descent_y(1.0) + 32_000.0).abs() < 0.05, "below 2 km is the bottom");
+        assert!((descent_y(300.0)).abs() < 1e-3, "above the station is the top");
     }
 }

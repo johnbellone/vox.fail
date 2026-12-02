@@ -249,7 +249,7 @@ def threshold():
     for x in (-5, 5):
         put(x, -1, -18, "magma")
         put(x, 0, -18, "fire")
-    # the Pale Door, west on the plaza: a doorway back to the void (its echo glows in it)
+    # the Pale Door, west on the plaza: a doorway up to the station in orbit (its echo glows in it)
     for z in (-4, 3):
         box((-14, 0, z), (-14, 9, z), "obsidian")
     box((-14, 10, -4), (-14, 10, 3), "obsidian")
@@ -595,15 +595,16 @@ def main():
         "about": "Floating islands in endless dark fog, three moons faint through it. "
                  "The Threshold (where you arrive) with the First Gate north, Ember Wastes east, Crystal Hollow west, "
                  "the Shattered Keep north, The Dark north-east and Magma Falls south-west, joined by basalt bridges "
-                 "lit with fire; the Pale Door on the plaza leads back to the void. Made by tools/assets/build_islands.py.",
-        "world": {"sky": "islands", "time": 0.0,
+                 "lit with fire; the Pale Door on the plaza leads up to the station in orbit. Made by tools/assets/build_islands.py.",
+        "world": {"biome": "beach", "sky": "islands", "time": 0.0,
                   # natural ground dips a few centimetres (docs/design/ground-relief.md)
                   "relief": {"amount": 1.0},
                   "weather": {"humidity": 1.02, "temperature": 8.0, "wind_speed": 2.0, "gusts": 0.5, "heating": 0.0,
                               "wetness": 0.9, "ground": -16.0},
-                  # back to the void through the Pale Door (see src/portals.rs)
-                  "portals": [{"name": "void", "at": [-13.5, 0, 0], "axis": "x", "size": [6, 10], "level": "void",
-                               "url": ":7780", "arrive": [-37.5, 0, 0], "yaw": 270}],
+                  # up to the station in orbit through the Pale Door (see src/portals.rs); you come out
+                  # at the orbit's Ember Gate (x 11.5), facing west into the Hub
+                  "portals": [{"name": "orbit", "at": [-13.5, 0, 0], "axis": "x", "size": [6, 10], "level": "orbit",
+                               "url": ":7784", "arrive": [11.5, 0, 0], "yaw": 90}],
                   "hotbar": ["obsidian", "basalt", "magma", "ash", "crystal", "fire", "stone", "cobblestone", "bricks"]},
         "boxes": to_boxes(),
     }

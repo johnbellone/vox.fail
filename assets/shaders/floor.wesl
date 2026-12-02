@@ -1,4 +1,4 @@
-// The void's endless floor: a pale, polished surface like still water over white stone, that
+// Limbo's endless floor: a pale, polished surface like still water over white stone, that
 // goes on for ever. Faint seams every few metres (fading with distance so they never shimmer),
 // slow broad undulations in its sheen, and Bevy's lighting on top: the bright fog and sky
 // reflect in it, things standing on it cast soft shadows and show as blurred reflections of the

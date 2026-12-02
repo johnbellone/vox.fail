@@ -1,8 +1,16 @@
 ## 2026-12-02
+* **Update** [2026-12-02T11:46:49Z]: Updated concept `decisions/seamless-transitions.md`. — Built and playtested
+* **Update** [2026-12-02T11:46:49Z]: Updated concept `architecture/worlds-catalogue.md`. — Limbo, home and orbit as built
+* **Update** [2026-12-02T11:46:49Z]: Updated concept `decisions/the-planet-and-limbo.md`. — All phases built
+* **Update** [2026-12-02T05:03:45Z]: Updated concept `decisions/the-planet-and-limbo.md`. — Phases 2-4 built
+* **Update** [2026-12-02T01:54:56Z]: Updated concept `decisions/the-planet-and-limbo.md`. — Limbo phase built
 * **Creation** [2026-12-02T02:05:23Z]: Documented concept `decisions/content-packs.md` (Content packs: never-reused id ranges, protocol 15, registry in the directory). — Content packs designed (oracle-reviewed) and built
 * **Update** [2026-12-02T02:05:23Z]: Updated concept `decisions/desktop-launcher.md`. — Launcher phases 1-7 built on branch tauri-desktop-launcher-updater
 
 ## 2026-12-01
+* **Update** [2026-12-01T21:23:16Z]: Updated concept `architecture/worlds-catalogue.md`. — Planned changes from ADR 0008
+* **Update** [2026-12-01T21:23:16Z]: Updated concept `decisions/seamless-transitions.md`. — Amended by ADR 0008: the fall lands on home
+* **Creation** [2026-12-01T21:23:16Z]: Documented concept `decisions/the-planet-and-limbo.md` (Decision (proposed): The Planet, Limbo, and Worlds as Files (ADR 0008)). — ADR 0008 proposed with the owner, 2026-12-02
 * **Creation** [2026-12-01T21:12:16Z]: Documented concept `decisions/desktop-launcher.md` (Desktop launcher: Tauri, own workspace, R2 updates under an Ed25519 release key, owns vox://). — Owner's answers on the launcher plan, 2026-12-01
 * **Relate** [2026-12-01T22:58:24Z]: Linked `project/characters-and-content.md` to `decisions/cat-family.md` (Why the cats are a family with shared emotes and props).
 * **Creation** [2026-12-01T22:58:21Z]: Documented concept `decisions/cat-family.md` (Decision: The Cat Family (25 Cats, Shared Cat Props and Emotes)).

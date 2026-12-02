@@ -398,11 +398,11 @@ pub struct Plants {
 fn top_root(w: &WorldClient, x: i32, z: i32, biome: biome::BiomeId) -> Option<i32> {
     shared::natural_root(
         &|c| w.view.get(c),
+        &|c| w.view.may_hold(c),
         &|b| w.is_liquid(b),
         &|b| w.block_name(b).to_string(),
         w.view.confirmed.bounds,
-        x,
-        z,
+        [x, z],
         biome,
     )
 }

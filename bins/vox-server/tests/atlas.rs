@@ -17,7 +17,7 @@ use vox_server::{Config, Server};
 async fn over_the_edge() {
     let palette: Vec<String> = ["grass", "dirt", "stone", "sand", "water"].map(String::from).to_vec();
     let mut cfg = Config::new(":memory:", palette);
-    let tile = Tile { atlas: "earth".into(), seed: 7, size: [2, 1], at: [0, 0] };
+    let tile = Tile { atlas: "earth".into(), seed: 7, size: [2, 1], at: [0, 0], planet: None };
     cfg.name = tile.id();
     cfg.tile = Some(tile.clone());
     let server = Server::start(cfg).unwrap();
@@ -76,7 +76,7 @@ async fn over_the_edge() {
 async fn editable_tile() -> (Tile, String, tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, EntityChange, vox_server::Server) {
     let palette: Vec<String> = ["grass", "dirt", "stone", "sand", "water"].map(String::from).to_vec();
     let mut cfg = Config::new(":memory:", palette);
-    let tile = Tile { atlas: "earth".into(), seed: 7, size: [2, 1], at: [0, 0] };
+    let tile = Tile { atlas: "earth".into(), seed: 7, size: [2, 1], at: [0, 0], planet: None };
     cfg.name = tile.id();
     cfg.tile = Some(tile.clone());
     cfg.editors_all = true;

@@ -23,7 +23,7 @@ Operators (world owners, authority):
   kubectl -n {{ .Release.Namespace }} exec {{ include "vox.directory" . }}-0 -- vox-directory \
     --db /var/lib/vox/directory.db --key /var/lib/vox/directory.key \
     {{- range .Values.worlds }} --world "{{ .id }}={{ .name }}=/w/{{ .port }}/ws"{{ end }} \
-    admin own-world void "Their Name"
+    admin own-world limbo "Their Name"
 
 A world's snapshots (kept a week) and a restore, with the world stopped:
   kubectl -n {{ .Release.Namespace }} scale statefulset/<world> --replicas=0

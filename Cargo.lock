@@ -7085,12 +7085,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vox-convert"
+version = "0.3.0"
+dependencies = [
+ "vox-core",
+ "vox-format",
+]
+
+[[package]]
 name = "vox-core"
 version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
  "ed25519-dalek",
+ "png",
  "postcard",
  "serde",
  "serde_json",
@@ -7133,6 +7142,7 @@ name = "vox-format"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "ron",
  "ruzstd 0.8.3",
  "serde",
  "serde_json",
@@ -7160,6 +7170,7 @@ dependencies = [
  "axum",
  "futures-util",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

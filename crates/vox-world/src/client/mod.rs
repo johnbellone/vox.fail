@@ -68,6 +68,8 @@ use vox_core::{
     wire::{self, PROTOCOL, PackRef, ToClient, ToServer, VoicePacket},
 };
 
+use vox_core::moves::Falling;
+
 use crate::pose::{self as net, Remote, Rig, Stream};
 use crate::voice;
 use crate::proto::{self, Pose};
@@ -80,11 +82,10 @@ const EYES: f32 = vox_core::body::EYES;
 /// The player's box, in blocks.
 const HALF_WIDTH: f32 = vox_core::body::PLAYER_HALF;
 const HEIGHT: f32 = vox_core::body::PLAYER_HEIGHT;
-/// Speeds in metres per second; gravity in m/s².
+/// Speeds in metres per second.
 const WALK: f32 = 3.2;
 const RUN: f32 = 6.0;
 pub(crate) const FLY: f32 = 7.0;
-const GRAVITY: f32 = 22.0;
 /// A jump clears a block and a bit.
 const JUMP_HEIGHT: f32 = 0.7;
 /// Camera distance behind the head, metres.
@@ -170,6 +171,144 @@ impl Link {
             self.inbox.lock().unwrap_or_else(|e| e.into_inner()).try_iter().collect()
         }
     }
+}
+
+/// Opens a link to the world server at `url`, desktop or browser.
+fn open_link(url: String) -> Link {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Link(vox_link::spawn("world link", link::WorldDial { url }))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+        let (in_tx, in_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        web_link::open(url, out_rx, in_tx, stop.clone());
+        Link { out: out_tx, inbox: Mutex::new(in_rx), stop }
+    }
+}
+
+/// How far ahead (seconds) of a crossing the prepared view looks: where you will be by then.
+const PREPARE_LEAD: f32 = 3.0;
+/// A prepared world is dropped this many seconds after its Prepare if no crossing came.
+const PREPARED_FOR: f64 = 20.0;
+/// A crossing keeps you walking on borrowed ground this long (seconds) waiting for the new world's
+/// welcome; after that you wait for it as before.
+const HELD_FOR: f64 = 6.0;
+/// The most chunks a prepared world keeps (its watcher view is bounded far below this).
+const PREPARED_CHUNKS_MOST: usize = 8192;
+
+/// A world watched ahead of a crossing (ADR 0004: prepare early, connect and stream before
+/// crossing). The server's `Prepare` opens a second link as a watcher; the chunks and far tiles it
+/// sends are kept here, in the destination's own coordinates, until you cross (they become your
+/// view), the doorways' echoes use them, or [`PREPARED_FOR`] passes.
+pub(crate) struct Prepared {
+    url: String,
+    /// how that world meets this one (from the Prepare): where its view is centred
+    frame: vox_core::travel::Frame,
+    link: Link,
+    /// the destination's blocks (empty until its welcome)
+    world: vox_core::World,
+    /// the destination's block names, in id order (id = index + 1)
+    names: Vec<String>,
+    settings: serde_json::Value,
+    far: FarStore,
+    /// chunks received, so a doorway's echo can tell when there is more to show
+    chunks: u64,
+    /// when the Prepare came (client seconds)
+    since: f64,
+    welcomed: bool,
+}
+
+/// A crossing that keeps what is on screen: the old world's chunks, moved through the frame, stand
+/// for the new world's own until they arrive.
+struct Crossing {
+    /// whether there is ground to stand on in the new frame, so the body keeps moving (not the
+    /// "Loading" pause) while the new link connects
+    held: bool,
+}
+
+/// What the app should do to a chunk mesh entity after a crossing re-keyed the chunks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MeshAct {
+    /// move it by this many metres (the chunk's mesh is in the old world's coordinates)
+    Shift(Entity, Vec3),
+    Despawn(Entity),
+}
+
+/// The whole number of chunks a frame moves the world by, when it only moves it (no turn, every
+/// axis a multiple of a chunk): the only frames a chunk's blocks can be carried across unchanged.
+pub(crate) fn chunk_shift(frame: &vox_core::travel::Frame) -> Option<[i32; 3]> {
+    if !frame.valid() || frame.turn.abs() > 1e-6 {
+        return None;
+    }
+    let mut shift = [0; 3];
+    for i in 0..3 {
+        let q = frame.offset[i] / vox_core::CHUNK as f32;
+        if (q - q.round()).abs() > 1e-4 {
+            return None;
+        }
+        shift[i] = q.round() as i32;
+    }
+    Some(shift)
+}
+
+/// The view a watcher of the far side sends: centred where the crossing will put you (where you
+/// will be in [`PREPARE_LEAD`] seconds, carried through `frame`).
+pub(crate) fn prepared_view(at: [f32; 3], velocity: [f32; 3], frame: &vox_core::travel::Frame, radius: u16, rings: u8, budget_kbps: u32) -> vox_core::wire::View {
+    let ahead = [0, 1, 2].map(|i| at[i] + velocity[i] * PREPARE_LEAD);
+    let there = frame.point(ahead);
+    vox_core::wire::View { centre: ChunkKey::of(there.map(|v| v.floor() as i32)), radius, rings, budget_kbps }.sane()
+}
+
+/// Whether a world prepared at `since` has waited past its time.
+fn prepared_expired(since: f64, now: f64) -> bool {
+    now - since > PREPARED_FOR
+}
+
+/// Block ids of a world with names `from`, as ids in a world with names `to` (index = old id; 0 is
+/// air). A name `to` lacks becomes `fallback`, so solid ground stays solid.
+pub(crate) fn id_table(from: &[String], to: &[String], fallback: u16) -> Vec<u16> {
+    std::iter::once(0)
+        .chain(from.iter().map(|n| to.iter().position(|t| t == n).map_or(fallback, |i| i as u16 + 1)))
+        .collect()
+}
+
+/// `c` with every block id looked up in `table` (an id past it is kept).
+pub(crate) fn translate_chunk(c: &Chunk, table: &[u16]) -> Chunk {
+    let mut out = Chunk::default();
+    let n = vox_core::CHUNK;
+    for y in 0..n {
+        for z in 0..n {
+            for x in 0..n {
+                let id = c.get([x, y, z]);
+                if id != 0 {
+                    out.set([x, y, z], table.get(id as usize).copied().unwrap_or(id));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every chunk of `old` (and its states) put into `out` `shift` chunks over, its ids through
+/// `table` if there is one: the same ground seen from the other side of a frame.
+pub(crate) fn rekey_into(old: &vox_core::World, shift: [i32; 3], table: Option<&[u16]>, out: &mut vox_core::World) {
+    for k in old.keys() {
+        let Some(c) = old.chunk(k) else { continue };
+        let nk = ChunkKey([0, 1, 2].map(|i| k.0[i].saturating_add(shift[i])));
+        out.put_chunk(nk, table.map_or_else(|| c.clone(), |t| translate_chunk(c, t)));
+        if let Some(s) = old.states(k) {
+            out.put_states(nk, s.clone());
+        }
+    }
+}
+
+/// Whether `world` has blocks at or below `pos` within three chunks: somewhere to land.
+fn has_ground(world: &vox_core::World, pos: [f32; 3]) -> bool {
+    let k = ChunkKey::of(pos.map(|v| v.floor() as i32));
+    (0..3).any(|d| world.chunk(ChunkKey([k.0[0], k.0[1].saturating_sub(d), k.0[2]])).is_some_and(|c| !c.is_empty()))
 }
 
 /// What a player's pose message carries: where they stand in the world, which way they
@@ -341,6 +480,9 @@ pub struct WorldClient {
     /// until a world's merged palette has a missing block: `use_merged_names`)
     missing: u16,
     block_size: f32,
+    /// how this world falls (gravity, the terminal speed, the check's limit), from its settings
+    /// (set in `apply_settings`); the server's move check reads the same settings
+    pub falling: Falling,
     pub ready: bool,
     dirty: HashSet<ChunkKey>,
     /// the load of packs in progress, if any
@@ -377,6 +519,8 @@ pub struct WorldClient {
     /// the settings as last applied (Welcome, or a live change), through `settings_key`: a
     /// Settings entity that matches this is not applied again
     settings_seen: Option<serde_json::Value>,
+    /// a Limbo's respawn timing, from its settings (set in `apply_settings`); None outside a Limbo
+    pub limbo: Option<LimboWait>,
     /// `world:time:` and `world:clouds:` for the sky
     pub sky_cmds: Vec<(String, String)>,
     /// the time of day (kept here for the state page)
@@ -468,7 +612,8 @@ pub struct WorldClient {
     /// this world's portals (from its settings), and a number that changes with each world
     pub portals: Vec<crate::portals::PortalDef>,
     /// on a tile of an atlas: the edges that lead on to the next tile (`east`, `west`, `south`,
-    /// `north`); walking up to one asks the world the way (`edge:<name>`)
+    /// `north`), and `down` in a world whose settings name a way down (orbit's descent); walking up
+    /// to one asks the world the way (`edge:<name>`)
     pub edges: Vec<String>,
     /// what the biome you're in does to the air where you stand: °C and humidity added
     /// (`crate::biomes`, set every frame; 0 where a world has no biomes)
@@ -506,6 +651,10 @@ pub struct WorldClient {
     /// it says, and again after a new connection or world: the editor's previews judge with it (see
     /// [`WorldClient::judge_as`]).
     pub rights: Option<Rights>,
+    /// the world a Prepare named, watched ahead of the crossing (at most one)
+    pub(crate) prepared: Option<Prepared>,
+    /// set from a Travel to the world's Welcome when the scene on screen is kept through it
+    crossing: Option<Crossing>,
 }
 
 /// The editing rights the server gave this player (`ToClient::Rights`): whether they may edit any
@@ -538,6 +687,7 @@ impl Default for WorldClient {
     fn default() -> Self {
         WorldClient {
             url: None,
+            falling: Falling::default(),
             name: String::new(),
             token: None,
             token_host: None,
@@ -570,6 +720,7 @@ impl Default for WorldClient {
             fire_id: 0,
             settings: None,
             settings_seen: None,
+            limbo: None,
             liquid: Vec::new(),
             sky_cmds: Vec::new(),
             hours: 0.0,
@@ -639,6 +790,8 @@ impl Default for WorldClient {
             voice_in: Vec::new(),
             voice_radius: crate::voice::plugin::NEARBY_RADIUS,
             rights: None,
+            prepared: None,
+            crossing: None,
         }
     }
 }
@@ -684,6 +837,12 @@ impl WorldClient {
 
     pub fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
+    }
+
+    /// Asks the world to respawn you (ADR 0008): from Limbo once its wait has passed, or from any
+    /// other world to Limbo. The world refuses one that comes too soon.
+    pub fn respawn(&mut self) {
+        self.send(&ToServer::Respawn);
     }
 
     fn send(&self, m: &ToServer) {
@@ -777,6 +936,13 @@ impl WorldClient {
     /// voice range. On joining (`join`) it also sets the camera's starting angle and zoom. A
     /// live change leaves the camera where you have it, and keeps the hotbar slot in range.
     pub fn apply_settings(&mut self, set: &serde_json::Value, join: bool) {
+        self.falling = Falling::from_settings(set);
+        // a live change that keeps the same respawn timing keeps the time you arrived
+        let kept = self.limbo.filter(|_| !join);
+        self.limbo = LimboWait::from_settings(set, self.now()).map(|fresh| match kept {
+            Some(old) if old.wait_s == fresh.wait_s && old.auto_s == fresh.auto_s => old,
+            _ => fresh,
+        });
         self.floor = set.get("floor").and_then(|v| v.as_i64()).map(|f| f as i32);
         self.shots = set
             .get("cameras")
@@ -901,8 +1067,9 @@ impl WorldClient {
         self.pack_reset();
         self.link = None;
         self.status.clear();
-        // nothing goes out until the new world has said hello (a pose first would be refused)
-        self.ready = false;
+        // nothing goes out until the new world has said hello (a pose first would be refused); a
+        // crossing that holds ground keeps you moving while the link connects
+        self.ready = self.crossing.as_ref().is_some_and(|c| c.held);
         self.arrival = Some(a);
     }
 
@@ -1019,13 +1186,27 @@ impl WorldClient {
 
     /// The world's answer to [`WorldClient::through`]: go to `url` with `ticket`, coming out at
     /// `arrive` (where the world there will put us), still falling as `motion` says. `frame` (how
-    /// the two worlds meet) is for drawing the far side in place, once crossings stream it
-    /// (vox-81l.3); one that isn't sane is not used.
-    pub fn travelled(&mut self, url: &str, ticket: Option<String>, arrive: [f32; 3], motion: vox_core::travel::Motion, frame: vox_core::travel::Frame, packs: Vec<vox_core::wire::PackSource>) {
+    /// the two worlds meet) keeps the scene through the crossing (vox-81l.3): when the frame only
+    /// moves the world by whole chunks, the chunks and meshes you have are moved through it and
+    /// stand for the new world's until it sends its own; a world watched ahead of time
+    /// ([`WorldClient::prepare`]) is your view from the first frame. A frame that isn't sane is not
+    /// used. Returns what to do to the chunk meshes. `packs` are the packs the world there requires:
+    /// the hop waits for them, and the scene is not carried (its ids would be the old palette's).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn travelled(
+        &mut self,
+        local: &crate::blocks::Palette,
+        url: &str,
+        ticket: Option<String>,
+        arrive: [f32; 3],
+        motion: vox_core::travel::Motion,
+        frame: vox_core::travel::Frame,
+        packs: Vec<vox_core::wire::PackSource>,
+    ) -> Vec<MeshAct> {
         if !arrive.iter().all(|v| v.is_finite()) {
-            return;
+            return Vec::new();
         }
-        let _frame = frame.valid().then_some(frame);
+        let frame = frame.valid().then_some(frame);
         self.asked_door = None;
         let mut a = match self.asked.take() {
             Some((a, _)) => a,
@@ -1038,13 +1219,151 @@ impl WorldClient {
         if !packs.is_empty() {
             if !vox_core::wire::sane_sources(&packs) {
                 crate::note!("[world] a travel with a list of packs that is not sane: staying");
-                return self.notice("The way is closed");
+                self.notice("The way is closed");
+                return Vec::new();
             }
+            self.crossing = None;
+            self.prepared = None;
             let wants = packs.iter().map(crate::packs::Want::from).collect();
-            return self.start_pack_job(wants, Then::Travel(Box::new((url.to_string(), ticket, a))));
+            self.start_pack_job(wants, Then::Travel(Box::new((url.to_string(), ticket, a))));
+            return Vec::new();
         }
         self.ticket = ticket;
+        // a world prepared for another address is not the one we're crossing to
+        let target = ws_url(&portal_url(self.url.as_deref(), url));
+        let prepared = self.prepared.take().filter(|p| p.welcomed && p.url == target);
+        let mut acts = Vec::new();
+        self.crossing = None;
+        if let Some(frame) = frame {
+            acts = self.carry_scene(local, &frame, prepared, arrive);
+        }
         self.travel(url, a);
+        if self.crossing.as_ref().is_some_and(|c| c.held) {
+            self.arrive_held(a);
+        }
+        acts
+    }
+
+    /// Carry the scene through `frame`: the old world's chunks, meshes and lights moved by whole
+    /// chunks when the frame allows, the prepared world's chunks and far tiles laid over them.
+    /// Sets `crossing` when anything is kept; otherwise the world is left as it was.
+    fn carry_scene(&mut self, local: &crate::blocks::Palette, frame: &vox_core::travel::Frame, prepared: Option<Prepared>, arrive: [f32; 3]) -> Vec<MeshAct> {
+        let shift = chunk_shift(frame);
+        if shift.is_none() && prepared.is_none() {
+            return Vec::new();
+        }
+        let old_names = self.names.clone();
+        let (names, bounds) = match &prepared {
+            Some(p) => (p.names.clone(), p.world.bounds),
+            None => (old_names.clone(), self.view.confirmed.bounds),
+        };
+        let mut world = vox_core::World::new(bounds, names.len() as u16);
+        let mut acts = Vec::new();
+        if let Some(s) = shift {
+            let table = (names != old_names).then(|| id_table(&old_names, &names, 1));
+            rekey_into(&self.view.confirmed, s, table.as_deref(), &mut world);
+            let by = Vec3::from(s.map(|v| (v * vox_core::CHUNK) as f32)) * self.block_size;
+            let moved: HashMap<ChunkKey, Entity> = self.meshes.drain().map(|(k, e)| (ChunkKey([0, 1, 2].map(|i| k.0[i].saturating_add(s[i]))), e)).collect();
+            acts.extend(moved.values().map(|&e| MeshAct::Shift(e, by)));
+            self.meshes = moved;
+            let cells = s.map(|v| v.saturating_mul(vox_core::CHUNK));
+            self.lights = self.lights.drain().map(|(c, k)| ([0, 1, 2].map(|i| c[i].saturating_add(cells[i])), k)).collect();
+            self.dirty = self.dirty.drain().map(|k| ChunkKey([0, 1, 2].map(|i| k.0[i].saturating_add(s[i])))).collect();
+        } else {
+            // the meshes are of the old world, in its coordinates: nothing of them can stay
+            acts.extend(self.meshes.drain().map(|(_, e)| MeshAct::Despawn(e)));
+            self.lights.clear();
+            self.dirty.clear();
+        }
+        self.remesh.reset();
+        self.far.clear();
+        if let Some(p) = prepared {
+            if names != old_names {
+                self.set_palette(names, local);
+            }
+            // the destination's own chunks replace the borrowed ground; they need meshes
+            for k in p.world.keys() {
+                let Some(c) = p.world.chunk(k) else { continue };
+                self.note_chunk_lights(k, c);
+                world.put_chunk(k, c.clone());
+                if let Some(st) = p.world.states(k) {
+                    world.put_states(k, st.clone());
+                }
+                self.dirty.insert(k);
+                for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
+                    self.dirty.insert(ChunkKey([0, 1, 2].map(|i| k.0[i].saturating_add(d[i]))));
+                }
+            }
+            self.far = p.far;
+        }
+        self.view = View::new(world);
+        let held = has_ground(&self.view.confirmed, arrive);
+        crate::note!("[world] crossing keeps {} chunks ({})", self.view.confirmed.chunk_count(), if held { "walking on" } else { "no ground yet" });
+        self.crossing = Some(Crossing { held });
+        acts
+    }
+
+    /// You carry on through a crossing that holds ground: where the world will put you, the way
+    /// you were facing, still moving. (Not the doorway turn-away of [`WorldClient::arrive`]: that
+    /// reads the doorways of the world you left.)
+    fn arrive_held(&mut self, a: Arrival) {
+        self.body.pos = a.pos;
+        self.vy = if a.vy.is_finite() { a.vy } else { 0.0 };
+        self.yaw = a.yaw;
+        self.cam_yaw = a.cam_yaw;
+        self.zoom = a.zoom;
+        self.zoom_now = a.zoom;
+        self.move_yaw = a.move_yaw;
+        self.goal = None;
+        self.focus = None;
+    }
+
+    /// `Prepare`: a crossing is near. Open a second link to `url`, as a watcher, to stream the far
+    /// side before you get there. Only while in a world, and once for each address; one at a
+    /// time (a Prepare for another address replaces it).
+    pub(crate) fn prepare(&mut self, url: &str, frame: vox_core::travel::Frame) {
+        if !self.ready || self.watch || self.travel.is_some() || !frame.valid() {
+            return;
+        }
+        let url = ws_url(&portal_url(self.url.as_deref(), url));
+        if self.url.as_deref() == Some(url.as_str()) || self.prepared.as_ref().is_some_and(|p| p.url == url) {
+            return;
+        }
+        crate::note!("[world] preparing {url}");
+        self.prepared = Some(Prepared {
+            link: open_link(url.clone()),
+            url,
+            frame,
+            world: vox_core::World::default(),
+            names: Vec::new(),
+            settings: serde_json::Value::Null,
+            far: FarStore::default(),
+            chunks: 0,
+            since: self.now(),
+            welcomed: false,
+        });
+    }
+
+    /// How many chunks the world prepared at `url` has sent, if one is.
+    pub(crate) fn prepared_chunks(&self, url: &str) -> Option<u64> {
+        self.prepared.as_ref().filter(|p| p.welcomed && p.url == url).map(|p| p.chunks)
+    }
+
+    /// The part of the world prepared at `url` inside `region` (x and z), with the ids and names it
+    /// came with, and its settings: what a doorway's echo is built from. None when nothing there
+    /// has blocks.
+    pub(crate) fn prepared_echo(&self, url: &str, region: vox_core::Bounds) -> Option<(vox_core::World, Vec<String>, serde_json::Value)> {
+        let p = self.prepared.as_ref().filter(|p| p.welcomed && p.url == url)?;
+        let mut part = vox_core::World::new(p.world.bounds, p.names.len() as u16);
+        let n = vox_core::CHUNK;
+        for k in p.world.keys() {
+            let o = k.origin();
+            let inside = (0..3).step_by(2).all(|i| o[i].saturating_add(n) > region.lo[i] && o[i] < region.hi[i]);
+            if let (true, Some(c)) = (inside, p.world.chunk(k)) {
+                part.put_chunk(k, c.clone());
+            }
+        }
+        (part.chunk_count() > 0).then(|| (part, p.names.clone(), p.settings.clone()))
     }
 
     /// Whether a portal's packs are being fetched: the trip is decided, but not started.
@@ -1064,11 +1383,27 @@ impl WorldClient {
             "west" => p[0] <= b.lo[0] as f32 + vox_core::in_blocks(0.5),
             "south" => p[2] >= b.hi[2] as f32 - vox_core::in_blocks(0.5),
             "north" => p[2] <= b.lo[2] as f32 + vox_core::in_blocks(0.5),
+            // the bottom of a world with a way down (`"down"` in its settings), within 16 metres: a
+            // fall is fast, so the ask goes out well before the bottom (the world takes it from 40)
+            "down" => p[1] <= b.lo[1] as f32 + vox_core::in_blocks(16.0),
             _ => false,
         };
         if let Some(e) = self.edges.iter().find(|e| at(e)).cloned() {
             let a = self.arrival(p, 0.0);
             self.through(&format!("edge:{e}"), 1.0, "", a);
+        }
+    }
+
+    /// Asked the way down and not yet answered: hold the body a block above the bottom, so it does
+    /// not fall past the reset (`controls`) while the world decides. Its velocity stays, so the
+    /// crossing carries on at the same speed.
+    pub fn hold_for_answer(&mut self) {
+        if self.asked_door.as_deref() != Some("edge:down") {
+            return;
+        }
+        let lo = self.view.confirmed.bounds.lo[1] as f32;
+        if self.body.pos[1] < lo + 1.0 {
+            self.body.pos[1] = lo + 1.0;
         }
     }
 
@@ -1102,12 +1437,21 @@ impl WorldClient {
             }
         }
         let Some((back, at, pos)) = self.travel.clone() else { return };
+        // walking on borrowed ground only so long: the new world is slow to answer, wait for it
+        if self.now() - at > HELD_FOR && self.ready && self.crossing.as_ref().is_some_and(|c| c.held) {
+            self.ready = false;
+            if let Some(c) = self.crossing.as_mut() {
+                c.held = false;
+            }
+        }
         // nobody there (the link says so at once), or no welcome for a long while
         let refused = self.status.starts_with("Can't reach") || self.status.starts_with("Reconnecting");
         if !refused && self.now() - at < 20.0 {
             return;
         }
         self.travel = None;
+        // what was carried is of the other world; the one we go back to starts afresh
+        self.crossing = None;
         let a = self.arrival(pos, 0.0);
         crate::note!("[world] the way is closed ({}): back to {back}", self.status);
         self.url = Some(back);
@@ -1388,49 +1732,37 @@ impl WorldClient {
 
     fn connect(&mut self) {
         let Some(url) = self.url.clone() else { return };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.link = Some(Link(vox_link::spawn("world link", link::WorldDial { url })));
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
-            let (in_tx, in_rx) = mpsc::channel();
-            let stop = Arc::new(AtomicBool::new(false));
-            web_link::open(url, out_rx, in_tx, stop.clone());
-            self.link = Some(Link { out: out_tx, inbox: Mutex::new(in_rx), stop });
-        }
+        self.link = Some(open_link(url));
         self.status = "Connecting".into();
     }
 
-    /// A Welcome: start over with this world.
-    fn welcome(
-        &mut self,
-        you: u32,
-        world: String,
-        palette: Vec<String>,
-        block_size: f32,
-        bounds: vox_core::Bounds,
-        spawn: [f32; 3],
-        local: &crate::blocks::Palette,
-    ) {
-        // a prop in your hand is this world's to judge; a new one starts with blocks
-        self.hand_prop = None;
-        // what this world's doorways show, the world says again
-        self.door_states.clear();
-        // the last world's rights are not this one's; the server says them again after Welcome
-        self.rights = None;
-        self.you = Some(you);
-        self.world = world;
-        // the last world's air stays behind: this one sends its own, or has none (orbit)
-        self.set_weather(None);
-        self.view = View::new(vox_core::World::new(bounds, palette.len() as u16));
+    /// The lamps and fires of chunk `key` (`c`, as this world's ids say) are lights; its old ones
+    /// are not.
+    fn note_chunk_lights(&mut self, key: ChunkKey, c: &Chunk) {
+        let o = key.origin();
+        self.lights.retain(|l, _| ChunkKey::of(*l) != key);
+        if c.is_empty() {
+            return;
+        }
+        let n = vox_core::CHUNK;
+        for y in 0..n {
+            for z in 0..n {
+                for x in 0..n {
+                    let cell = [o[0] + x, o[1] + y, o[2] + z];
+                    if let Some(k) = self.light_kind(c.get(cell)) {
+                        self.lights.insert(cell, k);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The server's block names (`palette`, id = index + 1) and what follows from them: its ids
+    /// mapped to this app's palette, the block bar, the liquids.
+    fn set_palette(&mut self, palette: Vec<String>, local: &crate::blocks::Palette) {
         self.remap = remap_of(&palette, local);
         self.missing = local.missing().unwrap_or(1);
         self.names = palette;
-        if (block_size - local.size).abs() > 1e-4 {
-            crate::note!("[world] the world's blocks are {block_size} m, this app's {} m", local.size);
-        }
         self.block_size = local.size;
         self.hotbar = HOTBAR.iter().filter_map(|n| self.block_id(n)).collect();
         for i in 1..=self.names.len() as u16 {
@@ -1442,20 +1774,124 @@ impl WorldClient {
             }
         }
         self.slot = self.slot.min(self.hotbar.len().saturating_sub(1));
-        let spawn = if spawn.iter().all(|v| v.is_finite()) { spawn } else { [0.0, 8.0, 0.0] };
-        self.spawn = spawn;
-        self.body.pos = spawn;
-        // start facing away from the camera, into the world
-        self.yaw = std::f32::consts::PI;
-        self.cam_yaw = 0.0;
-        self.vy = 0.0;
-        self.ready = false;
-        self.dirty.clear();
-        self.remesh.reset();
         self.lamp_id = self.block_id("lamp").unwrap_or(0);
         self.fire_id = self.block_id("fire").unwrap_or(0);
-        self.lights.clear();
         self.liquid = liquid_of(&self.names, local);
+    }
+
+    /// Whether a crossing is carrying the scene (set by `travelled`, until the new world's Welcome
+    /// takes it with [`WorldClient::take_crossing`]).
+    pub(crate) fn crossing_scene(&self) -> bool {
+        self.crossing.is_some()
+    }
+
+    /// The crossing a Welcome ends: None for a world entered afresh, else whether the body was
+    /// moving on held ground meanwhile.
+    pub(crate) fn take_crossing(&mut self) -> Option<bool> {
+        self.crossing.take().map(|c| c.held)
+    }
+
+    /// A Welcome: start over with this world. `crossing` (from [`WorldClient::take_crossing`]) says
+    /// the scene was carried through a crossing: the view and its meshes stay (their ids are
+    /// carried over to this world's palette), and with `Some(true)` so does the body.
+    #[allow(clippy::too_many_arguments)]
+    fn welcome(
+        &mut self,
+        you: u32,
+        world: String,
+        palette: Vec<String>,
+        block_size: f32,
+        bounds: vox_core::Bounds,
+        spawn: [f32; 3],
+        local: &crate::blocks::Palette,
+        crossing: Option<bool>,
+    ) {
+        // a prop in your hand is this world's to judge; a new one starts with blocks
+        self.hand_prop = None;
+        // what this world's doorways show, the world says again
+        self.door_states.clear();
+        // the last world's rights are not this one's; the server says them again after Welcome
+        self.rights = None;
+        self.you = Some(you);
+        self.world = world;
+        // the last world's air stays behind: this one sends its own, or has none (orbit)
+        self.set_weather(None);
+        if crossing.is_some() {
+            // the same ground, as this world names its blocks
+            if palette != self.names {
+                let table = id_table(&self.names, &palette, 1);
+                let mut v = vox_core::World::new(bounds, palette.len() as u16);
+                rekey_into(&self.view.confirmed, [0; 3], Some(&table), &mut v);
+                self.view.confirmed = v;
+            }
+            self.view.confirmed.bounds = bounds;
+            self.view.confirmed.kinds = palette.len() as u16;
+        } else {
+            self.view = View::new(vox_core::World::new(bounds, palette.len() as u16));
+        }
+        if (block_size - local.size).abs() > 1e-4 {
+            crate::note!("[world] the world's blocks are {block_size} m, this app's {} m", local.size);
+        }
+        self.set_palette(palette, local);
+        let spawn = if spawn.iter().all(|v| v.is_finite()) { spawn } else { [0.0, 8.0, 0.0] };
+        self.spawn = spawn;
+        if crossing != Some(true) {
+            self.body.pos = spawn;
+            // start facing away from the camera, into the world
+            self.yaw = std::f32::consts::PI;
+            self.cam_yaw = 0.0;
+            self.vy = 0.0;
+        }
+        self.ready = crossing == Some(true);
+        if crossing.is_none() {
+            self.dirty.clear();
+            self.remesh.reset();
+            self.lights.clear();
+        }
+    }
+}
+
+/// A Limbo's respawn timing (ADR 0008 decisions 14 and 15): when you arrived, and the seconds from
+/// then until a respawn may be asked for (`wait_s`) and until it is automatic (`auto_s`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LimboWait {
+    pub since: f64,
+    pub wait_s: f64,
+    pub auto_s: f64,
+}
+
+impl LimboWait {
+    /// From a world's settings, as you arrive at `now` (in [`WorldClient::now`]'s seconds). None
+    /// unless the settings say `"limbo": true`, as the server reads them. `wait_s` and `auto_s`
+    /// come from `respawn` (5 and 60 when missing); a value that is not a finite, non-negative
+    /// number counts as missing, as it does on the server.
+    pub fn from_settings(set: &serde_json::Value, now: f64) -> Option<LimboWait> {
+        if !matches!(set.get("limbo"), Some(serde_json::Value::Bool(true))) {
+            return None;
+        }
+        let r = set.get("respawn");
+        let time = |k: &str, default: f64| {
+            r.and_then(|r| r.get(k))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(default)
+        };
+        Some(LimboWait { since: now, wait_s: time("wait_s", 5.0), auto_s: time("auto_s", 60.0) })
+    }
+
+    /// Seconds still to wait before a respawn may be asked for, at `now`.
+    pub fn wait_left(&self, now: f64) -> f64 {
+        (self.wait_s - (now - self.since)).max(0.0)
+    }
+
+    /// Seconds until the respawn is automatic, at `now`.
+    pub fn auto_left(&self, now: f64) -> f64 {
+        (self.auto_s - (now - self.since)).max(0.0)
+    }
+
+    /// Whether a respawn may be asked for at `now`.
+    pub fn may_respawn(&self, now: f64) -> bool {
+        self.wait_left(now) <= 0.0
     }
 }
 
@@ -1521,6 +1957,29 @@ fn away_from_doorway(portals: &[crate::portals::PortalDef], pos: Vec3, facing: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn respawn_limbo_wait_reads_its_settings_with_defaults() {
+        let limbo = serde_json::json!({ "limbo": true, "respawn": { "wait_s": 3, "auto_s": 30 } });
+        let w = LimboWait::from_settings(&limbo, 10.0).unwrap();
+        assert_eq!((w.since, w.wait_s, w.auto_s), (10.0, 3.0, 30.0));
+        let bare = LimboWait::from_settings(&serde_json::json!({ "limbo": true }), 0.0).unwrap();
+        assert_eq!((bare.wait_s, bare.auto_s), (5.0, 60.0), "missing: the defaults");
+        let bad = serde_json::json!({ "limbo": true, "respawn": { "wait_s": -1, "auto_s": "soon" } });
+        let bad = LimboWait::from_settings(&bad, 0.0).unwrap();
+        assert_eq!((bad.wait_s, bad.auto_s), (5.0, 60.0), "negative or not a number: the defaults");
+        assert!(LimboWait::from_settings(&serde_json::json!({ "limbo": "yes" }), 0.0).is_none(), "only true is a Limbo");
+        assert!(LimboWait::from_settings(&serde_json::json!({}), 0.0).is_none());
+    }
+
+    #[test]
+    fn respawn_is_asked_after_the_wait_and_automatic_after_auto() {
+        let w = LimboWait { since: 10.0, wait_s: 5.0, auto_s: 60.0 };
+        assert!(!w.may_respawn(14.9), "too soon");
+        assert!(w.may_respawn(15.0));
+        assert_eq!(w.auto_left(20.0), 50.0);
+        assert_eq!(w.auto_left(100.0), 0.0, "never negative");
+    }
 
     #[test]
     fn coming_out_of_a_doorway_faces_away_from_it() {
@@ -1672,6 +2131,15 @@ mod tests {
         let mut w = WorldClient::new(None, "me".into());
         w.names = vec!["grass".into(), "dirt".into(), "stone".into()];
         w
+    }
+
+    #[test]
+    fn falling_comes_from_the_settings_on_join_and_live() {
+        let mut w = settings_world();
+        w.apply_settings(&serde_json::json!({}), true);
+        assert_eq!(w.falling, Falling::default());
+        assert!(w.apply_live_settings(serde_json::json!({"falling": {"terminal": 120.0}})));
+        assert_eq!(w.falling, Falling { gravity: 22.0, terminal: 120.0, max_fall: 130.0 });
     }
 
     #[test]
@@ -1859,5 +2327,164 @@ mod tests {
         assert_eq!(w.view_now().centre, ChunkKey::of([10, 0, 10]), "the arrival is where the world puts us");
         w.arrival = None;
         assert_eq!(w.view_now().centre, ChunkKey::of([200, 0, 0]), "after it, the view's focus again");
+    }
+
+    fn palette() -> crate::blocks::Palette {
+        crate::blocks::Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json")
+    }
+
+    /// A client in a world of two blocks with one solid chunk at `key`.
+    fn crossing_client(key: ChunkKey) -> WorldClient {
+        let mut w = WorldClient::new(Some("ws://h:7780/w/a/ws".into()), "me".into());
+        w.names = vec!["grass".into(), "dirt".into()];
+        w.view = View::new(vox_core::World::new(vox_core::Bounds::default(), 2));
+        let mut c = Chunk::default();
+        c.set([1, 2, 3], 1);
+        w.view.confirmed.put_chunk(key, c);
+        w.ready = true;
+        w
+    }
+
+    #[test]
+    fn only_a_frame_that_moves_by_whole_chunks_carries_chunks() {
+        use vox_core::travel::Frame;
+        // an atlas edge: a tile over
+        assert_eq!(chunk_shift(&Frame::moved([-1024.0, 0.0, 0.0])), Some([-32, 0, 0]));
+        assert_eq!(chunk_shift(&Frame::moved([0.0, 0.0, 1024.0])), Some([0, 0, 32]));
+        assert_eq!(chunk_shift(&Frame::SAME), Some([0, 0, 0]));
+        // the way down from orbit: 40060 is not a multiple of 32
+        assert_eq!(chunk_shift(&Frame::moved([0.0, -40060.0, 0.0])), None);
+        // turned, or not a number
+        assert_eq!(chunk_shift(&Frame { offset: [64.0, 0.0, 0.0], turn: 0.5 }), None);
+        assert_eq!(chunk_shift(&Frame::moved([f32::NAN, 0.0, 0.0])), None);
+    }
+
+    #[test]
+    fn rekeying_moves_a_chunk_and_its_states_by_the_shift_and_looks_ids_up() {
+        let mut old = vox_core::World::new(vox_core::Bounds::default(), 2);
+        let mut c = Chunk::default();
+        c.set([1, 2, 3], 1);
+        old.put_chunk(ChunkKey([30, 1, -4]), c);
+        let mut st = vox_core::state::ChunkStates::new();
+        st.set(7, vox_core::state::Kind::Char, 9).unwrap();
+        old.put_states(ChunkKey([30, 1, -4]), st.clone());
+        let mut out = vox_core::World::new(vox_core::Bounds::default(), 2);
+        rekey_into(&old, [-32, 0, 1], None, &mut out);
+        assert!(out.chunk(ChunkKey([30, 1, -4])).is_none());
+        assert_eq!(out.chunk(ChunkKey([-2, 1, -3])).map(|c| c.get([1, 2, 3])), Some(1));
+        assert_eq!(out.states(ChunkKey([-2, 1, -3])), Some(&st));
+        // the other world names its blocks in another order: grass is 2 there; a block it lacks is the fallback
+        let table = id_table(&["grass".to_string(), "ice".to_string()], &["dirt".to_string(), "grass".to_string()], 1);
+        assert_eq!(table, vec![0, 2, 1]);
+        let mut named = vox_core::World::new(vox_core::Bounds::default(), 2);
+        rekey_into(&old, [0; 3], Some(&table), &mut named);
+        assert_eq!(named.get([30 * 32 + 1, 32 + 2, -4 * 32 + 3]), 2);
+    }
+
+    #[test]
+    fn the_prepared_view_is_centred_where_the_crossing_puts_you() {
+        use vox_core::travel::Frame;
+        // standing at x = 1000, walking east at 10 blocks a second; the next tile is 1024 over
+        let v = prepared_view([1000.0, 5.0, 0.0], [10.0, 0.0, 0.0], &Frame::moved([-1024.0, 0.0, 0.0]), 8, 3, 500);
+        // 3 s on is x = 1030, which is x = 6 there
+        assert_eq!(v.centre, ChunkKey::of([6, 5, 0]));
+        assert_eq!((v.radius, v.rings, v.budget_kbps), (8, 3, 500));
+        // a request over what any world allows is brought down
+        let big = prepared_view([0.0; 3], [0.0; 3], &Frame::SAME, 1000, 100, 0);
+        assert_eq!((big.radius, big.rings), (vox_core::wire::MAX_VIEW_RADIUS, vox_core::wire::MAX_VIEW_RINGS));
+    }
+
+    #[test]
+    fn a_prepared_world_expires_after_its_time_without_a_crossing() {
+        assert!(!prepared_expired(10.0, 10.0 + PREPARED_FOR));
+        assert!(prepared_expired(10.0, 10.1 + PREPARED_FOR));
+    }
+
+    #[test]
+    fn a_welcome_after_an_aligned_crossing_keeps_the_carried_chunks_and_the_body() {
+        use vox_core::travel::{Frame, Motion};
+        let pal = palette();
+        let mut w = crossing_client(ChunkKey([30, 0, 0]));
+        w.meshes.insert(ChunkKey([30, 0, 0]), Entity::PLACEHOLDER);
+        w.lights.insert([30 * 32 + 1, 2, 3], LightKind::Lamp);
+        // across the east edge: the tile you came from is 1024 blocks west there
+        let acts = w.travelled(&pal, "/w/b/ws", None, [-50.0, 5.0, 2.0], Motion::default(), Frame::moved([-1024.0, 0.0, 0.0]), Vec::new());
+        assert_eq!(acts, vec![MeshAct::Shift(Entity::PLACEHOLDER, Vec3::new(-1024.0 * w.block_size(), 0.0, 0.0))]);
+        assert_eq!(w.url.as_deref(), Some("ws://h:7780/w/b/ws"));
+        assert!(w.view.confirmed.chunk(ChunkKey([30, 0, 0])).is_none());
+        assert!(w.view.confirmed.chunk(ChunkKey([-2, 0, 0])).is_some(), "the same ground, re-keyed");
+        assert!(w.meshes.contains_key(&ChunkKey([-2, 0, 0])) && !w.meshes.contains_key(&ChunkKey([30, 0, 0])));
+        assert_eq!(w.lights.get(&[-63, 2, 3]), Some(&LightKind::Lamp));
+        assert!(w.ready, "ground to walk on: no loading pause");
+        assert_eq!(w.body.pos, [-50.0, 5.0, 2.0]);
+        // the walk goes on while the link connects
+        w.body.pos = [-49.0, 5.0, 2.0];
+        let held = w.take_crossing();
+        assert_eq!(held, Some(true));
+        w.welcome(7, "b".into(), vec!["grass".into(), "dirt".into()], vox_core::BLOCK_M, vox_core::Bounds::default(), [0.5, 8.0, 0.5], &pal, held);
+        assert!(w.view.confirmed.chunk(ChunkKey([-2, 0, 0])).is_some(), "the welcome does not start the view over");
+        assert_eq!(w.body.pos, [-49.0, 5.0, 2.0], "nor put the body at the spawn");
+        assert!(w.ready);
+        assert!(w.meshes.contains_key(&ChunkKey([-2, 0, 0])));
+    }
+
+    #[test]
+    fn a_welcome_with_other_block_names_translates_the_carried_chunks() {
+        use vox_core::travel::{Frame, Motion};
+        let pal = palette();
+        let mut w = crossing_client(ChunkKey([0, 0, 0]));
+        w.travelled(&pal, "/w/b/ws", None, [1.0, 5.0, 1.0], Motion::default(), Frame::SAME, Vec::new());
+        let held = w.take_crossing();
+        w.welcome(7, "b".into(), vec!["dirt".into(), "grass".into()], vox_core::BLOCK_M, vox_core::Bounds::default(), [0.5, 8.0, 0.5], &pal, held);
+        assert_eq!(w.view.get([1, 2, 3]), 2, "grass is the second block there");
+    }
+
+    #[test]
+    fn a_prepared_world_is_laid_in_over_the_carried_ground_with_its_palette() {
+        use vox_core::travel::{Frame, Motion};
+        let pal = palette();
+        // an atlas edge: the tile you stand on is carried a tile west; the next tile is the prepared one
+        let mut w = crossing_client(ChunkKey([30, 0, 0]));
+        let mut next = vox_core::World::new(vox_core::Bounds::default(), 2);
+        let mut c = Chunk::default();
+        c.set([1, 2, 3], 1);
+        next.put_chunk(ChunkKey([5, 0, 0]), c);
+        w.prepared = Some(Prepared {
+            url: "ws://h:7780/w/b/ws".into(),
+            frame: Frame::moved([-1024.0, 0.0, 0.0]),
+            link: open_link("ws://127.0.0.1:9/w/b/ws".into()),
+            world: next,
+            // in the prepared world's names, dirt is 1 and grass 2: the carried grass (1 here) must become 2
+            names: vec!["dirt".into(), "grass".into()],
+            settings: serde_json::Value::Null,
+            far: FarStore::default(),
+            chunks: 1,
+            since: 0.0,
+            welcomed: true,
+        });
+        w.travelled(&pal, "/w/b/ws", None, [-50.0, 5.0, 2.0], Motion::default(), Frame::moved([-1024.0, 0.0, 0.0]), Vec::new());
+        assert!(w.prepared.is_none(), "the prepared world is taken by the crossing");
+        assert_eq!(w.names, vec!["dirt".to_string(), "grass".to_string()]);
+        assert!(w.view.confirmed.chunk(ChunkKey([30, 0, 0])).is_none());
+        // the carried chunk, re-keyed from 30 to -2, with its grass translated
+        assert_eq!(w.view.confirmed.get([-2 * 32 + 1, 2, 3]), 2);
+        // the prepared chunk, laid in at 5 with its own dirt
+        assert_eq!(w.view.confirmed.get([5 * 32 + 1, 2, 3]), 1);
+    }
+
+    #[test]
+    fn a_crossing_with_no_ground_waits_as_before_and_an_unaligned_one_keeps_nothing() {
+        use vox_core::travel::{Frame, Motion};
+        let pal = palette();
+        // aligned, but nothing under the arrival point: the scene is kept, the body waits
+        let mut w = crossing_client(ChunkKey([30, 0, 0]));
+        w.travelled(&pal, "/w/b/ws", None, [500.0, 5.0, 2.0], Motion::default(), Frame::moved([-1024.0, 0.0, 0.0]), Vec::new());
+        assert!(!w.ready);
+        assert_eq!(w.take_crossing(), Some(false));
+        // the way down: not a whole number of chunks, and nothing prepared: the old way
+        let mut w = crossing_client(ChunkKey([30, 0, 0]));
+        let acts = w.travelled(&pal, "/w/b/ws", None, [0.0, 5.0, 0.0], Motion::default(), Frame::moved([0.0, -40060.0, 0.0]), Vec::new());
+        assert!(acts.is_empty() && w.take_crossing().is_none() && !w.ready);
+        assert!(w.view.confirmed.chunk(ChunkKey([30, 0, 0])).is_some());
     }
 }

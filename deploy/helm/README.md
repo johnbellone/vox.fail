@@ -91,17 +91,17 @@ Make someone a world's owner, or give authority:
 
 ```bash
 kubectl -n vox exec vox-directory-0 -- vox-directory --db /var/lib/vox/directory.db \
-  --key /var/lib/vox/directory.key --world "void=The Void=/w/7780/ws" admin own-world void "Their Name"
+  --key /var/lib/vox/directory.key --world "limbo=Limbo=/w/7780/ws" admin own-world limbo "Their Name"
 ```
 
 A world's snapshots and a restore (the world must be stopped while restoring):
 
 ```bash
-kubectl -n vox scale statefulset/vox-world-void --replicas=0
-kubectl -n vox run restore --rm -it --image ghcr.io/<you>/vox:0.1.0 --overrides '{"spec":{"securityContext":{"runAsUser":10001,"fsGroup":10001},"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"data-vox-world-void-0"}}],"containers":[{"name":"r","image":"ghcr.io/<you>/vox:0.1.0","stdin":true,"tty":true,"command":["sh"],"volumeMounts":[{"name":"d","mountPath":"/var/lib/vox"}]}]}}'
-#   vox-server --db /var/lib/vox/void.db --list-snapshots
-#   vox-server --db /var/lib/vox/void.db --restore-at <unix time>
-kubectl -n vox scale statefulset/vox-world-void --replicas=1
+kubectl -n vox scale statefulset/vox-world-limbo --replicas=0
+kubectl -n vox run restore --rm -it --image ghcr.io/<you>/vox:0.1.0 --overrides '{"spec":{"securityContext":{"runAsUser":10001,"fsGroup":10001},"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"data-vox-world-limbo-0"}}],"containers":[{"name":"r","image":"ghcr.io/<you>/vox:0.1.0","stdin":true,"tty":true,"command":["sh"],"volumeMounts":[{"name":"d","mountPath":"/var/lib/vox"}]}]}}'
+#   vox-server --db /var/lib/vox/limbo.db --list-snapshots
+#   vox-server --db /var/lib/vox/limbo.db --restore-at <unix time>
+kubectl -n vox scale statefulset/vox-world-limbo --replicas=1
 ```
 
 Back up the volumes: the directory's (accounts, the signing key, wallets and ledger) and every
@@ -114,5 +114,5 @@ See [vox/values.yaml](vox/values.yaml): every value is commented. The ones most 
 volume size), `edge.cache.*`, `ingress.*`, `cloudflared.*`.
 
 **Not covered by the chart:** it runs one `vox-server` per world and gives the directory no
-`--instances-at` or `--atlas`, so dungeon copies (the Void's Low Door to the Crypt) and atlases do
+`--instances-at` or `--atlas`, so dungeon copies (the Crypt) and atlases do
 not work. Those need vox-host (see [the single-machine setup](../README.md#hosting-vox-yourself)).

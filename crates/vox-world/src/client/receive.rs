@@ -196,15 +196,38 @@ impl WorldClient {
     }
 }
 
-/// Apply the server's state changes to the confirmed world. A change is kept only when its cell is
-/// inside the world and its chunk is held: a state for a chunk this client doesn't hold has nothing
-/// to sit on, and the chunk's own states come with the chunk when it arrives. Returns each kept
-/// change as (cell, kind, value before, value after); a kind this build doesn't know is skipped.
+/// A planet tile's forcing for its weather, as the server attaches it (`vox-server`'s
+/// `planet_forcing`): the planet's sky (the source's, made with the planet) over the grid, the
+/// corner at the tile's origin plus the grid's origin (metres, as blocks), and the planet's time now
+/// less the keyframe's weather time, so `t0 + time` is now.
+fn planet_forcing(
+    planet: &std::sync::Arc<vox_core::planet::Planet>,
+    sky: &std::sync::Arc<dyn vox_core::planet::PlanetWeather>,
+    origin: [i32; 2],
+    grid_origin: [f32; 2],
+    weather_time: f64,
+) -> vox_core::weather::Forcing {
+    let grid = |m: f32| (m / vox_core::BLOCK_M).round() as i32;
+    let unix_s = crate::outdoors::wall_unix_s();
+    vox_core::weather::Forcing {
+        sky: sky.clone(),
+        corner: [origin[0].saturating_add(grid(grid_origin[0])), origin[1].saturating_add(grid(grid_origin[1]))],
+        t0: vox_core::planet::planet_time(&planet.params, unix_s) - weather_time,
+        every: 10.0,
+    }
+}
+
+/// Apply the server's state changes to the confirmed world. A change is kept only when its chunk is
+/// held: a state for a chunk this client doesn't hold has nothing to sit on, and the chunk's own
+/// states come with the chunk when it arrives. A cell past the world's bounds is kept too: on a
+/// planet tile the ground there is the neighbouring tile's, streamed and drawn like the rest (the
+/// server refuses edits there, not the states). Returns each kept change as (cell, kind, value
+/// before, value after); a kind this build doesn't know is skipped.
 fn apply_state_changes(view: &mut View, changes: &[vox_core::state::StateChange]) -> Vec<(vox_core::world::Cell, vox_core::state::Kind, u16, u16)> {
     let mut applied = Vec::new();
     for ch in changes {
         let Some(kind) = vox_core::state::Kind::from_u8(ch.kind) else { continue };
-        if !view.confirmed.bounds.contains(ch.cell) || view.confirmed.chunk(ChunkKey::of(ch.cell)).is_none() {
+        if view.confirmed.chunk(ChunkKey::of(ch.cell)).is_none() {
             continue;
         }
         let old = view.confirmed.state(ch.cell, kind);
@@ -215,6 +238,69 @@ fn apply_state_changes(view: &mut View, changes: &[vox_core::state::StateChange]
 }
 
 impl WorldClient {
+    /// Take in what the watched far side sends (a second link, see [`WorldClient::prepare`]): its
+    /// welcome, chunks, their states and far tiles are kept; everything else is ignored. The
+    /// watcher is asked for a view when its link comes up (the world answers a watcher from the
+    /// view it sends before its Watch, and may send nothing after). `far_cap` is the far field's
+    /// byte budget, None when it is off. Dropped after [`PREPARED_FOR`] without a crossing.
+    pub(crate) fn drain_prepared(&mut self, now: f64, far_cap: Option<usize>) {
+        let view = self.prepared.as_ref().map(|p| prepared_view(self.body.pos, self.velocity, &p.frame, self.stream_radius, self.far_rings, self.far_budget_kbps));
+        let at = self.body.pos;
+        let Some(p) = self.prepared.as_mut() else { return };
+        if prepared_expired(p.since, now) {
+            crate::note!("[world] {} was not crossed to: dropped", p.url);
+            self.prepared = None;
+            return;
+        }
+        p.far.set_centre(vox_core::octree::tile_of(p.frame.point(at).map(|v| v.floor() as i32)));
+        let mut bye = false;
+        for m in p.link.drain() {
+            match m {
+                Incoming::Status(s) if s == "Connected" => {
+                    if let Some(v) = view {
+                        p.link.send(wire::encode(&ToServer::View(v)));
+                    }
+                    p.link.send(wire::encode(&ToServer::Watch { protocol: PROTOCOL }));
+                }
+                Incoming::Status(_) => {}
+                Incoming::Data(b) => {
+                    let Ok(msg) = wire::decode::<ToClient>(&b) else { continue };
+                    match msg {
+                        ToClient::Welcome { palette, bounds, settings, .. } => {
+                            p.world = vox_core::World::new(bounds, palette.len() as u16);
+                            p.names = palette;
+                            p.settings = serde_json::from_str(&settings).unwrap_or(serde_json::Value::Null);
+                            p.welcomed = true;
+                        }
+                        ToClient::Chunk { key, version, data } if p.welcomed && (p.world.chunk_count() < PREPARED_CHUNKS_MOST || p.world.chunk(key).is_some()) => {
+                            if let Ok(c) = Chunk::decode(&data, version) {
+                                p.world.put_chunk(key, c);
+                                p.chunks += 1;
+                            }
+                        }
+                        // only for a chunk the prepared world holds: states for ground it does not have
+                        // would wait in the store for a chunk that never comes
+                        ToClient::ChunkState { key, data } if p.welcomed && p.world.chunk(key).is_some() => {
+                            if let Ok(st) = vox_core::state::ChunkStates::decode(&data) {
+                                p.world.put_states(key, st);
+                            }
+                        }
+                        ToClient::FarTile { key, depth, bytes } if p.welcomed => {
+                            if let Some(cap) = far_cap {
+                                let _ = p.far.ingest(key, depth, &bytes, p.names.len() as u16, cap);
+                            }
+                        }
+                        ToClient::Bye { .. } => bye = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if bye {
+            self.prepared = None;
+        }
+    }
+
     /// The mesh and the lights follow the confirmed states that changed. A char or snow change
     /// remeshes the cell's chunk (the opaque mesh shows them); burning is the fire overlay's, and
     /// a burning cell is a light while it burns.
@@ -296,6 +382,7 @@ pub fn receive(
     mut far_note_at: Local<f64>,
     mut state_note_at: Local<f64>,
     mut fire_dirty: ResMut<crate::fire_draw::FireDirty>,
+    mut chunk_t: Query<&mut Transform, With<ChunkMesh>>,
 ) {
     // how far this device sees (its profile can change: the page picks one for a phone)
     let d = crate::detail::Detail::of(detail.as_deref());
@@ -316,6 +403,7 @@ pub fn receive(
         w.far.clear();
     }
     if !w.active() {
+        w.prepared = None;
         return;
     }
     // the far store keeps what is nearest the player when it runs out of room
@@ -332,6 +420,9 @@ pub fn receive(
     }
     #[cfg(target_arch = "wasm32")]
     web_link::pump();
+    let far_cap = d.far.then_some(d.far_mb as usize * 1024 * 1024);
+    let at = w.now();
+    w.drain_prepared(at, far_cap);
     // what a load of packs held back comes first
     let mut msgs: Vec<Incoming> = std::mem::take(&mut w.deferred);
     match &w.link {
@@ -360,8 +451,11 @@ pub fn receive(
                     // the rights are the last connection's until the server says them again
                     w.rights = None;
                     w.forget_view();
-                    // a new connection may be another world: its far tiles are not these
-                    w.far.clear();
+                    // a new connection may be another world: its far tiles are not these (a
+                    // crossing's were prepared in its own frame, and stay)
+                    if !w.crossing_scene() {
+                        w.far.clear();
+                    }
                     if let Some(v) = w.stream() {
                         w.send(&ToServer::View(v));
                     }
@@ -387,7 +481,8 @@ pub fn receive(
                         None => None,
                     };
                     w.send(&ToServer::Hello { protocol: PROTOCOL, name, avatar, token });
-                } else {
+                } else if !w.crossing_scene() {
+                    // (a crossing walks on while its link connects: `travel_check` ends that)
                     w.ready = false;
                 }
                 w.status = s;
@@ -416,20 +511,32 @@ pub fn receive(
                         if let Some(out) = editor.as_mut() {
                             out.0.push(crate::editor::bridge::Event::Ready { world: world.clone(), palette: palette.clone() });
                         }
-                        for (_, e) in w.meshes.drain() {
-                            commands.entity(e).try_despawn();
+                        // a crossing keeps its chunks and their meshes (moved through its frame
+                        // when it came); anything else starts with none
+                        let crossing = w.take_crossing();
+                        if crossing.is_none() {
+                            for (_, e) in w.meshes.drain() {
+                                commands.entity(e).try_despawn();
+                            }
+                            // (the world left behind is not one to cross to)
+                            w.prepared = None;
                         }
                         let others: Vec<_> = w.others.drain().filter_map(|(_, o)| o.entity).collect();
                         for e in others {
                             commands.entity(e).try_despawn();
                         }
-                        w.welcome(you, world, palette, block_size, bounds, spawn, local);
+                        // the camera a crossing carries is not the world's starting one
+                        let carried = (w.yaw, w.cam_yaw, w.zoom, w.zoom_now, w.move_yaw);
+                        w.welcome(you, world, palette, block_size, bounds, spawn, local, crossing);
                         w.pack_stale = w.pack_active.is_some();
                         w.settings = Some(serde_json::from_str(&settings).unwrap_or(serde_json::json!({})));
                         let set = w.settings.clone().unwrap_or_default();
                         w.biomes.source = vox_core::biome::Source::from_settings(&set);
                         // the endless floor, fixed cameras, the camera's starting angle and the block bar
                         w.apply_settings(&set, true);
+                        if crossing == Some(true) {
+                            (w.yaw, w.cam_yaw, w.zoom, w.zoom_now, w.move_yaw) = carried;
+                        }
                         w.settings_seen = Some(settings_key(&set));
                         w.focus = None;
                         // the last world's entities are gone; this world's come in Entities
@@ -442,15 +549,24 @@ pub fn receive(
                         w.portals = crate::portals::parse(&set);
                         // how far this world sends round you: drop chunks where it forgets them
                         w.grant(&set);
-                        // the last world's far tiles hold its palette's ids, not this one's
-                        w.far.clear();
+                        // the last world's far tiles hold its palette's ids, not this one's (a
+                        // crossing's hold this one's: they were prepared from it)
+                        if crossing.is_none() {
+                            w.far.clear();
+                        }
                         w.edges = set["atlas"]["edges"]
                             .as_array()
                             .map(|a| a.iter().filter_map(|e| e.as_str()).take(4).map(String::from).collect())
                             .unwrap_or_default();
+                        // a world whose settings name a way down (orbit's descent) asks at its bottom too
+                        if set.get("down").is_some() {
+                            w.edges.push("down".into());
+                        }
                         w.portals_gen = w.portals_gen.wrapping_add(1);
                         w.back = w.travel.take();
-                        if let Some(a) = w.arrival.take() {
+                        if let Some(a) = w.arrival.take()
+                            && crossing != Some(true)
+                        {
                             w.arrive(a);
                         }
                         w.status = format!("Loading {}", w.world);
@@ -458,21 +574,7 @@ pub fn receive(
                     ToClient::Chunk { key, version, data } => match Chunk::decode(&data, version) {
                         Ok(c) => {
                             // note its lamps and fires
-                            let o = key.origin();
-                            w.lights.retain(|l, _| ChunkKey::of(*l) != key);
-                            if !c.is_empty() {
-                                let n = vox_core::CHUNK;
-                                for y in 0..n {
-                                    for z in 0..n {
-                                        for x in 0..n {
-                                            let cell = [o[0] + x, o[1] + y, o[2] + z];
-                                            if let Some(k) = w.light_kind(c.get(cell)) {
-                                                w.lights.insert(cell, k);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            w.note_chunk_lights(key, &c);
                             w.view.chunk(key, c);
                             w.dirty.insert(key);
                             for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
@@ -571,7 +673,25 @@ pub fn receive(
                         }
                     }
                     ToClient::Weather(k) => match Weather::from_keyframe(&k) {
-                        Ok(wx) => {
+                        Ok(mut wx) => {
+                            // a planet's tile steps with the planet's forcing, as the server does. The
+                            // field is set directly: `set_forcing` would put the air back to the
+                            // planet's targets and lose the keyframe's state.
+                            // A grid over the forcing's cap is kept without forcing: a keyframe from a bad
+                            // server must not make this client work out a million columns.
+                            if let Some(vox_core::biome::Source::Planet { planet, origin, sky }) = &w.biomes.source {
+                                if wx.forcing_fits() {
+                                    wx.forcing = Some(planet_forcing(planet, sky, *origin, k.origin, k.time));
+                                } else {
+                                    crate::note!(
+                                        "[world] weather grid {}x{} is over {}x{} columns: not forced by the planet's air",
+                                        wx.nx,
+                                        wx.nz,
+                                        vox_core::weather::MAX_FORCED_SIDE,
+                                        vox_core::weather::MAX_FORCED_SIDE
+                                    );
+                                }
+                            }
                             w.set_weather(Some(wx));
                         }
                         Err(e) => crate::note!("[world] bad weather: {e}"),
@@ -581,15 +701,29 @@ pub fn receive(
                         w.status = if w.travel.is_some() { format!("Can't reach the world: {why}") } else { why };
                         w.ready = false;
                     }
-                    ToClient::Travel { url, ticket, arrive, motion, frame, packs } => w.travelled(&url, ticket, arrive, motion, frame, packs),
+                    ToClient::Travel { url, ticket, arrive, motion, frame, packs } => {
+                        for act in w.travelled(local, &url, ticket, arrive, motion, frame, packs) {
+                            match act {
+                                MeshAct::Shift(e, by) => {
+                                    if let Ok(mut t) = chunk_t.get_mut(e) {
+                                        t.translation += by;
+                                    }
+                                }
+                                MeshAct::Despawn(e) => commands.entity(e).try_despawn(),
+                            }
+                        }
+                    }
                     // what a doorway shows about where it leads: kept by name for its look and for
                     // whether it lets you through (a name from the network: short, plain, and
                     // only so many)
                     ToClient::DoorState { portal, state } => w.door_state(portal, state),
-                    // the far side drawn ahead of time comes with vox-81l.3; until then only its packs
-                    // are fetched, so a crossing finds them here (nothing else is loading)
-                    ToClient::Prepare { packs, .. } => {
-                        if !packs.is_empty() && w.pack_job.is_none() && vox_core::wire::sane_sources(&packs) {
+                    // a crossing is near: watch the far side now, so it is here when you cross. A
+                    // world with packs is not watched (its ids are not known until they load);
+                    // its packs are fetched instead, so a crossing finds them here
+                    ToClient::Prepare { url, frame, packs, .. } => {
+                        if packs.is_empty() {
+                            w.prepare(&url, frame);
+                        } else if w.pack_job.is_none() && vox_core::wire::sane_sources(&packs) {
                             w.start_pack_job(packs.iter().map(crate::packs::Want::from).collect(), Then::Warm);
                         }
                     }
@@ -747,10 +881,10 @@ mod tests {
     }
 
     #[test]
-    fn a_state_is_kept_only_in_a_held_chunk_inside_the_world() {
+    fn a_state_past_the_bounds_is_kept_when_its_chunk_is_held() {
         let mut view = View::new(World::new(Bounds::default(), 4));
-        // a block in a held chunk, a cell in a chunk this client doesn't hold, and a held
-        // chunk's cell outside the world (the bounds are the server's to say, not the chunk's)
+        // a block in a held chunk, a cell in a chunk this client doesn't hold, and a held chunk's
+        // cell past the world's bounds (borrowed ground on a planet tile: its states are kept)
         let held = [1, 1, 1];
         let unheld = [100, 1, 1];
         let outside = [600, 1, 1];
@@ -760,7 +894,7 @@ mod tests {
         apply_state_changes(&mut view, &[change(held, 5), change(unheld, 5), change(outside, 5)]);
         assert_eq!(view.confirmed.state(held, Kind::Char), 5);
         assert!(view.confirmed.states(ChunkKey::of(unheld)).is_none(), "nothing kept for an unheld chunk");
-        assert_eq!(view.confirmed.state(outside, Kind::Char), 0, "nothing kept outside the world");
+        assert_eq!(view.confirmed.state(outside, Kind::Char), 5, "a held chunk's state past the bounds is kept");
     }
 
     #[test]
@@ -966,7 +1100,8 @@ mod pack_tests {
 
     fn through(r: &mut Rig, packs: Vec<PackSource>) {
         let motion = vox_core::travel::Motion { velocity: [0.0; 3], yaw: 0.0 };
-        r.w.travelled("ws://b.test/w/2/ws", None, [1.0, 2.0, 3.0], motion, vox_core::travel::Frame::SAME, packs);
+        let pal = crate::blocks::Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json");
+        let _ = r.w.travelled(&pal, "ws://b.test/w/2/ws", None, [1.0, 2.0, 3.0], motion, vox_core::travel::Frame::SAME, packs);
     }
 
     #[test]
