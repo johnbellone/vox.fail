@@ -811,9 +811,22 @@ mod web {
                 let _ = get(f).await;
             }
             let tiles = vox_world::blocks::Palette::load(std::path::Path::new("data/blocks.json")).map(|p| p.tiles()).unwrap_or_default();
+            // the fallback material arrays (blocks::setup) read the same four PNGs per row of the
+            // index as the desktop does, so the index is fetched first to name them
+            let _ = get("data/materials.json").await;
+            let rows = vox_world::files::read_string(std::path::Path::new("data/materials.json"))
+                .and_then(|t| vox_world::materials::MaterialIndex::parse(&t).ok())
+                .map(|i| i.rows().iter().map(|r| (r.name.clone(), r.glow > 0.0)).collect::<Vec<_>>())
+                .unwrap_or_default();
             let jobs: Vec<_> = tiles
                 .iter()
                 .flat_map(|t| [format!("assets/blocks/tiles/{t}.png"), format!("assets/blocks/tiles/{t}.height.png")])
+                .chain(rows.iter().flat_map(|(m, glows)| {
+                    // the glow PNG only where the index says the material glows (as on the desktop,
+                    // where it is optional)
+                    let kinds: &[&str] = if *glows { &["colour", "normal", "height", "rough", "glow"] } else { &["colour", "normal", "height", "rough"] };
+                    kinds.iter().map(move |k| format!("assets/blocks/materials/{m}.{k}.png")).collect::<Vec<_>>()
+                }))
                 .collect();
             for chunk in jobs.chunks(16) {
                 let fs: Vec<_> = chunk.iter().map(|p| get(p)).collect();

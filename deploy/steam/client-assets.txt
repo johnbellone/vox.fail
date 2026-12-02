@@ -18,6 +18,13 @@ assets/shaders/
 # bins/vox-client/src/lib.rs `start` fetches them in the browser).
 assets/blocks/tiles/
 
+# Fallback materials: the 128 px colour, normal, height and roughness PNGs the block material
+# arrays are built from, four per row of data/materials.json (the index is under data/, above).
+# Read by crates/vox-world/src/materials.rs build_fallback_arrays, called from
+# crates/vox-world/src/blocks.rs setup; bins/vox-client/src/lib.rs `start` fetches them in the
+# browser. The pack's own files come later (block-catalogue.md step R8.1).
+assets/blocks/materials/
+
 # The pixel font for the controls' button hints (crates/vox-world/src/input/hints.rs), and its
 # licence, which goes with the font (SIL Open Font License).
 assets/fonts/PressStart2P-Regular.ttf
