@@ -17,9 +17,18 @@ material has an emission map.
     python3 tools/assets/build_materials.py own --name glass_tint --seed 7 --kind tint
 
 The own kinds are noise from build_blocks.py (its fbm, voronoi and ramp), not from any game or photo.
+
+fallback copies each material's 128 px maps into assets/blocks/materials (the copies the engine
+loads first), and index writes data/materials.json, the table the engine reads (one row per material,
+in manifest order, from the manifest and blocks.json).
+
+    python3 tools/assets/build_materials.py fallback --name granite
+    python3 tools/assets/build_materials.py index
 """
 import argparse
 import io
+import json
+import math
 import re
 import sys
 import zipfile
@@ -36,6 +45,23 @@ import materials  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 ORIGINALS = ROOT / "build" / "materials" / "originals"
 MAPS = ROOT / "build" / "materials" / "maps"
+FALLBACK_OUT = ROOT / "assets" / "blocks" / "materials"
+INDEX_OUT = ROOT / "data" / "materials.json"
+BLOCKS = ROOT / "data" / "blocks.json"
+# The four maps every material has, and the one that is there only when the material glows.
+FALLBACK_KINDS = ("colour", "normal", "height", "rough")
+FALLBACK_OPTIONAL = "glow"
+FALLBACK_PX = 128
+# Values a block in blocks.json does not give. The first five are the serde defaults of BlockDef in
+# crates/vox-world/src/blocks.rs (bump 1, relief 0, soak 0, metallic 0, glow 0), so a material with
+# no block reads the same here as in the engine (test_materials.py checks relief). BlockDef has
+# no tint yet, so untinted (white) is the default until P2.2 adds it.
+DEFAULT_BUMP = 1.0
+DEFAULT_RELIEF = 0.0
+DEFAULT_SOAK = 0.0
+DEFAULT_METALLIC = 0.0
+DEFAULT_GLOW = 0.0
+DEFAULT_TINT = [1.0, 1.0, 1.0]
 SIZES = (1024, 512, 256, 128)
 # A tile whose opposite edges differ by more than this (on a 0 to 1 scale) may not repeat cleanly.
 EDGE_WARN = 0.08
@@ -404,6 +430,129 @@ def own_maps(name, seed, kind, out_dir=MAPS, sizes=SIZES):
     return {"name": name, "kind": kind, "seed": int(seed), "written": written}
 
 
+def fallback(name, maps_dir=MAPS, out_dir=FALLBACK_OUT):
+    """Copy one material's 128 px maps to out_dir/<name>.<kind>.png. The files are re-encoded with
+    optimize=True so the same input gives the same bytes. Returns the paths written."""
+    _check_name(name)
+    src_dir = Path(maps_dir) / name / str(FALLBACK_PX)
+    for kind in FALLBACK_KINDS:
+        if not (src_dir / f"{kind}.png").is_file():
+            raise FileNotFoundError(f"{name}: no {kind}.png at {FALLBACK_PX} px in {src_dir}")
+    kinds = list(FALLBACK_KINDS)
+    if (src_dir / f"{FALLBACK_OPTIONAL}.png").is_file():
+        kinds.append(FALLBACK_OPTIONAL)
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    written = []
+    for kind in kinds:
+        with Image.open(src_dir / f"{kind}.png") as im:
+            im.load()
+            if im.size != (FALLBACK_PX, FALLBACK_PX):
+                raise ValueError(f"{name}: {kind}.png is {im.size[0]} by {im.size[1]}, not {FALLBACK_PX}")
+            dst = out / f"{name}.{kind}.png"
+            im.save(dst, format="PNG", optimize=True)
+        written.append(str(dst))
+    return written
+
+
+def _linear_average(path):
+    """The mean colour of an sRGB image in linear light: each 8-bit value goes through the exact sRGB
+    curve first, then the pixels are averaged. Averaging the stored values would come out too dark."""
+    arr = np.asarray(Image.open(path).convert("RGB"), dtype=np.float64) / 255
+    lin = np.where(arr <= 0.04045, arr / 12.92, ((arr + 0.055) / 1.055) ** 2.4)
+    return [round(float(v), 6) for v in lin.mean(axis=(0, 1))]
+
+
+def _block_values(name, blocks):
+    """The block in blocks.json whose `material` field names this material, or {} if none does (the
+    defaults then apply, and the caller says so). Two blocks naming one material is an error."""
+    named = [b for b in blocks if isinstance(b, dict) and b.get("material") == name]
+    if len(named) > 1:
+        raise ValueError(f"{name}: {len(named)} blocks name this material; one is allowed")
+    return named[0] if named else {}
+
+
+def _finite(v):
+    """True for a finite JSON number. JSON allows NaN and Infinity, a bool is an int in Python, and a
+    very long integer does not convert to a float (math.isfinite raises), so all three are refused."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
+def _number(block, key, default, name):
+    """A numeric field of a block, or the default if the block lacks it."""
+    if key not in block:
+        return default
+    v = block[key]
+    if not _finite(v):
+        raise ValueError(f"{name}: {key} must be a finite number in blocks.json, not {v!r}")
+    return float(v)
+
+
+def _tint(block, name):
+    """The block's optional tint: three finite numbers, or the default untinted colour."""
+    if "tint" not in block:
+        return list(DEFAULT_TINT)
+    t = block["tint"]
+    if not isinstance(t, list) or len(t) != 3 or not all(_finite(c) for c in t):
+        raise ValueError(f"{name}: tint must be three finite numbers in blocks.json, not {t!r}")
+    return [float(c) for c in t]
+
+
+def index(manifest, blocks_json=BLOCKS, maps_dir=MAPS, out_path=INDEX_OUT):
+    """Write the material table: {"version": 1, "materials": [row, ...]}, one row per material in
+    manifest order. `manifest` is a parsed manifest or a path to one; `blocks_json` is a path or a
+    parsed blocks file. The average colour is read from the 128 px colour map under maps_dir.
+    Returns the dict written."""
+    if isinstance(manifest, (str, Path)):
+        manifest = materials.load(Path(manifest))
+    errors = materials.validate(manifest)
+    if errors:
+        raise ValueError("invalid materials manifest: " + "; ".join(errors))
+    if isinstance(blocks_json, (str, Path)):
+        blocks_json = json.loads(Path(blocks_json).read_text(encoding="utf-8"))
+    blocks = blocks_json.get("blocks", [])
+
+    rows = []
+    glow_layer = 0
+    for layer, entry in enumerate(manifest["materials"]):
+        name = entry["name"]
+        _check_name(name)
+        block = _block_values(name, blocks)
+        if not block:
+            _say(f"{name}: no block names this material; the defaults are used")
+        colour = Path(maps_dir) / name / str(FALLBACK_PX) / "colour.png"
+        if not colour.is_file():
+            raise FileNotFoundError(f"{name}: no {FALLBACK_PX} px colour map at {colour}")
+        # The glow array has a layer only for materials with a glow map; the others are null.
+        has_glow = (Path(maps_dir) / name / str(FALLBACK_PX) / f"{FALLBACK_OPTIONAL}.png").is_file()
+        rows.append({
+            "name": name,
+            "layer": layer,
+            "tint": _tint(block, name),
+            "bump": _number(block, "bump", DEFAULT_BUMP, name),
+            "relief": _number(block, "relief", DEFAULT_RELIEF, name),
+            "soak": _number(block, "soak", DEFAULT_SOAK, name),
+            "metallic": _number(block, "metallic", DEFAULT_METALLIC, name),
+            "glow": _number(block, "glow", DEFAULT_GLOW, name),
+            "glow_layer": glow_layer if has_glow else None,
+            "average": _linear_average(colour),
+        })
+        if has_glow:
+            glow_layer += 1
+
+    table = {"version": 1, "materials": rows}
+    path = Path(out_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(table, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    return table
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Make block material maps (see the module docstring).")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -419,14 +568,31 @@ def main(argv=None):
     o.add_argument("--kind", choices=OWN_KINDS, required=True)
     o.add_argument("--out", type=Path, default=MAPS)
 
+    f = sub.add_parser("fallback", help="copy a material's 128 px maps to the engine's fallback folder")
+    f.add_argument("--name", required=True)
+    f.add_argument("--maps", type=Path, default=MAPS)
+    f.add_argument("--out", type=Path, default=FALLBACK_OUT)
+
+    i = sub.add_parser("index", help="write data/materials.json from the manifest and blocks.json")
+    i.add_argument("--manifest", type=Path, default=materials.MANIFEST)
+    i.add_argument("--blocks", type=Path, default=BLOCKS)
+    i.add_argument("--maps", type=Path, default=MAPS)
+    i.add_argument("--out", type=Path, default=INDEX_OUT)
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "maps":
             report = maps(args.name, args.originals, args.out)
             print(f"{args.name}: {len(report['written'])} files, edge difference {report['edge_diff']:.3f}")
-        else:
+        elif args.cmd == "own":
             report = own_maps(args.name, args.seed, args.kind, args.out)
             print(f"{args.name}: {len(report['written'])} files ({args.kind}, seed {args.seed})")
+        elif args.cmd == "fallback":
+            written = fallback(args.name, args.maps, args.out)
+            print(f"{args.name}: {len(written)} files in {args.out}")
+        else:
+            table = index(args.manifest, args.blocks, args.maps, args.out)
+            print(f"{args.out}: {len(table['materials'])} materials")
     except (ValueError, OSError, zipfile.BadZipFile, Image.DecompressionBombError) as e:
         _say(f"error: {e}")
         return 1

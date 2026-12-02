@@ -989,6 +989,165 @@ def test_derived_normals_have_the_same_slope_at_each_size():
         assert max(slopes.values()) / min(slopes.values()) < 2.0, (label, slopes)
 
 
+def _write_material_maps(maps_dir, name, glow=False):
+    """Write a material's 128 px maps as build_materials.maps() would: colour, normal, height, rough
+    (and glow). The colour is pure sRGB grey 128 for the grey test, so its average is known."""
+    folder = Path(maps_dir) / name / "128"
+    folder.mkdir(parents=True, exist_ok=True)
+    grey = np.full((128, 128, 3), 128, dtype=np.uint8)
+    (folder / "colour.png").write_bytes(_png_bytes(grey))
+    (folder / "normal.png").write_bytes(_png_bytes(_gl_normal(128)))
+    (folder / "height.png").write_bytes(_png_bytes(_noise_rgb(128)[..., 0]))
+    (folder / "rough.png").write_bytes(_png_bytes(np.full((128, 128), 200, dtype=np.uint8)))
+    if glow:
+        (folder / "glow.png").write_bytes(_png_bytes(np.full((128, 128, 3), 255, dtype=np.uint8)))
+
+
+def _own_entry(name):
+    """A valid manifest entry for a material made from our own noise (no files to fetch)."""
+    return entry(
+        name=name,
+        source="own",
+        asset_id="own",
+        licence_url="https://vox.fail",
+        files=[],
+        normal_convention="gl",
+    )
+
+
+def test_fallback_writes_four_files_and_is_byte_identical():
+    with tempfile.TemporaryDirectory() as d:
+        maps_dir = Path(d) / "maps"
+        _write_material_maps(maps_dir, "fix_stone", glow=True)
+        out_a = Path(d) / "a"
+        out_b = Path(d) / "b"
+        written_a = build_materials.fallback("fix_stone", maps_dir, out_a)
+        written_b = build_materials.fallback("fix_stone", maps_dir, out_b)
+        names = sorted(p.name for p in out_a.iterdir())
+        assert names == [
+            "fix_stone.colour.png",
+            "fix_stone.glow.png",
+            "fix_stone.height.png",
+            "fix_stone.normal.png",
+            "fix_stone.rough.png",
+        ], names
+        assert len(written_a) == len(written_b) == 5
+        for p in out_a.iterdir():
+            assert p.read_bytes() == (out_b / p.name).read_bytes(), p.name
+            assert Image.open(p).size == (128, 128)
+
+
+def test_fallback_without_glow_writes_four_and_refuses_wrong_size():
+    with tempfile.TemporaryDirectory() as d:
+        maps_dir = Path(d) / "maps"
+        _write_material_maps(maps_dir, "plain")
+        out = Path(d) / "out"
+        build_materials.fallback("plain", maps_dir, out)
+        assert sorted(p.name for p in out.iterdir()) == [
+            "plain.colour.png", "plain.height.png", "plain.normal.png", "plain.rough.png",
+        ]
+        # A map at another size is refused, not copied: the engine's first frame expects 128 px.
+        bad = maps_dir / "plain" / "128" / "rough.png"
+        bad.write_bytes(_png_bytes(np.full((64, 64), 200, dtype=np.uint8)))
+        try:
+            build_materials.fallback("plain", maps_dir, out)
+        except ValueError as e:
+            assert "not 128" in str(e), e
+        else:
+            raise AssertionError("a 64 px rough map was accepted")
+
+
+def test_index_rows_from_blocks_and_linear_average():
+    with tempfile.TemporaryDirectory() as d:
+        maps_dir = Path(d) / "maps"
+        _write_material_maps(maps_dir, "fix_stone")
+        _write_material_maps(maps_dir, "fix_glow", glow=True)
+        man = manifest(_own_entry("fix_stone"), _own_entry("fix_glow"))
+        blocks = {"blocks": [
+            {"name": "stone", "top": "stone"},
+            {"name": "lamp", "top": "lamp", "material": "fix_glow",
+             "bump": 0.5, "relief": 0.4, "soak": 0.3, "metallic": 0.9, "glow": 2.0},
+        ]}
+        blocks_path = Path(d) / "blocks.json"
+        blocks_path.write_text(json.dumps(blocks), encoding="utf-8")
+        out = Path(d) / "materials.json"
+        table = build_materials.index(man, blocks_path, maps_dir, out)
+
+        rows = table["materials"]
+        assert table["version"] == 1
+        assert [r["layer"] for r in rows] == [0, 1], rows
+        assert [r["name"] for r in rows] == ["fix_stone", "fix_glow"]
+        # fix_stone is named by no block, so it has the defaults and no glow layer.
+        assert rows[0]["bump"] == build_materials.DEFAULT_BUMP and rows[0]["glow"] == 0.0
+        assert rows[0]["glow_layer"] is None and rows[0]["tint"] == [1.0, 1.0, 1.0]
+        # The serde defaults of BlockDef (crates/vox-world/src/blocks.rs): relief 0, not 1.
+        assert rows[0]["relief"] == 0.0 and rows[0]["soak"] == 0.0 and rows[0]["metallic"] == 0.0
+        # fix_glow's values come from the block whose material field names it.
+        assert (rows[1]["bump"], rows[1]["relief"], rows[1]["soak"]) == (0.5, 0.4, 0.3)
+        assert (rows[1]["metallic"], rows[1]["glow"], rows[1]["glow_layer"]) == (0.9, 2.0, 0)
+
+        expected = ((128 / 255 + 0.055) / 1.055) ** 2.4
+        assert abs(expected - 0.2159) < 0.0001, expected
+        for c in rows[0]["average"]:
+            assert abs(c - 0.2159) < 0.0005, rows[0]["average"]
+
+        text = out.read_text(encoding="utf-8")
+        assert text.endswith("}\n"), text[-20:]
+        assert json.loads(text) == table
+        assert text == json.dumps(table, sort_keys=True, indent=2) + "\n"
+
+
+def _index_with_block(block):
+    """Run index() for one material whose only block has the fields in `block`; returns that row."""
+    with tempfile.TemporaryDirectory() as d:
+        maps_dir = Path(d) / "maps"
+        _write_material_maps(maps_dir, "fix_stone")
+        blocks = {"blocks": [dict({"name": "a", "material": "fix_stone"}, **block)]}
+        table = build_materials.index(manifest(_own_entry("fix_stone")), blocks, maps_dir, Path(d) / "m.json")
+        return table["materials"][0]
+
+
+def test_index_reads_a_block_tint():
+    row = _index_with_block({"tint": [0.5, 0.25, 1]})
+    assert row["tint"] == [0.5, 0.25, 1.0], row["tint"]
+
+
+def test_index_refuses_bad_block_numbers_with_a_clear_error():
+    bad_values = ("heavy", None, True, [0.5], float("nan"), float("inf"), 10 ** 400)
+    for key in ("bump", "relief", "soak", "metallic", "glow"):
+        for bad in bad_values:
+            try:
+                _index_with_block({key: bad})
+            except ValueError as e:
+                assert key in str(e) and "finite number" in str(e), str(e)
+            else:
+                raise AssertionError(f"{key}={bad!r} was accepted")
+
+
+def test_index_refuses_bad_block_tints_with_a_clear_error():
+    bad_tints = ("white", [1, 1], [1, 1, 1, 1], [1, "x", 1], [1, None, 1], [1, True, 1], [1, float("nan"), 1], {"r": 1})
+    for bad in bad_tints:
+        try:
+            _index_with_block({"tint": bad})
+        except ValueError as e:
+            assert "tint" in str(e) and "three finite numbers" in str(e), str(e)
+        else:
+            raise AssertionError(f"tint {bad!r} was accepted")
+
+
+def test_index_refuses_two_blocks_naming_one_material():
+    with tempfile.TemporaryDirectory() as d:
+        maps_dir = Path(d) / "maps"
+        _write_material_maps(maps_dir, "fix_stone")
+        blocks = {"blocks": [{"name": "a", "material": "fix_stone"}, {"name": "b", "material": "fix_stone"}]}
+        try:
+            build_materials.index(manifest(_own_entry("fix_stone")), blocks, maps_dir, Path(d) / "m.json")
+        except ValueError as e:
+            assert "one is allowed" in str(e), e
+        else:
+            raise AssertionError("two blocks naming one material were accepted")
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
 
 
