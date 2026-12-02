@@ -9,6 +9,8 @@
 //! its `--listen`, see [`listening`]). Snapshots go next to the world's database (`<db>.snapshots/`) unless turned off or the world is in
 //! memory.
 //!
+//! `--packs-allow-loopback` (local play only: packs may be fetched from loopback; [`packs_allow_loopback`]).
+//!
 //! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3), `--snow off|on`
 //! (snow, §2) and `--wet off|on` (wetness, §4) are here too, so `vox-host` takes them for every world it runs.
 
@@ -123,6 +125,23 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `--packs-allow-loopback`: lets the packs' fetching reach loopback addresses (`127.0.0.1`, `::1`
+/// and their IPv4-mapped forms), for local play with a pack folder served on this machine
+/// (resource-packs.md section 10). Refused with a directory, as `--editors-all` is: a world under a
+/// directory must not fetch from its own machine. Off by default. This only parses the flag; the
+/// world's `Config` gets the value when its packs are opened (step R3.3).
+pub fn packs_allow_loopback(args: &[String]) -> Result<bool, String> {
+    let on = args.iter().any(|a| a == "--packs-allow-loopback");
+    if on
+        && args
+            .iter()
+            .any(|a| a == "--directory-url" || a == "--directory-key")
+    {
+        return Err("--packs-allow-loopback is for local play; not with a directory".into());
+    }
+    Ok(on)
+}
+
 /// After [`apply`]: this world listens on `listen` (`0.0.0.0:7780`), in a `vox-host` if `hosted`.
 /// Without `--link-base`, its neighbours are dialled there, as `ws://127.0.0.1:7780`: a world
 /// on all addresses is reached on this machine's own.
@@ -144,6 +163,21 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn packs_allow_loopback_is_for_local_play() {
+        assert!(!packs_allow_loopback(&args("x")).unwrap());
+        assert!(packs_allow_loopback(&args("x --packs-allow-loopback")).unwrap());
+        assert!(
+            packs_allow_loopback(&args(
+                "x --packs-allow-loopback --directory-url https://vox.fail"
+            ))
+            .is_err()
+        );
+        assert!(
+            packs_allow_loopback(&args("x --packs-allow-loopback --directory-key k.hex")).is_err()
+        );
     }
 
     #[test]

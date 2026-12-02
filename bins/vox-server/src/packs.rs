@@ -2,14 +2,19 @@
 //! by their BLAKE3 hash (`<hash>`), signed manifests named by their pack id, head pointers at
 //! `heads/<publisher hex>/<name>`, and the high-water marks in `highwater`. A reference is
 //! resolved to one manifest, which is verified, accepted and checked against the mark before any
-//! of its files is opened; the mark moves up only after all of that passes. Nothing here goes to
-//! the network: fetching what the folder lacks is step R3.2.
+//! of its files is opened; the mark moves up only after all of that passes. What the folder lacks
+//! is fetched by [`PackStore::fetch`] over `https` (resource-packs.md sections 4 and 10), through
+//! the [`Fetcher`] trait so tests use a fake; nothing is stored until it passes the same checks.
 
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
+
+use reqwest::{Url, header::LOCATION, redirect::Policy};
 
 use vox_core::pack::{
     self, FileCheck, HighWater, MAX_BODY_BYTES, MAX_MARK_BYTES, PackRef, Trust, Verified,
@@ -22,6 +27,18 @@ const SIG_BYTES: u64 = 64;
 
 /// The high-water file, beside the pack files.
 const HIGHWATER: &str = "highwater";
+
+/// The built-in official host (resource-packs.md section 4 names it). Official packs' head pointers
+/// come only from here, and their files are tried here first.
+pub const OFFICIAL_HOST: &str = "https://vox.fail/packs";
+
+/// Time caps (section 10): ten seconds to connect, ten minutes for one file. Section 10 marks them
+/// proposed; they are used as written.
+const CONNECT_CAP: Duration = Duration::from_secs(10);
+const FILE_CAP: Duration = Duration::from_secs(600);
+
+/// Redirects followed for one file, each under the same address rules (section 10).
+const MAX_REDIRECTS: usize = 3;
 
 /// A folder of packs and the high-water marks this server has accepted from it.
 pub struct PackStore {
@@ -90,6 +107,171 @@ impl PackStore {
             verified: v,
             dir: self.dir.clone(),
         })
+    }
+
+    /// Loads the pack a reference names, fetching what the folder lacks first (resource-packs.md
+    /// section 4). The manifest comes from the first base whose bytes verify and are accepted: for
+    /// a pin, the official host (official packs only), then the reference's `urls`; for a head, the
+    /// official host (official packs) or the reference's `urls`. A head is asked for on every call,
+    /// since it is how the newest version is found; when no host gives a good one, the folder's
+    /// head is used. Each file the folder lacks, or holds damaged, is fetched from the official host
+    /// (official packs), the reference's `urls`, then the manifest's `mirrors`, and is written only
+    /// once [`FileCheck`] passes. The head or pin file is written last, after every file is in
+    /// place, and then the pack goes through [`PackStore::load`], so a fetched pack is checked the
+    /// same way as one already in the folder.
+    pub fn fetch(
+        &mut self,
+        r: &PackRef,
+        trust: &Trust,
+        net: &dyn Fetcher,
+    ) -> Result<Loaded, String> {
+        check_name(&r.name)?;
+        let official = is_official(r, trust);
+        if let Some((v, bytes)) = self.fetch_manifest(r, trust, official, net)? {
+            self.fetch_files(r, &v, official, net)?;
+            self.store_manifest(r, &v, &bytes)?;
+        }
+        self.load(r, trust)
+    }
+
+    /// The manifest for `r` from the hosts, verified and accepted, with its bytes. `None` when there
+    /// is nothing to fetch: a pin the folder already holds, or a head no host gave (the folder's head
+    /// is then loaded, and [`PackStore::load`] checks it).
+    fn fetch_manifest(
+        &self,
+        r: &PackRef,
+        trust: &Trust,
+        official: bool,
+        net: &dyn Fetcher,
+    ) -> Result<Option<(Verified, Vec<u8>)>, String> {
+        let head = self
+            .dir
+            .join("heads")
+            .join(key_hex(&r.publisher))
+            .join(&r.name);
+        let (rel, bases): (String, Vec<&str>) = match r.pin {
+            Some(pin) => {
+                if self.dir.join(pin.to_hex()).is_file() {
+                    return Ok(None);
+                }
+                let mut bases = Vec::new();
+                if official {
+                    bases.push(OFFICIAL_HOST);
+                }
+                bases.extend(r.urls.iter().map(String::as_str));
+                (pin.to_hex(), bases)
+            }
+            None => {
+                let rel = format!("heads/{}/{}", key_hex(&r.publisher), r.name);
+                // a head of an official pack comes from the built-in host only (section 4), so a
+                // world's owner cannot steer which official version is the newest
+                let bases = if official {
+                    vec![OFFICIAL_HOST]
+                } else {
+                    r.urls.iter().map(String::as_str).collect()
+                };
+                (rel, bases)
+            }
+        };
+        let mut last = String::from("no host to ask");
+        for base in bases {
+            let url = join_url(base, &rel);
+            // a manifest is at most the body cap plus its signature, as in `load`
+            let bytes = match net.get(&url, MAX_BODY_BYTES as u64 + SIG_BYTES) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            match self.verify_manifest(r, trust, &bytes) {
+                Ok(v) => return Ok(Some((v, bytes))),
+                Err(e) => last = format!("{url}: {e}"),
+            }
+        }
+        if r.pin.is_none() && head.is_file() {
+            return Ok(None);
+        }
+        Err(format!("{}: no manifest from any host ({last})", r.name))
+    }
+
+    /// The three checks a manifest must pass before it is written: it verifies, it is accepted for
+    /// the reference, and it is not below the high-water mark. [`PackStore::load`] runs the same.
+    fn verify_manifest(
+        &self,
+        r: &PackRef,
+        trust: &Trust,
+        bytes: &[u8],
+    ) -> Result<Verified, String> {
+        let v = pack::verify(bytes, |k| trust.trusts(k))?;
+        pack::accepts(r, &v, trust)?;
+        self.highwater.check(&v)?;
+        Ok(v)
+    }
+
+    /// Fetches each file the folder lacks or holds damaged, and writes it once it passes
+    /// [`FileCheck`]. A file that no base gives is named, and nothing more is written.
+    fn fetch_files(
+        &self,
+        r: &PackRef,
+        v: &Verified,
+        official: bool,
+        net: &dyn Fetcher,
+    ) -> Result<(), String> {
+        for e in &v.manifest.entries {
+            if self.check_entry(e).is_ok() {
+                continue;
+            }
+            let hex = key_hex(&e.hash);
+            let mut bases: Vec<&str> = Vec::new();
+            if official {
+                bases.push(OFFICIAL_HOST);
+            }
+            bases.extend(r.urls.iter().map(String::as_str));
+            bases.extend(v.manifest.mirrors.iter().map(String::as_str));
+            let mut last = String::from("no host to ask");
+            let mut got = None;
+            for base in bases {
+                let url = join_url(base, &hex);
+                // at most len + 1 bytes: a longer body fails the length check below
+                let bytes = match net.get(&url, e.len.saturating_add(1)) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        last = err;
+                        continue;
+                    }
+                };
+                match pack::check_file(e, &bytes) {
+                    Ok(()) => {
+                        got = Some(bytes);
+                        break;
+                    }
+                    Err(err) => last = format!("{url}: {err}"),
+                }
+            }
+            let bytes =
+                got.ok_or_else(|| format!("{}: the file {hex} is missing ({last})", e.path))?;
+            write_atomic(&self.dir.join(&hex), &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a verified manifest under its id, and as the head of its publisher and name when it
+    /// came from a head. Called only once its files are all in place.
+    fn store_manifest(&self, r: &PackRef, v: &Verified, bytes: &[u8]) -> Result<(), String> {
+        write_atomic(&self.dir.join(v.id.to_hex()), bytes)?;
+        if r.pin.is_none() {
+            let head = self
+                .dir
+                .join("heads")
+                .join(key_hex(&r.publisher))
+                .join(&r.name);
+            let parent = head.parent().unwrap_or(&self.dir);
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("can't make {}: {e}", parent.display()))?;
+            write_atomic(&head, bytes)?;
+        }
+        Ok(())
     }
 
     /// Streams one entry's file through its length and hash check. The file is read in pieces, so
@@ -170,6 +352,251 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Whether a reference's pack is official: signed by the official key, or by the key that succeeds
+/// it. Official packs' heads come only from the built-in host (section 4), so a successor counts.
+fn is_official(r: &PackRef, trust: &Trust) -> bool {
+    r.publisher == trust.official || trust.speaks_for(&trust.official, &r.publisher)
+}
+
+/// `base` and `rel` joined by one slash; `base` may or may not end in one.
+fn join_url(base: &str, rel: &str) -> String {
+    format!("{}/{rel}", base.trim_end_matches('/'))
+}
+
+/// Gets the bytes at a URL: at most `max_bytes` of them, and a longer body is an error, not a cut.
+/// The network sits behind this trait so the fetching rules can be tested with a fake.
+pub trait Fetcher {
+    fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String>;
+}
+
+/// The network fetcher (section 10). `allow_loopback` is `--packs-allow-loopback`, for local play:
+/// with it, loopback addresses may be fetched from, over http as well. It blocks while it fetches,
+/// so call it from a plain thread, never from inside an async task.
+pub struct HttpsFetcher {
+    pub allow_loopback: bool,
+}
+
+impl Fetcher for HttpsFetcher {
+    fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+        follow(
+            url,
+            max_bytes,
+            self.allow_loopback,
+            &system_resolve,
+            &mut send_once,
+        )
+    }
+}
+
+/// How a host name becomes addresses: the system resolver, or a fake in tests.
+type Resolver<'a> = dyn Fn(&str, u16) -> Result<Vec<IpAddr>, String> + 'a;
+
+/// One request: its URL, the addresses it may connect to, the body cap, and the time left.
+type Sender<'a> = dyn FnMut(&Url, &[SocketAddr], u64, Duration) -> Result<Reply, String> + 'a;
+
+/// What one request came back with, before any redirect is followed.
+enum Reply {
+    Body(Vec<u8>),
+    Redirect(String),
+}
+
+/// Fetches `start`, and the redirects it leads to, under the same rules. Each URL's addresses are
+/// checked before a request goes to it, and the request is sent to the checked addresses only, so
+/// a name cannot answer again with another address. `send` makes one request and is given the time
+/// left for the whole file.
+fn follow(
+    start: &str,
+    max_bytes: u64,
+    allow_loopback: bool,
+    resolve: &Resolver<'_>,
+    send: &mut Sender<'_>,
+) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + FILE_CAP;
+    let mut url = Url::parse(start).map_err(|e| format!("bad URL {start}: {e}"))?;
+    let mut redirects = 0;
+    loop {
+        let addrs = checked_addrs(&url, allow_loopback, resolve)?;
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                format!(
+                    "{start}: no answer within {} minutes",
+                    FILE_CAP.as_secs() / 60
+                )
+            })?;
+        match send(&url, &addrs, max_bytes, left)? {
+            Reply::Body(bytes) => return Ok(bytes),
+            Reply::Redirect(to) => {
+                redirects += 1;
+                if redirects > MAX_REDIRECTS {
+                    return Err(format!("{start}: more than {MAX_REDIRECTS} redirects"));
+                }
+                url = url
+                    .join(&to)
+                    .map_err(|e| format!("bad redirect to {to}: {e}"))?;
+            }
+        }
+    }
+}
+
+/// The addresses a URL may be fetched from, or why not. The scheme must be https, or http to a
+/// loopback address when `allow_loopback` is on. The host is resolved here, and every address it
+/// gives must pass [`forbidden`]; loopback passes only under `allow_loopback`.
+fn checked_addrs(
+    url: &Url,
+    allow_loopback: bool,
+    resolve: &Resolver<'_>,
+) -> Result<Vec<SocketAddr>, String> {
+    // no credentials: a URL that carries them is not one a world should name
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("a URL with a user name is not fetched".into());
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "the URL has no port".to_string())?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "the URL has no host".to_string())?;
+    // an IPv6 literal comes with brackets, which name no address
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let ips = match bare.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => resolve(bare, port)?,
+    };
+    if ips.is_empty() {
+        return Err(format!("{bare} has no address"));
+    }
+    for ip in &ips {
+        if is_loopback(*ip) {
+            if !allow_loopback {
+                return Err(format!("{bare} is a loopback address; not fetched"));
+            }
+        } else if forbidden(*ip) {
+            return Err(format!(
+                "{bare} is at {ip}, an address packs are not fetched from"
+            ));
+        }
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_loopback && ips.iter().all(|ip| is_loopback(*ip)) => {}
+        other => {
+            return Err(format!(
+                "{other} is not fetched here: https only, http to loopback in local play"
+            ));
+        }
+    }
+    Ok(ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect())
+}
+
+/// The addresses a host name gives, from the system resolver. The call has no time cap of its
+/// own; the file cap does not cover it.
+fn system_resolve(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("can't resolve {host}: {e}"))?;
+    Ok(addrs.map(|a| a.ip()).collect())
+}
+
+/// Whether `ip` is a loopback address, including the IPv4-mapped form (`::ffff:127.0.0.1`).
+fn is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|m| m.is_loopback()),
+    }
+}
+
+/// Whether packs may not be fetched from `ip` (resource-packs.md section 10): loopback, private,
+/// link-local, unique-local, carrier-grade NAT (100.64.0.0/10), unspecified, multicast and
+/// broadcast. Also refused: their IPv4 forms written as IPv6 (`::ffff:a.b.c.d`, the old compatible
+/// `::a.b.c.d`, and NAT64's `64:ff9b::/96`). And `0.0.0.0/8` and the reserved `240.0.0.0/4` (which
+/// holds the broadcast address), which no route reaches.
+pub fn forbidden(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => forbidden_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return forbidden_v4(v4);
+            }
+            let s = v6.segments();
+            // the IPv4 address is in the last 32 bits of both forms
+            let embedded =
+                Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+            if s[..6] == [0u16; 6] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return forbidden_v4(embedded);
+            }
+            // multicast ff00::/8, unique-local fc00::/7, link-local fe80::/10
+            v6.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn forbidden_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 0 // 0.0.0.0/8: unspecified, and "this network"
+        || ip.is_loopback() // 127.0.0.0/8
+        || ip.is_private() // 10/8, 172.16/12, 192.168/16
+        || ip.is_link_local() // 169.254.0.0/16
+        || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10, carrier-grade NAT
+        || ip.is_multicast() // 224.0.0.0/4
+        || a >= 240 // 240.0.0.0/4, reserved, and the broadcast address
+}
+
+/// Reads a body of at most `max` bytes. One byte past the cap is read, so a longer body is refused
+/// and is never read whole.
+fn read_body(body: impl Read, max: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    body.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("can't read the body: {e}"))?;
+    if bytes.len() as u64 > max {
+        return Err(format!("the body is longer than {max} bytes"));
+    }
+    Ok(bytes)
+}
+
+/// One GET to `url`, connected only to `addrs` (those [`checked_addrs`] passed), with no redirect
+/// followed, so each hop is checked by [`follow`]. No cookies and no headers beyond the client's own.
+fn send_once(
+    url: &Url,
+    addrs: &[SocketAddr],
+    max_bytes: u64,
+    left: Duration,
+) -> Result<Reply, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(CONNECT_CAP.min(left))
+        .timeout(left);
+    if let Some(host) = url.host_str() {
+        builder =
+            builder.resolve_to_addrs(host.trim_start_matches('[').trim_end_matches(']'), addrs);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("can't start a connection: {e}"))?;
+    let resp = client
+        .get(url.as_str())
+        .send()
+        .map_err(|e| format!("request failed: {e}"))?;
+    let status = resp.status();
+    if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+        let to = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or("a redirect with no usable location")?;
+        return Ok(Reply::Redirect(to.to_string()));
+    }
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    Ok(Reply::Body(read_body(resp, max_bytes)?))
+}
+
 /// Writes `bytes` to `path` through a temporary file in the same folder, then renames it over
 /// `path`, so a crash leaves the old marks or the new ones, never a half-written file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -188,7 +615,7 @@ mod tests {
     use vox_core::pack::{Entry, FORMAT, Kind, Manifest, PackId, pack_id, sign};
 
     /// A folder for one test, emptied first. Each test has its own tag, so they can run together.
-    fn scratch(tag: &str) -> PathBuf {
+    pub(super) fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("vox-packs-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
@@ -196,18 +623,18 @@ mod tests {
 
     /// The test publisher. Its key is the official one, so `Trust` takes it without a list and
     /// its packs may use the `vox` prefix.
-    fn official() -> SigningKey {
+    pub(super) fn official() -> SigningKey {
         key_from_seed([7; 32])
     }
 
-    fn trust_for(key: &SigningKey) -> Trust {
+    pub(super) fn trust_for(key: &SigningKey) -> Trust {
         Trust {
             official: key.verifying_key().to_bytes(),
             list: None,
         }
     }
 
-    fn reference(key: &SigningKey, name: &str) -> PackRef {
+    pub(super) fn reference(key: &SigningKey, name: &str) -> PackRef {
         PackRef {
             name: name.into(),
             publisher: key.verifying_key().to_bytes(),
@@ -218,7 +645,7 @@ mod tests {
     }
 
     /// Two files for a pack. `tag` changes their bytes, so two versions hold different files.
-    fn files(tag: u8) -> Vec<(&'static str, Vec<u8>)> {
+    pub(super) fn files(tag: u8) -> Vec<(&'static str, Vec<u8>)> {
         vec![
             ("textures/a.png", vec![tag; 4]),
             ("textures/b.png", vec![tag; 6]),
@@ -227,7 +654,7 @@ mod tests {
 
     /// The signed manifest for `files` at `version`, and its pack id. Each entry's hash is the
     /// file's BLAKE3, which `pack_id` computes (it is BLAKE3 over its input).
-    fn build(
+    pub(super) fn build(
         key: &SigningKey,
         name: &str,
         version: u32,
@@ -477,5 +904,493 @@ mod tests {
         fs::write(dir.join(HIGHWATER), "not a mark\n").unwrap();
         assert!(PackStore::open(&dir).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Fetching what the folder lacks (R3.2). The network is a fake [`Fetcher`]: it serves the bytes it
+/// holds at each URL, cut at `max_bytes + 1` as the real one reads, and records each URL asked for.
+#[cfg(test)]
+mod fetch {
+    use super::tests::{build, files, official, reference, scratch, trust_for};
+    use super::*;
+    use std::{cell::RefCell, collections::HashMap, sync::Mutex};
+    use vox_core::auth::{SigningKey, key_from_seed};
+    use vox_core::pack::{Publisher, PublisherList, pack_id};
+
+    const MIRROR: &str = "https://mirror.test/packs";
+    const OTHER: &str = "https://packs.other.test/p";
+
+    #[derive(Default)]
+    struct Fake {
+        files: HashMap<String, Vec<u8>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        fn with(mut self, url: String, bytes: Vec<u8>) -> Self {
+            self.files.insert(url, bytes);
+            self
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    impl Fetcher for Fake {
+        fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+            self.asked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(url.to_string());
+            match self.files.get(url) {
+                Some(b) => {
+                    let cap = usize::try_from(max_bytes.saturating_add(1)).unwrap_or(usize::MAX);
+                    Ok(b[..b.len().min(cap)].to_vec())
+                }
+                None => Err(format!("{url}: 404")),
+            }
+        }
+    }
+
+    /// A resolver that gives `ips` for any name.
+    fn resolves_to(
+        ips: &'static [&'static str],
+    ) -> impl Fn(&str, u16) -> Result<Vec<IpAddr>, String> {
+        move |_: &str, _: u16| Ok(ips.iter().map(|s| s.parse::<IpAddr>().unwrap()).collect())
+    }
+
+    fn head_url(base: &str, key: &SigningKey, name: &str) -> String {
+        format!(
+            "{base}/heads/{}/{name}",
+            key_hex(&key.verifying_key().to_bytes())
+        )
+    }
+
+    /// The trust of a list that approves one other publisher, `other`, with the prefix `other`.
+    fn other_trust(other: &SigningKey) -> Trust {
+        Trust {
+            official: official().verifying_key().to_bytes(),
+            list: Some(PublisherList {
+                serial: 1,
+                issued: 0,
+                publishers: vec![Publisher {
+                    name: "Other".into(),
+                    key: other.verifying_key().to_bytes(),
+                    prefix: "other".into(),
+                }],
+                revoked: Vec::new(),
+                successions: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_bad_file_from_the_first_base_is_dropped_and_the_second_is_used() {
+        let dir = scratch("fetch-bad");
+        let key = official();
+        let f = files(1);
+        let (signed, id) = build(&key, "vox-textures", 1, &f);
+        let (good_a, good_b) = (f[0].1.clone(), f[1].1.clone());
+        let (hex_a, hex_b) = (pack_id(&good_a).to_hex(), pack_id(&good_b).to_hex());
+        let net = Fake::default()
+            .with(head_url(OFFICIAL_HOST, &key, "vox-textures"), signed)
+            // the same length, other bytes, from the built-in host: dropped
+            .with(format!("{OFFICIAL_HOST}/{hex_a}"), vec![9; 4])
+            .with(format!("{MIRROR}/{hex_a}"), good_a.clone())
+            .with(format!("{OFFICIAL_HOST}/{hex_b}"), good_b.clone());
+        let r = PackRef {
+            urls: vec![MIRROR.into()],
+            ..reference(&key, "vox-textures")
+        };
+        let mut store = PackStore::open(&dir).unwrap();
+        let loaded = store.fetch(&r, &trust_for(&key), &net).unwrap();
+        assert_eq!(loaded.verified.id, id);
+        assert_eq!(loaded.file("textures/a.png").unwrap(), good_a);
+        assert_eq!(loaded.file("textures/b.png").unwrap(), good_b);
+        assert_eq!(
+            net.asked(),
+            vec![
+                head_url(OFFICIAL_HOST, &key, "vox-textures"),
+                format!("{OFFICIAL_HOST}/{hex_a}"),
+                format!("{MIRROR}/{hex_a}"),
+                format!("{OFFICIAL_HOST}/{hex_b}"),
+            ]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_longer_than_its_entry_is_cut_and_refused_then_the_next_base_serves() {
+        let dir = scratch("fetch-long");
+        let key = official();
+        let f = files(1);
+        let (signed, _) = build(&key, "vox-textures", 1, &f);
+        let (good_a, good_b) = (f[0].1.clone(), f[1].1.clone());
+        let (hex_a, hex_b) = (pack_id(&good_a).to_hex(), pack_id(&good_b).to_hex());
+        let net = Fake::default()
+            .with(head_url(OFFICIAL_HOST, &key, "vox-textures"), signed)
+            .with(format!("{OFFICIAL_HOST}/{hex_a}"), vec![1; 40])
+            .with(format!("{MIRROR}/{hex_a}"), good_a.clone())
+            .with(format!("{OFFICIAL_HOST}/{hex_b}"), good_b);
+        let r = PackRef {
+            urls: vec![MIRROR.into()],
+            ..reference(&key, "vox-textures")
+        };
+        let mut store = PackStore::open(&dir).unwrap();
+        let loaded = store.fetch(&r, &trust_for(&key), &net).unwrap();
+        assert_eq!(loaded.file("textures/a.png").unwrap(), good_a);
+        assert!(net.asked().contains(&format!("{MIRROR}/{hex_a}")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_no_base_gives_is_missing_and_nothing_is_stored() {
+        let dir = scratch("fetch-missing");
+        let key = official();
+        let f = files(1);
+        let (signed, id) = build(&key, "vox-textures", 1, &f);
+        let (good_a, good_b) = (f[0].1.clone(), f[1].1.clone());
+        let (hex_a, hex_b) = (pack_id(&good_a).to_hex(), pack_id(&good_b).to_hex());
+        // b.png is nowhere
+        let net = Fake::default()
+            .with(head_url(OFFICIAL_HOST, &key, "vox-textures"), signed)
+            .with(format!("{OFFICIAL_HOST}/{hex_a}"), good_a);
+        let mut store = PackStore::open(&dir).unwrap();
+        let err = store
+            .fetch(&reference(&key, "vox-textures"), &trust_for(&key), &net)
+            .unwrap_err();
+        assert!(err.contains(&hex_b) && err.contains("missing"), "{err}");
+        // no manifest, no head and no mark: the folder still says nothing about this pack
+        assert!(!dir.join(id.to_hex()).exists());
+        assert!(!dir.join("heads").exists());
+        assert!(!dir.join(HIGHWATER).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_official_head_is_asked_only_of_the_built_in_host() {
+        let dir = scratch("fetch-head");
+        let key = official();
+        let f = files(1);
+        let (signed, _) = build(&key, "vox-textures", 1, &f);
+        // the head exists only at a mirror, which the world names
+        let net = Fake::default().with(head_url(MIRROR, &key, "vox-textures"), signed);
+        let r = PackRef {
+            urls: vec![MIRROR.into()],
+            ..reference(&key, "vox-textures")
+        };
+        let mut store = PackStore::open(&dir).unwrap();
+        let err = store.fetch(&r, &trust_for(&key), &net).unwrap_err();
+        assert!(err.contains("no manifest from any host"), "{err}");
+        assert_eq!(
+            net.asked(),
+            vec![head_url(OFFICIAL_HOST, &key, "vox-textures")]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_head_of_another_publisher_comes_from_its_urls() {
+        let dir = scratch("fetch-other");
+        let other = key_from_seed([9; 32]);
+        let f = files(3);
+        let (signed, _) = build(&other, "other-textures", 1, &f);
+        let r = PackRef {
+            urls: vec![OTHER.into()],
+            ..reference(&other, "other-textures")
+        };
+        let mut net = Fake::default().with(head_url(OTHER, &other, "other-textures"), signed);
+        for (_, bytes) in &f {
+            let hex = pack_id(bytes).to_hex();
+            net = net.with(format!("{OTHER}/{hex}"), bytes.clone());
+        }
+        let mut store = PackStore::open(&dir).unwrap();
+        let loaded = store.fetch(&r, &other_trust(&other), &net).unwrap();
+        assert_eq!(loaded.verified.manifest.version, 1);
+        assert_eq!(net.asked()[0], head_url(OTHER, &other, "other-textures"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pin_is_stored_only_after_it_checks() {
+        let dir = scratch("fetch-pin");
+        let key = official();
+        let f = files(1);
+        let (signed, id) = build(&key, "vox-textures", 1, &f);
+        // one byte of the signed body changes: the id no longer matches the pin, and the
+        // signature fails
+        let mut bad = signed.clone();
+        bad[10] ^= 1;
+        let net = Fake::default().with(format!("{OFFICIAL_HOST}/{}", id.to_hex()), bad);
+        let r = PackRef {
+            pin: Some(id),
+            ..reference(&key, "vox-textures")
+        };
+        let mut store = PackStore::open(&dir).unwrap();
+        let err = store.fetch(&r, &trust_for(&key), &net).unwrap_err();
+        assert!(err.contains("no manifest from any host"), "{err}");
+        assert!(!dir.join(id.to_hex()).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_fetched_pack_loads_again_from_the_folder_without_the_network() {
+        let dir = scratch("fetch-again");
+        let key = official();
+        let f = files(1);
+        let (signed, _) = build(&key, "vox-textures", 1, &f);
+        let mut net = Fake::default().with(head_url(OFFICIAL_HOST, &key, "vox-textures"), signed);
+        for (_, bytes) in &f {
+            let hex = pack_id(bytes).to_hex();
+            net = net.with(format!("{OFFICIAL_HOST}/{hex}"), bytes.clone());
+        }
+        let r = reference(&key, "vox-textures");
+        let t = trust_for(&key);
+        assert_eq!(
+            PackStore::open(&dir)
+                .unwrap()
+                .fetch(&r, &t, &net)
+                .unwrap()
+                .verified
+                .manifest
+                .version,
+            1
+        );
+        // a second start with no host at all: the head is asked once, then the folder's copy serves
+        let empty = Fake::default();
+        let loaded = PackStore::open(&dir)
+            .unwrap()
+            .fetch(&r, &t, &empty)
+            .unwrap();
+        assert_eq!(loaded.verified.manifest.version, 1);
+        assert_eq!(
+            empty.asked(),
+            vec![head_url(OFFICIAL_HOST, &key, "vox-textures")]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_address_rules_refuse_forbidden_hosts_before_any_request() {
+        let public = resolves_to(&["8.8.8.8"]);
+        let mixed = resolves_to(&["8.8.8.8", "10.0.0.1"]);
+        let cgnat = resolves_to(&["100.64.1.1"]);
+        let url = |s: &str| Url::parse(s).unwrap();
+        // the one good case: https to a public name, on its port, to the address checked
+        assert_eq!(
+            checked_addrs(&url("https://vox.test/packs"), false, &public).unwrap(),
+            vec!["8.8.8.8:443".parse::<SocketAddr>().unwrap()]
+        );
+        for s in [
+            "https://127.0.0.1/",
+            "https://10.1.2.3/",
+            "https://169.254.169.254/latest",
+            "https://[fe80::1]/",
+            "https://[fc00::5]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[64:ff9b::a00:1]/",
+            "http://8.8.8.8/",
+            "ftp://8.8.8.8/",
+            "https://user:pw@8.8.8.8/",
+        ] {
+            assert!(checked_addrs(&url(s), false, &public).is_err(), "{s}");
+        }
+        // a name with one private address among public ones, and a name in carrier-grade NAT
+        assert!(checked_addrs(&url("https://vox.test/"), false, &mixed).is_err());
+        assert!(checked_addrs(&url("https://vox.test/"), false, &cgnat).is_err());
+        // local play: loopback over http, but nothing private and nothing public over http
+        assert_eq!(
+            checked_addrs(&url("http://127.0.0.1:7780/packs"), true, &public).unwrap(),
+            vec!["127.0.0.1:7780".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(checked_addrs(&url("http://8.8.8.8/"), true, &public).is_err());
+        assert!(checked_addrs(&url("https://10.1.2.3/"), true, &public).is_err());
+    }
+
+    #[test]
+    fn the_network_fetcher_refuses_forbidden_urls_without_connecting() {
+        // every one is refused before a connection (the addresses are literals, so no lookup runs)
+        let net = HttpsFetcher {
+            allow_loopback: false,
+        };
+        for s in [
+            "https://127.0.0.1:7780/packs/x",
+            "https://10.0.0.1/x",
+            "https://[fe80::1]/x",
+            "http://8.8.8.8/x",
+        ] {
+            assert!(net.get(s, 10).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_to_a_forbidden_address_is_refused_before_it_is_sent() {
+        let seen = RefCell::new(Vec::new());
+        let mut send = |u: &Url, _: &[SocketAddr], _: u64, _: Duration| -> Result<Reply, String> {
+            seen.borrow_mut().push(u.to_string());
+            Ok(match u.path() {
+                "/a" => Reply::Redirect("https://127.0.0.1/secret".into()),
+                _ => Reply::Body(b"never".to_vec()),
+            })
+        };
+        let err = follow(
+            "https://vox.test/a",
+            100,
+            false,
+            &resolves_to(&["8.8.8.8"]),
+            &mut send,
+        )
+        .unwrap_err();
+        assert!(err.contains("127.0.0.1"), "{err}");
+        assert_eq!(seen.borrow().as_slice(), ["https://vox.test/a"]);
+    }
+
+    #[test]
+    fn three_redirects_are_followed_each_checked_and_the_fourth_is_refused() {
+        let seen = RefCell::new(Vec::new());
+        let mut send = |u: &Url, _: &[SocketAddr], _: u64, _: Duration| -> Result<Reply, String> {
+            seen.borrow_mut().push(u.to_string());
+            let n = seen.borrow().len();
+            Ok(if n < 4 {
+                // a relative redirect, joined to the URL it came from
+                Reply::Redirect(format!("/r{n}"))
+            } else {
+                Reply::Body(b"ok".to_vec())
+            })
+        };
+        let body = follow(
+            "https://vox.test/a",
+            100,
+            false,
+            &resolves_to(&["8.8.8.8"]),
+            &mut send,
+        );
+        assert_eq!(body.unwrap(), b"ok");
+        assert_eq!(seen.borrow().len(), 4);
+        assert_eq!(seen.borrow()[1], "https://vox.test/r1");
+
+        // a fifth request is never made: the fourth redirect is refused
+        let seen = RefCell::new(Vec::new());
+        let mut always =
+            |u: &Url, _: &[SocketAddr], _: u64, _: Duration| -> Result<Reply, String> {
+                seen.borrow_mut().push(u.to_string());
+                Ok(Reply::Redirect("/again".into()))
+            };
+        let err = follow(
+            "https://vox.test/a",
+            100,
+            false,
+            &resolves_to(&["8.8.8.8"]),
+            &mut always,
+        )
+        .unwrap_err();
+        assert!(err.contains("more than 3 redirects"), "{err}");
+        assert_eq!(seen.borrow().len(), 4);
+    }
+
+    #[test]
+    fn a_redirect_to_plain_http_is_refused() {
+        let seen = RefCell::new(Vec::new());
+        let mut send = |u: &Url, _: &[SocketAddr], _: u64, _: Duration| -> Result<Reply, String> {
+            seen.borrow_mut().push(u.to_string());
+            Ok(Reply::Redirect("http://vox.test/b".into()))
+        };
+        let err = follow(
+            "https://vox.test/a",
+            100,
+            false,
+            &resolves_to(&["8.8.8.8"]),
+            &mut send,
+        )
+        .unwrap_err();
+        assert!(err.contains("https only"), "{err}");
+        assert_eq!(seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn the_request_goes_to_the_checked_address_and_no_other() {
+        let addrs_seen = RefCell::new(Vec::new());
+        let mut send = |_: &Url, a: &[SocketAddr], _: u64, _: Duration| -> Result<Reply, String> {
+            addrs_seen.borrow_mut().extend_from_slice(a);
+            Ok(Reply::Body(b"x".to_vec()))
+        };
+        follow(
+            "https://vox.test/a",
+            1,
+            false,
+            &resolves_to(&["8.8.8.8"]),
+            &mut send,
+        )
+        .unwrap();
+        assert_eq!(
+            addrs_seen.borrow().as_slice(),
+            ["8.8.8.8:443".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_body_is_read_to_its_cap_and_no_further() {
+        assert_eq!(read_body(&b"abcd"[..], 4).unwrap(), b"abcd");
+        assert!(read_body(&b"abcde"[..], 4).is_err());
+        // a body that never ends: at most max + 1 bytes are taken from it
+        struct Endless;
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        assert!(read_body(Endless, 10).is_err());
+    }
+
+    #[test]
+    fn the_addresses_packs_are_not_fetched_from_are_forbidden() {
+        for s in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "0.0.0.0",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fe80::1",
+            "febf::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:7f00:1",
+            "::127.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::c0a8:1",
+        ] {
+            assert!(forbidden(s.parse().unwrap()), "{s} should be forbidden");
+        }
+    }
+
+    #[test]
+    fn the_public_addresses_are_not_forbidden() {
+        for s in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.128.0.1",
+            "1.1.1.1",
+            "2001:4860:4860::8888",
+            "2606:4700::1111",
+            "fe00::1",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+        ] {
+            assert!(!forbidden(s.parse().unwrap()), "{s} should be allowed");
+        }
     }
 }
