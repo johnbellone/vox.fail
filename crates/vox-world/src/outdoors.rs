@@ -26,7 +26,10 @@
 //! quality), rain or snow, and flames and water moving with the wind.
 //!
 //! The time: `world:time:16.5` (hours), `world:time:auto` (a day every 24 minutes; in Limbo nothing
-//! visible changes). `world:clouds:0.6`.
+//! visible changes). `world:clouds:0.6`. On a planet tile the planet's clock sets the time and the
+//! sun instead (wall time, the place's longitude and latitude, and the season, as ADR 0007 says):
+//! `world:time:<hours>` sets the hour by hand for testing, and `world:time:auto` gives it back to
+//! the clock.
 
 use std::f32::consts::TAU;
 
@@ -49,6 +52,9 @@ use crate::client::{LightKind, WorldClient};
 use crate::props::{PropCache, light_spots};
 use crate::entities::WorldEntities;
 use vox_core::weather::Weather;
+use vox_core::biome::Source;
+use vox_core::planet::{Params, Planet, declination_deg, planet_time};
+use vox_core::terrain::TILE;
 
 /// Faces of the sky cube used for lighting, in pixels.
 const ENV_SIZE: u32 = 64;
@@ -250,7 +256,7 @@ pub struct Outdoors {
     dome: Option<(Entity, Handle<SkyMaterial>)>,
     env: Option<Handle<Image>>,
     /// what the environment map was last drawn for
-    env_for: Option<(Style, f32)>,
+    env_for: Option<(Style, f32, Vec3)>,
     pool: Vec<Entity>,
     /// what each pool light shows, from the last pick (None: off)
     drive: Vec<Option<Drive>>,
@@ -274,6 +280,11 @@ pub struct Outdoors {
     pub water: WaterLook,
     /// the dips in its natural ground, if it has them (`docs/design/ground-relief.md`)
     pub relief: Option<vox_core::relief::Relief>,
+    /// the hour was set by hand (`world:time:<hours>`), so a planet's clock does not set it;
+    /// `time:auto` clears it
+    hand_time: bool,
+    /// the sun the planet's clock gave this frame (None: the hour gives the sun)
+    sun: Option<Vec3>,
 }
 
 impl Default for Outdoors {
@@ -301,6 +312,8 @@ impl Default for Outdoors {
             clouds_set: false,
             water: WaterLook::default(),
             relief: None,
+            hand_time: false,
+            sun: None,
         }
     }
 }
@@ -311,12 +324,14 @@ impl Outdoors {
         match verb {
             "time" if arg == "auto" => {
                 self.running = true;
+                self.hand_time = false;
                 Some("Time goes by".into())
             }
             "time" => {
                 let h: f32 = arg.parse().ok()?;
                 self.hours = h.rem_euclid(24.0);
                 self.running = false;
+                self.hand_time = true;
                 Some(format!("Time: {:02}:{:02}", self.hours as u32, (self.hours.fract() * 60.0) as u32))
             }
             "clouds" => {
@@ -325,6 +340,16 @@ impl Outdoors {
                 Some(format!("Clouds: {:.0}%", self.clouds * 100.0))
             }
             _ => None,
+        }
+    }
+}
+
+impl Outdoors {
+    /// The sky now: a planet's sun (earth only) when the clock gives one, else the hour's.
+    pub fn sky(&self) -> SkyLook {
+        match self.sun {
+            Some(sun) if self.style == Style::Earth => earth_with_sun(sun),
+            _ => sky_at(self.style, self.hours),
         }
     }
 }
@@ -366,6 +391,41 @@ fn smooth(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Unix seconds now, for the planet's clock. The browser's clock on wasm, where
+/// `std::time::SystemTime` does not work.
+#[cfg(target_arch = "wasm32")]
+fn wall_unix_s() -> f64 {
+    js_sys::Date::now() / 1000.0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wall_unix_s() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// The local solar hour (0..24, noon 12) at map column `x` at planet time `t`. The planet's day
+/// sets the time of day, and the hour grows eastwards, a whole day round the map (`planet::sky`).
+pub fn planet_hour(planet: &Planet, x: i32, t: f64) -> f32 {
+    let width = f64::from(planet.size[0]) * f64::from(TILE);
+    let day = (t / f64::from(planet.params.day_s)).rem_euclid(1.0);
+    let east = planet.u_of(x) as f64 / width;
+    ((day + east).rem_euclid(1.0) * 24.0) as f32
+}
+
+/// The sun's direction from latitude `lat_deg` (north positive) at local solar hour `local_hour`
+/// and planet time `t`: a unit vector, y up, east +x, south +z (the map's north is -z, as its rows
+/// count south). Display only, so plain `f32` trigonometry is fine here.
+pub fn planet_sun(params: &Params, lat_deg: f32, local_hour: f32, t: f64) -> Vec3 {
+    let dec = declination_deg(params, t).to_radians();
+    let lat = lat_deg.to_radians();
+    // the hour angle: 0 at noon, a full turn a day
+    let h = (local_hour - 12.0) / 24.0 * TAU;
+    let east = -dec.cos() * h.sin();
+    let north = lat.cos() * dec.sin() - lat.sin() * dec.cos() * h.cos();
+    let up = lat.sin() * dec.sin() + lat.cos() * dec.cos() * h.cos();
+    Vec3::new(east, up, -north).normalize()
+}
+
 pub fn sky_at(style: Style, hours: f32) -> SkyLook {
     match style {
         Style::Earth => earth_at(hours),
@@ -380,7 +440,12 @@ pub fn sky_at(style: Style, hours: f32) -> SkyLook {
 /// stands a little to the south (+z, behind the camera's starting view).
 fn earth_at(hours: f32) -> SkyLook {
     let phase = (hours - 6.0) / 24.0 * TAU;
-    let sun = Vec3::new(phase.cos(), phase.sin() * 0.88, 0.42).normalize();
+    earth_with_sun(Vec3::new(phase.cos(), phase.sin() * 0.88, 0.42).normalize())
+}
+
+/// The earth sky with the sun at `sun` (a unit vector, y up). Its colours follow the sun's height,
+/// so dawn and dusk come where the sun really is (a planet's, from its latitude and season).
+fn earth_with_sun(sun: Vec3) -> SkyLook {
     let alt = sun.y;
     let day = smooth(-0.08, 0.22, alt);
     let low = 1.0 - smooth(0.0, 0.32, alt);
@@ -961,8 +1026,9 @@ pub fn update(
             None => w.notice(format!("world:{verb}:{arg}?")),
         }
     }
-    // the world's own settings, when they arrive
+    // the world's own settings, when they arrive; a new world's time is its own, not a hand one
     if let Some(s) = w.take_settings() {
+        out.hand_time = false;
         out.style = Style::parse(s.get("sky").and_then(|v| v.as_str()).unwrap_or("earth"));
         if let Some(h) = s.get("time").and_then(|v| v.as_f64()) {
             out.hours = (h as f32).rem_euclid(24.0);
@@ -977,10 +1043,33 @@ pub fn update(
         // a half-made fog texture is for the old world's air
         out.fog_bake = None;
     }
-    if out.running {
-        out.hours = (out.hours + real.delta_secs() / DAY * 24.0).rem_euclid(24.0);
+    // a planet's tile: its clock sets the hour and the sun, from wall time, the place's longitude
+    // and latitude and the season (ADR 0007; docs/design/planet.md "The clock"). It overwrites
+    // the settings' time above, so that is ignored there. `world:time` by hand overrides it.
+    let clock = match &w.biomes.source {
+        Some(Source::Planet { planet, origin }) if !out.hand_time => {
+            let t = planet_time(&planet.params, wall_unix_s());
+            let x = origin[0].saturating_add(w.body.pos[0].floor() as i32);
+            let z = origin[1].saturating_add(w.body.pos[2].floor() as i32);
+            let hour = planet_hour(planet, x, t);
+            let lat = planet.latitude_mdeg(z) as f32 / 1000.0;
+            Some((hour, planet_sun(&planet.params, lat, hour, t)))
+        }
+        _ => None,
+    };
+    match clock {
+        Some((hour, sun)) => {
+            out.hours = hour;
+            out.sun = Some(sun);
+        }
+        None => {
+            out.sun = None;
+            if out.running {
+                out.hours = (out.hours + real.delta_secs() / DAY * 24.0).rem_euclid(24.0);
+            }
+        }
     }
-    let mut look = sky_at(out.style, out.hours);
+    let mut look = out.sky();
     // the biome you're in tints the sky and the haze, and changes the light and how far you see
     if let Some(b) = biome.as_deref() {
         look.zenith *= b.sky;
@@ -1088,7 +1177,8 @@ pub fn update(
     // ---- the environment map, redrawn when the sky has changed enough (every 6 game minutes)
     let stale = match out.env_for {
         None => true,
-        Some((st, h)) => st != out.style || (out.hours - h).abs() > 0.1,
+        // the sun too: a planet's season moves it when the hour has not changed
+        Some((st, h, s)) => st != out.style || (out.hours - h).abs() > 0.1 || look.sun.distance(s) > 0.01,
     };
     if stale && studio.env_maps {
         let cube = sky_cube(&look, ENV_SIZE);
@@ -1107,7 +1197,7 @@ pub fn update(
             ..default()
         });
         out.env = Some(handle);
-        out.env_for = Some((out.style, out.hours));
+        out.env_for = Some((out.style, out.hours, look.sun));
     }
     let volumetric = out.volume.is_some();
     // ---- haze: the horizon's colour, warmed by the sun when looking towards it; as far as
@@ -1243,7 +1333,7 @@ pub fn weather_look(
         return;
     }
     let Ok((cam, cam_t)) = cams.single() else { return };
-    let look = sky_at(out.style, out.hours);
+    let look = out.sky();
     let now = real.elapsed_secs();
     let size = w.block_size();
     let air = w.air();
@@ -1542,6 +1632,33 @@ mod tests {
         assert!((prop_light_intensity(1.0, None, true, 0.5, 0.0) - full * 0.5).abs() < 1e-3);
         // an always or state light (night false) is not scaled by the lamps
         assert_eq!(prop_light_intensity(1.0, None, false, 0.5, 0.0), full);
+    }
+
+    #[test]
+    fn the_planet_sun_follows_the_clock() {
+        let p = Params::default();
+        // time zero is the northern spring equinox: at the equator at noon the sun is overhead
+        let noon = planet_sun(&p, 0.0, 12.0, 0.0);
+        assert!(noon.y > 0.99, "{noon:?}");
+        assert!(planet_sun(&p, 0.0, 0.0, 0.0).y < -0.99, "midnight is below the horizon");
+        // at latitude 60 the noon sun is higher in local summer than in winter
+        let year = f64::from(p.year_days) * f64::from(p.day_s);
+        let summer = planet_sun(&p, 60.0, 12.0, year * 0.25);
+        let winter = planet_sun(&p, 60.0, 12.0, year * 0.75);
+        assert!(summer.y > winter.y + 0.5, "summer {summer:?} winter {winter:?}");
+        assert!((noon.length() - 1.0).abs() < 1e-3 && (summer.length() - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_planet_hour_grows_eastwards() {
+        let p = Planet::new(7, [4, 3], Params::default()).unwrap();
+        // map x -512 is map column 0; a quarter of the map east is six hours on
+        assert!(planet_hour(&p, -512, 0.0).abs() < 1e-3);
+        assert!((planet_hour(&p, 512, 0.0) - 6.0).abs() < 1e-3);
+        // half the planet's day later it is noon there
+        assert!((planet_hour(&p, -512, 720.0) - 12.0).abs() < 1e-3);
+        // east of the last tile is the first tile again
+        assert_eq!(planet_hour(&p, -512 + 4096, 0.0), planet_hour(&p, -512, 0.0));
     }
 
     #[test]
