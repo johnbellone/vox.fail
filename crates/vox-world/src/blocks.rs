@@ -100,6 +100,10 @@ pub struct BlockDef {
     /// `with_variants` sets it.
     #[serde(skip)]
     pub connect: Option<vox_core::shape::Connect>,
+    /// a gate (a door in a fence): fences beside it reach out to it, though its own shape does not
+    /// change. Not in the file: `with_variants` sets it
+    #[serde(skip)]
+    pub gate: bool,
 }
 
 /// Appends the shape variants to the bases, in the order `vox_core::palette_names_with` gives
@@ -118,6 +122,7 @@ fn with_variants(bases: Vec<BlockDef>, shapes: &str) -> Result<Vec<BlockDef>, St
         def.name = name.clone();
         def.shape = vox_core::shape::shape_of_variant(v.family, &v.key);
         def.connect = vox_core::shape::Connect::of_variant(v.family, &v.key);
+        def.gate = v.family == "gate";
         defs.push(def);
     }
     Ok(defs)
@@ -187,6 +192,10 @@ impl Palette {
         let d = self.def(id)?;
         if let Some(c) = d.connect {
             return Some(vox_core::shape::Neighbour::Block(c));
+        }
+        // a fence reaches a gate as it reaches another fence (a gate is a door in a fence)
+        if d.gate {
+            return Some(vox_core::shape::Neighbour::Block(vox_core::shape::Connect::Fence));
         }
         if d.glass || d.liquid || d.flame {
             return None;
@@ -1639,6 +1648,16 @@ mod tests {
 
     fn palette() -> Palette {
         Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json")
+    }
+
+    /// A fence beside a gate reaches out to it, as to another fence.
+    #[test]
+    fn a_gate_is_a_fence_to_its_fence_neighbours() {
+        let pal = palette();
+        let gate = pal.id("planks_gate_n_shut").expect("a planks gate");
+        assert_eq!(pal.neighbour(gate), Some(vox_core::shape::Neighbour::Block(vox_core::shape::Connect::Fence)));
+        let stone = pal.id("stone").expect("stone");
+        assert_eq!(pal.neighbour(stone), Some(vox_core::shape::Neighbour::Cube));
     }
 
     /// The palette's names are the expanded palette the server and the host use, id for id.
