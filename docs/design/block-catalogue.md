@@ -294,7 +294,7 @@ light_blue, blue, purple, magenta, pink.
 | pane | glass, tinted glass, metal grate | thin plate, connects | none |
 | carpet | cloth colours | one sixteenth of a block high | none |
 | gate | woods' planks | a door in a fence | 4 facings x open or shut |
-| door | each wood, plus metal | two cells tall | 4 facings x open or shut x hinge side x lower or upper |
+| door | each wood, plus metal | a panel; connected panels open together (see Scale below) | 4 facings x open or shut x hinge side |
 | trapdoor | each wood, plus metal | a hatch in a floor or wall | 4 facings x bottom or top x open or shut |
 
 ### 3.9 Working blocks (P7)
@@ -593,6 +593,17 @@ already pages its list).
 
 **Far field.** A shaped block counts as its base block (full) in far tiles and in the octree. A
 slab pillar looks too heavy from 100 m; nobody looks at it from there.
+
+**Scale (decided 2026-12-02, after P6.1's review).** Blocks are a quarter of a metre and the
+player steps up 0.525 m (`body::STEP_UP`, 2.1 blocks), so the reference game's one-block shapes do
+not carry over by size: a one-cell fence is walked over and a two-cell door is half a metre tall.
+So: **fences and walls** are a full-height post (with rails to connected neighbours) in every
+cell, and a fence is built as tall as wanted by stacking cells, like any wall here; collision is
+the drawn boxes (no taller collision box). **Doors, trapdoors and gates** are thin panel cells
+(3/16 thick); a door is a grid of panel cells of one base (a person-sized door is about 4 wide by
+8 tall), and using any cell opens or shuts every connected panel cell of that base and orientation,
+up to a cap (section 8). The door variants are facing x open or shut x hinge side; there is no
+lower or upper half.
 
 ## 8. Working blocks and circuits (P7)
 

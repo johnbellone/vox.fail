@@ -1,45 +1,41 @@
 //! Shapes: what a block looks like and what a body bumps into, in sixteenths of a block.
 //!
-//! A [`Shape`] is a list of drawn boxes, a list of collision boxes (the same unless a shape
-//! says otherwise: a fence post stands taller than its block, so its collision goes above 16),
-//! and six bits saying which sides the drawn boxes fully cover, so the mesher can leave out a
-//! face that a neighbour hides. The built-in shapes (slabs, stairs, posts, doors, trapdoors)
-//! are pure functions here; `data/shapes.json` will name them in a later step.
+//! A [`Shape`] is a list of drawn boxes and six bits saying which sides those boxes fully
+//! cover, so the mesher can leave out a face that a neighbour hides. Collision is the drawn
+//! boxes: a body meets a block where it is drawn. No built-in shape needs a separate or taller
+//! collision box (block-catalogue.md, "Scale"), so `Shape` keeps no separate list for one.
+//! The built-in shapes (slabs, stairs, posts, doors, trapdoors) are pure functions here;
+//! `data/shapes.json` will name them in a later step.
 //!
 //! Conventions: the sides are in the mesher's order (`FACES` in `vox-world`'s `blocks.rs`:
 //! +X, -X, +Z, -Z, +Y, -Y), and north is -z, east is +x, as in `weather.rs` and `terrain.rs`.
 
 /// Sixteenths in one block along each axis.
 pub const UNITS: u8 = 16;
-/// The highest a collision box may reach (in y), in sixteenths: a block and a half. Drawn
-/// boxes stay inside their block; only collision may stand above it (block-catalogue.md, section 7).
-pub const COLLISION_TOP: u8 = 24;
 /// The covered mask with all six sides set.
 pub const ALL_SIDES: u8 = 0b11_1111;
 
 /// One box in sixteenths of a block, per axis (x, y, z): `min` is inside, `max` is outside.
 /// Build one with [`Box16::new`] (fixed values in source) or [`Box16::checked`] (untrusted
-/// values); both refuse an empty box.
+/// values); both refuse an empty box or one that leaves the block. The fields are private so
+/// that no other way can make a box that breaks that rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Box16 {
-    pub min: [u8; 3],
-    pub max: [u8; 3],
+    min: [u8; 3],
+    max: [u8; 3],
 }
 
-/// Is `min..max` non-empty and inside `0..top` on each axis?
-const fn fits(min: [u8; 3], max: [u8; 3], top: [u8; 3]) -> bool {
+/// Is `min..max` non-empty and inside the block (`0..16`) on each axis?
+const fn fits(min: [u8; 3], max: [u8; 3]) -> bool {
     let mut i = 0;
     while i < 3 {
-        if min[i] >= max[i] || max[i] > top[i] {
+        if min[i] >= max[i] || max[i] > UNITS {
             return false;
         }
         i += 1;
     }
     true
 }
-
-const DRAWN_TOP: [u8; 3] = [UNITS, UNITS, UNITS];
-const COLLISION_LIMIT: [u8; 3] = [UNITS, COLLISION_TOP, UNITS];
 
 impl Box16 {
     /// The whole block.
@@ -48,33 +44,25 @@ impl Box16 {
         max: [UNITS; 3],
     };
 
-    /// A drawn box. Panics if it is empty or leaves the block; for the built-in shapes, whose
-    /// values are written in the source.
+    /// A box from values written in the source. Panics if it is empty or leaves the block.
     pub const fn new(min: [u8; 3], max: [u8; 3]) -> Self {
-        assert!(
-            fits(min, max, DRAWN_TOP),
-            "drawn box must be non-empty and inside the block"
-        );
+        assert!(fits(min, max), "box must be non-empty and inside the block");
         Box16 { min, max }
     }
 
-    /// A collision box: x and z inside the block, y up to [`COLLISION_TOP`]. Panics otherwise.
-    pub const fn new_collision(min: [u8; 3], max: [u8; 3]) -> Self {
-        assert!(
-            fits(min, max, COLLISION_LIMIT),
-            "collision box must be non-empty and within 24 up"
-        );
-        Box16 { min, max }
-    }
-
-    /// A drawn box from untrusted values, or `None` if it is empty or leaves the block.
+    /// A box from untrusted values, or `None` if it is empty or leaves the block.
     pub fn checked(min: [u8; 3], max: [u8; 3]) -> Option<Self> {
-        fits(min, max, DRAWN_TOP).then_some(Box16 { min, max })
+        fits(min, max).then_some(Box16 { min, max })
     }
 
-    /// A collision box from untrusted values, or `None` if it is empty or too big.
-    pub fn checked_collision(min: [u8; 3], max: [u8; 3]) -> Option<Self> {
-        fits(min, max, COLLISION_LIMIT).then_some(Box16 { min, max })
+    /// The low corner (inside the box), per axis.
+    pub const fn min(&self) -> [u8; 3] {
+        self.min
+    }
+
+    /// The high corner (just outside the box), per axis.
+    pub const fn max(&self) -> [u8; 3] {
+        self.max
     }
 
     /// Does the unit cell at `cell` (each axis 0..16) lie inside this box? Half-open, so two
@@ -177,41 +165,27 @@ fn plate(axis: usize, low: bool, thick: u8) -> Box16 {
     Box16::new(min, max)
 }
 
-/// Thickness of a door or trapdoor, in sixteenths (3/16 of a block).
+/// Thickness of a door or trapdoor leaf, in sixteenths (3/16 of a block).
 const LEAF: u8 = 3;
 
-/// The shape of a block: drawn boxes, collision boxes and the sides the drawn boxes cover.
+/// The shape of a block: its drawn boxes (which are also its collision) and the sides they
+/// cover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shape {
     boxes: Vec<Box16>,
-    collision: Vec<Box16>,
     covered: u8,
 }
 
 impl Shape {
-    /// A shape with these drawn boxes; its collision boxes are the same, and its covered sides
-    /// are worked out from the boxes.
+    /// A shape with these boxes. Its covered sides are worked out from the boxes.
     pub fn new(boxes: Vec<Box16>) -> Shape {
         let covered = covered_bits(&boxes);
-        Shape {
-            collision: boxes.clone(),
-            boxes,
-            covered,
-        }
+        Shape { boxes, covered }
     }
 
-    /// The same shape with other collision boxes.
-    pub fn with_collision(mut self, collision: Vec<Box16>) -> Shape {
-        self.collision = collision;
-        self
-    }
-
+    /// The drawn boxes. A body collides with these.
     pub fn boxes(&self) -> &[Box16] {
         &self.boxes
-    }
-
-    pub fn collision(&self) -> &[Box16] {
-        &self.collision
     }
 
     /// The covered sides as a mask (bit [`Side::bit`]).
@@ -261,19 +235,15 @@ impl Shape {
         Shape::new(vec![plate(1, !top, UNITS / 2), Box16::new(min, max)])
     }
 
-    /// A fence post: a 4/16 square post, its collision standing up to 24 sixteenths. (Rails
-    /// that join neighbours come later; they are not here.)
+    /// A fence post: a 4/16 square post, the full height of the block. A fence is built by
+    /// stacking cells like any wall here. (Rails to connected neighbours are not here yet.)
     pub fn fence_post() -> Shape {
-        Shape::new(vec![Box16::new([6, 0, 6], [10, UNITS, 10])]).with_collision(vec![
-            Box16::new_collision([6, 0, 6], [10, COLLISION_TOP, 10]),
-        ])
+        Shape::new(vec![Box16::new([6, 0, 6], [10, UNITS, 10])])
     }
 
-    /// A wall post: a thicker square post, 8/16 across, its collision standing up to 24.
+    /// A wall post: a thicker square post, 8/16 across, the full height of the block.
     pub fn wall_post() -> Shape {
-        Shape::new(vec![Box16::new([4, 0, 4], [12, UNITS, 12])]).with_collision(vec![
-            Box16::new_collision([4, 0, 4], [12, COLLISION_TOP, 12]),
-        ])
+        Shape::new(vec![Box16::new([4, 0, 4], [12, UNITS, 12])])
     }
 
     /// The post at the middle of a pane of glass: 2/16 square, the full height.
@@ -286,9 +256,9 @@ impl Shape {
         Shape::new(vec![Box16::new([0, 0, 0], [UNITS, 1, UNITS])])
     }
 
-    /// A door, one block tall in this cell. Shut, its leaf is 3/16 thick at the facing's edge.
-    /// Open, it turns 90 degrees about the hinge, so it lies 3/16 thick at the hinge's end of
-    /// the other horizontal axis.
+    /// A door: one panel cell, one block tall, with no halves. Shut, the panel is 3/16 thick
+    /// at the facing edge. Open, it swings 90 degrees about its hinge, so it lies 3/16 thick at
+    /// the hinge's end of the other horizontal axis.
     pub fn door(facing: Facing, hinge: Hinge, open: bool) -> Shape {
         if open {
             let across = 2 - facing.front().axis();
@@ -435,6 +405,19 @@ mod tests {
     }
 
     #[test]
+    fn shape_door_is_one_panel_three_sixteenths_thick_at_the_facing_edge() {
+        // Facing north, shut: a full-height, full-width panel at z 0..3 (the north edge).
+        let shut = Shape::door(Facing::North, Hinge::Low, false);
+        assert_eq!(shut.boxes(), &[Box16::new([0, 0, 0], [UNITS, UNITS, LEAF])]);
+        // Facing east, shut: at x 13..16 (the east edge).
+        let east = Shape::door(Facing::East, Hinge::High, false);
+        assert_eq!(
+            east.boxes(),
+            &[Box16::new([13, 0, 0], [UNITS, UNITS, UNITS])]
+        );
+    }
+
+    #[test]
     fn shape_open_door_lies_against_the_hinge_side() {
         // Facing north, the leaf swings to the low x end (west) with a low hinge.
         assert_eq!(
@@ -444,6 +427,21 @@ mod tests {
         assert_eq!(
             Shape::door(Facing::North, Hinge::High, true).covered(),
             Side::PosX.bit()
+        );
+    }
+
+    #[test]
+    fn shape_open_door_rotates_the_panel_to_the_hinge_side() {
+        // Facing north, the panel turns from the north edge (z 0..3) to the west edge (x 0..3)
+        // with a low hinge, and to the east edge (x 13..16) with a high one. It is still one
+        // panel, full height.
+        assert_eq!(
+            Shape::door(Facing::North, Hinge::Low, true).boxes(),
+            &[Box16::new([0, 0, 0], [LEAF, UNITS, UNITS])]
+        );
+        assert_eq!(
+            Shape::door(Facing::North, Hinge::High, true).boxes(),
+            &[Box16::new([UNITS - LEAF, 0, 0], [UNITS, UNITS, UNITS])]
         );
     }
 
@@ -501,12 +499,20 @@ mod tests {
     }
 
     #[test]
-    fn shape_collision_defaults_to_the_drawn_boxes() {
-        let slab = Shape::slab(false);
-        assert_eq!(slab.collision(), slab.boxes());
-        // A post's collision stands above its drawn box.
-        assert_eq!(Shape::fence_post().collision()[0].max[1], COLLISION_TOP);
-        assert_eq!(Shape::fence_post().boxes()[0].max[1], UNITS);
+    fn shape_fence_post_is_full_height() {
+        // The post runs from the floor to the top of its block, and collides only there.
+        let post = Shape::fence_post();
+        assert_eq!(post.boxes(), &[Box16::new([6, 0, 6], [10, UNITS, 10])]);
+        assert_eq!(post.boxes()[0].min()[1], 0);
+        assert_eq!(post.boxes()[0].max()[1], UNITS);
+    }
+
+    #[test]
+    fn shape_wall_post_is_full_height() {
+        let post = Shape::wall_post();
+        assert_eq!(post.boxes(), &[Box16::new([4, 0, 4], [12, UNITS, 12])]);
+        assert_eq!(post.boxes()[0].min()[1], 0);
+        assert_eq!(post.boxes()[0].max()[1], UNITS);
     }
 
     #[test]
@@ -516,30 +522,30 @@ mod tests {
         assert!(Box16::checked([0, 0, 0], [17, 1, 1]).is_none(), "above 16");
         assert!(
             Box16::checked([0, 0, 0], [1, 17, 1]).is_none(),
-            "y above 16 for a drawn box"
+            "y above 16"
         );
         assert!(Box16::checked([0, 0, 0], [UNITS; 3]).is_some());
     }
 
     #[test]
-    fn shape_collision_box_may_reach_24_up_only() {
-        assert!(Box16::checked_collision([6, 0, 6], [10, 24, 10]).is_some());
-        assert!(
-            Box16::checked_collision([6, 0, 6], [10, 25, 10]).is_none(),
-            "above 24"
-        );
-        assert!(
-            Box16::checked_collision([0, 0, 0], [17, 1, 1]).is_none(),
-            "x above 16"
-        );
-        assert!(
-            Box16::checked_collision([0, 0, 0], [1, 1, 17]).is_none(),
-            "z above 16"
-        );
-        assert!(
-            Box16::checked_collision([0, 5, 0], [1, 5, 1]).is_none(),
-            "empty"
-        );
+    fn shape_box_accessors_return_the_corners() {
+        let b = Box16::new([6, 0, 6], [10, 16, 10]);
+        assert_eq!(b.min(), [6, 0, 6]);
+        assert_eq!(b.max(), [10, 16, 10]);
+        assert_eq!(Box16::FULL.min(), [0; 3]);
+        assert_eq!(Box16::FULL.max(), [UNITS; 3]);
+    }
+
+    #[test]
+    fn shape_built_in_boxes_are_inside_the_block() {
+        for shape in built_in() {
+            for b in shape.boxes() {
+                assert!(
+                    Box16::checked(b.min(), b.max()).is_some(),
+                    "{b:?} of {shape:?}"
+                );
+            }
+        }
     }
 
     #[test]
