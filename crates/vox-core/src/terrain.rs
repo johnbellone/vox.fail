@@ -67,6 +67,10 @@ impl Tile {
             // a planet wraps east to west; north and south don't wrap (the rows at each end are
             // ice caps, and the map stops there)
             let x = (self.at[0] + d[0]).rem_euclid(self.size[0]);
+            // a planet one tile round has no east or west: going on would be coming back
+            if d[0] != 0 && self.size[0] == 1 {
+                return None;
+            }
             return (z >= 0 && z < self.size[1]).then(|| Tile { at: [x, z], ..self.clone() });
         }
         let at = [self.at[0] + d[0], z];

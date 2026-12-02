@@ -14,7 +14,7 @@ use vox_core::{
 use vox_server::{Config, Server};
 
 fn tile(i: i32) -> Tile {
-    Tile { atlas: "earth".into(), seed: 7, size: [2, 1], at: [i, 0] }
+    Tile { atlas: "earth".into(), seed: 7, size: [2, 1], at: [i, 0], planet: None }
 }
 
 /// Tile `i` of a map two tiles wide, with `secret`, dialling its neighbours at `base`, served on

@@ -96,7 +96,7 @@ places touch it.
 
 - `planet.ron` holds the numbers (land fraction, mountain height, erosion passes, river
   threshold, climate bands, tilt, storm frequency and strength).
-- `planet::VERSION` (1), `biome::VERSION` (1: the v2 rules live in `planet`, and the appended
+- `planet::VERSION` (2: raised when the look was tuned), `biome::VERSION` (1: the v2 rules live in `planet`, and the appended
   biomes change nothing for atlases) and `relief::VERSION` pin the code.
   A tile's settings record the versions it was made with; a tile made by an older version keeps
   its stored edits but its unbuilt ground follows the version it records.
