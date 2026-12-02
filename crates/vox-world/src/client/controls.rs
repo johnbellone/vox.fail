@@ -24,6 +24,7 @@ type Overlay<'w> = (
     Option<Res<'w, crate::editor::view::EditorView>>,
     Option<ResMut<'w, crate::editor::EditorOutbox>>,
     Option<Res<'w, crate::blocks::Blocks>>,
+    Option<ResMut<'w, crate::wheel::ShapeMenu>>,
 );
 
 /// The most a player is pushed by the others, in blocks a second (1 m/s), and the overlap it
@@ -118,7 +119,7 @@ pub fn controls(
     overlay: Overlay<'_>,
     mut editor: Option<ResMut<crate::editor::EditorState>>,
 ) {
-    let (wheels, props, plant_cells, editor_view, mut outbox, blocks) = overlay;
+    let (wheels, props, plant_cells, editor_view, mut outbox, blocks, mut shapes) = overlay;
     let pal = blocks.as_ref().and_then(|b| b.palette.as_ref());
     // a wheel open has the mouse and the right stick, and you stand still while you choose
     let wheel_open = wheels.as_ref().is_some_and(|q| q.is_open());
@@ -290,6 +291,9 @@ pub fn controls(
     {
         w.slot = i;
         w.hand_prop = None;
+        if let Some(s) = shapes.as_mut() {
+            s.held = None;
+        }
     }
     let mut cycle = if wheel_open { 0 } else { actions.just_pressed(A::HotbarNext) as i32 - actions.just_pressed(A::HotbarPrev) as i32 };
     if actions.scroll.abs() > 0.0 && !wheel_open {
@@ -306,6 +310,9 @@ pub fn controls(
         let n = w.hotbar.len() as i32;
         w.slot = ((w.slot as i32 + cycle).rem_euclid(n)) as usize;
         w.hand_prop = None;
+        if let Some(s) = shapes.as_mut() {
+            s.held = None;
+        }
     }
     if edit {
         // nothing turns the edit flight off
@@ -513,9 +520,9 @@ pub fn controls(
             let ahead = Vec3::new(w.yaw.sin(), 0.0, w.yaw.cos());
             let o = head;
             let d = (ahead * 2.2 - Vec3::Y * 1.6).normalize();
-            ray::raycast_with(|c| w.pick_solid_at(c), o.to_array(), d.to_array(), vox_core::in_blocks(4.0))
+            ray::raycast_shaped(pick_boxes(&w, pal), o.to_array(), d.to_array(), vox_core::in_blocks(4.0))
         } else if let Some((o, d)) = w.pick {
-            ray::raycast_with(|c| w.pick_solid_at(c), o.to_array(), d.to_array(), crate::editor::pick::PICK_REACH).filter(in_reach)
+            ray::raycast_shaped(pick_boxes(&w, pal), o.to_array(), d.to_array(), crate::editor::pick::PICK_REACH).filter(in_reach)
         } else {
             None
         }
@@ -524,7 +531,7 @@ pub fn controls(
         let cam = w.cam_at / size;
         // start the ray level with the head, so blocks between the camera and you don't count
         let start = cam + f * (head - cam).dot(f).max(0.0);
-        ray::raycast_with(|c| w.pick_solid_at(c), start.to_array(), f.to_array(), REACH + vox_core::in_blocks(2.0)).filter(in_reach)
+        ray::raycast_shaped(pick_boxes(&w, pal), start.to_array(), f.to_array(), REACH + vox_core::in_blocks(2.0)).filter(in_reach)
     };
     if let Some(h) = w.target {
         if remove {
@@ -539,18 +546,32 @@ pub fn controls(
             w.put_prop(c, yaw);
         } else if place {
             let c = [h.cell[0] + h.normal[0], h.cell[1] + h.normal[1], h.cell[2] + h.normal[2]];
-            let b = placed_block(
+            // a shape family in hand builds the variant it chooses for the way you face and where
+            // you hit; the base when the palette has no such variant. The editor's Blocks tool
+            // keeps the page's choice.
+            let family = if matches!(editor.as_ref().and_then(|e| e.tool), Some(crate::editor::bridge::Tool::Blocks)) {
+                None
+            } else {
+                shapes.as_ref().and_then(|s| s.held.as_ref()).filter(|(base, _)| *base == w.selected()).and_then(|(base, fam)| {
+                    let hit = [h.at[0] - c[0] as f32, h.at[1] - c[1] as f32, h.at[2] - c[2] as f32];
+                    family_block(w.block_name(*base), fam, facing_of_yaw(w.yaw), hit, side_of(h.normal), |n| w.block_id(n))
+                })
+            };
+            let b = family.unwrap_or(placed_block(
                 editor.as_ref().and_then(|e| e.tool),
                 editor.as_ref().and_then(|e| e.block.as_deref()),
                 |n| w.block_id(n),
                 w.selected(),
-            );
+            ));
             if !crate::editor::fill::brush_click(&w, editor.as_deref_mut(), outbox.as_deref_mut(), h.cell, h.normal, true, b) {
                 w.edit(c, b);
             }
         } else if pick {
             let b = w.view.get(h.cell);
             w.pick_block(b);
+            if let Some(s) = shapes.as_mut() {
+                s.held = None;
+            }
         }
     }
 }
@@ -576,6 +597,66 @@ pub fn placed_block(
         (Some(crate::editor::bridge::Tool::Blocks), Some(name)) => lookup(name).unwrap_or(hotbar),
         _ => hotbar,
     }
+}
+
+/// The boxes of each cell a pointing ray meets: a solid block's shape, or a cube where it has
+/// none. Air, and what can't be picked, are `None`, so the ray goes through. A shaped block is
+/// hit where it is drawn (block-catalogue.md, section 7).
+fn pick_boxes<'a>(w: &'a WorldClient, pal: Option<&'a crate::blocks::Palette>) -> impl Fn(Cell) -> Option<&'a [Box16]> + Copy + 'a {
+    move |c: Cell| {
+        if !w.pick_solid_at(c) {
+            return None;
+        }
+        match pal.and_then(|p| p.shape(w.view.get(c))) {
+            Some(s) => Some(s.boxes()),
+            None => Some(FULL_CUBE),
+        }
+    }
+}
+
+/// The side of a block a ray came in through, from the hit's normal (the way from the block to
+/// the cell the block goes in). `None` when the ray started inside.
+fn side_of(n: [i32; 3]) -> Option<vox_core::shape::Side> {
+    use vox_core::shape::Side;
+    let axis = (0..3).find(|&i| n[i] != 0)?;
+    Some(match (axis, n[axis] > 0) {
+        (0, true) => Side::PosX,
+        (0, false) => Side::NegX,
+        (1, true) => Side::PosY,
+        (1, false) => Side::NegY,
+        (_, true) => Side::PosZ,
+        (_, false) => Side::NegZ,
+    })
+}
+
+/// The way a player faces, as one of the four: the direction the walk and the controller take
+/// `yaw` to be, `(sin, cos)` on the ground. North is -z, east +x.
+fn facing_of_yaw(yaw: f32) -> vox_core::shape::Facing {
+    use vox_core::shape::Facing;
+    let (x, z) = (yaw.sin(), yaw.cos());
+    if z.abs() >= x.abs() {
+        if z < 0.0 { Facing::North } else { Facing::South }
+    } else if x > 0.0 {
+        Facing::East
+    } else {
+        Facing::West
+    }
+}
+
+/// The block a place click builds for a shape family in hand: the variant `family` chooses for
+/// the way the player faces and where the ray hit (`vox_core::shape::choose_variant`), found by
+/// name in the palette (`lookup`). `None` when there is no such variant; the caller places the
+/// base then.
+pub fn family_block(
+    base: &str,
+    family: &str,
+    facing: vox_core::shape::Facing,
+    hit: [f32; 3],
+    side: Option<vox_core::shape::Side>,
+    lookup: impl Fn(&str) -> Option<u16>,
+) -> Option<u16> {
+    let key = vox_core::shape::choose_variant(family, facing, hit, side)?;
+    lookup(&vox_core::shape::variant_name(base, family, &key))
 }
 
 /// Held break and place, repeating; and when jump was last pressed (twice quickly flies).
@@ -715,6 +796,21 @@ mod tests {
         assert_eq!(placed_block(Some(Tool::Blocks), None, lookup, 1), 1);
         assert_eq!(placed_block(Some(Tool::Blocks), Some("nope"), lookup, 1), 1);
         assert_eq!(placed_block(None, Some("glass"), lookup, 1), 1);
+    }
+
+    #[test]
+    fn a_held_family_builds_its_variant_or_the_base() {
+        use vox_core::shape::{Facing, Side};
+        let names = ["planks_stairs_n_bottom", "planks_slab_top"];
+        let lookup = |n: &str| names.iter().position(|x| *x == n).map(|i| 10 + i as u16);
+        assert_eq!(family_block("planks", "stairs", Facing::North, [0.5, 0.25, 0.5], None, lookup), Some(10));
+        assert_eq!(family_block("planks", "slab", Facing::North, [0.5, 0.75, 0.5], Some(Side::NegY), lookup), Some(11));
+        assert_eq!(family_block("planks", "stairs", Facing::East, [0.5, 0.25, 0.5], None, lookup), None);
+        assert_eq!(side_of([0, 1, 0]), Some(Side::PosY));
+        assert_eq!(side_of([0, 0, 0]), None);
+        // yaw 0 looks along +z (south); a quarter turn looks along +x (east)
+        assert_eq!(facing_of_yaw(0.0), Facing::South);
+        assert_eq!(facing_of_yaw(std::f32::consts::FRAC_PI_2), Facing::East);
     }
 
     #[test]

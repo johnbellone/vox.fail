@@ -359,7 +359,7 @@ fn variant_keys(family: &str) -> Option<Vec<String>> {
 
 /// The name of one variant: `<base>_<family>`, with `_<key>` after it when the key is not empty.
 /// An empty `base` gives the suffix alone (`_slab_top`), which [`variant_of`] strips.
-fn variant_name(base: &str, family: &str, key: &str) -> String {
+pub fn variant_name(base: &str, family: &str, key: &str) -> String {
     if key.is_empty() {
         format!("{base}_{family}")
     } else {
@@ -550,6 +550,47 @@ pub fn shape_of_variant(family: &str, key: &str) -> Option<Shape> {
         ("door", [f, o, h]) => Some(Shape::door(facing_of(f)?, hinge_of(h)?, open_of(o)?)),
         ("trapdoor", [f, t, o]) => Some(Shape::trapdoor(facing_of(f)?, top_of(t)?, open_of(o)?)),
         _ => None,
+    }
+}
+
+/// The variant key a placement picks for `family` (block-catalogue.md, section 7): the same
+/// `key` [`variant_keys`] gives, from the way the player faces and where the ray hit.
+///
+/// `facing` is the way the player looks along the ground. `hit` is the hit point in the placed
+/// cell's own coordinates (0 to 1 on each axis). `side` is the face of the block that was hit, the
+/// placed cell lying just beyond it (`None` when the ray started inside a block). A slab or a
+/// trapdoor goes low when the hit is in the lower half, or when it came through the top of the
+/// block below (`PosY`); it goes high through the underside of the block above (`NegY`). A door's
+/// hinge is the end of its wall the hit is nearer. `None` for a family this build does not know.
+pub fn choose_variant(family: &str, facing: Facing, hit: [f32; 3], side: Option<Side>) -> Option<String> {
+    let f = facing_key(facing);
+    let bottom = match side {
+        Some(Side::PosY) => true,
+        Some(Side::NegY) => false,
+        _ => hit[1] < 0.5,
+    };
+    let half = if bottom { "bottom" } else { "top" };
+    // the hinge runs along the wall: across the facing axis
+    let across = 2 - facing.front().axis();
+    let hinge = if hit[across] < 0.5 { "low" } else { "high" };
+    Some(match family {
+        "slab" => half.to_string(),
+        "stairs" => format!("{f}_{half}"),
+        "fence" | "wall" | "pane" | "carpet" => String::new(),
+        "gate" => format!("{f}_shut"),
+        "door" => format!("{f}_shut_{hinge}"),
+        "trapdoor" => format!("{f}_{half}_shut"),
+        _ => return None,
+    })
+}
+
+/// A facing's letter, as [`FACINGS`] spells it.
+const fn facing_key(facing: Facing) -> &'static str {
+    match facing {
+        Facing::North => "n",
+        Facing::East => "e",
+        Facing::South => "s",
+        Facing::West => "w",
     }
 }
 
@@ -988,5 +1029,67 @@ mod tests {
         assert_eq!(shape_of_variant("slab", "n_top"), None);
         assert_eq!(shape_of_variant("fence", "n"), None);
         assert_eq!(shape_of_variant("ladder", ""), None);
+    }
+
+    #[test]
+    fn shape_choose_slab_goes_low_in_the_lower_half_and_high_in_the_upper() {
+        assert_eq!(choose_variant("slab", Facing::North, [0.5, 0.25, 0.5], None).as_deref(), Some("bottom"));
+        assert_eq!(choose_variant("slab", Facing::North, [0.5, 0.75, 0.5], None).as_deref(), Some("top"));
+    }
+
+    #[test]
+    fn shape_choose_slab_follows_the_face_that_was_hit() {
+        // the top of the block below: the new slab sits on it
+        assert_eq!(choose_variant("slab", Facing::North, [0.5, 0.0, 0.5], Some(Side::PosY)).as_deref(), Some("bottom"));
+        // the underside of the block above: the new slab hangs from it
+        assert_eq!(choose_variant("slab", Facing::North, [0.5, 1.0, 0.5], Some(Side::NegY)).as_deref(), Some("top"));
+        // a side hit uses the height of the hit
+        assert_eq!(choose_variant("slab", Facing::North, [0.5, 0.9, 0.0], Some(Side::NegZ)).as_deref(), Some("top"));
+    }
+
+    #[test]
+    fn shape_choose_stairs_face_the_player_and_take_the_half() {
+        assert_eq!(choose_variant("stairs", Facing::East, [0.5, 0.25, 0.5], None).as_deref(), Some("e_bottom"));
+        assert_eq!(choose_variant("stairs", Facing::South, [0.5, 0.75, 0.5], None).as_deref(), Some("s_top"));
+    }
+
+    #[test]
+    fn shape_choose_door_is_shut_with_its_hinge_from_the_hit() {
+        // a north-facing door hinges along x
+        assert_eq!(choose_variant("door", Facing::North, [0.2, 0.5, 0.5], None).as_deref(), Some("n_shut_low"));
+        assert_eq!(choose_variant("door", Facing::North, [0.8, 0.5, 0.5], None).as_deref(), Some("n_shut_high"));
+        // an east-facing door hinges along z
+        assert_eq!(choose_variant("door", Facing::East, [0.5, 0.5, 0.9], None).as_deref(), Some("e_shut_high"));
+    }
+
+    #[test]
+    fn shape_choose_trapdoor_and_gate() {
+        assert_eq!(choose_variant("trapdoor", Facing::South, [0.5, 0.3, 0.5], None).as_deref(), Some("s_bottom_shut"));
+        assert_eq!(choose_variant("trapdoor", Facing::South, [0.5, 0.7, 0.5], None).as_deref(), Some("s_top_shut"));
+        assert_eq!(choose_variant("gate", Facing::West, [0.5, 0.5, 0.5], None).as_deref(), Some("w_shut"));
+    }
+
+    #[test]
+    fn shape_choose_one_variant_families_have_no_key() {
+        for f in ["fence", "wall", "pane", "carpet"] {
+            assert_eq!(choose_variant(f, Facing::North, [0.5, 0.5, 0.5], None).as_deref(), Some(""));
+        }
+        assert_eq!(choose_variant("ladder", Facing::North, [0.5, 0.5, 0.5], None), None);
+    }
+
+    #[test]
+    fn shape_choose_only_gives_keys_the_family_has() {
+        // every key choose_variant can give is one of the family's variant keys
+        for family in FAMILY_NAMES {
+            let keys = variant_keys(family).unwrap();
+            for facing in Facing::ALL {
+                for hit in [[0.1, 0.1, 0.1], [0.9, 0.9, 0.9]] {
+                    for side in [None, Some(Side::PosY), Some(Side::NegY), Some(Side::PosX)] {
+                        let key = choose_variant(family, facing, hit, side).unwrap();
+                        assert!(keys.contains(&key), "{family}: {key:?} is not one of its keys");
+                    }
+                }
+            }
+        }
     }
 }
