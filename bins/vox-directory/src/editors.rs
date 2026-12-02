@@ -7,7 +7,7 @@
 //!   that account may make advanced edits there: its owner, or one of its editors.
 //!
 //! Rights are kept under `rights_key`: a planet's tiles share its listed world's owner and
-//! editors (ADR 0007).
+//! editors (ADR 0008).
 
 use axum::{
     Json,

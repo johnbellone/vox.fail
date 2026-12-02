@@ -1,5 +1,5 @@
 //! The ground of one map column: its height, its water, its biome, and whether it is in a river or
-//! an ice cap (ADR 0007 decision 2, `docs/design/planet.md`, Layers 2 to 4).
+//! an ice cap (ADR 0008 decision 2, `docs/design/planet.md`, Layers 2 to 4).
 //!
 //! The layers, at block scale, in the order they are added:
 //!

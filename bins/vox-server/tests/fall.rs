@@ -1,4 +1,4 @@
-//! Falling off the bottom of a world (ADR 0004 decision 8, ADR 0007 decision 18): a world whose
+//! Falling off the bottom of a world (ADR 0004 decision 8, ADR 0008 decision 18): a world whose
 //! settings name a way down (`"down": {"url", "y"}`, as orbit does) sends a player who is near its
 //! bottom on to that world, still falling, at the height the settings give. Higher up, or in a
 //! world with no way down, nothing happens.
@@ -87,7 +87,7 @@ type Trip = (String, Option<String>, [f32; 3], Motion, Frame);
 
 fn travel(m: ToClient) -> Option<Trip> {
     match m {
-        ToClient::Travel { url, ticket, arrive, motion, frame } => Some((url, ticket, arrive, motion, frame)),
+        ToClient::Travel { url, ticket, arrive, motion, frame, .. } => Some((url, ticket, arrive, motion, frame)),
         _ => None,
     }
 }

@@ -47,8 +47,10 @@ use vox_core::planet::{PlaceShape, Planet};
 use vox_format::level::Level;
 use vox_server::{Config, Server};
 
+mod packs;
+
 /// A world's seed, read from disk: a world folder (`data/worlds/<id>/`) or a JSON level file
-/// (`data/levels/<id>.json`). Where both exist the folder is preferred (ADR 0007 decision 12).
+/// (`data/levels/<id>.json`). Where both exist the folder is preferred (ADR 0008 decision 12).
 #[derive(Clone)]
 pub enum Seed {
     Json(String),
@@ -302,6 +304,8 @@ impl World {
         let cfg = self.cfg.clone();
         self.state.store(STARTING, Ordering::Release);
         let mut starting = Starting(&self.state, false);
+        // its packs are in place before it opens; a failure returns here, and the guard puts it back to stopped
+        packs::ready(&cfg).await?;
         // opening its database and loading its chunks is blocking work
         let server = tokio::task::spawn_blocking(move || Server::start(cfg)).await.map_err(|e| e.to_string())??;
         self.state.store(RUNNING, Ordering::Release);
@@ -482,6 +486,11 @@ impl Host {
             host.world_or_tile(&id);
         }
         for w in host.all().into_iter().filter(|w| w.keep) {
+            // a world whose packs can't be had stays stopped, with its reason logged; the others start
+            if let Err(e) = packs::ready(&w.cfg).await {
+                eprintln!("vox-host: \"{}\" not started: {e}", w.id);
+                continue;
+            }
             if let Err(e) = w.ensure().await {
                 host.shutdown().await;
                 return Err(format!("world \"{}\": {e}", w.id));
@@ -704,7 +713,7 @@ async fn make_instance(State(host): State<Host>, h: HeaderMap, Json(m): Json<Mak
     if !m.make {
         return (StatusCode::GONE, "not here").into_response();
     }
-    // a world folder first (ADR 0007 decision 12), else the JSON level; the template is a valid
+    // a world folder first (ADR 0008 decision 12), else the JSON level; the template is a valid
     // id (checked above), so neither path leaves the templates folder
     let folder = inst.templates.join(&m.template);
     let path = if folder.is_dir() { folder } else { inst.templates.join(format!("{}.json", m.template)) };

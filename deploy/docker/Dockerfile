@@ -98,9 +98,9 @@ COPY deploy/docker/litestream.yml deploy/docker/directory.args deploy/docker/hos
 # matches these servers. Without a version, nothing is listed.
 ARG VOX_VERSION=""
 RUN if [ -n "$VOX_VERSION" ]; then \
-      echo "$VOX_VERSION" | grep -Eq '^v[A-Za-z0-9._-]+$' || { echo "odd VOX_VERSION: $VOX_VERSION"; exit 1; }; \
+      echo "$VOX_VERSION" | grep -Eq '^v[A-Za-z0-9._-]{1,63}$' || { echo "odd VOX_VERSION: $VOX_VERSION"; exit 1; }; \
       base="https://github.com/johnbellone/vox.fail/releases/download/$VOX_VERSION/vox-client-$VOX_VERSION"; \
-      printf -- '--download\nWindows=%s-windows-x64.zip\n--download\nLinux=%s-linux-x64.tar.gz\n' "$base" "$base" \
+      printf -- '--download\nWindows=%s-windows-x64.zip\n--download\nLinux=%s-linux-x64.tar.gz\n--release\n%s\n' "$base" "$base" "$VOX_VERSION" \
         >> /opt/vox/etc/directory.args; \
     fi
 COPY assets /opt/vox/assets

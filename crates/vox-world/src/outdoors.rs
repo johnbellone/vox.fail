@@ -38,7 +38,7 @@
 //!
 //! The time: `world:time:16.5` (hours), `world:time:auto` (a day every 24 minutes; in Limbo nothing
 //! visible changes). `world:clouds:0.6`. On a planet tile the planet's clock sets the time and the
-//! sun instead (wall time, the place's longitude and latitude, and the season, as ADR 0007 says):
+//! sun instead (wall time, the place's longitude and latitude, and the season, as ADR 0008 says):
 //! `world:time:<hours>` sets the hour by hand for testing, and `world:time:auto` gives it back to
 //! the clock.
 
@@ -1452,7 +1452,7 @@ pub fn update(
         _ => {}
     }
     // a planet's tile: its clock sets the hour and the sun, from wall time, the place's longitude
-    // and latitude and the season (ADR 0007; docs/design/planet.md "The clock"). It overwrites
+    // and latitude and the season (ADR 0008; docs/design/planet.md "The clock"). It overwrites
     // the settings' time above, so that is ignored there. `world:time` by hand overrides it.
     let clock = match &w.biomes.source {
         Some(Source::Planet { planet, origin, .. }) if !out.hand_time => {

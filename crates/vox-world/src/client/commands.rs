@@ -109,7 +109,7 @@ pub(super) fn run_command(w: &mut WorldClient, cmd: &str) {
             }
         }
         "jump" => w.auto_jump = true,
-        // ask to respawn (ADR 0007); the world says whether it may
+        // ask to respawn (ADR 0008); the world says whether it may
         "respawn" => w.respawn(),
         "slot" => {
             if let Some(n) = num(1) {

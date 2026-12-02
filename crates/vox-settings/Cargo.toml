@@ -1,0 +1,10 @@
+[package]
+name = "vox-settings"
+version.workspace = true
+edition.workspace = true
+description = "The player's settings files, shared by the desktop client and the launcher: settings.toml (graphics), controls.json and voice.json. No engine; builds for WebAssembly."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

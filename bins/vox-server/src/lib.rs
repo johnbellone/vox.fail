@@ -29,6 +29,8 @@ mod flora;
 mod far;
 mod interest;
 mod neighbours;
+mod packs;
+pub mod required;
 mod props;
 mod rescale;
 // the fire rules and the scheduler's core (docs/design/block-state.md §3 and §4), run by the world
@@ -154,7 +156,7 @@ pub struct Config {
     pub tile: Option<vox_core::terrain::Tile>,
     /// the folder holding this atlas's tile databases (`<dir>/<i>-<j>.db`). A neighbouring tile with
     /// no link up has its margin's edits read from there, so the ground past the edge shows them
-    /// (ADR 0007 decision 7). None: not read.
+    /// (ADR 0008 decision 7). None: not read.
     pub tile_dir: Option<PathBuf>,
     /// the directory to report to and take plots and portals from (`http://127.0.0.1:7700`),
     /// with the secret it shares with its worlds
@@ -201,12 +203,15 @@ pub struct Config {
     /// `data/blocks.json`'s text, for the burn rules (`sim::Rules`). None: the built-in defaults.
     pub blocks_json: Option<String>,
     /// Limbo's url (`:7780`), where a player goes to respawn from any other world and where a fall
-    /// out of the world sends them (ADR 0007). None: no Limbo; a fall puts you back where you last stood, a Respawn at the spawn.
+    /// out of the world sends them (ADR 0008). None: no Limbo; a fall puts you back where you last stood, a Respawn at the spawn.
     pub limbo: Option<String>,
-    /// a planet's hand-made places and their levels (ADR 0007 decision 5, `docs/design/planet.md`).
+    /// a planet's hand-made places and their levels (ADR 0008 decision 5, `docs/design/planet.md`).
     /// A planet's tile lays those whose tile is its own, over its generated ground (see `world`).
     /// Empty: none.
     pub places: Vec<(vox_core::planet::PlaceShape, std::sync::Arc<vox_format::level::Level>)>,
+    /// `--packs`: a folder of unpacked content packs, each in a folder named by the BLAKE3 of its
+    /// `pack.json` (see packs.rs). None: a world that requires packs does not start.
+    pub packs: Option<PathBuf>,
 }
 
 impl Config {
@@ -253,6 +258,7 @@ impl Config {
             blocks_json: None,
             limbo: None,
             places: Vec::new(),
+            packs: None,
         }
     }
 }
@@ -829,6 +835,10 @@ struct WorldState {
     /// name's block id, made once at open. None when the palette is not one vox-art takes, and
     /// then builds are refused.
     build_palette: Option<(vox_art::Palette, HashMap<String, u16>)>,
+    /// the merged palette and the ranges behind it (packs.rs), when the world holds or has held
+    /// packs. None: the base palette alone, and every edit is judged by `World::check` as before.
+    /// With packs, an edit may name only an id the base or a required pack defines.
+    packs: Option<packs::Active>,
     /// builds accepted and not finished, the first being applied
     builds: VecDeque<BuildJob>,
     /// when the last build was started (one per ten seconds per world; a build that is refused

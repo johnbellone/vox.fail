@@ -118,7 +118,7 @@ async fn drive(ws: &mut Ws, poses: &[[f32; 3]], every: Duration) -> Vec<(usize, 
         let until = tokio::time::Instant::now() + every;
         while let Ok(Some(Ok(m))) = tokio::time::timeout_at(until, ws.next()).await {
             if let Message::Binary(b) = m
-                && let ToClient::Prepare { url, ticket, frame } = wire::decode(&b).unwrap()
+                && let ToClient::Prepare { url, ticket, frame, .. } = wire::decode(&b).unwrap()
             {
                 got.push((i, (url, ticket, frame)));
             }

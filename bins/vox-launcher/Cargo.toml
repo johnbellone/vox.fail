@@ -1,0 +1,51 @@
+# The launcher is a Tauri app with its own workspace: its Tauri tree stays out of the
+# game's workspace (the root Cargo.toml excludes this folder).
+[package]
+name = "vox-launcher"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Vox Launcher: installs and starts the Vox desktop client, and updates itself. Tauri shell; the page is apps/launcher."
+
+[lib]
+name = "vox_launcher_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "vox-launcher"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+tauri = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-opener = "2"
+# The file dialog for adding a resource pack. Called from Rust only: the page has no permission for it.
+tauri-plugin-dialog = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+# The device credential lives in the OS keychain. The features choose each system's own store;
+# only the one for the target system is built.
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+getrandom = "0.3"
+sha2 = "0.10"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vox-dist = { path = "../../crates/vox-dist" }
+# Unpacks a resource pack's zip under the same checks the servers use.
+vox-format = { path = "../../crates/vox-format" }
+# The game's settings files: the launcher reads and writes the same ones the client does.
+vox-settings = { path = "../../crates/vox-settings" }
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+
+[dev-dependencies]
+# Signs the test index. Already in the tree through vox-dist.
+ed25519-dalek = "2"
+# Builds the test packs' zips.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+tauri-build = "2"

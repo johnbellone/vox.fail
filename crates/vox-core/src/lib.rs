@@ -15,6 +15,7 @@
 //! - [`tree64`]: the far field's 4 × 4 × 4 tree for the GPU, built from the octree near the camera.
 //! - [`entity`]: the things placed in a world beside its blocks (doorways, spawns, settings).
 //! - [`rescale`]: converting a world saved at half-metre blocks to quarter-metre ones.
+//! - [`pack`]: content packs: the blocks a world's required packs add, their names and ids.
 //! - [`state`]: per-block state (fire's burning and char, snow, a plant's char), cleared with its block.
 //! - [`predict`]: a player's view of the world: confirmed blocks plus their own edits that
 //!   the server hasn't answered yet.
@@ -35,6 +36,7 @@ pub mod moves;
 pub mod neighbour;
 pub mod octree;
 pub mod planet;
+pub mod pack;
 pub mod plants;
 pub mod portal;
 pub mod predict;

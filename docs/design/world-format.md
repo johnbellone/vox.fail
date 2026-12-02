@@ -340,7 +340,7 @@ having. What changed from the measurements:
 
 ## Levels as files
 
-Taken further by [planet.md](planet.md) (ADR 0007): world folders with `world.ron`, a
+Taken further by [planet.md](planet.md) (ADR 0008): world folders with `world.ron`, a
 generator's `planet.ron` and *places* (hand-made pieces set into generated ground).
 
 *As built (vox-pln.2):* `vox_format::level` (native only: it reads files and RON). A folder is

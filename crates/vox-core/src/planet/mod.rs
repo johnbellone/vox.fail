@@ -1,5 +1,5 @@
 //! The planet: a map of tiles that wraps east to west, with ice caps at its north and south ends
-//! (ADR 0007 decision 2, `docs/design/planet.md`). This is the start of its generator. Layers,
+//! (ADR 0008 decision 2, `docs/design/planet.md`). This is the start of its generator. Layers,
 //! in order:
 //!
 //! - [`Params`] and [`Planet::new`] (this file): the numbers, the map's size, and its coarse grid
@@ -173,7 +173,7 @@ pub struct Planet {
     place_biomes: Vec<crate::biome::BiomeId>,
 }
 
-/// A hand-made place set into the generated ground (ADR 0007 decision 5, `docs/design/planet.md`,
+/// A hand-made place set into the generated ground (ADR 0008 decision 5, `docs/design/planet.md`,
 /// "Places"). Its own origin `(0, 0, 0)` is at `at`, in its tile's blocks. Its footprint runs from
 /// `lo` up to `hi` (exclusive) in its own x and z. Inside it the ground is flat at `at[1] + floor`;
 /// round it the ground eases back to the generated ground over `blend` blocks.

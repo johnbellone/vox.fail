@@ -56,13 +56,13 @@ Your block-style characters as a live, mic-driven avatar for streams and videos,
 | Path | What |
 |---|---|
 | `bins/block-avatar/src/` | The avatar app (Bevy 0.20.1): lip sync, reactions, emotes, control page, webcam output |
-| `assets/models/` | The 38 playable characters (Blue, the lead, 25 cast, 4 animals, peanut, 6 roasted peanuts); the app loads these |
+| `assets/models/` | The 65 playable characters (Blue, the lead, 25 cast, 4 animals, 25 cats, peanut, 6 roasted peanuts, the Brain, Pub); the app loads these |
 | `assets/models/variants/` | Lead without props, and the stepped-timing twins |
 | `assets/models/early/` | The first three voxel versions of the lead, before the rig |
-| `assets/props/` | 124 props, set pieces and effects as `.glb` (lead 91, cast 13, roasted peanut 20) |
+| `assets/props/` | 128 props, set pieces and effects as `.glb` (lead 91, cast 13, roasted peanut 20, cats 4) |
 | `source/vox/` | MagicaVoxel sources for every character, prop and early version |
 | `data/` | Clip manifests: timing, props used, dialogue lines for the speech bubbles |
-| `tools/assets/` | `build_animals.py`, `build_roasted.py` (rebuild the new characters), `make_stepped.py`, `repack.py` and the other asset builders |
+| `tools/assets/` | `build_animals.py`, `build_roasted.py`, `build_cats.py` (rebuild the new characters), `make_stepped.py`, `repack.py` and the other asset builders |
 | `docs/avatar/` | This manual, line-ups, turnarounds and the props catalogue (images) |
 | `assets/props/wardrobe/`, `assets/sets/` | Dress-up hats and face pieces, and the six stage sets (built by `tools/assets/build_wardrobe.py`, `tools/assets/build_sets.py`) |
 | `assets/sounds/`, `assets/portraits/` | Sound effects (real CC0 recordings, credits inside) and a head-and-shoulders picture of every character (`tools/assets/make_portraits.py`), used on the viewer question page and the shorts' title cards |
@@ -114,7 +114,7 @@ cargo run --release
 The first build takes a while (it compiles Bevy); after that it starts in seconds. On Linux,
 install the audio and input headers first: `sudo apt install libasound2-dev libudev-dev`.
 
-All 41 characters are in `assets/models/`. Press **Tab** to cycle them, or start with one:
+All 65 characters are in `assets/models/`. Press **Tab** to cycle them, or start with one:
 `cargo run --release -- --model president.glb`.
 
 ## Controls
@@ -424,7 +424,7 @@ Deck, a chat bot or OBS's Advanced Scene Switcher can call.
 |---|---|
 | `!hat cowboy` | cowboy, crown, party, tophat, propeller, chef, viking, pirate, halo, cone, wizard, hardhat, santa, grad, beanie, yuzu |
 | `!glasses shades` | shades, nerd, moustache, clown (nose) |
-| `!hold coffee` | coffee, burger, soda, donut, phone, mic, book, sign, bell, broom, watermelon, gavel, flashlight |
+| `!hold coffee` | coffee, burger, soda, donut, phone, mic, book, sign, bell, broom, watermelon, gavel, tuna, fish, yarn, catnip, flashlight |
 | `!wear crown` | any of the above, whatever slot it goes in |
 | `!hat off` | takes it off (`!glasses off`, `!hold off`) |
 
@@ -902,13 +902,63 @@ in `docs/avatar/capybara-ingame.png`: `block_avatar --snapshot out.png --model m
 | File | Character | Own clips |
 |---|---|---|
 | `dog.glb` | Golden-furred dog: cream muzzle and paws, floppy ears, red bandana with a gold tag | Tail wag, Bark, Beg, Scratch |
-| `cat.glb` | Grey tabby: striped back and crown, white chest and socks, pink nose, whiskers | Stretch, Hiss, Knock it over, Groom |
+| `cat.glb` | Grey tabby: striped back and crown, white chest and socks, pink nose, whiskers; one of the cat family (below) | Tuna snack, Knock it over, Hiss, Catch a fish, Yarn ball, If I fits, Laser chase, Catnip |
 | `rhino.glb` | Rhino in a navy suit, white shirt, red tie and flag pin; horn on the snout tip | Charge, Horn toss, Stomp, Snort |
 | `donkey.glb` | Donkey in a blue blazer, open-collar shirt and jeans; tall ears, dark mane | Hee-haw, Back kick, Stubborn, Munch |
 | `peanut.glb` | Original peanut character: raw two-lobed shell, stick limbs, orange ball cap | Tip cap, Backflip, Wobble, Startled |
 | `capybara.glb` | Yuzu, an original capybara: warm brown barrel body, big blunt muzzle with a dark nose pad, small round ears, no tail; its own props are a yuzu, a towel and a slice of watermelon, shown only in the clips that use them | Chill, Hot spring (towel), Yuzu balance (yuzu), Melon snack (watermelon), Nod off (control page) |
 | `brain.glb` | The Brain, from the comic *From the Brain of Michael Collins*: Michael's pink brain (folds, fissure and cerebellum in 1.25 cm voxels) with round glasses in a jar (glass walls, a bolted lid with electrodes, and fluid that sloshes: `shaders/fluid.wesl` keeps its surface level and rocks it when the head moves) on a professor in a red plaid flannel shirt (1.25 cm voxels: collar, buttons, chest pockets, belt); its props are a lecture pointer, a d20 and a painted miniature, shown only in the clips that use them | Well, actually (pointer), Roll for initiative (d20), Lore dump (miniature), Big think, Fact check (control page) |
 | `pub.glb` | Pub, from the comic *From the Brain of Michael Collins* (a real friend, drawn with his agreement): bald, a full dark beard (1.25 cm voxels) and one gold hoop earring, in a navy jacket over an open white shirt, khaki shorts and sandals. Runs a beach B&B in Sayulita on his bitcoin winnings; his props are a joint with a glowing ember, its smoke, a bitcoin, a golden key, a straw Panama hat and spinning dizzy stars, shown only in the clips that use them | Slow drag (joint, smoke, dizzy stars: his eyes widen on the inhale, then he reels), Elliptic curves (joint), To the moon (bitcoin), Welcome to the B&B, Toasty!, Hat tip (Panama hat), Not your keys (key), Puff puff pass (joint, smoke) (the last four on the control page) |
+
+### Cat family (`assets/models/cat.glb`, `assets/models/cat_*.glb`)
+
+The classic grey tabby and twenty-four more cats, each with its own coat and outfit, built by
+`tools/assets/build_cats.py`. Every cat has eight clips of its own: **Tuna snack** first, then its
+outfit's two, then the five more cat emotes every cat shares (F9-F12 play the first four; the rest
+are on the control page and the emote wheel). The shared cat props are in every cat and appear only
+in the clip that uses them:
+
+| Shared clip | Prop | What happens |
+|---|---|---|
+| Tuna snack | a can of tuna | the can up to the mouth, chomping, then licking its lips |
+| Catch a fish | a fish | crouch, swipe, the fish held up proudly, then a bite |
+| Yarn ball | a ball of yarn | batted from paw to paw |
+| If I fits | a cardboard box (stays on the floor) | a look, a hop in, settles into a loaf |
+| Laser chase | a red laser dot (three spots on the floor) | eyes follow the dot, a wiggle, a pounce, and it's gone |
+| Catnip | a catnip mouse | a sniff, two spins, then dizzy |
+
+Pictures: the family in `docs/avatar/cat-family.png`, the shared emotes in
+`docs/avatar/cat-emotes.png`, every outfit's own two in `docs/avatar/cat-outfit-poses.png`. The
+tuna, fish, yarn and catnip mouse are also props on their own (`assets/props/cats/`) that anyone
+can hold from the wardrobe (`!hold tuna`).
+
+| File | Coat and outfit | Outfit clips | Outfit props |
+|---|---|---|---|
+| `cat.glb` (Cat) | Grey tabby: striped back and crown, white chest and socks, pink nose, whiskers | Knock it over, Hiss | — |
+| `cat_chef.glb` (Chef cat) | An orange tabby cat in chef's whites: double-breasted jacket, red neckerchief, houndstooth trousers and a tall toque | Whisk it, Chef's kiss | bowl, whisk |
+| `cat_wizard.glb` (Wizard cat) | A black cat in a starry purple wizard's robe and a tall pointed hat | Cast a spell, Spellbook | wand, spellbook, sparkles |
+| `cat_astronaut.glb` (Astronaut cat) | A white cat in a white spacesuit with a glass bubble helmet, orange armbands and a backpack | Low gravity, Plant the flag | flag, rock |
+| `cat_pirate.glb` (Pirate cat) | A calico cat dressed as a pirate: striped shirt, black waistcoat, gold sash, red bandana, an eyepatch and a gold earring | Spyglass, Arr! | spyglass, cutlass |
+| `cat_knight.glb` (Knight cat) | A blue-grey shorthair cat in a knight's armour: steel plate, a blue tabard with a gold cross, an open helm with a red plume | Knight's oath, Shield wall | sword, shield |
+| `cat_detective.glb` (Detective cat) | A tortoiseshell cat as a detective: a belted tan trench coat and a checked deerstalker cap | Investigate, Aha! | magnifier, notebook |
+| `cat_ninja.glb` (Ninja cat) | A smoke-grey cat in a dark ninja suit with wrapped wrists and shins, a face mask and a red headband | Sneak, Vanish | star, puff |
+| `cat_royal.glb` (Royal cat) | A fluffy cream longhair with a ruff cat as royalty: a gold crown with jewels, a red velvet cape with an ermine collar, gold slippers | Royal wave, Royal decree | sceptre, scroll |
+| `cat_sailor.glb` (Sailor cat) | A black-and-white tuxedo cat in a sailor suit: white top with a big navy collar, red neckerchief, navy trousers and a sailor's cap | Ahoy!, Sea legs | lifering |
+| `cat_firefighter.glb` (Firefighter cat) | A white with a ginger crown and tail cat in a firefighter's tan turnout coat with reflective bands, a red helmet with a gold shield, black boots and gloves | Hose down, Kitten rescue | nozzle, spray, kitten |
+| `cat_barista.glb` (Barista cat) | A chocolate-brown cat as a barista: a black tee under a brown apron with a name tag, and a knit beanie | Latte art, Coffee sip | latte, pitcher |
+| `cat_rockstar.glb` (Rock star cat) | A spotted gold cat as a rock star: a studded black leather jacket over a red tee, jeans, boots and dark shades | Shred, Power slide | guitar |
+| `cat_dj.glb` (DJ cat) | A lilac cat as a DJ: a teal hoodie, white trainers and big pink-cushioned headphones | Drop the beat, Scratch | record |
+| `cat_gardener.glb` (Gardener cat) | A soft blue-and-cream calico cat as a gardener: denim overalls over a green tee, green boots and a straw sun hat with a flower | Water the plants, Harvest | can, drops, carrot |
+| `cat_painter.glb` (Painter cat) | A seal-point (cream with dark points) cat as a painter: a white smock spattered with paint, a black floppy bow and a red beret worn at an angle | Paint, Masterpiece | brush, palette |
+| `cat_scientist.glb` (Scientist cat) | A grey-and-white cat as a scientist: an open white lab coat over a blue shirt, a pen in the pocket and goggles pushed up on the head | Mix it, Eureka! | flask, bubbles |
+| `cat_cowboy.glb` (Cowhand cat) | A cinnamon tabby cat as a cowhand: a brown cowboy hat, a leather waistcoat over a cream shirt, a red bandana, jeans and boots | Lasso, Yeehaw! | lasso |
+| `cat_ballerina.glb` (Ballerina cat) | A flame-point (cream with ginger points) cat as a ballerina: a pink leotard and tutu, pink ballet slippers and a silver tiara | Pirouette, Ribbon dance | ribbon |
+| `cat_hero.glb` (Super cat) | A silver tabby cat as a superhero of its own: a blue suit with a gold paw-print badge, a red cape, red boots and gloves, and a black domino mask | Fly, Hero landing | — |
+| `cat_lucky.glb` (Lucky cat) | A white with ginger and black spots cat as a lucky beckoning cat: a red collar and bib with a big gold bell, red-lined ears, a gold coin in its paw | Beckon, Good fortune | koban, shower |
+| `cat_explorer.glb` (Explorer cat) | A ticked ruddy cat as an explorer: a pith helmet, a khaki shirt with pockets, shorts, long socks, boots and a satchel | Read the map, Onward! | map |
+| `cat_sweater.glb` (Sweater cat) | A hairless pink sphynx with big ears cat in a cosy red cable-knit roll-neck jumper and cream socks (a hairless cat feels the cold) | Shiver, Hot cocoa | cocoa |
+| `cat_office.glb` (Office cat) | A big brown tabby with lynx ear tufts, a ruff and a bushy tail cat dressed for the office: a white shirt, a blue tie, grey trousers, a lanyard badge and black-rimmed glasses | Typing, Meeting nap | laptop, mug |
+| `cat_pajamas.glb` (Sleepy cat) | A brown tabby-and-white cat in striped blue pyjamas, purple slippers and a floppy nightcap with a pompom | Big yawn, Pillow fight | pillow |
 
 ### Roasted Peanut series (`assets/models/roasted_*.glb`)
 
@@ -927,9 +977,9 @@ Each has five poses with hand props that appear only in the poses that use them.
 
 The medic uses a green cross on purpose: the red cross on white is a protected emblem.
 
-Rebuild any of these with `python3 tools/assets/build_animals.py` or `python3 tools/assets/build_roasted.py`
-(add names, e.g. `roasted_cook`, to rebuild just those). Outfits, colours, props and poses are all
-plain Python in those two files.
+Rebuild any of these with `python3 tools/assets/build_animals.py`, `python3 tools/assets/build_roasted.py`
+or `python3 tools/assets/build_cats.py` (add names, e.g. `roasted_cook` or `cat_chef`, to rebuild just
+those). Outfits, colours, props and poses are all plain Python in those three files.
 
 ### Variants (`assets/models/variants/`)
 
@@ -974,6 +1024,7 @@ Origin is the grip point for hand-held items and the base centre for set pieces.
 - **Roasted peanut props (`roasted/`, origin at the grip):** badge, bandage, basket, baton, bell,
   binoculars, broom, can, clipboard, donut, flag, handset, medkit, patty, radio, salt, shield,
   spatula, trashbag, walkie
+- **Cat props (`cats/`, origin at the grip):** fish, mouse (catnip), tuna, yarn
 - **Wardrobe (`wardrobe/`, hats: origin at the bottom centre; face pieces: on the face; things to
   hold: origin at the grip):** beanie, chef, clown_nose, cone, cowboy, crown, grad_cap, halo,
   hard_hat, moustache, nerd_glasses, party, pirate, propeller, santa, shades, top_hat, viking,

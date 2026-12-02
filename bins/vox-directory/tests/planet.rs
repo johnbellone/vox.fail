@@ -1,5 +1,5 @@
 //! A planet is an atlas with a listed tile (`atlas-home-1-1=Home=...`): every other tile of it
-//! shares that listed world's owner, editors and currency (ADR 0007). A plain atlas with no
+//! shares that listed world's owner, editors and currency (ADR 0008). A plain atlas with no
 //! listed tile keeps each tile's own rights.
 
 use std::path::PathBuf;
@@ -35,6 +35,7 @@ async fn serve() -> (Directory, String) {
         instance_host: None,
         atlases: vec![("home".into(), [4, 3]), ("earth".into(), [2, 2])],
         reports: None,
+        release: None,
     };
     let d = Directory::open(cfg).unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

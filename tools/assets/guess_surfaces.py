@@ -10,7 +10,7 @@ The rules, all on the model's rest pose:
 - hair: colours on the back of the head, in its upper half, that aren't skin
 - beard: colours on the lower front of the face, darker than the skin and not skin
 - cloth: the biggest colour on the torso and on the upper legs, when it isn't skin
-- animals (cat, dog, donkey, rhino, capybara): the back of the head is fur ("hair"), the torso cloth
+- animals (the cats, dog, donkey, rhino, capybara): the back of the head is fur ("hair"), the torso cloth
 - helmeted and peanut characters are skipped
 """
 import io
@@ -26,9 +26,10 @@ import build_animals as B  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 OUT = ROOT / "data" / "surfaces.json"
-ANIMALS = {"blue", "cat", "dog", "donkey", "rhino", "capybara"}
-# helmets and visors would read as hair; the peanuts' shells aren't hair or cloth; the Brain's jar lid isn't hair; Pub is bald, so his skin would read as hair
-SKIP = {"brain", "pub", "peanut", "rally_sign", "officer", "riot_a", "riot_b", "roasted_army", "roasted_cook", "roasted_garbage", "roasted_medic", "roasted_miami", "roasted_riot"}
+# the cat family (tools/assets/build_cats.py) is cat.glb and cat_*.glb
+ANIMALS = {"blue", "cat", "dog", "donkey", "rhino", "capybara"} | {p.stem for p in (ROOT / "assets" / "models").glob("cat_*.glb")}
+# helmets and visors would read as hair (the knight cat's helm, the astronaut cat's glass bubble); the peanuts' shells aren't hair or cloth; the Brain's jar lid isn't hair; Pub is bald, so his skin would read as hair
+SKIP = {"cat_astronaut", "cat_knight", "brain", "pub", "peanut", "rally_sign", "officer", "riot_a", "riot_b", "roasted_army", "roasted_cook", "roasted_garbage", "roasted_medic", "roasted_miami", "roasted_riot"}
 
 
 def faces(path):

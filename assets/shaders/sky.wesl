@@ -6,7 +6,7 @@
 // - fog (the islands, the sea): fog going on for ever, drifting in slow banks, with three
 //   moons (each a lit sphere with craters, a terminator and a halo) veiled behind it.
 // - limbo (luminous): one even white in every direction, no horizon, no moons, nothing moving:
-//   the place before you spawn (ADR 0007).
+//   the place before you spawn (ADR 0008).
 // - orbit: 250 km up (or `sky.orbit.x` km: the sky changes with the altitude of a fall). Black
 //   space, stars and the Milky Way, a hard white sun; below, the planet itself (a sphere, so its
 //   rim is 15.8° under eye level at 250 km, and curved), turning slowly underneath: oceans with

@@ -1,5 +1,5 @@
 //! Lists candidate tiles for a planet's landing place, the yard in `data/worlds/home`
-//! (ADR 0007 decision 5, `docs/design/planet.md`, "Places"). It prints and writes nothing: a
+//! (ADR 0008 decision 5, `docs/design/planet.md`, "Places"). It prints and writes nothing: a
 //! person reads the list and picks the tile for the place's `tile` in `world.ron`.
 //!
 //! Run it with `cargo run --release -p vox-core --example planet_landing -- --seed 7 --size 200x200`.

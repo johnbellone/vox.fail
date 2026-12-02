@@ -38,6 +38,7 @@ pub mod icicles;
 pub mod input;
 pub mod menu;
 pub mod outdoors;
+pub mod packs;
 pub mod plants;
 pub mod portals;
 pub mod pose;

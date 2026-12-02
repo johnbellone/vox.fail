@@ -106,7 +106,7 @@ struct Capture {
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub enum Choice {
     Resume,
-    /// ask to respawn (in Limbo, once the wait has passed; see ADR 0007), then close the menu
+    /// ask to respawn (in Limbo, once the wait has passed; see ADR 0008), then close the menu
     Respawn,
     Open(Screen),
     Leave,
@@ -481,7 +481,8 @@ fn build(
                 }
                 Screen::Inventory => {
                     panel.spawn(text("Choose a block to put in your hand. Every block is yours to build with.", &style, 9.0, QUIET));
-                    let ids: Vec<u16> = w.block_ids().filter(|id| !w.is_liquid(*id)).collect();
+                    // the same blocks as the All blocks wheel: not water, and no hole of a pack's range
+                    let ids: Vec<u16> = crate::wheel::all_blocks(&w);
                     let per_row = 9;
                     panel
                         .spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(4.0), ..default() })

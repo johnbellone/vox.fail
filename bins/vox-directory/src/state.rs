@@ -84,6 +84,15 @@ impl Directory {
                  structure INTEGER NOT NULL, account INTEGER NOT NULL, right TEXT NOT NULL,
                  PRIMARY KEY (structure, account));
              CREATE INDEX IF NOT EXISTS structure_grants_account ON structure_grants (account);
+             CREATE TABLE IF NOT EXISTS packs (
+                 blake3 TEXT PRIMARY KEY, id TEXT NOT NULL, version TEXT NOT NULL, owner INTEGER NOT NULL,
+                 state TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL, reviewer INTEGER, reviewed INTEGER);
+             CREATE INDEX IF NOT EXISTS packs_owner ON packs (owner);
+             CREATE INDEX IF NOT EXISTS packs_id ON packs (id, version);
+             CREATE TABLE IF NOT EXISTS pack_blobs (blake3 TEXT PRIMARY KEY, zip BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS pack_moderators (account INTEGER PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS world_packs (
+                 world TEXT NOT NULL, blake3 TEXT NOT NULL, PRIMARY KEY (world, blake3));
              CREATE TABLE IF NOT EXISTS friends (
                  a INTEGER NOT NULL, b INTEGER NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (a, b));
              CREATE TABLE IF NOT EXISTS friend_requests (
@@ -110,7 +119,13 @@ impl Directory {
              CREATE TABLE IF NOT EXISTS held_names (
                  name TEXT PRIMARY KEY COLLATE NOCASE, account INTEGER NOT NULL, until INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS steam_tickets (hash TEXT PRIMARY KEY, at INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS steam_tickets_at ON steam_tickets (at);",
+             CREATE INDEX IF NOT EXISTS steam_tickets_at ON steam_tickets (at);
+             CREATE TABLE IF NOT EXISTS launcher_codes (
+                 hash TEXT PRIMARY KEY, account INTEGER NOT NULL, challenge TEXT NOT NULL, device TEXT NOT NULL,
+                 expires INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS launcher_devices (
+                 id INTEGER PRIMARY KEY, hash TEXT NOT NULL UNIQUE, account INTEGER NOT NULL, name TEXT NOT NULL,
+                 created INTEGER NOT NULL, used INTEGER NOT NULL);",
         )
         .map_err(|e| e.to_string())?;
         // databases made before pairing lack `dest_key`: add it once
@@ -141,7 +156,7 @@ impl Directory {
         if crate::rescale::migrate(&db)? {
             eprintln!("vox-directory: places converted to {} m blocks", vox_core::BLOCK_M);
         }
-        // the Void became Limbo (ADR 0007, decision 13): its stored world ids follow it once
+        // the Void became Limbo (ADR 0008, decision 13): its stored world ids follow it once
         if crate::rename::void_to_limbo(&db)? {
             eprintln!("vox-directory: world ids renamed from void to limbo");
         }
@@ -165,6 +180,9 @@ impl Directory {
                 instance_host: cfg.instance_host.map(|h| h.trim_end_matches('/').to_string()),
                 atlases: cfg.atlases,
                 reports: cfg.reports.filter(|r| !r.token.trim().is_empty()),
+                release: cfg.release,
+                packs_dir: std::sync::OnceLock::new(),
+                packs_busy: tokio::sync::Mutex::new(()),
                 sent: Mutex::new(reports::Limiter::default()),
                 tries: Mutex::new(HashMap::new()),
                 hashing: tokio::sync::Semaphore::new(HASHING_AT_ONCE),
@@ -177,7 +195,10 @@ impl Directory {
         ))
     }
 
-    /// Make `name` the owner of world `world` (they can then issue its currency).
+    /// Make `name` the owner of world `world` (they can then issue its currency). Only listed
+    /// worlds, so a world that is unlisted and owned (where the pack gate lets its owner require
+    /// their own pending pack, `packs::gate`) can't be made here yet: that waits for unlisted
+    /// owned worlds to exist.
     pub fn own_world(&self, world: &str, name: &str) -> Result<String, String> {
         let w = self.0.worlds.iter().find(|w| w.id == world).ok_or_else(|| format!("there's no world {world} (worlds: {})", self.world_ids()))?;
         let db = self.0.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -246,8 +267,15 @@ impl Directory {
             .route("/api/catalogue", get(catalogue))
             .route("/api/character", put(set_character))
             .route("/api/token", post(token))
+            .route("/api/launcher/code", post(launcher::issue_code))
+            .route("/api/launcher/session", post(launcher::exchange))
+            .route("/api/launcher/token", post(launcher::credential_token))
+            .route("/api/launcher/devices", get(launcher::devices))
+            .route("/api/launcher/revoke", post(launcher::revoke))
+            .route("/api/launcher/signout", post(launcher::sign_out))
             .route("/api/steam/ticket", post(tickets::steam_ticket))
             .route("/api/worlds", get(worlds))
+            .route("/api/version", get(version))
             .route("/api/key", get(key))
             .route("/api/report", post(reports::report))
             .route("/api/wallet", get(game::wallet))
@@ -268,6 +296,13 @@ impl Directory {
             .route("/api/structures/copy", post(structures::copy))
             .route("/api/structures/delete", post(structures::delete))
             .route("/api/world/structures/{id}", get(structures::check))
+            // a pack is a zip of up to the pack rules' limit: the body limit is that, not the default
+            .route("/api/packs", post(packs::upload).get(packs::mine).layer(DefaultBodyLimit::max(vox_format::pack::ZIP_MAX)))
+            .route("/api/packs/review", post(packs::review))
+            .route("/api/packs/{blake3}", get(packs::show))
+            .route("/api/packs/{blake3}/files/{*path}", get(packs::public_file))
+            .route("/api/world/pack/{blake3}", get(packs::world_zip))
+            .route("/api/world/pack/{blake3}/{*path}", get(packs::world_file))
             .route("/api/people", get(people::people))
             .route("/api/friends", post(people::befriend))
             .route("/api/friends/answer", post(people::answer_friend))
@@ -298,6 +333,7 @@ impl Directory {
             .route_service("/inventory", ServeFile::new(web.join("inventory.html")))
             .route_service("/friends", ServeFile::new(web.join("friends.html")))
             .route_service("/help", ServeFile::new(web.join("help.html")))
+            .route_service("/launcher", ServeFile::new(web.join("launcher.html")))
             .nest_service("/assets", ServeDir::new(assets))
             .nest_service("/data", ServeDir::new(data))
             // the browser client is big: served pre-compressed when tools/dev/build_web.sh made the

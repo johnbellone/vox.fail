@@ -69,8 +69,16 @@ async function send(body: unknown): Promise<Sent> {
   return data;
 }
 
-export function ReportDialog({ opened, onClose }: { opened: boolean; onClose: () => void }) {
-  const [kind, setKind] = useState<ReportKind>("bug");
+export function ReportDialog({
+  opened,
+  onClose,
+  initialKind = "bug",
+}: {
+  opened: boolean;
+  onClose: () => void;
+  initialKind?: ReportKind;
+}) {
+  const [kind, setKind] = useState<ReportKind>(initialKind);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [fields, setFields] = useState<Record<string, string>>({});

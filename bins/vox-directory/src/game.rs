@@ -167,7 +167,7 @@ impl Directory {
     }
 
     /// The id whose owner and editors a world's rights are kept under. One owner and one set of
-    /// editors serve a whole planet (ADR 0007): every tile of an atlas that has a listed tile
+    /// editors serve a whole planet (ADR 0008): every tile of an atlas that has a listed tile
     /// shares that listed world's rights. A listed world keeps its own, as before. An atlas is
     /// meant to list one tile (its landing): with two, the unlisted tiles follow the first.
     pub(crate) fn rights_key(&self, id: &str) -> String {
@@ -1142,6 +1142,11 @@ pub struct Report {
     pub level: String,
     pub spawn: [f64; 3],
     pub players: Vec<Presence>,
+    /// the packs the world requires (docs/design/content-packs.md section h), checked by
+    /// `packs::gate`. Missing from older world servers: the list the directory has stays. One the
+    /// gate refuses leaves the stored list as it was; the answer says `packs_refused`.
+    #[serde(default)]
+    pub packs: Option<Vec<crate::packs::PackReq>>,
 }
 
 #[derive(Deserialize)]
@@ -1171,6 +1176,20 @@ pub(crate) async fn report(State(d): State<Directory>, h: HeaderMap, Json(r): Js
     if last.is_some_and(|l| t - l < d.0.report_every as i64) {
         return Err(no(StatusCode::TOO_MANY_REQUESTS, "one report a minute"));
     }
+    // a list the gate refuses is not kept, and the report goes on without it: a world's presence
+    // and earnings must not stop over its pack list. The answer says why, and so does the log.
+    let mut packs_refused = None;
+    if let Some(reqs) = &r.packs {
+        match crate::packs::set_required(&d, &tx, &r.world, reqs) {
+            Ok(()) => {}
+            // the gate's own answers (malformed, not allowed); a database fault still fails the report
+            Err(ApiError(code, why)) if code == StatusCode::BAD_REQUEST || code == StatusCode::FORBIDDEN => {
+                eprintln!("vox-directory: {}'s pack list is refused: {why}", r.world);
+                packs_refused = Some(why);
+            }
+            Err(e) => return Err(e),
+        }
+    }
     tx.execute(
         "INSERT INTO world_state (world, spawn, level, reported) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(world) DO UPDATE SET spawn = ?2, level = ?3, reported = ?4",
@@ -1198,7 +1217,11 @@ pub(crate) async fn report(State(d): State<Directory>, h: HeaderMap, Json(r): Js
     }
     let finished = raids(&tx, &r.world, &wname, &here)?;
     tx.commit().map_err(oops)?;
-    Ok(Json(json!({ "players": here.len(), "earned": earned_total, "raids_finished": finished })))
+    let mut out = json!({ "players": here.len(), "earned": earned_total, "raids_finished": finished });
+    if let Some(why) = packs_refused {
+        out["packs_refused"] = json!(why);
+    }
+    Ok(Json(out))
 }
 
 /// A report from a world: `edits` blocks added net, and a minute if the player was `active` (moved
@@ -1573,6 +1596,11 @@ pub(crate) async fn travel(State(d): State<Directory>, h: HeaderMap, Json(t): Js
             .map_err(oops)?
             .ok_or_else(|| bad("there's no such account"))?
     };
+    // the destination's packs go with the ticket, so a client can fetch what it lacks before the hop
+    let packs = {
+        let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::packs::required_of(&db, &to_id)?.0
+    };
     let character = d.character(t.account).unwrap_or_default();
     let now = now();
     let mut nonce = [0u8; 8];
@@ -1585,7 +1613,7 @@ pub(crate) async fn travel(State(d): State<Directory>, h: HeaderMap, Json(t): Js
         // held to what a player can do, whatever the world asking says
         motion: t.motion.sane(vox_core::BLOCK_M),
     };
-    Ok(Json(json!({ "world": to_id, "url": to_url, "ticket": vox_core::auth::sign_ticket(&ticket, &d.0.key) })))
+    Ok(Json(json!({ "world": to_id, "url": to_url, "ticket": vox_core::auth::sign_ticket(&ticket, &d.0.key), "packs": packs })))
 }
 
 // ---- instances

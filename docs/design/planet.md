@@ -1,7 +1,7 @@
 # Design: the planet, Limbo, and worlds as files (built)
 
 Status: **built**, 2026-12-02 (proposed and built the same day; the *As built* notes in each
-section say what settled). Decision: [ADR 0007](../decisions/0007-the-planet-and-limbo.md).
+section say what settled). Decision: [ADR 0008](../decisions/0008-the-planet-and-limbo.md).
 Epic: `vox-pln` (see *Beads*).
 
 Related: [world-network.md](world-network.md) (the atlas), [world-scaling.md](world-scaling.md)
@@ -342,7 +342,7 @@ A coarse simulation (2D, cells of the planet map) owned by `vox-host`, stepped c
 saved, sent to its worlds, implementing `PlanetWeather`; chosen with `weather: Simulation` in
 `world.ron`. Not in this build.
 
-Where it plugs in (ADR 0007 decision 11, built on the client): `biome::Source::Planet` carries
+Where it plugs in (ADR 0008 decision 11, built on the client): `biome::Source::Planet` carries
 `sky: Arc<dyn PlanetWeather>`, made once with the planet in `planet_for`'s cache (a `Formula`).
 The client's forcing and its sample of the player's sky read that field. A global simulation
 replaces it in that one place.

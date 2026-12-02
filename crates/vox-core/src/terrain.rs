@@ -30,7 +30,7 @@ pub struct Tile {
     /// this tile, 0-based: `[0, 0]` is the north-west corner
     pub at: [i32; 2],
     /// the planet whose tile this is: its ground, its east-west wrap and its settings come from
-    /// the planet (ADR 0007). None for a plain atlas, which is unchanged.
+    /// the planet (ADR 0008). None for a plain atlas, which is unchanged.
     pub planet: Option<Arc<Planet>>,
 }
 
@@ -207,7 +207,8 @@ pub fn fill(world: &mut World, t: &Tile, palette: &[String]) {
         planet.fill(world, t.at, palette);
         return;
     }
-    let id = |name: &str| palette.iter().position(|n| n == name).map(|i| i as u16 + 1);
+    // "" is a hole in a palette merged with content packs, never a block
+    let id = |name: &str| (!name.is_empty()).then(|| palette.iter().position(|n| n == name)).flatten().map(|i| i as u16 + 1);
     let water = id("water");
     let table = crate::biome::table();
     // each biome's blocks, looked up once

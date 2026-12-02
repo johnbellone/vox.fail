@@ -28,3 +28,5 @@ orbit=Orbit=/w/7784/ws
 home=200x200
 --instances-at
 http://127.0.0.1:7790
+--packs-dir
+/var/lib/vox/packs

@@ -13,7 +13,7 @@
 //! `palette` list (id = index + 1, 0 is air), so a folder can be read by a build whose block
 //! list is in another order: [`Level::fill`] maps each name to that build's id.
 //!
-//! This is the level-as-files step of ADR 0007 decision 12 (`docs/design/world-format.md`,
+//! This is the level-as-files step of ADR 0008 decision 12 (`docs/design/world-format.md`,
 //! "Levels as files"). A JSON level ([`vox_core::level`]) converts to a folder with
 //! [`Level::from_json`] and [`Level::write_dir`], and back with [`Level::read_dir`]; both
 //! give the same blocks and entities. The folder functions use the file system, so they are
@@ -100,7 +100,7 @@ pub struct WorldFile {
 /// What makes a world's ground, from `world.ron`'s `generator`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Generator {
-    /// A planet (`vox_core::planet`, ADR 0007): its seed, its size in tiles (east to west, then
+    /// A planet (`vox_core::planet`, ADR 0008): its seed, its size in tiles (east to west, then
     /// north to south), and the version of the code it was made for. Its numbers are in
     /// `planet.ron` beside `world.ron`.
     Planet { seed: u64, size: [i32; 2], version: u32 },

@@ -1,4 +1,4 @@
-//! One chunk of a planet tile's ground, made from the map's columns when it is needed (ADR 0007
+//! One chunk of a planet tile's ground, made from the map's columns when it is needed (ADR 0008
 //! decisions 2 and 4; `docs/design/planet.md`, "Blocks"). A tile's ground is not stored: the map
 //! gives each column's height, water and biome, and the blocks of a chunk follow from those by the
 //! rules `terrain::fill` uses for a flat tile. Only edits are kept ("Storage: edits only"), so the

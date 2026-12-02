@@ -1,6 +1,6 @@
 # Playtest: Limbo, the station and the fall onto home (2026-12-02)
 
-A local run of the whole way in (ADR 0004 as amended by ADR 0007; bead vox-81l.6), with the
+A local run of the whole way in (ADR 0004 as amended by ADR 0008; bead vox-81l.6), with the
 real client drawing each moment (the client's screenshot mode, `bins/vox-client/src/lib.rs`).
 Native desktop client, release build, one `vox-host` on `127.0.0.1:7890` with `limbo@7780`,
 `home@7781` and `orbit@7784`, `--limbo :7780 --trust-moves --no-snapshots`. `VOX_TIME=11`

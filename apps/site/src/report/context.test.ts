@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 import { contextLines } from "../components/ReportDialog";
-import { KINDS, clearErrors, scrubText, setPositionSource, collectContext, kindInfo, noteError, recentErrors, safePage, setPageContext } from "./context";
+import { KINDS, clearErrors, reportFromSearch, scrubText, setPositionSource, collectContext, kindInfo, noteError, recentErrors, safePage, setPageContext } from "./context";
 
 test("the address loses its host and anything secret", () => {
   expect(safePage("https://vox.fail/play?world=The%20Yard")).toBe("/play?world=The+Yard");
@@ -70,4 +70,11 @@ test("every kind has its prompts, and unknown kinds fall back to a bug", () => {
   expect(KINDS.map((k) => k.value)).toEqual(["bug", "enhancement", "avatar", "prop"]);
   expect(kindInfo("avatar").prompts.map((p) => p.key)).toEqual(["creature", "look"]);
   expect(kindInfo("nope" as never).value).toBe("bug");
+});
+
+test("a link asks for the report form with ?report=<kind>", () => {
+  expect(reportFromSearch("?report=bug")).toBe("bug");
+  expect(reportFromSearch("?world=yard&report=prop")).toBe("prop");
+  expect(reportFromSearch("?report=nonsense")).toBeNull();
+  expect(reportFromSearch("")).toBeNull();
 });

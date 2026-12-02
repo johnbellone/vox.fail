@@ -19,6 +19,21 @@ export interface Env {
   };
   /** The Worker's cache for the world list; production uses `caches.default`, tests a stand-in. */
   CACHE?: WorldsCache;
+  /** The R2 bucket vox-dl (under /dl/): the launcher's downloads. Read only. */
+  DL?: DlBucket;
+}
+
+/** The part of an R2 object the downloads use (R2's own objects have these fields). */
+export interface DlObject {
+  size: number;
+  httpEtag: string;
+  body?: ReadableStream | null;
+}
+
+/** The part of the R2 bucket the downloads use: reads only. */
+export interface DlBucket {
+  get(key: string): Promise<DlObject | null>;
+  head(key: string): Promise<DlObject | null>;
 }
 
 /** The part of the Cache API the world list uses (`caches.default` in production). */
@@ -278,6 +293,81 @@ function worldsAnswer(body: string, type: string | null, cacheControl: string): 
   });
 }
 
+// /dl/: the launcher's downloads, from the R2 bucket DL (docs/design/launcher.md, "Formats (as
+// built)"), and the content packs' files (docs/design/content-packs.md, section h). Read only, and
+// never sent to the servers. A key must match one of these in full, so nothing else in the bucket
+// can be asked for.
+const DL_PATH = "/dl/";
+const DL_KEYS: RegExp[] = [
+  /^index\.json$/,
+  /^index\.json\.sig$/,
+  /^v\/v[A-Za-z0-9._-]{1,63}\/(windows-x64|linux-x64|macos-universal)\.json$/,
+  /^o\/[0-9a-f]{64}$/,
+  /^launcher\/latest\.json$/,
+  /^launcher\/v[A-Za-z0-9._-]{1,63}\/[A-Za-z0-9._-]{1,128}$/,
+  // a content pack's zip, named by the BLAKE3 of its pack.json
+  /^p\/[0-9a-f]{64}$/,
+  // and the files a pack may hold, unpacked, for the browser (section i's names, and no others)
+  /^p\/[0-9a-f]{64}\/(pack\.json|blocks\.json|props\/catalogue\.json|props\/palette\.json|blocks\/tiles\/[a-z0-9_]{1,64}(\.height|\.glow)?\.png|props\/[0-9a-f]{32}\.(voxp|png))$/,
+];
+/** The index and the launcher's pointer change; everything else is named by a hash or a version. */
+const DL_SHORT = new Set(["index.json", "index.json.sig", "launcher/latest.json"]);
+
+function dlAllowed(key: string): boolean {
+  if (!DL_KEYS.some((re) => re.test(key))) return false;
+  // the file part of a launcher key may match the pattern yet be a path component, not a name
+  const last = key.slice(key.lastIndexOf("/") + 1);
+  return last !== "." && last !== "..";
+}
+
+function dlType(key: string): string {
+  if (key.endsWith(".json")) return "application/json";
+  if (key.endsWith(".sig")) return "text/plain; charset=utf-8";
+  return "application/octet-stream";
+}
+
+/** If-None-Match names the object's etag (in a list, or as a weak copy, too). */
+function notModified(req: Request, etag: string): boolean {
+  const want = etag.replace(/^W\//, "");
+  return (req.headers.get("if-none-match") ?? "").split(",").some((s) => s.trim().replace(/^W\//, "") === want);
+}
+
+async function download(req: Request, env: Env, path: string): Promise<Response> {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response("method not allowed", { status: 405, headers: { ...SECURITY, allow: "GET, HEAD" } });
+  }
+  const key = path.slice(DL_PATH.length);
+  if (!dlAllowed(key)) return new Response("not found", { status: 404, headers: SECURITY });
+  if (!env.DL) return Response.json({ error: "downloads are not set up" }, { status: 503, headers: SECURITY });
+
+  const head = req.method === "HEAD";
+  let obj: DlObject | null;
+  try {
+    obj = head ? await env.DL.head(key) : await env.DL.get(key);
+  } catch {
+    // R2 had a moment: a JSON 503 the launcher retries, not the Worker's own 500
+    return Response.json({ error: "downloads are unavailable, try again" }, { status: 503, headers: { ...SECURITY, "retry-after": "30" } });
+  }
+  if (!obj) return new Response("not found", { status: 404, headers: SECURITY });
+
+  const cache = DL_SHORT.has(key) ? "public, max-age=60" : "public, max-age=31536000, immutable";
+  if (notModified(req, obj.httpEtag)) {
+    // the body isn't wanted; let go of it rather than leave the stream open
+    obj.body?.cancel().catch(() => {});
+    return new Response(null, { status: 304, headers: { ...SECURITY, etag: obj.httpEtag, "cache-control": cache } });
+  }
+  return new Response(head ? null : (obj.body ?? null), {
+    status: 200,
+    headers: {
+      ...SECURITY,
+      etag: obj.httpEtag,
+      "content-type": dlType(key),
+      "content-length": String(obj.size),
+      "cache-control": cache,
+    },
+  });
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
@@ -285,6 +375,7 @@ export default {
     if (internal(path)) {
       return Response.json({ error: "not found" }, { status: 404, headers: { ...SECURITY, "cache-control": "no-store" } });
     }
+    if (path.startsWith(DL_PATH)) return download(req, env, path);
     if (path === WORLDS_PATH && req.method === "GET" && url.search === "") return worldsList(req, env, url);
     if (path === ME_PATH && req.method === "GET") {
       const me = await signedOutMe(req, env, url);

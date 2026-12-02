@@ -134,6 +134,47 @@ files on it and not as a draft, and still says `windows.yml` runs on the same ta
 `steam.yml` stops at "already published" unless that release is made the draft-then-publish way
 too. Settle that in the branch before it lands.
 
+### Releasing the launcher
+
+The launcher (`bins/vox-launcher`) ships on its own tag, so it never shares a release with the
+game: `git tag launcher-v0.1.0 && git push origin launcher-v0.1.0`. The tag must be `launcher-v`
+plus the version in `bins/vox-launcher/Cargo.toml`, which must equal the one in
+`tauri.conf.json`; the workflow stops otherwise. `.github/workflows/launcher.yml` builds, from
+the page in `apps/launcher`:
+
+- Windows: `vox-launcher-v0.1.0-windows-x64-setup.exe` (NSIS);
+- macOS: `vox-launcher-v0.1.0-macos-universal.dmg` and `…-macos-universal.app.tar.gz`;
+- Linux: `vox-launcher-v0.1.0-linux-x64.AppImage` and `…-linux-x64.deb`.
+
+The setup.exe, the app's tar.gz and the AppImage are what the launcher updates itself from; each
+has a `.sig` beside it, signed by Tauri with its own minisign key. The release job lists all the
+files in `vox-launcher-v0.1.0-SHA256SUMS.txt`, signs that with cosign, attests the files and
+publishes the release (`tools/release/publish.sh`), as for the other products. The `r2` job
+(when `VOX_DL_BUCKET` is set, in the `downloads` environment) puts the three updater files and
+their signatures at `launcher/<version>/` on R2 and then writes `launcher/latest.json`
+(`tools/release/launcher_latest.py`; served at `https://vox.fail/dl/launcher/latest.json`). A
+tag with a dash in its version (a pre-release) uploads its files but leaves `latest.json` alone.
+A manual run (Actions → vox-launcher → Run workflow) builds the files as artifacts and attaches
+or uploads nothing. If the `r2` job fails, re-run that job only (it reuses the built files); a
+whole re-run rebuilds the files with new bytes under the same immutable keys, so make a new tag
+instead. The updater key must have a password (`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`).
+
+Set once in the repository:
+
+- the secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (a key made
+  with `bunx @tauri-apps/cli@2 signer generate`; keep it apart from the release key);
+- the variable `TAURI_UPDATER_PUBKEY`, that key's `.pub` file (the workflow puts it into the
+  build; `tauri.conf.json` keeps a placeholder);
+- the variable `VOX_RELEASE_PUBKEY`, the same one the game's downloads use (see
+  [steam/README.md](steam/README.md)): the launcher checks the game's index with the key built
+  into it, so the build stops if it is missing;
+- the R2 variables and secrets of the `downloads` environment, as for `steam.yml`.
+
+Not signed yet: Windows has no Authenticode certificate, so SmartScreen warns about the
+installer. The macOS app is signed and notarised only when the five Apple secrets `steam.yml`'s
+macOS job uses are all set; otherwise it is built unsigned and the log says so. The workflow
+has not run on a real tag yet.
+
 ### Data, backups and restores
 
 - **What's stored:** the databases in R2, under `vox-data/vox/<name>.db/`: `directory.db`
@@ -253,7 +294,7 @@ the container image in `docker/`, or the Helm chart in `helm/` for Kubernetes (s
 6. **Back up `/var/lib/vox`:** the directory's accounts, key, wallets and ledger, and every
    world's blocks.
 
-**From the Void.** The Void is now Limbo (ADR 0007). Limbo starts new from its own level (`data/levels/limbo.json`): a world is seeded only once, so the Void's saved world would keep its pillars and doorways and none of Limbo's settings. The Void's copy in R2 (`void.db`) is left as a backup. The directory renames its stored world ids from `void` to `limbo` once, the first time it starts on this code (`bins/vox-directory/src/rename.rs`). Self-hosting is the same: a `void.db` stays put, and a `limbo.db` starts new.
+**From the Void.** The Void is now Limbo (ADR 0008). Limbo starts new from its own level (`data/levels/limbo.json`): a world is seeded only once, so the Void's saved world would keep its pillars and doorways and none of Limbo's settings. The Void's copy in R2 (`void.db`) is left as a backup. The directory renames its stored world ids from `void` to `limbo` once, the first time it starts on this code (`bins/vox-directory/src/rename.rs`). Self-hosting is the same: a `void.db` stays put, and a `limbo.db` starts new.
 
 World owners and authority: `sudo -u vox /opt/vox/bin/vox-directory --db /var/lib/vox/directory.db --key /var/lib/vox/directory.key --world "limbo=Limbo=/w/7780/ws" admin own-world limbo "Their Name"`
 (the same `--world` list as the service), or `admin grant "Name" 50`.

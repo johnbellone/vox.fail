@@ -1,4 +1,4 @@
-//! The planet's base climate on the coarse grid (ADR 0007 decision 8, `docs/design/planet.md`,
+//! The planet's base climate on the coarse grid (ADR 0008 decision 8, `docs/design/planet.md`,
 //! "Layers" 1): what each cell's weather is like on average over a long time. Weather layers
 //! later move around these numbers; they do not replace them.
 //!

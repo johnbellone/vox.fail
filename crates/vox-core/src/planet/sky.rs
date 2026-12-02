@@ -1,4 +1,4 @@
-//! The planet's large-scale weather as a pure function (ADR 0007 decisions 8 and 11,
+//! The planet's large-scale weather as a pure function (ADR 0008 decisions 8 and 11,
 //! `docs/design/planet.md`, "Planet weather" and "The clock"): what the air is like at map column
 //! `(x, z)` at planet time `t`, from the planet's base climate, the season, the time of day and a
 //! lattice of moving highs and lows. Nothing is stored and nothing is stepped, so the server, the

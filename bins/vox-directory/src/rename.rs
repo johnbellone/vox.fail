@@ -1,4 +1,4 @@
-//! The one-time rename of the world the Void became: Limbo (docs/design/planet.md, ADR 0007
+//! The one-time rename of the world the Void became: Limbo (docs/design/planet.md, ADR 0008
 //! decision 13).
 //!
 //! Every stored world id `void` becomes `limbo`, in one transaction: the places, owners, editors,

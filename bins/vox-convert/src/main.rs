@@ -1,5 +1,5 @@
 //! `vox-convert`: turns JSON levels into world folders, the format `vox_format::level::Level`
-//! reads and writes. This is the conversion step of ADR 0007 decision 12 (levels as files; see
+//! reads and writes. This is the conversion step of ADR 0008 decision 12 (levels as files; see
 //! `docs/design/world-format.md`, "Levels as files").
 //!
 //! ```text

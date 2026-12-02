@@ -34,3 +34,6 @@ islands@7782
 sea@7783
 --world
 orbit@7784
+# content packs a world requires, unpacked by BLAKE3; fetched from the directory when missing
+--packs
+/var/lib/vox/packs

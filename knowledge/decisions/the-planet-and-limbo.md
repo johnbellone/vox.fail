@@ -1,15 +1,15 @@
 ---
 type: Decision
-title: "Decision (built): The Planet, Limbo, and Worlds as Files (ADR 0007)"
+title: "Decision (built): The Planet, Limbo, and Worlds as Files (ADR 0008)"
 description: "Built 2026-12-02: the yard is home, a generated planet of 256 m tiles wrapping east-west with edge view, planet weather (seasons, storms) over local sims, RON world folders; the Void became Limbo, the white place before (re)spawning; the orbit fall lands on home."
 tags: [decision, proposed, planet, terrain, generation, weather, limbo, format, worlds, atlas]
 generated: { by: agent/mcp, at: "2026-12-02T11:46:49Z" }
 status: stable
 ---
 
-# The Planet, Limbo, and Worlds as Files (ADR 0007, proposed)
+# The Planet, Limbo, and Worlds as Files (ADR 0008, proposed)
 
-Source: docs/decisions/0007-the-planet-and-limbo.md, design docs/design/planet.md, epic vox-pln.
+Source: docs/decisions/0008-the-planet-and-limbo.md, design docs/design/planet.md, epic vox-pln.
 
 ## Owner's choices (2026-12-02)
 - The yard becomes **home**, a procedurally generated planet; it is the world you fall onto from orbit (amends ADR 0004: not the sea).
@@ -23,8 +23,8 @@ Source: docs/decisions/0007-the-planet-and-limbo.md, design docs/design/planet.m
 Pure integer functions of (seed, map x, z) in vox-core: planet map (continents, plates, erosion, rivers, climate base) -> regional -> local (today's base_height, biome shaping, relief); biomes from climate; per-chunk generation; places (hand-made pieces) set into the ground; edits-only storage; versions pinned (terrain::VERSION).
 
 ## Status
-Built 2026-12-02 (epics vox-pln and vox-81l closed; ADR 0007 accepted and built).
-- Phase 1 Limbo: Style::Limbo, data/levels/limbo.json (build:false, limbo:true, respawn -> orbit :7784, wait 5 s, auto 60 s), ToServer::Respawn (protocol 15), --limbo :7780, /w/void/ alias; Limbo starts new (no void.db move: a world is seeded once).
+Built 2026-12-02 (epics vox-pln and vox-81l closed; ADR 0008 accepted and built).
+- Phase 1 Limbo: Style::Limbo, data/levels/limbo.json (build:false, limbo:true, respawn -> orbit :7784, wait 5 s, auto 60 s), ToServer::Respawn (protocol 16), --limbo :7780, /w/void/ alias; Limbo starts new (no void.db move: a world is seeded once).
 - Phase 2 world folders: vox_format::level (world.ron + zone blobs, checked reads), bins/vox-convert, data/worlds/**; servers seed from folders.
 - Phase 3 generator: vox-core::planet (map/plates/erosion/rivers/climate/ground/chunks; integers only; planet::VERSION 2; tools/dev/wasm_golden.sh: five hashes native == wasm; planet_map example).
 - Phase 4 home: data/worlds/home (seed 7, 200x200, yard on tile 39,154 at y 21, crypt-gate); vox-host --world home@7781; tiles atlas-home-i-j; edits-only storage and snapshots; directory lists the landing tile id; planet-wide owner/editors/currency (rights_key).

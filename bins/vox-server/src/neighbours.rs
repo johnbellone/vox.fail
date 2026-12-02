@@ -6,7 +6,7 @@
 //! with backoff), the other answers on `/link`. Both ends prove they know the world secret
 //! ([`vox_core::neighbour`]) without sending it, and a heartbeat shows the link is alive. Once
 //! linked, planet tiles send each other the edited chunks in their 32 m border margin
-//! (`Border`, ADR 0007 decision 7; the chunk part of vox-7jh.2).
+//! (`Border`, ADR 0008 decision 7; the chunk part of vox-7jh.2).
 //!
 //! Only our own host's worlds are dialled: a whole address on another host is never a
 //! neighbour, so a proof made from the secret is only ever offered to a world we run beside.

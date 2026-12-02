@@ -1,4 +1,4 @@
-//! A planet tile's edge (ADR 0007 decision 6, docs/design/planet.md "Layer A"): a player near the
+//! A planet tile's edge (ADR 0008 decision 6, docs/design/planet.md "Layer A"): a player near the
 //! edge of a tile is sent the next tile's ground, made by the same rules as that tile's own, with
 //! the places on that tile laid over it. An edit past the tile's edge is still refused.
 
@@ -230,7 +230,7 @@ async fn a_view_past_the_tile_edge_gets_the_next_tiles_ground_with_its_place() {
     assert!(matches!(why, Why::Outside), "an edit past the edge: {why:?}");
 }
 
-/// The far field past a planet tile's edge (ADR 0007 decision 6, docs/design/far-field-octree.md): a
+/// The far field past a planet tile's edge (ADR 0008 decision 6, docs/design/far-field-octree.md): a
 /// far tile past the tile's bounds is made on a thread from the planet's ground, and sent as the
 /// others are. Its bytes are what `Tile::build` makes of that ground over its box.
 #[tokio::test(flavor = "multi_thread")]

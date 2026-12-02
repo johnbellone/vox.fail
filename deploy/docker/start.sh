@@ -56,9 +56,9 @@ fi
 read -ra extra <<<"${VOX_RESTORE_EXTRA:-}"
 names+=("${extra[@]}")
 
-# The yard became the planet home (ADR 0007): its landing tile holds the yard as a place made
+# The yard became the planet home (ADR 0008): its landing tile holds the yard as a place made
 # from its level, so yard.db is no longer restored or used; its copy stays in R2 as a backup.
-# The Void became Limbo (ADR 0007, decision 13). Limbo starts new from its own level: the Void's
+# The Void became Limbo (ADR 0008, decision 13). Limbo starts new from its own level: the Void's
 # saved world (void.db in R2) would bring back its pillars and doorways and none of Limbo's
 # settings (a world is seeded once). Its copy stays in R2, untouched, as a backup.
 

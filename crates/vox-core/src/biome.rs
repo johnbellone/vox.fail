@@ -270,14 +270,14 @@ pub fn at(seed: u64, x: i32, z: i32, h: i32) -> BiomeId {
 }
 
 /// Where a world's biomes come from, read from its settings: a planet's tile (its `"planet"`
-/// block, with the tile's corner from `"atlas"`: ADR 0007), a generated map (an atlas tile's
+/// block, with the tile's corner from `"atlas"`: ADR 0008), a generated map (an atlas tile's
 /// `"biomes": {"seed", "origin", "version"}`), or one biome for the whole world (`"biome"`).
 #[derive(Clone)]
 pub enum Source {
     Map { seed: u64, origin: [i32; 2] },
     /// The planet's own ground and biomes; `origin` is the tile's corner in the planet's blocks.
     /// `sky` is the planet's weather, made once with the planet in [`planet_for`]: the one place
-    /// that makes it, so a global simulation can replace it there (ADR 0007 decision 11).
+    /// that makes it, so a global simulation can replace it there (ADR 0008 decision 11).
     Planet { planet: Arc<Planet>, origin: [i32; 2], sky: Arc<dyn PlanetWeather> },
     One(BiomeId),
 }

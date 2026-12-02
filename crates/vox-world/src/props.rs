@@ -15,6 +15,14 @@
 //! `palette_version` names; a fixed fallback ramp colours it while that palette is missing
 //! (vox-tol.4.19).
 //!
+//! A content pack's props (docs/design/content-packs.md, j) are found by their hash like any
+//! other: [`use_packs`] reads each loaded pack's `props/catalogue.json` and `props/palette.json`
+//! and remembers which pack owns which blob. A pack's blob is read from `<pack folder>/props/`, not
+//! from `data/props/`, and is coloured by the pack's own palette, which is kept under
+//! (pack id, `palette_version`) so version 1 of one pack is never version 1 of another or of the
+//! base. A pack's catalogue names its props `<pack>:<id>`; a world accepts them while it
+//! requires the pack. With the pack gone a placed prop is an orphan, drawn as any unknown hash.
+//!
 //! The behaviours that look (`light` and `motion`, `docs/design/props.md`) are read here too. A
 //! prop's lights are handed to `outdoors` to join the nearest lamps, and its motions move the
 //! whole mesh each frame from the clock. Named parts are not moved on their own yet. Motion and
@@ -24,7 +32,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::f32::consts::TAU;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bevy::{
@@ -89,6 +98,103 @@ const FALLBACK_RAMP: [[u8; 3]; 8] = [
     [140, 140, 150],
     [240, 240, 235],
 ];
+
+/// The props of the content packs the world requires, found by hash, and the palettes they use.
+/// Filled by [`use_packs`] when a world's packs are built; empty for the base set.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct PackProps {
+    /// `<pack>:<id>` to the prop's version hash, as the pack's catalogue gives it
+    names: BTreeMap<String, [u8; 16]>,
+    /// the blob's hash to the index in `packs` of the pack that lists it (the first, if two do)
+    owner: BTreeMap<[u8; 16], usize>,
+    /// each pack's id and the folder its files are read from
+    packs: Vec<(String, PathBuf)>,
+    /// each pack's palettes, by (pack id, `palette_version`): packs number their versions alone
+    palettes: BTreeMap<(String, u16), Palette>,
+}
+
+impl PackProps {
+    const fn empty() -> PackProps {
+        PackProps { names: BTreeMap::new(), owner: BTreeMap::new(), packs: Vec::new(), palettes: BTreeMap::new() }
+    }
+
+    /// What the loaded packs' catalogues and palettes say. A catalogue or palette that does not
+    /// read leaves that pack's props (or colours) out and is logged; the others still work.
+    pub(crate) fn from_loaded(loaded: &[crate::packs::Loaded]) -> PackProps {
+        let mut out = PackProps::empty();
+        for l in loaded {
+            let Some(files) = &l.props else { continue };
+            let catalogue = match Catalogue::decode(&files.catalogue) {
+                Ok(c) => c,
+                Err(why) => {
+                    crate::note!("[props] pack {}: catalogue: {why}", l.id);
+                    continue;
+                }
+            };
+            let index = out.packs.len();
+            out.packs.push((l.id.clone(), l.root.clone()));
+            for (id, entry) in &catalogue.props {
+                out.names.insert(format!("{}:{id}", l.id), entry.hash.0);
+                // only a blob the pack really has: a catalogue that lists a base prop's hash with
+                // no file must not send that prop to the pack's folder
+                let blob = l.root.join("props").join(format!("{}.voxp", entry.hash.hex()));
+                if files::exists(&blob) {
+                    out.owner.entry(entry.hash.0).or_insert(index);
+                }
+            }
+            if let Some(bytes) = &files.palette {
+                match decode_palettes(bytes) {
+                    Ok(palettes) => out.palettes.extend(palettes.into_iter().map(|(v, p)| ((l.id.clone(), v), p))),
+                    Err(why) => crate::note!("[props] pack {}: palette: {why}", l.id),
+                }
+            }
+        }
+        out
+    }
+
+    /// The pack that lists this blob, if any.
+    fn pack_of(&self, hash: &[u8; 16]) -> Option<&(String, PathBuf)> {
+        self.owner.get(hash).and_then(|i| self.packs.get(*i))
+    }
+
+    /// Where a pack's blob is, if a loaded pack lists it: `<pack folder>/props/<hash>.voxp`.
+    fn blob_path(&self, hash: &[u8; 16]) -> Option<PathBuf> {
+        self.pack_of(hash).map(|(_, root)| root.join("props").join(format!("{}.voxp", Hash(*hash).hex())))
+    }
+
+    /// The hash of the prop a pack's catalogue calls `<pack>:<id>`.
+    #[cfg(test)]
+    fn hash_of(&self, name: &str) -> Option<[u8; 16]> {
+        self.names.get(name).copied()
+    }
+
+    /// The palette that colours `hash`, whose def says `version`: its pack's, by (pack id,
+    /// version), when a pack lists it; else the base's `base` by version alone.
+    fn palette<'a>(&'a self, base: Option<&'a BTreeMap<u16, Palette>>, hash: &[u8; 16], version: u16) -> Option<&'a Palette> {
+        match self.pack_of(hash) {
+            Some((id, _)) => self.palettes.get(&(id.clone(), version)),
+            None => base.and_then(|b| b.get(&version)),
+        }
+    }
+}
+
+/// The packs' props of the world on screen. Set when a world's blocks are built.
+static PACK_PROPS: Mutex<PackProps> = Mutex::new(PackProps::empty());
+
+fn pack_props() -> std::sync::MutexGuard<'static, PackProps> {
+    PACK_PROPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Makes the props of `loaded` packs known (none: the base set only). Called by
+/// [`crate::packs::merge_loaded`], so it runs before the world's entities are read.
+pub(crate) fn use_packs(loaded: &[crate::packs::Loaded]) {
+    *pack_props() = PackProps::from_loaded(loaded);
+}
+
+/// Whether a loaded pack lists this blob.
+fn pack_owns(hash: &[u8; 16]) -> bool {
+    pack_props().owner.contains_key(hash)
+}
 
 /// The prop meshes and what collision needs from each definition, by version hash.
 #[derive(Resource, Default)]
@@ -228,8 +334,12 @@ fn setup_material(mut commands: Commands, mut materials: ResMut<Assets<StandardM
     commands.insert_resource(PropMaterial(materials.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.9, ..default() })));
 }
 
-/// Where a prop's blob lives: `data/props/<hash>.voxp`, relative to the game's files.
+/// Where a prop's blob lives: `data/props/<hash>.voxp`, relative to the game's files, or, for a
+/// content pack's prop, `props/<hash>.voxp` in the pack's folder.
 pub(crate) fn blob_path(hash: [u8; 16]) -> std::path::PathBuf {
+    if let Some(path) = pack_props().blob_path(&hash) {
+        return path;
+    }
     files::base().join(format!("data/props/{}.voxp", Hash(hash).hex()))
 }
 
@@ -355,7 +465,7 @@ fn read_catalogue(watch: &mut PropWatch) -> Option<HashSet<[u8; 16]>> {
 fn accept(watch: &mut PropWatch, entities: &WorldEntities, accepted: HashSet<[u8; 16]>) {
     for (id, (_, c)) in &entities.map {
         if let Component::Prop(p) = c
-            && !accepted.contains(&p.prop)
+            && !is_accepted(Some(&accepted), &p.prop)
         {
             watch.dirty.insert(*id);
         }
@@ -363,9 +473,10 @@ fn accept(watch: &mut PropWatch, entities: &WorldEntities, accepted: HashSet<[u8
     watch.accepted = Some(accepted);
 }
 
-/// Whether the catalogue accepts a prop's hash. Before it is read, every prop is accepted.
+/// Whether the catalogue accepts a prop's hash, or a pack the world requires lists it. Before the
+/// catalogue is read, every prop is accepted.
 fn is_accepted(accepted: Option<&HashSet<[u8; 16]>>, hash: &[u8; 16]) -> bool {
-    accepted.is_none_or(|set| set.contains(hash))
+    accepted.is_none_or(|set| set.contains(hash)) || pack_owns(hash)
 }
 
 /// Records a failed fetch or read: asked again after `RETRY_SECS`, or given up on after `MAX_TRIES`.
@@ -547,6 +658,7 @@ fn fetch_props(entities: Res<WorldEntities>, time: Res<Time<Real>>, mut cache: R
                 continue;
             }
         };
+        // a pack's blob is already kept, and `files::want` leaves a kept file alone
         files::want(&blob_path(p.prop));
         cache.entries.insert(p.prop, Entry::Asked { since: now, tries });
         asked.push(p.prop);
@@ -562,9 +674,10 @@ fn build_props(mut cache: ResMut<PropCache>, mut meshes: ResMut<Assets<Mesh>>, w
         return;
     }
     let started = Instant::now();
+    let packs = pack_props();
     while let Some((hash, bytes)) = cache.queue.pop_front() {
         let tick = cache.tick;
-        let entry = match load(&bytes, hash, watch.palettes.as_ref()) {
+        let entry = match load(&bytes, hash, watch.palettes.as_ref(), &packs) {
             Ok((mesh, info, coloured)) => Entry::Ready { mesh: meshes.add(mesh), info: Arc::new(info), seen: tick, coloured },
             Err(why) => {
                 crate::note!("[props] {}: {why}", Hash(hash).hex());
@@ -581,10 +694,10 @@ fn build_props(mut cache: ResMut<PropCache>, mut meshes: ResMut<Assets<Mesh>>, w
 
 /// Decodes a blob under the hash it was asked for, and makes its mesh in the colours of the palette
 /// its def's `palette_version` names. Also says whether that palette was there.
-fn load(bytes: &[u8], hash: [u8; 16], palettes: Option<&BTreeMap<u16, Palette>>) -> Result<(Mesh, PropInfo, bool), String> {
+fn load(bytes: &[u8], hash: [u8; 16], palettes: Option<&BTreeMap<u16, Palette>>, packs: &PackProps) -> Result<(Mesh, PropInfo, bool), String> {
     let blob = PropBlob::decode_named(bytes, &Hash(hash)).map_err(|e| e.to_string())?;
     let voxel = blob.def.scale.scale().voxel_size();
-    let palette = palettes.and_then(|p| p.get(&blob.def.palette_version));
+    let palette = packs.palette(palettes, &hash, blob.def.palette_version);
     let parts = mesh_parts_with(&blob.grid, blob.def.pivot, voxel, palette)?;
     let info = PropInfo {
         footprint: blob.def.place.footprint.clone(),
@@ -1458,5 +1571,90 @@ mod tests {
         assert!(entries.contains_key(&[8u8; 16]));
         // only the prop that uses the stale mesh goes back to be shown again
         assert_eq!(watch.dirty.iter().copied().collect::<Vec<_>>(), vec![EntityId(1)]);
+    }
+
+    const WOOD_1: &str = r#"{"version":1,"materials":[{"name":"wood","colours":[[10,20,30,255]]}]}"#;
+    const STONE_1: &str = r#"{"version":1,"materials":[{"name":"stone","colours":[[200,210,220,255]]}]}"#;
+
+    /// A loaded pack `id` at folder `mem/<id>` whose catalogue lists `props` (id, hash) and whose
+    /// `palette.json` is `palette` (a palette JSON, put under its version 1), if given.
+    fn loaded_pack(id: &str, props: &[(&str, [u8; 16])], palette: Option<&str>) -> crate::packs::Loaded {
+        let mut cat = Catalogue::default();
+        for (name, hash) in props {
+            // the pack has the blob (a stand-in: only its presence is read here)
+            files::put(&format!("mem/{id}/props/{}.voxp", Hash(*hash).hex()), b"x".to_vec());
+            cat.props.insert((*name).into(), vox_format::prop::CatalogueEntry { hash: Hash(*hash), name: (*name).into(), tags: vec![] });
+        }
+        let palette = palette.map(|p| format!(r#"{{"1":{p}}}"#).into_bytes());
+        crate::packs::Loaded {
+            id: id.into(),
+            blake3: "ab".repeat(32),
+            blocks: None,
+            root: PathBuf::from("mem").join(id),
+            props: Some(crate::packs::PropFiles { catalogue: cat.encode().unwrap(), palette }),
+        }
+    }
+
+    #[test]
+    fn a_pack_prop_id_resolves_to_the_packs_own_files() {
+        let (a, b) = ([1u8; 16], [2u8; 16]);
+        let packs = PackProps::from_loaded(&[loaded_pack("cave-stone", &[("crate", a)], None), loaded_pack("lunar-dust", &[("crate", b), ("lamp", [3; 16])], None)]);
+        // `<pack>:<id>`: the same id in two packs is two props
+        assert_eq!(packs.hash_of("cave-stone:crate"), Some(a));
+        assert_eq!(packs.hash_of("lunar-dust:crate"), Some(b));
+        assert_eq!(packs.hash_of("lunar-dust:lamp"), Some([3; 16]));
+        assert_eq!(packs.hash_of("crate"), None, "a plain id is the base's");
+        assert_eq!(packs.hash_of("cave-stone:lamp"), None, "not in that pack's catalogue");
+        // the blob is read from the pack's folder, not from data/props
+        let path = packs.blob_path(&a).unwrap();
+        assert_eq!(path, PathBuf::from("mem/cave-stone/props").join(format!("{}.voxp", Hash(a).hex())));
+        assert!(packs.blob_path(&b).unwrap().starts_with("mem/lunar-dust"));
+        // a hash no pack lists is the base's: no pack path, so `blob_path` falls back to data/props
+        assert_eq!(packs.blob_path(&[9; 16]), None);
+        assert_eq!(PackProps::default().blob_path(&a), None);
+        // a pack with no props, or a catalogue that does not read, adds none
+        let mut none = loaded_pack("no-props", &[], None);
+        none.props = None;
+        let mut bad = loaded_pack("bad-cat", &[], None);
+        bad.props = Some(crate::packs::PropFiles { catalogue: b"not json".to_vec(), palette: None });
+        assert_eq!(PackProps::from_loaded(&[none, bad]), PackProps::default());
+        // a catalogue that lists a hash its pack has no file for does not own it: the base's path stays
+        let mut listed = loaded_pack("no-file", &[], None);
+        let mut cat = Catalogue::default();
+        cat.props.insert("gone".into(), vox_format::prop::CatalogueEntry { hash: Hash([7; 16]), name: "gone".into(), tags: vec![] });
+        listed.props = Some(crate::packs::PropFiles { catalogue: cat.encode().unwrap(), palette: None });
+        let packs = PackProps::from_loaded(&[listed]);
+        assert_eq!(packs.hash_of("no-file:gone"), Some([7; 16]));
+        assert_eq!(packs.blob_path(&[7; 16]), None);
+    }
+
+    #[test]
+    fn base_props_keep_their_base_palette() {
+        let base: BTreeMap<u16, Palette> = decode_palettes(format!(r#"{{"1":{STONE_1}}}"#).as_bytes()).unwrap();
+        let packs = PackProps::from_loaded(&[loaded_pack("cave-stone", &[("crate", [1; 16])], Some(WOOD_1))]);
+        // a base prop (no pack lists it) is coloured from the base's palette by version
+        assert_eq!(packs.palette(Some(&base), &[9; 16], 1).and_then(|p| p.colour(1)), Some([200, 210, 220, 255]));
+        assert_eq!(packs.palette(None, &[9; 16], 1), None, "no base palette yet: the fallback ramp");
+        // with no packs at all the base set is as it was
+        assert_eq!(PackProps::default().palette(Some(&base), &[1; 16], 1).and_then(|p| p.colour(1)), Some([200, 210, 220, 255]));
+    }
+
+    #[test]
+    fn two_packs_with_the_same_palette_version_do_not_collide() {
+        let base: BTreeMap<u16, Palette> = decode_palettes(format!(r#"{{"1":{STONE_1}}}"#).as_bytes()).unwrap();
+        let (a, b, c) = ([1u8; 16], [2u8; 16], [3u8; 16]);
+        let packs = PackProps::from_loaded(&[
+            loaded_pack("cave-stone", &[("crate", a)], Some(WOOD_1)),
+            loaded_pack("lunar-dust", &[("crate", b)], Some(STONE_1)),
+            loaded_pack("no-palette", &[("crate", c)], None),
+        ]);
+        // all three defs say palette_version 1; each pack's own palette 1 colours its own props
+        assert_eq!(packs.palette(Some(&base), &a, 1).and_then(|p| p.colour(1)), Some([10, 20, 30, 255]));
+        assert_eq!(packs.palette(Some(&base), &b, 1).and_then(|p| p.colour(1)), Some([200, 210, 220, 255]));
+        // a pack with no palette 1 never borrows the base's or another pack's: the fallback ramp
+        assert_eq!(packs.palette(Some(&base), &c, 1), None);
+        // an unknown version of a pack's palette is none too
+        assert_eq!(packs.palette(Some(&base), &a, 2), None);
+        assert_eq!(packs.palettes.keys().cloned().collect::<Vec<_>>(), [("cave-stone".to_string(), 1), ("lunar-dust".to_string(), 1)]);
     }
 }

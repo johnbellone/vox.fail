@@ -261,7 +261,7 @@ pub struct Air {
 /// the client compute a million columns. A server's own tile grid is 32 × 32, well under this.
 pub const MAX_FORCED_SIDE: usize = 64;
 
-/// A planet tile's forcing (ADR 0007 decision 8, `docs/design/planet.md` "Local weather"): the
+/// A planet tile's forcing (ADR 0008 decision 8, `docs/design/planet.md` "Local weather"): the
 /// planet's sky over the grid, so each column is pulled to the planet's weather there instead of
 /// one climate, and the grid's edges take in the planet's air instead of wrapping. Attached with
 /// [`Weather::set_forcing`]; keyframes do not carry it.

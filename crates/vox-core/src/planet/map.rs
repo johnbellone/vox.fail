@@ -1,4 +1,4 @@
-//! The planet's map layers on the coarse grid (ADR 0007 decision 2, `docs/design/planet.md`,
+//! The planet's map layers on the coarse grid (ADR 0008 decision 2, `docs/design/planet.md`,
 //! "Layers" 1): tectonic plates and the mountain ranges along their borders, hydraulic erosion,
 //! and rivers.
 //!

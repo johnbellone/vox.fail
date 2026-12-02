@@ -156,6 +156,11 @@ pub const ITEMS: &[Item] = &[
     it("broom", "a broom", Slot::Hand, "props/roasted/broom.glb"),
     it("watermelon", "a slice of watermelon", Slot::Hand, "props/wardrobe/watermelon.glb"),
     it("gavel", "a gavel", Slot::Hand, "props/cast/gavel.glb"),
+    // the cat family's props (tools/assets/build_cats.py --props), for anyone to hold
+    it("tuna", "a can of tuna", Slot::Hand, "props/cats/tuna.glb"),
+    it("fish", "a fish", Slot::Hand, "props/cats/fish.glb"),
+    it("yarn", "a ball of yarn", Slot::Hand, "props/cats/yarn.glb"),
+    it("catnip", "a catnip mouse", Slot::Hand, "props/cats/mouse.glb"),
     it(
         "flashlight",
         "a flashlight",
@@ -184,6 +189,9 @@ pub fn find(name: &str, slot: Option<Slot>) -> Option<usize> {
         "can" | "pop" => "soda",
         "microphone" => "mic",
         "torch" => "flashlight",
+        "tunacan" => "tuna",
+        "yarnball" => "yarn",
+        "mouse" | "catnipmouse" => "catnip",
         "trafficcone" => "cone",
         "chefhat" | "toque" => "chef",
         "santahat" => "santa",
@@ -676,6 +684,8 @@ mod tests {
         assert_eq!(n("!wear mustache"), Some((Slot::Face, Some("moustache"))));
         assert_eq!(n("!hold Coffee please"), None, "extra words don't match");
         assert_eq!(n("!hold coffee"), Some((Slot::Hand, Some("coffee"))));
+        assert_eq!(n("!hold tuna"), Some((Slot::Hand, Some("tuna"))));
+        assert_eq!(n("!hold mouse"), Some((Slot::Hand, Some("catnip"))));
         assert_eq!(n("!hat coffee"), None, "wrong slot");
         assert_eq!(n("!hat off"), Some((Slot::Hat, None)));
         assert_eq!(n("!wear off"), None);

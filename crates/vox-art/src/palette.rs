@@ -1,14 +1,16 @@
 //! The project palette: named materials, each a ramp of colours from dark to light.
 //!
 //! Palette files come from users and tools, so they are capped before they are trusted: at
-//! most 64 materials, names of 1 to 32 characters, unique names, 1 to 4 colours per ramp and
+//! most 255 materials, names of 1 to 32 characters, unique names, 1 to 4 colours per ramp and
 //! 255 colours in all. Those limits keep every colour index in one byte, with 0 left for
 //! "empty" (see [`crate::grid`]).
 
 use serde::{Deserialize, Serialize};
 
-/// Most materials in a palette.
-const MAX_MATERIALS: usize = 64;
+/// Most materials in a palette. Content packs need this: a world's base blocks plus its required
+/// packs' defined blocks become one material each, one colour each, and must fit under the
+/// 255-colour ceiling (docs/design/content-packs.md, step 3b).
+const MAX_MATERIALS: usize = 255;
 /// Longest material name, in characters.
 const MAX_NAME_CHARS: usize = 32;
 /// Most colours in one material's ramp.
@@ -153,12 +155,26 @@ mod tests {
         );
         assert!(Palette::from_json(&long).is_err());
 
-        let mut materials = Vec::new();
-        for i in 0..MAX_MATERIALS + 1 {
-            materials.push(format!(r#"{{"name":"m{i}","colours":[[0,0,0,255]]}}"#));
-        }
-        let many = format!(r#"{{"version":1,"materials":[{}]}}"#, materials.join(","));
+        let many = one_colour_materials(MAX_MATERIALS + 1);
         assert!(Palette::from_json(&many).unwrap_err().contains("materials"));
+    }
+
+    /// A palette JSON of `count` materials, each with one black colour.
+    fn one_colour_materials(count: usize) -> String {
+        let materials: Vec<String> = (0..count)
+            .map(|i| format!(r#"{{"name":"m{i}","colours":[[0,0,0,255]]}}"#))
+            .collect();
+        format!(r#"{{"version":1,"materials":[{}]}}"#, materials.join(","))
+    }
+
+    #[test]
+    fn takes_255_one_colour_materials_and_refuses_256() {
+        let palette = Palette::from_json(&one_colour_materials(255)).unwrap();
+        assert_eq!(palette.index_of("m0", 0), Some(1));
+        assert_eq!(palette.index_of("m254", 0), Some(255));
+        assert!(palette.colour(255).is_some());
+        let err = Palette::from_json(&one_colour_materials(256)).unwrap_err();
+        assert!(err.contains("255 materials"), "{err}");
     }
 
     #[test]
