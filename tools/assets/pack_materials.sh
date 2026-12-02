@@ -115,7 +115,8 @@ echo "textures: $count arrays in $OUT/textures/"
 
 cp -- "$MATERIALS_JSON" "$OUT/materials.json"
 if [[ -f "$CREDITS" ]]; then
-  cp -- "$CREDITS" "$OUT/CREDITS.md"
+  # pack paths are lower case (resource-packs.md section 2)
+  cp -- "$CREDITS" "$OUT/credits.md"
 else
   echo "note: no CREDITS.md at $CREDITS; the pack has none" >&2
 fi
