@@ -178,13 +178,20 @@ fn scan(
         let f = zip
             .by_index_raw(index)
             .map_err(|e| Error(format!("entry {index}: {e}")))?;
-        let raw = f.name().to_owned();
+        // a name that is not valid text is refused, never guessed at
+        let raw = f
+            .name()
+            .map_err(|e| Error(format!("entry {index}'s name: {e}")))?
+            .into_owned();
         let mode = f.unix_mode();
         let size = f.size();
         let compressed = f.compressed_size();
         // set by `by_index_raw` when it read the local header
         let start = f.data_start();
         drop(f);
+        let Some(start) = start else {
+            return refuse(format!("{raw:?}'s data has no known start"));
+        };
 
         // The data the header declares must lie inside the zip: a claim past its end is a lie,
         // since the zip cannot hold that data. Ranges are compared below for overlap.
@@ -992,8 +999,8 @@ mod tests {
         let mut z = good_zip();
         let (start, next) = {
             let mut a = ZipArchive::new(Cursor::new(z.as_slice())).unwrap();
-            let first = a.by_index_raw(0).unwrap().data_start();
-            let second = a.by_index_raw(1).unwrap().data_start();
+            let first = a.by_index_raw(0).unwrap().data_start().unwrap();
+            let second = a.by_index_raw(1).unwrap().data_start().unwrap();
             (first, second)
         };
         let claim = u32::try_from(next - start + 1).unwrap();
