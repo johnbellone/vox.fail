@@ -151,12 +151,38 @@ impl Directory {
         self.account(h).ok_or(no(StatusCode::UNAUTHORIZED, "sign in first"))
     }
 
+    /// A listed world's name; a tile of a planet answers with the planet's name.
     fn world_name(&self, id: &str) -> String {
-        self.0.worlds.iter().find(|w| w.id == id).map_or_else(|| id.to_string(), |w| w.name.clone())
+        self.world(id).map_or_else(|_| id.to_string(), |w| w.name.clone())
     }
 
+    /// A listed world, or a tile of a planet (an atlas with a listed tile): that listed world, so
+    /// the planet's name and currency answer for every tile.
     pub(crate) fn world(&self, id: &str) -> Res<&crate::WorldInfo> {
-        self.0.worlds.iter().find(|w| w.id == id).ok_or_else(|| bad("there's no such world"))
+        self.listed(id).or_else(|| self.planet_of(id)).ok_or_else(|| bad("there's no such world"))
+    }
+
+    fn listed(&self, id: &str) -> Option<&crate::WorldInfo> {
+        self.0.worlds.iter().find(|w| w.id == id)
+    }
+
+    /// The id whose owner and editors a world's rights are kept under. One owner and one set of
+    /// editors serve a whole planet (ADR 0007): every tile of an atlas that has a listed tile
+    /// shares that listed world's rights. A listed world keeps its own, as before. An atlas is
+    /// meant to list one tile (its landing): with two, the unlisted tiles follow the first.
+    pub(crate) fn rights_key(&self, id: &str) -> String {
+        if self.listed(id).is_some() {
+            return id.to_string();
+        }
+        self.planet_of(id).map_or_else(|| id.to_string(), |w| w.id.clone())
+    }
+
+    /// The listed world that is a tile of the same atlas as `id`, when `id` is a tile of one.
+    fn planet_of(&self, id: &str) -> Option<&crate::WorldInfo> {
+        self.0.atlases.iter().find_map(|(name, size)| {
+            vox_core::terrain::Tile::from_id(id, name, 0, *size)?;
+            self.0.worlds.iter().find(|w| vox_core::terrain::Tile::from_id(&w.id, name, 0, *size).is_some())
+        })
     }
 
     /// A world of this directory, or one of its instances: who may report and ask for tickets.
@@ -721,7 +747,9 @@ impl Directory {
             return Err(bad("a portal leads to another world"));
         }
         let to = to.as_str();
-        let there = self.world(to)?.name.clone();
+        // a doorway's destination must be listed: the world's rules find it by its listed id
+        // (a planet's other tiles are reached by walking, not by doorway)
+        let there = self.listed(to).ok_or_else(|| bad("there's no such world"))?.name.clone();
         let here = self.world_name(site.world);
         if spawn_of(db, to).is_none() {
             return Err(bad(format!("{there} hasn't been opened yet: try again once it's running")));
@@ -1036,13 +1064,15 @@ pub(crate) async fn issue_currency(State(d): State<Directory>, h: HeaderMap, Jso
     if !(1..=1_000_000_000).contains(&i.supply) {
         return Err(bad("the supply is 1 to 1,000,000,000"));
     }
+    // a planet has one currency: kept under the planet's listed world, like its owner
+    let key = d.rights_key(&i.world);
     let mut db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
     let tx = db.transaction().map_err(oops)?;
-    let owner: Option<i64> = tx.query_row("SELECT account FROM world_owners WHERE world = ?1", params![i.world], |r| r.get(0)).optional().map_err(oops)?;
+    let owner: Option<i64> = tx.query_row("SELECT account FROM world_owners WHERE world = ?1", params![key], |r| r.get(0)).optional().map_err(oops)?;
     if owner != Some(id as i64) {
         return Err(no(StatusCode::FORBIDDEN, format!("only {wname}'s owner can issue its currency")));
     }
-    let has: Option<String> = tx.query_row("SELECT code FROM currencies WHERE world = ?1", params![i.world], |r| r.get(0)).optional().map_err(oops)?;
+    let has: Option<String> = tx.query_row("SELECT code FROM currencies WHERE world = ?1", params![key], |r| r.get(0)).optional().map_err(oops)?;
     if let Some(c) = has {
         return Err(no(StatusCode::CONFLICT, format!("{wname} has its currency already ({c})")));
     }
@@ -1052,7 +1082,7 @@ pub(crate) async fn issue_currency(State(d): State<Directory>, h: HeaderMap, Jso
     spend(&tx, id, AUTH, COST_CURRENCY, &format!("issued {name} ({code}) for {wname}"))?;
     tx.execute(
         "INSERT INTO currencies (code, name, world, issuer, supply, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![code, name, i.world, id as i64, i.supply, now() as i64],
+        params![code, name, key, id as i64, i.supply, now() as i64],
     )
     .map_err(oops)?;
     mint(&tx, id, &code, i.supply, &format!("{name} issued for {wname}")).map_err(oops)?;
@@ -1073,7 +1103,8 @@ pub(crate) async fn start_raid(State(d): State<Directory>, h: HeaderMap, Json(s)
     let wname = match s.world.strip_prefix(DUNGEON) {
         Some(t) if dungeon_name(t) && d.0.instance_host.is_some() => target_name(&d, &s.world),
         Some(_) => return Err(bad("there's no such dungeon")),
-        None => d.world(&s.world)?.name.clone(),
+        // raids are on listed worlds only (a planet is raided at its listed tile)
+        None => d.listed(&s.world).ok_or_else(|| bad("there's no such world"))?.name.clone(),
     };
     let mut db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
     let tx = db.transaction().map_err(oops)?;
@@ -1424,8 +1455,9 @@ pub(crate) async fn rules(State(d): State<Directory>, h: HeaderMap, Path(world):
         }
     }
     // who may edit the world in the advanced editor (see `editors`)
-    let owner: Option<u64> = crate::editors::owner_of(&db, &world)?;
-    let editors = crate::editors::editor_ids(&db, &world)?;
+    let key = d.rights_key(&world);
+    let owner: Option<u64> = crate::editors::owner_of(&db, &key)?;
+    let editors = crate::editors::editor_ids(&db, &key)?;
     Ok(Json(json!({ "plots": plots, "portals": portals, "parties": parties, "owner": owner, "editors": editors })))
 }
 
