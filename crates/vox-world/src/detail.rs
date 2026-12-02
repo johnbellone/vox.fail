@@ -326,6 +326,17 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_crate_names_the_same_details_and_far_keys() {
+        assert_eq!(vox_settings::FAR_KEYS, OVERRIDE_KEYS);
+        for name in vox_settings::DETAILS {
+            assert!(Profile::parse(name).is_some(), "{name}");
+        }
+        for name in ["desktop", "browser", "mobile"] {
+            assert!(vox_settings::DETAILS.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
     fn every_key_is_known_and_bools_take_words() {
         for key in OVERRIDE_KEYS {
             let (_, problems) = Profile::Desktop.detail().with_overrides(&[format!("{key}=0")]);

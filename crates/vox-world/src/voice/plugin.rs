@@ -89,46 +89,52 @@ impl Default for VoiceSettings {
     }
 }
 
-impl VoiceSettings {
-    /// Keeps values in range and device names printable, whatever the file says.
-    fn sanitized(mut self) -> Self {
-        let clean = |s: Option<String>| {
-            s.map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
-                .filter(|s| !s.trim().is_empty())
-        };
-        self.device_in = clean(self.device_in);
-        self.device_out = clean(self.device_out);
-        self.in_gain = if self.in_gain.is_finite() { self.in_gain.clamp(0.0, 4.0) } else { 1.0 };
-        self.out_gain = if self.out_gain.is_finite() { self.out_gain.clamp(0.0, 1.0) } else { 1.0 };
-        if self.channel != VOICE_NEARBY && self.channel != VOICE_PARTY {
-            self.channel = VOICE_NEARBY;
+impl From<&VoiceSettings> for vox_settings::Voice {
+    /// The saved part of the settings (`muted` and `available` are not saved).
+    fn from(s: &VoiceSettings) -> Self {
+        vox_settings::Voice {
+            enabled: s.enabled,
+            device_in: s.device_in.clone(),
+            device_out: s.device_out.clone(),
+            in_gain: s.in_gain,
+            out_gain: s.out_gain,
+            ptt: s.ptt,
+            channel: s.channel,
         }
-        self
+    }
+}
+
+impl From<vox_settings::Voice> for VoiceSettings {
+    fn from(v: vox_settings::Voice) -> Self {
+        VoiceSettings {
+            enabled: v.enabled,
+            device_in: v.device_in,
+            device_out: v.device_out,
+            in_gain: v.in_gain,
+            out_gain: v.out_gain,
+            ptt: v.ptt,
+            channel: v.channel,
+            ..Default::default()
+        }
     }
 }
 
 /// The settings as JSON (what is saved).
 pub fn to_json(s: &VoiceSettings) -> String {
-    serde_json::to_string_pretty(s).unwrap_or_default()
+    vox_settings::Voice::from(s).to_json()
 }
 
-/// Settings from JSON. Anything missing or unreadable keeps its default, so a broken file
-/// leaves voice off.
+/// Settings from JSON, checked (`vox_settings::Voice::from_json`). Anything missing or
+/// unreadable keeps its default, so a broken file leaves voice off.
 pub fn from_json(text: &str) -> VoiceSettings {
-    serde_json::from_str::<VoiceSettings>(text).unwrap_or_default().sanitized()
+    vox_settings::Voice::from_json(text).into()
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-const FILE: &str = "voice.json";
 
 /// The saved settings, or the defaults.
 pub fn load() -> VoiceSettings {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        match std::fs::read_to_string(crate::files::user_dir().join(FILE)) {
-            Ok(t) => from_json(&t),
-            Err(_) => VoiceSettings::default(),
-        }
+        vox_settings::Voice::load(&crate::files::user_dir()).into()
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -140,9 +146,9 @@ pub fn load() -> VoiceSettings {
 pub fn save(s: &VoiceSettings) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let path = crate::files::user_dir().join(FILE);
-        if let Err(e) = std::fs::write(&path, to_json(s)) {
-            crate::note!("[voice] can't save {}: {e}", path.display());
+        let dir = crate::files::user_dir();
+        if let Err(e) = vox_settings::Voice::from(s).save(&dir) {
+            crate::note!("[voice] can't save {}: {e}", dir.join(vox_settings::VOICE_FILE).display());
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -451,6 +457,33 @@ mod tests {
         assert_eq!(back.channel, VOICE_PARTY);
         assert!(back.muted.is_empty(), "muted is not saved");
         assert!(!back.available, "available is not saved");
+    }
+
+    /// What the code before `vox-settings` wrote for these settings.
+    const WRITTEN_BEFORE: &str = r#"{
+  "enabled": true,
+  "device_in": "USB Mic",
+  "device_out": null,
+  "in_gain": 2.5,
+  "out_gain": 0.5,
+  "ptt": false,
+  "channel": 1
+}"#;
+
+    #[test]
+    fn voice_json_from_the_old_code_loads_and_saves_byte_for_byte() {
+        let s = from_json(WRITTEN_BEFORE);
+        assert_eq!(s.device_in.as_deref(), Some("USB Mic"));
+        assert_eq!((s.enabled, s.ptt, s.channel, s.in_gain, s.out_gain), (true, false, VOICE_PARTY, 2.5, 0.5));
+        assert_eq!(to_json(&s), WRITTEN_BEFORE);
+    }
+
+    #[test]
+    fn the_settings_crate_agrees_with_the_voice_defaults_and_channels() {
+        assert_eq!(vox_settings::VOICE_NEARBY, VOICE_NEARBY);
+        assert_eq!(vox_settings::VOICE_PARTY, VOICE_PARTY);
+        assert_eq!(VoiceSettings::from(vox_settings::Voice::default()), VoiceSettings::default());
+        assert_eq!(vox_settings::Voice::from(&VoiceSettings::default()), vox_settings::Voice::default());
     }
 
     #[test]

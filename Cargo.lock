@@ -7076,6 +7076,7 @@ dependencies = [
  "ureq",
  "vox-core",
  "vox-dist",
+ "vox-settings",
  "vox-world",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -7222,6 +7223,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vox-settings"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "vox-voice"
 version = "0.3.0"
 
@@ -7239,11 +7249,14 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "ureq",
  "vox-art",
  "vox-core",
+ "vox-dist",
  "vox-format",
  "vox-graph",
  "vox-link",
+ "vox-settings",
  "vox-voice",
  "wasm-bindgen",
  "web-sys",

@@ -18,6 +18,16 @@
 //! The studio intro plays first, over the world while it loads (`vox_client::intro`); any key,
 //! click or button skips it, and `--no-intro` (or `VOX_NO_INTRO=1`) leaves it out.
 //!
+//! `--data-dir <path>` (or `--data-dir=<path>`) is the player's folder: the log, `controls.json`,
+//! `voice.json`, `settings.toml`, saved levels and the saved sign-in code. It does what `VOX_HOME`
+//! does, and the flag wins over the variable. A launcher profile uses it to keep its own folder.
+//!
+//! `settings.toml` in that folder (`vox_settings::Settings`) gives defaults for the graphics flags:
+//! `[graphics]` takes `detail` (`desktop`, `browser` or `mobile`), `intro` (`false` leaves the intro
+//! out) and a `[graphics.far]` table of the same keys as `--far-<key>`. A flag or environment
+//! variable that is given wins over the file; a value the file gets wrong is ignored and
+//! `vox.log` says so. The browser client has no such file.
+//!
 //! `--steam-sign-in` (or Steam starting the game) signs in with the Steam client's ticket instead
 //! of a token, through the directory (`--directory`, default `https://vox.fail`). It needs the
 //! `steam` feature (`steam.rs`); without it the start says so and goes on as a guest.
@@ -47,12 +57,21 @@ const DEFAULT_WORLD: &str = "wss://vox.fail/w/7780/ws";
 const DEFAULT_DIRECTORY: &str = "https://vox.fail";
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // before the log opens, because the log lives in this folder
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dir) = data_dir_arg(&args) {
+        applog::set_data_dir(dir);
+    }
     // first, so that what happens after it (and any panic) reaches vox.log
     applog::init();
     // settings, bindings and levels share vox.log's folder (the program's, or the player's own
     // for a Steam or macOS install: applog::user_dir)
     vox_world::files::set_user_dir(applog::user_dir());
-    let args: Vec<String> = std::env::args().collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    let graphics = load_graphics();
+    #[cfg(target_arch = "wasm32")]
+    let graphics = vox_settings::Graphics::default();
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned());
     let root = find_root();
     vox_world::files::set_base(root.clone());
@@ -76,12 +95,55 @@ fn main() {
         watch: args.iter().any(|a| a == "--watch"),
         // the in-world editor is a page feature: only the browser client starts it
         edit: false,
-        detail: arg("--detail"),
-        far: far_overrides(&args),
-        intro: !args.iter().any(|a| a == "--no-intro") && std::env::var("VOX_NO_INTRO").map_or(true, |v| v.is_empty() || v == "0"),
+        detail: arg("--detail").or_else(|| graphics.detail.clone()),
+        far: far_with_defaults(&graphics, far_overrides(&args)),
+        intro: intro_on(args.iter().any(|a| a == "--no-intro"), std::env::var("VOX_NO_INTRO").ok().as_deref(), graphics.intro),
     }
     .from_token();
     vox_client::app(start, root.join("assets").to_string_lossy().into_owned()).run();
+}
+
+/// The folder given as `--data-dir <path>` or `--data-dir=<path>`. A following flag is not a value;
+/// an empty one is no value.
+#[cfg(not(target_arch = "wasm32"))]
+fn data_dir_arg(args: &[String]) -> Option<PathBuf> {
+    args.iter().enumerate().find_map(|(i, a)| {
+        let v = if a == "--data-dir" { args.get(i + 1).filter(|v| !v.starts_with("--"))?.as_str() } else { a.strip_prefix("--data-dir=")? };
+        (!v.is_empty()).then(|| PathBuf::from(v))
+    })
+}
+
+/// `settings.toml`'s graphics, from the player's folder. What is wrong with the file is noted in
+/// the log, and the rest of it still applies.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_graphics() -> vox_settings::Graphics {
+    let (settings, problems) = vox_settings::Settings::load(&vox_world::files::user_dir());
+    for p in problems {
+        vox_world::note!("[settings] {p}");
+    }
+    settings.graphics
+}
+
+/// The far overrides to start with: the file's first, then the flags' and environment's, so that
+/// the detail code (where a later pair wins) lets a flag beat the file.
+fn far_with_defaults(graphics: &vox_settings::Graphics, given: Vec<String>) -> Vec<String> {
+    let mut far = graphics.far_pairs();
+    far.extend(given);
+    far
+}
+
+/// Whether the intro plays. `--no-intro` leaves it out; so does `VOX_NO_INTRO` set to anything but
+/// nothing or `0`; `VOX_NO_INTRO=0` says outright that it plays. Otherwise the file's `intro`
+/// decides, and it plays when the file says nothing.
+fn intro_on(no_intro_flag: bool, env: Option<&str>, setting: Option<bool>) -> bool {
+    if no_intro_flag {
+        return false;
+    }
+    match env {
+        Some("0") => true,
+        Some(v) if !v.is_empty() => false,
+        _ => setting.unwrap_or(true),
+    }
 }
 
 /// The launch code for this start, in order: `--token`, `VOX_TOKEN`, a `vox://login` link anywhere
@@ -234,6 +296,39 @@ mod tests {
         assert!(pack_args(&args(&["vox-client", "--pack"])).is_empty());
         assert!(pack_args(&args(&["vox-client", "--pack", "--watch"])).is_empty());
         assert!(pack_args(&args(&["vox-client", "--pack="])).is_empty());
+    }
+
+    #[test]
+    fn data_dir_is_read_from_either_form() {
+        assert_eq!(data_dir_arg(&args(&["vox-client", "--data-dir", "/a/b"])), Some(PathBuf::from("/a/b")));
+        assert_eq!(data_dir_arg(&args(&["vox-client", "--name", "Sam", "--data-dir=/c"])), Some(PathBuf::from("/c")));
+        assert_eq!(data_dir_arg(&args(&["vox-client", "--data-dir"])), None);
+        assert_eq!(data_dir_arg(&args(&["vox-client", "--data-dir", "--watch"])), None);
+        assert_eq!(data_dir_arg(&args(&["vox-client", "--data-dir="])), None);
+        assert_eq!(data_dir_arg(&args(&["vox-client"])), None);
+    }
+
+    #[test]
+    fn the_intro_follows_the_flag_then_the_environment_then_the_file() {
+        assert!(intro_on(false, None, None));
+        assert!(!intro_on(false, None, Some(false)));
+        assert!(intro_on(false, None, Some(true)));
+        assert!(!intro_on(true, None, Some(true)), "the flag beats the file");
+        assert!(!intro_on(false, Some("1"), Some(true)), "the variable beats the file");
+        assert!(intro_on(false, Some("0"), Some(false)), "VOX_NO_INTRO=0 says outright that it plays");
+        assert!(!intro_on(false, Some(""), Some(false)), "an empty variable says nothing");
+        assert!(intro_on(false, Some(""), None));
+    }
+
+    #[test]
+    fn the_files_far_settings_come_first_so_a_flag_wins() {
+        let (settings, _) = vox_settings::Settings::parse("[graphics.far]\nmarch = \"0\"\nview_m = 96\n");
+        let far = far_with_defaults(&settings.graphics, vec!["march=1".into()]);
+        assert_eq!(far, ["march=0", "view_m=96", "march=1"]);
+        let (d, problems) = vox_world::detail::Profile::Desktop.detail().with_overrides(&far);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(d.march, "the later march=1 won");
+        assert_eq!(d.view_m, 96.0);
     }
 
     #[test]

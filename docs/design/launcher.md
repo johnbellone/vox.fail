@@ -296,11 +296,38 @@ could (it reads only its command line; `deploy/steam/README.md`, "The vox:// lin
   edit one, and a Packs tab. The page calls `list_profiles`, `save_profile`, `delete_profile` and
   `select_profile`; none of them needs a plugin permission.
 
+### Settings files (as built)
+
+The `vox-settings` crate (`crates/vox-settings`: serde, serde_json and toml only; no Bevy; builds
+for wasm32) defines the player's files, so the client and the launcher read and write the same
+things:
+
+- `settings.toml` (`Settings`): `[graphics]` with `detail` (`desktop`, `browser` or `mobile`),
+  `intro` (a boolean) and a `[graphics.far]` table of the `--far-<key>` keys
+  (`vox_world::detail::OVERRIDE_KEYS`) with values of 1 to 16 letters, digits or dots (a string,
+  number or boolean in the file). Each field is read on its own: a wrong one is dropped and
+  reported, the rest still applies; text that is not TOML is the defaults. Unknown keys and tables
+  are ignored.
+- `controls.json` (`Controls`) and `voice.json` (`Voice`): mirrors of the files `vox-world` already
+  wrote, with the same JSON shape (actions by their names, inputs as `key:Space`, `mouse:Left click`,
+  `pad:South`, and a settings block). `vox-world::input::bindings` and `voice::plugin` read and
+  write through them and convert to the Bevy types. The browser keeps its controls in local storage,
+  using the same text.
+- Each has `load(dir)` and `save(dir)`. A missing or unreadable file is the defaults; a write goes to
+  a temporary file that is renamed into place.
+- The detail names, far keys and voice channels are copied into the crate (it cannot depend on
+  `vox-world` or `vox-core`); tests in `vox-world` fail if they drift.
+
+The client reads `settings.toml` from the player's folder at start. The file gives defaults for
+`--detail`, `--no-intro` and the `--far-<key>` flags; a flag or `VOX_FAR_<KEY>` / `VOX_NO_INTRO`
+variable that is given wins.
+
+`--data-dir <path>` (or `--data-dir=<path>`) sets the player's folder exactly as `VOX_HOME` does, and
+wins over it, so a profile can have its own folder and pack sets don't mix. The launcher does not
+pass it yet.
+
 ### Later
-- A `settings.toml` in the player's folder, for key bindings (`vox-world::input`), audio and
-  voice, which flags handle badly. Its types live in one engine-free crate, so the launcher's
-  form and the client's parser can't drift apart.
-- **New** `--data-dir <path>` so a profile can have its own folder and pack sets don't mix.
+- The launcher's form for these files (7c), and audio settings beyond voice.
 
 ## Packs
 

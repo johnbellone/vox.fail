@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 vox-world.workspace = true
 vox-core.workspace = true
+# settings.toml: graphics defaults for the flags (see main.rs)
+vox-settings.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 bevy.workspace = true
