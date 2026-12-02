@@ -1138,17 +1138,53 @@ def test_index_refuses_bad_block_tints_with_a_clear_error():
             raise AssertionError(f"tint {bad!r} was accepted")
 
 
-def test_index_refuses_two_blocks_naming_one_material():
+def _index_with_blocks(blocks):
+    """Run index() for one material fix_stone and the given blocks. Returns (its row, what was printed
+    to stderr)."""
     with tempfile.TemporaryDirectory() as d:
         maps_dir = Path(d) / "maps"
         _write_material_maps(maps_dir, "fix_stone")
-        blocks = {"blocks": [{"name": "a", "material": "fix_stone"}, {"name": "b", "material": "fix_stone"}]}
-        try:
-            build_materials.index(manifest(_own_entry("fix_stone")), blocks, maps_dir, Path(d) / "m.json")
-        except ValueError as e:
-            assert "one is allowed" in str(e), e
-        else:
-            raise AssertionError("two blocks naming one material were accepted")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            table = build_materials.index(manifest(_own_entry("fix_stone")), {"blocks": blocks}, maps_dir, Path(d) / "m.json")
+        return table["materials"][0], err.getvalue()
+
+
+def test_index_two_blocks_name_one_material_without_warning():
+    same = {"bump": 0.5, "glow": 1.0, "tint": [0.5, 0.5, 0.5]}
+    row, err = _index_with_blocks([dict({"name": "a", "material": "fix_stone"}, **same),
+                                   dict({"name": "b", "top": "fix_stone"}, **same)])
+    assert (row["bump"], row["glow"], row["tint"]) == (0.5, 1.0, [0.5, 0.5, 0.5]), row
+    assert "warning" not in err, err
+
+
+def test_index_takes_values_from_the_first_block_and_warns_on_disagreement():
+    row, err = _index_with_blocks([
+        {"name": "a", "side": "fix_stone", "bump": 0.5, "relief": 0.2},
+        {"name": "b", "material": "fix_stone", "bump": 2.0, "relief": 0.2, "tint": [0.1, 0.2, 0.3]},
+    ])
+    # The first block in order decides: its bump, and no tint, so the row's tint is white.
+    assert row["bump"] == 0.5 and row["relief"] == 0.2, row
+    assert row["tint"] == [1.0, 1.0, 1.0], row
+    assert "warning" in err and "'a'" in err and "'b'" in err and "bump" in err, err
+    assert "relief" not in err, err
+
+
+def test_index_a_face_that_names_a_material_counts_as_naming_it():
+    for field in ("top", "side", "bottom", "side_covered"):
+        row, err = _index_with_blocks([{"name": "grass", field: "fix_stone", "glow": 1.5},
+                                       {"name": "dirt", "top": "dirt", "side": "dirt"}])
+        assert row["glow"] == 1.5, (field, row)
+        assert err == "", (field, err)
+
+
+def test_index_a_later_block_with_a_bad_number_is_refused():
+    try:
+        _index_with_blocks([{"name": "a", "top": "fix_stone"}, {"name": "b", "side": "fix_stone", "glow": "x"}])
+    except ValueError as e:
+        assert "glow" in str(e) and "finite number" in str(e), str(e)
+    else:
+        raise AssertionError("a bad number in a later naming block was accepted")
 
 
 def _pack_fixture(d):

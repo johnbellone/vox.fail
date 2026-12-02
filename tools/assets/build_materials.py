@@ -493,13 +493,29 @@ def _linear_average(path):
     return [round(float(v), 6) for v in lin.mean(axis=(0, 1))]
 
 
-def _block_values(name, blocks):
-    """The block in blocks.json whose `material` field names this material, or {} if none does (the
-    defaults then apply, and the caller says so). Two blocks naming one material is an error."""
-    named = [b for b in blocks if isinstance(b, dict) and b.get("material") == name]
-    if len(named) > 1:
-        raise ValueError(f"{name}: {len(named)} blocks name this material; one is allowed")
-    return named[0] if named else {}
+# The block fields that can name a material: `material`, and the faces. A face may name a material
+# as well as a legacy tile; only names in the manifest are materials, so the others match nothing here.
+NAMING_FIELDS = ("material", "top", "side", "bottom", "side_covered")
+
+
+def _naming_blocks(name, blocks):
+    """The blocks in blocks.json order that name this material in any NAMING_FIELDS. Several blocks may
+    name one material (grass's sides can use dirt's material); a block is listed once however many of
+    its fields name it."""
+    return [b for b in blocks if isinstance(b, dict) and any(b.get(k) == name for k in NAMING_FIELDS)]
+
+
+def _row_values(block, name):
+    """The values a material's row takes from one block (the defaults for any it lacks). Every naming
+    block is read this way, so a bad number is refused whichever block holds it."""
+    return {
+        "tint": _tint(block, name),
+        "bump": _number(block, "bump", DEFAULT_BUMP, name),
+        "relief": _number(block, "relief", DEFAULT_RELIEF, name),
+        "soak": _number(block, "soak", DEFAULT_SOAK, name),
+        "metallic": _number(block, "metallic", DEFAULT_METALLIC, name),
+        "glow": _number(block, "glow", DEFAULT_GLOW, name),
+    }
 
 
 def _finite(v):
@@ -551,21 +567,27 @@ def index(manifest, blocks_json=BLOCKS, maps_dir=MAPS, out_path=INDEX_OUT):
     for layer, entry in enumerate(manifest["materials"]):
         name = entry["name"]
         _check_name(name)
-        block = _block_values(name, blocks)
-        if not block:
+        # The row takes its values from the first naming block in blocks.json order. A later block that
+        # names the same material may disagree; that is worth a warning, not an error, because the first
+        # block still decides the row.
+        naming = _naming_blocks(name, blocks)
+        if not naming:
             _say(f"{name}: no block names this material; the defaults are used")
+            values = [_row_values({}, name)]
+        else:
+            values = [_row_values(b, name) for b in naming]
+        for later, later_values in zip(naming[1:], values[1:]):
+            differ = [k for k in values[0] if later_values[k] != values[0][k]]
+            if differ:
+                _say(f"warning: {name}: blocks {naming[0].get('name')!r} and {later.get('name')!r} disagree "
+                     f"on {', '.join(differ)}; the row uses {naming[0].get('name')!r}'s")
         colour = Path(maps_dir) / name / str(FALLBACK_PX) / "colour.png"
         if not colour.is_file():
             raise FileNotFoundError(f"{name}: no {FALLBACK_PX} px colour map at {colour}")
         rows.append({
             "name": name,
             "layer": layer,
-            "tint": _tint(block, name),
-            "bump": _number(block, "bump", DEFAULT_BUMP, name),
-            "relief": _number(block, "relief", DEFAULT_RELIEF, name),
-            "soak": _number(block, "soak", DEFAULT_SOAK, name),
-            "metallic": _number(block, "metallic", DEFAULT_METALLIC, name),
-            "glow": _number(block, "glow", DEFAULT_GLOW, name),
+            **values[0],
             "average": _linear_average(colour),
         })
 
