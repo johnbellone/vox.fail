@@ -8,12 +8,15 @@
 #                 for dry runs; the owner passes the official key's public half.
 #   --version     the pack's version, a whole number (default 1)
 #
-# Writes build/packs/vox/ (recreated each run) and build/packs/vox.manifest. The folders packed are the
-# ones resource-packs.md (step R6.1) names; logical paths drop assets/ (assets/models/x.glb is models/x.glb)
-# and keep data/. Files whose names break the pack path rules are listed and the script fails; nothing
-# is renamed in the repository. The one exception is the two font files, which are lower-cased in the
-# pack's paths (their repository names are unchanged). Markdown files are not packed (vox-pack refuses
-# them), and each one is named in the output.
+# Writes build/packs/vox/ (recreated each run) and build/packs/vox.manifest. The pack mirrors the
+# depot list in deploy/steam/client-assets.txt: the same folders, and in assets/models and
+# assets/sounds only the files that list names. Logical paths drop assets/ (assets/models/x.glb is
+# models/x.glb) and keep data/. Files whose names break the pack path rules are listed and the script
+# fails; nothing is renamed in the repository. The font files and the two readmes are lower-cased in
+# the pack's paths only (their repository names are unchanged). Other markdown files are not packed,
+# and each one is named in the output.
+#
+# Left out on purpose: data/levels/ (world data, not assets) and assets/sets/ (Block Avatar only).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -49,7 +52,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h | --help)
-      sed -n '2,15p' "$0"
+      sed -n '2,/^set -euo/p' "$0" | sed '$d'
       exit 0
       ;;
     *)
@@ -62,8 +65,13 @@ done
 [[ "$publisher" =~ ^[0-9a-f]{64}$ ]] || die "--publisher is 64 lower-case hex digits"
 [[ "$version" =~ ^[0-9]+$ ]] || die "--version is a whole number"
 
-# The plan: each source folder, its logical folder, whether to walk it, and whether to lower-case names.
-# data/ is read one level deep (its *.json files only); the rest are walked whole.
+# The plan. PLAN rows are (source folder, pack folder, how to read it, lower-case names?):
+#   "json"  the *.json files at the top of the folder
+#   "glb"   the *.glb files at the top of the folder (the depot's assets/models/*.glb; variants/
+#           and early/ are not shipped, so they are not read)
+#   "tree"  every file under the folder, as the depot ships the whole folder
+# FILES rows are single files the depot ships: (source, pack path). A markdown file is packed only
+# when FILES names it (the credits); any other markdown file is listed as skipped.
 plan="$(python3 - "$ROOT" <<'PY'
 import os
 import re
@@ -72,14 +80,18 @@ import sys
 root = sys.argv[1]
 
 PLAN = [
-    ("data", "data", False, False),
-    ("data/props", "data/props", True, False),
-    ("assets/models", "models", True, False),
-    ("assets/props", "props", True, False),
-    ("assets/sounds", "sounds", True, False),
-    ("assets/fonts", "fonts", True, True),
-    ("assets/ui", "ui", True, False),
-    ("assets/portraits", "portraits", True, False),
+    ("data", "data", "json", False),
+    ("data/props", "data/props", "tree", False),
+    ("assets/models", "models", "glb", False),
+    ("assets/props", "props", "tree", False),
+    ("assets/sounds/ambience", "sounds/ambience", "tree", False),
+    ("assets/fonts", "fonts", "tree", True),
+]
+FILES = [
+    ("assets/sounds/splat.wav", "sounds/splat.wav"),
+    ("assets/sounds/pop.wav", "sounds/pop.wav"),
+    ("assets/sounds/README.md", "sounds/readme.md"),
+    ("data/props/README.md", "data/props/readme.md"),
 ]
 DEVICE = re.compile(r"(con|prn|aux|nul|com[1-9]|lpt[1-9])")
 
@@ -104,36 +116,51 @@ def pack_path_problem(p):
 
 rows = []
 seen = {}
-for src_dir, dst_dir, walk, lower in PLAN:
+
+
+def add(src, logical):
+    problem = pack_path_problem(logical)
+    if problem is None and logical in seen:
+        problem = f"same pack path as {seen[logical]}"
+    if problem is not None:
+        rows.append(("BAD", src, logical, problem))
+        return
+    seen[logical] = src
+    rows.append(("COPY", src, logical, ""))
+
+
+explicit = {src for src, _ in FILES}
+for src_dir, dst_dir, how, lower in PLAN:
     src_root = os.path.join(root, src_dir)
     if not os.path.isdir(src_root):
         print(f"error: missing folder {src_dir}", file=sys.stderr)
         sys.exit(1)
     found = []
-    if walk:
+    if how == "tree":
         for here, dirs, files in os.walk(src_root):
             dirs.sort()
             for name in sorted(files):
                 found.append(os.path.relpath(os.path.join(here, name), src_root))
     else:
+        suffix = ".json" if how == "json" else ".glb"
         for name in sorted(os.listdir(src_root)):
-            if name.endswith(".json") and os.path.isfile(os.path.join(src_root, name)):
+            if name.endswith(suffix) and os.path.isfile(os.path.join(src_root, name)):
                 found.append(name)
     for rel in found:
         src = os.path.join(src_dir, rel)
+        if src in explicit:
+            continue  # packed from FILES below
         if rel.lower().endswith(".md"):
             rows.append(("SKIP", src, "", "documentation, not packed"))
             continue
         name = rel.lower() if lower else rel
-        logical = f"{dst_dir}/{name}"
-        problem = pack_path_problem(logical)
-        if problem is None and logical in seen:
-            problem = f"same pack path as {seen[logical]}"
-        if problem is not None:
-            rows.append(("BAD", src, logical, problem))
-            continue
-        seen[logical] = src
-        rows.append(("COPY", src, logical, ""))
+        add(src, f"{dst_dir}/{name}")
+
+for src, logical in FILES:
+    if not os.path.isfile(os.path.join(root, src)):
+        print(f"error: missing file {src}", file=sys.stderr)
+        sys.exit(1)
+    add(src, logical)
 
 for kind, src, logical, reason in rows:
     print("\t".join([kind, src, logical, reason]))

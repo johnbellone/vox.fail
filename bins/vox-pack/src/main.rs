@@ -24,6 +24,7 @@
 //! | `.wav` | sound | `wav` |
 //! | `.ttf` | font | `ttf` |
 //! | `.txt` under a `fonts` folder (its licence) | font | `txt` |
+//! | other `.md` and `.txt` (credits, licences, readmes) | data | `md` / `txt` |
 //!
 //! `cargo run -p vox-pack -- build source/packs/vox-textures --name vox-textures --version 1 --publisher <hex>`
 
@@ -447,6 +448,9 @@ fn classify(path: &str) -> Result<(Kind, String, u16), String> {
         "wav" => plain(Kind::Sound, "wav"),
         "ttf" => plain(Kind::Font, "ttf"),
         "txt" if path.split('/').any(|part| part == "fonts") => plain(Kind::Font, "txt"),
+        // Credits and licences ship as text, so the depot's readme and licence files go in the pack.
+        "md" => plain(Kind::Data, "md"),
+        "txt" => plain(Kind::Data, "txt"),
         _ => Err(format!("{path}: no kind for this file type (refused)")),
     }
 }
@@ -1173,7 +1177,24 @@ mod tests {
     fn fonts_take_their_licence_as_text() {
         assert_eq!(classify("fonts/PressStart2P-OFL.txt"), Ok((Kind::Font, "txt".into(), 0)));
         assert_eq!(classify("fonts/PressStart2P-Regular.ttf"), Ok((Kind::Font, "ttf".into(), 0)));
-        assert!(classify("notes/readme.txt").is_err(), "a text file outside fonts/ is refused");
+    }
+
+    #[test]
+    fn credits_and_readmes_are_data_text_anywhere() {
+        assert_eq!(classify("notes/readme.txt"), Ok((Kind::Data, "txt".into(), 0)));
+        assert_eq!(classify("sounds/readme.md"), Ok((Kind::Data, "md".into(), 0)));
+        assert_eq!(classify("data/props/readme.md"), Ok((Kind::Data, "md".into(), 0)));
+        assert_eq!(classify("fonts/press-start-2p-ofl.txt"), Ok((Kind::Font, "txt".into(), 0)));
+        assert!(classify("ui/shaders/readme.md").is_err(), "a shaders folder is refused whatever the file");
+    }
+
+    #[test]
+    fn a_readme_builds_into_the_pack() {
+        let dir = temp_dir("readme");
+        put(&dir, "sounds/readme.md", b"credits");
+        put(&dir, "data/props/readme.md", b"props");
+        let (_, n) = build(&dir, "vox-test", 1, PUBLISHER, None).expect("readme files build");
+        assert_eq!(n, 2);
     }
 
     #[test]
@@ -1192,7 +1213,7 @@ mod tests {
         assert_eq!(classify("props/catalogue.json"), Ok((Kind::Prop, "json".into(), 0)));
         assert_eq!(classify("data/blocks.json"), Ok((Kind::Blocks, "json".into(), 0)));
         assert_eq!(classify("data/wardrobe.json"), Ok((Kind::Data, "json".into(), 0)));
-        assert!(classify("data/props/README.md").is_err(), "a prop folder's readme has no kind");
+        assert_eq!(classify("data/props/readme.md"), Ok((Kind::Data, "md".into(), 0)), "a prop folder's readme is data");
     }
 
     #[test]
