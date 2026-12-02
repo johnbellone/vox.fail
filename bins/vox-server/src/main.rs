@@ -1,5 +1,5 @@
-//! Run a world: `vox-server [--listen 127.0.0.1:7780] [--db world.db] [--name void]
-//! [--seed data/levels/void.json] [--blocks data/blocks.json] [--max-players 100] [--max-watchers 200] [--trust-moves]
+//! Run a world: `vox-server [--listen 127.0.0.1:7780] [--db world.db] [--name limbo]
+//! [--seed data/levels/limbo.json] [--blocks data/blocks.json] [--max-players 100] [--max-watchers 200] [--trust-moves]
 //! [--voice-radius <blocks, default 64, which is 16 m>]
 //! [--directory-key <hex or file> [--guests]] [--directory-url http://127.0.0.1:7700]
 //! [--snapshots <dir> | --no-snapshots] [--snapshot-every <seconds>] [--oxen [<binary>]]
@@ -48,9 +48,9 @@ async fn main() {
     cfg.block_size = vox_core::block_size(&blocks).expect("block palette");
     cfg.blocks_json = Some(blocks.clone());
     cfg.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
-    cfg.name = arg("--name").unwrap_or_else(|| "void".into());
-    // a new world starts as the void, the first world everyone enters
-    let seed = arg("--seed").map(PathBuf::from).unwrap_or_else(|| data.join("levels/void.json"));
+    cfg.name = arg("--name").unwrap_or_else(|| "limbo".into());
+    // a new world starts as Limbo, the first world everyone enters
+    let seed = arg("--seed").map(PathBuf::from).unwrap_or_else(|| data.join("levels/limbo.json"));
     cfg.seed = std::fs::read_to_string(&seed).ok();
     cfg.level = seed.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     if let Err(e) = vox_server::flags::apply(&mut cfg, &args) {

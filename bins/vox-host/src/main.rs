@@ -6,7 +6,7 @@
 //!
 //! `--idle-stop <minutes>` (at least 1): worlds start when someone first connects and are saved and stopped
 //! after that long with nobody playing or watching. `--keep <id>` (repeatable) names worlds that
-//! start with the host and never stop, such as the Void. Without `--idle-stop` every world
+//! start with the host and never stop, such as Limbo. Without `--idle-stop` every world
 //! starts with the host.
 //!
 //! `--instances <folder>`: make private copies of dungeons for raid parties when the directory
@@ -30,7 +30,7 @@
 //! `/w/7781/ws` still reaches the yard:
 //!
 //!     vox-host --listen 127.0.0.1:7790 --data /var/lib/vox \
-//!       --world void@7780 --world yard@7781 --world islands@7782 --world sea@7783 --world orbit@7784
+//!       --world limbo@7780 --world yard@7781 --world islands@7782 --world sea@7783 --world orbit@7784
 //!
 //! Ctrl-C (or SIGTERM) saves every world and stops.
 
@@ -51,7 +51,7 @@ async fn main() {
 
     let worlds: Vec<String> = args.windows(2).filter(|w| w[0] == "--world").map(|w| w[1].clone()).collect();
     if worlds.is_empty() && !args.iter().any(|a| a == "--atlas") {
-        eprintln!("vox-host: name at least one world: --world void@7780 (or an --atlas)");
+        eprintln!("vox-host: name at least one world: --world limbo@7780 (or an --atlas)");
         std::process::exit(2);
     }
     let keep: Vec<String> = args.windows(2).filter(|w| w[0] == "--keep").map(|w| w[1].clone()).collect();
@@ -74,7 +74,8 @@ async fn main() {
         }
         cfg.level = seed.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let keep = keep.contains(&id);
-        specs.push(Spec { id, aliases: alias.into_iter().collect(), cfg, keep });
+        let aliases = world_aliases(&id, alias);
+        specs.push(Spec { id, aliases, cfg, keep });
     }
 
     if let Some(k) = keep.iter().find(|k| !worlds.iter().any(|w| parse_world(w).is_ok_and(|(id, ..)| &id == *k))) {
@@ -133,6 +134,16 @@ fn bad_atlas(a: &str) -> ! {
     panic!("--atlas {a}: <name>=<width>x<height>[@<seed>], such as earth=40x30@7")
 }
 
+/// The names a world answers to besides its id: its `@<alias>`, and for Limbo the old name
+/// `void`, kept for one release so old links and clients still reach it (ADR 0007).
+fn world_aliases(id: &str, alias: Option<String>) -> Vec<String> {
+    let mut out: Vec<String> = alias.into_iter().collect();
+    if id == "limbo" {
+        out.push("void".into());
+    }
+    out
+}
+
 /// `<id>[=<seed>][@<alias>]`.
 fn parse_world(s: &str) -> Result<(String, Option<String>, Option<String>), String> {
     let (rest, alias) = match s.rsplit_once('@') {
@@ -180,7 +191,15 @@ fn find_data() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_world;
+    use super::{parse_world, world_aliases};
+
+    #[test]
+    fn limbo_answers_to_void() {
+        assert_eq!(world_aliases("limbo", Some("7780".into())), vec!["7780".to_string(), "void".to_string()]);
+        assert_eq!(world_aliases("limbo", None), vec!["void".to_string()]);
+        assert_eq!(world_aliases("yard", Some("7781".into())), vec!["7781".to_string()]);
+        assert!(world_aliases("yard", None).is_empty());
+    }
 
     #[test]
     fn world_flags() {
