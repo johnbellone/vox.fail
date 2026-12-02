@@ -199,6 +199,10 @@ fn snow_edge(amount: f32, n: f32) -> f32 {
     return smoothstep(0.0, 0.25, amount * 1.2 - n * 0.4);
 }
 
+// How much of a photo normal map's slope is kept (see the normal in the fragment): judged on the
+// GPU against the yard's grass, gravel and cobblestones (block-catalogue.md P4.6).
+const NORMAL_STRENGTH: f32 = 0.5;
+
 @fragment
 fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var in = vertex_output;
@@ -263,7 +267,10 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     // map would look inverted top to bottom. It is handed to apply_normal_mapping as a
     // three-channel texel (0 to 1 each), as the atlas's was.
     let nxy = textureSampleGrad(normal_array, array_smp, uv, slot, ddx, ddy).rg;
-    let xy = vec2(nxy.x * 2.0 - 1.0, -(nxy.y * 2.0 - 1.0));
+    // The photo normal maps are much steeper than the old height-derived ones, and full strength
+    // made fine detail (grass blades, gravel) sparkle in the sun: the slope is scaled by the
+    // material's bump (bump / 1.5, as its parallax depth is) and by NORMAL_STRENGTH.
+    let xy = vec2(nxy.x * 2.0 - 1.0, -(nxy.y * 2.0 - 1.0)) * clamp(t0.a / 1.5, 0.0, 1.0) * NORMAL_STRENGTH;
     let z = sqrt(max(0.0, 1.0 - dot(xy, xy)));
     let nt = vec3(xy * 0.5 + 0.5, z * 0.5 + 0.5);
     let tbn = calculate_tbn_mikktspace(pbr_input.world_normal, in.world_tangent);

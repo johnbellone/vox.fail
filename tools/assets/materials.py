@@ -8,6 +8,7 @@ validate() accepts it, so a bad entry stops the build before any download.
     python3 tools/assets/materials.py            # check the repo's manifest; exit 1 on errors
 """
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -58,6 +59,18 @@ def load(path=MANIFEST):
 
 def _is_text(value):
     return isinstance(value, str) and value.strip() != ""
+
+
+# roughness_mean is the mean the material's roughness map is scaled to (build_materials.maps).
+# It is optional; absent means the map keeps the mean of its original.
+def roughness_mean_ok(value):
+    """True for a finite number above 0 and at most 1: a mean roughness. A bool is an int in Python,
+    and a JSON NaN or Infinity is a float that is not finite, so both are refused."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return 0 < value <= 1
 
 
 def _check_file(where, index, entry, source, errors):
@@ -140,6 +153,9 @@ def _check_entry(index, entry, names, errors):
 
     if "glow_mask" in entry and entry["glow_mask"] not in GLOW_MASKS:
         errors.append(f"{where}: glow_mask must be one of {', '.join(GLOW_MASKS)}, not {entry['glow_mask']!r}")
+
+    if "roughness_mean" in entry and not roughness_mean_ok(entry["roughness_mean"]):
+        errors.append(f"{where}: roughness_mean must be a number above 0 and at most 1, not {entry['roughness_mean']!r}")
 
     if "files" in entry:
         files = entry["files"]

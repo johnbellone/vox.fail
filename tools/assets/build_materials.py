@@ -17,6 +17,9 @@ white, bright lights the brightest colours. An emission map always wins.
 
     python3 tools/assets/build_materials.py maps --name granite
     python3 tools/assets/build_materials.py maps --name lamp_brass --glow-mask full
+
+A roughness mean (--roughness-mean, a number above 0 and at most 1, or the manifest's roughness_mean
+field when the flag is not given) scales the roughness map so its mean is that value, keeping its detail.
     python3 tools/assets/build_materials.py own --name glass_tint --seed 7 --kind tint
 
 The own kinds are noise from build_blocks.py (its fbm, voronoi and ramp), not from any game or photo.
@@ -102,6 +105,14 @@ SIZES = (1024, 512, 256, 128)
 EDGE_WARN = 0.08
 # Roughness used when the original has no roughness map, and for the own kinds.
 DEFAULT_ROUGHNESS = 0.8
+# A roughness map scaled to a mean (roughness_mean) never goes below this: a perfect mirror (0) would
+# reflect every light, so a target under it comes out at the floor.
+ROUGHNESS_FLOOR = 0.02
+# After the resize the mean is corrected only while it is off by more than this.
+MEAN_TOLERANCE = 0.02
+# Each blend toward the mean can be partly undone by the clip at 1, so one blend may not be enough
+# (a map of mean 0.3 blended to 0.8 comes out near 0.73). The correction stops at MEAN_PASSES.
+MEAN_PASSES = 8
 # Slope scale for normals made from a height map. Not tuned against the engine yet.
 DERIVED_DEPTH = 1.5
 # The largest zip member we read (512 MiB uncompressed), so a bad zip cannot exhaust memory.
@@ -311,15 +322,37 @@ def _warn_edges(name, edge):
         _say(f"warning: {name}: colour edges differ by {edge:.3f} (over {EDGE_WARN}); it may not tile")
 
 
-def maps(name, originals_dir=ORIGINALS, out_dir=MAPS, sizes=SIZES, glow_mask=None):
+def _toward_mean(plane, target):
+    """Scale a roughness plane so its mean is target: plane * target / mean, clipped to the floor and 1.
+    A plane with no roughness at all (mean 0) cannot be scaled, so it becomes the target everywhere."""
+    m = float(plane.mean())
+    if m <= 0:
+        return np.full(plane.shape, target, dtype=np.float64)
+    return np.clip(plane * (target / m), ROUGHNESS_FLOOR, 1.0)
+
+
+def _correct_mean(plane, target):
+    """Blend toward target again, up to MEAN_PASSES times, while the mean is off by more than MEAN_TOLERANCE."""
+    for _ in range(MEAN_PASSES):
+        if abs(float(plane.mean()) - target) <= MEAN_TOLERANCE:
+            break
+        plane = _toward_mean(plane, target)
+    return plane
+
+
+def maps(name, originals_dir=ORIGINALS, out_dir=MAPS, sizes=SIZES, glow_mask=None, roughness_mean=None):
     """Build one material's maps from its originals. Returns a report: name, sources (map kind ->
     file), notes (what was derived or constant), edge_diff (the seams' difference, measured on the
-    largest size) and written (the PNG paths). glow_mask is None, "full" or "bright" (see the module
-    docstring); it applies only when the originals have no emission map."""
+    largest size), roughness_mean (the target, or None) and written (the PNG paths). glow_mask is None,
+    "full" or "bright" (see the module docstring); it applies only when the originals have no emission
+    map. roughness_mean is None or a number above 0 and at most 1: the roughness map is scaled to that
+    mean (detail kept) before it is resized, and once more after the resize if the mean is still off."""
     _check_name(name)
     sizes = tuple(sizes)
     if glow_mask is not None and glow_mask not in materials.GLOW_MASKS:
         raise ValueError(f"{name}: glow_mask must be one of {', '.join(materials.GLOW_MASKS)}, not {glow_mask!r}")
+    if roughness_mean is not None and not materials.roughness_mean_ok(roughness_mean):
+        raise ValueError(f"{name}: roughness_mean must be a number above 0 and at most 1, not {roughness_mean!r}")
     found, notes = _find_inputs(name, originals_dir)
     if "colour" not in found:
         raise ValueError(f"{name}: no colour map in {Path(originals_dir) / name}")
@@ -351,6 +384,13 @@ def maps(name, originals_dir=ORIGINALS, out_dir=MAPS, sizes=SIZES, glow_mask=Non
         notes.append("roughness from the arm map's green")
     else:
         notes.append(f"roughness {DEFAULT_ROUGHNESS} constant")
+    if roughness_mean is not None:
+        if rough is None:
+            # No map to scale: the target is the whole map, at the same size as the colour.
+            rough = np.full((colour.size[1], colour.size[0]), DEFAULT_ROUGHNESS)
+        # The first pass is at the original's size, before the resize to each size below.
+        rough = _toward_mean(rough, roughness_mean)
+        notes.append(f"roughness mean set to {roughness_mean}")
 
     normal = None
     if "normal" in found:
@@ -397,6 +437,9 @@ def maps(name, originals_dir=ORIGINALS, out_dir=MAPS, sizes=SIZES, glow_mask=Non
 
         if rough is not None:
             r = np.clip(_resize(rough, size), 0, 1)
+            if roughness_mean is not None:
+                # The resize and the clip can move the mean; blending again brings it back.
+                r = _correct_mean(r, roughness_mean)
         else:
             r = np.full((size, size), DEFAULT_ROUGHNESS)
 
@@ -429,6 +472,7 @@ def maps(name, originals_dir=ORIGINALS, out_dir=MAPS, sizes=SIZES, glow_mask=Non
         "sources": {kind: label for kind, (label, _, _) in found.items()},
         "notes": notes,
         "edge_diff": edge,
+        "roughness_mean": roughness_mean,
         "written": written,
     }
 
@@ -1163,6 +1207,18 @@ def _manifest_glow_mask(name):
     return None
 
 
+def _manifest_roughness_mean(name):
+    """The roughness_mean the manifest gives a material, or None when it has none or is not listed."""
+    manifest = materials.load()
+    errors = materials.validate(manifest)
+    if errors:
+        raise ValueError("invalid materials manifest: " + "; ".join(errors))
+    for entry in manifest["materials"]:
+        if entry["name"] == name:
+            return entry.get("roughness_mean")
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Make block material maps (see the module docstring).")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1173,6 +1229,8 @@ def main(argv=None):
     m.add_argument("--out", type=Path, default=MAPS)
     m.add_argument("--glow-mask", choices=materials.GLOW_MASKS, default=None,
                    help="glow map when there is no emission map; default: the manifest's glow_mask")
+    m.add_argument("--roughness-mean", type=float, default=None,
+                   help="scale the roughness map to this mean (above 0, at most 1); default: the manifest's roughness_mean")
 
     o = sub.add_parser("own", help="maps made from our own noise")
     o.add_argument("--name", required=True)
@@ -1217,7 +1275,9 @@ def main(argv=None):
     try:
         if args.cmd == "maps":
             glow_mask = args.glow_mask if args.glow_mask is not None else _manifest_glow_mask(args.name)
-            report = maps(args.name, args.originals, args.out, glow_mask=glow_mask)
+            roughness_mean = (args.roughness_mean if args.roughness_mean is not None
+                              else _manifest_roughness_mean(args.name))
+            report = maps(args.name, args.originals, args.out, glow_mask=glow_mask, roughness_mean=roughness_mean)
             print(f"{args.name}: {len(report['written'])} files, edge difference {report['edge_diff']:.3f}")
         elif args.cmd == "own":
             report = own_maps(args.name, args.seed, args.kind, args.out)

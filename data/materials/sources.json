@@ -17,6 +17,7 @@
       "notes": "Grass top for the grass block. Photo textures have no grass-edge side, so the sides and bottom use dirt_earth. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.92,
       "source": "ambientcg",
       "tileable": true
     },
@@ -37,6 +38,7 @@
       "notes": "Plain earth. Also the sides and bottom of the grass block and the bottom of the snow block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.95,
       "source": "ambientcg",
       "tileable": true
     },
@@ -57,6 +59,7 @@
       "notes": "Pale beach sand with fine ripples. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.97,
       "source": "ambientcg",
       "tileable": true
     },
@@ -77,6 +80,7 @@
       "notes": "Loose small pebbles. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
       "source": "ambientcg",
       "tileable": true
     },
@@ -97,6 +101,7 @@
       "notes": "Clean snow. The snow block uses it on top and on its sides. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.55,
       "source": "ambientcg",
       "tileable": true
     },
@@ -117,6 +122,7 @@
       "notes": "Plain dark grey rock with fine cracks. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.8,
       "source": "ambientcg",
       "tileable": true
     },
@@ -137,6 +143,7 @@
       "notes": "Rough stone setts with moss in the gaps, no mortar bed. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.85,
       "source": "ambientcg",
       "tileable": true
     },
@@ -157,6 +164,7 @@
       "notes": "Fired clay bricks with light mortar. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.88,
       "source": "ambientcg",
       "tileable": true
     },
@@ -177,6 +185,7 @@
       "notes": "Dark blue-black rock chosen for the glassy dark look. The gloss comes from the block's roughness. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.16,
       "source": "ambientcg",
       "tileable": true
     },
@@ -197,6 +206,7 @@
       "notes": "Dark grey rock in horizontal bands. Used on every face of the basalt block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.88,
       "source": "ambientcg",
       "tileable": true
     },
@@ -217,6 +227,7 @@
       "notes": "Fine grey-brown granular ground for ash. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.97,
       "source": "ambientcg",
       "tileable": true
     },
@@ -237,6 +248,7 @@
       "notes": "Warm tan boards. Has a metalness map that the pipeline does not read. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
       "source": "ambientcg",
       "tileable": true
     },
@@ -257,6 +269,7 @@
       "notes": "Brown bark for the sides of the log block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
       "source": "ambientcg",
       "tileable": true
     },
@@ -297,6 +310,7 @@
       "notes": "Dense green leafy surface (ambientCG's moss), used as leaves because no tileable leaf canopy exists in the CC0 sets checked. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
       "source": "ambientcg",
       "tileable": true
     },
@@ -317,6 +331,7 @@
       "notes": "Plain grey poured concrete. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
       "source": "ambientcg",
       "tileable": true
     },
@@ -337,6 +352,7 @@
       "notes": "Brushed grey steel. Has a metalness map that the pipeline does not read. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.35,
       "source": "ambientcg",
       "tileable": true
     },
@@ -357,6 +373,7 @@
       "notes": "Glossy white tiles with grout lines. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.22,
       "source": "ambientcg",
       "tileable": true
     },
@@ -378,6 +395,7 @@
       "notes": "Matte brass for the lamp. ambientCG has no emission map for it, so the pipeline makes the glow mask. Has a metalness map that the pipeline does not read. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.5,
       "source": "ambientcg",
       "tileable": true
     },
@@ -398,6 +416,7 @@
       "notes": "Pale cream polished marble for the pearl block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.22,
       "source": "ambientcg",
       "tileable": true
     },
@@ -419,6 +438,7 @@
       "notes": "Soft grey plaster for the lumen panel. It has no emission map, so the pipeline makes the glow mask. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.3,
       "source": "ambientcg",
       "tileable": true
     },
@@ -440,6 +460,7 @@
       "notes": "Green and white translucent crystal facets (ambientCG Ice002). It has no emission map, so the pipeline makes the glow mask. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.1,
       "source": "ambientcg",
       "tileable": true
     },
@@ -460,6 +481,7 @@
       "notes": "Dark crust with glowing cracks. Has an _Emission map, which the pipeline reads as the glow mask. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
       "source": "ambientcg",
       "tileable": true
     },

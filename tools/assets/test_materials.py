@@ -143,6 +143,15 @@ def test_empty_manifest_passes():
     assert materials.validate(manifest()) == [], materials.validate(manifest())
 
 
+def test_roughness_mean_field_is_optional_and_checked():
+    ok = entry(roughness_mean=0.92)
+    assert materials.validate(manifest(ok)) == [], materials.validate(manifest(ok))
+    assert materials.validate(manifest(entry(roughness_mean=1))) == []
+    for bad in (0, -0.1, 1.5, float("nan"), float("inf"), True, "0.5", None):
+        errors = materials.validate(manifest(entry(roughness_mean=bad)))
+        assert any("roughness_mean" in e for e in errors), (bad, errors)
+
+
 def test_repo_manifest_passes():
     path = materials.MANIFEST
     data = materials.load(path)
@@ -1023,6 +1032,76 @@ def test_16_bit_roughness_keeps_its_values():
         r = np.asarray(Image.open(Path(d) / "out" / "sixteen" / "128" / "rough.png"), dtype=np.float64)
         # Half of 65535 is half of full scale: about 128 of 255, not clipped to 255.
         assert np.abs(r - 0.5 * 255).max() <= 1, (r.min(), r.max())
+
+
+def _rough_source(d, name, rough=None):
+    """A colour map and, when given, a roughness map (uint8 floats 0 to 1) in d/src/<name>."""
+    src = Path(d) / "src" / name
+    src.mkdir(parents=True)
+    (src / f"{name}_diff_1k.png").write_bytes(_png_bytes(_noise_rgb(256)))
+    if rough is not None:
+        (src / f"{name}_rough_1k.png").write_bytes(_png_bytes(np.round(rough * 255).astype(np.uint8)))
+    return Path(d) / "src"
+
+
+def _mean_std(path):
+    r = np.asarray(Image.open(path), dtype=np.float64) / 255
+    return float(r.mean()), float(r.std())
+
+
+def test_roughness_mean_sets_the_mean_and_keeps_detail():
+    with tempfile.TemporaryDirectory() as d:
+        # A roughness map with detail and a mean near 0.3.
+        rough = np.random.default_rng(11).random((256, 256)) * 0.6
+        src = _rough_source(d, "detailed", rough)
+        for target in (0.8, 0.2):
+            out = Path(d) / f"out_{target}"
+            with contextlib.redirect_stderr(io.StringIO()):
+                report = build_materials.maps("detailed", src, out, sizes=(256, 128), roughness_mean=target)
+            assert report["roughness_mean"] == target, report["roughness_mean"]
+            for size in (256, 128):
+                mean, std = _mean_std(out / "detailed" / str(size) / "rough.png")
+                assert abs(mean - target) <= 0.03, (target, size, mean)
+                assert std > 0.01, (target, size, std)
+
+
+def test_roughness_mean_sets_a_constant_when_there_is_no_map():
+    with tempfile.TemporaryDirectory() as d:
+        src = _rough_source(d, "plain")
+        out = Path(d) / "out"
+        with contextlib.redirect_stderr(io.StringIO()):
+            build_materials.maps("plain", src, out, sizes=(128,), roughness_mean=0.3)
+        mean, std = _mean_std(out / "plain" / "128" / "rough.png")
+        assert abs(mean - 0.3) <= 0.03, mean
+        # No detail to keep: every pixel is the same, up to float noise in the std.
+        assert std < 1e-9, std
+
+
+def test_no_roughness_mean_keeps_the_original_roughness():
+    with tempfile.TemporaryDirectory() as d:
+        rough = np.random.default_rng(12).random((256, 256)) * 0.6
+        src = _rough_source(d, "kept", rough)
+        out = Path(d) / "out"
+        with contextlib.redirect_stderr(io.StringIO()):
+            report = build_materials.maps("kept", src, out, sizes=(128,))
+        assert report["roughness_mean"] is None
+        mean, _ = _mean_std(out / "kept" / "128" / "rough.png")
+        assert abs(mean - 0.3) <= 0.03, mean
+
+
+def test_roughness_mean_bad_value_is_refused():
+    with tempfile.TemporaryDirectory() as d:
+        src = _rough_source(d, "bad")
+        for bad in (0, -0.5, 1.2, float("nan"), float("inf"), True, "0.5"):
+            out = Path(d) / "out"
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    build_materials.maps("bad", src, out, sizes=(128,), roughness_mean=bad)
+            except ValueError as e:
+                assert "roughness_mean" in str(e), str(e)
+            else:
+                raise AssertionError(f"maps() must refuse roughness_mean={bad!r}")
+            assert not out.exists(), "nothing may be written for a refused value"
 
 
 def test_map_of_another_size_is_refused():
