@@ -4,7 +4,8 @@
 //! manifest and, given the folder, check every file's length and hash. `upload --dry-run` checks a
 //! signed manifest and its folder, then prints the commands that put them in R2; it runs none. The rules are in
 //! `vox_core::pack`; this tool reads files and prints. `sign` signs a manifest with a key file, and `keygen` makes
-//! one; a key file never belongs in the repository.
+//! one; a key file never belongs in the repository. `publishers sign` builds and signs the publisher
+//! list (resource-packs.md section 5).
 //!
 //! How `build` picks a file's kind (resource-packs.md section 2). The first matching row wins;
 //! a file that matches no row is refused, so the list of kinds stays closed.
@@ -31,6 +32,7 @@ use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use vox_core::{
@@ -44,6 +46,7 @@ const USAGE: &str = "usage:
   vox-pack verify [--unsigned] [--official --official-key <hex>] <file> [<dir>]
   vox-pack sign <manifest> --key <file>
   vox-pack keygen --out <file>
+  vox-pack publishers sign --key <file> <list.txt> [--previous <signed list>] [--out <file>]
   vox-pack upload <signed> <dir> --dry-run [--bucket <name>]";
 
 /// How much of a file is read at a time when hashing it.
@@ -85,6 +88,7 @@ fn main() -> ExitCode {
         "verify" => verify_cmd(args),
         "sign" => sign_cmd(args),
         "keygen" => keygen_cmd(args),
+        "publishers" => publishers_cmd(args),
         "upload" => upload_cmd(args),
         _ => Err(Stop::Usage(format!("unknown command {command}"))),
     };
@@ -112,6 +116,7 @@ struct Opts {
     official: bool,
     official_key: Option<String>,
     key: Option<PathBuf>,
+    previous: Option<PathBuf>,
     dry_run: bool,
     bucket: Option<String>,
     files: Vec<PathBuf>,
@@ -128,6 +133,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, Stop> {
             "--out" => o.out = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--official-key" => o.official_key = Some(value(&mut args, &arg)?),
             "--key" => o.key = Some(PathBuf::from(value(&mut args, &arg)?)),
+            "--previous" => o.previous = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--bucket" => o.bucket = Some(value(&mut args, &arg)?),
             "--dry-run" => o.dry_run = true,
             "--unsigned" => o.unsigned = true,
@@ -154,6 +160,7 @@ fn reject_unless(o: &Opts, cmd: &str, allowed: &[&str]) -> Result<(), Stop> {
         ("--official", o.official),
         ("--official-key", o.official_key.is_some()),
         ("--key", o.key.is_some()),
+        ("--previous", o.previous.is_some()),
         ("--bucket", o.bucket.is_some()),
         ("--dry-run", o.dry_run),
     ];
@@ -230,17 +237,26 @@ fn verify_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
 /// and reading stops one byte past that, so a file that grows meanwhile cannot fill memory.
 /// `pack::verify` and `pack::decode` refuse anything over their own caps.
 fn read(path: &Path) -> Result<Vec<u8>, String> {
+    read_capped(path, MANIFEST_READ_CAP)
+}
+
+/// Reads a regular file of at most `cap` bytes. The same guard as [`read`]: a longer file is refused
+/// before it is read, and a file that grows while it is read is refused too.
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     let at = path.display();
     let file = fs::File::open(path).map_err(|e| format!("{at}: {e}"))?;
     let meta = file.metadata().map_err(|e| format!("{at}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{at}: not a plain file"));
     }
-    if meta.len() > MANIFEST_READ_CAP {
-        return Err(format!("{at}: {} bytes; a manifest is at most {MANIFEST_READ_CAP}", meta.len()));
+    if meta.len() > cap {
+        return Err(format!("{at}: {} bytes; at most {cap} are allowed", meta.len()));
     }
     let mut bytes = Vec::new();
-    file.take(MANIFEST_READ_CAP + 1).read_to_end(&mut bytes).map_err(|e| format!("{at}: {e}"))?;
+    file.take(cap + 1).read_to_end(&mut bytes).map_err(|e| format!("{at}: {e}"))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!("{at}: grew past {cap} bytes while it was read"));
+    }
     Ok(bytes)
 }
 
@@ -632,6 +648,123 @@ fn keygen_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
     let public = keygen_file(&out)?;
     println!("wrote {} (keep it out of the repository)\npublic {public}", out.display());
     Ok(())
+}
+
+/// `publishers sign --key <file> <list.txt> [--previous <signed list>] [--out <file>]`: builds the
+/// publisher list from its text and signs it with the official key (resource-packs.md section 5).
+fn publishers_cmd(mut args: impl Iterator<Item = String>) -> Result<(), Stop> {
+    match args.next().as_deref() {
+        Some("sign") => {}
+        Some(other) => return Err(usage(&format!("unknown publishers command {other}"))),
+        None => return Err(usage("publishers needs a command: sign")),
+    }
+    let o = parse(args)?;
+    reject_unless(&o, "publishers sign", &["--key", "--previous", "--out"])?;
+    let [list_file] = o.files.as_slice() else {
+        return Err(usage("publishers sign needs one list file"));
+    };
+    let key = o.key.ok_or_else(|| usage("publishers sign needs --key <file>"))?;
+    let (written, list) = sign_list_file(list_file, &key, o.previous.as_deref(), o.out.as_deref())?;
+    println!(
+        "wrote {} (signed)\nserial {}, {} publishers, {} revoked, {} successions",
+        written.display(),
+        list.serial,
+        list.publishers.len(),
+        list.revoked.len(),
+        list.successions.len()
+    );
+    Ok(())
+}
+
+/// Builds the list in `list_file`, signs it with the official key in `key_file` and writes it to
+/// `out` (default: `<list>.signed`). The serial is one more than `previous`'s, which must verify
+/// with the same official key; without `previous` the serial is 1. The signed bytes are checked
+/// with `pack::verify_list` before they are written.
+fn sign_list_file(
+    list_file: &Path,
+    key_file: &Path,
+    previous: Option<&Path>,
+    out: Option<&Path>,
+) -> Result<(PathBuf, pack::PublisherList), String> {
+    refuse_in_work_tree(key_file)?;
+    let mut seed = read_key(key_file)?;
+    let key = auth::key_from_seed(seed);
+    seed.fill(0);
+    let official = key.verifying_key().to_bytes();
+    let serial = match previous {
+        Some(path) => {
+            let bytes = read_capped(path, pack::MAX_LIST_BYTES as u64)?;
+            let old = pack::verify_list(&bytes, &official).map_err(|e| format!("{}: {e}", path.display()))?;
+            old.serial.checked_add(1).ok_or_else(|| format!("{}: the serial cannot go any higher", path.display()))?
+        }
+        None => 1,
+    };
+    let name = list_file.display().to_string();
+    let text = String::from_utf8(read_capped(list_file, pack::MAX_LIST_BYTES as u64)?)
+        .map_err(|_| format!("{name}: not UTF-8 text"))?;
+    let (publishers, revoked, successions) = parse_list_text(&name, &text)?;
+    let issued = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "the clock is set before 1970".to_string())?
+        .as_secs();
+    let list = pack::PublisherList { serial, issued, publishers, revoked, successions };
+    let signed = pack::sign_list(&list, &key)?;
+    let verified = pack::verify_list(&signed, &official)?;
+    let out = match out {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let mut s = list_file.as_os_str().to_os_string();
+            s.push(".signed");
+            PathBuf::from(s)
+        }
+    };
+    fs::write(&out, &signed).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok((out, verified))
+}
+
+/// The parts of a publisher list that come from its text (the serial and the time are set later).
+type ListParts = (Vec<pack::Publisher>, Vec<[u8; 32]>, Vec<pack::Succession>);
+
+/// The list's text, one item per line. `publisher <name> <key> <prefix>` adds an approved publisher,
+/// `revoke <key>` revokes a key, and `succeed <old> <new> <old key file>` makes `new` the successor
+/// of `old`, signed with the old key's file (read like `sign`'s key, so the same git refusal
+/// applies). Blank lines and `#` comment lines are skipped. Any other line is refused with its
+/// number. A name and a key file's path hold no spaces, since each item is split on whitespace.
+fn parse_list_text(name: &str, text: &str) -> Result<ListParts, String> {
+    let mut publishers = Vec::new();
+    let mut revoked = Vec::new();
+    let mut successions = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let at = |msg: &str| format!("{name}:{}: {msg}", i + 1);
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["publisher", who, key, prefix] => {
+                let key = pack::key_from_hex(key).map_err(|e| at(&e))?;
+                publishers.push(pack::Publisher { name: who.to_string(), key, prefix: prefix.to_string() });
+            }
+            ["revoke", key] => revoked.push(pack::key_from_hex(key).map_err(|e| at(&e))?),
+            ["succeed", old, new, key_file] => {
+                let old = pack::key_from_hex(old).map_err(|e| at(&e))?;
+                let new = pack::key_from_hex(new).map_err(|e| at(&e))?;
+                let path = Path::new(key_file);
+                refuse_in_work_tree(path).map_err(|e| at(&e))?;
+                let mut seed = read_key(path).map_err(|e| at(&e))?;
+                let signer = auth::key_from_seed(seed);
+                seed.fill(0);
+                if signer.verifying_key().to_bytes() != old {
+                    return Err(at(&format!("{key_file} is not the old key's file")));
+                }
+                successions.push(pack::succession(&signer, &new));
+            }
+            ["publisher" | "revoke" | "succeed", ..] => return Err(at("wrong number of words for this line")),
+            _ => return Err(at("unknown line; the lines are publisher, revoke and succeed")),
+        }
+    }
+    Ok((publishers, revoked, successions))
 }
 
 /// Signs the unsigned manifest at `manifest` with the seed in `key_path`, and writes the signed
@@ -1200,5 +1333,176 @@ mod upload {
         assert!(check_bucket("vox-packs").is_ok());
         assert!(check_bucket("Vox Packs").is_err());
         assert!(check_bucket("").is_err());
+    }
+}
+
+/// `publishers sign`: the list's text, the serial, the succession and the refusals. Each test works
+/// in its own folder under the system temp dir.
+#[cfg(test)]
+mod publishers {
+    use super::*;
+
+    fn setup(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("vox-pack-publishers-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temp folder");
+        root
+    }
+
+    /// Makes a key file at `root/<name>` and returns its public key as hex.
+    fn key(root: &Path, name: &str) -> String {
+        keygen_file(&root.join(name)).expect("keygen")
+    }
+
+    fn write_list(root: &Path, text: &str) -> PathBuf {
+        let path = root.join("list.txt");
+        fs::write(&path, text).expect("list file");
+        path
+    }
+
+    #[test]
+    fn a_list_signs_and_verifies() {
+        let root = setup("sign");
+        let official_file = root.join("official.txt");
+        let official = keygen_file(&official_file).expect("keygen");
+        let alice = key(&root, "alice.txt");
+        let list = write_list(&root, &format!("# approved\n\npublisher alice {alice} alice\n"));
+        let (signed, parsed) = sign_list_file(&list, &official_file, None, None).expect("sign");
+        assert_eq!(signed, root.join("list.txt.signed"));
+        let bytes = fs::read(&signed).expect("signed list");
+        let verified = pack::verify_list(&bytes, &pack::key_from_hex(&official).expect("hex")).expect("verifies");
+        assert_eq!(verified, parsed);
+        assert_eq!(verified.serial, 1, "no previous list: serial 1");
+        assert_eq!(verified.publishers.len(), 1);
+        assert_eq!(verified.publishers[0].name, "alice");
+        assert_eq!(verified.publishers[0].prefix, "alice");
+        assert!(verified.revoked.is_empty() && verified.successions.is_empty());
+        assert!(verified.issued > 0, "issued is the clock's Unix time");
+    }
+
+    #[test]
+    fn serial_goes_up_from_the_previous_list() {
+        let root = setup("serial");
+        let official_file = root.join("official.txt");
+        let official = keygen_file(&official_file).expect("keygen");
+        let alice = key(&root, "alice.txt");
+        let bob = key(&root, "bob.txt");
+        let first = write_list(&root, &format!("publisher alice {alice} alice\n"));
+        let (signed, _) = sign_list_file(&first, &official_file, None, None).expect("first");
+        let second = root.join("second.txt");
+        fs::write(&second, format!("publisher alice {alice} alice\npublisher bob {bob} bob\n")).expect("list");
+        let out = root.join("second.signed");
+        let (written, list) = sign_list_file(&second, &official_file, Some(&signed), Some(&out)).expect("second");
+        assert_eq!(written, out);
+        assert_eq!(list.serial, 2);
+        assert_eq!(list.publishers.len(), 2);
+        let bytes = fs::read(&out).expect("signed list");
+        let verified = pack::verify_list(&bytes, &pack::key_from_hex(&official).expect("hex")).expect("verifies");
+        assert_eq!(verified.serial, 2);
+
+        // a previous list signed by another official key cannot be the base
+        let other = root.join("other.txt");
+        keygen_file(&other).expect("keygen");
+        let err = sign_list_file(&second, &other, Some(&signed), None).expect_err("another official key");
+        assert!(err.contains("signed by the official key"), "{err}");
+    }
+
+    #[test]
+    fn a_clashing_prefix_is_refused() {
+        let root = setup("clash");
+        let official = root.join("official.txt");
+        keygen_file(&official).expect("keygen");
+        let a = key(&root, "a.txt");
+        let b = key(&root, "b.txt");
+        for text in [
+            format!("publisher a {a} game\npublisher b {b} game-tools\n"),
+            format!("publisher a {a} vox-extra\n"),
+        ] {
+            let list = write_list(&root, &text);
+            let err = sign_list_file(&list, &official, None, None).expect_err("a clash is refused");
+            assert!(err.contains("clashes"), "{err}");
+        }
+        assert!(!root.join("list.txt.signed").exists(), "nothing is written");
+    }
+
+    #[test]
+    fn a_succession_signed_by_the_old_key_verifies() {
+        let root = setup("succeed");
+        let official_file = root.join("official.txt");
+        let official = keygen_file(&official_file).expect("keygen");
+        let old = key(&root, "old.txt");
+        let new = key(&root, "new.txt");
+        let list = write_list(
+            &root,
+            &format!(
+                "publisher oldname {old} oldname\npublisher newname {new} newname\nsucceed {old} {new} {}\n",
+                root.join("old.txt").display()
+            ),
+        );
+        let (signed, parsed) = sign_list_file(&list, &official_file, None, None).expect("sign");
+        let bytes = fs::read(&signed).expect("signed list");
+        let verified = pack::verify_list(&bytes, &pack::key_from_hex(&official).expect("hex")).expect("verifies");
+        assert_eq!(verified, parsed);
+        assert_eq!(verified.successions.len(), 1);
+        assert_eq!(pack::key_hex(&verified.successions[0].old), old);
+        assert_eq!(pack::key_hex(&verified.successions[0].new), new);
+
+        // another key's file cannot make the succession: it must be the old key's
+        let list = write_list(
+            &root,
+            &format!("publisher newname {new} newname\nsucceed {old} {new} {}\n", root.join("new.txt").display()),
+        );
+        let err = sign_list_file(&list, &official_file, None, None).expect_err("not the old key");
+        assert!(err.contains(":2: ") && err.contains("not the old key"), "{err}");
+    }
+
+    #[test]
+    fn a_bad_line_reports_its_number() {
+        let root = setup("line");
+        let official = root.join("official.txt");
+        keygen_file(&official).expect("keygen");
+        let a = key(&root, "a.txt");
+        let zeros = "zz".repeat(32);
+        for (text, line) in [
+            (format!("# approved\n\npublisher a {a} a\nfrobnicate x\n"), 4),
+            (format!("publisher a {a} a extra\n"), 1),
+            (format!("publisher a {a}\n"), 1),
+            (format!("revoke {zeros}\n"), 1),
+            (format!("publisher a {a} a\nrevoke ABCD\n"), 2),
+        ] {
+            let list = write_list(&root, &text);
+            let err = sign_list_file(&list, &official, None, None).expect_err("a bad line is refused");
+            assert!(err.starts_with(&format!("{}:{line}: ", list.display())), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_key_in_a_git_work_tree_is_refused() {
+        let root = setup("git");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).expect("a work tree");
+        let spare = root.join("spare.txt");
+        let a = keygen_file(&spare).expect("keygen");
+
+        // the official key
+        let official_in_repo = repo.join("official.txt");
+        fs::copy(&spare, &official_in_repo).expect("copy the key in");
+        let list = write_list(&root, &format!("publisher a {a} a\n"));
+        let err = sign_list_file(&list, &official_in_repo, None, None).expect_err("refused");
+        assert!(err.contains("git work tree"), "{err}");
+
+        // a succession's old key
+        let official = root.join("official.txt");
+        keygen_file(&official).expect("keygen");
+        let old_in_repo = repo.join("old.txt");
+        fs::copy(&spare, &old_in_repo).expect("copy the key in");
+        let new = key(&root, "new.txt");
+        let list = write_list(
+            &root,
+            &format!("publisher n {new} n\nsucceed {a} {new} {}\n", old_in_repo.display()),
+        );
+        let err = sign_list_file(&list, &official, None, None).expect_err("refused");
+        assert!(err.contains("git work tree"), "{err}");
+        assert!(!root.join("list.txt.signed").exists(), "nothing is written");
     }
 }
