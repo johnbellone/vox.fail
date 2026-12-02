@@ -87,6 +87,10 @@ pub struct BlockDef {
     /// labels for rules to read; nothing reads them yet
     #[serde(default)]
     pub tags: Vec<String>,
+    /// the block wheel's group (`natural`, `stone`, `wood`, ...): its pages hold only blocks of
+    /// one group, and a block without one comes first
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 fn rough() -> f32 {
@@ -1491,10 +1495,11 @@ mod tests {
         assert!(pal.def(pal.id("lamp").unwrap()).unwrap().glow > 0.0);
         assert_eq!(pal.def(pal.id("grass").unwrap()).unwrap().bottom(), "dirt_earth");
         assert_eq!(pal.def(pal.id("grass").unwrap()).unwrap().side_covered.as_deref(), Some("dirt_earth"));
-        // only glass, water and fire still name atlas tiles; every other face is a material
+        // only the glass-like blocks' legacy tiles (glass, the tinted glass and ice, water, fire) still
+        // name atlas tiles; every other face is a material
         let mut legacy: Vec<String> = pal.tiles().into_iter().filter(|t| index.slot(t).is_none()).collect();
         legacy.sort();
-        assert_eq!(legacy, vec!["fire", "glass", "water"]);
+        assert_eq!(legacy, vec!["fire", "glass", "glass_black", "glass_blue", "glass_brown", "glass_cyan", "glass_green", "glass_grey", "glass_light_blue", "glass_light_grey", "glass_lime", "glass_magenta", "glass_orange", "glass_pink", "glass_purple", "glass_red", "glass_white", "glass_yellow", "ice", "water"]);
     }
 
     #[test]
@@ -1503,7 +1508,7 @@ mod tests {
         // the atlas holds only the tiles of face names that are not materials
         let mut names: Vec<String> = a.rects.keys().cloned().collect();
         names.sort();
-        assert_eq!(names, vec!["fire", "glass", "water"]);
+        assert_eq!(names, vec!["fire", "glass", "glass_black", "glass_blue", "glass_brown", "glass_cyan", "glass_green", "glass_grey", "glass_light_blue", "glass_light_grey", "glass_lime", "glass_magenta", "glass_orange", "glass_pink", "glass_purple", "glass_red", "glass_white", "glass_yellow", "ice", "water"]);
         let bytes: usize = (0..MIPS).map(|m| (a.width >> m) * (a.height >> m) * 4).sum();
         assert_eq!(a.colour.len(), bytes);
         assert_eq!(a.normal.len(), bytes);

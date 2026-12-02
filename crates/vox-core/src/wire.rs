@@ -606,6 +606,30 @@ mod tests {
     }
 
     #[test]
+    fn a_welcome_with_the_full_palette_fits_one_message() {
+        // the palette a world sends is the block names in data/blocks.json, in id order
+        let names = crate::palette_names(include_str!("../../../data/blocks.json")).unwrap();
+        let welcome = |palette: Vec<String>| ToClient::Welcome {
+            you: 0,
+            world: "void".into(),
+            palette,
+            block_size: crate::BLOCK_M,
+            bounds: Bounds::default(),
+            spawn: [0.0; 3],
+            settings: String::new(),
+            name: String::new(),
+            packs: vec![],
+        };
+        // n copies of the names, each copy's names told apart by a suffix
+        let copies = |n: usize| -> Vec<String> { (0..n).flat_map(|k| names.iter().map(move |name| format!("{name}_{k}"))).collect() };
+        let real = encode(&welcome(names.clone())).len();
+        assert!(real < MAX_MESSAGE, "the full palette ({} names) is {real} bytes", names.len());
+        // room for shape variants: eight times the names
+        let eight = encode(&welcome(copies(8))).len();
+        assert!(eight < MAX_MESSAGE, "eight times the palette ({} names) is {eight} bytes", names.len() * 8);
+    }
+
+    #[test]
     fn garbage_is_an_error() {
         assert!(decode::<ToServer>(&[250, 1, 2]).is_err());
         assert!(decode::<ToClient>(&[]).is_err());

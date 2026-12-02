@@ -3,7 +3,7 @@
 //!
 //! - the **block wheel** (left bumper, Tab): the world's quick blocks round the top, and two
 //!   sectors at the bottom, *All blocks* and *Props*, each opening a second wheel of every block
-//!   in the world or every prop it accepts, sixteen to a page;
+//!   in the world (by group) or every prop it accepts, sixteen to a page;
 //! - the **emote wheel** (right bumper, G): see [`crate::emote`].
 //!
 //! One wheel is open at a time ([`Wheels`]); while it is, the player doesn't look round, walk or
@@ -231,9 +231,40 @@ fn steer(pointer: Vec2, actions: &Actions) -> Vec2 {
     p
 }
 
-/// Every block of this world you can hold (not water and the like), for the All blocks wheel.
-fn all_blocks(w: &WorldClient) -> Vec<u16> {
-    w.block_ids().filter(|id| !w.is_liquid(*id)).collect()
+/// The pages of the All blocks wheel: every block of this world you can hold (not water and the
+/// like), grouped by the palette's `group` (see [`block_pages`]).
+fn all_pages(w: &WorldClient, blocks: &Blocks) -> Vec<Vec<u16>> {
+    let pal = blocks.palette.as_ref();
+    let grouped: Vec<(u16, Option<&str>)> = w
+        .block_ids()
+        .filter(|id| !w.is_liquid(*id))
+        .map(|id| {
+            let group = pal.and_then(|p| p.id(w.block_name(id)).and_then(|i| p.def(i))).and_then(|d| d.group.as_deref());
+            (id, group)
+        })
+        .collect();
+    block_pages(&grouped)
+}
+
+/// The block wheel's pages from `(id, group)` in id order. Blocks without a group come first; then
+/// each group, in the order its first block appears. A group starts a new page, so no page mixes
+/// groups, and a page holds at most [`PER_PAGE`].
+pub fn block_pages(blocks: &[(u16, Option<&str>)]) -> Vec<Vec<u16>> {
+    let mut groups: Vec<Option<&str>> = Vec::new();
+    for (_, g) in blocks {
+        if !groups.contains(g) {
+            groups.push(*g);
+        }
+    }
+    // a stable sort keeps the groups in first-appearance order, and `None` sorts first
+    groups.sort_by_key(|g| g.is_some());
+    groups
+        .iter()
+        .flat_map(|g| {
+            let ids: Vec<u16> = blocks.iter().filter(|(_, h)| h == g).map(|(id, _)| *id).collect();
+            ids.chunks(PER_PAGE).map(<[u16]>::to_vec).collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// Pages to turn this frame: the left stick (or the d-pad, or the arrows) right or left, and the
@@ -259,6 +290,7 @@ pub fn block_wheel(
     mut st: ResMut<BlockWheel>,
     mut w: ResMut<WorldClient>,
     mut props: ResMut<PropMenu>,
+    blocks: Res<Blocks>,
     edit: Option<Res<crate::editor::camera::EditFly>>,
 ) {
     // in edit mode the wheels stay shut: the mouse and stick fly the edit camera
@@ -307,19 +339,25 @@ pub fn block_wheel(
                 if m == More::Props {
                     props.refresh();
                 }
-                let len = match m {
-                    More::All => all_blocks(&w).len(),
-                    More::Props => props.props.len(),
+                // a page never mixes block groups, so the All blocks pages are not all full
+                let all = if m == More::All { all_pages(&w, &blocks) } else { Vec::new() };
+                let count = match m {
+                    More::All => all.len().max(1),
+                    More::Props => pages(props.props.len()),
                 };
                 let turn = page_turn(actions.nav, actions.scroll);
                 if turn != 0 {
-                    page = (page as i32 + turn).rem_euclid(pages(len) as i32) as usize;
+                    page = (page as i32 + turn).rem_euclid(count as i32) as usize;
                 }
                 if actions.just_pressed(Action::Back) {
                     st.more = None;
                     st.pointer = Vec2::ZERO;
                 } else {
-                    let choice = wheel_choice(st.pointer, page_len(len, page));
+                    let on_page = match m {
+                        More::All => all.get(page).map_or(0, Vec::len),
+                        More::Props => page_len(props.props.len(), page),
+                    };
+                    let choice = wheel_choice(st.pointer, on_page);
                     st.more = Some((m, page, choice));
                 }
             }
@@ -330,7 +368,7 @@ pub fn block_wheel(
     wheels.open = None;
     match st.more {
         Some((More::All, page, Some(c))) => {
-            if let Some(id) = all_blocks(&w).get(page * PER_PAGE + c).copied() {
+            if let Some(id) = all_pages(&w, &blocks).get(page).and_then(|p| p.get(c)).copied() {
                 // as the inventory screen does: into the current quick slot
                 let slot = w.slot;
                 w.set_hotbar(slot, id);
@@ -396,27 +434,32 @@ pub fn block_wheel_view(
         }
         Some((m, page, choice)) => {
             v.radius = MORE_RADIUS;
-            let ids = if m == More::All { all_blocks(&w) } else { Vec::new() };
-            let (len, title) = match m {
-                More::All => (ids.len(), "All blocks"),
-                More::Props => (props.props.len(), "Props"),
+            // this page's blocks (All), or the props by page (Props)
+            let all = if m == More::All { all_pages(&w, &blocks) } else { Vec::new() };
+            let ids: Vec<u16> = all.get(page).cloned().unwrap_or_default();
+            let (len, count, title) = match m {
+                More::All => (all.iter().map(Vec::len).sum::<usize>(), all.len().max(1), "All blocks"),
+                More::Props => (props.props.len(), pages(props.props.len()), "Props"),
             };
-            let on_page = page_len(len, page);
+            let on_page = match m {
+                More::All => ids.len(),
+                More::Props => page_len(len, page),
+            };
             for i in 0..on_page {
                 let k = page * PER_PAGE + i;
                 let (icon, label) = match m {
-                    More::All => (ids.get(k).and_then(|id| icons.get(*id, &w, &blocks, &assets)), String::new()),
+                    More::All => (ids.get(i).and_then(|id| icons.get(*id, &w, &blocks, &assets)), String::new()),
                     More::Props => (None, props.props.get(k).map(|p| p.name.clone()).unwrap_or_default()),
                 };
                 v.slots.push(SlotView { at: wheel_spot(i, on_page, MORE_RADIUS), icon, label, picked: choice == Some(i) });
             }
             v.centre = match (m, choice) {
-                (More::All, Some(c)) => ids.get(page * PER_PAGE + c).map(|b| pretty(w.block_name(*b))).unwrap_or_default(),
+                (More::All, Some(c)) => ids.get(c).map(|b| pretty(w.block_name(*b))).unwrap_or_default(),
                 (More::Props, Some(c)) => props.props.get(page * PER_PAGE + c).map(|p| p.name.clone()).unwrap_or_default(),
                 _ if len == 0 => format!("No {}", title.to_lowercase()),
                 _ => title.to_string(),
             };
-            v.hint = if pages(len) > 1 { format!("Page {} of {}: turn with the left stick or the mouse wheel", page + 1, pages(len)) } else { String::new() };
+            v.hint = if count > 1 { format!("Page {} of {}: turn with the left stick or the mouse wheel", page + 1, count) } else { String::new() };
         }
     }
     if *view != v {
@@ -673,6 +716,22 @@ mod tests {
         assert_eq!(page_turn(None, -3.0), 1, "the wheel down turns on");
         assert_eq!(page_turn(None, 1.0), -1);
         assert_eq!(page_turn(None, f32::NAN), 0);
+    }
+
+    #[test]
+    fn block_pages_put_ungrouped_first_and_never_mix_groups() {
+        // 1 and 3 have no group; stone is first seen at 2, wood at 4, ore at 6 (twenty of them)
+        let mut blocks: Vec<(u16, Option<&str>)> = vec![(1, None), (2, Some("stone")), (3, None), (4, Some("wood")), (5, Some("stone"))];
+        blocks.extend((6..=25).map(|id| (id, Some("ore"))));
+        assert_eq!(
+            block_pages(&blocks),
+            vec![vec![1, 3], vec![2, 5], vec![4], (6..=21).collect::<Vec<u16>>(), (22..=25).collect::<Vec<u16>>()],
+        );
+        assert!(block_pages(&[]).is_empty());
+        // seventeen of one group: a full page, then the one left over on a page of its own
+        let full: Vec<(u16, Option<&str>)> = (1..=17).map(|id| (id, Some("colour"))).collect();
+        let pages = block_pages(&full);
+        assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), vec![16, 1]);
     }
 
     #[test]
