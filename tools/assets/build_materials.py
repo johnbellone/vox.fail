@@ -25,10 +25,11 @@ in manifest order, from the manifest and blocks.json).
     python3 tools/assets/build_materials.py fallback --name granite
     python3 tools/assets/build_materials.py index
 
-pack builds the engine's packs: per size and format, one KTX2 array texture per map (one layer per
-material, in the index's order; glow has a layer only for the glowing materials), each named by the
-BLAKE3 hash of its bytes, and packs.json listing them. It needs ctt, b3sum and ktx on the PATH, or
-in $CTT, $B3SUM and $KTX (docs/design/block-catalogue-spike-encoder.md has the commands).
+pack builds the engine's packs: per size and format, three KTX2 array textures, colour, normal and
+data (one layer per material, in the index's order). A data layer is R height, G roughness, B the
+glow mask (the luminance of glow.png, 0 without one) and A 255. Each pack is named by the BLAKE3
+hash of its bytes, and packs.json lists them. It needs ctt, b3sum and ktx on the PATH, or in $CTT,
+$B3SUM and $KTX (docs/design/block-catalogue-spike-encoder.md has the commands).
 
     python3 tools/assets/build_materials.py pack [--sizes 1024,512,256,128] [--formats bc,astc,raw]
 
@@ -547,7 +548,6 @@ def index(manifest, blocks_json=BLOCKS, maps_dir=MAPS, out_path=INDEX_OUT):
     blocks = blocks_json.get("blocks", [])
 
     rows = []
-    glow_layer = 0
     for layer, entry in enumerate(manifest["materials"]):
         name = entry["name"]
         _check_name(name)
@@ -557,8 +557,6 @@ def index(manifest, blocks_json=BLOCKS, maps_dir=MAPS, out_path=INDEX_OUT):
         colour = Path(maps_dir) / name / str(FALLBACK_PX) / "colour.png"
         if not colour.is_file():
             raise FileNotFoundError(f"{name}: no {FALLBACK_PX} px colour map at {colour}")
-        # The glow array has a layer only for materials with a glow map; the others are null.
-        has_glow = (Path(maps_dir) / name / str(FALLBACK_PX) / f"{FALLBACK_OPTIONAL}.png").is_file()
         rows.append({
             "name": name,
             "layer": layer,
@@ -568,11 +566,8 @@ def index(manifest, blocks_json=BLOCKS, maps_dir=MAPS, out_path=INDEX_OUT):
             "soak": _number(block, "soak", DEFAULT_SOAK, name),
             "metallic": _number(block, "metallic", DEFAULT_METALLIC, name),
             "glow": _number(block, "glow", DEFAULT_GLOW, name),
-            "glow_layer": glow_layer if has_glow else None,
             "average": _linear_average(colour),
         })
-        if has_glow:
-            glow_layer += 1
 
     table = {"version": 1, "materials": rows}
     path = Path(out_path)
@@ -581,31 +576,27 @@ def index(manifest, blocks_json=BLOCKS, maps_dir=MAPS, out_path=INDEX_OUT):
     return table
 
 
-# Packs. A pack is one KTX2 array texture per (size, format, map). Glow is colour, so it is encoded
-# with the colour arguments. The data maps (normal, height, rough) are linear, except in raw, where
-# ctt gets no colour space (the spike's commands, which were checked with Bevy).
+# Packs. A pack is one KTX2 array texture per (size, format, map): colour, normal and data. The data
+# map is one RGBA image (R height, G roughness, B glow mask, A 255), linear in every format; its
+# colour arguments are the same as the normal map's (the spike's commands, checked with Bevy).
 PACK_SIZES = (1024, 512, 256, 128)
 PACK_FORMATS = ("bc", "astc", "raw")
-PACK_MAPS = ("colour", "normal", "height", "rough")
-PACK_GLOW = "glow"
+PACK_MAPS = ("colour", "normal", "data")
 ENCODINGS = {
     "bc": {
         "colour": ["-f", "bc7", "--output-color-space", "srgb"],
         "normal": ["-f", "bc5", "--input-color-space", "linear"],
-        "height": ["-f", "bc4", "--input-color-space", "linear"],
-        "rough": ["-f", "bc4", "--input-color-space", "linear"],
+        "data": ["-f", "bc7", "--input-color-space", "linear"],
     },
     "astc": {
         "colour": ["-f", "astc_4x4", "--output-color-space", "srgb"],
         "normal": ["-f", "astc_4x4", "--input-color-space", "linear"],
-        "height": ["-f", "astc_4x4", "--input-color-space", "linear"],
-        "rough": ["-f", "astc_4x4", "--input-color-space", "linear"],
+        "data": ["-f", "astc_4x4", "--input-color-space", "linear"],
     },
     "raw": {
         "colour": ["-f", "r8g8b8a8_unorm", "--output-color-space", "srgb"],
         "normal": ["-f", "r8g8_unorm"],
-        "height": ["-f", "r8_unorm"],
-        "rough": ["-f", "r8_unorm"],
+        "data": ["-f", "r8g8b8a8_unorm", "--input-color-space", "linear"],
     },
 }
 # wgpu's default max_texture_array_layers: an array holds at most this many materials.
@@ -636,8 +627,8 @@ def _tools():
 
 
 def _pack_rows(index_path):
-    """The rows of a material table (data/materials.json), checked: names are valid and unique, each
-    row's layer is its position, and the glow layers run 0, 1, ... in row order."""
+    """The rows of a material table (data/materials.json), checked: names are valid and unique, and each
+    row's layer is its position."""
     table = json.loads(Path(index_path).read_text(encoding="utf-8"))
     if not isinstance(table, dict) or table.get("version") != 1 or not isinstance(table.get("materials"), list):
         raise ValueError(f"{index_path}: not a version 1 material table")
@@ -653,10 +644,6 @@ def _pack_rows(index_path):
         seen.add(name)
         if row.get("layer") != i:
             raise ValueError(f"{index_path}: {name} is at row {i} but says layer {row.get('layer')!r}")
-    glowing = [r for r in rows if r.get("glow_layer") is not None]
-    for k, row in enumerate(glowing):
-        if row["glow_layer"] != k:
-            raise ValueError(f"{index_path}: {row['name']} has glow_layer {row['glow_layer']!r}, not {k}")
     return rows
 
 
@@ -684,6 +671,39 @@ def blake3_hex(tools, path):
     return words[0]
 
 
+def _read_map(path, size, mode):
+    """A map file as a numpy array in `mode` ("L" or "RGB"), or ValueError if it is not size by size."""
+    with Image.open(path) as im:
+        im.load()
+        if im.size != (size, size):
+            raise ValueError(f"{path} is {im.size[0]} by {im.size[1]}, not {size} by {size}")
+        return np.asarray(im.convert(mode), dtype=np.float64 if mode == "RGB" else np.uint8)
+
+
+def data_image(name, size, maps_dir, out_path):
+    """Write one material's data map at one size to out_path, an RGBA PNG: R height, G roughness, B the
+    glow mask, A 255. The glow mask is the luminance of the material's glow.png (LUMA, the same weights
+    as the grey conversion elsewhere), or 0 when it has none, so a material that does not glow has
+    B all zero. Returns out_path."""
+    folder = Path(maps_dir) / name / str(size)
+    for kind in ("height", "rough"):
+        if not (folder / f"{kind}.png").is_file():
+            raise ValueError(f"no {kind}.png at {size} px for {name}: {folder / (kind + '.png')}")
+    height = _read_map(folder / "height.png", size, "L")
+    rough = _read_map(folder / "rough.png", size, "L")
+    glow = np.zeros((size, size), dtype=np.uint8)
+    if (folder / "glow.png").is_file():
+        rgb = _read_map(folder / "glow.png", size, "RGB")
+        glow = np.clip(np.round(rgb @ LUMA), 0, 255).astype(np.uint8)
+    out = np.empty((size, size, 4), dtype=np.uint8)
+    out[..., 0] = height
+    out[..., 1] = rough
+    out[..., 2] = glow
+    out[..., 3] = 255
+    Image.fromarray(out, mode="RGBA").save(out_path, format="PNG")
+    return out_path
+
+
 def pack(index_path=INDEX_OUT, maps_dir=MAPS, out_dir=PACKS_OUT, sizes=PACK_SIZES,
          formats=PACK_FORMATS, allow_big=False):
     """Build every pack: for each size and format, one array per map, named <blake3>.ktx2 in out_dir,
@@ -706,8 +726,6 @@ def pack(index_path=INDEX_OUT, maps_dir=MAPS, out_dir=PACKS_OUT, sizes=PACK_SIZE
             f"{len(rows)} materials; an array holds at most {PACK_MAX_LAYERS} layers (wgpu's default)"
         )
     names = [r["name"] for r in rows]
-    glowing = [r["name"] for r in sorted(
-        (r for r in rows if r.get("glow_layer") is not None), key=lambda r: r["glow_layer"])]
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -716,20 +734,20 @@ def pack(index_path=INDEX_OUT, maps_dir=MAPS, out_dir=PACKS_OUT, sizes=PACK_SIZE
         tools = _tools()
         with tempfile.TemporaryDirectory(dir=out) as tmp:
             for size in sizes:
+                # The data maps are made once per size, one RGBA PNG per material, and shared by the formats.
+                data_inputs = [data_image(n, size, maps_dir, Path(tmp) / f"{size}-{n}-data.png") for n in names]
                 for fmt in formats:
-                    for kind in PACK_MAPS + (PACK_GLOW,):
-                        layers = glowing if kind == PACK_GLOW else names
-                        if not layers:
-                            continue
-                        file_name = f"{kind}.png"
-                        inputs = [Path(maps_dir) / n / str(size) / file_name for n in layers]
+                    for kind in PACK_MAPS:
+                        if kind == "data":
+                            inputs = data_inputs
+                        else:
+                            inputs = [Path(maps_dir) / n / str(size) / f"{kind}.png" for n in names]
                         for path in inputs:
                             if not path.is_file():
                                 raise ValueError(f"no {path.name} at {size} px for a {fmt} pack: {path}")
                         label = f"{size} px {fmt} {kind}"
                         tmp_path = Path(tmp) / f"{size}-{fmt}-{kind}.ktx2"
-                        encode_array(tools, ENCODINGS[fmt]["colour" if kind == PACK_GLOW else kind],
-                                     inputs, tmp_path, label)
+                        encode_array(tools, ENCODINGS[fmt][kind], inputs, tmp_path, label)
                         nbytes = tmp_path.stat().st_size
                         if nbytes > PACK_MAX_BYTES:
                             msg = (f"{label} pack is {nbytes} bytes, over {PACK_MAX_BYTES} (25 MiB), "
@@ -739,7 +757,7 @@ def pack(index_path=INDEX_OUT, maps_dir=MAPS, out_dir=PACKS_OUT, sizes=PACK_SIZE
                             _say(f"warning: {msg}")
                         digest = blake3_hex(tools, tmp_path)
                         os.replace(tmp_path, out / f"{digest}.ktx2")
-                        packs.append({"size": size, "format": fmt, "map": kind, "layers": len(layers),
+                        packs.append({"size": size, "format": fmt, "map": kind, "layers": len(names),
                                       "bytes": nbytes, "blake3": digest})
     packs.sort(key=lambda p: (p["size"], p["format"], p["map"]))
     manifest = {"version": PACK_VERSION, "materials": len(rows), "packs": packs}
@@ -996,6 +1014,13 @@ def _fixture_glow(maps_dir, name):
     return _write(folder, "glow.png", rgb)
 
 
+def _fixture_maps(maps_dir):
+    """Make the three fixture materials' maps into maps_dir: their own noise, and fix_glow's glow map."""
+    for name, seed in FIXTURE_MATERIALS:
+        own_maps(name, seed, FIXTURE_KIND, maps_dir, sizes=FIXTURE_SIZES)
+    _fixture_glow(maps_dir, FIXTURE_GLOW)
+
+
 def fixture(out_dir=FIXTURE_OUT):
     """Build the engine's test set into out_dir: each material's 128 px PNGs (<name>.<map>.png), the
     index materials.json (three rows; fix_glow glows), and the raw 128 packs with packs.json in
@@ -1006,9 +1031,7 @@ def fixture(out_dir=FIXTURE_OUT):
     blocks = {"blocks": [dict(b) for b in FIXTURE_BLOCKS]}
     with tempfile.TemporaryDirectory() as tmp:
         maps_dir = Path(tmp) / "maps"
-        for name, seed in FIXTURE_MATERIALS:
-            own_maps(name, seed, FIXTURE_KIND, maps_dir, sizes=FIXTURE_SIZES)
-        _fixture_glow(maps_dir, FIXTURE_GLOW)
+        _fixture_maps(maps_dir)
         for name, _ in FIXTURE_MATERIALS:
             fallback(name, maps_dir, out)
         index_path = out / "materials.json"

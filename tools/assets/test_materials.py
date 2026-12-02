@@ -1078,14 +1078,16 @@ def test_index_rows_from_blocks_and_linear_average():
         assert table["version"] == 1
         assert [r["layer"] for r in rows] == [0, 1], rows
         assert [r["name"] for r in rows] == ["fix_stone", "fix_glow"]
-        # fix_stone is named by no block, so it has the defaults and no glow layer.
+        # fix_stone is named by no block, so it has the defaults.
         assert rows[0]["bump"] == build_materials.DEFAULT_BUMP and rows[0]["glow"] == 0.0
-        assert rows[0]["glow_layer"] is None and rows[0]["tint"] == [1.0, 1.0, 1.0]
+        assert rows[0]["tint"] == [1.0, 1.0, 1.0]
+        # glow_layer served only the old glow array, so the rows do not carry it.
+        assert all("glow_layer" not in r for r in rows), rows
         # The serde defaults of BlockDef (crates/vox-world/src/blocks.rs): relief 0, not 1.
         assert rows[0]["relief"] == 0.0 and rows[0]["soak"] == 0.0 and rows[0]["metallic"] == 0.0
         # fix_glow's values come from the block whose material field names it.
         assert (rows[1]["bump"], rows[1]["relief"], rows[1]["soak"]) == (0.5, 0.4, 0.3)
-        assert (rows[1]["metallic"], rows[1]["glow"], rows[1]["glow_layer"]) == (0.9, 2.0, 0)
+        assert (rows[1]["metallic"], rows[1]["glow"]) == (0.9, 2.0)
 
         expected = ((128 / 255 + 0.055) / 1.055) ** 2.4
         assert abs(expected - 0.2159) < 0.0001, expected
@@ -1185,7 +1187,7 @@ def test_pack_refuses_more_than_256_layers_before_encoding():
     # Needs no tools: the layer check comes before ctt is looked up or run.
     with tempfile.TemporaryDirectory() as d:
         index_path = Path(d) / "materials.json"
-        rows = [{"name": f"m{i}", "layer": i, "glow_layer": None} for i in range(257)]
+        rows = [{"name": f"m{i}", "layer": i} for i in range(257)]
         index_path.write_text(json.dumps({"version": 1, "materials": rows}), encoding="utf-8")
         calls = []
         real = build_materials.encode_array
@@ -1210,8 +1212,8 @@ def test_pack_names_are_blake3_of_the_bytes_and_manifest_lists_them():
         out = Path(d) / "packs"
         man = build_materials.pack(index_path, maps_dir, out, sizes=(128,), formats=("raw", "bc"))
         assert man["version"] == 1 and man["materials"] == 2, man
-        # Four data maps and colour in raw and bc, plus glow (one layer) in each: ten packs.
-        assert len(man["packs"]) == 10, man["packs"]
+        # Three arrays (colour, normal, data) in each of raw and bc: six packs.
+        assert len(man["packs"]) == 6, man["packs"]
         keys = [(p["size"], p["format"], p["map"]) for p in man["packs"]]
         assert keys == sorted(keys), keys
         listed = json.loads((out / "packs.json").read_text(encoding="utf-8"))
@@ -1223,8 +1225,8 @@ def test_pack_names_are_blake3_of_the_bytes_and_manifest_lists_them():
             path = out / f"{p['blake3']}.ktx2"
             assert path.stat().st_size == p["bytes"], p
             assert build_materials.blake3_hex(tools, path) == p["blake3"], p
-            want = 1 if p["map"] == "glow" else 2
-            assert p["layers"] == want, p
+            assert p["layers"] == 2, p
+            assert p["map"] in ("colour", "normal", "data"), p
 
 
 def test_pack_hashes_are_stable_across_runs():
@@ -1546,7 +1548,50 @@ def test_fixture_is_byte_identical_across_two_runs():
             assert files_a[name] == files_b[name], f"{name} differs between two runs"
 
 
-def test_fixture_index_has_three_rows_and_packs_list_five():
+def test_data_image_channels_from_maps():
+    # Needs no tools: data_image only reads the maps. pack_glow's glow map is white, so its mask is 255
+    # (the luminance of white); pack_stone has no glow map, so its mask is 0. R, G and A are height,
+    # roughness and 255 in both.
+    with tempfile.TemporaryDirectory() as d:
+        maps_dir, _ = _pack_fixture(d)
+        got = {}
+        for name in ("pack_stone", "pack_glow"):
+            path = build_materials.data_image(name, 128, maps_dir, Path(d) / f"{name}.data.png")
+            with Image.open(path) as im:
+                assert im.mode == "RGBA", im.mode
+                got[name] = np.asarray(im, dtype=np.uint8)
+        height = np.asarray(Image.open(maps_dir / "pack_glow" / "128" / "height.png"), dtype=np.uint8)
+        for name in got:
+            assert (got[name][..., 0] == height).all(), name
+            assert (got[name][..., 1] == 200).all(), name
+            assert (got[name][..., 3] == 255).all(), name
+        assert (got["pack_stone"][..., 2] == 0).all()
+        assert (got["pack_glow"][..., 2] == 255).all()
+
+
+def test_fixture_data_channels_of_glow_and_stone():
+    # fix_glow's glow map is lit (FIXTURE_GLOW_RGB) on its top; its luminance, rounded, is the mask. fix_stone
+    # has no glow map, so its mask is all zero. Needs no tools.
+    lit = round(sum(c * w for c, w in zip(build_materials.FIXTURE_GLOW_RGB, (0.299, 0.587, 0.114))))
+    with tempfile.TemporaryDirectory() as d:
+        maps_dir = Path(d) / "maps"
+        build_materials._fixture_maps(maps_dir)
+        data = {}
+        for name in ("fix_glow", "fix_stone"):
+            path = build_materials.data_image(name, 128, maps_dir, Path(d) / f"{name}.data.png")
+            with Image.open(path) as im:
+                data[name] = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+        glow_mask = data["fix_glow"][..., 2]
+        assert glow_mask.any(), "fix_glow's mask is all zero"
+        assert set(np.unique(glow_mask).tolist()) == {0, lit}, np.unique(glow_mask)
+        assert not data["fix_stone"][..., 2].any(), "fix_stone's mask is not all zero"
+        for name in data:
+            assert (data[name][..., 3] == 255).all(), name
+            height = np.asarray(Image.open(maps_dir / name / "128" / "height.png"), dtype=np.uint8)
+            assert (data[name][..., 0] == height).all(), name
+
+
+def test_fixture_index_has_three_rows_and_packs_list_three():
     if _pack_tools() is None:
         return
     with tempfile.TemporaryDirectory() as d:
@@ -1556,8 +1601,8 @@ def test_fixture_index_has_three_rows_and_packs_list_five():
         rows = table["materials"]
         assert [r["name"] for r in rows] == list(FIXTURE_NAMES), rows
         assert [r["layer"] for r in rows] == [0, 1, 2], rows
-        assert {r["name"]: r["glow_layer"] for r in rows} == {"fix_stone": None, "fix_wood": None, "fix_glow": 0}
         assert {r["name"]: r["glow"] for r in rows}["fix_glow"] == 2.0
+        assert all("glow_layer" not in r for r in rows), rows
         # Each row's non-default values come from its own block (build_materials.FIXTURE_BLOCKS).
         by_name = {r["name"]: r for r in rows}
         assert (by_name["fix_stone"]["bump"], by_name["fix_stone"]["relief"], by_name["fix_stone"]["soak"]) == (2.0, 0.7, 0.3), rows
@@ -1565,10 +1610,8 @@ def test_fixture_index_has_three_rows_and_packs_list_five():
         assert by_name["fix_stone"]["tint"] == [1.0, 1.0, 1.0] and by_name["fix_wood"]["bump"] == 1.0, rows
         packs = json.loads((out / "packs" / "packs.json").read_text(encoding="utf-8"))
         assert packs["materials"] == 3, packs
-        assert sorted(p["map"] for p in packs["packs"]) == sorted(["colour", "normal", "height", "rough", "glow"]), packs
-        assert all(p["size"] == 128 and p["format"] == "raw" for p in packs["packs"]), packs
-        glow = [p for p in packs["packs"] if p["map"] == "glow"]
-        assert glow and glow[0]["layers"] == 1, glow
+        assert sorted(p["map"] for p in packs["packs"]) == ["colour", "data", "normal"], packs
+        assert all(p["size"] == 128 and p["format"] == "raw" and p["layers"] == 3 for p in packs["packs"]), packs
         for p in packs["packs"]:
             assert (out / "packs" / f"{p['blake3']}.ktx2").is_file(), p
         for name in FIXTURE_NAMES:

@@ -10,19 +10,11 @@
       "size": 128
     },
     {
-      "blake3": "e39fa491ddd07bae99b185d199809213b3fc2047b1eb531926ca428d0654dc04",
-      "bytes": 6983,
-      "format": "raw",
-      "layers": 1,
-      "map": "glow",
-      "size": 128
-    },
-    {
-      "blake3": "531fa4fd6fdb6f7dfa4af51eb80c9f3ce2e1975ddbdbc6eb1af4c3ce07d662f4",
-      "bytes": 61035,
+      "blake3": "4d53c0d75c8076e054f1b9f6ef2cecc7253d894e5f9c48604ae1aa29922a0eb9",
+      "bytes": 90103,
       "format": "raw",
       "layers": 3,
-      "map": "height",
+      "map": "data",
       "size": 128
     },
     {
@@ -31,14 +23,6 @@
       "format": "raw",
       "layers": 3,
       "map": "normal",
-      "size": 128
-    },
-    {
-      "blake3": "07fc18fa2d9dcbc80dfddfaefb4382324d49484c911790a44e09e1bbc4f9c867",
-      "bytes": 501,
-      "format": "raw",
-      "layers": 3,
-      "map": "rough",
       "size": 128
     }
   ],
