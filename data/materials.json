@@ -1,0 +1,499 @@
+{
+  "materials": [
+    {
+      "average": [
+        0.120035,
+        0.154025,
+        0.031055
+      ],
+      "bump": 1.0,
+      "glow": 0.0,
+      "layer": 0,
+      "metallic": 0.0,
+      "name": "grass_meadow",
+      "relief": 1.0,
+      "soak": 0.6,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.199633,
+        0.14126,
+        0.083786
+      ],
+      "bump": 0.8,
+      "glow": 0.0,
+      "layer": 1,
+      "metallic": 0.0,
+      "name": "dirt_earth",
+      "relief": 1.0,
+      "soak": 0.6,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.345416,
+        0.313621,
+        0.221413
+      ],
+      "bump": 0.5,
+      "glow": 0.0,
+      "layer": 2,
+      "metallic": 0.0,
+      "name": "sand_beach",
+      "relief": 0.6,
+      "soak": 0.8,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.704211,
+        0.676901,
+        0.623532
+      ],
+      "bump": 1.4,
+      "glow": 0.0,
+      "layer": 3,
+      "metallic": 0.0,
+      "name": "gravel_pebbles",
+      "relief": 0.6,
+      "soak": 0.8,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.735185,
+        0.859404,
+        0.971236
+      ],
+      "bump": 0.6,
+      "glow": 0.0,
+      "layer": 4,
+      "metallic": 0.0,
+      "name": "snow_fresh",
+      "relief": 0.8,
+      "soak": 0.9,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.119498,
+        0.105743,
+        0.097533
+      ],
+      "bump": 0.8,
+      "glow": 0.0,
+      "layer": 5,
+      "metallic": 0.0,
+      "name": "stone_grey",
+      "relief": 0.7,
+      "soak": 0.1,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.218198,
+        0.210159,
+        0.160226
+      ],
+      "bump": 1.4,
+      "glow": 0.0,
+      "layer": 6,
+      "metallic": 0.0,
+      "name": "cobblestone_old",
+      "relief": 0.7,
+      "soak": 0.1,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.361689,
+        0.173678,
+        0.112041
+      ],
+      "bump": 1.3,
+      "glow": 0.0,
+      "layer": 7,
+      "metallic": 0.0,
+      "name": "bricks_red",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.00594,
+        0.011712,
+        0.013962
+      ],
+      "bump": 0.7,
+      "glow": 0.0,
+      "layer": 8,
+      "metallic": 0.0,
+      "name": "obsidian_dark",
+      "relief": 0.7,
+      "soak": 0.1,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.129902,
+        0.12822,
+        0.123235
+      ],
+      "bump": 1.3,
+      "glow": 0.0,
+      "layer": 9,
+      "metallic": 0.0,
+      "name": "basalt_banded",
+      "relief": 0.7,
+      "soak": 0.1,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.147876,
+        0.132687,
+        0.106537
+      ],
+      "bump": 0.6,
+      "glow": 0.0,
+      "layer": 10,
+      "metallic": 0.0,
+      "name": "ash_grey",
+      "relief": 0.8,
+      "soak": 0.9,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.337856,
+        0.188397,
+        0.101609
+      ],
+      "bump": 1.0,
+      "glow": 0.0,
+      "layer": 11,
+      "metallic": 0.0,
+      "name": "planks_tan",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.195894,
+        0.135997,
+        0.083357
+      ],
+      "bump": 1.4,
+      "glow": 0.0,
+      "layer": 12,
+      "metallic": 0.0,
+      "name": "log_bark",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.249157,
+        0.144085,
+        0.075536
+      ],
+      "bump": 1.4,
+      "glow": 0.0,
+      "layer": 13,
+      "metallic": 0.0,
+      "name": "log_cut",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.043181,
+        0.097835,
+        0.010856
+      ],
+      "bump": 1.2,
+      "glow": 0.0,
+      "layer": 14,
+      "metallic": 0.0,
+      "name": "leaves_green",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.207029,
+        0.226886,
+        0.240387
+      ],
+      "bump": 0.6,
+      "glow": 0.0,
+      "layer": 15,
+      "metallic": 0.0,
+      "name": "concrete_grey",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.516597,
+        0.515715,
+        0.515519
+      ],
+      "bump": 0.7,
+      "glow": 0.0,
+      "layer": 16,
+      "metallic": 0.9,
+      "name": "metal_steel",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.939835,
+        0.938582,
+        0.936605
+      ],
+      "bump": 0.9,
+      "glow": 0.0,
+      "layer": 17,
+      "metallic": 0.0,
+      "name": "tile_white",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.891403,
+        0.673298,
+        0.282479
+      ],
+      "bump": 0.8,
+      "glow": 6.0,
+      "layer": 18,
+      "metallic": 0.3,
+      "name": "lamp_brass",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.689846,
+        0.611887,
+        0.498721
+      ],
+      "bump": 0.25,
+      "glow": 0.0,
+      "layer": 19,
+      "metallic": 0.0,
+      "name": "pearl_cream",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.327178,
+        0.324607,
+        0.306175
+      ],
+      "bump": 0.2,
+      "glow": 2.2,
+      "layer": 20,
+      "metallic": 0.0,
+      "name": "lumen_plaster",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.140954,
+        0.213776,
+        0.179029
+      ],
+      "bump": 0.8,
+      "glow": 3.5,
+      "layer": 21,
+      "metallic": 0.0,
+      "name": "crystal_ice",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.093948,
+        0.042082,
+        0.045107
+      ],
+      "bump": 1.2,
+      "glow": 7.0,
+      "layer": 22,
+      "metallic": 0.0,
+      "name": "magma_lava",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.675885,
+        0.791906,
+        0.847583
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_clear",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.015765,
+        0.128862,
+        0.216197
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 24,
+      "metallic": 0.0,
+      "name": "water_clear",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.452862,
+        0.150678,
+        0.039916
+      ],
+      "bump": 0.2,
+      "glow": 8.0,
+      "layer": 25,
+      "metallic": 0.0,
+      "name": "fire_hearth",
+      "relief": 0.0,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    }
+  ],
+  "version": 1
+}
