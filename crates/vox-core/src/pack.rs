@@ -818,6 +818,47 @@ fn check_ref_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A pack as a world's `Welcome` names it: the version and file the server resolved, and where to
+/// fetch it (resource-packs.md section 6). Keys and the id are hex, as a level writes them, so one
+/// key or id is one string everywhere. The client checks what it fetched against this (step R4.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackUse {
+    pub name: String,
+    /// the publisher's key: 64 lower-case hex digits
+    pub publisher: String,
+    pub version: u32,
+    /// the pack id (the signed manifest's hash): 64 lower-case hex digits
+    pub id: String,
+    /// where to fetch it (none for an official default)
+    pub urls: Vec<String>,
+}
+
+impl PackUse {
+    /// Checks one entry from the network with the rules a reference is held to: a name, hex
+    /// keys, at most [`MAX_REF_URLS`] URLs, each `https://` and at most [`MAX_REF_URL_BYTES`].
+    pub fn check(&self) -> Result<(), String> {
+        check_name(&self.name)?;
+        key_from_hex(&self.publisher)?;
+        PackId::from_hex(&self.id)?;
+        if self.urls.len() > MAX_REF_URLS {
+            return Err(format!("a pack lists at most {MAX_REF_URLS} urls"));
+        }
+        for url in &self.urls {
+            check_ref_url(url)?;
+        }
+        Ok(())
+    }
+}
+
+/// Checks a world's resolved packs as a `Welcome` carries them: at most [`MAX_WORLD_PACKS`]
+/// entries, each passing [`PackUse::check`].
+pub fn check_uses(list: &[PackUse]) -> Result<(), String> {
+    if list.len() > MAX_WORLD_PACKS {
+        return Err(format!("a world lists at most {MAX_WORLD_PACKS} packs"));
+    }
+    list.iter().try_for_each(PackUse::check)
+}
+
 /// Whether a verified manifest satisfies a reference. It must be published by the reference's
 /// key, or by a key that succeeds it (section 5); that key must be trusted now (a revoked key
 /// fails here even if the file verified earlier); the manifest's name must be the reference's and

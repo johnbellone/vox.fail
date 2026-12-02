@@ -23,6 +23,7 @@
 //! answered with [`ToClient::EntityDone`] to its sender only.
 
 use crate::entity::{Component, EntityId, EntityWhy};
+use crate::pack::PackUse;
 use crate::travel::{DoorState, Frame, Motion};
 use crate::state::StateChange;
 use crate::world::{Bounds, Cell, ChunkKey, Why};
@@ -39,8 +40,9 @@ use serde::{Deserialize, Serialize};
 /// view radius (`ToServer::View`, `ToClient::FarTile`; docs/design/chunk-streaming.md); 13:
 /// per-block state (`ToClient::ChunkState`, `ToClient::State`, `Keyframe::snow`;
 /// docs/design/block-state.md); 14: box fills and rights (`ToServer::Fill`, `ToClient::FillDone`,
-/// `ToClient::Rights`; docs/design/editor-camera-and-volumes.md).
-pub const PROTOCOL: u32 = 14;
+/// `ToClient::Rights`; docs/design/editor-camera-and-volumes.md); 15: Welcome carries the
+/// world's packs (`ToClient::Welcome`'s `packs`; docs/design/resource-packs.md section 6).
+pub const PROTOCOL: u32 = 15;
 
 /// The player number of the edits fire makes (a block burnt, a leaf gone to air). No real player
 /// has it, so a client never takes such an edit for its own confirmation; it is logged as "fire".
@@ -77,6 +79,12 @@ pub struct PlotRect {
 /// plot's `lo` corner is not past its `hi` corner.
 pub fn sane_rights(plots: &[PlotRect]) -> bool {
     plots.len() <= MAX_RIGHTS_PLOTS && plots.iter().all(|p| p.x0 <= p.x1 && p.z0 <= p.z1)
+}
+
+/// Whether a [`ToClient::Welcome`]'s packs are ones to use: at most [`crate::pack::MAX_WORLD_PACKS`]
+/// and each one passing [`PackUse::check`] (the receivers' cap; a list that fails is refused whole).
+pub fn sane_packs(packs: &[PackUse]) -> bool {
+    crate::pack::check_uses(packs).is_ok()
 }
 
 /// The most chunks of full detail a client may ask for round it, before the world's own limit
@@ -236,6 +244,10 @@ pub enum ToClient {
         settings: String,
         /// the name you go by here (from your sign-in, when the world checks it)
         name: String,
+        /// the world's packs, resolved by the server: the versions and files every player uses.
+        /// At most [`crate::pack::MAX_WORLD_PACKS`]; see [`sane_packs`]. Added last, so older
+        /// messages keep their numbers.
+        packs: Vec<PackUse>,
     },
     Chunk { key: ChunkKey, version: u32, data: Vec<u8> },
     /// All the chunks have been sent.
@@ -362,6 +374,10 @@ mod tests {
                 spawn: [0.5, 0.0, 0.5],
                 settings: r#"{"sky":"void"}"#.into(),
                 name: "Sam".into(),
+                packs: vec![
+                    PackUse { name: "vox".into(), publisher: "ab".repeat(32), version: 3, id: "cd".repeat(32), urls: vec!["https://vox.fail/packs".into()] },
+                    PackUse { name: "acme-castle".into(), publisher: "01".repeat(32), version: 1, id: "23".repeat(32), urls: vec![] },
+                ],
             },
             ToClient::Chunk { key: ChunkKey([-1, 0, 2]), version: 9, data: vec![1, 2, 3] },
             ToClient::Ready,
@@ -521,6 +537,70 @@ mod tests {
         assert_eq!(encode(&ToServer::Fill { id: 0, min: [0; 3], max: [0; 3], block: 0, mode: FillMode::Solid })[0], 12);
         assert_eq!(encode(&ToClient::FillDone { id: 0, seq: 0, changed: 0, left: 0 })[0], 22);
         assert_eq!(encode(&ToClient::Rights { editor: false, plots: vec![] })[0], 23);
+    }
+
+    #[test]
+    fn protocol_is_15_and_welcome_carries_packs() {
+        assert_eq!(PROTOCOL, 15);
+        let pack = |i: usize| PackUse {
+            name: format!("pack-{i}"),
+            publisher: "ab".repeat(32),
+            version: 2,
+            id: "cd".repeat(32),
+            urls: vec!["https://example.org/packs".into()],
+        };
+        let two = ToClient::Welcome {
+            you: 1,
+            world: "yard".into(),
+            palette: vec![],
+            block_size: crate::BLOCK_M,
+            bounds: Bounds::default(),
+            spawn: [0.0; 3],
+            settings: "{}".into(),
+            name: "Sam".into(),
+            packs: vec![pack(1), pack(2)],
+        };
+        let bytes = encode(&two);
+        let ToClient::Welcome { packs, .. } = decode::<ToClient>(&bytes).unwrap() else { panic!("not a Welcome") };
+        assert_eq!(packs, vec![pack(1), pack(2)]);
+        // the packs are the last field, so a Welcome's first bytes are as before
+        assert_eq!(bytes[0], 0);
+    }
+
+    #[test]
+    fn welcome_packs_are_capped_and_held_to_the_pack_rules() {
+        let pack = PackUse {
+            name: "vox".into(),
+            publisher: "ab".repeat(32),
+            version: 2,
+            id: "cd".repeat(32),
+            urls: vec!["https://example.org/packs".into()],
+        };
+        assert!(sane_packs(&[]));
+        assert!(sane_packs(&vec![pack.clone(); crate::pack::MAX_WORLD_PACKS]));
+        assert!(!sane_packs(&vec![pack.clone(); crate::pack::MAX_WORLD_PACKS + 1]));
+        assert!(!sane_packs(&[PackUse { urls: vec!["http://example.org/packs".into()], ..pack.clone() }]), "http is refused");
+        assert!(!sane_packs(&[PackUse { publisher: "AB".repeat(32), ..pack.clone() }]), "keys are lower-case hex");
+        assert!(!sane_packs(&[PackUse { id: "cd".repeat(31), ..pack.clone() }]), "an id is 64 hex digits");
+        assert!(!sane_packs(&[PackUse { name: "Vox".into(), ..pack.clone() }]), "names are checked");
+        assert!(!sane_packs(&[PackUse { urls: vec![format!("https://a.org/{}", "x".repeat(300))], ..pack.clone() }]), "urls are capped in length");
+        // the largest list a server may send stays a frame
+        let url = format!("https://{}", "a".repeat(248));
+        let big = PackUse { urls: vec![url; crate::pack::MAX_REF_URLS], ..pack.clone() };
+        let welcome = ToClient::Welcome {
+            you: 0,
+            world: String::new(),
+            palette: vec![],
+            block_size: crate::BLOCK_M,
+            bounds: Bounds::default(),
+            spawn: [0.0; 3],
+            settings: String::new(),
+            name: String::new(),
+            packs: vec![big; crate::pack::MAX_WORLD_PACKS],
+        };
+        let bytes = encode(&welcome);
+        assert!(bytes.len() < MAX_MESSAGE, "a full Welcome is {} bytes", bytes.len());
+        assert_eq!(decode::<ToClient>(&bytes).unwrap(), welcome);
     }
 
     #[test]

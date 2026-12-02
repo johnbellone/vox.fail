@@ -195,7 +195,8 @@ pub fn receive(
             Incoming::Data(b) => {
                 let Ok(msg) = wire::decode::<ToClient>(&b) else { continue };
                 match msg {
-                    ToClient::Welcome { you, world, palette, block_size, bounds, spawn, settings, name } => {
+                    // the packs are read by R4.5 (the client fetches them); not used yet
+                    ToClient::Welcome { you, world, palette, block_size, bounds, spawn, settings, name, .. } => {
                         w.name = name;
                         // the editor (edit mode only) hears the world it is in, and its palette
                         // and what it told the page of the last world no longer holds. A rejoin of

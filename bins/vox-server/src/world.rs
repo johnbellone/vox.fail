@@ -728,6 +728,8 @@ impl WorldState {
                 spawn: self.spawn,
                 settings,
                 name: name.to_string(),
+                // R4.2 fills this with the world's resolved packs
+                packs: Vec::new(),
             },
         );
         let keys = match interest {
