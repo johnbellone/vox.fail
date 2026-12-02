@@ -577,17 +577,15 @@ cells. Shapes need boxes. **Plan:** a new `vox-core::shape` module holds the tab
 gets a `travel` that takes `boxes(cell) -> Option<&[Box16]>` beside the old one (the old one stays
 as a thin wrapper so callers keep compiling); `blocked` tests the box against sub-cell boxes;
 `slide` places the box against a box face rather than a cell face (it uses `floor` of cell
-borders today). `STEP_UP` is two blocks, so a slab (half a block) and a stair step (one block) are
-walked up without a jump, but a fence's collision height should stop a jump (it is taller than
-the step); the shape table has a collision box separate from the drawn box for fences and walls
-(a post taller than a player can step). The server tests no solidity (see block-state.md section
+borders today). `STEP_UP` is 2.1 blocks, so slabs and stairs are walked up without a jump; fences
+and walls are full-height posts and are met where they are drawn (see Scale below). The server tests no solidity (see block-state.md section
 1), so no server change is needed for collision.
 
 **Picking and placing.** `vox-core/src/ray.rs` casts through cells and stops at the first solid
 one; for shapes it must then test the cell's boxes. Placing a stair, slab, door, lever and so on
 chooses the variant id on the client from the way the player faces and where on the face the
 ray hit; the server only checks that the id is in the palette (it already does, `Why::NoSuchBlock`)
-and, for two-cell doors, that both halves are placed or the orphan is cleaned up (section 8).
+and, for doors, nothing more: each panel cell is complete on its own (section 8).
 The block wheel lists base blocks and shape families, not every variant (`vox-world/src/wheel.rs`
 already pages its list).
 
@@ -620,9 +618,16 @@ Because `World::set` clears a cell's states when the id changes, the solver sets
 after the swap in the same step (a test pins this; otherwise a powered door would close the tick
 after it opened).
 
-**Doors are two cells.** A client places both halves with two edits. The sim removes a half whose
-other half is gone (an ordinary edit under a reserved player id, `wire::CIRCUIT_PLAYER`, next to
-`FIRE_PLAYER`, logged as "circuit"). Block doors never touch `doors.rs`.
+**Doors are panel grids.** A door is a grid of connected panel cells of one base and facing (a
+person-sized door is about 4 wide by 8 tall); a client places each cell with its own edit. Using
+one cell opens or shuts the connected grid: the server flood-fills from the used cell through
+panel cells of the same base and facing, up to a cap of 64 cells, and swaps each cell it reaches
+to its open or shut variant. If the grid is bigger than the cap, only the 64 nearest cells toggle,
+ordered by distance from the used cell, then by cell order, so the result is always the same.
+A panel next to a different base or facing is not part of the grid. A broken grid needs no
+cleanup: each cell is a complete panel, so the sim removes nothing. The swaps are ordinary edits
+under a reserved player id (`wire::CIRCUIT_PLAYER`, next to `FIRE_PLAYER`, logged as "circuit").
+Block doors never touch `doors.rs`.
 
 **The circuit.** The kinds are in `data/circuits.json` (generators, conductors, relays,
 inverters, logic gates, sinks such as lamps and doors, and sources such as levers, buttons, plates,
@@ -1152,8 +1157,8 @@ reads).
    Depends on: nothing.
    Read: section 7; `crates/vox-core/src/body.rs` lines 1-60; `crates/vox-core/src/lib.rs`
    (module list).
-   Change: **new** `crates/vox-core/src/shape.rs` (`//!` doc; `Box16`, `Shape` with boxes, a
-   collision box set, six covered bits; the built-in full cube; no data yet), `crates/vox-core/src/lib.rs`
+   Change: **new** `crates/vox-core/src/shape.rs` (`//!` doc; `Box16`, `Shape` with boxes and
+   six covered bits; the built-in full cube; no data yet), `crates/vox-core/src/lib.rs`
    (`pub mod shape`).
    Acceptance: `cargo test -p vox-core shape::` -> ok (a full cube covers all six sides; a bottom
    slab covers only the bottom).
@@ -1187,7 +1192,7 @@ reads).
    Change: `crates/vox-core/src/body.rs` (`travel_shaped`; `blocked` and `slide` against boxes;
    `travel` becomes the wrapper), `crates/vox-world/src/client/controls.rs` (use it).
    Acceptance: `cargo test -p vox-core body::` -> ok (new tests: a player walks onto a bottom slab
-   without a jump; a top slab blocks the head; a fence stops a jump at head height; the
+   without a jump; a top slab blocks the head; a stack of fence cells taller than the step-up (three cells) stops a walk; the
    existing tests are unchanged).
 5. **P6.5 Picking and placing.**
    Depends on: P6.2, P6.1.
@@ -1302,13 +1307,15 @@ item 5; P4.9).
    is charged after one solve; a door opens when charged and stays open; with fire, snow and wet
    all off the circuit still runs; **a lever turned off clears every `Charged` it made, through
    wet cells too**; 600 ticks with the same seed give identical `ChunkStates` bytes).
-6. **P7.6 Doors are two cells.**
+6. **P7.6 Doors are panel grids.**
    Depends on: P7.5, P6.7.
    Read: `data/works.json`; `bins/vox-server/src/works.rs`; section 8 "Doors".
-   Change: `bins/vox-server/src/works.rs` (an orphan half is removed by the sim),
+   Change: `bins/vox-server/src/works.rs` (using a panel toggles its connected grid of one base and facing, up to 64 cells),
    `data/works.json`, `data/shapes.json` (door, trapdoor, gate), `data/blocks.json` (door bases per
    wood and one metal; appended).
-   Acceptance: `cargo test -p vox-server works::` -> ok.
+   Acceptance: `cargo test -p vox-server works::` -> ok (a 4x8 door opens as one; a grid bigger
+   than 64 cells opens only the 64 nearest, ordered by distance then cell order, the same every
+   time; a panel next to a different base or facing is not included).
 7. **P7.7 Levers, buttons, plates, lamps.**
    Depends on: P7.5, P4.6.
    Read: `data/works.json`; `data/circuits.json`; `data/blocks.json` lines 1-10; section 3.9.
