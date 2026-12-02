@@ -228,11 +228,14 @@ impl WorldState {
         // plot's cells: the conservative choice. With fire off nothing burns: the saved fires are
         // put out here, and the chunks are saved with the next flush.
         let mut burning = Vec::new();
+        let mut charged = Vec::new();
         for k in world.state_chunks() {
             let Some(states) = world.states(k) else { continue };
             for (idx, kind, value) in states.iter() {
                 if kind == Kind::Burning && value != 0 {
                     burning.push(cell_at(k, idx));
+                } else if kind == Kind::Charged && value != 0 {
+                    charged.push(cell_at(k, idx));
                 }
             }
         }
@@ -251,6 +254,14 @@ impl WorldState {
                 } else if cfg.fire && flora.plant_at_anchor(cell, &world, &cfg.palette, &skips).is_some() {
                     fire.wake_plant(cell, None);
                 } else if world.set_state(cell, Kind::Burning, 0).is_ok() {
+                    state_dirty.insert(ChunkKey::of(cell));
+                }
+            }
+            // `Charged` is derived: a stored charge is cleared here, and the first circuit tick solves
+            // from the sources again (block-catalogue.md, section 8, "Persistence"). The clear is
+            // saved by the flush in `open`, so a charge does not come back on the next open either.
+            for cell in charged {
+                if world.set_state(cell, Kind::Charged, 0).is_ok() {
                     state_dirty.insert(ChunkKey::of(cell));
                 }
             }
@@ -5883,7 +5894,7 @@ mod circuit_tests {
 
     /// The test palette: the parts, a plain block (`stone`, which conducts only when wet), and both
     /// states of an oak door panel facing north.
-    const PALETTE: [&str; 7] = ["gen", "wire", "lamp", "stone", "oak_door_n_shut_low", "oak_door_n_open_low", "relay"];
+    const PALETTE: [&str; 8] = ["gen", "wire", "lamp", "stone", "oak_door_n_shut_low", "oak_door_n_open_low", "relay", "inverter"];
 
     /// The test rules: a generator, a conductor, a sink lamp, the two door panels (both sinks, so a
     /// door stays on the list whichever way it swings), and a relay that passes on after two ticks.
@@ -5893,7 +5904,8 @@ mod circuit_tests {
         {"name": "lamp", "kind": "sink"},
         {"name": "oak_door_n_shut_low", "kind": "sink"},
         {"name": "oak_door_n_open_low", "kind": "sink"},
-        {"name": "relay", "kind": "relay", "delay": 2, "facing": "+x"}
+        {"name": "relay", "kind": "relay", "delay": 2, "facing": "+x"},
+        {"name": "inverter", "kind": "inverter", "facing": "+x"}
     ]}"#;
 
     fn db(name: &str) -> String {
@@ -5906,13 +5918,40 @@ mod circuit_tests {
 
     /// A world with the test rules; `live` sets `--fire`, `--snow` and `--wet` together.
     fn open_with(name: &str, live: bool) -> WorldState {
-        let mut c = Config::new(db(name), PALETTE.iter().map(|n| n.to_string()).collect());
+        open_path(&db(name), live)
+    }
+
+    /// The world at `path` with the test rules, opened as it is (a reopen keeps what was saved).
+    fn open_path(path: &str, live: bool) -> WorldState {
+        let mut c = Config::new(path.to_string(), PALETTE.iter().map(|n| n.to_string()).collect());
         c.name = "unit".into();
         c.circuits_json = Some(PARTS.into());
         c.fire = live;
         c.snow = live;
         c.wet = live;
         WorldState::open(c).unwrap()
+    }
+
+    /// Everything waiting in a player's channel, decoded.
+    fn drain(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                out.push(wire::decode(&b).unwrap());
+            }
+        }
+        out
+    }
+
+    /// The state changes in some messages; other kinds of message are skipped.
+    fn sent_states(msgs: &[ToClient]) -> Vec<StateChange> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ToClient::State(v) => Some(v.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
     }
 
     fn id(s: &WorldState, name: &str) -> u16 {
@@ -6037,5 +6076,147 @@ mod circuit_tests {
         b.sim_run(600);
         assert!(charged(&a, [4, 0, 50]) > 0, "the lamp is lit after 600 ticks");
         assert_eq!(state_bytes(&a), state_bytes(&b));
+    }
+
+    #[test]
+    fn circuit_reopen_clears_the_charge_until_the_first_tick() {
+        let path = db("reopen-charge");
+        let lamp = {
+            let mut s = open_path(&path, false);
+            let lamp = lamp_row(&mut s, 0);
+            s.sim_run(1);
+            assert_eq!(charged(&s, lamp), 11);
+            s.dirty.extend(s.world.keys());
+            s.flush().unwrap();
+            let stored: i64 = s.db.query_row("SELECT COUNT(*) FROM chunk_state", [], |r| r.get(0)).unwrap();
+            assert!(stored > 0, "the charge was saved with the world");
+            lamp
+        };
+        let mut s = open_path(&path, false);
+        assert_eq!(charged(&s, lamp), 0, "no charge before the first tick");
+        assert_eq!(charged(&s, [1, 0, 0]), 0);
+        s.sim_run(1);
+        assert_eq!(charged(&s, lamp), 11, "the first tick solves from the generator again");
+        assert_eq!(charged(&s, [1, 0, 0]), 14);
+    }
+
+    #[test]
+    fn circuit_clock_of_inverters_runs_again_after_a_reopen() {
+        let path = db("reopen-clock");
+        // an inverter facing +x, its output wire looping round to its input: a clock
+        let build = |s: &mut WorldState| {
+            put(s, [0, 0, 0], "inverter");
+            for c in [[1, 0, 0], [1, 0, 1], [0, 0, 1], [-1, 0, 1], [-1, 0, 0]] {
+                put(s, c, "wire");
+            }
+        };
+        // over six ticks: whether the front wire was charged at some tick, and whether it was not
+        let front = [1, 0, 0];
+        let swings = |s: &mut WorldState| -> (bool, bool) {
+            let (mut on, mut off) = (false, false);
+            for _ in 0..6 {
+                s.sim_run(1);
+                if charged(s, front) > 0 {
+                    on = true;
+                } else {
+                    off = true;
+                }
+            }
+            (on, off)
+        };
+        {
+            let mut s = open_path(&path, false);
+            build(&mut s);
+            assert_eq!(swings(&mut s), (true, true), "the clock runs");
+            s.dirty.extend(s.world.keys());
+            s.flush().unwrap();
+        }
+        let mut s = open_path(&path, false);
+        assert_eq!(charged(&s, front), 0);
+        assert_eq!(swings(&mut s), (true, true), "the clock runs again after the reopen");
+    }
+
+    #[test]
+    fn state_per_tick_a_big_charge_arrives_over_several_ticks() {
+        let mut s = open_with("state_per_tick", false);
+        let (tx, mut rx) = mpsc::channel(4096);
+        s.join(1, tx, PROTOCOL, "All".into(), vec![], None, None, None);
+        drain(&mut rx);
+        // a cube of wire, 29 cells a side, with a generator at its centre. The charge reaches every
+        // cell within 14 steps of it: 1 + the sum of (4k^2 + 2) for k = 1..=14, which is 4089 cells,
+        // more than one tick's `STATE_PER_TICK`.
+        for x in 0..29 {
+            for y in 0..29 {
+                for z in 0..29 {
+                    put(&mut s, [x, y, z], "wire");
+                }
+            }
+        }
+        put(&mut s, [14, 14, 14], "gen");
+        s.sim_run(1);
+        let mut lit = Vec::new();
+        for x in 0..29 {
+            for y in 0..29 {
+                for z in 0..29 {
+                    if charged(&s, [x, y, z]) > 0 {
+                        lit.push([x, y, z]);
+                    }
+                }
+            }
+        }
+        assert_eq!(lit.len(), 4089);
+        assert!(lit.len() > STATE_PER_TICK);
+        let mut ticks: Vec<Vec<StateChange>> = Vec::new();
+        loop {
+            s.broadcast_states();
+            let got = sent_states(&drain(&mut rx));
+            if got.is_empty() {
+                break;
+            }
+            ticks.push(got);
+        }
+        assert_eq!(ticks.len(), lit.len().div_ceil(STATE_PER_TICK), "sent over several ticks");
+        assert_eq!(ticks[0].len(), STATE_PER_TICK, "the first tick takes its budget");
+        let mut sent: Vec<[i32; 3]> = ticks.iter().flatten().map(|ch| ch.cell).collect();
+        assert!(ticks.iter().flatten().all(|ch| ch.kind == Kind::Charged as u8 && ch.value > 0), "each is a charge, at its value");
+        assert_eq!(sent.len(), lit.len(), "each cell is sent once");
+        sent.sort();
+        lit.sort();
+        assert_eq!(sent, lit, "every charged cell arrives");
+    }
+
+    #[test]
+    fn charged_chunk_full_stops_the_wire_and_notes_once() {
+        use vox_core::state::MAX_STATES_PER_CHUNK;
+        let mut s = open_with("charged_chunk_full", false);
+        // a generator, three wires and a lamp in a row, all in chunk 0
+        put(&mut s, [0, 0, 0], "gen");
+        for x in 1..=3 {
+            put(&mut s, [x, 0, 0], "wire");
+        }
+        put(&mut s, [4, 0, 0], "lamp");
+        // chunk 0 is filled with Char states on cells off the wire, leaving two slots free
+        let fill: Vec<[i32; 3]> = (28..32)
+            .flat_map(|z| (0..32).flat_map(move |y| (0..32).map(move |x| [x, y, z])))
+            .take(MAX_STATES_PER_CHUNK - 2)
+            .collect();
+        for c in &fill {
+            s.world.set_state(*c, Kind::Char, 1).unwrap();
+        }
+        let chunk = ChunkKey::of([0, 0, 0]);
+        assert_eq!(s.world.states(chunk).map(|t| t.len()), Some(MAX_STATES_PER_CHUNK - 2));
+        s.sim_run(1);
+        // the first two cells in cell order take their charge; the rest are refused, without a panic
+        assert_eq!(charged(&s, [0, 0, 0]), 15);
+        assert_eq!(charged(&s, [1, 0, 0]), 14);
+        for c in [[2, 0, 0], [3, 0, 0], [4, 0, 0]] {
+            assert_eq!(charged(&s, c), 0, "{c:?} is past the full chunk");
+        }
+        assert_eq!(s.world.states(chunk).unwrap().len(), MAX_STATES_PER_CHUNK);
+        assert!(s.circuit_noted, "the refusal is noted");
+        assert_eq!(s.circuit_refused, 3);
+        s.sim_run(5);
+        assert_eq!(s.circuit_refused, 3 * 6, "the solver offers the refused cells again each tick");
+        assert_eq!(s.world.states(chunk).unwrap().len(), MAX_STATES_PER_CHUNK);
     }
 }

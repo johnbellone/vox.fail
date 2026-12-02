@@ -227,6 +227,10 @@ impl WorldState {
         self.world = world;
         self.state_dirty.extend(stateful);
         self.pending_states.clear();
+        // the timers are in memory only: the restored world runs them from empty, as a reopen does
+        // (block-catalogue.md, section 8, "Persistence")
+        self.circuit_timers = vox_core::circuit::Timers::default();
+        self.button_timers.clear();
         // the far tiles were built from the old blocks: they are built again from the new ones
         self.far.clear();
         for k in &touched {
