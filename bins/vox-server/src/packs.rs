@@ -5,12 +5,18 @@
 //! of its files is opened; the mark moves up only after all of that passes. What the folder lacks
 //! is fetched by [`PackStore::fetch`] over `https` (resource-packs.md sections 4 and 10), through
 //! the [`Fetcher`] trait so tests use a fake; nothing is stored until it passes the same checks.
+//! The marks are read again under a process-wide lock on every write, so any number of stores on
+//! one folder in one process agree: a store opened earlier cannot write an older mark over a newer.
 
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -40,35 +46,31 @@ const FILE_CAP: Duration = Duration::from_secs(600);
 /// Redirects followed for one file, each under the same address rules (section 10).
 const MAX_REDIRECTS: usize = 3;
 
-/// A folder of packs and the high-water marks this server has accepted from it.
+/// Serialises the read, check and write of the marks within this process. Each write re-reads the
+/// marks under this lock, so a store opened earlier cannot write an older mark over a newer one.
+/// Writes are rare, so one lock serves every folder.
+static MARKS_LOCK: Mutex<()> = Mutex::new(());
+
+/// Counts the temporary files made here, so two writes never share a temporary name.
+static TMP_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// A folder of packs. It keeps no copy of the high-water marks: each load reads them from the
+/// folder under [`MARKS_LOCK`], so any number of stores on one folder agree.
 pub struct PackStore {
     dir: PathBuf,
-    highwater: HighWater,
 }
 
 impl PackStore {
-    /// Opens the folder, made if missing, and reads its marks. A missing `highwater` file means
-    /// no marks yet. A file that does not read back as the marks `HighWater::to_text` writes is
-    /// an error: treating it as empty would let an old manifest in again.
+    /// Opens the folder, made if missing, and checks that its marks read back. A missing
+    /// `highwater` file means no marks yet. A file that does not read back as the marks
+    /// `HighWater::to_text` writes is an error: treating it as empty would let an old manifest in
+    /// again.
     pub fn open(dir: &Path) -> Result<PackStore, String> {
         fs::create_dir_all(dir)
             .map_err(|e| format!("can't make the pack folder {}: {e}", dir.display()))?;
-        let path = dir.join(HIGHWATER);
-        let highwater = match File::open(&path) {
-            Ok(f) => {
-                let mut text = String::new();
-                // one byte past the cap, so an oversized file is refused by `from_text`, not read whole
-                f.take(MAX_MARK_BYTES as u64 + 1)
-                    .read_to_string(&mut text)
-                    .map_err(|e| format!("can't read {}: {e}", path.display()))?;
-                HighWater::from_text(&text)?
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => HighWater::default(),
-            Err(e) => return Err(format!("can't open {}: {e}", path.display())),
-        };
+        read_marks(dir)?;
         Ok(PackStore {
             dir: dir.to_path_buf(),
-            highwater,
         })
     }
 
@@ -78,8 +80,8 @@ impl PackStore {
     /// checked); `accepts` takes it for the reference (publisher, name, pin or minimum version);
     /// the high-water mark refuses it if it is below what this store has accepted; each of its
     /// files is streamed through [`FileCheck`], and a missing one is named. Only then does the
-    /// mark move up, and it is written to disk before the store keeps it, so a refused pack never
-    /// moves the mark.
+    /// mark move up: under [`MARKS_LOCK`] it is read again, checked and written to disk, so a
+    /// refused pack never moves the mark.
     pub fn load(&mut self, r: &PackRef, trust: &Trust) -> Result<Loaded, String> {
         // the name becomes a path under heads/, so it is checked before it is joined
         check_name(&r.name)?;
@@ -95,14 +97,18 @@ impl PackStore {
             .map_err(|e| format!("{}: no manifest in the pack folder ({e})", r.name))?;
         let v = pack::verify(&bytes, |k| trust.trusts(k))?;
         pack::accepts(r, &v, trust)?;
-        self.highwater.check(&v)?;
+        // a cheap refusal before any file is read; the same check runs again under the lock below
+        read_marks(&self.dir)?.check(&v)?;
         for e in &v.manifest.entries {
             self.check_entry(e)?;
         }
-        let mut marks = self.highwater.clone();
+        // the marks are read again here, under the lock, right before the check and the write, so a
+        // copy taken earlier (by this store or another on the folder) can never lower a mark
+        let _guard = MARKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut marks = read_marks(&self.dir)?;
+        marks.check(&v)?;
         marks.note(&v);
         write_atomic(&self.dir.join(HIGHWATER), marks.to_text().as_bytes())?;
-        self.highwater = marks;
         Ok(Loaded {
             verified: v,
             dir: self.dir.clone(),
@@ -205,7 +211,7 @@ impl PackStore {
     ) -> Result<Verified, String> {
         let v = pack::verify(bytes, |k| trust.trusts(k))?;
         pack::accepts(r, &v, trust)?;
-        self.highwater.check(&v)?;
+        read_marks(&self.dir)?.check(&v)?;
         Ok(v)
     }
 
@@ -335,6 +341,24 @@ impl Loaded {
             read_capped(&self.dir.join(&hex), e.len).map_err(|err| format!("{path}: {err}"))?;
         pack::check_file(e, &bytes).map_err(|err| format!("{path}: {err}"))?;
         Ok(bytes)
+    }
+}
+
+/// The marks in the folder's `highwater` file: none if the file is missing, an error if it is
+/// damaged. At most `MAX_MARK_BYTES + 1` bytes are read; `from_text` refuses a longer file.
+fn read_marks(dir: &Path) -> Result<HighWater, String> {
+    let path = dir.join(HIGHWATER);
+    match File::open(&path) {
+        Ok(f) => {
+            let mut text = String::new();
+            // one byte past the cap, so an oversized file is refused by `from_text`, not read whole
+            f.take(MAX_MARK_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| format!("can't read {}: {e}", path.display()))?;
+            HighWater::from_text(&text)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(HighWater::default()),
+        Err(e) => Err(format!("can't open {}: {e}", path.display())),
     }
 }
 
@@ -598,14 +622,47 @@ fn send_once(
 }
 
 /// Writes `bytes` to `path` through a temporary file in the same folder, then renames it over
-/// `path`, so a crash leaves the old marks or the new ones, never a half-written file.
+/// `path`, so a crash leaves the old bytes or the new ones, never a half-written file. The
+/// temporary name is unique to this write (process id and a counter), so writers never share one.
+/// A failed write removes its temporary file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    let mut f = File::create(&tmp).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
-    f.write_all(bytes)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("can't move {} into place: {e}", path.display()))
+    let mut name = path.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    name.push(format!(
+        ".{}-{}.tmp",
+        std::process::id(),
+        TMP_COUNT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = path.with_file_name(name);
+    let written = File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("can't write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("can't move {} into place: {e}", path.display()));
+    }
+    sync_dir(path.parent())
+}
+
+/// Syncs a folder, so that a rename into it survives a crash (Unix). Elsewhere a folder cannot be
+/// opened to sync, so this does nothing there.
+#[cfg(unix)]
+fn sync_dir(dir: Option<&Path>) -> Result<(), String> {
+    match dir.filter(|d| !d.as_os_str().is_empty()) {
+        None => Ok(()),
+        Some(d) => File::open(d)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("can't sync {}: {e}", d.display())),
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: Option<&Path>) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -846,6 +903,31 @@ mod tests {
         let mut store = PackStore::open(&dir).unwrap();
         let err = store.load(&r, &t).unwrap_err();
         assert!(err.contains("accepted version 2"), "{err}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_stores_on_one_folder_never_lower_a_mark() {
+        let dir = scratch("two-stores");
+        let key = official();
+        let (f4, f5) = (files(4), files(5));
+        let (s4, id4) = build(&key, "vox-textures", 4, &f4);
+        let (s5, id5) = build(&key, "vox-textures", 5, &f5);
+        put(&dir, &f4, &s4, id4);
+        put(&dir, &f5, &s5, id5);
+        set_head(&dir, &key, "vox-textures", &s5);
+        let r = reference(&key, "vox-textures");
+        let t = trust_for(&key);
+        // B is opened before A loads anything, so B starts with no marks of its own
+        let mut a = PackStore::open(&dir).unwrap();
+        let mut b = PackStore::open(&dir).unwrap();
+        assert_eq!(a.load(&r, &t).unwrap().verified.manifest.version, 5);
+        // the head now gives v4; B must refuse it, and the mark on disk must stay at 5
+        set_head(&dir, &key, "vox-textures", &s4);
+        let err = b.load(&r, &t).unwrap_err();
+        assert!(err.contains("accepted version 5"), "{err}");
+        let text = fs::read_to_string(dir.join(HIGHWATER)).unwrap();
+        assert!(text.ends_with("vox-textures 5\n"), "{text}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

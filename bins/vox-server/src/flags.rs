@@ -69,7 +69,6 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
         d.push(".snapshots");
         Some(PathBuf::from(d))
     };
-    // Oxen: `--oxen` alone finds `oxen` on the PATH; `--oxen /path/to/oxen` names it
     // the pack folder (packs.rs): `--packs <dir>`, else `<db>.packs` beside the database; none in memory
     let packs = arg("--packs");
     if has("--packs") && packs.is_none() {
@@ -84,6 +83,7 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
             Some(PathBuf::from(d))
         }
     };
+    // Oxen: `--oxen` alone finds `oxen` on the PATH; `--oxen /path/to/oxen` names it
     let oxen_flag = args.iter().position(|a| a == "--oxen").map(|i| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned());
     cfg.snapshot_oxen = match (oxen_flag, std::env::var("VOX_OXEN").ok().filter(|v| !v.trim().is_empty())) {
         (Some(Some(path)), _) => Some(PathBuf::from(path)),
