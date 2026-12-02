@@ -3,8 +3,10 @@
 // - earth: blue overhead fading to the horizon's colour (warm at dusk), the ground's colour
 //   below, the sun's disc and glow, clouds drifting high overhead (lit from the sun's side),
 //   stars and the moon at night.
-// - void: fog going on for ever in every direction, drifting in slow banks, with three
+// - fog (the islands, the sea): fog going on for ever, drifting in slow banks, with three
 //   moons (each a lit sphere with craters, a terminator and a halo) veiled behind it.
+// - limbo (luminous): one even white in every direction, no horizon, no moons, nothing moving:
+//   the place before you spawn (ADR 0007).
 // - orbit: 250 km up. Black space, stars and the Milky Way, a hard white sun; below, the
 //   planet itself (a sphere, so its rim is 15.8° under eye level and curved), turning slowly
 //   underneath: oceans with the sun's glint, land, clouds, city lights on the night side, the
@@ -27,7 +29,7 @@ struct Sky {
     ground: vec4<f32>,
     sun_colour: vec4<f32>,
     // x: night, y: cloud cover, z: cloud brightness, w: style (0 earth, 1 fog (islands, sea),
-    // 2 the luminous void, 3 orbit)
+    // 2 limbo, 3 orbit)
     misc: vec4<f32>,
     // direction + angular radius; colour + glow
     moon_a: vec4<f32>,
@@ -406,18 +408,13 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
     } else if luminous {
-        // the luminous void: white light everywhere, warmest and brightest at eye level, a
-        // little cooler overhead, pale below; soft slow veils of brighter and dimmer mist
+        // Limbo: one flat white everywhere. No band at eye level and no drifting veils, since
+        // either would draw the horizon the floor and fog are there to hide
         if e >= 0.0 {
             c = mix(sky.horizon.rgb, sky.zenith.rgb, smoothstep(0.0, 1.0, e));
         } else {
             c = mix(sky.horizon.rgb, sky.ground.rgb, smoothstep(0.0, 0.5, -e));
         }
-        let drift = vec3(globals.time * 0.006, 0.0, globals.time * 0.004);
-        let veil = fbm3(vec3(dir.x * 1.6, dir.y * 6.0, dir.z * 1.6) + drift);
-        let glow = exp(-abs(e) * 5.0);
-        c *= 0.93 + 0.1 * veil;
-        c += sky.horizon.rgb * 0.12 * glow * (0.5 + veil);
     } else if void_sky {
         // fog without end: darker overhead, brightest in a band at eye level where the
         // moonlight lies in it, a sea of fog below
@@ -475,7 +472,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             break;
         }
         let mo = moon(dir, m, col, f32(i) * 3.7 + 1.3);
-        // in the void the fog veils them: faint discs in a glow
+        // in the fog they are veiled: faint discs in a glow
         let veil = select(select(1.0, 0.12, void_sky), 0.18, luminous);
         c = mix(c, c * (1.0 - mo.a) + mo.rgb, veil);
         // a corona round each moon where the fog scatters its light

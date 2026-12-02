@@ -3,8 +3,8 @@
 //!
 //! - **earth:** a sun that moves with the time of day, blue overhead, a warm horizon at dusk,
 //!   clouds drifting on the wind, stars and moonlight at night.
-//! - **void:** the luminous void: bright, even, pale light from everywhere, an endless polished
-//!   floor (`shaders/floor.wesl`) going into white fog, three moons faint in the light.
+//! - **limbo:** the white place before you spawn: an endless polished floor (`shaders/floor.wesl`)
+//!   going into white fog that is the sky's own white, so no horizon shows; no moons.
 //! - **islands:** fog without end in every direction, dark, with three moons (a great pale one,
 //!   a red one, a small cold one) veiled behind it; lit by the pale moon and by fire.
 //! - **sea:** a storm at night over open water: a sky black overhead and slate at the horizon,
@@ -25,8 +25,8 @@
 //! ([`weather_look`]): a volume of fog baked from the simulation round the camera (High
 //! quality), rain or snow, and flames and water moving with the wind.
 //!
-//! The time: `world:time:16.5` (hours), `world:time:auto` (a day every 24 minutes; in the void
-//! the moons drift round instead). `world:clouds:0.6`.
+//! The time: `world:time:16.5` (hours), `world:time:auto` (a day every 24 minutes; in Limbo nothing
+//! visible changes). `world:clouds:0.6`.
 
 use std::f32::consts::TAU;
 
@@ -89,7 +89,7 @@ pub struct SkyUniform {
     pub horizon: Vec4,
     pub ground: Vec4,
     pub sun_colour: Vec4,
-    /// x: night (0-1), y: cloud cover (0-1), z: cloud brightness, w: style (0 earth, 1 void)
+    /// x: night (0-1), y: cloud cover (0-1), z: cloud brightness, w: style (0 earth, 1 fog, 2 Limbo, 3 orbit)
     pub misc: Vec4,
     /// three moons: direction and angular radius (radians); colour and glow
     pub moon_a: Vec4,
@@ -127,7 +127,7 @@ impl Material for SkyMaterial {
 #[derive(Component)]
 pub struct SkyDome;
 
-/// The void's endless floor (`shaders/floor.wesl`).
+/// Limbo's endless floor (`shaders/floor.wesl`).
 pub type FloorMaterial = bevy::pbr::ExtendedMaterial<StandardMaterial, FloorExt>;
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -216,8 +216,8 @@ pub struct PoolLight;
 pub enum Style {
     #[default]
     Earth,
-    /// the luminous void: an endless pale floor in bright fog
-    Void,
+    /// Limbo: an endless white space, the place before you spawn
+    Limbo,
     /// floating islands in dark fog
     Islands,
     /// a storm at night over the open sea
@@ -229,7 +229,8 @@ pub enum Style {
 impl Style {
     pub fn parse(s: &str) -> Style {
         match s {
-            "void" => Style::Void,
+            // "void" is the old name: worlds saved before the rename still say it
+            "limbo" | "void" => Style::Limbo,
             "islands" => Style::Islands,
             "sea" => Style::Sea,
             "orbit" => Style::Orbit,
@@ -264,7 +265,7 @@ pub struct Outdoors {
     baked_at: Vec3,
     /// the next fog texture, a few rows a frame ([`FOG_ROWS_PER_FRAME`])
     fog_bake: Option<FogBake>,
-    /// the endless floor (the void) and the rain round the camera
+    /// the endless floor (Limbo) and the rain round the camera
     floor: Option<Entity>,
     rain: Option<(Entity, Handle<RainMaterial>)>,
     /// clouds set by hand (`world:clouds:`) instead of by the weather
@@ -368,7 +369,7 @@ fn smooth(a: f32, b: f32, x: f32) -> f32 {
 pub fn sky_at(style: Style, hours: f32) -> SkyLook {
     match style {
         Style::Earth => earth_at(hours),
-        Style::Void => void_at(hours),
+        Style::Limbo => limbo_at(hours),
         Style::Islands => islands_at(hours),
         Style::Sea => sea_at(hours),
         Style::Orbit => orbit_at(hours),
@@ -420,34 +421,27 @@ fn earth_at(hours: f32) -> SkyLook {
     }
 }
 
-/// The void: an endless pale floor in luminous fog. No sun: the light is soft and comes from
-/// everywhere, a little more from high up; three moons hang faint in the brightness and drift
-/// slowly round with the clock.
-fn void_at(hours: f32) -> SkyLook {
-    let turn = hours / 24.0 * TAU * 0.25;
-    let at = |yaw: f32, pitch: f32| {
-        let y = yaw + turn;
-        Vec3::new(y.sin() * pitch.cos(), pitch.sin(), -y.cos() * pitch.cos())
-    };
-    let pale = Moon { dir: at(0.3, 0.62), radius: 0.15, colour: Vec3::new(1.0, 0.98, 0.95), glow: 0.4 };
-    let rose = Moon { dir: at(-1.0, 0.34), radius: 0.07, colour: Vec3::new(1.0, 0.84, 0.82), glow: 0.4 };
-    let blue = Moon { dir: at(2.5, 0.9), radius: 0.04, colour: Vec3::new(0.86, 0.94, 1.0), glow: 0.4 };
+/// Limbo: an endless white space, the place before you spawn. The floor goes into white fog
+/// that is the sky's own white, so no horizon shows. No sun and no moons: the light is soft and
+/// comes from everywhere, a little more from high up. The hour moves nothing visible.
+fn limbo_at(_hours: f32) -> SkyLook {
+    // one white for the sky, the horizon and the ground, so the floor and the fog meet the sky
+    // with no line between them
+    let white = Vec3::new(0.97, 0.97, 0.98);
     SkyLook {
-        style: Style::Void,
+        style: Style::Limbo,
         sun: Vec3::NEG_Y,
-        // white light everywhere: a touch cooler overhead, warm at eye level where the fog
-        // glows brightest, pale below
-        zenith: Vec3::new(0.74, 0.78, 0.86),
-        horizon: Vec3::new(1.0, 0.97, 0.93),
-        ground: Vec3::new(0.9, 0.9, 0.93),
+        zenith: white,
+        horizon: white,
+        ground: white,
         light: Vec3::new(1.0, 0.98, 0.95),
         lux: 2400.0,
         key: Vec3::new(0.25, 0.92, 0.3).normalize(),
         night: 0.0,
         ambient: 1400.0,
-        // far enough to see builds across the floor (it was 130 m, a wall of white close by)
-        visibility: 450.0,
-        moons: [Some(pale), Some(rose), Some(blue)],
+        // the floor dissolves into the white by about 250 m, short of the sky's far edge
+        visibility: 250.0,
+        moons: [None, None, None],
     }
 }
 
@@ -645,7 +639,7 @@ struct FogBake {
 
 /// How thick the fog is (per metre) at each texel of the box round `centre`, from the
 /// weather: cloud and fog water (Kunkel: extinction 0.11 LWC^0.88 per metre), haze as the air
-/// nears saturation, and for the luminous void a standing mist, thicker low down; all broken
+/// nears saturation, and for Limbo a standing mist, thicker low down; all broken
 /// up by detail that stays put in the world and drifts with the wind, and thinning to nothing
 /// at the box's sides and top so it never shows an edge. Bytes, 255 = VOL_MAX.
 pub fn bake_fog(wx: &Weather, style: Style, detail: &[f32], t: f32, centre: Vec3) -> Vec<u8> {
@@ -672,7 +666,7 @@ fn bake_fog_rows(wx: &Weather, style: Style, detail: &[f32], t: f32, centre: Vec
                 let rh = wx.humidity_at(p.to_array());
                 let height = (p.y - wx.climate.ground).max(0.0);
                 let mut beta = 0.11 * lwc.max(0.0).powf(0.88) + 0.02 * smooth(0.82, 1.0, rh);
-                if style == Style::Void {
+                if style == Style::Limbo {
                     // a thin glow everywhere (about 1 km to see through) and thicker along the floor
                     beta += 0.003 + 0.012 * (-height / 6.0).exp();
                 }
@@ -718,8 +712,8 @@ pub fn sky_colour(look: &SkyLook, dir: Vec3) -> Vec3 {
     } else {
         look.horizon.lerp(look.ground, (-e * 5.0).clamp(0.0, 1.0))
     };
-    if look.style == Style::Void {
-        // the luminous void: brightest at eye level, softly cooler overhead, pale below
+    if look.style == Style::Limbo {
+        // Limbo: one white, so the same at every angle (its zenith, horizon and ground match)
         c = if e >= 0.0 {
             look.horizon.lerp(look.zenith, smooth(0.0, 1.0, e))
         } else {
@@ -747,20 +741,20 @@ pub fn sky_colour(look: &SkyLook, dir: Vec3) -> Vec3 {
             }
         }
     } else {
-        // the void's fog has no edge: darker overhead, a sea of fog below, brightest at eye level
+        // fog without end (islands, sea): darker overhead, a sea of fog below, brightest at eye level
         c = if e >= 0.0 {
             look.horizon.lerp(look.zenith, smooth(0.0, 0.9, e))
         } else {
             look.horizon.lerp(look.ground, smooth(0.0, 0.6, -e))
         };
     }
-    // in the void the moons are veiled by the fog
+    // the fog veils the moons
     let veil = match look.style {
         Style::Earth => 1.0,
         Style::Islands => 0.12,
         Style::Sea => 0.5,
         Style::Orbit => 1.0,
-        Style::Void => 0.18,
+        Style::Limbo => 0.18,
     };
     for m in look.moons.iter().flatten() {
         // the planet hides what's behind it
@@ -899,7 +893,7 @@ pub fn sky_uniform(look: &SkyLook, clouds: f32, wind: Vec4) -> SkyUniform {
     let style = match look.style {
         Style::Earth => 0.0,
         Style::Islands | Style::Sea => 1.0,
-        Style::Void => 2.0,
+        Style::Limbo => 2.0,
         Style::Orbit => 3.0,
     };
     SkyUniform {
@@ -1058,7 +1052,7 @@ pub fn update(
     let amb = if !studio.env_maps {
         // no light from the sky's environment map: flat ambient light in its place
         look.ambient * 0.6
-    } else if look.style == Style::Void {
+    } else if look.style == Style::Limbo {
         55.0
     } else {
         30.0 + 50.0 * (1.0 - look.night)
@@ -1121,7 +1115,7 @@ pub fn update(
     let h = look.horizon;
     let sun_haze = match look.style {
         Style::Islands | Style::Sea => look.light * 0.06,
-        Style::Void | Style::Orbit => look.light * 0.0,
+        Style::Limbo | Style::Orbit => look.light * 0.0,
         Style::Earth => look.light * (1.0 - look.night) * 0.4,
     };
     let air_vis = w.air().map_or(f32::INFINITY, |a| a.visibility);
@@ -1146,7 +1140,7 @@ pub fn update(
         color: Color::linear_rgb(h.x, h.y, h.z),
         directional_light_color: Color::linear_rgba(sun_haze.x, sun_haze.y, sun_haze.z, 0.5),
         directional_light_exponent: if look.style == Style::Earth { 24.0 } else { 6.0 },
-        // the void's fog closes in like a wall; earth's haze thickens gently with distance
+        // the other styles' fog closes in like a wall; earth's haze thickens gently with distance
         falloff: if look.style == Style::Earth {
             FogFalloff::from_visibility(vis)
         } else {
@@ -1226,7 +1220,7 @@ pub fn update(
 }
 
 /// The weather made visible: a volume of fog baked from it (High quality), rain or snow round
-/// the camera, flames leaning and water running with the wind, and the void's endless floor.
+/// the camera, flames leaning and water running with the wind, and Limbo's endless floor.
 #[allow(clippy::too_many_arguments)]
 pub fn weather_look(
     mut out: ResMut<Outdoors>,
@@ -1365,9 +1359,10 @@ pub fn weather_look(
     // the texture was baked round where the box was then; slide it so the fog stays put
     let offset = (centre - out.baked_at) / span;
     // the fog shines by the light it scatters (Bevy's fog takes no light from the sky, so
-    // that's scaled up to stand for it): the luminous void glows white all through
+    // that's scaled up to stand for it): Limbo glows white all through
     let (colour, light_i, asym) = match out.style {
-        Style::Void => (Color::srgb(1.0, 0.985, 0.96), 18.0, 0.3),
+        // the sky's own white, so fog and sky meet without a seam
+        Style::Limbo => (Color::linear_rgb(0.97, 0.97, 0.98), 18.0, 0.3),
         Style::Islands => (Color::srgb(0.66, 0.7, 0.82), 3.0, 0.55),
         Style::Sea => (Color::srgb(0.55, 0.62, 0.68), 2.4, 0.6),
         Style::Orbit => (Color::srgb(0.0, 0.0, 0.0), 0.0, 0.5),
@@ -1563,22 +1558,27 @@ mod tests {
     }
 
     #[test]
-    fn the_void() {
-        // luminous: bright pale light all round, no harsh sun, three moons faint in it
-        let v = sky_at(Style::Void, 16.5);
-        assert_eq!(v.moons.iter().flatten().count(), 3);
+    fn limbo() {
+        // endless white: bright pale light all round, no sun, no moons
+        let v = sky_at(Style::Limbo, 16.5);
+        assert_eq!(v.moons.iter().flatten().count(), 0);
         for d in [Vec3::Y, Vec3::X, Vec3::NEG_Y, Vec3::new(0.0, -0.3, 1.0).normalize()] {
             let c = sky_colour(&v, d);
             assert!(c.min_element() > 0.6 && c.max_element() < 1.6, "{d}: {c}");
         }
-        // brightest at eye level, nothing dark anywhere
-        assert!(sky_colour(&v, Vec3::X).length() > sky_colour(&v, Vec3::Y).length());
+        // one white at every angle, so no horizon line shows
+        for d in [Vec3::X, Vec3::Y, Vec3::NEG_Y, Vec3::new(0.0, -0.3, 1.0).normalize()] {
+            assert!((sky_colour(&v, d) - sky_colour(&v, Vec3::X)).length() < 1e-4, "{d}");
+        }
         assert_eq!(v.night, 0.0);
-        // hazy, not clear: far enough to see builds, short of the earth's clear day
-        assert!(v.visibility > 300.0 && v.visibility < sky_at(Style::Earth, 12.0).visibility, "{}", v.visibility);
-        assert!(v.moons[0].unwrap().radius > v.moons[1].unwrap().radius && v.moons[1].unwrap().radius > v.moons[2].unwrap().radius);
-        assert_ne!(sky_at(Style::Void, 3.0).moons[0].unwrap().dir, v.moons[0].unwrap().dir);
-        assert_eq!(Style::parse("void"), Style::Void);
+        // hazy, not clear: the floor dissolves in white, short of the earth's clear day
+        assert!(v.visibility > 200.0 && v.visibility < sky_at(Style::Earth, 12.0).visibility, "{}", v.visibility);
+        // the hour moves nothing visible: the same white at 3 and at 16.5
+        assert_eq!(sky_at(Style::Limbo, 3.0).zenith, sky_at(Style::Limbo, 16.5).zenith);
+        assert!(sky_at(Style::Limbo, 3.0).moons.iter().all(Option::is_none));
+        assert_eq!(Style::parse("limbo"), Style::Limbo);
+        // old worlds' settings say "void"
+        assert_eq!(Style::parse("void"), Style::Limbo);
         assert_eq!(Style::parse("islands"), Style::Islands);
         assert_eq!(Style::parse("sea"), Style::Sea);
         assert_eq!(Style::parse("orbit"), Style::Orbit);
@@ -1650,7 +1650,7 @@ mod tests {
     #[test]
     fn fog_stops_where_the_far_field_ends() {
         // desktop: 128 m full detail, 3 rings: the last ring reaches 1024 m
-        assert_eq!(fog_visibility(450.0, 128.0, 3, true), 450.0, "the Void's haze is shorter, so it stays");
+        assert_eq!(fog_visibility(450.0, 128.0, 3, true), 450.0, "Limbo's haze is shorter, so it stays");
         assert_eq!(fog_visibility(5000.0, 128.0, 3, true), 1024.0);
         // browser: 64 m, 3 rings: 512 m
         assert_eq!(fog_visibility(5000.0, 64.0, 3, true), 512.0);
@@ -1695,8 +1695,8 @@ mod tests {
         let a = bake_fog(&clear, Style::Earth, &detail, 0.0, Vec3::new(0.0, 12.0, 0.0));
         let b = bake_fog(&fog, Style::Earth, &detail, 0.0, Vec3::new(0.0, 12.0, 0.0));
         assert!(mean(&b) > mean(&a) * 5.0 + 1.0, "fog is thicker than clear air: {} {}", mean(&a), mean(&b));
-        // the void always has its mist, thicker low down
-        let v = bake_fog(&clear, Style::Void, &detail, 0.0, Vec3::new(0.0, 12.0, 0.0));
+        // Limbo always has its mist, thicker low down
+        let v = bake_fog(&clear, Style::Limbo, &detail, 0.0, Vec3::new(0.0, 12.0, 0.0));
         let [nx, ny, _] = VOL;
         let layer = |y: usize| (0..VOL[2]).map(|k| (0..nx).map(|i| v[(k * ny + y) * nx + i] as f32).sum::<f32>()).sum::<f32>();
         assert!(layer(0) > layer(ny - 1));
