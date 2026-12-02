@@ -1,4 +1,465 @@
 {
-  "materials": [],
+  "materials": [
+    {
+      "asset_id": "Grass004",
+      "files": [
+        {
+          "bytes": 278909442,
+          "kind": "pbr_zip",
+          "md5": "f86dde85ba261b08a74232ea2d95f579",
+          "url": "https://ambientcg.com/get?file=Grass004_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "grass_meadow",
+      "normal_convention": "gl",
+      "notes": "Grass top for the grass block. Photo textures have no grass-edge side, so the sides and bottom use dirt_earth. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground103",
+      "files": [
+        {
+          "bytes": 295901287,
+          "kind": "pbr_zip",
+          "md5": "65aff4198ab788020ef802147247b531",
+          "url": "https://ambientcg.com/get?file=Ground103_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "dirt_earth",
+      "normal_convention": "gl",
+      "notes": "Plain earth. Also the sides and bottom of the grass block and the bottom of the snow block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground055S",
+      "files": [
+        {
+          "bytes": 260569896,
+          "kind": "pbr_zip",
+          "md5": "be854849062c027080d84ee73d7c2ebf",
+          "url": "https://ambientcg.com/get?file=Ground055S_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "sand_beach",
+      "normal_convention": "gl",
+      "notes": "Pale beach sand with fine ripples. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Gravel023",
+      "files": [
+        {
+          "bytes": 251995877,
+          "kind": "pbr_zip",
+          "md5": "a8492159125ee1e996e7baae34908612",
+          "url": "https://ambientcg.com/get?file=Gravel023_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "gravel_pebbles",
+      "normal_convention": "gl",
+      "notes": "Loose small pebbles. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Snow010A",
+      "files": [
+        {
+          "bytes": 251585402,
+          "kind": "pbr_zip",
+          "md5": "8bf9b715d90231d6c7650c413e961d22",
+          "url": "https://ambientcg.com/get?file=Snow010A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "snow_fresh",
+      "normal_convention": "gl",
+      "notes": "Clean snow. The snow block uses it on top and on its sides. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock060",
+      "files": [
+        {
+          "bytes": 236702608,
+          "kind": "pbr_zip",
+          "md5": "d2fa52e5b86062f77419fae8914f7fba",
+          "url": "https://ambientcg.com/get?file=Rock060_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_grey",
+      "normal_convention": "gl",
+      "notes": "Plain dark grey rock with fine cracks. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "PavingStones119",
+      "files": [
+        {
+          "bytes": 267183755,
+          "kind": "pbr_zip",
+          "md5": "2e7947d73fa975db5fd84e4bbd091227",
+          "url": "https://ambientcg.com/get?file=PavingStones119_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cobblestone_old",
+      "normal_convention": "gl",
+      "notes": "Rough stone setts with moss in the gaps, no mortar bed. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bricks101",
+      "files": [
+        {
+          "bytes": 238206241,
+          "kind": "pbr_zip",
+          "md5": "9b957031243197badf979c0759724741",
+          "url": "https://ambientcg.com/get?file=Bricks101_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "bricks_red",
+      "normal_convention": "gl",
+      "notes": "Fired clay bricks with light mortar. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock035",
+      "files": [
+        {
+          "bytes": 260815623,
+          "kind": "pbr_zip",
+          "md5": "b7d3cdd40c4a26ddeb3ecbc5243a1213",
+          "url": "https://ambientcg.com/get?file=Rock035_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "obsidian_dark",
+      "normal_convention": "gl",
+      "notes": "Dark blue-black rock chosen for the glassy dark look. The gloss comes from the block's roughness. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock022",
+      "files": [
+        {
+          "bytes": 237601143,
+          "kind": "pbr_zip",
+          "md5": "25514c1c25f9f28e791db2206c383630",
+          "url": "https://ambientcg.com/get?file=Rock022_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "basalt_banded",
+      "normal_convention": "gl",
+      "notes": "Dark grey rock in horizontal bands. Used on every face of the basalt block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground099",
+      "files": [
+        {
+          "bytes": 277181495,
+          "kind": "pbr_zip",
+          "md5": "4f4090c0731dac68caa3231cdd080d50",
+          "url": "https://ambientcg.com/get?file=Ground099_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "ash_grey",
+      "normal_convention": "gl",
+      "notes": "Fine grey-brown granular ground for ash. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Planks033B",
+      "files": [
+        {
+          "bytes": 238849658,
+          "kind": "pbr_zip",
+          "md5": "87214b1ebdbb6555b0343009c1a61803",
+          "url": "https://ambientcg.com/get?file=Planks033B_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "planks_tan",
+      "normal_convention": "gl",
+      "notes": "Warm tan boards. Has a metalness map that the pipeline does not read. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark014",
+      "files": [
+        {
+          "bytes": 251926393,
+          "kind": "pbr_zip",
+          "md5": "eee5a30d600213e6bc29e87b65243879",
+          "url": "https://ambientcg.com/get?file=Bark014_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "log_bark",
+      "normal_convention": "gl",
+      "notes": "Brown bark for the sides of the log block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Wood098",
+      "files": [
+        {
+          "bytes": 234902917,
+          "kind": "pbr_zip",
+          "md5": "a82503741d4752f23b9321b34849c9fa",
+          "url": "https://ambientcg.com/get?file=Wood098_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "log_cut",
+      "normal_convention": "gl",
+      "notes": "Top of the log block. ambientCG's tree-end photos (TreeEnd001-005) are single discs, not tileable, so this is a tileable pale wood with knots. It has no rings. Replace it if a tileable end-grain appears. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Moss003",
+      "files": [
+        {
+          "bytes": 278326799,
+          "kind": "pbr_zip",
+          "md5": "9868626d3cd77665a23e798e065820b6",
+          "url": "https://ambientcg.com/get?file=Moss003_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "leaves_green",
+      "normal_convention": "gl",
+      "notes": "Dense green leafy surface (ambientCG's moss), used as leaves because no tileable leaf canopy exists in the CC0 sets checked. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Concrete016",
+      "files": [
+        {
+          "bytes": 241121828,
+          "kind": "pbr_zip",
+          "md5": "9d9b023a0dae05a1f090fcc3ccfb39a5",
+          "url": "https://ambientcg.com/get?file=Concrete016_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "concrete_grey",
+      "normal_convention": "gl",
+      "notes": "Plain grey poured concrete. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Metal055A",
+      "files": [
+        {
+          "bytes": 199353328,
+          "kind": "pbr_zip",
+          "md5": "3d4de206e32d0f9d316d608e42721927",
+          "url": "https://ambientcg.com/get?file=Metal055A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "metal_steel",
+      "normal_convention": "gl",
+      "notes": "Brushed grey steel. Has a metalness map that the pipeline does not read. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Tiles107",
+      "files": [
+        {
+          "bytes": 110965265,
+          "kind": "pbr_zip",
+          "md5": "d8cb51f2bcc60223372fb7cc1e93ee72",
+          "url": "https://ambientcg.com/get?file=Tiles107_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "tile_white",
+      "normal_convention": "gl",
+      "notes": "Glossy white tiles with grout lines. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Metal042A",
+      "files": [
+        {
+          "bytes": 170552166,
+          "kind": "pbr_zip",
+          "md5": "8d6b61076420598ebba7c27cfef613c4",
+          "url": "https://ambientcg.com/get?file=Metal042A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "lamp_brass",
+      "normal_convention": "gl",
+      "notes": "Matte brass for the lamp. ambientCG has no emission map for it, so the pipeline makes the glow mask. Has a metalness map that the pipeline does not read. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Marble015",
+      "files": [
+        {
+          "bytes": 184962347,
+          "kind": "pbr_zip",
+          "md5": "1fdd821acb13474200000a67f1d23cba",
+          "url": "https://ambientcg.com/get?file=Marble015_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "pearl_cream",
+      "normal_convention": "gl",
+      "notes": "Pale cream polished marble for the pearl block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Plaster004",
+      "files": [
+        {
+          "bytes": 249776627,
+          "kind": "pbr_zip",
+          "md5": "33d9508ee202faa2fdb2fc01d6375e6a",
+          "url": "https://ambientcg.com/get?file=Plaster004_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "lumen_plaster",
+      "normal_convention": "gl",
+      "notes": "Soft grey plaster for the lumen panel. It has no emission map, so the pipeline makes the glow mask. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ice002",
+      "files": [
+        {
+          "bytes": 212435655,
+          "kind": "pbr_zip",
+          "md5": "c2a5220fece6ca7965ea6090f189966f",
+          "url": "https://ambientcg.com/get?file=Ice002_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "crystal_ice",
+      "normal_convention": "gl",
+      "notes": "Green and white translucent crystal facets (ambientCG Ice002). It has no emission map, so the pipeline makes the glow mask. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Lava001",
+      "files": [
+        {
+          "bytes": 269723346,
+          "kind": "pbr_zip",
+          "md5": "348be47b3cad75964b0d5f011f3fdb4b",
+          "url": "https://ambientcg.com/get?file=Lava001_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "magma_lava",
+      "normal_convention": "gl",
+      "notes": "Dark crust with glowing cracks. Has an _Emission map, which the pipeline reads as the glow mask. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "ambientcg",
+      "tileable": true
+    }
+  ],
   "version": 1
 }

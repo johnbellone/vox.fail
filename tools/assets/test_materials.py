@@ -1454,6 +1454,25 @@ def test_check_block_names_also_take_the_index_rows():
         assert problems == ["block 'y' names unknown material 'fix_c'"], problems
 
 
+def test_check_block_faces_must_name_materials():
+    # Once a block has a `material`, each face it gives must be a material too; a block with no
+    # `material` (glass, water, fire for now) may keep a legacy tile name.
+    with tempfile.TemporaryDirectory() as d:
+        man = _write_manifest(d, _own_entry("fix_a"), _own_entry("fix_b"))
+        none = Path(d) / "none.json"
+        good = {"name": "x", "material": "fix_a", "top": "fix_a", "side": "fix_b", "bottom": "fix_b",
+                "side_covered": "fix_a"}
+        problems = build_materials.check(man, Path(d) / "o", none, Path(d) / "f", _write_blocks(d, [good]))
+        assert problems == [], problems
+        for face in ("top", "side", "bottom", "side_covered"):
+            bad = dict(good, **{face: "grass_side"})
+            problems = build_materials.check(man, Path(d) / "o", none, Path(d) / "f", _write_blocks(d, [bad]))
+            assert problems == [f"block 'x' {face} names unknown material 'grass_side'"], problems
+        legacy = {"name": "glass", "top": "glass"}
+        problems = build_materials.check(man, Path(d) / "o", none, Path(d) / "f", _write_blocks(d, [legacy]))
+        assert problems == [], problems
+
+
 def test_check_refuses_a_non_https_link_for_a_source_without_a_fetcher():
     with tempfile.TemporaryDirectory() as d:
         checked = {"url": "https://cgbookcase.com/terms", "date": "2026-12-01"}

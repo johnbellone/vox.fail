@@ -496,6 +496,8 @@ def _linear_average(path):
 # The block fields that can name a material: `material`, and the faces. A face may name a material
 # as well as a legacy tile; only names in the manifest are materials, so the others match nothing here.
 NAMING_FIELDS = ("material", "top", "side", "bottom", "side_covered")
+# The faces of NAMING_FIELDS: check() requires them to name materials once a block has a `material`.
+FACE_FIELDS = NAMING_FIELDS[1:]
 
 
 def _naming_blocks(name, blocks):
@@ -911,6 +913,11 @@ def check(manifest_path=materials.MANIFEST, originals_dir=ORIGINALS, index_path=
         material = block["material"]
         if not (isinstance(material, str) and material in names):
             problems.append(f"block {block.get('name')!r} names unknown material {material!r}")
+        # A block that has a material draws its faces from materials too, so a face name that is not
+        # one would fall back to a missing texture. Blocks with no `material` keep legacy tile names.
+        for face in FACE_FIELDS:
+            if face in block and not (isinstance(block[face], str) and block[face] in names):
+                problems.append(f"block {block.get('name')!r} {face} names unknown material {block[face]!r}")
     return problems
 
 
