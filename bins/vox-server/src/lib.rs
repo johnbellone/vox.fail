@@ -678,6 +678,14 @@ struct Player {
     fell: bool,
     /// the sim tick they were last told of a lightning strike near them (`tell_struck`)
     struck_told: Option<u64>,
+    /// where and when (seconds since the world started) their last accepted pose was: the next one
+    /// gives the velocity from it
+    last_pose: Option<([f32; 3], f64)>,
+    /// their velocity from their last two accepted poses, blocks a second (`check_prepare` reads it
+    /// while the pose is fresh)
+    velocity: [f32; 3],
+    /// when each crossing was last prepared for them, by target (`check_prepare`)
+    prepared: HashMap<String, Instant>,
 }
 
 /// A player held at a waking doorway's sill until the world it leads to is up (ADR 0004

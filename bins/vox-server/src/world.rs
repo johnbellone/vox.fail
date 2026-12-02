@@ -40,6 +40,23 @@ use vox_core::octree::TileKey;
 /// How far from a doorway's plane (blocks) a player may be and still go through it: their last
 /// checked pose can be a step or two behind the client's.
 const THROUGH_SLACK: f32 = vox_core::in_blocks(1.5);
+/// How long before a crossing (seconds) a player is told to prepare it: a WebSocket's three round
+/// trips and a join, with margin (ADR 0004 decision 1).
+const PREPARE_SECS: f32 = 3.0;
+/// A walker's pace, 3.2 m/s in blocks a second: the slowest that counts as heading for a doorway or
+/// an edge once moving towards it.
+const WALK_SPEED: f32 = vox_core::in_blocks(3.2);
+/// Closing on a doorway or an edge slower than this (0.5 m/s, blocks a second) is standing still:
+/// a pose that jitters a little must not look like walking up to it.
+const STILL_BELOW: f32 = vox_core::in_blocks(0.5);
+/// How far beside a doorway's opening (blocks) a player may be and still be heading through it: 2 m.
+const PREPARE_SIDE: f32 = vox_core::in_blocks(2.0);
+/// A crossing stays prepared for a player this long, so someone pacing by it is not sent the same
+/// one again and again.
+const PREPARE_EVERY: Duration = Duration::from_secs(30);
+/// A velocity from a pose older than this (seconds) says nothing about now: the player is taken as
+/// standing still.
+const POSE_STALE: f64 = 1.0;
 /// How far above the bottom (blocks) a player may be and still go down. A fast faller's last checked
 /// pose lags the body: at 120 m/s poses come about every 0.05 s, so it can be about 50 blocks above
 /// the body. Wider than the doorways' slack, so the way down is not refused to a real fall.
@@ -54,6 +71,26 @@ fn down_of(settings: &serde_json::Value) -> Option<(String, f32)> {
     let y = d.get("y")?.as_f64()? as f32;
     y.is_finite().then_some((url, y))
 }
+/// The arrival point of a way down from `at` (blocks) to height `y`, over the same place, and the
+/// frame that moves the world's coordinates there: straight down, no turn, no sideways shift.
+fn down_way(y: f32, at: [f32; 3]) -> ([f32; 3], Frame) {
+    // the landing tile's bounds are -512..512 blocks across: stay inside them
+    let arrive = [at[0].clamp(-511.0, 511.0), y, at[2].clamp(-511.0, 511.0)];
+    (arrive, Frame::moved([0.0, y - at[1], 0.0]))
+}
+
+/// Seconds until something `dist` blocks away is reached, closing on it at `closing` blocks a
+/// second; None while not closing on it at all.
+fn seconds_to(dist: f32, closing: f32) -> Option<f32> {
+    (closing > 0.0).then(|| dist.max(0.0) / closing)
+}
+
+/// The closing speed a player on foot makes on a doorway or an edge: their speed towards it, and at
+/// least a walk once they are moving towards it at all; 0 while standing still.
+fn on_foot(closing: f32) -> f32 {
+    if closing > STILL_BELOW { closing.max(WALK_SPEED) } else { 0.0 }
+}
+
 /// How often a world starts a build (`ToServer::Build`): one per this long.
 const BUILD_EVERY: Duration = Duration::from_secs(10);
 /// Blocks a build applies each tick (ticks come every 100 ms), so other players' edits
@@ -813,6 +850,7 @@ impl WorldState {
                         self.doors_at = Instant::now();
                         self.check_doors();
                         self.send_held();
+                        self.check_prepare();
                     }
                     if self.plan_at.elapsed() >= PLAN_EVERY {
                         self.send_plan();
@@ -1273,7 +1311,7 @@ impl WorldState {
             Some(a) => self.take_away(a),
             None => VecDeque::new(),
         };
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None, joined_at: now, auto_sent: false, fell: false, struck_told: None });
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None, joined_at: now, auto_sent: false, fell: false, struck_told: None, last_pose: None, velocity: [0.0; 3], prepared: HashMap::new() });
         // their rights, after the world (so after `Welcome`). A signed-in account whose role is not
         // known is asked of the directory now, so the answer (`editor_answer`) comes soon.
         let ask = account.filter(|&a| self.role_of(a).is_none());
@@ -1491,12 +1529,7 @@ impl WorldState {
     /// atlas, if there is one that way and they're really at that edge: they come out at the
     /// same place on the map, just inside the next tile, standing on its ground.
     fn over_edge(&mut self, conn: u64, edge: &str, motion: Motion) {
-        let Some(tile) = &self.cfg.tile else { return };
         let Some((_, d)) = vox_core::terrain::EDGES.iter().find(|(n, _)| *n == edge) else { return };
-        let Some(next) = tile.next(*d) else { return };
-        if !self.edge_open(edge) {
-            return;
-        }
         let Some(p) = self.players.get(&conn) else { return };
         let Some(at) = p.at else { return };
         let b = self.cfg.bounds;
@@ -1510,7 +1543,24 @@ impl WorldState {
         if !self.cfg.trust_moves && !near {
             return;
         }
-        // the same place on the map, a step (a metre) inside the next tile
+        let Some((url, arrive, frame)) = self.edge_way(edge, at) else { return };
+        let (account, tx) = (p.account, p.tx.clone());
+        self.send_on(conn, account, &tx, url, arrive, motion, frame);
+    }
+
+    /// The crossing off this tile's `edge` from `at`: the next tile's address, the arrival point on it
+    /// (the same place on the map, a step inside, on its ground) and the frame between the tiles. None
+    /// when there is no tile that way, or the edge is closed.
+    fn edge_way(&self, edge: &str, at: [f32; 3]) -> Option<(String, [f32; 3], Frame)> {
+        let tile = self.cfg.tile.as_ref()?;
+        let (_, d) = vox_core::terrain::EDGES.iter().find(|(n, _)| *n == edge)?;
+        let next = tile.next(*d)?;
+        if !self.edge_open(edge) {
+            return None;
+        }
+        let b = self.cfg.bounds;
+        let (lo, hi) = ([b.lo[0] as f32, b.lo[2] as f32], [b.hi[0] as f32, b.hi[2] as f32]);
+        // a step (a metre) inside the next tile
         let t = vox_core::terrain::TILE as f32;
         let step = vox_core::in_blocks(1.0);
         let mut x = (at[0] - d[0] as f32 * t).clamp(lo[0] + step, hi[0] - step);
@@ -1519,12 +1569,9 @@ impl WorldState {
             (x, z) = (0.5, 0.5);
         }
         let ground = next.height(x.floor() as i32, z.floor() as i32).max(vox_core::terrain::SEA) + 1;
-        let arrive = [x, ground as f32, z];
-        let url = format!("/w/{}/ws", next.id());
         // the tiles share the map's heights and lie a tile apart: moved, not turned
         let frame = Frame::moved([-(d[0] as f32) * t, 0.0, -(d[1] as f32) * t]);
-        let (account, tx) = (p.account, p.tx.clone());
-        self.send_on(conn, account, &tx, url, arrive, motion, frame);
+        Some((format!("/w/{}/ws", next.id()), [x, ground as f32, z], frame))
     }
 
     /// Off the bottom of this world (`edge:down`, ADR 0004 decision 8): the settings name the world
@@ -1542,12 +1589,109 @@ impl WorldState {
         if !self.cfg.trust_moves && !near {
             return;
         }
-        // the landing tile's bounds are -512..512 blocks across: stay inside them
-        let arrive = [at[0].clamp(-511.0, 511.0), y, at[2].clamp(-511.0, 511.0)];
-        // the same place, moved straight down to the height there: no turn, no sideways shift
-        let frame = Frame::moved([0.0, y - at[1], 0.0]);
+        let (arrive, frame) = down_way(y, at);
         let (account, tx) = (p.account, p.tx.clone());
         self.send_on(conn, account, &tx, url, arrive, motion.through(&frame), frame);
+    }
+
+    /// Tells each player who is about to reach a crossing to prepare it (ADR 0004 decision 1): a
+    /// doorway with an address, an open atlas edge, or the way down, at most [`PREPARE_SECS`] away at
+    /// their pace. The destination on this host is woken too, if it is stopped. Run with the door
+    /// checks, once a second.
+    fn check_prepare(&mut self) {
+        let now = self.started.elapsed().as_secs_f64();
+        let settings = serde_json::from_str::<serde_json::Value>(&self.settings_now()).unwrap_or_default();
+        let down = down_of(&settings);
+        let b = self.cfg.bounds;
+        // doorways with an address they would be taken to (not a dungeon: that needs a ticket)
+        let crossings: Vec<(String, String, Door)> = self
+            .entities
+            .map
+            .values()
+            .filter_map(|(_, c)| match c {
+                Component::Portal(p) => {
+                    let (url, arrive) = self.travel_of(p)?;
+                    let url = url.filter(|u| !u.starts_with("dungeon:"))?;
+                    Some((p.name.clone(), url.clone(), Door::from_portal(p, Some(url), arrive)))
+                }
+                _ => None,
+            })
+            .collect();
+        // (player, what it is, the address, the frame), for those due now
+        let mut orders: Vec<(u64, String, String, Frame)> = Vec::new();
+        for (conn, p) in self.players.iter() {
+            let Some(at) = p.at else { continue };
+            if !at.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            // a pose more than a second old says nothing about where they are heading now
+            let v = match p.last_pose {
+                Some((_, t)) if now - t <= POSE_STALE => p.velocity,
+                _ => [0.0; 3],
+            };
+            let mut due: Vec<(String, String, Frame)> = Vec::new();
+            for (name, url, door) in &crossings {
+                let side = if door.side_of(at) < 0.0 { -1.0 } else { 1.0 };
+                let across = if door.along_x { at[2] - door.at[2] } else { at[0] - door.at[0] };
+                if across.abs() > door.size[0] * 0.5 + PREPARE_SIDE {
+                    continue;
+                }
+                let normal = if door.along_x { v[0] } else { v[2] };
+                let eta = seconds_to(door.side_of(at).abs(), on_foot(-side * normal));
+                if eta.is_some_and(|s| s < PREPARE_SECS) {
+                    due.push((format!("portal:{name}"), url.clone(), door.frame(side)));
+                }
+            }
+            // the atlas's open edges: the line of the tile's edge, a whole side
+            if self.cfg.tile.is_some() {
+                for (edge, d) in vox_core::terrain::EDGES {
+                    let (dist, closing) = match d {
+                        [1, 0] => (b.hi[0] as f32 - at[0], v[0]),
+                        [-1, 0] => (at[0] - b.lo[0] as f32, -v[0]),
+                        [0, 1] => (b.hi[2] as f32 - at[2], v[2]),
+                        _ => (at[2] - b.lo[2] as f32, -v[2]),
+                    };
+                    let eta = seconds_to(dist, on_foot(closing));
+                    if eta.is_some_and(|s| s < PREPARE_SECS)
+                        && let Some((url, _, frame)) = self.edge_way(edge, at)
+                    {
+                        due.push((format!("edge:{edge}"), url, frame));
+                    }
+                }
+            }
+            // the way down: the bottom of the world, falling at the fall's speed
+            if let Some((url, y)) = &down {
+                let eta = seconds_to(at[1] - b.lo[1] as f32, -v[1]);
+                if eta.is_some_and(|s| s < PREPARE_SECS) {
+                    let (_, frame) = down_way(*y, at);
+                    due.push(("edge:down".into(), url.clone(), frame));
+                }
+            }
+            orders.extend(due.into_iter().map(|(key, url, frame)| (*conn, key, url, frame)));
+        }
+        for (conn, key, url, frame) in orders {
+            let Some(p) = self.players.get_mut(&conn) else { continue };
+            if p.prepared.get(&key).is_some_and(|t| t.elapsed() < PREPARE_EVERY) {
+                continue;
+            }
+            p.prepared.insert(key, Instant::now());
+            let _ = Self::send_to(&p.tx, &ToClient::Prepare { url: url.clone(), ticket: None, frame });
+            self.wake_on_host(&url);
+        }
+    }
+
+    /// Starts the world at `url` when it is on this host and stopped (`Ways::wake`), so its start
+    /// hides behind the approach (ADR 0004 decision 1). Nothing for an address on another host, or
+    /// with no host to ask.
+    fn wake_on_host(&self, url: &str) {
+        let Some(ways) = self.cfg.ways.as_deref() else { return };
+        if !(url.starts_with(':') || url.starts_with('/')) {
+            return;
+        }
+        let Some(name) = doors::name_of(url) else { return };
+        if ways.way(&name) == doors::Way::Stopped {
+            ways.wake(&name);
+        }
     }
 
     /// Is this tile's `edge` open? An edge the Settings entity no longer lists is closed; a world
@@ -4171,6 +4315,15 @@ impl WorldState {
                 };
                 match checked {
                     Ok(()) => {
+                        // the velocity from this pose and the last accepted one (`check_prepare` reads it)
+                        p.velocity = match p.last_pose {
+                            Some((from, t)) if now > t => {
+                                let dt = (now - t) as f32;
+                                std::array::from_fn(|i| (at[i] - from[i]) / dt)
+                            }
+                            _ => [0.0; 3],
+                        };
+                        p.last_pose = Some((at, now));
                         p.at = Some(at);
                         p.fell = false;
                         let m = ToClient::Pose { player: p.id, blob };
