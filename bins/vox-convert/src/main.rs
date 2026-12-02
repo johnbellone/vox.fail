@@ -1,0 +1,329 @@
+//! `vox-convert`: turns JSON levels into world folders, the format `vox_format::level::Level`
+//! reads and writes. This is the conversion step of ADR 0007 decision 12 (levels as files; see
+//! `docs/design/world-format.md`, "Levels as files").
+//!
+//! ```text
+//! vox-convert <level.json> <out dir> [--blocks data/blocks.json]
+//! vox-convert --all [--levels data/levels] [--out data/worlds] [--blocks data/blocks.json]
+//! ```
+//!
+//! Each level is converted, written, read back, and compared with what was written; a folder
+//! that does not read back the same is an error. `--all` converts every `*.json` under the
+//! levels folder, subfolders kept: `dungeons/crypt.json` becomes `dungeons/crypt/`.
+//! `data/levels/blocks.json` is a level too (a block showcase), so it is converted with the
+//! rest. Paths default to the repository's `data/`. A level's block names are looked up in
+//! `data/blocks.json`, and the folder keeps that list, so its ids match the JSON's.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use vox_core::CHUNK;
+use vox_format::level::Level;
+
+const USAGE: &str = "usage: vox-convert <level.json> <out dir> [--blocks <file>]\n       \
+    vox-convert --all [--levels <folder>] [--out <folder>] [--blocks <file>]";
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq)]
+enum Job {
+    One {
+        level: PathBuf,
+        out: PathBuf,
+        blocks: PathBuf,
+    },
+    All {
+        levels: PathBuf,
+        out: PathBuf,
+        blocks: PathBuf,
+    },
+}
+
+/// What one converted level came to, for the report line.
+#[derive(Debug)]
+struct Summary {
+    name: String,
+    zones: usize,
+    blocks: usize,
+    bytes: u64,
+}
+
+fn main() -> ExitCode {
+    let job = match parse(std::env::args().skip(1)) {
+        Ok(job) => job,
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(job) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The repository root, from this crate's folder (`bins/vox-convert`).
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn parse(args: impl IntoIterator<Item = String>) -> Result<Job, String> {
+    let mut all = false;
+    let mut levels_flag = None;
+    let mut out_flag = None;
+    let mut blocks_flag = None;
+    let mut files = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--all" => all = true,
+            "--levels" | "--out" | "--blocks" => {
+                let value = args.next().ok_or_else(|| format!("{arg} needs a path"))?;
+                let slot = match arg.as_str() {
+                    "--levels" => &mut levels_flag,
+                    "--out" => &mut out_flag,
+                    _ => &mut blocks_flag,
+                };
+                *slot = Some(PathBuf::from(value));
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
+            _ => files.push(PathBuf::from(arg)),
+        }
+    }
+
+    let root = repo_root();
+    let blocks = blocks_flag.unwrap_or_else(|| root.join("data/blocks.json"));
+    if all {
+        if !files.is_empty() {
+            return Err("--all takes no level files".into());
+        }
+        let levels = levels_flag.unwrap_or_else(|| root.join("data/levels"));
+        let out = out_flag.unwrap_or_else(|| root.join("data/worlds"));
+        return Ok(Job::All {
+            levels,
+            out,
+            blocks,
+        });
+    }
+    if levels_flag.is_some() || out_flag.is_some() {
+        return Err("--levels and --out go with --all".into());
+    }
+    match <[PathBuf; 2]>::try_from(files) {
+        Ok([level, out]) => Ok(Job::One { level, out, blocks }),
+        Err(_) => Err("give one level file and one out folder".into()),
+    }
+}
+
+fn run(job: Job) -> Result<(), String> {
+    match job {
+        Job::One { level, out, blocks } => {
+            let palette = palette(&blocks)?;
+            let s = convert(&level, &out, &palette)?;
+            println!("{}", report_line(&out.display().to_string(), &s));
+            Ok(())
+        }
+        Job::All {
+            levels,
+            out,
+            blocks,
+        } => {
+            let palette = palette(&blocks)?;
+            let mut files = Vec::new();
+            json_files(&levels, &mut files)?;
+            files.sort();
+            if files.is_empty() {
+                return Err(format!("no levels under {}", levels.display()));
+            }
+            let (mut total_blocks, mut total_bytes) = (0, 0);
+            let mut failed = Vec::new();
+            for json in &files {
+                let rel = json
+                    .strip_prefix(&levels)
+                    .map_err(|e| e.to_string())?
+                    .with_extension("");
+                match convert(json, &out.join(&rel), &palette) {
+                    Ok(s) => {
+                        println!("{}", report_line(&rel.display().to_string(), &s));
+                        total_blocks += s.blocks;
+                        total_bytes += s.bytes;
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        failed.push(rel.display().to_string());
+                    }
+                }
+            }
+            if !failed.is_empty() {
+                return Err(format!(
+                    "{} of {} levels failed: {}",
+                    failed.len(),
+                    files.len(),
+                    failed.join(", ")
+                ));
+            }
+            println!(
+                "{} levels, {total_blocks} blocks, {total_bytes} bytes",
+                files.len()
+            );
+            Ok(())
+        }
+    }
+}
+
+fn report_line(place: &str, s: &Summary) -> String {
+    format!(
+        "{place}: \"{}\", {} zones, {} blocks, {} bytes",
+        s.name, s.zones, s.blocks, s.bytes
+    )
+}
+
+/// The block names from `blocks.json`, in id order.
+fn palette(blocks: &Path) -> Result<Vec<String>, String> {
+    let text = fs::read_to_string(blocks).map_err(|e| format!("{}: {e}", blocks.display()))?;
+    vox_core::palette_names(&text).map_err(|e| format!("{}: {e}", blocks.display()))
+}
+
+/// Convert one JSON level into `out`, read it back and check it is the same. Errors name the
+/// level's JSON file.
+fn convert(json: &Path, out: &Path, palette: &[String]) -> Result<Summary, String> {
+    let fail = |what: &str, e: &dyn std::fmt::Display| format!("{}: {what}: {e}", json.display());
+    let text = fs::read_to_string(json).map_err(|e| fail("read", &e))?;
+    let level = Level::from_json(&text, palette).map_err(|e| fail("convert", &e))?;
+    level.write_dir(out).map_err(|e| fail("write", &e))?;
+    let back = Level::read_dir(out).map_err(|e| fail("read back", &e))?;
+    if canonical(&back) != canonical(&level) {
+        return Err(fail(
+            "read back",
+            &"the folder does not read back the same as the level",
+        ));
+    }
+    Ok(Summary {
+        name: level.file.name.clone(),
+        zones: level.zones.len(),
+        blocks: count_blocks(&level).map_err(|e| fail("count", &e))?,
+        bytes: dir_bytes(out).map_err(|e| fail("size", &e))?,
+    })
+}
+
+/// The level with each zone's chunks in key order. `Level::from_json` and `read_dir` both keep
+/// the zone's own (y, z, x) write order today; sorting here as well keeps the comparison about
+/// the blocks, not the order, should either change.
+fn canonical(level: &Level) -> Level {
+    let mut level = level.clone();
+    for zone in &mut level.zones {
+        zone.chunks
+            .sort_by_key(|(k, _, _)| (k.0[1], k.0[2], k.0[0]));
+    }
+    level
+}
+
+/// Every `*.json` under `dir`, subfolders included.
+fn json_files(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries {
+        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        if path.is_dir() {
+            json_files(&path, found)?;
+        } else if path.extension().is_some_and(|e| e == "json") {
+            found.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Blocks that are not air, counted in the zones (what the folder stores).
+fn count_blocks(level: &Level) -> Result<usize, String> {
+    let mut n = 0;
+    for zone in &level.zones {
+        for (key, chunk) in zone.decode_chunks().map_err(|e| e.to_string())? {
+            if chunk.is_empty() {
+                continue;
+            }
+            let origin = key.origin();
+            for y in 0..CHUNK {
+                for z in 0..CHUNK {
+                    for x in 0..CHUNK {
+                        if chunk.get([origin[0] + x, origin[1] + y, origin[2] + z]) != 0 {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// The size of every file under `dir`, in bytes.
+fn dir_bytes(dir: &Path) -> Result<u64, String> {
+    let mut total = 0;
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        total += if path.is_dir() {
+            dir_bytes(&path)?
+        } else {
+            fs::metadata(&path).map_err(|e| e.to_string())?.len()
+        };
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Removes a temp folder when dropped, so a failed test leaves nothing behind.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn yard_converts_and_reads_back() {
+        let root = repo_root();
+        let palette = palette(&root.join("data/blocks.json")).unwrap();
+        let temp =
+            TempDir(std::env::temp_dir().join(format!("vox-convert-{}-yard", std::process::id())));
+        let _ = fs::remove_dir_all(&temp.0);
+
+        let json = root.join("data/levels/yard.json");
+        let s = convert(&json, &temp.0, &palette).unwrap();
+        assert_eq!(s.name, "Yard");
+        assert!(s.zones > 0 && s.blocks > 0 && s.bytes > 0, "{s:?}");
+
+        // convert() already compared the read-back folder; check it again against a fresh
+        // conversion of the same JSON, so a change in either path shows here.
+        let text = fs::read_to_string(&json).unwrap();
+        let level = Level::from_json(&text, &palette).unwrap();
+        assert_eq!(
+            canonical(&Level::read_dir(&temp.0).unwrap()),
+            canonical(&level)
+        );
+    }
+
+    #[test]
+    fn parses_one_level_and_all() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let root = repo_root();
+        assert_eq!(
+            parse(args(&["a.json", "out"])).unwrap(),
+            Job::One {
+                level: "a.json".into(),
+                out: "out".into(),
+                blocks: root.join("data/blocks.json")
+            }
+        );
+        assert!(parse(args(&["a.json"])).is_err());
+        assert!(parse(args(&["--all", "a.json"])).is_err());
+        assert!(parse(args(&["a.json", "out", "--out", "x"])).is_err());
+        assert!(parse(args(&["--all", "--bogus"])).is_err());
+    }
+}
