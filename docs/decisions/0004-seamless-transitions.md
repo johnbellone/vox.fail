@@ -179,6 +179,14 @@ for a minute.
     `assets/shaders/portal.wesl` draws the five looks and blends between them over half a
     second, so a waking doorway opening up is itself a small event.
 
+## Playtest and tuned numbers (vox-81l.6)
+
+The fall from the station onto home was played locally on 2026-12-02, from Limbo through the
+station's Hub, down orbit's descent, across `edge:down` onto `atlas-home-39-154` and onto the
+yard's path: [fall-playtest-2026-12-02.md](../design/fall-playtest-2026-12-02.md), with the
+pictures and the numbers as tuned (8 km of descent for 250 km to 2 km, 120 m/s in orbit's
+descent, Prepare about 3 s ahead, arrival 2 km above the yard, about 33 s for the last 2 km).
+
 ## Options considered
 
 | | Option | Verdict |
