@@ -629,7 +629,7 @@ of 0.
    Depends on: R1.3, R2.2.
    Read: `bins/vox-pack/src/main.rs`; `crates/vox-core/src/pack.rs`; section 5.
    Change: `bins/vox-pack/src/main.rs` (`publishers sign --key <file> <list.txt>`: one line per
-   approved key (`publisher <name> <hex> <prefix>`), `revoke <hex>`, `succeed <old> <new>` signed
+   approved key (`publisher <name> <hex> <prefix>`), `revoke <hex>`, `succeed <old> <new> <old key file>` signed
    with the old key's file; serial from the previous list plus one; `issued` from the clock; the
    rules of `verify_list` apply, so a clashing prefix is refused here too).
    Acceptance: `cargo test -p vox-pack publishers` -> ok.
