@@ -983,6 +983,32 @@ def test_ore_builds_from_a_fake_base_at_128_and_256():
             assert (col[changed][:, 2] - col[changed][:, 0]).mean() > (before[changed][:, 2] - before[changed][:, 0]).mean(), size
 
 
+def test_ore_normals_are_unit_length_tilt_in_the_vein_and_height_never_drops():
+    # The combined normal is the base's tilted by the vein's slope, then renormalised; the height only rises.
+    with tempfile.TemporaryDirectory() as d:
+        base = Path(d) / "base"
+        out = Path(d) / "out"
+        for size in (128, 256):
+            _write_base(base, "fake_stone", size)
+        build_materials.own_maps("iron_ore", 501, "ore", out, sizes=(128, 256),
+                                 of="fake_stone", mineral=[196, 160, 128], base_dir=base)
+        for size in (128, 256):
+            ore = out / "iron_ore" / str(size)
+            base_folder = base / "fake_stone" / str(size)
+            n = _decode_normal(ore / "normal.png")
+            n0 = _decode_normal(base_folder / "normal.png")
+            length = np.sqrt((n * n).sum(axis=-1))
+            assert np.abs(length - 1).max() <= 0.02, (size, np.abs(length - 1).max())
+            vein = np.asarray(Image.open(ore / "rough.png")) < 200
+            assert vein.any(), size
+            differs = np.abs(n - n0).max(axis=-1) > 0.01
+            assert differs[vein].any(), (size, "no normal changed inside the vein")
+            h = np.asarray(Image.open(ore / "height.png"), dtype=np.int32)
+            h0 = np.asarray(Image.open(base_folder / "height.png"), dtype=np.int32)
+            assert (h >= h0).all(), (size, int((h - h0).min()))
+            assert (h > h0).any(), size
+
+
 def test_ore_vein_covers_10_to_25_percent():
     with tempfile.TemporaryDirectory() as d:
         base = Path(d) / "base"

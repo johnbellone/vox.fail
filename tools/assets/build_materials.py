@@ -141,6 +141,9 @@ ORE_RADIUS = 4.5
 ORE_BLEND = 0.85
 ORE_LIFT = 0.25
 ORE_GLINT = 0.4
+# The vein's rim is the height step blurred by this many pixels per 128 px of tile (a Gaussian sigma), so the
+# rim is the same width in metres at every size. A hard 1 px step would make a razor edge at 1024 px.
+ORE_RIM = 1.0
 
 # File-name patterns on the lower-cased stem. The alternatives end before "_" or the end of the
 # name, so "_disp" does not match "_displacement" half way. Order matters: first match wins.
@@ -301,15 +304,32 @@ def _resize_rgb(arr, size):
     return np.stack([_resize(arr[..., c], size) for c in range(3)], axis=-1)
 
 
+def _resize_wrap(arr, size):
+    """Resize a square plane that repeats (a tile) so the result still repeats. The resize sees three copies
+    of the plane and keeps the middle one; a plain resize would not wrap, so the edges would not meet."""
+    big = _resize(np.tile(np.asarray(arr, dtype=np.float32), (3, 3)), 3 * size)
+    return big[size:2 * size, size:2 * size]
+
+
+def _wrap_blur(plane, sigma):
+    """A Gaussian blur (sigma in pixels) that wraps at the edges, done as a circular convolution with an FFT,
+    so a blurred tile still repeats. The mean is kept."""
+    f = np.fft.fftfreq(plane.shape[0])
+    fy, fx = np.meshgrid(f, f, indexing="ij")
+    kernel = np.exp(-2 * np.pi ** 2 * sigma ** 2 * (fx * fx + fy * fy))
+    return np.fft.ifft2(np.fft.fft2(plane) * kernel).real
+
+
 def _depth(size):
     """The slope scale for one size. A height plane changes less per pixel as the size grows, so the
     depth grows with it; one surface then gets the same normals at every size, not flatter ones at 1024."""
     return DERIVED_DEPTH * size / 128
 
 
-def _sobel_normal(h, depth):
-    """A gl normal map from a height plane (0 to 1), with a wrapping 3 x 3 Sobel filter so that
-    the normals of a tile agree at its edges. x points right, y down the rows."""
+def _sobel_slope(h, depth):
+    """The slope of a height plane (0 to 1) as gl normal tilts (x, y), scaled by depth and NOT normalised, so a
+    caller can add it to another normal before it renormalises. A wrapping 3 x 3 Sobel filter keeps the
+    tile's edges agreeing. x points right, y down the rows."""
 
     def at(dy, dx):
         return np.roll(np.roll(h, -dy, axis=0), -dx, axis=1)
@@ -317,8 +337,14 @@ def _sobel_normal(h, depth):
     gx = (at(-1, 1) + 2 * at(0, 1) + at(1, 1)) - (at(-1, -1) + 2 * at(0, -1) + at(1, -1))
     gy = (at(1, -1) + 2 * at(1, 0) + at(1, 1)) - (at(-1, -1) + 2 * at(-1, 0) + at(-1, 1))
     # The Sobel sum weighs 8 pixels' differences; divide by 8 for a plain slope.
-    n = np.stack([-gx * depth / 8, gy * depth / 8, np.ones_like(h)], axis=-1)
-    return _unit(n)
+    return -gx * depth / 8, gy * depth / 8
+
+
+def _sobel_normal(h, depth):
+    """A gl normal map from a height plane (0 to 1), with a wrapping 3 x 3 Sobel filter so that
+    the normals of a tile agree at its edges. x points right, y down the rows."""
+    sx, sy = _sobel_slope(h, depth)
+    return _unit(np.stack([sx, sy, np.ones_like(h)], axis=-1))
 
 
 def edge_difference(rgb):
@@ -560,9 +586,9 @@ def _ore_field(seed):
 
 def _ore_mask(seed, size):
     """The vein at one size: 1 where the field is among the top ORE_COVERAGE, else 0. The field is made at
-    128 px and resized, so every size shows the same veins; the threshold is taken at each size so the
-    coverage holds there too."""
-    field = _resize(_ore_field(seed), size)
+    128 px and resized with a wrapping resize, so every size shows the same veins and a vein that crosses a
+    tile's edge still meets itself; the threshold is taken at each size so the coverage holds there too."""
+    field = _resize_wrap(_ore_field(seed), size)
     t = np.quantile(field, 1 - ORE_COVERAGE)
     return (field >= t).astype(np.float64)
 
@@ -596,9 +622,12 @@ def _ore_maps(name, seed, of, mineral, base_dir, out_dir, sizes):
         k = (ORE_BLEND * m)[..., None]
         col = rgb * (1 - k) + lit * k
         h1 = np.clip(h + ORE_LIFT * m, 0, 1)
-        slope = _sobel_normal(m, _depth(size))
+        # The slope is the height the vein adds (ORE_LIFT * m), blurred so the rim has the same width in metres
+        # at every size; the depth grows with the size to match, so the rim's tilt is the same too.
+        rim = _wrap_blur(ORE_LIFT * m, ORE_RIM * size / 128)
+        sx, sy = _sobel_slope(rim, _depth(size))
         # The vein's slope tilts the stone's normal sideways; z stays, and the result is renormalised.
-        n1 = _unit(np.stack([n0[..., 0] + slope[..., 0], n0[..., 1] + slope[..., 1], n0[..., 2]], axis=-1))
+        n1 = _unit(np.stack([n0[..., 0] + sx, n0[..., 1] + sy, n0[..., 2]], axis=-1))
         r1 = r * (1 - ORE_GLINT * m)
 
         folder = Path(out_dir) / name / str(size)
