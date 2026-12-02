@@ -741,8 +741,9 @@ fn official_ref(name: &str, official: &[u8; 32]) -> PackRef {
 /// official packs (the built-in key, passed in until step R2.4 builds it in).
 ///
 /// Refused: a key or pin that is not 64 lower-case hex digits, a name outside [`check_name`], a
-/// URL that is not `https` (no `http`, not even to loopback: local play is the fetch layer's
-/// business), a URL over [`MAX_REF_URL_BYTES`] or with spaces or control characters, more than
+/// URL that is not `https://` to a host of `a-z`, `0-9`, `.` and `-` with an optional `:port` (no
+/// `http`, no credentials, not even to loopback: local play is the fetch layer's business), a URL
+/// over [`MAX_REF_URL_BYTES`] or with spaces or control characters, more than
 /// [`MAX_REF_URLS`] URLs in one reference, more than [`MAX_WORLD_PACKS`] packs in all, the same
 /// name listed twice, and any unknown key in a reference.
 pub fn refs_from_settings(json: &str, official: &[u8; 32]) -> Result<Vec<PackRef>, String> {
@@ -789,13 +790,30 @@ fn ref_from_raw(raw: RawRef) -> Result<PackRef, String> {
     Ok(PackRef { name: raw.name, publisher, min_version: raw.min_version, pin, urls: raw.urls })
 }
 
+/// Whether a reference URL is `https://` to a host name, optionally with a port. The fetch layer
+/// makes the address checks (section 10); this refuses what would send a fetch to the wrong place
+/// before it gets there: an empty host, a credential (`@`), a backslash that a browser reads as a
+/// slash, an upper-case or odd host name, and a port that is not digits.
 fn check_ref_url(url: &str) -> Result<(), String> {
     if url.len() > MAX_REF_URL_BYTES {
         return Err(format!("a pack url is at most {MAX_REF_URL_BYTES} bytes"));
     }
-    let rest = url.strip_prefix("https://").unwrap_or("");
-    if rest.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("a pack url is https:// with no spaces or control characters".into());
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("a pack url has no spaces or control characters".into());
+    }
+    let rest = url.strip_prefix("https://").ok_or("a pack url is https://")?;
+    // the authority ends at the first `/`, `?` or `#`; `@` and `\` are not in the host set, so
+    // they are refused here
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let host_ok = !host.is_empty()
+        && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    if !host_ok || !port_ok {
+        return Err("a pack url is https:// then a host of a-z, 0-9, . and - with an optional :port".into());
     }
     Ok(())
 }
@@ -803,7 +821,8 @@ fn check_ref_url(url: &str) -> Result<(), String> {
 /// Whether a verified manifest satisfies a reference. It must be published by the reference's
 /// key, or by a key that succeeds it (section 5); that key must be trusted now (a revoked key
 /// fails here even if the file verified earlier); the manifest's name must be the reference's and
-/// a name its publisher may use (section 7). Then either the file is the pinned one (a pin
+/// a name the reference's publisher may use (section 7: the prefix of the key the world names, or
+/// of its successor when it is no longer listed). Then either the file is the pinned one (a pin
 /// overrides `min_version`), or, with no pin, its version is at least `min_version`.
 pub fn accepts(r: &PackRef, v: &Verified, trust: &Trust) -> Result<(), String> {
     let from = v.manifest.publisher;
@@ -816,7 +835,7 @@ pub fn accepts(r: &PackRef, v: &Verified, trust: &Trust) -> Result<(), String> {
     if v.manifest.name != r.name {
         return Err(format!("the pack is {}, not {}", v.manifest.name, r.name));
     }
-    if !trust.name_ok(&from, &r.name) {
+    if !trust.name_ok(&r.publisher, &r.name) {
         return Err(format!("{} is not a name its publisher may use", r.name));
     }
     match r.pin {
@@ -899,6 +918,8 @@ impl HighWater {
 /// Checks the packs a world loads together, each a [`Verified`] file: every dependency a pack
 /// names is in the set with at least its `min_version`, no chain is deeper than [`MAX_DEPTH`],
 /// no pack depends on itself through others, and no (publisher, name) is in the set twice.
+/// A dependency names its publisher's key exactly: a pack signed by a successor of that key does
+/// not satisfy it.
 pub fn check_deps(packs: &[Verified]) -> Result<(), String> {
     for (i, p) in packs.iter().enumerate() {
         let dup = packs[..i]
@@ -1692,6 +1713,125 @@ mod refs {
             "pin": "A".repeat(64)
         });
         assert!(refs_from_settings(&settings(vec![upper_pin].into()), &key_of(&official())).is_err());
+    }
+
+    fn other() -> SigningKey {
+        key_from_seed([32; 32])
+    }
+
+    /// A key that succeeds `acme` in the succession tests.
+    fn heir() -> SigningKey {
+        key_from_seed([33; 32])
+    }
+
+    /// A trust that holds `l`, verified against the official key.
+    fn trust_of(l: &PublisherList) -> Trust {
+        let bytes = sign_list(l, &official()).unwrap();
+        Trust { official: key_of(&official()), list: Some(verify_list(&bytes, &key_of(&official())).unwrap()) }
+    }
+
+    #[test]
+    fn a_pack_from_a_key_the_world_does_not_name_is_refused() {
+        let t = trust_with_acme();
+        let v = verified(&manifest("acme-castle", 1, &other(), vec![]), &other());
+        assert!(accepts(&reference("acme-castle", &acme(), 0), &v, &t).is_err());
+        let ok = verified(&manifest("acme-castle", 1, &acme(), vec![]), &acme());
+        assert!(accepts(&reference("acme-castle", &acme(), 0), &ok, &t).is_ok());
+    }
+
+    #[test]
+    fn a_pack_with_another_name_is_refused() {
+        let t = trust_with_acme();
+        let v = verified(&manifest("acme-castle", 1, &acme(), vec![]), &acme());
+        assert!(accepts(&reference("acme-tower", &acme(), 0), &v, &t).is_err());
+    }
+
+    #[test]
+    fn a_name_outside_the_publishers_prefix_is_refused() {
+        let t = trust_with_acme();
+        let v = verified(&manifest("other-castle", 1, &acme(), vec![]), &acme());
+        assert!(accepts(&reference("other-castle", &acme(), 0), &v, &t).is_err());
+    }
+
+    #[test]
+    fn a_revoked_key_is_refused_even_though_the_file_verified() {
+        let l = PublisherList {
+            serial: 1,
+            issued: ISSUED,
+            publishers: vec![Publisher { name: "acme".into(), key: key_of(&acme()), prefix: "acme".into() }],
+            revoked: vec![key_of(&acme())],
+            successions: vec![],
+        };
+        let t = trust_of(&l);
+        let v = verified(&manifest("acme-castle", 1, &acme(), vec![]), &acme());
+        assert!(accepts(&reference("acme-castle", &acme(), 0), &v, &t).is_err());
+    }
+
+    #[test]
+    fn a_successor_stands_for_the_old_key_and_the_old_key_is_no_longer_trusted() {
+        // acme is not listed; heir holds the prefix and succeeds acme
+        let mut l = PublisherList {
+            serial: 1,
+            issued: ISSUED,
+            publishers: vec![Publisher { name: "heir".into(), key: key_of(&heir()), prefix: "acme".into() }],
+            revoked: vec![],
+            successions: vec![],
+        };
+        l.successions.push(succession(&acme(), &key_of(&heir())));
+        let t = trust_of(&l);
+        let by_heir = verified(&manifest("acme-castle", 1, &heir(), vec![]), &heir());
+        assert!(accepts(&reference("acme-castle", &acme(), 0), &by_heir, &t).is_ok());
+        let by_acme = verified(&manifest("acme-castle", 1, &acme(), vec![]), &acme());
+        assert!(accepts(&reference("acme-castle", &acme(), 0), &by_acme, &t).is_err());
+    }
+
+    #[test]
+    fn a_successor_cannot_move_a_name_into_its_own_prefix() {
+        // acme stays listed with prefix acme; heir succeeds it with prefix heir. A reference naming
+        // acme checks the name against acme's prefix, so heir-castle is refused.
+        let l = PublisherList {
+            serial: 1,
+            issued: ISSUED,
+            publishers: vec![
+                Publisher { name: "acme".into(), key: key_of(&acme()), prefix: "acme".into() },
+                Publisher { name: "heir".into(), key: key_of(&heir()), prefix: "heir".into() },
+            ],
+            revoked: vec![],
+            successions: vec![succession(&acme(), &key_of(&heir()))],
+        };
+        let t = trust_of(&l);
+        let heir_castle = verified(&manifest("heir-castle", 1, &heir(), vec![]), &heir());
+        assert!(accepts(&reference("heir-castle", &acme(), 0), &heir_castle, &t).is_err());
+        let acme_castle = verified(&manifest("acme-castle", 1, &heir(), vec![]), &heir());
+        assert!(accepts(&reference("acme-castle", &acme(), 0), &acme_castle, &t).is_ok());
+    }
+
+    #[test]
+    fn a_url_is_https_to_a_plain_host_with_an_optional_port() {
+        for url in [
+            "https://mirror.test/packs",
+            "https://mirror.example:8443/packs",
+            "https://packs-1.vox.fail",
+            "https://mirror.example?x@y",
+        ] {
+            assert!(check_ref_url(url).is_ok(), "{url} was refused");
+        }
+        for url in [
+            "https://",
+            "https:///packs",
+            "https://:8443/packs",
+            "https://user:pw@host.example/packs",
+            "https://vox.fail@evil.example/",
+            "https://evil\\@vox.fail",
+            "https://evil.example\\packs",
+            "https://host.example:/packs",
+            "https://host.example:port/packs",
+            "https://host.example:8443:1/",
+            "https://Mirror.example/packs",
+            "http://mirror.example/packs",
+        ] {
+            assert!(check_ref_url(url).is_err(), "{url} was accepted");
+        }
     }
 
     #[test]
