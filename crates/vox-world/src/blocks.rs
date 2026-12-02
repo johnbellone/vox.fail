@@ -980,9 +980,10 @@ struct Tiles {
 /// slot of its face name when that name is a material in the index (grass: a grass top, dirt
 /// sides); otherwise the block's `material` slot; otherwise slot 0. A face is drawn when the
 /// atlas has its tile or its name is a material; a material with no atlas tile has a zero rect.
-/// The glass, water, flame and avatar meshes read the rect: `setup` builds the atlas from the face
-/// names that are not materials, so glass, water and fire, which keep their tiles, never meet a
-/// zero rect; a hand-built `rects` could.
+/// The glass, water and flame meshes read the rect (they are drawn from the atlas). The solid
+/// meshes are packed for [`BlockMaterial`] and read only the slot, so a material's zero rect never
+/// reaches them. `setup` builds the atlas from the face names that are not materials, so glass,
+/// water and fire, which keep their tiles, never meet a zero rect; a hand-built `rects` could.
 fn tiles(pal: &Palette, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> Vec<Tiles> {
     let mut out = vec![Tiles::default()];
     for d in &pal.defs {

@@ -1040,7 +1040,9 @@ mod web {
                 .collect();
             let jobs: Vec<_> = tiles
                 .iter()
-                .flat_map(|t| [format!("assets/blocks/tiles/{t}.png"), format!("assets/blocks/tiles/{t}.height.png")])
+                // a legacy tile's glow (fire's, say) is optional, like the desktop's: a tile with none
+                // answers 404, which `get` ignores
+                .flat_map(|t| [format!("assets/blocks/tiles/{t}.png"), format!("assets/blocks/tiles/{t}.height.png"), format!("assets/blocks/tiles/{t}.glow.png")])
                 .chain(rows.iter().flat_map(|(m, glows)| {
                     // the glow PNG only where the index says the material glows (as on the desktop,
                     // where it is optional)
