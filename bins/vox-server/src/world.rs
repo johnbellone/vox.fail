@@ -81,10 +81,15 @@ impl WorldState {
                  account INTEGER, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL, old INTEGER NOT NULL, new INTEGER NOT NULL);",
         )
         .map_err(e)?;
-        // a level may give its world's size (the Void is far bigger than the rest); read from the
-        // level at every start, so a change to the level file reaches a world already made
+        // a level may give its world's size (Limbo is far bigger than the rest), from its world
+        // folder's world.ron or its JSON; read at every start, so a change to the seed's bounds
+        // reaches a world already made
+        let level_bounds = match &cfg.seed_world {
+            Some(folder) => folder.bounds(),
+            None => cfg.seed.as_deref().and_then(vox_core::level::bounds),
+        };
         if cfg.tile.is_none()
-            && let Some(b) = cfg.seed.as_deref().and_then(vox_core::level::bounds)
+            && let Some(b) = level_bounds
         {
             cfg.bounds = b;
         }
@@ -118,7 +123,10 @@ impl WorldState {
             Some(s) if !fresh => s,
             _ => match &cfg.tile {
                 Some(t) => t.settings().to_string(),
-                None => cfg.seed.as_deref().map(vox_core::level::settings).unwrap_or_else(|| "{}".into()),
+                None => match (&cfg.seed_world, &cfg.seed) {
+                    (Some(folder), _) => folder.settings_json(),
+                    (None, seed) => seed.as_deref().map(vox_core::level::settings).unwrap_or_else(|| "{}".into()),
+                },
             },
         };
         let mut world = World::new(cfg.bounds, cfg.palette.len() as u16);
@@ -127,7 +135,10 @@ impl WorldState {
             vox_core::terrain::fill(&mut world, t, &cfg.palette);
             dirty.extend(world.keys());
         } else if fresh {
-            if let Some(level) = &cfg.seed {
+            if let Some(folder) = &cfg.seed_world {
+                folder.fill(&mut world, &cfg.palette).map_err(|e| e.to_string())?;
+                dirty.extend(world.keys());
+            } else if let Some(level) = &cfg.seed {
                 vox_core::level::fill(&mut world, level, &cfg.palette)?;
                 dirty.extend(world.keys());
             }
@@ -181,6 +192,8 @@ impl WorldState {
                 seed_from_settings(&settings)
             } else if let Some(t) = &cfg.tile {
                 vec![Component::Settings(Settings { json: t.settings().to_string() })]
+            } else if let Some(folder) = &cfg.seed_world {
+                folder.components()
             } else if let Some(level) = &cfg.seed {
                 vox_core::level::entities(level)?
             } else {
@@ -4672,6 +4685,47 @@ mod seed_tests {
         let list = seed_from_settings(&s);
         assert!(list.iter().any(|c| matches!(c, Component::Settings(_))));
         assert!(!list.iter().any(|c| matches!(c, Component::Portal(_))));
+    }
+}
+
+#[cfg(test)]
+mod seed_world_tests {
+    use super::*;
+    use vox_format::level::Level;
+
+    const BLOCKS: &str = include_str!("../../../data/blocks.json");
+    const YARD: &str = include_str!("../../../data/levels/yard.json");
+
+    /// A fresh world at a temp database, seeded as `seed` says.
+    fn open_seeded(name: &str, seed: impl FnOnce(&mut Config)) -> WorldState {
+        let dir = std::env::temp_dir().join(format!("vox-seed-world-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let mut c = Config::new(p.to_str().unwrap(), palette);
+        c.name = "seeded".into();
+        seed(&mut c);
+        WorldState::open(c).unwrap()
+    }
+
+    fn portals(s: &WorldState) -> usize {
+        s.entities.map.values().filter(|(_, c)| matches!(c, Component::Portal(_))).count()
+    }
+
+    #[test]
+    fn seed_world_fills_and_sets_entities() {
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let folder = Level::from_json(YARD, &palette).unwrap();
+        let json = open_seeded("json", |c| c.seed = Some(YARD.into()));
+        let from_folder = open_seeded("folder", |c| c.seed_world = Some(std::sync::Arc::new(folder)));
+
+        assert!(json.world.count() > 0, "the yard has blocks");
+        assert_eq!(from_folder.world.count(), json.world.count());
+        assert_eq!(from_folder.cfg.bounds, json.cfg.bounds);
+        assert_eq!(from_folder.settings, json.settings);
+        assert!(portals(&json) > 0, "the yard has portals");
+        assert_eq!(portals(&from_folder), portals(&json));
     }
 }
 

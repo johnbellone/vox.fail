@@ -45,6 +45,8 @@ pub use connection::*;
 pub use world::*;
 pub use neighbours::Neighbour;
 pub use snapshot::{Restore, SnapStore, list_snapshots, restore};
+// the world format, so a host reads world folders with the same version this server writes them
+pub use vox_format;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
@@ -116,6 +118,9 @@ pub struct Config {
     pub block_size: f32,
     /// a level file to fill a new world from
     pub seed: Option<String>,
+    /// a world folder to fill a new world from (`data/worlds/<id>/`, read with
+    /// `vox_format::level::Level::read_dir`); wins over `seed` when both are set
+    pub seed_world: Option<std::sync::Arc<vox_format::level::Level>>,
     pub bounds: Bounds,
     pub max_players: usize,
     /// take players' positions as they say (test and automation worlds); otherwise moves
@@ -203,6 +208,7 @@ impl Config {
             palette,
             block_size: vox_core::BLOCK_M,
             seed: None,
+            seed_world: None,
             bounds: Bounds::default(),
             max_players: 100,
             trust_moves: false,

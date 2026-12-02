@@ -43,7 +43,54 @@ use axum::{
 use futures_util::future::join_all;
 use serde::Deserialize;
 use tokio::sync::Mutex;
+use vox_format::level::Level;
 use vox_server::{Config, Server};
+
+/// A world's seed, read from disk: a world folder (`data/worlds/<id>/`) or a JSON level file
+/// (`data/levels/<id>.json`). Where both exist the folder is preferred (ADR 0007 decision 12).
+#[derive(Clone)]
+pub enum Seed {
+    Json(String),
+    Folder(Arc<Level>),
+}
+
+impl Seed {
+    /// Put this seed where a new world is filled from. The other kind is cleared, so a config
+    /// can't seed from both.
+    pub fn into_config(self, cfg: &mut Config) {
+        match self {
+            Seed::Json(text) => {
+                cfg.seed = Some(text);
+                cfg.seed_world = None;
+            }
+            Seed::Folder(level) => {
+                cfg.seed = None;
+                cfg.seed_world = Some(level);
+            }
+        }
+    }
+}
+
+/// Where world `id` is seeded from: `explicit` when a `=<path>` named one (a file or a folder),
+/// else `<game>/worlds/<id>/` when that is a folder, else `<game>/levels/<id>.json`.
+pub fn seed_path(game: &std::path::Path, id: &str, explicit: Option<&std::path::Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    let folder = game.join("worlds").join(id);
+    if folder.is_dir() { folder } else { game.join("levels").join(format!("{id}.json")) }
+}
+
+/// Read the seed at `path`: a folder is read as a world folder, anything else as a JSON level.
+/// The error names the path.
+pub fn read_seed(path: &std::path::Path) -> Result<Seed, String> {
+    if path.is_dir() {
+        let level = Level::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Seed::Folder(Arc::new(level)))
+    } else {
+        std::fs::read_to_string(path).map(Seed::Json).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
 
 /// The config a world takes from the command line: what `vox-host` builds for each `--world`, for
 /// each instance's template and for each atlas. The shared flags in `args` (`--max-players`,
@@ -111,6 +158,7 @@ impl Atlas {
         cfg.db = dir.join(format!("{}-{}.db", tile.at[0], tile.at[1]));
         cfg.snapshots = self.snapshots.then(|| dir.join(format!("{}-{}.db.snapshots", tile.at[0], tile.at[1])));
         cfg.seed = None;
+        cfg.seed_world = None;
         cfg.level = format!("atlas-{}", self.name);
         cfg.tile = Some(tile);
         Some(World::new(id.to_string(), vec![], false, None, cfg))
@@ -122,7 +170,8 @@ pub struct Instances {
     /// what an instance's world is configured from (the shared flags: sign-in, the directory);
     /// its name, level and seed are the instance's own, and it keeps nothing on disk
     pub base: Config,
-    /// the dungeons' levels: `<templates>/<template>.json`
+    /// the dungeons' levels: a folder `<templates>/<template>/` (a world folder), else
+    /// `<templates>/<template>.json`
     pub templates: PathBuf,
     /// what the directory shows to ask for one (the world secret)
     pub secret: String,
@@ -582,16 +631,26 @@ async fn make_instance(State(host): State<Host>, h: HeaderMap, Json(m): Json<Mak
     if !m.make {
         return (StatusCode::GONE, "not here").into_response();
     }
-    let seed = match std::fs::read_to_string(inst.templates.join(format!("{}.json", m.template))) {
+    // a world folder first (ADR 0007 decision 12), else the JSON level; the template is a valid
+    // id (checked above), so neither path leaves the templates folder
+    let folder = inst.templates.join(&m.template);
+    let path = if folder.is_dir() { folder } else { inst.templates.join(format!("{}.json", m.template)) };
+    let seed = match read_seed(&path) {
         Ok(s) => s,
-        Err(_) => return (StatusCode::NOT_FOUND, "no such dungeon").into_response(),
+        Err(e) => {
+            // a broken folder looks like a missing dungeon to the directory, so say which here
+            if path.is_dir() {
+                eprintln!("vox-host: dungeon {}: {e}", m.template);
+            }
+            return (StatusCode::NOT_FOUND, "no such dungeon").into_response();
+        }
     };
     let lasts = Duration::from_secs(u64::from(m.minutes) * 60).min(LONGEST_INSTANCE);
     let mut cfg = inst.base.clone();
     cfg.name = m.id.clone();
     cfg.db = ":memory:".into();
     cfg.snapshots = None;
-    cfg.seed = Some(seed);
+    seed.into_config(&mut cfg);
     cfg.level = m.template.clone();
     cfg.max_players = inst.players;
     let w = Arc::new(World::new(m.id.clone(), vec![], false, Some(Instant::now() + lasts), cfg));
@@ -642,6 +701,40 @@ mod tests {
     fn secrets() {
         assert!(same("s3cret", "s3cret"));
         assert!(!same("s3cret", "s3creT") && !same("s3cret", "s3cre") && !same("", "x"));
+    }
+
+    /// A world folder is preferred over the JSON level when it is there; with no folder, or an
+    /// explicit path, the JSON (or the path named) is read as before.
+    #[test]
+    fn seed_folder_is_preferred() {
+        const BLOCKS: &str = include_str!("../../../data/blocks.json");
+        const YARD: &str = include_str!("../../../data/levels/yard.json");
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let game = std::env::temp_dir().join(format!("vox-host-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&game);
+        std::fs::create_dir_all(game.join("levels")).unwrap();
+        std::fs::write(game.join("levels/yard.json"), YARD).unwrap();
+
+        // no folder yet: the JSON level
+        assert_eq!(seed_path(&game, "yard", None), game.join("levels/yard.json"));
+        assert!(matches!(read_seed(&seed_path(&game, "yard", None)), Ok(Seed::Json(_))));
+
+        // a folder is there: it is preferred
+        Level::from_json(YARD, &palette).unwrap().write_dir(&game.join("worlds/yard")).unwrap();
+        assert_eq!(seed_path(&game, "yard", None), game.join("worlds/yard"));
+        let mut cfg = hosted_config(":memory:", palette.clone(), BLOCKS, &[], "127.0.0.1:7790").unwrap();
+        read_seed(&seed_path(&game, "yard", None)).unwrap().into_config(&mut cfg);
+        assert!(cfg.seed_world.is_some() && cfg.seed.is_none(), "the folder seeds the world");
+
+        // an explicit path wins over the folder
+        let explicit = game.join("levels/yard.json");
+        assert_eq!(seed_path(&game, "yard", Some(&explicit)), explicit);
+
+        // a folder that doesn't read is an error that names it
+        std::fs::write(game.join("worlds/yard/world.ron"), "not ron").unwrap();
+        let err = read_seed(&seed_path(&game, "yard", None)).err().expect("a bad folder");
+        assert!(err.contains("world.ron"), "{err}");
+        let _ = std::fs::remove_dir_all(&game);
     }
 
     /// The production flags (deploy/docker/host.args) reach a normal world and a dungeon instance:

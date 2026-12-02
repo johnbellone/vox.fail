@@ -286,6 +286,26 @@ mod tests {
         }
     }
 
+    /// The committed data/worlds/ must be what converting data/levels/ makes now: a JSON level
+    /// changed without running `vox-convert --all` would otherwise seed worlds from a stale folder.
+    #[test]
+    fn committed_world_folders_are_current() {
+        let root = repo_root();
+        let palette = palette(&root.join("data/blocks.json")).unwrap();
+        let levels = root.join("data/levels");
+        let mut found = Vec::new();
+        json_files(&levels, &mut found).unwrap();
+        assert!(!found.is_empty());
+        for json in found {
+            let rel = json.strip_prefix(&levels).unwrap().with_extension("");
+            let text = std::fs::read_to_string(&json).unwrap();
+            let fresh = Level::from_json(&text, &palette).unwrap();
+            let committed = Level::read_dir(&root.join("data/worlds").join(&rel))
+                .unwrap_or_else(|e| panic!("data/worlds/{}: {e} (run vox-convert --all)", rel.display()));
+            assert!(canonical(&fresh) == canonical(&committed), "data/worlds/{} is stale: run cargo run -p vox-convert -- --all", rel.display());
+        }
+    }
+
     #[test]
     fn yard_converts_and_reads_back() {
         let root = repo_root();

@@ -25,8 +25,9 @@
 //! Each `--world` is one world: `<id>` is its name (for the directory too) and its path,
 //! `/w/<id>/ws`; it is kept in `<data>/<id>.db`, with snapshots in `<data>/<id>.db.snapshots/`,
 //! the same files `vox-server --db /var/lib/vox/<id>.db` uses, so worlds move over as they are.
-//! A new world is filled from its seed level, `data/levels/<id>.json` unless `=<file>` names
-//! another. `@<alias>` is another name for its path, usually its old port, so
+//! A new world is filled from its seed: the world folder `data/worlds/<id>/` when that exists,
+//! else the level `data/levels/<id>.json`. `=<path>` names another (a folder or a JSON file).
+//! `@<alias>` is another name for its path, usually its old port, so
 //! `/w/7781/ws` still reaches the yard:
 //!
 //!     vox-host --listen 127.0.0.1:7790 --data /var/lib/vox \
@@ -36,7 +37,7 @@
 
 use std::path::{Path, PathBuf};
 
-use vox_host::{Atlas, Host, Instances, Options, Spec, hosted_config};
+use vox_host::{Atlas, Host, Instances, Options, Spec, hosted_config, read_seed, seed_path};
 
 #[tokio::main]
 async fn main() {
@@ -64,13 +65,17 @@ async fn main() {
     let mut specs = Vec::new();
     for w in &worlds {
         let (id, seed, alias) = parse_world(w).unwrap_or_else(|e| panic!("--world {w}: {e}"));
-        let seed = seed.map(PathBuf::from).unwrap_or_else(|| game.join(format!("levels/{id}.json")));
+        // a world folder (data/worlds/<id>/) is preferred over the JSON level; `=<path>` names either
+        let seed = seed_path(&game, &id, seed.map(PathBuf::from).as_deref());
         // the shared flags (caps, snapshots, ...) reach every world this way, instances and tiles too
         let mut cfg = hosted_config(data_dir.join(format!("{id}.db")), palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
         cfg.name = id.clone();
-        cfg.seed = std::fs::read_to_string(&seed).ok();
-        if cfg.seed.is_none() {
-            eprintln!("vox-host: no seed level at {} for \"{id}\": a new world there starts empty", seed.display());
+        match read_seed(&seed) {
+            Ok(s) => s.into_config(&mut cfg),
+            // a world folder that is there but won't read is a broken checkout, not a missing
+            // level: a new world made from nothing would never be seeded again, so stop here
+            Err(e) if seed.is_dir() => panic!("vox-host: the world folder for \"{id}\" doesn't read: {e}"),
+            Err(e) => eprintln!("vox-host: no seed for \"{id}\" ({e}): a new world there starts empty"),
         }
         cfg.level = seed.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let keep = keep.contains(&id);
@@ -82,7 +87,14 @@ async fn main() {
         panic!("--keep {k}: there's no --world {k}");
     }
     let instances = args.iter().position(|a| a == "--instances").map(|i| {
-        let dir = args.get(i + 1).filter(|v| !v.starts_with("--")).map_or_else(|| game.join("levels/dungeons"), PathBuf::from);
+        let dir = args.get(i + 1).filter(|v| !v.starts_with("--")).map_or_else(
+            || {
+                // world folders when converted (data/worlds/dungeons), else the JSON levels
+                let folders = game.join("worlds/dungeons");
+                if folders.is_dir() { folders } else { game.join("levels/dungeons") }
+            },
+            PathBuf::from,
+        );
         let secret = std::env::var("VOX_WORLD_SECRET").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| panic!("--instances needs VOX_WORLD_SECRET (the directory's)"));
         let base = hosted_config(":memory:", palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
         let minutes = |k: &str, d: f64| arg(k).map_or(d, |v| v.parse().ok().filter(|m: &f64| m.is_finite() && *m >= 1.0).unwrap_or_else(|| panic!("{k} takes minutes, at least 1")));

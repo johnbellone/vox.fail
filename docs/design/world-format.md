@@ -343,6 +343,17 @@ having. What changed from the measurements:
 Taken further by [planet.md](planet.md) (ADR 0007): world folders with `world.ron`, a
 generator's `planet.ron` and *places* (hand-made pieces set into generated ground).
 
+*As built (vox-pln.2):* `vox_format::level` (native only: it reads files and RON). A folder is
+`world.ron` (name, about, bounds, the block palette by name, the settings as a map, and the
+entities: portals, objective, painted biomes) and `zones/<x>_<z>.blocks` (zone blobs, chunks
+only). Entities live in `world.ron`, not in per-zone `.ron` files: hand-built worlds have a
+handful. Reads are checked as untrusted input (regular files only, size and count caps,
+entities validated, chunk positions overflow-safe). `vox-convert --all` turns `data/levels/**`
+into `data/worlds/**` (about 180 KB for all eight levels; the sea's 34 million blocks are 50 KB).
+`vox-server --seed <folder>` and `vox-host` seed from `data/worlds/<id>/` when it exists (and
+dungeon instances from `data/worlds/dungeons/<template>/`), else the JSON level. The client's
+echoes still read the JSON levels, which stay until they move too.
+
 The hand-built levels become authored zones:
 
 ```
