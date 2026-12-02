@@ -93,14 +93,14 @@ confirm before relying on it.
 | ASTC and ETC2 | Chrome on Android 121 and later; Safari and iOS 26 and later; Chrome on desktop only partly (Linux, Intel Gen12 and later). |
 | none | Firefox. An uncompressed fallback is required. |
 
-**Memory for about 150 textures with four maps and mips**
+**Memory for about 150 textures with three arrays and mips**
 
-| size | compressed (about 3 B/px: BC7 colour, BC5 normal, BC4 height and roughness) | uncompressed, packed (about 8 B/px: RGBA8 colour, RG8 normal, R8 height, R8 roughness) |
+| size | compressed (about 3 B/px: BC7 colour, BC5 normal, BC7 data) | uncompressed, packed (about 10 B/px: RGBA8 colour, RG8 normal, RGBA8 data) |
 | --- | --- | --- |
 | 1024 | about 600 MB | not planned |
 | 512 | about 150 MB | not planned |
-| 256 | about 38 MB | about 105 MB |
-| 128 | not needed | about 26 MB |
+| 256 | about 38 MB | about 131 MB |
+| 128 | not needed | about 33 MB |
 
 Plan: desktop 512 by default and 1024 as "ultra"; browsers with compression 256; Firefox and
 mobile 128.
@@ -365,15 +365,17 @@ are Python: `build_blocks.py`). Nothing is copied by hand.
 
 **Build steps for one material.** Read the original, take or derive the four maps (colour sRGB;
 normal; height; roughness from the roughness map, from the `arm` map's green, or from a gloss map
-inverted), check that it tiles (edge difference report; a failure is a warning, not an error),
+inverted; the build packs height, roughness and the glow mask into one `data` map), check that it tiles (edge difference report; a failure is a warning, not an error),
 resize with a Lanczos filter to 1024, 512, 256 and 128, renormalise normals after resizing, and
 write the 128 px PNGs. Packs are then built per size and per format (below).
 
-**Packs.** One file per (size, format, map): a KTX2 **array** texture, one layer per material in
-the order of `data/materials.json`, with all mips and Zstandard supercompression. Formats:
-`bc` (BC7 colour, BC5 normal, BC4 height and roughness), `astc`, `etc2` and `raw` (RGBA8, RG8,
-R8, R8; the 128 and 256 fallbacks). Glow is a fifth array with a layer only for the few
-glowing materials. The encoder is chosen by the spike in step P1.6: candidates are KTX-Software's
+**Packs.** One file per (size, format, array): a KTX2 **array** texture, one layer per material in
+the order of `data/materials.json`, with all mips and Zstandard supercompression. There are
+three arrays: `colour` (RGBA; sRGB; alpha for glass), `normal` (RG) and `data` (linear: R height,
+G roughness, B glow mask, A unused; the glow mask is 0 for a material that does not glow).
+Formats: `bc` (colour BC7 sRGB, normal BC5, data BC7 linear), `astc` (ASTC 4x4: colour sRGB,
+normal and data linear), `etc2` and `raw` (colour RGBA8 sRGB, normal RG8, data RGBA8 linear; the
+128 and 256 fallbacks). The encoder is chosen by the spike in step P1.6: candidates are KTX-Software's
 `ktx` tool and `basisu` (both to check for array input, BC7 and ASTC output and Zstandard).
 Packs go to `build/materials/` and, once uploaded, to R2 (section 6). A pack is named by the
 BLAKE3 hash of its bytes and listed in a small `packs.json` manifest.
@@ -388,19 +390,48 @@ goes in a Workers asset directory.
 that uses `BlockMaterial` keeps working: parallax, normal mapping, glow, wet, snow, char,
 relief, face merging.
 
-**Texture arrays in `BlockExt`'s own bindings.** The standard material's four texture slots hold
-an atlas today. The new arrays are bound by `BlockExt` itself, from binding 108 up, each a texture
-and a sampler: `colour`, `normal`, `height`, `rough`, `glow`. The `StandardMaterial` inside
+**Texture arrays in `BlockExt`'s own bindings.** Four of the standard material's six texture slots
+hold an atlas today. The new arrays are bound by `BlockExt` itself, from binding 108 up, each a
+texture and a sampler. There are **three**: `colour` (RGBA; sRGB; alpha for glass), `normal` (RG)
+and `data` (linear: R height, G roughness, B glow mask, A unused), plus the small table texture
+below. The `StandardMaterial` inside
 `BlockMaterial` then has no textures (the shader's `STANDARD_MATERIAL_FLAGS_*_TEXTURE_BIT`
 checks and `pbr_bindings::*_texture` reads in `block.wesl` are replaced by array reads). The
-existing height texture at 102 and 103 is replaced by the height array. Whether Bevy 0.20.1
-accepts `#[texture(N, dimension = "2d_array")]` on `BlockExt`, and how many sampled textures a
-stage may bind (WebGPU's default is 16: **to check**), is the first thing step P2.1 settles. The
-uniform-buffer limit (12, all used) means the new per-material numbers go in a **table
-texture**, not a new uniform.
+existing height texture at 102 and 103 is removed; the `data` array's R channel replaces it.
+Settled by P2.1. Bevy 0.20.1
+accepts `#[texture(N, dimension = "2d_array")]` on `BlockExt`: the derive takes `2d_array`
+(`bevy_render_macros-0.20.1/src/as_bind_group.rs:1614`). A one-layer file gets no array view from
+Bevy's loader (`bevy_image-0.20.1/src/ktx2.rs:288`, which sets the dimension only for more than one
+layer), so `materials::decode_array` sets `D2Array` itself. The texture limit is per shader stage
+and counts every texture binding in the pipeline layout, whether the shader reads it or not. WebGPU's
+default is 16 (`wgpu-types-29.0.4/src/limits.rs:383`). Bevy requests the adapter's limits when its
+priority is `Functionality` (`bevy_render-0.20.1/src/renderer/mod.rs:322-332`, on any backend), so
+on WebGPU the adapter reports the default 16 unless the browser grants more. The count for the
+block pass on WebGPU, in the game's real setup:
+
+- **View group, about 5.** Two shadow maps, the cube-array and the 2d-array
+  (`bevy_pbr-0.20.1/src/render/mesh_view_bindings.rs:276` and `:296`; the other shadow textures are
+  webgl-only). The tonemapping LUT, when `TONEMAP_IN_SHADER` is set
+  (`mesh_view_bindings.rs`, near line 390, `TONEMAPPING_LUT_TEXTURE_BINDING_INDEX`). Two cube
+  textures for the environment map, because the game puts a `GeneratedEnvironmentMapLight` on its
+  camera (`crates/vox-world/src/outdoors.rs:1110`, `portals.rs:733`) and there are no binding
+  arrays (`bevy_pbr-0.20.1/src/light_probe/environment_map.rs:161-171`). The area-light and DFG
+  LUTs need the `area_light_luts` and `dfg_lut` features of `bevy_pbr`, which the workspace does
+  not turn on. SSAO, transmission, atmosphere, irradiance volumes and decals add more only when
+  their keys are on; the prepass (bindings 20 to 23) adds up to four.
+- **Material group, 10.** `StandardMaterial`'s six texture slots
+  (`bevy_pbr-0.20.1/src/pbr_material.rs`; they stay in the layout even with no texture in them),
+  the three arrays and the table texture. Today it is 7: the six slots plus `BlockExt`'s height
+  texture at binding 102, which P2 removes.
+
+So about 5 + 10 = **15 of 16**: it fits, with one to spare. P2.8 counts the real total on a browser
+device (lead-run). If it is over, the fallback is to drop the table texture for a table packed
+into a uniform, or to fold the glow out of the `data` array. The uniform-buffer limit (12, all
+used) is why the new per-material numbers are in a **table texture** and not a new uniform.
 
 **The material table.** `data/materials.json` has one row per *material slot*: the array layer, a
-tint (rgb), bump depth, relief, soak, metallic, glow strength, and the glow-array layer or none.
+tint (rgb), bump depth, relief, soak, metallic and glow strength (the glow mask itself is the
+`data` array's B channel).
 It is read at start and uploaded as a small RGBA8 texture (`layer_tex`), one row per field, one
 column per slot. A block's face names a slot, not a layer, so `cloth_red` and `cloth_blue` share
 one photo layer and differ by their tint. **Recommendation:** tint as a table entry, because baking
@@ -485,7 +516,7 @@ of section 4 (`ktx2-bc`), while the file name carries the bare name (`colour.256
   need the key and Cloudflare credentials, which never go in the repository (AGENTS.md, "Working
   here"). CI only verifies.
 
-**Browser download:** the signed manifest of `vox-textures`, then the five arrays for the chosen
+**Browser download:** the signed manifest of `vox-textures`, then the three arrays for the chosen
 size and format, and nothing else from the pack. They arrive after the world starts; until then
 the 128 fallback draws. The client's pack fetch is its own streamed path (resource-packs.md,
 steps R4.4 and R4.5), so the world is not held up. The verified bytes are given to `files::put`
@@ -816,7 +847,7 @@ Standing rules for every step:
    Read: `tools/assets/build_materials.py`; `tools/assets/materials.py`; section 5 (the table's
    columns).
    Change: `tools/assets/build_materials.py` (`fixture`: three materials made from noise by the
-   `own` kind, `fix_stone`, `fix_wood` and `fix_glow` (the last has a glow layer), and run through
+   `own` kind, `fix_stone`, `fix_wood` and `fix_glow` (the last has a glow mask above 0), and run through
    `maps`, `fallback`, `index` and `pack` into `crates/vox-world/testdata/materials/`: their 128 px
    PNGs, a `materials.json` of three rows, and the `raw` 128 packs with their `packs.json`), the
    generated files under `crates/vox-world/testdata/materials/`, `tools/assets/test_materials.py`
@@ -824,6 +855,16 @@ Standing rules for every step:
    Acceptance: `python3 tools/assets/test_materials.py && test -s
    crates/vox-world/testdata/materials/materials.json` -> `OK`, exit 0. The engine steps of P2
    test against this set, not against `data/materials.json`, which is empty until P4.2 to P4.6.
+10. **P1.10 Data map packing.**
+   Depends on: P1.9.
+   Read: `tools/assets/build_materials.py`; `tools/assets/test_materials.py`; section 4 "Packs";
+   the spike document, "Notes for P2".
+   Change: `tools/assets/build_materials.py` and `tools/assets/test_materials.py` (`pack` writes
+   three arrays, `colour`, `normal` and `data`, in place of one per map; `data` carries height in
+   R, roughness in G and the glow mask in B, with the mask 0 for a material that does not glow;
+   the P1.9 fixture is regenerated, and a test checks the three pack names and the data channels
+   of `fix_glow` and `fix_stone`).
+   Acceptance: `python3 tools/assets/test_materials.py` -> `OK`.
 
 ### P2: engine
 
@@ -859,20 +900,21 @@ All of P2 tests against the fixture set of P1.9. Nothing in P2 needs the real ph
    Acceptance: `cargo test -p vox-world detail:: && cargo test -p vox-world materials::` -> ok
    (tests: BC, then ASTC, then ETC2, then raw; each profile's default; an override clamps).
 4. **P2.4 Array bindings in `BlockExt`.**
-   Depends on: P2.2, P1.9.
+   Depends on: P2.2, P1.10.
    Read: `crates/vox-world/src/blocks.rs` lines 135-360 and 1019-1215; section 5.
-   Change: `crates/vox-world/src/blocks.rs` (`BlockExt` gets the five arrays and the table texture
-   from binding 108; `setup` builds the five arrays and the table texture on the CPU from the 128 px
-   fallback PNGs the index lists (the fixture in tests); the old atlas is still built, kept until
+   Change: `crates/vox-world/src/blocks.rs` (`BlockExt` gets the three arrays and the table texture
+   from binding 108, and loses its height texture at 102 and 103; `setup` builds the three arrays
+   and the table texture on the CPU from the 128 px fallback PNGs the index lists (the fixture in
+   tests), the `data` array laid out as P1.10 writes it; the old atlas is still built, kept until
    P4.7).
    Acceptance: `cargo check -p vox-world && cargo test -p vox-world blocks::` -> ok (a new test:
    from the fixture, the arrays have three layers and the table has three columns).
 5. **P2.5 Packs from `files`.**
-   Depends on: P2.3, P2.4.
+   Depends on: P2.3, P2.4, P1.10.
    Read: `crates/vox-world/src/materials.rs`; `crates/vox-world/src/files.rs`;
    `crates/vox-world/testdata/materials/` (P1.9); section 5.
    Change: `crates/vox-world/src/materials.rs` (`load_pack`: bytes read through `files::read` to
-   the five array images, named by `pack_names`; when a pack is missing or does not decode, the
+   the three array images, named by `pack_names` (colour read as sRGB, normal and data as linear); when a pack is missing or does not decode, the
    fallback of P2.4 stays and `crate::note!` says why).
    Acceptance: `cargo test -p vox-world materials::` -> ok (the fixture's `raw` 128 packs load; a
    corrupt one leaves the fallback).
@@ -982,7 +1024,7 @@ there, and the upload script is `vox-pack upload --dry-run` (R2.3).
 3. **P4.3 Choose and record sources: wood and green (planks, log, leaves).** As P4.2 for those
    three. Depends on: P4.2. Acceptance as P4.2.
 4. **P4.4 Choose and record sources: built (concrete, metal, tile, lamp, pearl, lumen, crystal,
-   magma).** As P4.2; lamp, magma, crystal and lumen also get a glow layer in the pipeline.
+   magma).** As P4.2; lamp, magma, crystal and lumen also get a glow mask in the `data` map in the pipeline.
    Depends on: P4.2. Acceptance as P4.2.
 5. **P4.5 Special blocks.** Glass, water and fire keep procedural art through `"source": "own"`
    entries made by `build_materials.py`; their `blocks.json` entries point to them.

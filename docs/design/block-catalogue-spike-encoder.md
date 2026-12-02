@@ -82,5 +82,9 @@ WebGPU.
   -o n_astc.ktx2 512/normal.png gives `VK_FORMAT_ASTC_4x4_UNORM_BLOCK` and passes `ktx validate`.
   But Bevy's `Image::from_buffer(.., is_srgb, ..)` picks the ASTC channel from its `is_srgb`
   argument (it read this file as `UnormSrgb` when passed `true`; BC4/BC5 ignore it). The engine
-  must load normal, height and roughness packs with `is_srgb = false` and only colour and glow with
-  `true`.
+  must load the `normal` and `data` packs with `is_srgb = false` and only `colour` with `true`.
+- The `data` map (R height, G roughness, B glow mask, A unused; block-catalogue.md, section 4) is
+  one RGBA image, so it is encoded as BC7 with `--input-color-space linear` for `bc`, as
+  `astc_4x4` with `--input-color-space linear` for `astc`, and as RGBA8 linear for `raw`. The spike
+  ran BC7 on a colour map and ASTC, BC4, BC5 and raw with linear input; it did not encode a BC7
+  linear or a `data` image itself.

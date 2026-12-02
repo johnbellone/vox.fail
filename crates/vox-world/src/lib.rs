@@ -36,6 +36,7 @@ pub mod fluid;
 pub mod hud;
 pub mod icicles;
 pub mod input;
+pub mod materials;
 pub mod menu;
 pub mod outdoors;
 pub mod plants;
