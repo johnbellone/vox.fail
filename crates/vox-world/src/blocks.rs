@@ -1071,6 +1071,23 @@ pub fn setup(
             let rough = images.add(image(a.rough, w, h, TextureFormat::Rgba8Unorm));
             let glow = images.add(image(a.glow, w, h, TextureFormat::Rgba8UnormSrgb));
             let height = images.add(image(a.heights, w, h, TextureFormat::Rgba8Unorm));
+            // the material arrays from the fallback PNGs (P2); until the shader reads them, the
+            // atlas still draws. Without the index or a PNG: one dummy layer, and a note says why.
+            let index = match crate::files::read_string(&base.join("data/materials.json")) {
+                Some(text) => crate::materials::MaterialIndex::parse(&text).unwrap_or_else(|e| {
+                    crate::note!("[blocks] {e}");
+                    crate::materials::MaterialIndex::empty()
+                }),
+                None => crate::materials::MaterialIndex::empty(),
+            };
+            let arrays = crate::materials::build_fallback_arrays(&index, &base.join("assets/blocks/materials")).unwrap_or_else(|e| {
+                crate::note!("[blocks] {e}");
+                crate::materials::dummy_arrays()
+            });
+            let colour_array = images.add(arrays.colour);
+            let normal_array = images.add(arrays.normal);
+            let data_array = images.add(arrays.data);
+            let table = images.add(arrays.table);
             let glow_k = pal.defs.iter().map(|d| d.glow).fold(0.0, f32::max).max(1.0);
             let solid = mats.add(StandardMaterial {
                 base_color_texture: Some(colour.clone()),
@@ -1094,6 +1111,10 @@ pub fn setup(
                     relief_at: UVec4::ZERO,
                     water: Vec4::ZERO,
                     snow: 0.0,
+                    colour_array,
+                    normal_array,
+                    data_array,
+                    table,
                 },
             });
             let water = water_mats.add(WaterMaterial {
@@ -1173,6 +1194,19 @@ pub struct BlockExt {
     /// `outdoors::relief_to_blocks`
     #[uniform(107)]
     pub snow: f32,
+    /// the material arrays (P2, `materials::build_fallback_arrays`): one layer per material slot,
+    /// colour (sRGB), normal (RG) and data (R height, G roughness, B glow). One sampler (109) serves
+    /// the normal and data arrays too: WebGPU allows 16 samplers a stage.
+    #[texture(108, dimension = "2d_array")]
+    #[sampler(109)]
+    pub colour_array: Handle<Image>,
+    #[texture(110, dimension = "2d_array")]
+    pub normal_array: Handle<Image>,
+    #[texture(111, dimension = "2d_array")]
+    pub data_array: Handle<Image>,
+    /// the material table (`materials::table_texels`), read with `textureLoad`, so no sampler
+    #[texture(112, sample_type = "float", filterable = false)]
+    pub table: Handle<Image>,
 }
 
 impl bevy::pbr::MaterialExtension for BlockExt {

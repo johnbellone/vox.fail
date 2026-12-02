@@ -4,11 +4,17 @@
 //! `decode_array` decodes one such file. `MaterialIndex` reads `data/materials.json`: one row per
 //! material slot, with its array layer and how it looks. The pack names, the format choice and
 //! the rendering follow in P2.
+//!
+//! `build_fallback_arrays` builds the same three arrays on the CPU from the 128 px fallback PNGs
+//! (the ones in git), and the table texture (`table_texels`) from the index. `BlockExt` binds them.
+
+use std::path::Path;
 
 use bevy::{
     asset::RenderAssetUsages,
     image::{CompressedImageFormats, Image, ImageAddressMode, ImageSampler, ImageSamplerDescriptor, ImageType},
-    render::render_resource::{TextureViewDescriptor, TextureViewDimension},
+    math::Vec3,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension},
 };
 use serde::Deserialize;
 
@@ -64,10 +70,18 @@ pub struct MaterialIndex {
     rows: Vec<MaterialRow>,
 }
 
+/// The rule `tools/assets/materials.py` checks a name by: `^[a-z0-9_]+$`, the whole string. A name
+/// is a file name under the materials folder, so anything else (a `/`, a `.`, an empty name) is
+/// refused rather than read from outside the folder.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 impl MaterialIndex {
     /// Reads an index. Refuses anything it cannot use: another version, more than `MAX_ROWS`
-    /// rows, a layer that is not its position, a name twice, or a value that is not finite. The
-    /// file comes from a pack, which is untrusted, so each check is needed.
+    /// rows, a layer that is not its position, a name twice or a name outside `^[a-z0-9_]+$`, or
+    /// a value that is not finite. The file comes from a pack, which is untrusted, so each check
+    /// is needed.
     pub fn parse(text: &str) -> Result<MaterialIndex, String> {
         let f: IndexFile = serde_json::from_str(text).map_err(|e| format!("materials: {e}"))?;
         if f.version != 1 {
@@ -77,6 +91,9 @@ impl MaterialIndex {
             return Err(format!("materials: {} rows, at most {MAX_ROWS}", f.materials.len()));
         }
         for (i, row) in f.materials.iter().enumerate() {
+            if !valid_name(&row.name) {
+                return Err(format!("materials: name {:?} must match ^[a-z0-9_]+$", row.name));
+            }
             if row.layer as usize != i {
                 return Err(format!("materials: {} is row {i} but its layer is {}", row.name, row.layer));
             }
@@ -101,6 +118,11 @@ impl MaterialIndex {
 
     pub fn row(&self, slot: u32) -> Option<&MaterialRow> {
         self.rows.get(slot as usize)
+    }
+
+    /// An index with no rows (no `data/materials.json`): the dummy arrays and table.
+    pub fn empty() -> MaterialIndex {
+        MaterialIndex { rows: Vec::new() }
     }
 }
 
@@ -200,6 +222,262 @@ fn effective_px_on(px: u32, fmt: PackFormat, browser: bool) -> u32 {
     }
 }
 
+/// The texel size of the fallback arrays, in pixels: the 128 px set that is always in git.
+const FALLBACK_PX: u32 = SIZES[0];
+/// Mip levels down to 1x1 (128 gives 8).
+const MIP_LEVELS: u32 = FALLBACK_PX.ilog2() + 1;
+
+/// The three material arrays and the table texture, built on the CPU at start.
+pub struct FallbackArrays {
+    /// RGBA8, sRGB; alpha for glass
+    pub colour: Image,
+    /// RG8 (the normal's x and y; z is rebuilt in the shader)
+    pub normal: Image,
+    /// RGBA8, linear: R height, G roughness, B glow mask, A 255
+    pub data: Image,
+    /// Rgba32Float, two texels a row, one row a slot: see [`table_texels`]
+    pub table: Image,
+}
+
+/// The table texture's values, row-major, two texels a row. Texel `(0, slot)` is `[tint r, tint g,
+/// tint b, bump]` and `(1, slot)` is `[relief, soak, metallic, glow]`. With no rows it is one row of
+/// the defaults `blocks::BlockDef` uses, so the binding is always valid.
+pub fn table_texels(index: &MaterialIndex) -> Vec<[f32; 4]> {
+    if index.rows().is_empty() {
+        return vec![[1.0, 1.0, 1.0, 1.0], [0.0; 4]];
+    }
+    index
+        .rows()
+        .iter()
+        .flat_map(|r| [[r.tint[0], r.tint[1], r.tint[2], r.bump], [r.relief, r.soak, r.metallic, r.glow]])
+        .collect()
+}
+
+/// One material's maps at full size, as the PNGs store them (8 bits a channel). They stay at 8 bits
+/// so that 256 layers stay small (about 160 KiB a layer); each layer is expanded to floats only
+/// while its mips are made. `data` is R height, G roughness, B glow, A 255, as the data array has it.
+struct Layer {
+    colour: Vec<[u8; 4]>,
+    normal: Vec<[u8; 2]>,
+    data: Vec<[u8; 4]>,
+}
+
+/// Builds the arrays from the fallback PNGs under `dir`, one layer per row of `index`, in order.
+/// Each file must be 128 by 128. The colour, normal, height and roughness PNGs are needed; the glow
+/// PNG is optional (no file: glow 0). With an empty index, one dummy layer (mid grey, flat normal,
+/// roughness 0.8), so the bindings are valid.
+pub fn build_fallback_arrays(index: &MaterialIndex, dir: &Path) -> Result<FallbackArrays, String> {
+    if index.rows().is_empty() {
+        return Ok(dummy_arrays());
+    }
+    let layers = index.rows().iter().map(|r| load_layer(dir, &r.name)).collect::<Result<Vec<_>, _>>()?;
+    Ok(assemble(&layers, &table_texels(index)))
+}
+
+/// The one dummy layer and a one-row table of defaults.
+pub fn dummy_arrays() -> FallbackArrays {
+    let n = (FALLBACK_PX * FALLBACK_PX) as usize;
+    let layer = Layer {
+        colour: vec![[128, 128, 128, 255]; n],
+        normal: vec![[128, 128]; n],
+        data: vec![[0, 204, 0, 255]; n],
+    };
+    assemble(&[layer], &table_texels(&MaterialIndex::empty()))
+}
+
+fn load_layer(dir: &Path, name: &str) -> Result<Layer, String> {
+    let colour = read_png(dir, name, "colour")?;
+    let normal = read_png(dir, name, "normal")?;
+    let height = read_png(dir, name, "height")?;
+    let rough = read_png(dir, name, "rough")?;
+    let n = (FALLBACK_PX * FALLBACK_PX) as usize;
+    // no glow PNG: no glow (a material without one is not lit)
+    let glow: Vec<u8> = match crate::files::read(&dir.join(format!("{name}.glow.png"))) {
+        Some(bytes) => decode_png(bytes, &format!("{name}.glow.png"))?.iter().map(grey).collect(),
+        None => vec![0; n],
+    };
+    Ok(Layer {
+        colour,
+        normal: normal.iter().map(|p| [p[0], p[1]]).collect(),
+        data: (0..n).map(|i| [grey(&height[i]), grey(&rough[i]), glow[i], 255]).collect(),
+    })
+}
+
+/// The file `<name>.<kind>.png` under `dir`, decoded to RGBA8.
+fn read_png(dir: &Path, name: &str, kind: &str) -> Result<Vec<[u8; 4]>, String> {
+    let file = format!("{name}.{kind}.png");
+    let bytes = crate::files::read(&dir.join(&file)).ok_or_else(|| format!("materials: can't read {file}"))?;
+    decode_png(bytes, &file)
+}
+
+/// Decodes an 8-bit PNG to RGBA8. `blocks::read_png` takes only RGBA and grey with alpha; the
+/// fallback set has RGB and grey files too, so this one takes all four.
+fn decode_png(bytes: Vec<u8>, what: &str) -> Result<Vec<[u8; 4]>, String> {
+    let mut d = png::Decoder::new(std::io::Cursor::new(bytes));
+    d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA);
+    let mut r = d.read_info().map_err(|e| format!("materials: {what}: {e}"))?;
+    // The size comes from the header, so a file of the wrong size is refused before any pixel is
+    // decoded or any buffer is sized from it.
+    let (w, h) = (r.info().width, r.info().height);
+    if w != FALLBACK_PX || h != FALLBACK_PX {
+        return Err(format!("materials: {what} is {w} x {h}, should be {FALLBACK_PX} x {FALLBACK_PX}"));
+    }
+    let size = r.output_buffer_size().ok_or_else(|| format!("materials: {what}: image too large"))?;
+    let mut buf = vec![0; size];
+    let info = r.next_frame(&mut buf).map_err(|e| format!("materials: {what}: {e}"))?;
+    let data = &buf[..info.buffer_size()];
+    Ok(match info.color_type {
+        png::ColorType::Rgba => data.as_chunks::<4>().0.to_vec(),
+        png::ColorType::Rgb => data.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2], 255]).collect(),
+        png::ColorType::Grayscale => data.iter().map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => data.as_chunks::<2>().0.iter().map(|c| [c[0], c[0], c[0], c[1]]).collect(),
+        other => return Err(format!("materials: {what} is {other:?}, not 8-bit")),
+    })
+}
+
+/// The weights `tools/assets/build_materials.py` uses for a material's glow mask (`LUMA`). They sum
+/// to 1, so a grey PNG (height, roughness) reads as its own value.
+const LUMA: [f32; 3] = [0.299, 0.587, 0.114];
+
+/// Luminance of a texel, a byte, by [`LUMA`].
+fn grey(p: &[u8; 4]) -> u8 {
+    (p[0] as f32 * LUMA[0] + p[1] as f32 * LUMA[1] + p[2] as f32 * LUMA[2]).round().clamp(0.0, 255.0) as u8
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Colour,
+    Normal,
+    Data,
+}
+
+/// One layer's full-size map for `kind`, each texel as floats in 0 to 1 (a normal as x and y).
+fn base_texels(layer: &Layer, kind: Kind) -> Vec<[f32; 4]> {
+    let unit = |p: &[u8; 4]| p.map(|c| c as f32 / 255.0);
+    match kind {
+        Kind::Colour => layer.colour.iter().map(unit).collect(),
+        Kind::Normal => layer.normal.iter().map(|p| [p[0] as f32 / 255.0, p[1] as f32 / 255.0, 0.0, 0.0]).collect(),
+        Kind::Data => layer.data.iter().map(unit).collect(),
+    }
+}
+
+/// Every layer's mip chain, laid out layer by layer, each layer's mips largest first. This is the
+/// order Bevy uploads (`TextureDataOrder::LayerMajor`, its default). A layer is expanded to floats
+/// here, one at a time, so only one layer's floats are held at once.
+fn encode_stack(layers: &[Layer], kind: Kind) -> Vec<u8> {
+    let mut out = Vec::new();
+    for layer in layers {
+        let mut level = base_texels(layer, kind);
+        let mut n = FALLBACK_PX as usize;
+        loop {
+            for p in &level {
+                push_texel(&mut out, *p, kind);
+            }
+            if n == 1 {
+                break;
+            }
+            level = box_down(&level, n, kind);
+            n /= 2;
+        }
+    }
+    out
+}
+
+fn push_texel(out: &mut Vec<u8>, p: [f32; 4], kind: Kind) {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    match kind {
+        Kind::Colour => out.extend([q(p[0]), q(p[1]), q(p[2]), q(p[3])]),
+        Kind::Normal => out.extend([q(p[0]), q(p[1])]),
+        Kind::Data => out.extend([q(p[0]), q(p[1]), q(p[2]), 255]),
+    }
+}
+
+/// The next mip level of a square `n` by `n` level: a 2 by 2 box filter. Normals are averaged as
+/// vectors and renormalised, so a mip's normal stays a unit vector.
+fn box_down(level: &[[f32; 4]], n: usize, kind: Kind) -> Vec<[f32; 4]> {
+    let m = n / 2;
+    let mut out = Vec::with_capacity(m * m);
+    for y in 0..m {
+        for x in 0..m {
+            let p = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| level[(y * 2 + dy) * n + x * 2 + dx]);
+            out.push(if kind == Kind::Normal { average_normal(p) } else { average(p) });
+        }
+    }
+    out
+}
+
+/// The mean of four texels. Colour is averaged as stored (sRGB-encoded, not in linear light), so a
+/// coarse mip comes out darker than a linear-light average would. The fallback set does not average
+/// in linear light.
+fn average(p: [[f32; 4]; 4]) -> [f32; 4] {
+    let mut s = [0.0f32; 4];
+    for t in p {
+        for (acc, c) in s.iter_mut().zip(t) {
+            *acc += c * 0.25;
+        }
+    }
+    s
+}
+
+/// Four normals stored as x and y (0 to 1 each, mapped from -1 to 1): z is rebuilt from x and y,
+/// the four vectors are averaged and the average renormalised, then x and y are stored again.
+fn average_normal(p: [[f32; 4]; 4]) -> [f32; 4] {
+    let v = p.map(|t| {
+        let (x, y) = (t[0] * 2.0 - 1.0, t[1] * 2.0 - 1.0);
+        Vec3::new(x, y, (1.0 - x * x - y * y).max(0.0).sqrt())
+    });
+    let n = (v[0] + v[1] + v[2] + v[3]) * 0.25;
+    let n = n.normalize_or(Vec3::Z);
+    [n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, 0.0, 0.0]
+}
+
+fn assemble(layers: &[Layer], table: &[[f32; 4]]) -> FallbackArrays {
+    let n = layers.len() as u32;
+    FallbackArrays {
+        colour: array_image(encode_stack(layers, Kind::Colour), TextureFormat::Rgba8UnormSrgb, n),
+        normal: array_image(encode_stack(layers, Kind::Normal), TextureFormat::Rg8Unorm, n),
+        data: array_image(encode_stack(layers, Kind::Data), TextureFormat::Rgba8Unorm, n),
+        table: table_image(table),
+    }
+}
+
+/// A `2d_array` texture of the fallback size with its full mip chain, repeat addressing (the
+/// same as `decode_array`), and a `2d_array` view.
+fn array_image(data: Vec<u8>, format: TextureFormat, layers: u32) -> Image {
+    let mut img = Image::new_uninit(
+        Extent3d { width: FALLBACK_PX, height: FALLBACK_PX, depth_or_array_layers: layers },
+        TextureDimension::D2,
+        format,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.data = Some(data);
+    img.texture_descriptor.mip_level_count = MIP_LEVELS;
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        ..ImageSamplerDescriptor::linear()
+    });
+    img.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    img
+}
+
+/// The table: two texels a row, one row a slot. Read with `textureLoad`, so no filtering.
+fn table_image(texels: &[[f32; 4]]) -> Image {
+    let data: Vec<u8> = texels.iter().flat_map(|t| t.iter().flat_map(|c| c.to_le_bytes())).collect();
+    let mut img = Image::new_uninit(
+        Extent3d { width: 2, height: (texels.len() / 2) as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        TextureFormat::Rgba32Float,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.data = Some(data);
+    img.sampler = ImageSampler::nearest();
+    img
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +541,16 @@ mod tests {
         let text = FIXTURE.replace("\"name\": \"fix_wood\"", "\"name\": \"fix_stone\"");
         let err = MaterialIndex::parse(&text).unwrap_err();
         assert!(err.contains("used twice"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_name_outside_the_rule() {
+        // a name is a file name under the materials folder: the rule is the one materials.py checks
+        for bad in ["../wood", "wood/x", "Wood", "wood.x", "", "wood wood"] {
+            let text = FIXTURE.replace("\"name\": \"fix_wood\"", &format!("\"name\": \"{bad}\""));
+            let err = MaterialIndex::parse(&text).unwrap_err();
+            assert!(err.contains("must match"), "{bad:?}: {err}");
+        }
     }
 
     #[test]
@@ -337,6 +625,95 @@ mod tests {
         assert_eq!(effective_px_on(512, PackFormat::Bc, true), 512);
         assert_eq!(effective_px_on(1024, PackFormat::Astc, false), 1024);
         assert_eq!(effective_px_on(700, PackFormat::Astc, true), 512);
+    }
+
+    fn fixture_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/materials")
+    }
+
+    /// Bytes of one layer's whole mip chain, for a texel of `bpp` bytes.
+    fn layer_bytes(bpp: usize) -> usize {
+        (0..MIP_LEVELS).map(|m| ((FALLBACK_PX >> m) * (FALLBACK_PX >> m)) as usize * bpp).sum()
+    }
+
+    #[test]
+    fn fixture_arrays_have_three_layers_and_eight_mips() {
+        let idx = MaterialIndex::parse(FIXTURE).expect("fixture parses");
+        let a = build_fallback_arrays(&idx, &fixture_dir()).expect("fixture builds");
+        for (img, format, bpp) in [
+            (&a.colour, TextureFormat::Rgba8UnormSrgb, 4),
+            (&a.normal, TextureFormat::Rg8Unorm, 2),
+            (&a.data, TextureFormat::Rgba8Unorm, 4),
+        ] {
+            let d = &img.texture_descriptor;
+            assert_eq!((d.size.width, d.size.height, d.size.depth_or_array_layers), (128, 128, 3));
+            assert_eq!(d.mip_level_count, 8);
+            assert_eq!(d.format, format);
+            assert_eq!(img.data.as_ref().map(Vec::len), Some(3 * layer_bytes(bpp)));
+            let view = img.texture_view_descriptor.as_ref().and_then(|v| v.dimension);
+            assert_eq!(view, Some(TextureViewDimension::D2Array));
+        }
+        let t = &a.table.texture_descriptor;
+        assert_eq!((t.size.width, t.size.height), (2, 3));
+        assert_eq!(t.format, TextureFormat::Rgba32Float);
+        assert_eq!(a.table.data.as_ref().map(Vec::len), Some(2 * 3 * 16));
+    }
+
+    #[test]
+    fn table_has_one_row_per_slot_and_wood_tint_in_texel_0_1() {
+        let idx = MaterialIndex::parse(FIXTURE).expect("fixture parses");
+        let t = table_texels(&idx);
+        assert_eq!(t.len(), 6, "three rows of two texels");
+        // texel (0, 1) is row 2 of the list: wood's tint and bump
+        let wood = t[2];
+        assert!(wood.iter().zip([0.8, 0.6, 0.4, 1.0]).all(|(a, b)| approx(*a, b)), "{wood:?}");
+        // texel (1, 2) is glow's relief, soak, metallic and glow
+        assert!(approx(t[5][3], 2.0), "{:?}", t[5]);
+    }
+
+    #[test]
+    fn glow_layer_has_glow_and_plain_layer_has_none() {
+        let idx = MaterialIndex::parse(FIXTURE).expect("fixture parses");
+        let a = build_fallback_arrays(&idx, &fixture_dir()).expect("fixture builds");
+        let data = a.data.data.as_ref().expect("data bytes");
+        let n = (FALLBACK_PX * FALLBACK_PX) as usize;
+        // layer-major: layer k starts after k whole chains; B is the third byte of a texel
+        let b_sum = |layer: usize| -> u32 {
+            let start = layer * layer_bytes(4);
+            data[start..start + n * 4].as_chunks::<4>().0.iter().map(|t| t[2] as u32).sum()
+        };
+        assert!(b_sum(2) > 0, "fix_glow has a glow PNG");
+        assert_eq!(b_sum(0), 0, "fix_stone has no glow PNG");
+    }
+
+    #[test]
+    fn grey_uses_the_generator_weights() {
+        // 0.299, 0.587 and 0.114 of 255, rounded; a grey texel reads as itself
+        assert_eq!(grey(&[255, 0, 0, 255]), 76);
+        assert_eq!(grey(&[0, 255, 0, 255]), 150);
+        assert_eq!(grey(&[0, 0, 255, 255]), 29);
+        assert_eq!(grey(&[77, 77, 77, 255]), 77);
+    }
+
+    #[test]
+    fn empty_index_gives_one_dummy_layer() {
+        let a = build_fallback_arrays(&MaterialIndex::empty(), Path::new("/nonexistent")).expect("dummy");
+        let d = &a.data.texture_descriptor;
+        assert_eq!((d.size.width, d.size.height, d.size.depth_or_array_layers), (128, 128, 1));
+        assert_eq!(d.mip_level_count, 8);
+        assert_eq!(a.data.data.as_ref().map(Vec::len), Some(layer_bytes(4)));
+        assert_eq!(a.normal.data.as_ref().map(Vec::len), Some(layer_bytes(2)));
+        assert_eq!(a.colour.texture_descriptor.size.depth_or_array_layers, 1);
+        assert_eq!(a.table.texture_descriptor.size.height, 1);
+        let t = table_texels(&MaterialIndex::empty());
+        assert_eq!(t, vec![[1.0, 1.0, 1.0, 1.0], [0.0; 4]]);
+    }
+
+    #[test]
+    fn a_missing_png_is_an_error() {
+        let idx = MaterialIndex::parse(r#"{"version": 1, "materials": [{"name": "nope", "layer": 0}]}"#).expect("parses");
+        let err = build_fallback_arrays(&idx, &fixture_dir()).err().expect("missing files");
+        assert!(err.contains("nope.colour.png"), "{err}");
     }
 
     #[test]
