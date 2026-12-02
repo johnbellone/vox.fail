@@ -1024,14 +1024,20 @@ mod web {
             for f in ["data/head_fit.json", "data/bare_heads.json", "data/wardrobe.json"] {
                 let _ = get(f).await;
             }
-            let tiles = vox_world::blocks::Palette::load(std::path::Path::new("data/blocks.json")).map(|p| p.tiles()).unwrap_or_default();
-            // the fallback material arrays (blocks::setup) read the same four PNGs per row of the
-            // index as the desktop does, so the index is fetched first to name them
+            // the fallback material arrays (blocks::setup) read the same PNGs per row of the index as
+            // the desktop does, so the index is fetched first to name them; a face that names a
+            // material needs no atlas tile, so only the other names (glass, water, fire) fetch tiles
             let _ = get("data/materials.json").await;
-            let rows = vox_world::files::read_string(std::path::Path::new("data/materials.json"))
+            let index = vox_world::files::read_string(std::path::Path::new("data/materials.json"))
                 .and_then(|t| vox_world::materials::MaterialIndex::parse(&t).ok())
-                .map(|i| i.rows().iter().map(|r| (r.name.clone(), r.glow > 0.0)).collect::<Vec<_>>())
-                .unwrap_or_default();
+                .unwrap_or_else(vox_world::materials::MaterialIndex::empty);
+            let rows = index.rows().iter().map(|r| (r.name.clone(), r.glow > 0.0)).collect::<Vec<_>>();
+            let tiles: Vec<String> = vox_world::blocks::Palette::load(std::path::Path::new("data/blocks.json"))
+                .map(|p| p.tiles())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| index.slot(t).is_none())
+                .collect();
             let jobs: Vec<_> = tiles
                 .iter()
                 .flat_map(|t| [format!("assets/blocks/tiles/{t}.png"), format!("assets/blocks/tiles/{t}.height.png")])
