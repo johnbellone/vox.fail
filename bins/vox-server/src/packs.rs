@@ -443,6 +443,43 @@ impl Fetcher for HttpsFetcher {
     }
 }
 
+/// Fetches the publisher list from the directory (`--directory-url`). The directory address is the
+/// operator's own configuration, not data a world names, so it is not held to the pack fetcher's
+/// address rules ([`HttpsFetcher`]): plain http is allowed, and loopback too, since a directory on
+/// the same machine is how deploy/docker/host.args runs it. The list is signed by the official key,
+/// and that is what is checked, whatever address it came from. No proxy and no redirect, so the
+/// address the operator wrote is the one asked. It blocks, so it runs on the plain thread
+/// [`open_world`] uses, never on the runtime.
+pub struct DirectoryFetcher;
+
+/// The whole list fetch, body included, once per world open.
+const DIRECTORY_CAP: Duration = Duration::from_secs(30);
+
+impl Fetcher for DirectoryFetcher {
+    fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+        let parsed = Url::parse(url).map_err(|e| format!("bad URL {url}: {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!("{url}: the directory is reached over http or https only"));
+        }
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .connect_timeout(CONNECT_CAP)
+            .timeout(DIRECTORY_CAP)
+            .build()
+            .map_err(|e| format!("can't start a connection: {e}"))?;
+        let resp = client
+            .get(parsed)
+            .send()
+            .map_err(|e| format!("{url}: request failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("{url}: HTTP {status}"));
+        }
+        read_body(resp, max_bytes)
+    }
+}
+
 /// How a host name becomes addresses: the system resolver, or a fake in tests.
 type Resolver<'a> = dyn Fn(&str, u16) -> Result<Vec<IpAddr>, String> + 'a;
 
@@ -831,7 +868,8 @@ pub fn open_world(
 /// taken when its serial is not lower than the cached one's; then it is written to `cache`. When the
 /// fetch or the check fails, the cached list is used, and with no list only the official key is
 /// trusted. A list more than [`LIST_MAX_AGE`] past its `issued` is dropped as well. The list is read
-/// each time a world opens; a running world keeps the trust it opened with. Blocks in `fetcher`.
+/// each time a world opens; a running world keeps the trust it opened with. Blocks in `fetcher`
+/// (the server passes [`DirectoryFetcher`]).
 pub fn publisher_list(
     dir_url: Option<&str>,
     fetcher: &dyn Fetcher,
@@ -854,7 +892,9 @@ pub fn publisher_list(
     }
     if let Some(base) = dir_url {
         let url = join_url(base, "api/packs/publishers");
-        match fetcher.get(&url, MAX_LIST_BYTES as u64) {
+        // a little past the list cap, so an oversized body is read far enough for `verify_list` to
+        // see it and refuse it, rather than being cut to a size that might pass
+        match fetcher.get(&url, MAX_LIST_BYTES as u64 + 64) {
             Err(e) => eprintln!("the publisher list can't be fetched ({e}); using the cached one"),
             Ok(bytes) => match verify_list(&bytes, official) {
                 Err(e) => eprintln!("the publisher list from {url} is refused ({e}); using the cached one"),
@@ -876,10 +916,10 @@ pub fn publisher_list(
     trust
 }
 
-/// The current Unix time in seconds, for the list's age. A clock that reads before 1970 gives 0,
-/// which makes the list fresh rather than refusing every list.
-fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+/// The current Unix time in seconds, for the list's age. None when the clock reads before 1970: a
+/// list cannot be aged then, so the caller trusts only the official key rather than every list.
+fn unix_now() -> Option<u64> {
+    SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
 /// [`open_world`]'s work, on the thread it runs on.
@@ -910,10 +950,30 @@ fn open_here(
     let mut store = PackStore::open(dir)?;
     // the trust the packs are checked with: the official key and the directory's publisher list. The
     // fetch may block, which is why this runs on the plain thread the packs are fetched on.
-    let trust = publisher_list(directory, net, &dir.join(PUBLISHERS), official, unix_now());
+    let trust = match unix_now() {
+        Some(now) => publisher_list(directory, &DirectoryFetcher, &dir.join(PUBLISHERS), official, now),
+        None => {
+            eprintln!("{world}: the clock reads before 1970, so the publisher list is not used; only the official key is trusted");
+            Trust {
+                official: *official,
+                list: None,
+            }
+        }
+    };
+    // a key the list in force revokes: no pack signed by it loads, whatever the folder holds. A world
+    // that is already running is not checked again; it is reopened (vox-host reopens idle worlds).
+    let revoked = |key: &[u8; 32]| trust.list.as_ref().is_some_and(|l| l.revoked.contains(key));
     let mut resolved = Vec::new();
     let mut verified = Vec::new();
     for r in &refs {
+        if revoked(&r.publisher) {
+            if explicit {
+                eprintln!("{world}: pack {} is signed by a revoked key; the world does not open", r.name);
+                return Err(format!("{world}: pack {} does not open: its publisher's key is revoked", r.name));
+            }
+            eprintln!("{world}: default pack {} is not loaded (its publisher's key is revoked); the world uses its built-in data", r.name);
+            continue;
+        }
         let got = if explicit {
             store
                 .fetch(r, &trust, net)
@@ -2079,7 +2139,7 @@ mod welcome {
 /// `cargo test -p vox-server packs::list` runs them.
 #[cfg(test)]
 mod list {
-    use super::tests::{official, scratch};
+    use super::tests::{build, files, official, put, scratch, set_head};
     use super::*;
     use vox_core::auth::{SigningKey, key_from_seed};
     use vox_core::pack::{Publisher, PublisherList, sign_list};
@@ -2108,8 +2168,8 @@ mod list {
         key_from_seed([64; 32]).verifying_key().to_bytes()
     }
 
-    /// A list of one publisher (`acme`, prefix `acme`), signed by `key`, with `serial` and `issued`.
-    fn signed(key: &SigningKey, serial: u32, issued: u64) -> Vec<u8> {
+    /// A list of one publisher (`acme`, prefix `acme`) that revokes `revoked`, signed by `key`.
+    fn list_with(key: &SigningKey, serial: u32, issued: u64, revoked: Vec<[u8; 32]>) -> Vec<u8> {
         let l = PublisherList {
             serial,
             issued,
@@ -2118,10 +2178,45 @@ mod list {
                 key: acme(),
                 prefix: "acme".into(),
             }],
-            revoked: Vec::new(),
+            revoked,
             successions: Vec::new(),
         };
         sign_list(&l, key).unwrap()
+    }
+
+    /// A list of one publisher (`acme`, prefix `acme`), signed by `key`, with `serial` and `issued`.
+    fn signed(key: &SigningKey, serial: u32, issued: u64) -> Vec<u8> {
+        list_with(key, serial, issued, Vec::new())
+    }
+
+    /// Answers one request per body with a 200 and that body, as a directory does, on a local port,
+    /// and returns the base address. The thread ends with the test process.
+    fn serve(bodies: Vec<Vec<u8>>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for body in bodies {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                // the request is read to its blank line; the reply does not depend on it
+                let mut head = Vec::new();
+                let mut buf = [0u8; 512];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+                let _ = s.write_all(&body);
+            }
+        });
+        format!("http://{addr}")
     }
 
     /// A folder for one test (made), and the path of its cached list.
@@ -2190,6 +2285,54 @@ mod list {
         assert!(t.list.is_none());
         assert!(!t.trusts(&acme()));
         assert!(t.trusts(&official_bytes()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_list_served_over_plain_http_is_used_and_cached() {
+        let (dir, cache) = cache_in("list-http");
+        let bytes = signed(&official(), 2, NOW);
+        let base = serve(vec![bytes.clone()]);
+        let t = publisher_list(Some(&base), &DirectoryFetcher, &cache, &official_bytes(), NOW);
+        assert_eq!(serial(&t), Some(2));
+        assert!(t.trusts(&acme()));
+        assert_eq!(fs::read(&cache).unwrap(), bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_list_longer_than_the_cap_is_refused_and_not_cached() {
+        let (dir, cache) = cache_in("list-big");
+        let base = serve(vec![vec![0u8; MAX_LIST_BYTES + 65]]);
+        let t = publisher_list(Some(&base), &DirectoryFetcher, &cache, &official_bytes(), NOW);
+        assert!(t.list.is_none());
+        assert!(!cache.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pack_whose_key_a_later_list_revokes_does_not_open_the_world() {
+        // a named list always includes `vox`, so the folder holds the official defaults too
+        let dir = super::world::with_defaults("list-revoked");
+        let key = key_from_seed([64; 32]);
+        let f = files(1);
+        let (pack, id) = build(&key, "acme-castle", 1, &f);
+        put(&dir, &f, &pack, id);
+        set_head(&dir, &key, "acme-castle", &pack);
+        let settings = format!(
+            r#"{{"packs":[{{"name":"acme-castle","publisher":"{}"}}]}}"#,
+            key_hex(&acme())
+        );
+        // the first open's list approves acme; the second open's list (serial 2) revokes it
+        let base = serve(vec![
+            signed(&official(), 1, NOW),
+            list_with(&official(), 2, NOW, vec![acme()]),
+        ]);
+        let first = open_world(Some(&dir), Some(&official_bytes()), Some(&base), &settings, "test", &Serves(None));
+        assert!(first.is_ok(), "{first:?}");
+        let err = open_world(Some(&dir), Some(&official_bytes()), Some(&base), &settings, "test", &Serves(None))
+            .unwrap_err();
+        assert!(err.contains("revoked") && err.contains("acme-castle"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

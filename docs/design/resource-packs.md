@@ -231,11 +231,12 @@ name a publisher's packs must start with (section 7); the owner never gives a pr
 used to another key.
 
 **Freshness.** A server refuses to resolve a pack from any publisher but the official one when
-the list it holds is more than 30 days past `issued` (proposed), and it fetches the list again
-every 6 hours while running (proposed). A running server never swaps packs, so when a loaded
-pack's key turns up in `revoked` it logs with `crate::problem!` and stops admitting new players to
-that world until the world has been restarted and resolved again. Official packs need no list. The
-age rule is the server's; the client checks `serial` and `revoked`.
+the list it holds is more than 30 days past `issued` (proposed). It fetches the list each time a
+world opens, not on a timer, so a list that revokes a key stops the next open of a world with a pack
+by that key: the world does not open, and a problem line is logged. A running world is not
+re-checked; it keeps the packs and trust it opened with until it is reopened (vox-host reopens a
+world it stopped when idle, on its next connection). Official packs need no list. The age rule is
+the server's; the client checks `serial` and `revoked`.
 
 **Revocation.** A key in `revoked` is refused everywhere: its new packs, and its packs already in
 the cache, when they are next used. A list that revokes the official key is refused, since the official key changes only by a new client build (see Rotation).
@@ -289,7 +290,7 @@ holds them, and any it lacks or cannot verify (a bad signature, a revoked key, a
 world with a `packs` key must get each listed pack: one that cannot be fetched or verified stops the
 world opening, with the name in the error, and so does a world that lists packs when there is no
 official key (its list always includes `vox`). Fetching happens in the open, before the world runs,
-never in the tick loop. R2.4 replaces the flag with the built-in key and keeps these rules. Until R5.3 builds the publisher list in, only the official key is trusted: a listed pack by any other publisher does not open, so for now a world can name only packs the official key signs (such as `vox` and `vox-textures`), whatever `urls` it gives. `--packs-allow-loopback` (local play, refused with a directory) lets the fetch reach loopback.
+never in the tick loop. R2.4 replaces the flag with the built-in key and keeps these rules. With the publisher list (R5.3, section 5) a listed pack by an approved publisher opens; with no list only the official key is trusted, so a world can name only packs the official key signs (such as `vox` and `vox-textures`). `--packs-allow-loopback` (local play, refused with a directory) lets the pack fetch reach loopback; the list fetch from `--directory-url` is not held to that flag.
 
 **On the wire.** `ToClient::Welcome` gets a `packs` field: the **resolved** list, one
 `{ name, publisher, version, id, urls }` for each pack, so every player in a world uses exactly
@@ -647,9 +648,12 @@ of 0.
    `crates/vox-core/src/pack.rs`.
    Change: `crates/vox-world/src/packs.rs`, `bins/vox-server/src/packs.rs` (fetch the list with
    the directory's address, verify, cache, refuse a lower serial; on failure use the cached
-   list, or only the official key; the server also refetches every 6 hours, applies the age rule
-   of section 5 and, on a loaded pack's key found revoked, logs with `crate::problem!` and stops
-   admitting new players until a restart).
+   list, or only the official key). The server fetches it each time a world opens, through
+   `DirectoryFetcher`: plain http or https, no proxy, no redirect, 10 s to connect and 30 s in all,
+   body capped at the list cap, since the directory address is the operator's own setting, not
+   data a world names. It applies the age rule of section 5. A pack whose key the list in force
+   revokes stops the world from opening, with a problem line. A running world is not re-checked;
+   it is reopened on its next start.
    Acceptance: `cargo test -p vox-world packs::list && cargo test -p vox-server packs::list` ->
    ok.
 
