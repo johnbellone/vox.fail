@@ -81,6 +81,38 @@ fn load_chunks(db: &Connection, world: &mut World) -> Result<(), String> {
     Ok(())
 }
 
+/// A planet's tile's ground as it is made on every open: the generated ground, with the places on
+/// the tile laid over it. A restore makes it the same way before it puts a snapshot's chunks over it.
+pub(super) fn planet_ground(cfg: &Config, world: &mut World) -> Result<(), String> {
+    let Some(t) = cfg.tile.as_ref().filter(|t| t.planet.is_some()) else { return Ok(()) };
+    vox_core::terrain::fill(world, t, &cfg.palette);
+    for (shape, level) in cfg.places.iter().filter(|(s, _)| s.tile == t.at) {
+        level.overlay(world, &cfg.palette, shape.at).map_err(|err| format!("place {}: {err}", shape.name))?;
+    }
+    Ok(())
+}
+
+/// The Settings JSON with a planet tile's own `planet` and `atlas` keys put in; every other key
+/// stays as the owner set it. None when both are already there, so nothing is written.
+fn with_tile_keys(json: &str, tile: &vox_core::terrain::Tile) -> Option<String> {
+    let mut s: serde_json::Value = serde_json::from_str(json).unwrap_or_else(|_| serde_json::json!({}));
+    if !s.is_object() {
+        s = serde_json::json!({});
+    }
+    let want = tile.settings();
+    let obj = s.as_object_mut()?;
+    let mut changed = false;
+    for key in ["planet", "atlas"] {
+        if let Some(v) = want.get(key)
+            && obj.get(key) != Some(v)
+        {
+            obj.insert(key.to_string(), v.clone());
+            changed = true;
+        }
+    }
+    changed.then(|| s.to_string())
+}
+
 /// The entities of a planet's place, as they stand on its tile: moved by the place's origin
 /// `shape.at`. Its Settings and Spawn stay out: the tile's own settings stand, and its spawn is the
 /// place's floor (see `open`). Portals, objectives and props move. A node or a biome paint is left
@@ -175,7 +207,7 @@ impl WorldState {
             }
             cfg.palette = names;
         }
-        let seq: u64 = meta("seq").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mut seq: u64 = meta("seq").and_then(|s| s.parse().ok()).unwrap_or(0);
         let sim_tick: u64 = meta("sim_tick").and_then(|s| s.parse().ok()).unwrap_or(0);
         let settings = match meta("settings") {
             Some(s) if !fresh => s,
@@ -187,16 +219,18 @@ impl WorldState {
                 },
             },
         };
+        // a planet's tile takes its own `planet` and `atlas` keys on every open, so a change to the
+        // planet (its places, say) reaches a world saved before it; the owner's other keys stay
+        let settings = match cfg.tile.as_ref().filter(|t| t.planet.is_some()) {
+            Some(t) => with_tile_keys(&settings, t).unwrap_or(settings),
+            None => settings,
+        };
         let mut world = World::new(cfg.bounds, cfg.palette.len() as u16);
         let mut dirty = HashSet::new();
-        if let Some(t) = cfg.tile.as_ref().filter(|t| t.planet.is_some()) {
-            // a planet's tile: its ground is made on every open and never stored, so it is not in
-            // `dirty`. The places on it go over the ground, and then the stored chunks (only the
-            // ones changed) go over those.
-            vox_core::terrain::fill(&mut world, t, &cfg.palette);
-            for (shape, level) in cfg.places.iter().filter(|(s, _)| s.tile == t.at) {
-                level.overlay(&mut world, &cfg.palette, shape.at).map_err(|err| format!("place {}: {err}", shape.name))?;
-            }
+        // a planet's tile: its ground is made on every open and never stored, so it is not in
+        // `dirty`. The stored chunks (only the ones changed) go over the ground and its places.
+        if cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) {
+            planet_ground(&cfg, &mut world)?;
             if !fresh {
                 load_chunks(&db, &mut world)?;
             }
@@ -273,6 +307,25 @@ impl WorldState {
             }
             seed.push(Component::Spawn(Spawn { at: spawn, yaw: 0.0 }));
             ents.seed(seed);
+        }
+        // a planet's tile puts its `planet` and `atlas` keys into its Settings entity on every open
+        // (a stored one may be from an older planet). The change is an edit like any other: it takes
+        // the next edit number and is logged, so the next flush writes it.
+        if let Some(t) = cfg.tile.as_ref().filter(|t| t.planet.is_some()) {
+            let held = ents.map.iter().find_map(|(id, (_, c))| match c {
+                Component::Settings(s) => Some((*id, s.json.clone())),
+                _ => None,
+            });
+            let (id, json) = match held {
+                Some((id, json)) => (Some(id), json),
+                None => (None, "{}".to_string()),
+            };
+            if let Some(json) = with_tile_keys(&json, t) {
+                let next = seq + 1;
+                if ents.put(next, now, "settings".into(), None, id, Component::Settings(Settings { json })).is_some() {
+                    seq = next;
+                }
+            }
         }
         let mut props = props::PropLibrary::load(&cfg.props);
         props.index_all(ents.map.iter().map(|(id, (_, c))| (*id, c)));

@@ -363,8 +363,21 @@ impl Source {
     }
 }
 
+/// Largest planet a client builds, in tiles a side. Real planets are 200 x 200 for now; building
+/// one bigger would freeze a browser for many seconds, so the settings' planet is refused. Raising
+/// this needs the build off the main thread.
+const MAX_PLANET_SIDE: i32 = 1024;
+/// Most erosion passes a client runs on a planet's map (the same reason as [`MAX_PLANET_SIDE`]).
+const MAX_PLANET_EROSION: u16 = 50;
+
+/// Whether a client refuses to build a planet of this size and these numbers (see [`MAX_PLANET_SIDE`]).
+fn too_big_for_a_client(size: [i32; 2], params: &Params) -> bool {
+    size.iter().any(|&s| s > MAX_PLANET_SIDE) || params.erosion_passes > MAX_PLANET_EROSION
+}
+
 /// The planet a `"planet"` settings block names, on the tile `"atlas"` names. A version other
-/// than [`crate::planet::VERSION`] gives none: its biomes would be another version's.
+/// than [`crate::planet::VERSION`] gives none: its biomes would be another version's. So does a
+/// planet over [`MAX_PLANET_SIDE`] or [`MAX_PLANET_EROSION`]: the settings come from the network.
 fn planet_source(p: &serde_json::Value, v: &serde_json::Value) -> Option<Source> {
     if p.get("version")?.as_u64()? != u64::from(crate::planet::VERSION) {
         return None;
@@ -372,6 +385,9 @@ fn planet_source(p: &serde_json::Value, v: &serde_json::Value) -> Option<Source>
     let seed = p.get("seed")?.as_u64()?;
     let size = pair(p.get("size")?)?;
     let params: Params = serde_json::from_value(p.get("params")?.clone()).ok()?;
+    if too_big_for_a_client(size, &params) {
+        return None;
+    }
     // places are optional (older settings had none); a list that doesn't read or set gives none
     let places: Vec<crate::planet::PlaceShape> = p.get("places").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     let planet = planet_for(seed, size, params, places)?;
@@ -647,6 +663,28 @@ mod tests {
             _ => panic!("expected planet sources"),
         }
         assert_eq!(src, again);
+    }
+
+    #[test]
+    fn a_planet_too_big_for_a_client_is_refused() {
+        use crate::planet::Params;
+        let with_passes = |passes: u16| Params { erosion_passes: passes, ..Params::default() };
+        // the limits themselves are allowed; one more side, or one more pass, is too big
+        assert!(!too_big_for_a_client([1024, 1024], &with_passes(50)));
+        assert!(too_big_for_a_client([1025, 1], &with_passes(50)));
+        assert!(too_big_for_a_client([1, 1025], &with_passes(12)));
+        assert!(too_big_for_a_client([4, 3], &with_passes(51)));
+        // and the settings give none (these are refused before any planet is made, so the
+        // planet kept for the other tests stays as it is)
+        let settings = |size: [i32; 2], passes: u16| {
+            let params = serde_json::to_value(with_passes(passes)).unwrap();
+            serde_json::json!({
+                "atlas": { "tile": [0, 0] },
+                "planet": { "seed": 7, "size": size, "version": crate::planet::VERSION, "params": params },
+            })
+        };
+        assert_eq!(Source::from_settings(&settings([1025, 1], 12)), None);
+        assert_eq!(Source::from_settings(&settings([4, 3], 51)), None);
     }
 
     #[test]

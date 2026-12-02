@@ -78,11 +78,14 @@ pub enum Restore {
 impl WorldState {
     /// The zones to write: all of them, or the ones changed since the last snapshot. Each holds
     /// its chunks and the entities whose position is in it.
-    fn zones_to_write(&self, all: bool) -> Vec<Zone> {
+    fn zones_to_write(&self, all: bool) -> Result<Vec<Zone>, String> {
         // a zone's chunk keys and its entities, gathered before the zone is encoded
         type Parts = (Vec<ChunkKey>, Vec<(EntityId, Component)>);
         let mut by_zone: HashMap<ZoneKey, Parts> = HashMap::new();
-        for k in self.world.keys() {
+        // a planet's tile writes only its edited chunks: its generated ground is made on every open
+        let planet = self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some());
+        let keys = if planet { self.edited_chunks()? } else { self.world.keys() };
+        for k in keys {
             let z = zone_of(k);
             if all || self.snap_changed.contains(&z) {
                 by_zone.entry(z).or_default().0.push(k);
@@ -99,14 +102,27 @@ impl WorldState {
             by_zone.entry(*z).or_default();
         }
         let palette = self.cfg.palette.len() as u16;
-        by_zone
+        Ok(by_zone
             .into_iter()
             .map(|(z, (ks, es))| {
                 let mut zone = Zone::from_chunks(z, palette, ks.iter().filter_map(|k| self.world.chunk(*k).map(|c| (*k, c))));
                 zone.entities = es;
                 zone
             })
-            .collect()
+            .collect())
+    }
+
+    /// The chunks a planet's tile keeps: the rows of its `chunks` table (the edited chunks, as the
+    /// last flush left them) and the chunks changed since. Its generated ground is not among them.
+    /// Call it before the world is replaced: it reads the world's chunks.
+    fn edited_chunks(&self) -> Result<Vec<ChunkKey>, String> {
+        let mut keys: HashSet<ChunkKey> = self.dirty.iter().copied().collect();
+        let mut q = self.db.prepare("SELECT x, y, z FROM chunks").map_err(|e| e.to_string())?;
+        let rows = q.query_map([], |r| Ok(ChunkKey([r.get(0)?, r.get(1)?, r.get(2)?]))).map_err(|e| e.to_string())?;
+        for row in rows {
+            keys.insert(row.map_err(|e| e.to_string())?);
+        }
+        Ok(keys.into_iter().filter(|k| self.world.chunk(*k).is_some()).collect())
     }
 
     /// Take a snapshot now if anything changed (or none has been taken), then keep a week's.
@@ -116,7 +132,7 @@ impl WorldState {
         if !self.snap_full && self.snap_changed.is_empty() {
             return Ok(());
         }
-        let zones = self.zones_to_write(self.snap_full);
+        let zones = self.zones_to_write(self.snap_full)?;
         let prev = if self.snap_full { None } else { self.snap_prev.as_ref() };
         let now = unix_now();
         let m = match snaps.take(prev, &zones, now, self.seq, self.cfg.palette.len() as u16) {
@@ -163,7 +179,13 @@ impl WorldState {
             Restore::Snapshot(id) => (snaps.get(id).map_err(|e| e.to_string())?, None),
             Restore::At(t) => (snaps.at_or_before(*t).map_err(|e| e.to_string())?.ok_or("no snapshot that early (they're kept a week)")?, Some(*t)),
         };
+        // a planet's tile is made as open makes it (its ground and places); the snapshot's chunks go
+        // over that, and the snapshot holds only the edited ones
+        let planet = self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some());
         let mut world = World::new(self.cfg.bounds, self.cfg.palette.len() as u16);
+        if planet {
+            crate::world::planet_ground(&self.cfg, &mut world)?;
+        }
         // the entities are exactly those the snapshot's zones hold (each entity is in one zone).
         // A snapshot from before entities existed holds none, so the world's entities are kept.
         let has_entities = m.entities;
@@ -171,8 +193,10 @@ impl WorldState {
             eprintln!("snapshot {} predates entities: the world's current entities are kept", m.id);
         }
         let mut ents: std::collections::BTreeMap<EntityId, (u64, Component)> = std::collections::BTreeMap::new();
+        let mut snap_keys: Vec<ChunkKey> = Vec::new();
         for z in snaps.zones(&m).map_err(|e| e.to_string())? {
             for (k, c) in z.decode_chunks().map_err(|e| e.to_string())? {
+                snap_keys.push(k);
                 world.put_chunk(k, c);
             }
             if !has_entities {
@@ -200,6 +224,7 @@ impl WorldState {
         }
         // then the edits after the snapshot, up to the moment: blocks, and entities
         let mut replayed = 0;
+        let mut replayed_keys: Vec<ChunkKey> = Vec::new();
         if let Some(t) = until {
             let mut q = self
                 .db
@@ -211,15 +236,28 @@ impl WorldState {
             for row in rows {
                 let (c, b) = row.map_err(|e| e.to_string())?;
                 world.set(c, b);
+                replayed_keys.push(ChunkKey::of(c));
                 replayed += 1;
             }
             if has_entities {
                 entities::Entities::replay(&self.db, &mut ents, m.seq, t)?;
             }
         }
-        // every chunk that was or is now: rewritten (or removed) on the next flush
-        let mut touched: HashSet<ChunkKey> = self.world.keys().into_iter().collect();
-        touched.extend(world.keys());
+        // every chunk that was or is now: rewritten (or removed) on the next flush. A planet's tile
+        // stores only its edited chunks, so it keeps the snapshot's and the replayed edits' (both in
+        // `world`). A chunk edited before and not among them is generated ground again: its row is
+        // removed, not written (a row would make it look edited). Only the kept chunks are dirty.
+        // The forgotten chunks' zones are changed too, so their snapshot zone is rewritten.
+        let (kept, zones, forget): (HashSet<ChunkKey>, HashSet<ChunkKey>, Vec<ChunkKey>) = if planet {
+            let kept: HashSet<ChunkKey> = snap_keys.into_iter().chain(replayed_keys).collect();
+            let forget: Vec<ChunkKey> = self.edited_chunks()?.into_iter().filter(|k| !kept.contains(k)).collect();
+            let zones = kept.iter().chain(&forget).copied().collect();
+            (kept, zones, forget)
+        } else {
+            let mut touched: HashSet<ChunkKey> = self.world.keys().into_iter().collect();
+            touched.extend(world.keys());
+            (touched.clone(), touched, Vec::new())
+        };
         // States are not in snapshots: fire and weather re-derive them, so a restore clears them.
         // The chunks that held any (in the world being left) get their rows removed by the next
         // flush; the new world has none in memory.
@@ -229,8 +267,12 @@ impl WorldState {
         self.pending_states.clear();
         // the far tiles were built from the old blocks: they are built again from the new ones
         self.far.clear();
-        for k in &touched {
-            self.dirty.insert(*k);
+        if planet {
+            // a dirty chunk that was forgotten must not be written back by the flush below
+            self.dirty.clear();
+        }
+        self.dirty.extend(kept);
+        for k in &zones {
             self.snap_changed.insert(zone_of(*k));
         }
         // and every zone an entity was in, before or after (the entities table is rewritten in
@@ -247,6 +289,16 @@ impl WorldState {
         // and the table is emptied in the flush below, in the same transaction as the blocks: a
         // row whose blob didn't read at open was never in memory, and the flag clears only once the
         // flush has committed
+        // the rows of chunks that went back to generated ground go now, in their own transaction
+        // (the flush writes only dirty chunks)
+        if !forget.is_empty() {
+            let t = self.db.transaction().map_err(|e| e.to_string())?;
+            for k in &forget {
+                t.execute("DELETE FROM chunks WHERE x = ?1 AND y = ?2 AND z = ?3", params![k.0[0], k.0[1], k.0[2]])
+                    .map_err(|e| e.to_string())?;
+            }
+            t.commit().map_err(|e| e.to_string())?;
+        }
         self.clear_state_table = true;
         self.flush()?;
         self.snapshot()?;

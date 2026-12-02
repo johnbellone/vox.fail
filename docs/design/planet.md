@@ -90,7 +90,8 @@ its size, its blocks (zone blobs), how it meets the ground (`flatten` within its
 `blend` radius to the generated ground outside), and its entities (portals, spawn, props). The
 generator applies places after the local layer, so the yard stands on flattened ground that
 eases into the hills round it. Places are listed in `world.ron`; a tile asks the list which
-places touch it.
+places touch it. A place's air is not carved: a place lays its blocks over the ground and cannot dig
+into it (a cellar would need a carve box later).
 
 ### Versions and tuning
 
@@ -153,7 +154,9 @@ river, ice), `chunk.rs` (`Planet::chunk`, `Planet::fill`). What settled:
 
 - A planet tile's database stores the blocks that differ from generation (chunk by chunk: a
   chunk is stored only once edited; on load, stored chunks replace generated ones).
-- Snapshots (`vox-format`) store the same: edited chunks only.
+- Snapshots (`vox-format`) store the same: edited chunks only. A snapshot of a planet's tile holds
+  its edited chunks and its entities, and a restore makes the tile's ground and places again, then
+  puts the snapshot's chunks over them.
 - Per-block state (snow, char, wet) is stored as now; snow and wet on unedited chunks come from
   the catch-up (below).
 
