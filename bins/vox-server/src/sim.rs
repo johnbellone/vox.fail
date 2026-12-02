@@ -172,17 +172,26 @@ impl Rules {
         let mut fire_block = 0;
         let mut snow = vec![0u8; palette.len() + 1];
         let mut soak = vec![0u8; palette.len() + 1];
+        // the base names, for a variant's base (`shape::base_of_any`)
+        let bases: Vec<String> = by_name.keys().map(|k| (*k).to_string()).collect();
         for (i, name) in palette.iter().enumerate() {
             let id = i + 1;
-            let entry = by_name.get(name.as_str()).copied();
+            // a variant of a shape family (`planks_stairs_n_bottom`) takes its base's rules, so
+            // it burns, soaks and holds snow as its base does; a name in blocks.json is its own base
+            let base = if by_name.contains_key(name.as_str()) {
+                name.as_str()
+            } else {
+                vox_core::shape::base_of_any(name, &bases).unwrap_or(name.as_str())
+            };
+            let entry = by_name.get(base).copied();
             burn[id] = match entry.and_then(|e| e.get("burn")) {
                 // a `burn` entry that doesn't read is no burn at all, not the default
                 Some(b) => parse_burn(b),
-                None => default_burn(name),
+                None => default_burn(base),
             };
             water[id] = match entry {
                 Some(e) => e.get("liquid").and_then(|l| l.as_bool()).unwrap_or(false),
-                None => name == "water",
+                None => base == "water",
             };
             // flame is read as the clients read it (`flame` in blocks.json), so the server and the
             // clients place the same plants
@@ -759,6 +768,25 @@ mod tests {
 
     fn rules() -> Rules {
         Rules::from_palette(&palette(), Some(BLOCKS))
+    }
+
+    const SHAPES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/shapes.json"));
+
+    #[test]
+    fn a_planks_stair_burns_as_planks_does() {
+        // the palette a world uses: the bases, then their shape variants (block-catalogue.md, section 7)
+        let names = vox_core::palette_names_with(BLOCKS, SHAPES).unwrap();
+        let at = |n: &str| (names.iter().position(|x| x == n).unwrap() + 1) as u16;
+        let r = Rules::from_palette(&names, Some(BLOCKS));
+        let planks = r.burn(at("planks"));
+        assert!(planks.is_some(), "planks burn");
+        assert_eq!(r.burn(at("planks_stairs_n_bottom")), planks);
+        assert_eq!(r.burn(at("planks_slab_top")), planks);
+        assert_eq!(r.burn(at("stone_stairs_e_top")), None, "stone does not burn");
+        // holds and soaks come from the base too
+        assert!(r.soak_hold(at("stone")) > 0, "stone soaks in blocks.json");
+        assert_eq!(r.soak_hold(at("stone_slab_bottom")), r.soak_hold(at("stone")));
+        assert_eq!(r.snow_hold(at("birch_planks_slab_bottom")), r.snow_hold(at("birch_planks")));
     }
 
     fn new_world() -> World {

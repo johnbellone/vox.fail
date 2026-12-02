@@ -4,8 +4,9 @@
 //! cover, so the mesher can leave out a face that a neighbour hides. Collision is the drawn
 //! boxes: a body meets a block where it is drawn. No built-in shape needs a separate or taller
 //! collision box (block-catalogue.md, "Scale"), so `Shape` keeps no separate list for one.
-//! The built-in shapes (slabs, stairs, posts, doors, trapdoors) are pure functions here;
-//! `data/shapes.json` will name them in a later step.
+//! The built-in shapes (slabs, stairs, posts, doors, trapdoors) are pure functions here.
+//! `data/shapes.json` names the families and the base blocks that take them; [`Families`] reads
+//! it, and [`expand`] makes the palette's variant names from it (block-catalogue.md, section 7).
 //!
 //! Conventions: the sides are in the mesher's order (`FACES` in `vox-world`'s `blocks.rs`:
 //! +X, -X, +Z, -Z, +Y, -Y), and north is -z, east is +x, as in `weather.rs` and `terrain.rs`.
@@ -319,6 +320,221 @@ fn covered_bits(boxes: &[Box16]) -> u8 {
     bits
 }
 
+/// Most families `data/shapes.json` may list. The file is untrusted, so the parse refuses more.
+pub const MAX_FAMILIES: usize = 32;
+/// Most base blocks one family may name in `data/shapes.json`.
+pub const MAX_BASES: usize = 64;
+
+const FACINGS: [&str; 4] = ["n", "e", "s", "w"];
+
+/// The variant keys of a family, in the order section 7 of block-catalogue.md gives them. A
+/// family with one variant has the key "" (no suffix on its name). The keys are fixed here, so
+/// every machine makes the same names from the same bases.
+fn variant_keys(family: &str) -> Option<Vec<String>> {
+    let parts: Vec<Vec<&str>> = match family {
+        "slab" => vec![vec!["bottom", "top"]],
+        "stairs" => vec![FACINGS.to_vec(), vec!["bottom", "top"]],
+        "fence" | "wall" | "pane" | "carpet" => vec![vec![""]],
+        "gate" => vec![FACINGS.to_vec(), vec!["open", "shut"]],
+        "door" => vec![FACINGS.to_vec(), vec!["open", "shut"], vec!["low", "high"]],
+        "trapdoor" => vec![FACINGS.to_vec(), vec!["bottom", "top"], vec!["open", "shut"]],
+        _ => return None,
+    };
+    let mut keys = vec![String::new()];
+    for part in parts {
+        let mut next = Vec::with_capacity(keys.len() * part.len());
+        for k in &keys {
+            for p in &part {
+                next.push(match (k.is_empty(), p.is_empty()) {
+                    (true, _) => p.to_string(),
+                    (false, true) => k.clone(),
+                    (false, false) => format!("{k}_{p}"),
+                });
+            }
+        }
+        keys = next;
+    }
+    Some(keys)
+}
+
+/// The name of one variant: `<base>_<family>`, with `_<key>` after it when the key is not empty.
+/// An empty `base` gives the suffix alone (`_slab_top`), which [`variant_of`] strips.
+fn variant_name(base: &str, family: &str, key: &str) -> String {
+    if key.is_empty() {
+        format!("{base}_{family}")
+    } else {
+        format!("{base}_{family}_{key}")
+    }
+}
+
+/// One family from `data/shapes.json`: its name, and the base blocks that take it (in the order
+/// of `data/blocks.json`, which is how [`expand`] reads them).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Family {
+    pub family: String,
+    pub bases: Vec<String>,
+}
+
+/// The families from `data/shapes.json`, checked against the base blocks they name. The only way
+/// to make one is [`Families::parse`], so every value of this type is valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Families {
+    list: Vec<Family>,
+}
+
+/// Is `name` a block name the palette takes (lowercase letters, digits and `_`, not empty)?
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+impl Families {
+    /// The families in file order.
+    pub fn list(&self) -> &[Family] {
+        &self.list
+    }
+
+    /// Read `data/shapes.json` against the base block names (`data/blocks.json`, in order). It
+    /// refuses a file that is not version 1, a family this build does not know, a base that is
+    /// not in `base_names`, a repeated family or base, more than [`MAX_FAMILIES`] families or
+    /// [`MAX_BASES`] bases in one, and a palette that repeats a name or has more than 65535
+    /// names (ids are `u16`, with 0 for air).
+    pub fn parse(text: &str, base_names: &[String]) -> Result<Families, String> {
+        #[derive(serde::Deserialize)]
+        struct File {
+            version: u32,
+            families: Vec<Def>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Def {
+            family: String,
+            bases: Vec<String>,
+        }
+        let f: File = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if f.version != 1 {
+            return Err(format!("shapes.json is version {}, not 1", f.version));
+        }
+        if f.families.len() > MAX_FAMILIES {
+            return Err(format!("shapes.json lists {} families (at most {MAX_FAMILIES})", f.families.len()));
+        }
+        let mut list: Vec<Family> = Vec::new();
+        for def in f.families {
+            if variant_keys(&def.family).is_none() {
+                return Err(format!("unknown shape family {:?}", def.family));
+            }
+            if list.iter().any(|x| x.family == def.family) {
+                return Err(format!("shape family {:?} is listed twice", def.family));
+            }
+            if def.bases.len() > MAX_BASES {
+                return Err(format!("family {:?} names {} bases (at most {MAX_BASES})", def.family, def.bases.len()));
+            }
+            let mut named = std::collections::HashSet::new();
+            for b in &def.bases {
+                if !valid_name(b) {
+                    return Err(format!("family {:?} names {b:?}, which is not a block name", def.family));
+                }
+                if !base_names.contains(b) {
+                    return Err(format!("family {:?} names {b:?}, which is not a base block", def.family));
+                }
+                if !named.insert(b.as_str()) {
+                    return Err(format!("family {:?} names {b:?} twice", def.family));
+                }
+            }
+            // in data/blocks.json order, not the file's order, so the expansion does not depend on it
+            let bases = base_names.iter().filter(|b| named.contains(b.as_str())).cloned().collect();
+            list.push(Family { family: def.family, bases });
+        }
+        let families = Families { list };
+        let names = expand(base_names, &families);
+        if names.len() > usize::from(u16::MAX) {
+            return Err(format!("the palette would have {} names (at most {})", names.len(), u16::MAX));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for n in &names {
+            if !seen.insert(n.as_str()) {
+                return Err(format!("the palette repeats the name {n:?}"));
+            }
+        }
+        Ok(families)
+    }
+}
+
+/// The full palette, in id order: the base names as given, then every family's variants. The
+/// order (block-catalogue.md, section 7): families in the order of the file, each family's bases
+/// in `base_names` order, each base's variants in the family's fixed order.
+pub fn expand(base_names: &[String], families: &Families) -> Vec<String> {
+    let mut out: Vec<String> = base_names.to_vec();
+    for fam in &families.list {
+        let keys = variant_keys(&fam.family).unwrap_or_default();
+        for base in base_names {
+            if !fam.bases.contains(base) {
+                continue;
+            }
+            for key in &keys {
+                out.push(variant_name(base, &fam.family, key));
+            }
+        }
+    }
+    out
+}
+
+/// A variant name taken apart: its base block, its family and its key (for example `n_bottom`
+/// for `planks_stairs_n_bottom`; empty for a family with one variant).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variant<'a> {
+    pub base: &'a str,
+    pub family: &'a str,
+    pub key: String,
+}
+
+/// The families this build knows, in the order of [`variant_keys`].
+const FAMILY_NAMES: [&str; 9] = ["slab", "stairs", "fence", "wall", "pane", "carpet", "gate", "door", "trapdoor"];
+
+/// Splits `name` into a base in `base_names` and one of the known families' variants, where
+/// `takes(family, base)` says the family takes that base. A base block's own name is not a
+/// variant, so it gives `None`.
+fn variant_in<'a>(name: &str, base_names: &'a [String], takes: impl Fn(&str, &str) -> bool) -> Option<Variant<'a>> {
+    for family in FAMILY_NAMES {
+        for key in variant_keys(family).unwrap_or_default() {
+            let tail = variant_name("", family, &key);
+            let Some(stem) = name.strip_suffix(tail.as_str()) else {
+                continue;
+            };
+            if !takes(family, stem) {
+                continue;
+            }
+            if let Some(base) = base_names.iter().find(|b| b.as_str() == stem) {
+                return Some(Variant { base: base.as_str(), family, key });
+            }
+        }
+    }
+    None
+}
+
+/// The base, family and key of a variant name in `families`, or `None` when `name` is not one
+/// of them.
+pub fn variant_of<'a>(name: &str, families: &'a Families, base_names: &'a [String]) -> Option<Variant<'a>> {
+    variant_in(name, base_names, |family, base| {
+        families.list.iter().any(|f| f.family == family && f.bases.iter().any(|b| b == base))
+    })
+}
+
+/// The base block a name belongs to: the name itself for a base block, its base for a variant
+/// of `families`, `None` for a name that is neither.
+pub fn base_of<'a>(name: &str, families: &'a Families, base_names: &'a [String]) -> Option<&'a str> {
+    if let Some(base) = base_names.iter().find(|b| b.as_str() == name) {
+        return Some(base.as_str());
+    }
+    variant_of(name, families, base_names).map(|v| v.base)
+}
+
+/// The base of a variant name when the families file is not at hand (the server's rules read
+/// the palette and `data/blocks.json` only). Any family this build knows, on any base in
+/// `base_names`: the palette's names were made by [`expand`] from these bases, so a name that
+/// has the shape of a variant is one, and it has its base's rules. `None` for a base's own name.
+pub fn base_of_any<'a>(name: &str, base_names: &'a [String]) -> Option<&'a str> {
+    variant_in(name, base_names, |_, _| true).map(|v| v.base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,5 +788,129 @@ mod tests {
             assert_eq!(Side::ALL[i], side);
             assert_eq!(side.bit(), 1 << i);
         }
+    }
+
+    const BLOCKS: &str = include_str!("../../../data/blocks.json");
+    const SHAPES: &str = include_str!("../../../data/shapes.json");
+
+    fn bases() -> Vec<String> {
+        crate::palette_names(BLOCKS).expect("blocks.json parses")
+    }
+
+    fn families_of(text: &str) -> Result<Families, String> {
+        Families::parse(text, &bases())
+    }
+
+    #[test]
+    fn shape_expansion_starts_with_the_bases_unchanged() {
+        let b = bases();
+        let f = families_of(SHAPES).expect("shapes.json parses against blocks.json");
+        let names = expand(&b, &f);
+        assert_eq!(&names[..b.len()], &b[..]);
+        // 13 bases take slab (2 variants) and stairs (8 variants): 13 * 10 = 130 more
+        assert_eq!(names.len(), b.len() + 130);
+    }
+
+    #[test]
+    fn shape_expansion_has_no_duplicates() {
+        let f = families_of(SHAPES).unwrap();
+        let names = expand(&bases(), &f);
+        let mut seen = std::collections::HashSet::new();
+        for n in &names {
+            assert!(seen.insert(n.as_str()), "duplicate palette name {n:?}");
+        }
+        assert!(names.len() <= usize::from(u16::MAX));
+    }
+
+    #[test]
+    fn shape_expansion_is_deterministic() {
+        let b = bases();
+        let a = expand(&b, &families_of(SHAPES).unwrap());
+        let c = expand(&b, &families_of(SHAPES).unwrap());
+        assert_eq!(a, c);
+    }
+
+    #[test]
+    fn shape_variant_order_follows_section_7() {
+        let b = bases();
+        let f = families_of(SHAPES).unwrap();
+        let names = expand(&b, &f);
+        let at = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("{n} missing"));
+        // slab comes before stairs, and within a family the keys keep their fixed order
+        assert!(at("stone_slab_bottom") < at("stone_slab_top"));
+        assert!(at("stone_slab_top") < at("stone_stairs_n_bottom"));
+        assert!(at("stone_stairs_n_bottom") < at("stone_stairs_n_top"));
+        assert!(at("stone_stairs_n_top") < at("stone_stairs_e_bottom"));
+        // within a family, the bases follow blocks.json order (stone before cobblestone)
+        assert!(at("stone_slab_top") < at("cobblestone_slab_bottom"));
+        assert_eq!(names.iter().filter(|n| n.ends_with("_stairs_w_top")).count(), 13);
+    }
+
+    #[test]
+    fn shape_stairs_variant_names_its_base() {
+        let b = bases();
+        let f = families_of(SHAPES).unwrap();
+        let v = variant_of("planks_stairs_n_bottom", &f, &b).expect("a stair of planks");
+        assert_eq!(v.base, "planks");
+        assert_eq!(v.family, "stairs");
+        assert_eq!(v.key, "n_bottom");
+        assert_eq!(base_of("planks_stairs_n_bottom", &f, &b), Some("planks"));
+        assert_eq!(base_of("birch_planks_slab_top", &f, &b), Some("birch_planks"));
+        // a base is its own base; a name that is neither is none
+        assert_eq!(base_of("planks", &f, &b), Some("planks"));
+        assert_eq!(base_of("planks_stairs_n_top_x", &f, &b), None);
+        assert_eq!(base_of("grass_stairs_n_bottom", &f, &b), None, "grass takes no stairs");
+    }
+
+    #[test]
+    fn shape_every_variant_has_a_base_in_the_palette() {
+        let b = bases();
+        let f = families_of(SHAPES).unwrap();
+        for name in expand(&b, &f).iter().skip(b.len()) {
+            let base = base_of(name, &f, &b).unwrap_or_else(|| panic!("{name} has no base"));
+            assert!(b.iter().any(|x| x == base));
+        }
+    }
+
+    #[test]
+    fn shape_refuses_an_unknown_base() {
+        let text = r#"{"version":1,"families":[{"family":"slab","bases":["stone","nope"]}]}"#;
+        let err = families_of(text).unwrap_err();
+        assert!(err.contains("nope"), "{err}");
+    }
+
+    #[test]
+    fn shape_refuses_an_unknown_family() {
+        let text = r#"{"version":1,"families":[{"family":"ladder","bases":["stone"]}]}"#;
+        let err = families_of(text).unwrap_err();
+        assert!(err.contains("ladder"), "{err}");
+    }
+
+    #[test]
+    fn shape_refuses_a_repeated_family_or_base() {
+        let twice = r#"{"version":1,"families":[{"family":"slab","bases":["stone"]},{"family":"slab","bases":["sand"]}]}"#;
+        assert!(families_of(twice).is_err());
+        let base_twice = r#"{"version":1,"families":[{"family":"slab","bases":["stone","stone"]}]}"#;
+        assert!(families_of(base_twice).is_err());
+    }
+
+    #[test]
+    fn shape_refuses_other_versions_and_bad_names() {
+        let v2 = r#"{"version":2,"families":[]}"#;
+        assert!(families_of(v2).is_err());
+        let upper = r#"{"version":1,"families":[{"family":"slab","bases":["Stone"]}]}"#;
+        assert!(families_of(upper).is_err());
+    }
+
+    #[test]
+    fn shape_refuses_more_families_or_bases_than_the_caps() {
+        // only nine families exist, so more than 32 can only repeat one: refused either way
+        let many: Vec<String> = (0..=MAX_FAMILIES).map(|_| r#"{"family":"fence","bases":[]}"#.to_string()).collect();
+        let text = format!(r#"{{"version":1,"families":[{}]}}"#, many.join(","));
+        let err = families_of(&text).unwrap_err();
+        assert!(err.contains("families"), "{err}");
+        let bases: Vec<String> = (0..=MAX_BASES).map(|_| "\"stone\"".to_string()).collect();
+        let text = format!(r#"{{"version":1,"families":[{{"family":"slab","bases":[{}]}}]}}"#, bases.join(","));
+        assert!(families_of(&text).is_err(), "more than {MAX_BASES} bases");
     }
 }

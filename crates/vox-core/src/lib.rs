@@ -66,7 +66,16 @@ pub const fn whole_blocks(metres: f32) -> i32 {
     (metres / BLOCK_M + 0.5) as i32
 }
 
-/// The palette's block names from `data/blocks.json`, in id order (id = index + 1; 0 is air).
+/// The full palette from `data/blocks.json` and `data/shapes.json`, in id order (id = index + 1;
+/// 0 is air): the base blocks, then every shape family's variants (block-catalogue.md, section 7).
+pub fn palette_names_with(blocks_json: &str, shapes_json: &str) -> Result<Vec<String>, String> {
+    let bases = palette_names(blocks_json)?;
+    let families = shape::Families::parse(shapes_json, &bases)?;
+    Ok(shape::expand(&bases, &families))
+}
+
+/// The base block names from `data/blocks.json` alone, in id order (id = index + 1; 0 is air).
+/// Variants are not in it: see [`palette_names_with`] for the palette a world uses.
 pub fn palette_names(blocks_json: &str) -> Result<Vec<String>, String> {
     #[derive(serde::Deserialize)]
     struct File {

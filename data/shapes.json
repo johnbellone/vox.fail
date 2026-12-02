@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "families": [
+    {
+      "family": "slab",
+      "bases": ["stone", "cobblestone", "bricks", "planks", "sandstone", "stone_bricks", "polished_stone", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "iron_block"]
+    },
+    {
+      "family": "stairs",
+      "bases": ["stone", "cobblestone", "bricks", "planks", "sandstone", "stone_bricks", "polished_stone", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "iron_block"]
+    }
+  ]
+}
