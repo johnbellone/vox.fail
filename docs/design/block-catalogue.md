@@ -1076,6 +1076,30 @@ there, and the upload script is `vox-pack upload --dry-run` (R2.3).
    Acceptance: `cargo test -p vox-server palette_keeps_stored_order && cargo test -p vox-world
    remap_palette_by_name` -> ok.
 
+**As built (P4, 2026-12-02).** Decisions made while retexturing, judged on the GPU by the lead:
+
+- **Sources.** 23 ambientCG CC0 materials at 4K PNG (8K exists and is not needed: the largest
+  output is 1024 px a metre), fetched by `fetch_materials.py` with md5s recorded; 26 materials in
+  all (`data/materials/sources.json`, credits in `assets/blocks/materials/CREDITS.md`).
+- **Faces name materials.** `top`, `side`, `bottom` and `side_covered` may name a material (grass:
+  a grass top, dirt sides); the mesher takes a face's own material slot before the block's
+  `material`. A block's own `material` decides its index row; a face-only user (such as `log_cut`)
+  takes the first naming block's values.
+- **Glass, water and fire** are `own` materials made from `build_blocks.py`'s art (kinds `glass`,
+  `water`, `fire`; seeds 141, 191, 261). Their faces keep the legacy tile names, because the
+  standard-material path (glass blending, water, flames) still reads the atlas; their `material`
+  names the own material (far colours, the index). `check()` skips face checks for glass, liquid
+  and flame blocks. The atlas holds only these legacy tiles now.
+- **Glow masks.** A manifest `glow_mask` (`full` or `bright`) makes `glow.png` where a source has
+  no emission map: lamp and lumen `full`, crystal `bright` (the 70th to 90th percentile of
+  luminance ramps up); magma uses its own emission map. Colour layers are encoded RGBA (glass
+  keeps its alpha; water's is dropped).
+- **Roughness.** A manifest `roughness_mean` rescales a photo's roughness map to the block's
+  authored roughness (detail kept): Grass004's own map averaged 0.26 against an authored 0.92.
+- **Normals.** Photo normal maps are much steeper than the old height-derived ones; at full
+  strength grass and gravel sparkled in the sun. `block.wesl` scales the slope by the material's
+  bump (bump / 1.5, as the parallax depth is) and by `NORMAL_STRENGTH` = 0.5.
+
 ### P5: the full cubes
 
 One step per group. Each step: add the sources (lookup through the API, CC0 checked), append the
