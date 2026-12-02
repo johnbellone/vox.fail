@@ -524,6 +524,783 @@
       "retrieved": "2026-12-02",
       "source": "own",
       "tileable": true
+    },
+    {
+      "asset_id": "Ground051",
+      "files": [
+        {
+          "bytes": 241053780,
+          "kind": "pbr_zip",
+          "md5": "32f04fa63b6fe7552079271ef1f6f522",
+          "url": "https://ambientcg.com/get?file=Ground051_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "mud_wet",
+      "normal_convention": "gl",
+      "notes": "Dark damp mud with small pebbles. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground079S",
+      "files": [
+        {
+          "bytes": 266269825,
+          "kind": "pbr_zip",
+          "md5": "f5abd45a825d701a4e4e77f6961066a3",
+          "url": "https://ambientcg.com/get?file=Ground079S_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "dirt_gritty",
+      "normal_convention": "gl",
+      "notes": "Coarse brown dirt with small stones, for earth that grass does not grow on. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.95,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground026",
+      "files": [
+        {
+          "bytes": 263359066,
+          "kind": "pbr_zip",
+          "md5": "9ecc312e3db3975151d89ed241ba1289",
+          "url": "https://ambientcg.com/get?file=Ground026_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_smooth",
+      "normal_convention": "gl",
+      "notes": "Smooth pale brown clay, the closest ambientCG clay-tagged ground to a grey-brown block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.85,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground095B",
+      "files": [
+        {
+          "bytes": 241046896,
+          "kind": "pbr_zip",
+          "md5": "42944098e392b2176a83db29d4323591",
+          "url": "https://ambientcg.com/get?file=Ground095B_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "sand_red",
+      "normal_convention": "gl",
+      "notes": "Pinkish-brown gritty ground. ambientCG has no red sand photo; this is the reddest fine ground. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.97,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock029",
+      "files": [
+        {
+          "bytes": 259411364,
+          "kind": "pbr_zip",
+          "md5": "6bf7fbf51d23996e0351c929ab79b218",
+          "url": "https://ambientcg.com/get?file=Rock029_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "sandstone_red",
+      "normal_convention": "gl",
+      "notes": "Red-orange desert rock for red sandstone. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock004",
+      "files": [
+        {
+          "bytes": 245729790,
+          "kind": "pbr_zip",
+          "md5": "e6a22c4f8742904d20ad8bec40c71f98",
+          "url": "https://ambientcg.com/get?file=Rock004_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "sandstone_pale",
+      "normal_convention": "gl",
+      "notes": "Pale beige smooth rock for sandstone. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Moss002",
+      "files": [
+        {
+          "bytes": 290237057,
+          "kind": "pbr_zip",
+          "md5": "24a0aabab25fbe4e8adbdaf1660a4c4b",
+          "url": "https://ambientcg.com/get?file=Moss002_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "moss_thick",
+      "normal_convention": "gl",
+      "notes": "Dense green moss. A different photo from leaves_green (Moss003). 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ice003",
+      "files": [
+        {
+          "bytes": 188842677,
+          "kind": "pbr_zip",
+          "md5": "7dab0eead86cb195d8e36579b9051d44",
+          "url": "https://ambientcg.com/get?file=Ice003_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "ice_dense",
+      "normal_convention": "gl",
+      "notes": "Grey-green frozen ice with fine facets, used opaque for dense ice. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.15,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Granite001A",
+      "files": [
+        {
+          "bytes": 185547974,
+          "kind": "pbr_zip",
+          "md5": "b5284266d5bcc0aa609d1bb8c2e32fb4",
+          "url": "https://ambientcg.com/get?file=Granite001A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "granite_pink",
+      "normal_convention": "gl",
+      "notes": "Pink and grey speckled granite. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.6,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock019",
+      "files": [
+        {
+          "bytes": 227103954,
+          "kind": "pbr_zip",
+          "md5": "4d3469397385a7596992a661941777c1",
+          "url": "https://ambientcg.com/get?file=Rock019_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "limestone_pale",
+      "normal_convention": "gl",
+      "notes": "Pale layered rock for limestone. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.85,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Marble012",
+      "files": [
+        {
+          "bytes": 195672054,
+          "kind": "pbr_zip",
+          "md5": "1390cff1f210f260a5476590b77a047d",
+          "url": "https://ambientcg.com/get?file=Marble012_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "marble_white",
+      "normal_convention": "gl",
+      "notes": "White marble with grey veins. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.25,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock031",
+      "files": [
+        {
+          "bytes": 265868488,
+          "kind": "pbr_zip",
+          "md5": "6b1feaa49a60ebedc7fca848b40c0945",
+          "url": "https://ambientcg.com/get?file=Rock031_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "slate_dark",
+      "normal_convention": "gl",
+      "notes": "Dark grey layered rock for slate. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock032",
+      "files": [
+        {
+          "bytes": 264764244,
+          "kind": "pbr_zip",
+          "md5": "bcd0108dcd0f1e85cf1896e75d6ae33a",
+          "url": "https://ambientcg.com/get?file=Rock032_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "tuff_grey",
+      "normal_convention": "gl",
+      "notes": "Light grey rough volcanic-looking rock. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bricks066",
+      "files": [
+        {
+          "bytes": 265867210,
+          "kind": "pbr_zip",
+          "md5": "632c4451cdfbf2a999efc3321f4ee1da",
+          "url": "https://ambientcg.com/get?file=Bricks066_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_bricks_cut",
+      "normal_convention": "gl",
+      "notes": "Large smooth grey cut stone blocks with joints. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.8,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock024",
+      "files": [
+        {
+          "bytes": 241695225,
+          "kind": "pbr_zip",
+          "md5": "bdb967eb4fec0ef6d17245a75a198715",
+          "url": "https://ambientcg.com/get?file=Rock024_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_polished",
+      "normal_convention": "gl",
+      "notes": "Smooth pale grey rock, polished by the block's low roughness. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.3,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Tiles089",
+      "files": [
+        {
+          "bytes": 251496257,
+          "kind": "pbr_zip",
+          "md5": "33265df0c1268e797a2d555ecfe06a04",
+          "url": "https://ambientcg.com/get?file=Tiles089_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_bricks_worn",
+      "normal_convention": "gl",
+      "notes": "Grey cut stone, cracked and weathered, for worn stone bricks. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.88,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "PavingStones139",
+      "files": [
+        {
+          "bytes": 264526216,
+          "kind": "pbr_zip",
+          "md5": "9d1b7ec0419d19d5c5fb1f8be57914d0",
+          "url": "https://ambientcg.com/get?file=PavingStones139_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cobblestone_moss",
+      "normal_convention": "gl",
+      "notes": "Overgrown pebble paving with a lot of moss. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.85,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "PavingStones036",
+      "files": [
+        {
+          "bytes": 270427814,
+          "kind": "pbr_zip",
+          "md5": "2a292e95d57217e103cc71295ac2fc89",
+          "url": "https://ambientcg.com/get?file=PavingStones036_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_bricks_moss",
+      "normal_convention": "gl",
+      "notes": "Grey stone bricks with moss in the joints. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.85,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "PavingStones058",
+      "files": [
+        {
+          "bytes": 263265275,
+          "kind": "pbr_zip",
+          "md5": "b32f8b95acc4f13839c878a707cdb447",
+          "url": "https://ambientcg.com/get?file=PavingStones058_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_etched",
+      "normal_convention": "gl",
+      "notes": "Grey and white mosaic paving in a square pattern, the decorated stone. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.8,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "WoodFloor039",
+      "files": [
+        {
+          "bytes": 209585484,
+          "kind": "pbr_zip",
+          "md5": "8c455cbdb3829ddf38a2043a3b65c30a",
+          "url": "https://ambientcg.com/get?file=WoodFloor039_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "birch_planks",
+      "normal_convention": "gl",
+      "notes": "Pale cream boards for birch planks. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "ScatteredLeaves008",
+      "files": [
+        {
+          "bytes": 258908274,
+          "kind": "pbr_zip",
+          "md5": "d123db4c6c430bb6e04e63a594e83750",
+          "url": "https://ambientcg.com/get?file=ScatteredLeaves008_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "birch_leaves",
+      "normal_convention": "gl",
+      "notes": "Yellow-green small leaves covering the whole surface. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark009",
+      "files": [
+        {
+          "bytes": 242046184,
+          "kind": "pbr_zip",
+          "md5": "b157468def2696db00af662635e2de40",
+          "url": "https://ambientcg.com/get?file=Bark009_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "birch_bark",
+      "normal_convention": "gl",
+      "notes": "Pale smooth bark with darker patches, for the sides of birch logs. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Planks021",
+      "files": [
+        {
+          "bytes": 224357174,
+          "kind": "pbr_zip",
+          "md5": "5119eea8e32ae6d7a75fa8258ac1e4ca",
+          "url": "https://ambientcg.com/get?file=Planks021_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "spruce_planks",
+      "normal_convention": "gl",
+      "notes": "Light yellow rough boards for spruce planks. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark015",
+      "files": [
+        {
+          "bytes": 267341725,
+          "kind": "pbr_zip",
+          "md5": "e1f5cca799058dc6bdcb0e62ff1d9ec5",
+          "url": "https://ambientcg.com/get?file=Bark015_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "acacia_bark",
+      "normal_convention": "gl",
+      "notes": "Beige-brown layered bark for the sides of acacia logs. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Moss004",
+      "files": [
+        {
+          "bytes": 291183910,
+          "kind": "pbr_zip",
+          "md5": "d44b242b4d06a539dd65b69e744da881",
+          "url": "https://ambientcg.com/get?file=Moss004_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "spruce_leaves",
+      "normal_convention": "gl",
+      "notes": "Dark dense green moss used as conifer foliage. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Grass003",
+      "files": [
+        {
+          "bytes": 275311457,
+          "kind": "pbr_zip",
+          "md5": "ddc6c03b63285d0b19fad5efbdc74301",
+          "url": "https://ambientcg.com/get?file=Grass003_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "acacia_leaves",
+      "normal_convention": "gl",
+      "notes": "Olive green short grass photo used as foliage. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Planks035A",
+      "files": [
+        {
+          "bytes": 243942588,
+          "kind": "pbr_zip",
+          "md5": "7a538f736d6aac0ed072fb8243eb0971",
+          "url": "https://ambientcg.com/get?file=Planks035A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "acacia_planks",
+      "normal_convention": "gl",
+      "notes": "Orange-tan boards for acacia planks. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark003",
+      "files": [
+        {
+          "bytes": 245536102,
+          "kind": "pbr_zip",
+          "md5": "0589a76a463735f0e9911d23e4c1df84",
+          "url": "https://ambientcg.com/get?file=Bark003_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cherry_bark",
+      "normal_convention": "gl",
+      "notes": "Tan smooth bark with a pink cast for the sides of cherry logs. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Wood008",
+      "files": [
+        {
+          "bytes": 186047283,
+          "kind": "pbr_zip",
+          "md5": "54e53ca5a768053a31cb85183496271a",
+          "url": "https://ambientcg.com/get?file=Wood008_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cherry_planks",
+      "normal_convention": "gl",
+      "notes": "Red-stained wood (ambientCG tags it cherry). It has grain but no board lines. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Wood051",
+      "files": [
+        {
+          "bytes": 219166474,
+          "kind": "pbr_zip",
+          "md5": "512abe40c4ad4ee5d9496e5c35bef8fd",
+          "url": "https://ambientcg.com/get?file=Wood051_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "walnut_planks",
+      "normal_convention": "gl",
+      "notes": "Dark espresso-brown grain for walnut planks. It has grain but no board lines. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Moss001",
+      "files": [
+        {
+          "bytes": 274444796,
+          "kind": "pbr_zip",
+          "md5": "6d047a83d140b1c7dcc22482bcfbbbe8",
+          "url": "https://ambientcg.com/get?file=Moss001_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cherry_leaves",
+      "normal_convention": "gl",
+      "notes": "Dense green foliage with pink flecks, read as blossom. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark012",
+      "files": [
+        {
+          "bytes": 257881170,
+          "kind": "pbr_zip",
+          "md5": "f236c21e795b5d34e272999240097e70",
+          "url": "https://ambientcg.com/get?file=Bark012_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "walnut_bark",
+      "normal_convention": "gl",
+      "notes": "Deep brown ridged bark for the sides of walnut logs. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "ScatteredLeaves009",
+      "files": [
+        {
+          "bytes": 305238921,
+          "kind": "pbr_zip",
+          "md5": "91f95280907d2e490f05334bd1971864",
+          "url": "https://ambientcg.com/get?file=ScatteredLeaves009_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "walnut_leaves",
+      "normal_convention": "gl",
+      "notes": "Muted olive-brown dry leaves covering the whole surface. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock020",
+      "files": [
+        {
+          "bytes": 241235780,
+          "kind": "pbr_zip",
+          "md5": "d5585583ec2fc2e6514a8afaa82c3598",
+          "url": "https://ambientcg.com/get?file=Rock020_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "basalt_smooth",
+      "normal_convention": "gl",
+      "notes": "Dark grey smooth rock for smooth basalt. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.5,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Wicker008A",
+      "files": [
+        {
+          "bytes": 225428950,
+          "kind": "pbr_zip",
+          "md5": "56515596b569e234830bad7f24126603",
+          "url": "https://ambientcg.com/get?file=Wicker008A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "straw_woven",
+      "normal_convention": "gl",
+      "notes": "Light woven fibre reads as a bound straw bale; ambientCG has no straw bale photo. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.95,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark004",
+      "files": [
+        {
+          "bytes": 122819356,
+          "kind": "pbr_zip",
+          "md5": "a418356770c846dced68753d270a822f",
+          "url": "https://ambientcg.com/get?file=Bark004_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "spruce_bark",
+      "normal_convention": "gl",
+      "notes": "Grey-brown scaly bark for the sides of spruce logs. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bricks099",
+      "files": [
+        {
+          "bytes": 250916482,
+          "kind": "pbr_zip",
+          "md5": "3391cadacba799a2a0756c422912e318",
+          "url": "https://ambientcg.com/get?file=Bricks099_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "sandstone_bricks_cut",
+      "normal_convention": "gl",
+      "notes": "Beige cut sandstone bricks (ambientCG tags it sandstone). 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.88,
+      "source": "ambientcg",
+      "tileable": true
     }
   ],
   "version": 1
