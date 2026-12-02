@@ -54,10 +54,41 @@ const OUTBOX_BYTES: usize = 16 << 20;
 const BORDER_BYTES: usize = neighbour::MAX_BORDER_MESSAGE - (64 << 10);
 /// What a chunk costs in a border beyond its data (its key, version and length).
 const CHUNK_OVERHEAD: usize = 32;
+/// The most border bytes one neighbour may send this world in one [`BORDER_WINDOW`]. A healthy
+/// neighbour sends its edits only, so this is far above what a busy edge makes; a neighbour past it
+/// is sending more than the margins can hold, and its borders are dropped until the window passes.
+const BORDER_IN_BYTES: usize = 16 << 20;
+/// The window [`BORDER_IN_BYTES`] is counted over.
+const BORDER_WINDOW: Duration = Duration::from_secs(10);
 
 /// The bytes a border takes, as the outbox counts them.
 fn border_size(b: &Border) -> usize {
     b.chunks.iter().map(|c| c.data.len() + CHUNK_OVERHEAD).sum()
+}
+
+/// What one neighbour has sent this world in the current window (see [`admit`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct Budget {
+    start: Option<Instant>,
+    bytes: usize,
+    refused: u64,
+}
+
+/// Counts a border of `bytes` from a neighbour against its budget at `now`. Admitted: it is counted,
+/// and `Ok`. Refused (the window's bytes would pass [`BORDER_IN_BYTES`]): `Err` with whether it is
+/// the first refusal in this window, so the caller logs once per window, not per border. A window
+/// that has run its full length starts afresh with nothing counted.
+fn admit(b: &mut Budget, now: Instant, bytes: usize) -> Result<(), bool> {
+    let fresh = b.start.is_none_or(|s| now.duration_since(s) >= BORDER_WINDOW);
+    if fresh {
+        *b = Budget { start: Some(now), bytes: 0, refused: 0 };
+    }
+    if b.bytes.saturating_add(bytes) > BORDER_IN_BYTES {
+        b.refused += 1;
+        return Err(b.refused == 1);
+    }
+    b.bytes += bytes;
+    Ok(())
 }
 
 /// Splits edited chunks into borders a link message can carry: at most [`neighbour::MAX_BORDER_CHUNKS`]
@@ -173,12 +204,14 @@ pub(crate) struct Links {
     table: Mutex<BTreeMap<String, Entry>>,
     /// the borders queued for each neighbour, sent when its link is up
     outbox: Mutex<HashMap<String, Queue>>,
+    /// the borders each neighbour has sent in the current window (see [`admit`])
+    budgets: Mutex<HashMap<String, Budget>>,
     next: AtomicU64,
 }
 
 impl Links {
     pub fn new(world: String, secret: Option<String>) -> Links {
-        Links { world, secret, table: Mutex::new(BTreeMap::new()), outbox: Mutex::default(), next: AtomicU64::new(1) }
+        Links { world, secret, table: Mutex::new(BTreeMap::new()), outbox: Mutex::default(), budgets: Mutex::default(), next: AtomicU64::new(1) }
     }
 
     pub fn list(&self) -> Vec<Neighbour> {
@@ -217,6 +250,23 @@ impl Links {
         Some(b)
     }
 
+    /// May a border `b` from neighbour `from` reach the world now? Refused ones are dropped, which
+    /// the world only learns of as missing chunks. They come back when the neighbour next sends its
+    /// margin: on a link-up (each side sends its margins when a link comes up), or when it edits
+    /// them again. A link that stays up is not resynced by the window passing.
+    fn admit_border(&self, from: &str, b: &Border) -> bool {
+        let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        match admit(budgets.entry(from.to_string()).or_default(), Instant::now(), border_size(b)) {
+            Ok(()) => true,
+            Err(first) => {
+                if first {
+                    eprintln!("{}: {from} sent more than {} MiB of borders in {}s; the rest are dropped until the window passes", self.world, BORDER_IN_BYTES >> 20, BORDER_WINDOW.as_secs());
+                }
+                false
+            }
+        }
+    }
+
     /// A border came in from `from` over its link.
     fn heard_border(&self, from: &str) {
         let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
@@ -235,9 +285,11 @@ impl Links {
             next.insert(id, Entry { dials, ..e });
         }
         *t = next;
-        // a gone neighbour's queue goes with it
+        // a gone neighbour's queue and budget go with it
         let mut o = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
         o.retain(|id, _| t.contains_key(id));
+        let mut b = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        b.retain(|id, _| t.contains_key(id));
     }
 
     /// May `from` dial us? Only a neighbour whose id sorts before ours: one link per pair.
@@ -410,8 +462,10 @@ pub(crate) async fn listen(links: Arc<Links>, world: mpsc::Sender<crate::Event>,
                 }
                 Ok(Hail::Border(border)) => {
                     heard = Instant::now();
-                    links.heard_border(&from);
-                    tell(&me, &world, crate::Event::Border { from: from.clone(), border });
+                    if links.admit_border(&from, &border) {
+                        links.heard_border(&from);
+                        tell(&me, &world, crate::Event::Border { from: from.clone(), border });
+                    }
                 }
                 // nothing else is spoken once linked
                 _ => break,
@@ -505,8 +559,10 @@ impl Dialler {
                         }
                         (Answer::Pong { .. }, Phase::Linked(_)) => {}
                         (Answer::Border(border), Phase::Linked(_)) => {
-                            links.heard_border(id);
-                            tell(me, world, crate::Event::Border { from: id.to_string(), border });
+                            if links.admit_border(id, &border) {
+                                links.heard_border(id);
+                                tell(me, world, crate::Event::Border { from: id.to_string(), border });
+                            }
                         }
                         (Answer::Bye { why }, _) => return Some(why),
                         (a, _) => return Some(format!("{a:?} out of turn")),
@@ -674,5 +730,47 @@ mod tests {
     #[test]
     fn nonces_differ() {
         assert_ne!(nonce().unwrap(), nonce().unwrap());
+    }
+
+    /// A border of `n` bytes of data (one chunk, with its overhead counted by `border_size`).
+    fn border_of(n: usize) -> Border {
+        Border { from: [0, 1], chunks: vec![BorderChunk { key: [0, 0, 0], version: 0, data: vec![0; n - CHUNK_OVERHEAD] }] }
+    }
+
+    #[test]
+    fn a_window_admits_up_to_its_budget_then_refuses() {
+        let t0 = Instant::now();
+        let mut b = Budget::default();
+        let half = BORDER_IN_BYTES / 2;
+        assert_eq!(admit(&mut b, t0, half), Ok(()));
+        assert_eq!(admit(&mut b, t0, half), Ok(()), "exactly the budget is admitted");
+        assert_eq!(admit(&mut b, t0, 1), Err(true), "the first refusal in a window is marked");
+        assert_eq!(admit(&mut b, t0 + Duration::from_secs(9), 1), Err(false), "still the same window");
+        assert_eq!(b.bytes, BORDER_IN_BYTES, "refused borders are not counted");
+    }
+
+    #[test]
+    fn a_full_window_starts_afresh() {
+        let t0 = Instant::now();
+        let mut b = Budget::default();
+        assert_eq!(admit(&mut b, t0, BORDER_IN_BYTES), Ok(()));
+        assert!(admit(&mut b, t0 + Duration::from_secs(9), 1).is_err());
+        // ten seconds on, the count is back to nothing, and the first refusal is marked again
+        assert_eq!(admit(&mut b, t0 + BORDER_WINDOW, 1), Ok(()));
+        assert_eq!(b.bytes, 1);
+        assert_eq!(admit(&mut b, t0 + BORDER_WINDOW, BORDER_IN_BYTES), Err(true));
+    }
+
+    #[test]
+    fn a_neighbour_over_its_budget_does_not_use_up_another() {
+        let l = Links::new("atlas-earth-1-0".into(), Some("s".into()));
+        l.set(["atlas-earth-0-0".to_string(), "atlas-earth-2-0".to_string()].into_iter());
+        let big = border_of(BORDER_IN_BYTES / 2 + 1);
+        assert!(l.admit_border("atlas-earth-0-0", &big));
+        assert!(!l.admit_border("atlas-earth-0-0", &big), "over the window's budget");
+        assert!(l.admit_border("atlas-earth-2-0", &big), "the other neighbour has its own budget");
+        // a neighbour that goes is forgotten, with its count
+        l.set(["atlas-earth-2-0".to_string()].into_iter());
+        assert!(!l.budgets.lock().unwrap().contains_key("atlas-earth-0-0"));
     }
 }
