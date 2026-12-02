@@ -1,6 +1,7 @@
 # What the Vox desktop client (vox-client) loads, for deploy/steam/stage.sh. One path or glob per
 # line, relative to the repository root. A line that matches nothing fails the stage, so a renamed
-# file shows up here and not in a player's game. Lines starting with # are comments.
+# file shows up here and not in a player's game. Lines starting with # are comments. A line that
+# starts with ? is optional: when nothing matches it, stage.sh skips it with a notice instead.
 #
 # Where each entry is loaded is named in its comment. Keep this list to what the client can load;
 # when in doubt, include the path (a missing file is a broken game, an extra one is a few MB).
@@ -24,6 +25,13 @@ assets/blocks/tiles/
 # crates/vox-world/src/blocks.rs setup; bins/vox-client/src/lib.rs `start` fetches them in the
 # browser. The pack's own files come later (block-catalogue.md step R8.1).
 assets/blocks/materials/
+
+# The official block packs: the KTX2 arrays and packs.json that the desktop client reads from
+# assets/blocks/packs/ (crates/vox-world/src/materials.rs: PACK_DIR and PACK_LIST). The owner builds
+# them offline (tools/assets/build_materials.py pack) and they are not in git, so the line is
+# optional: without the folder the depot ships only the fallback materials above. The owner's step
+# is in deploy/steam/README.md.
+?assets/blocks/packs/
 
 # The pixel font for the controls' button hints (crates/vox-world/src/input/hints.rs), and its
 # licence, which goes with the font (SIL Open Font License).

@@ -85,6 +85,27 @@ is 130 MB) and `data/` is 3.6 MB. Nearly all of the assets are the 41 character 
 is named in `data/characters.json`, so a player can be given any of them. The client binary is
 the bigger part of a depot: 201 MB for the release build here.
 
+### The official block packs (owner)
+
+The depot's one optional entry is `assets/blocks/packs/`: the KTX2 files and `packs.json` that
+`crates/vox-world/src/materials.rs` reads (`PACK_DIR`, `PACK_LIST`). The folder is not in git.
+`stage.sh` skips it with a notice when it is missing, and the depot then has only the fallback
+materials. To ship the packs from your machine, build them before you stage (run the maps first;
+the script's header in `tools/assets/build_materials.py` says how):
+
+1. `python3 tools/assets/build_materials.py index`: writes `data/materials.json`.
+2. `python3 tools/assets/build_materials.py pack --out assets/blocks/packs`: needs `ctt`, `b3sum`
+   and `ktx` on the `PATH`, or in `$CTT`, `$B3SUM` and `$KTX` (see
+   [block-catalogue-spike-encoder.md](../../docs/design/block-catalogue-spike-encoder.md)). With no
+   `--sizes` or `--formats` it makes 1024, 512, 256 and 128 px in `bc`, `astc` and `raw`.
+   Each run rewrites `packs.json`, so a second run into the same folder drops the first run's packs
+   from the list.
+3. `bash deploy/steam/stage.sh target/release/vox-client <folder>`: stages the folder with the rest.
+
+`steam.yml` does not see this folder. It checks out a clean tree on each runner, so a tag's depots
+ship without the packs until the packs are in the repository or the workflow fetches them. That is
+not done.
+
 ## Setting it up (once)
 
 ### Steamworks (partner.steamgames.com)
