@@ -191,7 +191,7 @@ pub struct Config {
     /// `data/blocks.json`'s text, for the burn rules (`sim::Rules`). None: the built-in defaults.
     pub blocks_json: Option<String>,
     /// Limbo's url (`:7780`), where a player goes to respawn from any other world and where a fall
-    /// out of the world sends them (ADR 0007). None: no Limbo; a fall puts you back at the spawn.
+    /// out of the world sends them (ADR 0007). None: no Limbo; a fall puts you back where you last stood, a Respawn at the spawn.
     pub limbo: Option<String>,
 }
 

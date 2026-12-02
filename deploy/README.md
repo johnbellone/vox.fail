@@ -253,7 +253,7 @@ the container image in `docker/`, or the Helm chart in `helm/` for Kubernetes (s
 6. **Back up `/var/lib/vox`:** the directory's accounts, key, wallets and ledger, and every
    world's blocks.
 
-**From the Void.** The Void is now Limbo (ADR 0007). On vox.fail's container, `deploy/docker/start.sh` restores the Void's copy from R2 when there is no `limbo.db` yet, and renames it to `limbo.db`; a `void.db` already on disk is left as it is. The directory renames its stored world ids from `void` to `limbo` once, the first time it starts on this code (`bins/vox-directory/src/rename.rs`). Self-hosting moves no files: a `void.db` stays put, and a `limbo.db` starts new.
+**From the Void.** The Void is now Limbo (ADR 0007). Limbo starts new from its own level (`data/levels/limbo.json`): a world is seeded only once, so the Void's saved world would keep its pillars and doorways and none of Limbo's settings. The Void's copy in R2 (`void.db`) is left as a backup. The directory renames its stored world ids from `void` to `limbo` once, the first time it starts on this code (`bins/vox-directory/src/rename.rs`). Self-hosting is the same: a `void.db` stays put, and a `limbo.db` starts new.
 
 World owners and authority: `sudo -u vox /opt/vox/bin/vox-directory --db /var/lib/vox/directory.db --key /var/lib/vox/directory.key --world "limbo=Limbo=/w/7780/ws" admin own-world limbo "Their Name"`
 (the same `--world` list as the service), or `admin grant "Name" 50`.

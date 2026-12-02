@@ -119,7 +119,8 @@ What exists (December 2026):
     you (re)spawn, not the hub. It is an endless white space: floor and sky the same white with
     no horizon line, soft shadows under the players, no moons, pillars, monoliths or doorways.
     Shared (you see others waiting); no building. The old id `void` is accepted as an alias for
-    a release, and saved data moves once (`void.db`, the directory's references).
+    a release; the directory's references move once, and Limbo starts new from its level (a
+    world is seeded once, so the Void's database would keep the Void).
 14. **What sends you to Limbo:** joining the game, falling out of a world, `/respawn`, and death
     once health exists.
 15. **Leaving Limbo:** a Respawn button that becomes active after a short wait, and an automatic

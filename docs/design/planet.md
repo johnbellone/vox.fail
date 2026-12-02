@@ -236,12 +236,14 @@ data/worlds/
 - **World:** a flat floor, no building (no hotbar, edits refused), shared.
 - **Flow:** join, fall out, `/respawn` (and later death) send you to Limbo with a ticket; a
   Respawn button is enabled after a short wait (5 s to start), and you are respawned
-  automatically after a longer one (60 s to start). Limbo asks the directory where you go
-  (`POST /api/world/respawn`, world secret): the station, then the fall, when you have no
-  respawn point; your respawn point otherwise.
+  automatically after a longer one (60 s to start). Where you go: the station, then the fall, when you have no respawn point; your respawn point
+  otherwise. *As built (vox-pln.1.5):* respawn points are a stub, so Limbo's settings name the
+  destination (`"respawn": {"url", "arrive", "yaw", "wait_s", "auto_s"}`); asking the
+  directory (`POST /api/world/respawn`) comes with respawn points. A Void database is not moved:
+  a world is seeded once, so Limbo starts new from its level.
 - **Rename:** world id `void` → `limbo` everywhere (about seventy files: servers, host, directory,
   site, tests, deploy, docs). `/w/void/ws` and port 7780 stay as aliases for a release. On
-  vox.fail: `void.db` is restored once and renamed `limbo.db` (start.sh), and the directory's
+  vox.fail Limbo starts new (the Void's `void.db` stays in R2 as a backup), and the directory's
   stored references to `void` are rewritten in a migration.
 - **The hub moves:** the islands' and sea's doorways to the station's hub; the Crypt's Low Door
   becomes a place on the planet near the yard. The front page watches the landing tile.

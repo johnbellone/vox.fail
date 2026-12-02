@@ -141,7 +141,7 @@ they move. Every control is listed in [the player help](../help/controls.md).
 **Limbo** (id `limbo`, port 7780) is the first world: the white place you wait in before you
 spawn. Its floor and sky are the same white, with no horizon; nothing stands there and you can't
 build there. You come here when you join, when you fall out of a world (where the world has
-`--limbo :7780`), and on **Respawn** (or `world:respawn`). After 5 seconds you may respawn (press
+`--limbo :7780`), and on **Respawn** (or `world:respawn` from the control page). After 5 seconds you may respawn (press
 Jump); after 60 seconds it happens by itself. From Limbo you go on to the station in orbit, the
 Hub. `tools/assets/build_limbo.py` makes it (`data/levels/limbo.json`). The old floating islands in dark fog are now their own world
 (`data/levels/islands.json`, `tools/assets/build_islands.py`).
@@ -162,7 +162,7 @@ port on the same host. To try them all (or run `tools/dev/play-local.sh`):
     vox-server --listen 127.0.0.1:7784 --db orbit.db --seed data/levels/orbit.json --name orbit --limbo :7780
 
 Falling out of a world takes you to Limbo only where the world has `--limbo :7780` (play-local.sh
-gives it to the other four). Without it you're put back at the world's spawn.
+gives it to the other four). Without it you're put back where you last stood.
 
 If nobody answers on the other side, you're put back where you were. `world:portal:<name>`
 goes through by command.

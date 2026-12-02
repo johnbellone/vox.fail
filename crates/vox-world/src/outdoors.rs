@@ -1,4 +1,4 @@
-//! A world's sky and light, in one of three styles the world chooses (its level's `"world":
+//! A world's sky and light, in one of five styles the world chooses (its level's `"world":
 //! {"sky": …}`):
 //!
 //! - **earth:** a sun that moves with the time of day, blue overhead, a warm horizon at dusk,

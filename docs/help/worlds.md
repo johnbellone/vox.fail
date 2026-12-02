@@ -9,7 +9,7 @@ Limbo is the white place you wait in before you spawn. Its floor and sky are the
 no horizon, and nothing stands there. You can't build there.
 
 You come here when you join the game, when you fall out of a world, and when you pick **Respawn**
-in the pause menu (or `world:respawn`). After 5 seconds you may respawn: press Jump, which the screen
+in the pause menu. After 5 seconds you may respawn: press Jump, which the screen
 shows. After 60 seconds you go on by yourself. From here you go to the station in orbit, the Hub.
 
 ## The yard

@@ -31,7 +31,7 @@ Two products share one Cargo workspace:
    reactions, a local HTTP control page, viewer questions, Twitch chat, optional
    Windows-only webcam output.
 2. **Vox** (every other crate): a shared voxel build space. You sign in on a web page, make a
-   character, and walk into worlds (the Void, the yard, the islands, the dark sea, orbit) that you can build in
+   character, and walk into worlds (Limbo, where you wait to spawn, then the yard, the islands, the dark sea, orbit) that you can build in
    together. It runs on the desktop (`vox-client`) and in the browser (the same client built
    for WebAssembly). Live at https://vox.fail.
 
@@ -56,7 +56,7 @@ Two products share one Cargo workspace:
 | `bins/block-avatar/` | `block_avatar` | The avatar app (and its Windows installer). It re-exports blocks, weather and the world client from `vox-world`; its own `bevel`, `lighting` and `particles` are different systems, not copies. |
 | `apps/site/` | (Bun) | The vox.fail pages: React 19, Mantine 9, built with Bun into `dist/`. `public/pkg/` is the wasm client (generated, ignored). See its README. |
 | `apps/edge/` | (Bun) | vox.fail's Cloudflare Worker: serves the site, runs the servers' container behind a Durable Object (`src/container.ts`), and shows an offline page when they can't start. Configured in `wrangler.jsonc`; deployed by `.github/workflows/release.yml`. See its README. |
-| `data/` | | Game data: `blocks.json`, `characters.json`, `wardrobe.json`, `levels/*.json` (void, yard, islands, sea, orbit) and `levels/dungeons/` (the Crypt), `biomes.json`, `surfaces.json`, `props/` (the built props), `bare_heads.json`, `head_fit.json`, clip manifests. |
+| `data/` | | Game data: `blocks.json`, `characters.json`, `wardrobe.json`, `levels/*.json` (limbo, yard, islands, sea, orbit; void, the old first world, kept for benchmarks) and `levels/dungeons/` (the Crypt), `biomes.json`, `surfaces.json`, `props/` (the built props), `bare_heads.json`, `head_fit.json`, clip manifests. |
 | `assets/` | | Models, props, sets, sounds, fonts, shaders. |
 | `deploy/` | | vox.fail on Cloudflare: `cloudflare-setup.sh` (zone, DNS, R2, secrets), and the container's start (`docker/start.sh`, `vox-supervise`, `litestream.yml`, the args files). Self-hosting: systemd units, a Cloudflare Tunnel config, the container image (`docker/Dockerfile`) and a Helm chart (`helm/vox`). The desktop client on Steam: `steam/upload.sh` and `steam/README.md`. See `deploy/README.md`. |
 | `tools/assets/` | | Python asset builders (models, sets, wardrobe, block tiles, levels). |
@@ -95,15 +95,15 @@ cargo check --workspace              # fast type check
 cargo clippy --workspace             # lints (the tree has existing warnings; do not add new ones)
 cargo test --workspace               # tests; the avatar app's tests use testdata/real/
 
-tools/dev/play-local.sh                  # local Void + yard + islands + sea + orbit, then the client joins as a guest
+tools/dev/play-local.sh                  # local Limbo + yard + islands + sea + orbit, then the client joins as a guest
 tools/dev/play-local.sh --name Sam --model models/dog.glb
 
-cargo run --release -p vox-server -- --listen 127.0.0.1:7780 --db void.db     # one world
-cargo run --release -p vox-server -- --db void.db --oxen                       # snapshots as Oxen commits (oxen on the PATH, or --oxen <path>)
-cargo run --release -p vox-server -- --db void.db --fire off --fire-cap 256 --snow off   # fire and snow, on by default; --fire-cap 1 to 4096 cells a tick
-cargo run --release -p vox-server -- --db void.db --list-snapshots             # (world closed) its snapshots
-cargo run --release -p vox-server -- --db void.db --restore-at 1795700000      # back to a moment; undoable
-cargo run --release -p vox-host -- --listen 127.0.0.1:7790 --world void@7780 --world yard@7781   # several worlds, one port
+cargo run --release -p vox-server -- --listen 127.0.0.1:7780 --db limbo.db     # one world
+cargo run --release -p vox-server -- --db limbo.db --oxen                       # snapshots as Oxen commits (oxen on the PATH, or --oxen <path>)
+cargo run --release -p vox-server -- --db limbo.db --fire off --fire-cap 256 --snow off   # fire and snow, on by default; --fire-cap 1 to 4096 cells a tick
+cargo run --release -p vox-server -- --db limbo.db --list-snapshots             # (world closed) its snapshots
+cargo run --release -p vox-server -- --db limbo.db --restore-at 1795700000      # back to a moment; undoable
+cargo run --release -p vox-host -- --listen 127.0.0.1:7790 --world limbo@7780 --world yard@7781   # several worlds, one port
 cargo run --release -p vox-client -- --world ws://127.0.0.1:7780/ws --name Sam
 cargo run --release -p vox-directory -- --listen 0.0.0.0:7700                 # accounts and pages
 tools/dev/build_web.sh               # browser client into apps/site/public/pkg (wasm32 target + wasm-bindgen-cli)
@@ -111,7 +111,7 @@ bun install && (cd apps/site && bun run build)   # the pages into apps/site/dist
 ```
 
 `tools/dev/play-local.sh` refuses to start if ports 7780 to 7784 are taken; clear a leftover with
-`pkill vox-server`. Worlds save to `void.db`, `yard.db`, `islands.db`, `sea.db`, `orbit.db` in the repo root (git
+`pkill vox-server`. Worlds save to `limbo.db`, `yard.db`, `islands.db`, `sea.db`, `orbit.db` in the repo root (git
 ignores `*.db`).
 
 ## How the pieces talk
