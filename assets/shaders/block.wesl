@@ -39,22 +39,14 @@ import bevy_pbr::render::pbr_bindings;
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> params: vec4<f32>;
 // the material arrays (`materials::build_fallback_arrays`): one layer per material slot. The
 // colour is sRGB (alpha for glass); the normal's RG (z is rebuilt here); the data's R height, G
-// roughness, B glow mask. One sampler serves all three (repeat addressing). The table (P2.8)
-// is bound but not read yet.
+// roughness, B glow mask. One sampler serves all three (repeat addressing). The table
+// (`materials::table_texels`) is read in `fragment` with `textureLoad`.
 @group(constants::MATERIAL_BIND_GROUP) @binding(108) var colour_array: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(109) var array_smp: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(110) var normal_array: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(111) var data_array: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(112) var table: texture_2d<f32>;
 
-// Per-material numbers that the table will give (P2.8). Until then every block has these.
-// The bump scales the parallax depth; the soak is how much the ground drinks the rain; the relief
-// is how deep the natural ground's dips go, on the tops only.
-// 0.67 is the depth the old atlas gave a bump of 1.0 (its height was bump / 1.5, blocks.rs), so
-// the look is unchanged until the table gives each material its own bump (P2.8).
-const BUMP: f32 = 0.67;
-const SOAK: f32 = 0.5;
-const RELIEF: f32 = 1.0;
 // ground relief: x the deepest dip in blocks (0: none in this world), y the block size (m); z the
 // editor's layer slice, the height (m) above which faces are cut, infinite when it is off (in this
 // vector rather than a binding of its own: WebGPU allows 12 uniform buffers a stage, all in use)
@@ -145,7 +137,7 @@ fn depth_at(uv: vec2<f32>, slot: i32, ddx: vec2<f32>, ddy: vec2<f32>) -> f32 {
 
 // The place on the texture the eye sees through this point (uv, unwrapped). Repeat addressing
 // makes any uv valid, so the march has no rectangle to stay in.
-fn parallax(in: VertexOutput, uv: vec2<f32>, slot: i32, ddx: vec2<f32>, ddy: vec2<f32>) -> vec2<f32> {
+fn parallax(in: VertexOutput, uv: vec2<f32>, slot: i32, ddx: vec2<f32>, ddy: vec2<f32>, bump: f32) -> vec2<f32> {
     @if(VERTEX_TANGENTS) {
     let n = normalize(in.world_normal);
     let t = normalize(in.world_tangent.xyz);
@@ -158,7 +150,7 @@ fn parallax(in: VertexOutput, uv: vec2<f32>, slot: i32, ddx: vec2<f32>, ddy: vec
     // how far the texture slides for the full depth (shallow angles are capped so the
     // texture doesn't smear across the face). params.x is a fraction of a block face, and a
     // block face is a quarter of a texture (1 m, 4 blocks), so the shift is scaled by 0.25.
-    let shift = -vt.xy / max(vt.z, 0.3) * params.x * BUMP * 0.25;
+    let shift = -vt.xy / max(vt.z, 0.3) * params.x * bump * 0.25;
     // fewer steps looking straight on, more at a slant
     let steps = mix(params.y, params.y * 0.4, vt.z);
     let step = 1.0 / steps;
@@ -218,11 +210,21 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     var ddy = vec2<f32>(0.0);
     // the material slot: the array layer this face uses
     var slot = 0i;
+    // the table's two texels for this slot (`materials::table_texels`): (0, slot) is [tint r, g, b,
+    // bump], (1, slot) is [relief, soak, metal, glow]. Set below, once the slot is known.
+    var t0 = vec4<f32>(0.0);
+    var t1 = vec4<f32>(0.0);
     @if(VERTEX_UVS_B) {
     ddx = dpdx(vertex_output.uv);
     ddy = dpdy(vertex_output.uv);
     slot = i32(round(vertex_output.uv_b.x));
-    in.uv = parallax(vertex_output, vertex_output.uv, slot, ddx, ddy);
+    // clamped to the table's rows. textureLoad takes no derivatives, so its place here is free.
+    let row = clamp(slot, 0, i32(textureDimensions(table).y) - 1);
+    t0 = textureLoad(table, vec2<i32>(0, row), 0);
+    t1 = textureLoad(table, vec2<i32>(1, row), 0);
+    // the bump scales the parallax depth. The old atlas's height was bump / 1.5 (blocks.rs), so the
+    // table's bump is divided by 1.5 the same way.
+    in.uv = parallax(vertex_output, vertex_output.uv, slot, ddx, ddy, clamp(t0.a / 1.5, 0.0, 1.0));
     }
     // cut by the editor's layer slice (after the parallax, whose derivatives need every pixel of
     // the quad; before any lighting or texture sampling that the cut pixels would waste)
@@ -244,14 +246,17 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     let colour = textureSampleGrad(colour_array, array_smp, uv, slot, ddx, ddy);
     // (set, not scaled: with VERTEX_COLORS on, Bevy has put the vertex colour, our packed flags,
     // into base_color; the world material's own base colour is white, so nothing is lost)
-    pbr_input.material.base_color = vec4(in.color.rrr, 1.0) * colour;
-    // roughness from the data's green; the metal is none for now (the table gives it in P2.8)
+    // the table's tint multiplies it (alpha stays the colour's: glass)
+    pbr_input.material.base_color = vec4(in.color.rrr, 1.0) * colour * vec4(t0.rgb, 1.0);
+    // roughness from the data's green; the metal is the table's (texel (1, slot), blue)
     let data = textureSampleGrad(data_array, array_smp, uv, slot, ddx, ddy);
     pbr_input.material.perceptual_roughness = pbr_input.material.perceptual_roughness * data.g;
-    pbr_input.material.metallic = 0.0;
-    // the glow: the material's emissive, in the colour, where the data's blue (the glow mask) is
+    pbr_input.material.metallic = t1.b;
+    // the glow: the table's glow (texel (1, slot), alpha) in the colour, where the data's blue (the
+    // glow mask) is. Not the material's emissive: blocks.rs sets that to the palette's largest glow
+    // for every block, and each material has its own glow here.
     let own_glow = pbr_input.material.emissive;
-    pbr_input.material.emissive = vec4(own_glow.rgb * colour.rgb * data.b, own_glow.a);
+    pbr_input.material.emissive = vec4(colour.rgb * data.b * t1.a, own_glow.a);
     // the normal: x and y from the array, z rebuilt (the normal points out of the surface). Our
     // packs are GL (green up the image), but the tangent frame's +y (the bitangent) runs down the
     // image, along +v (`FACES` in blocks.rs), so green is negated here. Without that every normal
@@ -269,13 +274,13 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     let top = vertex_output.world_normal.y > 0.5;
     // wet tops darken (porous ground, which drinks the rain, the most) and shine
     if top && water.y > 0.0 {
-        let soak = SOAK;
+        let soak = t1.g;
         let bc = pbr_input.material.base_color;
         pbr_input.material.base_color = vec4(bc.rgb * (1.0 - water.y * (0.12 + 0.25 * soak)), bc.a);
         pbr_input.material.perceptual_roughness *= 1.0 - water.y * (0.65 - 0.3 * soak);
     }
-    // ground relief, on the tops of blocks that have it (RELIEF, until the table gives it)
-    let dip = relief.x * RELIEF;
+    // ground relief, on the tops of blocks that have it (the table's relief, texel (1, slot), red)
+    let dip = relief.x * t1.r;
     if dip > 0.0 && top {
         let size = max(relief.y, 1e-3);
         // gone where a pixel covers more than about a quarter of a block (it would shimmer),
@@ -286,8 +291,8 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
         let pin = smoothstep(0.82, 1.0, vertex_output.color.r);
         let k = dip * fade * pin;
         // how much of the dips hold water on this ground: what the rain left, less what the
-        // ground drinks (SOAK, until the table gives it)
-        let standing = water.x * (1.0 - SOAK);
+        // ground drinks (the table's soak, texel (1, slot), green)
+        let standing = water.x * (1.0 - t1.g);
         let wet_dips = standing > 0.001 && pin * far > 0.0;
         if k > 1e-4 || wet_dips {
             let p = in.world_position.xz / size;

@@ -1120,7 +1120,9 @@ pub fn setup(
                 ..default()
             });
             // no textures in the standard material: the arrays (`BlockExt`) carry them, and a
-            // texture here would be sampled with the world UVs by Bevy's own path
+            // texture here would be sampled with the world UVs by Bevy's own path. block.wesl's arrays
+            // path takes each block's glow from the table (texel (1, slot), alpha) and ignores the
+            // emissive below, which is only the palette's largest glow.
             let world_solid = block_mats.add(BlockMaterial {
                 base: StandardMaterial {
                     perceptual_roughness: 1.0,
