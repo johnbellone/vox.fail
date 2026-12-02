@@ -175,7 +175,7 @@ struct Held {
     /// the tree, for a tile the world may edit. A remote tile (see [`FarField::insert_remote`]) holds an
     /// empty placeholder here, and its encodings in `wire`.
     tile: Tile,
-    /// held as its encodings only: nothing edits it, so its tree is not kept
+    /// held as its encodings only: nothing edits its tree (an edit only schedules a rebuild), so its tree is not kept
     remote: bool,
     /// for a remote tile, whether it holds no block (a tree tile says so in `tile`)
     remote_empty: bool,
