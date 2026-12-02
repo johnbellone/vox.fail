@@ -2,6 +2,7 @@
 //! and the player client (`vox-client`, on the desktop and in the browser).
 //!
 //! - [`ambience`]: the biome's sound round you (loops of real recordings, blended).
+//! - [`works_sound`]: the click or creak when a door, lever, button or plate changes, near you.
 //! - [`biomes`]: the biome round the camera, blended: tints for the sky and haze, the weather shifted
 //! - [`blocks`]: block definitions, the texture atlas, meshing, and the block, water and flame
 //!   materials.
@@ -21,6 +22,7 @@
 //! quality to draw at. Lights it wants the sun to drive are marked [`KeyLight`].
 
 pub mod ambience;
+pub mod works_sound;
 pub mod biomes;
 pub mod blocks;
 pub mod client;

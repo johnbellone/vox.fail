@@ -115,6 +115,8 @@ pub fn receive(
     mut fire_dirty: ResMut<crate::fire_draw::FireDirty>,
     // optional: a client without the pack driver (block_avatar) has no resource for it
     mut worlds: Option<ResMut<crate::packs::WorldPacks>>,
+    // optional: the working blocks' sounds are a client thing (works_sound.rs), not block_avatar's
+    mut works: Option<ResMut<crate::works_sound::WorksSounds>>,
 ) {
     // how far this device sees (its profile can change: the page picks one for a phone)
     let d = crate::detail::Detail::of(detail.as_deref());
@@ -298,6 +300,8 @@ pub fn receive(
                     ToClient::Edits(list) => {
                         let me = w.you.unwrap_or(u32::MAX);
                         for a in list {
+                            // the confirmed block before this edit: a toggle is one variant to another
+                            let before = w.view.confirmed.get(a.cell);
                             match w.light_kind(a.block) {
                                 Some(k) => {
                                     w.lights.insert(a.cell, k);
@@ -313,6 +317,9 @@ pub fn receive(
                                 w.dirty.insert(ChunkKey::of([c[0], c[1] - 1, c[2]]));
                                 w.dirty.insert(ChunkKey::of([c[0], c[1] - 24, c[2]]));
                                 fire_dirty.bump();
+                            }
+                            if let Some(q) = works.as_mut() {
+                                q.note(local, a.cell, before, a.block);
                             }
                         }
                     }

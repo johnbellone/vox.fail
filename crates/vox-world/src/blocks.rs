@@ -39,6 +39,18 @@ const COLS: usize = 8;
 /// mip levels: down to 8 x 8 per tile, where the border is still half a pixel
 const MIPS: u32 = 5;
 
+/// A variant of a working block (`with_variants`): the base it is a variant of, its family, and the
+/// sound a toggle into it plays (`works_sound.rs`).
+#[derive(Clone, Debug)]
+pub struct Work {
+    /// the base block's name in data/blocks.json
+    pub base: String,
+    /// the family: door, trapdoor, gate, lever, button or plate
+    pub family: String,
+    /// under assets/; None for a state that is silent (a button or plate coming back up)
+    pub sound: Option<&'static str>,
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct BlockDef {
     pub name: String,
@@ -109,6 +121,10 @@ pub struct BlockDef {
     /// set it.
     #[serde(skip)]
     pub usable: bool,
+    /// a working block's variant: its base and family, and the sound a toggle into it plays. None
+    /// for other blocks. Not in the file: `with_variants` sets it.
+    #[serde(skip)]
+    pub work: Option<Work>,
 }
 
 /// Appends the shape variants to the bases, in the order `vox_core::palette_names_with` gives
@@ -130,6 +146,17 @@ fn with_variants(bases: Vec<BlockDef>, shapes: &str) -> Result<Vec<BlockDef>, St
         def.gate = v.family == "gate";
         // reset from the base, which is never usable itself
         def.usable = v.family == "door" || v.family == "trapdoor" || v.family == "gate";
+        // a toggle into a door, gate, trapdoor or lever is heard on either state; a button or plate
+        // only when it goes down, not when it comes back up
+        let family = v.family.to_string();
+        let sound = match family.as_str() {
+            "door" | "trapdoor" | "gate" => Some("sounds/door_creak.wav"),
+            "lever" => Some("sounds/lever_click.wav"),
+            "button" => v.key.ends_with("pressed").then_some("sounds/button_click.wav"),
+            "plate" => v.key.ends_with("pressed").then_some("sounds/thud.wav"),
+            _ => None,
+        };
+        def.work = Some(Work { base: v.base.to_string(), family, sound });
         defs.push(def);
     }
     Ok(defs)
