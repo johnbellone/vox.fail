@@ -223,7 +223,9 @@ edited each tick after that (a corner chunk to both edge neighbours, not the dia
 receiver checks the sender is the tile across one of its edges, each chunk lies in the sender's
 facing margin within the sender's own tile and in this tile's rows, keeps it (capped at 8192), lays it over the borrowed ground and sends it again to
 views that had the chunk. Without a link, the neighbour's database (`tile_dir`, set by vox-host)
-is read read-only for its margin, then at most once a minute. Not yet: players across the edge,
+is read read-only for its margin, then at most once a minute. Borders coming in from one
+neighbour are taken up to 16 MiB in 10 s; past that they are dropped (logged), and what was
+dropped comes again when the link next comes up or the chunk is next edited. Not yet: players across the edge,
 edits farther than 32 m (the far tiles stay generated), a restore's margin chunks before the
 next link-up.
 
