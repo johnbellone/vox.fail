@@ -146,6 +146,10 @@ pub struct Rules {
     snow: Vec<u8>,
     /// index = block id: how wet the block's top gets, in 1/16 of a block (`soak` times 16; 0: none)
     soak: Vec<u8>,
+    /// index = block id: its tags from `data/blocks.json` (see `tags`)
+    // read by the reactions engine (P8.3), not yet built; until then only the tests read it
+    #[allow(dead_code)]
+    tags: Vec<Vec<String>>,
 }
 
 impl Rules {
@@ -172,6 +176,7 @@ impl Rules {
         let mut fire_block = 0;
         let mut snow = vec![0u8; palette.len() + 1];
         let mut soak = vec![0u8; palette.len() + 1];
+        let mut tags: Vec<Vec<String>> = vec![Vec::new(); palette.len() + 1];
         // the base names, for a variant's base (`shape::base_of_any`)
         let bases: Vec<String> = by_name.keys().map(|k| (*k).to_string()).collect();
         for (i, name) in palette.iter().enumerate() {
@@ -199,12 +204,23 @@ impl Rules {
             skip_root[id] = water[id] || flame;
             snow[id] = entry.and_then(|e| e.get("snow_hold")).and_then(parse_snow_hold).unwrap_or(0);
             soak[id] = entry.and_then(|e| e.get("soak")).and_then(parse_soak).unwrap_or(0);
+            // the tags the file gives; `burnable` is implied by a burn (the file lists it too, but a
+            // burn alone must make a block burnable, so a rule reading tags never misses one)
+            let mut block_tags: Vec<String> = entry
+                .and_then(|e| e.get("tags"))
+                .and_then(|t| t.as_array())
+                .map(|a| a.iter().filter_map(|t| t.as_str()).map(str::to_string).collect())
+                .unwrap_or_default();
+            if burn[id].is_some() && !block_tags.iter().any(|t| t == "burnable") {
+                block_tags.push("burnable".to_string());
+            }
+            tags[id] = block_tags;
             if name == "fire" {
                 fire_block = id as u16;
                 burn[id] = None;
             }
         }
-        Rules { burn, water, skip_root, fire_block, snow, soak }
+        Rules { burn, water, skip_root, fire_block, snow, soak, tags }
     }
 
     /// How block `block` burns; `None` when it doesn't (air, stone, the hearth, anything unknown).
@@ -227,6 +243,18 @@ impl Rules {
     /// `data/blocks.json` times 16, rounded. 0 for none (air, and blocks with no `soak`).
     pub fn soak_hold(&self, block: u16) -> u8 {
         self.soak.get(usize::from(block)).copied().unwrap_or(0)
+    }
+
+    /// The tags of block `block`: the file's `tags`, read by the base name, so a variant has its
+    /// base's. `burnable` is added for any block with a burn. Empty for air and for a block the
+    /// file does not name.
+    // see the field: no caller outside the tests until the reactions engine is built
+    #[allow(dead_code)]
+    pub fn tags(&self, block: u16) -> &[String] {
+        match self.tags.get(usize::from(block)) {
+            Some(t) => t.as_slice(),
+            None => &[],
+        }
     }
 
     /// The blocks a plant's root scan passes over: liquid and flame, as the clients' `top_root`
@@ -768,6 +796,29 @@ mod tests {
 
     fn rules() -> Rules {
         Rules::from_palette(&palette(), Some(BLOCKS))
+    }
+
+    #[test]
+    fn tags_come_from_the_file_and_variants_inherit_them() {
+        let names = vox_core::palette_names_with(BLOCKS, SHAPES).unwrap();
+        let at = |n: &str| (names.iter().position(|x| x == n).unwrap() + 1) as u16;
+        let r = Rules::from_palette(&names, Some(BLOCKS));
+        let has = |b: u16, t: &str| r.tags(b).iter().any(|x| x == t);
+        assert!(has(at("planks"), "burnable"));
+        assert!(has(at("planks_stairs_n_bottom"), "burnable"), "a stair takes its base's tags");
+        assert!(!has(at("stone"), "burnable"), "stone does not burn");
+        assert!(has(at("magma"), "heat"));
+        assert!(has(at("water"), "liquid") && has(at("water"), "conducts"));
+        assert!(has(at("snow"), "cold") && has(at("ice"), "cold") && has(at("dense_ice"), "cold"));
+        assert!(has(at("iron_block"), "metal") && has(at("wire"), "conducts"));
+        assert!(r.tags(0).is_empty(), "air has no tags");
+    }
+
+    #[test]
+    fn burn_implies_burnable_without_the_tag() {
+        let json = r#"{"blocks":[{"name":"x","top":"x","burn":{"ticks":30,"spread":50,"leaves":"char"}}]}"#;
+        let r = Rules::from_palette(&["x".to_string()], Some(json));
+        assert_eq!(r.tags(1), &["burnable".to_string()][..]);
     }
 
     const SHAPES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/shapes.json"));

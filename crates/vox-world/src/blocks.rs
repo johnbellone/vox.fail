@@ -96,7 +96,7 @@ pub struct BlockDef {
     /// blocks; nothing reads it yet
     #[serde(default)]
     pub tint: Option<[f32; 3]>,
-    /// labels for rules to read; nothing reads them yet
+    /// labels the server's rules read (`sim::Rules::tags`); a variant has its base's
     #[serde(default)]
     pub tags: Vec<String>,
     /// the block wheel's group (`natural`, `stone`, `wood`, ...): its pages hold only blocks of
