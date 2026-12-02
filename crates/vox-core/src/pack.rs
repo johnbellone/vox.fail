@@ -856,7 +856,14 @@ pub fn check_uses(list: &[PackUse]) -> Result<(), String> {
     if list.len() > MAX_WORLD_PACKS {
         return Err(format!("a world lists at most {MAX_WORLD_PACKS} packs"));
     }
-    list.iter().try_for_each(PackUse::check)
+    list.iter().try_for_each(PackUse::check)?;
+    // as refs_from_settings refuses: one name once, so a client never meets two packs it cannot tell apart
+    for (i, u) in list.iter().enumerate() {
+        if list[..i].iter().any(|o| o.name == u.name) {
+            return Err(format!("a world lists {} twice", u.name));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a verified manifest satisfies a reference. It must be published by the reference's

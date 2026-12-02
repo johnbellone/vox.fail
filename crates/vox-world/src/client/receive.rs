@@ -195,8 +195,12 @@ pub fn receive(
             Incoming::Data(b) => {
                 let Ok(msg) = wire::decode::<ToClient>(&b) else { continue };
                 match msg {
-                    // the packs are read by R4.5 (the client fetches them); not used yet
-                    ToClient::Welcome { you, world, palette, block_size, bounds, spawn, settings, name, .. } => {
+                    // the packs are fetched by R4.5; here they are only held to the rules, so a
+                    // Welcome with a list the client would refuse is dropped like any bad message
+                    ToClient::Welcome { you, world, palette, block_size, bounds, spawn, settings, name, packs } => {
+                        if !wire::sane_packs(&packs) {
+                            continue;
+                        }
                         w.name = name;
                         // the editor (edit mode only) hears the world it is in, and its palette
                         // and what it told the page of the last world no longer holds. A rejoin of
