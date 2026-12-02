@@ -38,7 +38,7 @@ the checksum list, and `sha256sum` checks your file against the list:
 ```bash
 cosign verify-blob vox-client-v0.4.0-SHA256SUMS.txt \
   --bundle vox-client-v0.4.0-SHA256SUMS.txt.sigstore.json \
-  --certificate-identity-regexp '^https://github\.com/johnbellone/vox\.fail/\.github/workflows/(steam|servers|avatar)\.yml@refs/tags/(avatar-)?v' \
+  --certificate-identity-regexp '^https://github\.com/johnbellone/vox\.fail/\.github/workflows/(steam|servers|avatar|launcher)\.yml@refs/tags/(avatar-|launcher-)?v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 sha256sum -c --ignore-missing vox-client-v0.4.0-SHA256SUMS.txt
 ```

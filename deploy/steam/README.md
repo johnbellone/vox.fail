@@ -386,12 +386,17 @@ per-user one.
 
 Where the link reaches the client:
 
-- **Windows and Linux.** Something must register the `vox` scheme with the operating system. The
-  Steam depots register nothing (`stage.sh` stages files only). The installers that do are on the
-  unmerged branch `origin/ci/installers` (bead `vox-u0m`), not in this repository's main line.
-- **macOS.** `macos/Info.plist` declares the `vox` scheme (`CFBundleURLTypes`). macOS hands a link
-  to an app as an Apple Event, and `vox-client` reads only its command line, so the link probably
-  does nothing there yet. Not checked on a Mac.
+- **The launcher owns the scheme.** It is the only app that declares `vox` (ADR 0007):
+  `bins/vox-launcher/tauri.conf.json` lists it under `deep-link`, and `macos/Info.plist` no longer
+  declares it. The launcher takes `vox://login/cb?...` only for a sign-in it started; any other
+  `vox://` link only brings its window forward (`docs/design/launcher.md`, "Sign-in").
+- **Windows and Linux.** The Steam depots register nothing (`stage.sh` stages files only). The
+  launcher's installers are the ones that register the scheme.
+- **macOS.** The Steam app does not declare the scheme, so macOS does not hand it a link. The
+  launcher's app does, through `tauri-plugin-deep-link`, which the client never could (it reads
+  only its command line). Not checked on a Mac.
+- **Installs without the launcher.** The client still takes a code from a `vox://login/` link on
+  its command line (above), so a player who runs `vox-client` by hand can still use the link.
 - **Steam's launch.** The Steam build does not pass a link. `steam://run/<app id>` can carry
   launch arguments, which would be the way to do it, but nothing implements or checks that here.
 

@@ -11,6 +11,7 @@ Player help for Vox: how to get in, play, build and get out of trouble.
   doorways between them.
 - [Accounts](accounts.md): sign-in, characters and your launch code.
 - [Avatar](avatar.md): the streaming avatar app.
+- [Launcher](launcher.md): installing and starting Vox outside Steam, signing in and profiles.
 - [Troubleshooting](troubleshooting.md): when something does not start or connect.
 - [Checking a download](verify-downloads.md): that a release file is genuine and unchanged.
 - [FAQ](faq.md): short answers to common questions.
