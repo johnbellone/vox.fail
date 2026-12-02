@@ -119,7 +119,8 @@ impl WorldState {
         let zones = self.zones_to_write(self.snap_full);
         let prev = if self.snap_full { None } else { self.snap_prev.as_ref() };
         let now = unix_now();
-        let m = match snaps.take(prev, &zones, now, self.seq, self.cfg.palette.len() as u16) {
+        let identity = self.packs.as_ref().and_then(|p| p.identity());
+        let m = match snaps.take_with_packs(prev, &zones, now, self.seq, self.cfg.palette.len() as u16, identity) {
             Ok(m) => m,
             Err(e) => {
                 // a snapshot builds on the last one's region blobs; if one of those can't be
@@ -163,7 +164,14 @@ impl WorldState {
             Restore::Snapshot(id) => (snaps.get(id).map_err(|e| e.to_string())?, None),
             Restore::At(t) => (snaps.at_or_before(*t).map_err(|e| e.to_string())?.ok_or("no snapshot that early (they're kept a week)")?, Some(*t)),
         };
-        let mut world = World::new(self.cfg.bounds, self.cfg.palette.len() as u16);
+        // the merged ids' count, not the base's: a snapshot holds pack ids, and `World::put_chunk`
+        // refuses an id past `kinds`
+        let kinds = self.world.kinds;
+        let mut world = World::new(self.cfg.bounds, kinds);
+        let now_packs = self.packs.as_ref().and_then(|p| p.identity());
+        if m.packs != now_packs {
+            eprintln!("snapshot {} was taken with other packs than this world requires now: cells of a pack that is not required draw as missing", m.id);
+        }
         // the entities are exactly those the snapshot's zones hold (each entity is in one zone).
         // A snapshot from before entities existed holds none, so the world's entities are kept.
         let has_entities = m.entities;
@@ -189,7 +197,7 @@ impl WorldState {
         if crate::rescale::older(&self.db, m.taken_at) {
             let k = vox_core::rescale::FROM_HALF_METRE;
             let old: Vec<_> = world.keys().into_iter().filter_map(|key| world.chunk(key).map(|c| (key, c.clone()))).collect();
-            world = World::new(self.cfg.bounds, self.cfg.palette.len() as u16);
+            world = World::new(self.cfg.bounds, kinds);
             for (key, c) in vox_core::rescale::chunks(old, k) {
                 world.put_chunk(key, c);
             }

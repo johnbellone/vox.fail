@@ -199,6 +199,12 @@ pub struct Manifest {
     /// entities existed hold none, and say nothing about them); missing means false
     #[serde(default)]
     pub entities: bool,
+    /// the world's pack identity when the snapshot was taken: a hash of its `packs` row's
+    /// `{ id, offset, blake3 }` list (content-packs.md, d). Missing means no packs, so manifests
+    /// from before packs read as `None` and nothing existing is rewritten. Not part of `root`:
+    /// the zone hashes and the regions say what the blocks are, this says which ids mean what.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packs: Option<Hash>,
 }
 
 impl Manifest {
@@ -238,6 +244,21 @@ impl<S: BlobStore> Snapshots<S> {
     /// the blobs of the regions they are in.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn take(&self, prev: Option<&Manifest>, changed: &[Zone], taken_at: u64, seq: u64, palette_version: u16) -> Result<Manifest, Error> {
+        self.take_with_packs(prev, changed, taken_at, seq, palette_version, None)
+    }
+
+    /// [`Snapshots::take`] for a world with content packs: the manifest records `packs`, the
+    /// world's pack identity now (it is not carried over from `prev`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_with_packs(
+        &self,
+        prev: Option<&Manifest>,
+        changed: &[Zone],
+        taken_at: u64,
+        seq: u64,
+        palette_version: u16,
+        packs: Option<Hash>,
+    ) -> Result<Manifest, Error> {
         let mut regions = BTreeMap::new();
         let mut touched: BTreeMap<RegionKey, Region> = BTreeMap::new();
         match prev {
@@ -293,6 +314,7 @@ impl<S: BlobStore> Snapshots<S> {
             regions,
             // the server always writes each zone's entities, so this snapshot carries them
             entities: true,
+            packs,
         };
         let json = serde_json::to_vec_pretty(&m).map_err(|e| Error(e.to_string()))?;
         self.store.put(&format!("snapshots/{}.json", m.id), &json)?;
@@ -552,6 +574,30 @@ mod tests {
         // and once the old one is gone, only its own zone a goes with it
         assert_eq!(snaps.prune(1000 + KEEP_SECS + 1, KEEP_SECS).unwrap(), (1, 1));
         assert!(snaps.zones(&new).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_manifest_records_the_pack_identity_and_old_ones_read_as_no_packs() {
+        let dir = temp("packs");
+        let snaps = Snapshots::new(DirStore::new(&dir));
+        let mut w = World::new(Bounds::default(), 5);
+        w.set([1, 1, 1], 2);
+        let a = ZoneKey { x: 0, z: 0 };
+        let plain = snaps.take(None, &[zone(&w, a)], 1, 1, 1).unwrap();
+        assert_eq!(plain.packs, None);
+        // a world without packs writes no `packs` key, so its manifests are as they were
+        let text = String::from_utf8(snaps.store.get(&format!("snapshots/{}.json", plain.id)).unwrap().unwrap()).unwrap();
+        assert!(!text.contains("packs"), "{text}");
+        let id = Hash([9; 16]);
+        let with = snaps.take_with_packs(Some(&plain), &[], 2, 2, 1, Some(id)).unwrap();
+        assert_eq!(with.packs, Some(id));
+        assert_eq!(with.root, plain.root, "the pack identity is not part of the root");
+        let read = snaps.list().unwrap();
+        assert_eq!((read[0].packs, read[1].packs), (None, Some(id)));
+        // the next snapshot says what the world holds then, not what the last one did
+        let after = snaps.take(Some(&with), &[], 3, 3, 1).unwrap();
+        assert_eq!(after.packs, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

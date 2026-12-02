@@ -126,12 +126,13 @@ impl WorldState {
         let mut ents = Entities::load(&db)?;
         // a world not yet seeded with entities takes them from `settings` (see below), so its
         // required list is read from there
+        let saved_packs = meta("packs");
         let required = if meta("entities_seeded").is_some() {
             packs::required(&settings_of(&ents).to_string())
         } else {
             packs::required(&settings)
         }
-        .and_then(|r| packs::resolve(cfg.blocks_json.as_deref(), meta("packs").as_deref(), &r, cfg.packs.as_deref()))
+        .and_then(|r| packs::resolve(cfg.blocks_json.as_deref(), saved_packs.as_deref(), &r, cfg.packs.as_deref()))
         .map_err(|why| format!("{}: can't start: {why}", cfg.name))?;
         if let Some(active) = &required {
             // pack ids sit after the base's, so the world's saved base names must be the base the
@@ -346,6 +347,14 @@ impl WorldState {
         if fresh || s.settings_unsaved || !s.state_dirty.is_empty() {
             s.flush()?;
         }
+        // a start that changed the packs row (a pack added, removed, upgraded or required again)
+        // saves it now, so a world that is closed before its first flush still keeps it
+        if let Some(a) = &s.packs {
+            let row = a.row()?;
+            if s.db.query_row("SELECT value FROM meta WHERE key = 'packs'", [], |r| r.get::<_, String>(0)).ok().as_deref() != Some(row.as_str()) {
+                s.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('packs', ?1)", [row]).map_err(e)?;
+            }
+        }
         if let Some(dir) = s.cfg.snapshots.clone() {
             let snaps = vox_format::Snapshots::new(SnapStore::open(&dir, s.cfg.snapshot_oxen.as_deref())?);
             let latest = snaps.latest().map_err(|e| format!("snapshots: {e}"))?;
@@ -555,9 +564,10 @@ impl WorldState {
         }
         let palette = serde_json::to_string(&self.cfg.palette).map_err(|e| e.to_string())?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('palette', ?1)", [palette]).map_err(e)?;
-        // the ranges ever reserved, so a pack left out of the list keeps its ids (step 4b adds the rest)
+        // the packs row goes with the chunks, in this transaction: a pack left out of the list
+        // keeps its range, and the ids in the chunks never lose their meaning
         if let Some(p) = &self.packs {
-            t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('packs', ?1)", [packs::row_of(&p.table)?]).map_err(e)?;
+            t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('packs', ?1)", [p.row()?]).map_err(e)?;
         }
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('seq', ?1)", [self.seq.to_string()]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sim_tick', ?1)", [self.sim_tick.to_string()]).map_err(e)?;
@@ -761,6 +771,14 @@ impl WorldState {
                 name: name.to_string(),
             },
         );
+        // the packs' id ranges come before any chunk, so a client knows what a pack id is before it
+        // meshes one. A world with no required pack sends nothing, as before packs existed.
+        if let Some(a) = &self.packs {
+            let required = a.refs();
+            if !required.is_empty() {
+                ok &= Self::send_to(tx, &ToClient::Packs { required });
+            }
+        }
         let keys = match interest {
             Some(i) => {
                 i.queue(self.world.chunk_keys());
@@ -5664,8 +5682,10 @@ mod pack_tests {
         let b = make_pack(&packs, "lunar-dust", &["dust"]);
         let mut s = WorldState::open(config(&d, &[("cave-stone", &a)])).unwrap();
         s.flush().unwrap();
-        let row: String = s.db.query_row("SELECT value FROM meta WHERE key = 'packs'", [], |r| r.get(0)).unwrap();
-        assert_eq!(row, r#"[{"id":"cave-stone","offset":256}]"#);
+        let row = saved_row(&s);
+        assert_eq!(row.iter().map(|e| (e.id.as_str(), e.offset, e.state)).collect::<Vec<_>>(), [("cave-stone", 256, packs::State::Required)]);
+        assert_eq!(row[0].names, ["slate"]);
+        assert_eq!((row[0].version.as_str(), row[0].blake3.as_str()), ("1.0.0", a.as_str()));
         drop(s);
 
         // the owner takes cave-stone out and adds lunar-dust; the world starts with it
@@ -5681,8 +5701,12 @@ mod pack_tests {
         assert!(p.merged.is_defined(511));
         assert_eq!(s.world.kinds, 765);
         s.flush().unwrap();
-        let row: String = s.db.query_row("SELECT value FROM meta WHERE key = 'packs'", [], |r| r.get(0)).unwrap();
-        assert_eq!(row, r#"[{"id":"cave-stone","offset":256},{"id":"lunar-dust","offset":511}]"#);
+        let row = saved_row(&s);
+        assert_eq!(
+            row.iter().map(|e| (e.id.as_str(), e.offset, e.state)).collect::<Vec<_>>(),
+            [("cave-stone", 256, packs::State::Removed), ("lunar-dust", 511, packs::State::Required)]
+        );
+        assert_eq!(row[0].names, ["slate"], "a removed pack's names are kept");
         // the removed pack's id is no longer placeable
         let mut rx = join(&mut s);
         s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 256 });
@@ -5690,5 +5714,183 @@ mod pack_tests {
         assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::Refused { why: Why::NoSuchBlock, .. })));
         // and a Build palette has no placeholder in it
         assert_eq!(s.build_palette.as_ref().unwrap().1.len(), s.cfg.palette.len() + 1);
+    }
+
+    /// The `packs` row as the database holds it.
+    fn saved_row(s: &WorldState) -> Vec<packs::Entry> {
+        let row: String = s.db.query_row("SELECT value FROM meta WHERE key = 'packs'", [], |r| r.get(0)).unwrap();
+        packs::read_row(Some(&row)).unwrap()
+    }
+
+    /// Changes the closed world's Settings entity to require `required`, as the editor would.
+    fn set_required(d: &Path, required: &[(&str, &str)]) {
+        let list: Vec<_> = required.iter().map(|(id, h)| serde_json::json!({ "id": id, "blake3": h })).collect();
+        let settings = Component::Settings(Settings { json: serde_json::json!({ "packs": list }).to_string() });
+        let db = rusqlite::Connection::open(d.join("w.db")).unwrap();
+        db.execute("UPDATE entities SET data = ?1 WHERE name = 'vox::Settings'", [wire::encode(&settings)]).unwrap();
+    }
+
+    /// Opens a world requiring `required`, saves it and closes it.
+    fn made(d: &Path, required: &[(&str, &str)]) {
+        let mut s = WorldState::open(config(d, required)).unwrap();
+        s.flush().unwrap();
+    }
+
+    fn set_meta(d: &Path, key: &str, value: &str) {
+        let db = rusqlite::Connection::open(d.join("w.db")).unwrap();
+        db.execute("UPDATE meta SET value = ?1 WHERE key = ?2", [value, key]).unwrap();
+    }
+
+    #[test]
+    fn a_saved_palette_that_is_not_a_prefix_of_the_merge_stops_the_world() {
+        let d = dir("stale-palette");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        made(&d, &[("cave-stone", &hash)]);
+        let mut names = vox_core::palette_names(BLOCKS).unwrap();
+        names.reverse();
+        set_meta(&d, "palette", &serde_json::to_string(&names).unwrap());
+        let err = WorldState::open(config(&d, &[])).err().expect("refused");
+        assert!(err.contains("saved palette"), "{err}");
+    }
+
+    #[test]
+    fn a_packs_row_that_does_not_read_stops_the_world() {
+        let d = dir("corrupt-row");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        made(&d, &[("cave-stone", &hash)]);
+        for bad in ["{}", "not json", r#"[{"id":"cave-stone","offset":256}]"#] {
+            set_meta(&d, "packs", bad);
+            let err = WorldState::open(config(&d, &[])).err().expect("refused");
+            assert!(err.contains("packs row"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_pack_added_again_after_its_removal_gets_its_old_range() {
+        let d = dir("readded");
+        let packs = d.join("packs");
+        let a = make_pack(&packs, "cave-stone", &["slate"]);
+        let b = make_pack(&packs, "lunar-dust", &["dust"]);
+        made(&d, &[("cave-stone", &a)]);
+        // removed (lunar-dust takes the next range) ...
+        set_required(&d, &[("lunar-dust", &b)]);
+        made(&d, &[]);
+        // ... and required again, with both
+        set_required(&d, &[("lunar-dust", &b), ("cave-stone", &a)]);
+        let s = WorldState::open(config(&d, &[])).unwrap();
+        let row = saved_row(&s);
+        assert_eq!(
+            row.iter().map(|e| (e.id.as_str(), e.offset, e.state)).collect::<Vec<_>>(),
+            [("cave-stone", 256, packs::State::Required), ("lunar-dust", 511, packs::State::Required)]
+        );
+        let p = s.packs.as_ref().unwrap();
+        assert_eq!(p.merged.names[255], "cave-stone:slate");
+        assert!(p.merged.is_defined(256));
+    }
+
+    #[test]
+    fn a_new_version_may_append_blocks_and_not_rename_them() {
+        let d = dir("upgrade");
+        let packs = d.join("packs");
+        let v1 = make_pack(&packs, "cave-stone", &["slate"]);
+        made(&d, &[("cave-stone", &v1)]);
+        // appending: accepted, and the row follows the new pack
+        let v2 = make_pack(&packs, "cave-stone", &["slate", "chalk"]);
+        set_required(&d, &[("cave-stone", &v2)]);
+        let s = WorldState::open(config(&d, &[])).unwrap();
+        let row = saved_row(&s);
+        assert_eq!(row[0].names, ["slate", "chalk"]);
+        assert_eq!(row[0].blake3, v2);
+        assert_eq!(s.packs.as_ref().unwrap().merged.names[256], "cave-stone:chalk");
+        drop(s);
+        // renaming a block the world has saved, removing one or reordering: refused, naming the pack
+        for blocks in [&["stone2", "chalk"][..], &["slate"][..], &["chalk", "slate"][..]] {
+            let bad = make_pack(&packs, "cave-stone", blocks);
+            set_required(&d, &[("cave-stone", &bad)]);
+            let err = WorldState::open(config(&d, &[])).err().expect("refused");
+            assert!(err.contains("cave-stone") && err.contains("append"), "{blocks:?}: {err}");
+        }
+        // the refusals changed nothing: the row still holds the accepted version
+        set_required(&d, &[("cave-stone", &v2)]);
+        assert_eq!(saved_row(&WorldState::open(config(&d, &[])).unwrap())[0].blake3, v2);
+    }
+
+    #[test]
+    fn a_start_saves_the_row_it_changed() {
+        let d = dir("row-at-start");
+        let packs = d.join("packs");
+        let v1 = make_pack(&packs, "cave-stone", &["slate"]);
+        made(&d, &[("cave-stone", &v1)]);
+        set_required(&d, &[]);
+        // opened and closed with no flush in between
+        drop(WorldState::open(config(&d, &[])).unwrap());
+        let s = WorldState::open(config(&d, &[])).unwrap();
+        assert_eq!(saved_row(&s)[0].state, packs::State::Removed);
+    }
+
+    #[test]
+    fn packs_come_after_welcome_and_before_the_first_chunk() {
+        let d = dir("wire");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
+        let mut s = WorldState::open(config(&d, &[("cave-stone", &hash)])).unwrap();
+        let mut rx = join(&mut s);
+        let got = drain(&mut rx);
+        let at = |f: &dyn Fn(&ToClient) -> bool| got.iter().position(f);
+        let welcome = at(&|m| matches!(m, ToClient::Welcome { .. })).expect("welcome");
+        let packs = at(&|m| matches!(m, ToClient::Packs { .. })).expect("packs");
+        let chunk = at(&|m| matches!(m, ToClient::Chunk { .. })).expect("a chunk");
+        assert!(welcome < packs && packs < chunk, "{welcome} {packs} {chunk}");
+        let ToClient::Packs { required } = &got[packs] else { unreachable!() };
+        assert_eq!(
+            required,
+            &[wire::PackRef { id: "cave-stone".into(), version: "1.0.0".into(), blake3: hash, offset: 256, count: 2 }]
+        );
+        assert!(wire::sane_packs(required));
+        assert_eq!(got.iter().filter(|m| matches!(m, ToClient::Packs { .. })).count(), 1);
+    }
+
+    #[test]
+    fn a_world_without_packs_sends_none() {
+        let d = dir("wire-none");
+        let mut c = config(&d, &[]);
+        c.packs = None;
+        let mut s = WorldState::open(c).unwrap();
+        let got = drain(&mut join(&mut s));
+        assert!(got.iter().any(|m| matches!(m, ToClient::Welcome { .. })));
+        assert!(!got.iter().any(|m| matches!(m, ToClient::Packs { .. })));
+        drop(s);
+        // nor does a world whose packs were all removed: no list to send
+        let d = dir("wire-removed");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        made(&d, &[("cave-stone", &hash)]);
+        set_required(&d, &[]);
+        let mut s = WorldState::open(config(&d, &[])).unwrap();
+        assert!(!drain(&mut join(&mut s)).iter().any(|m| matches!(m, ToClient::Packs { .. })));
+    }
+
+    #[test]
+    fn a_snapshot_of_a_pack_world_restores_pack_ids() {
+        let d = dir("snapshot");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
+        let mut c = config(&d, &[("cave-stone", &hash)]);
+        c.snapshots = Some(d.join("snaps"));
+        let mut s = WorldState::open(c).unwrap();
+        let _rx = join(&mut s);
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 256 });
+        s.flush().unwrap();
+        s.snapshot().unwrap();
+        let taken = s.snap_prev.clone().expect("a snapshot");
+        assert!(taken.packs.is_some(), "the manifest records the pack identity");
+        assert_eq!(taken.packs, s.packs.as_ref().unwrap().identity());
+        // a later edit, then back to the snapshot
+        s.message(1, ToServer::Edit { id: 2, cell: [2, 2, 1], block: 257 });
+        assert_eq!(s.world.get([2, 2, 1]), 257);
+        s.restore(&Restore::Snapshot(taken.id.clone())).unwrap();
+        assert_eq!(s.world.get([1, 2, 1]), 256, "the pack's id came back");
+        assert_eq!(s.world.get([2, 2, 1]), 0);
+        // the world holds the merged ids after a restore, so a pack id can still be placed
+        assert_eq!(s.world.kinds, 510);
+        s.message(1, ToServer::Edit { id: 3, cell: [3, 2, 1], block: 257 });
+        assert_eq!(s.world.get([3, 2, 1]), 257);
     }
 }
