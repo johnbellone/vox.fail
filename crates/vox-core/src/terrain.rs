@@ -9,6 +9,9 @@
 //! Integer hashing and plain arithmetic only, so the same seed gives the same ground on every
 //! machine this runs on.
 
+use std::sync::Arc;
+
+use crate::planet::Planet;
 use crate::{Bounds, World};
 
 /// A tile is this many blocks across (256 m): a world's whole width (`Bounds::default`).
@@ -17,7 +20,7 @@ pub const TILE: i32 = 1024;
 pub const SEA: i32 = 8;
 
 /// Which tile of which atlas.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tile {
     /// the atlas's name (`earth`): part of every tile's world id
     pub atlas: String,
@@ -26,6 +29,9 @@ pub struct Tile {
     pub size: [i32; 2],
     /// this tile, 0-based: `[0, 0]` is the north-west corner
     pub at: [i32; 2],
+    /// the planet whose tile this is: its ground, its east-west wrap and its settings come from
+    /// the planet (ADR 0007). None for a plain atlas, which is unchanged.
+    pub planet: Option<Arc<Planet>>,
 }
 
 /// The four ways off a tile, and how far each goes (in tiles).
@@ -39,7 +45,14 @@ impl Tile {
         // plain digits only, so each tile has exactly one id
         let num = |s: &str| (!s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))).then(|| s.parse::<i32>().ok()).flatten();
         let at = [num(i)?, num(j)?];
-        (at[0] < size[0] && at[1] < size[1]).then(|| Tile { atlas: atlas.into(), seed, size, at })
+        (at[0] < size[0] && at[1] < size[1]).then(|| Tile { atlas: atlas.into(), seed, size, at, planet: None })
+    }
+
+    /// A tile of `planet`, from its world id (`atlas-<name>-<i>-<j>`), if that's one of its tiles.
+    /// The seed and size are the planet's.
+    pub fn of_planet(id: &str, name: &str, planet: Arc<Planet>) -> Option<Tile> {
+        let t = Tile::from_id(id, name, planet.seed, planet.size)?;
+        Some(Tile { planet: Some(planet), ..t })
     }
 
     /// Its world id.
@@ -49,32 +62,70 @@ impl Tile {
 
     /// The tile `d` tiles away, if the atlas goes that far.
     pub fn next(&self, d: [i32; 2]) -> Option<Tile> {
-        let at = [self.at[0] + d[0], self.at[1] + d[1]];
+        let z = self.at[1] + d[1];
+        if self.planet.is_some() {
+            // a planet wraps east to west; north and south don't wrap (the rows at each end are
+            // ice caps, and the map stops there)
+            let x = (self.at[0] + d[0]).rem_euclid(self.size[0]);
+            return (z >= 0 && z < self.size[1]).then(|| Tile { at: [x, z], ..self.clone() });
+        }
+        let at = [self.at[0] + d[0], z];
         (at[0] >= 0 && at[1] >= 0 && at[0] < self.size[0] && at[1] < self.size[1]).then(|| Tile { at, ..self.clone() })
     }
 
     /// The ways off this tile that lead somewhere (not off the map).
     pub fn edges(&self) -> Vec<&'static str> {
-        EDGES.iter().filter(|(_, d)| self.next(*d).is_some()).map(|(n, _)| *n).collect()
+        EDGES
+            .iter()
+            .filter(|(_, d)| {
+                // a planet's east and west always lead on, unless it is one tile across
+                if self.planet.is_some() && d[0] != 0 {
+                    self.size[0] != 1
+                } else {
+                    self.next(*d).is_some()
+                }
+            })
+            .map(|(n, _)| *n)
+            .collect()
     }
 
     /// Ground height (blocks, the top solid block) at this tile's column `(x, z)`.
     pub fn height(&self, x: i32, z: i32) -> i32 {
-        height(self.seed, self.at[0] * TILE + x, self.at[1] * TILE + z)
+        match &self.planet {
+            // the planet's own column, which wraps east to west and so agrees across the edges
+            Some(p) => p.column(self.at[0].saturating_mul(TILE).saturating_add(x), self.at[1].saturating_mul(TILE).saturating_add(z)).height,
+            None => height(self.seed, self.at[0] * TILE + x, self.at[1] * TILE + z),
+        }
     }
 
-    /// The world's settings for this tile (sky, and which edges lead on).
+    /// The world's settings for this tile (sky, and which edges lead on). A planet's tile also
+    /// gives the planet's seed, size and numbers, so the client works out the same ground and
+    /// biomes from them; a plain atlas tile gives its biomes from its own seed.
     pub fn settings(&self) -> serde_json::Value {
-        serde_json::json!({
+        let origin = [self.at[0].saturating_mul(TILE), self.at[1].saturating_mul(TILE)];
+        let mut s = serde_json::json!({
             "sky": "earth",
             "time": 12.0,
             "atlas": { "name": self.atlas, "tile": self.at, "size": self.size, "edges": self.edges() },
             // the atlas's seed and this tile's place on the map, so dips run on across edges
-            "relief": { "seed": self.seed, "origin": [self.at[0].saturating_mul(TILE), self.at[1].saturating_mul(TILE)], "version": crate::relief::VERSION },
-            // and the biomes the same way: the client works out what's round it from these
-            "biomes": { "seed": self.seed, "origin": [self.at[0].saturating_mul(TILE), self.at[1].saturating_mul(TILE)], "version": crate::biome::VERSION },
+            "relief": { "seed": self.seed, "origin": origin, "version": crate::relief::VERSION },
             "hotbar": ["grass", "dirt", "stone", "planks", "log", "sand", "glass", "cobblestone", "bricks"],
-        })
+        });
+        match &self.planet {
+            Some(p) => {
+                s["atlas"]["wrap"] = serde_json::json!(true);
+                // no biomes key: the client works them out from the planet
+                s["planet"] = serde_json::json!({
+                    "seed": p.seed,
+                    "size": p.size,
+                    "version": crate::planet::VERSION,
+                    "params": serde_json::to_value(&p.params).unwrap_or(serde_json::Value::Null),
+                });
+            }
+            // and the biomes the same way: the client works out what's round it from these
+            None => s["biomes"] = serde_json::json!({ "seed": self.seed, "origin": origin, "version": crate::biome::VERSION }),
+        }
+        s
     }
 }
 
@@ -145,6 +196,10 @@ pub fn height(seed: u64, x: i32, z: i32) -> i32 {
 /// what's under it and how deep, then stone; water fills up to `SEA`. Blocks are looked up by
 /// name in `palette`; one that's missing is left out.
 pub fn fill(world: &mut World, t: &Tile, palette: &[String]) {
+    if let Some(planet) = &t.planet {
+        planet.fill(world, t.at, palette);
+        return;
+    }
     let id = |name: &str| palette.iter().position(|n| n == name).map(|i| i as u16 + 1);
     let water = id("water");
     let table = crate::biome::table();
@@ -276,7 +331,7 @@ mod tests {
     use super::*;
 
     fn tile(at: [i32; 2]) -> Tile {
-        Tile { atlas: "earth".into(), seed: 7, size: [4, 3], at }
+        Tile { atlas: "earth".into(), seed: 7, size: [4, 3], at, planet: None }
     }
 
     #[test]
@@ -315,6 +370,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn planet_tiles_wrap_east_to_west() {
+        use crate::planet::Params;
+        let p = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        let of = |at: [i32; 2]| Tile::of_planet(&tile_id("earth", at), "earth", p.clone()).unwrap();
+        assert_eq!(of([3, 1]).next([1, 0]).unwrap().at, [0, 1]);
+        assert_eq!(of([0, 1]).next([-1, 0]).unwrap().at, [3, 1]);
+        // north and south stop at the map's ends
+        assert_eq!(of([3, 0]).next([0, -1]), None);
+        assert_eq!(of([3, 2]).next([0, 1]), None);
+        for at in [[0, 0], [3, 0], [1, 2], [3, 2]] {
+            let e = of(at).edges();
+            assert!(e.contains(&"east") && e.contains(&"west"), "{at:?}: {e:?}");
+        }
+        assert_eq!(of([0, 0]).edges(), ["east", "west", "south"]);
+        assert!(Tile::of_planet("atlas-earth-4-0", "earth", p.clone()).is_none());
+        // the ground across the east edge is the same ground: the planet's columns wrap
+        assert_eq!(of([3, 1]).height(TILE + 5, 0), of([0, 1]).height(5, 0));
+        let t = of([1, 2]);
+        for (x, z) in [(-300, 5), (0, 0), (511, -512), (700, 900)] {
+            assert_eq!(t.height(x, z), p.column(TILE + x, 2 * TILE + z).height, "{x},{z}");
+        }
+    }
+
+    #[test]
+    fn planet_settings_and_fill_come_from_the_planet() {
+        use crate::planet::Params;
+        let p = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        let t = Tile::of_planet(&tile_id("earth", [1, 1]), "earth", p.clone()).unwrap();
+        let s = t.settings();
+        assert_eq!(s["planet"]["seed"], 7);
+        assert_eq!(s["planet"]["size"], serde_json::json!([4, 3]));
+        assert_eq!(s["planet"]["version"], crate::planet::VERSION);
+        assert_eq!(s["planet"]["params"]["land_permille"], 350);
+        assert_eq!(s["atlas"]["wrap"], true);
+        assert!(s.get("biomes").is_none());
+        // a plain atlas keeps its biomes and has no planet
+        let plain = tile([1, 1]).settings();
+        assert!(plain.get("biomes").is_some() && plain.get("planet").is_none() && plain["atlas"].get("wrap").is_none());
+
+        let palette: Vec<String> = ["grass", "dirt", "stone", "sand", "water", "snow", "gravel", "ash", "basalt"].map(String::from).to_vec();
+        let bounds = Bounds { lo: [-32, -64, -32], hi: [32, 128, 32] };
+        let mut a = World::new(bounds, palette.len() as u16);
+        fill(&mut a, &t, &palette);
+        let mut b = World::new(bounds, palette.len() as u16);
+        p.fill(&mut b, t.at, &palette);
+        let mut filled = 0;
+        for x in -32..32 {
+            for y in -64..128 {
+                for z in -32..32 {
+                    assert_eq!(a.get([x, y, z]), b.get([x, y, z]), "{x},{y},{z}");
+                    filled += usize::from(a.get([x, y, z]) != 0);
+                }
+            }
+        }
+        assert!(filled > 0);
+    }
+
     trait MinMax {
         fn minmax(self) -> (i32, i32);
     }
@@ -350,7 +463,7 @@ mod tests {
                 .map(|k| (k, k * 7 % 300_000))
                 .find(|(x, z)| { let h = height(7, *x, *z); h > SEA + 8 && crate::biome::at(7, *x, *z, h) == id })
                 .expect("the map has one");
-            let tile = Tile { atlas: "earth".into(), seed: 7, size: [1000, 1000], at: [ax.div_euclid(TILE), az.div_euclid(TILE)] };
+            let tile = Tile { atlas: "earth".into(), seed: 7, size: [1000, 1000], at: [ax.div_euclid(TILE), az.div_euclid(TILE)], planet: None };
             let (x, z) = (ax.rem_euclid(TILE), az.rem_euclid(TILE));
             let mut w = World::new(Bounds { lo: [x - 1, -32, z - 1], hi: [x + 2, 128, z + 2] }, palette.len() as u16);
             fill(&mut w, &tile, &palette);

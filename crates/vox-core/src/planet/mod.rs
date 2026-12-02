@@ -24,6 +24,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::biome;
 use crate::terrain::{SEA, TILE, mix};
 
 mod chunk;
@@ -32,6 +33,13 @@ mod ground;
 mod map;
 
 pub use ground::Column;
+
+/// Most places a planet can hold (see [`Planet::set_places`]).
+const MAX_PLACES: usize = 64;
+/// Widest a place's footprint may be, in blocks, along either side.
+const MAX_FOOTPRINT: i64 = 4096;
+/// Largest blend a place may ask for, in blocks.
+const MAX_BLEND: i32 = 1024;
 
 /// Pins what a seed and parameters make (see the module doc). Raise it when the output changes.
 pub const VERSION: u32 = 2;
@@ -130,6 +138,35 @@ pub struct Planet {
     pub(crate) moist: Vec<u16>,
     /// Each cell's distance from the sea in cells, 0 on the sea, 65535 at most (`climate`).
     pub(crate) coast: Vec<u16>,
+    /// The hand-made places set into the ground (see [`Planet::set_places`]). Not part of the
+    /// goldens: an empty list leaves the generated ground as it is.
+    places: Vec<PlaceShape>,
+    /// Each place's biome, looked up once by `set_places` (`column` is the hot path).
+    place_biomes: Vec<crate::biome::BiomeId>,
+}
+
+/// A hand-made place set into the generated ground (ADR 0007 decision 5, `docs/design/planet.md`,
+/// "Places"). Its own origin `(0, 0, 0)` is at `at`, in its tile's blocks. Its footprint runs from
+/// `lo` up to `hi` (exclusive) in its own x and z. Inside it the ground is flat at `at[1] + floor`;
+/// round it the ground eases back to the generated ground over `blend` blocks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlaceShape {
+    pub name: String,
+    /// The tile the place stands in, `[i, j]`.
+    pub tile: [i32; 2],
+    /// Where the place's own origin is, in the tile's blocks.
+    pub at: [i32; 3],
+    /// The footprint's low corner in the place's own x and z.
+    pub lo: [i32; 2],
+    /// The footprint's high corner in the place's own x and z (exclusive).
+    pub hi: [i32; 2],
+    /// The top of the place's ground, in its own y (the yard: -1).
+    pub floor: i32,
+    /// Blocks out from the footprint's sides (a square margin: the distance is the larger of
+    /// the x and z gaps) over which the ground eases back to the generated hills, 0..=1024.
+    pub blend: i32,
+    /// The biome inside the footprint, by name (for example "meadow").
+    pub biome: String,
 }
 
 /// A value in 0..65536 for lattice point `(x, z)` of octave `o`: the same hash as `terrain`'s.
@@ -223,11 +260,72 @@ impl Planet {
             temp: Vec::new(),
             moist: Vec::new(),
             coast: Vec::new(),
+            places: Vec::new(),
+            place_biomes: Vec::new(),
         };
         planet.continent = planet.build_continents();
         planet.build_map();
         planet.build_climate();
         Ok(planet)
+    }
+
+    /// Sets the places the ground is shaped by, replacing any set before. A list that breaks a
+    /// limit is refused whole, and the planet keeps the places it had: more than 64 places; a
+    /// blend outside 0..=1024; a footprint over 4096 blocks a side, or one with `lo` not below
+    /// `hi`; a biome name the table doesn't have; a tile outside the map.
+    pub fn set_places(&mut self, places: Vec<PlaceShape>) -> Result<(), String> {
+        if places.len() > MAX_PLACES {
+            return Err(format!("{} places: at most {MAX_PLACES}", places.len()));
+        }
+        for p in &places {
+            if !(0..=MAX_BLEND).contains(&p.blend) {
+                return Err(format!(
+                    "place {}: blend {} is not in 0..={MAX_BLEND}",
+                    p.name, p.blend
+                ));
+            }
+            for a in 0..2 {
+                if p.lo[a] >= p.hi[a] {
+                    return Err(format!(
+                        "place {}: lo {} is not below hi {}",
+                        p.name, p.lo[a], p.hi[a]
+                    ));
+                }
+                if i64::from(p.hi[a]) - i64::from(p.lo[a]) > MAX_FOOTPRINT {
+                    return Err(format!(
+                        "place {}: footprint {} to {} is over {MAX_FOOTPRINT} blocks a side",
+                        p.name, p.lo[a], p.hi[a]
+                    ));
+                }
+            }
+            // the footprint and its margin must be under half the map round, so the copy of it
+            // nearest a column is the one that reaches it
+            let span = i64::from(p.hi[0]) - i64::from(p.lo[0]) + 2 * i64::from(p.blend);
+            if span * 2 >= self.width() {
+                return Err(format!("place {}: {span} blocks with its blend is over half the map's width", p.name));
+            }
+            if biome::table().id(&p.biome).is_none() {
+                return Err(format!("place {}: no biome named {}", p.name, p.biome));
+            }
+            if p.tile[0] < 0
+                || p.tile[0] >= self.size[0]
+                || p.tile[1] < 0
+                || p.tile[1] >= self.size[1]
+            {
+                return Err(format!(
+                    "place {}: tile {},{} is outside the {}x{} map",
+                    p.name, p.tile[0], p.tile[1], self.size[0], self.size[1]
+                ));
+            }
+        }
+        self.place_biomes = places.iter().map(|p| biome::table().id(&p.biome).unwrap_or(0)).collect();
+        self.places = places;
+        Ok(())
+    }
+
+    /// The places the ground is shaped by, in the order they were set.
+    pub fn places(&self) -> &[PlaceShape] {
+        &self.places
     }
 
     /// The map's width in blocks (`W`): it wraps at this.

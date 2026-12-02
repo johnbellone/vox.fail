@@ -24,7 +24,7 @@
 use std::sync::OnceLock;
 
 use super::map::for_neighbours;
-use super::{Planet, wnoise};
+use super::{PlaceShape, Planet, wnoise};
 use crate::biome::{self, BiomeId};
 use crate::terrain::{SEA, TILE};
 
@@ -195,9 +195,87 @@ impl Planet {
     }
 
     /// The ground of map column `(x, z)`: its height, water, biome, and whether it is in a river
-    /// or an ice cap (the module doc has the layers). Columns wrap east to west and clamp north
-    /// to south, so the ground of a column is the same from whichever tile it is reached.
+    /// or an ice cap, with any place that reaches it shaping the ground (see [`PlaceShape`]).
+    /// Columns wrap east to west and clamp north to south, so the ground of a column is the same
+    /// from whichever tile it is reached.
     pub fn column(&self, x: i32, z: i32) -> Column {
+        let natural = self.natural_column(x, z);
+        let Some((index, place, d)) = self.nearest_place(x, z) else {
+            return natural;
+        };
+        // The place's floor in map blocks: its origin's y plus its own floor.
+        let target = place.at[1].saturating_add(place.floor);
+        let i = ids();
+        // looked up once, when the places were set
+        let place_biome = self.place_biomes[index];
+        if d == 0 {
+            return Column {
+                height: target,
+                water: target,
+                biome: place_biome,
+                river: false,
+                ice: false,
+            };
+        }
+        // Here 0 < d < blend, so t is in 0..1024. A column at d >= blend is not reached.
+        let t = d * 1024 / i64::from(place.blend);
+        let w = ease(t);
+        let target = i64::from(target);
+        let height = target + (i64::from(natural.height) - target) * w / 1024;
+        // Wet ground keeps its water where that lies above the new height; otherwise it is dry.
+        let water = if natural.water > natural.height && i64::from(natural.water) > height {
+            i64::from(natural.water)
+        } else {
+            height
+        };
+        // Sea and shore give way to the place's biome only where the blend lifts them above sea
+        // level; under the sea they stay as the map has them.
+        let shore = [i.sea, i.deep_ocean, i.beach].contains(&natural.biome);
+        let biome = if shore && height > i64::from(SEA) {
+            place_biome
+        } else {
+            natural.biome
+        };
+        Column {
+            height: height as i32,
+            water: water as i32,
+            biome,
+            river: natural.river && water > height,
+            ice: natural.ice,
+        }
+    }
+
+    /// The place that reaches map column `(x, z)` nearest, with its distance `d` in blocks (0
+    /// inside its footprint). A place reaches a column when it is inside it or less than its blend
+    /// away. Along x the footprint is taken across the wrap, to the copy nearest its middle.
+    fn nearest_place(&self, x: i32, z: i32) -> Option<(usize, &PlaceShape, i64)> {
+        let (x, z, w) = (i64::from(x), i64::from(z), self.width());
+        let tile = i64::from(TILE);
+        let mut best: Option<(usize, &PlaceShape, i64)> = None;
+        for (index, place) in self.places.iter().enumerate() {
+            let origin_x = i64::from(place.tile[0]) * tile + i64::from(place.at[0]);
+            let origin_z = i64::from(place.tile[1]) * tile + i64::from(place.at[2]);
+            let (x0, x1) = (
+                origin_x + i64::from(place.lo[0]),
+                origin_x + i64::from(place.hi[0]) - 1,
+            );
+            let (z0, z1) = (
+                origin_z + i64::from(place.lo[1]),
+                origin_z + i64::from(place.hi[1]) - 1,
+            );
+            let xn = nearest(x, (x0 + x1) / 2, w);
+            let d = (x0 - xn).max(xn - x1).max(z0 - z).max(z - z1).max(0);
+            let reaches = d == 0 || d < i64::from(place.blend);
+            if reaches && best.is_none_or(|(_, _, bd)| d < bd) {
+                best = Some((index, place, d));
+            }
+        }
+        best
+    }
+
+    /// The ground of map column `(x, z)` with no place set into it (the module doc has the
+    /// layers). [`Planet::column`] is this with the places applied.
+    pub fn natural_column(&self, x: i32, z: i32) -> Column {
         let (u, v) = (self.u_of(x), self.v_of(z));
         let w = self.width();
         let seed = self.seed;
@@ -578,5 +656,138 @@ mod tests {
         // this value together.
         const GOLDEN: u64 = 0x154f_6492_601d_9618;
         assert_eq!(got, GOLDEN);
+    }
+
+    /// A place with floor -1 (so its ground is `at[1] - 1`), blend `blend`, and the given
+    /// footprint on `tile`, its origin at `at`.
+    fn place(tile: [i32; 2], at: [i32; 3], lo: [i32; 2], hi: [i32; 2], blend: i32) -> PlaceShape {
+        PlaceShape {
+            name: "test".into(),
+            tile,
+            at,
+            lo,
+            hi,
+            floor: -1,
+            blend,
+            biome: "meadow".into(),
+        }
+    }
+
+    #[test]
+    fn a_place_flattens_its_footprint_and_eases_out() {
+        let mut p = planet();
+        let (cx, cz) = (10 * TILE, 10 * TILE);
+        let h0 = p.natural_column(cx, cz).height;
+        // the floor is at.y + floor, which is h0
+        p.set_places(vec![place(
+            [10, 10],
+            [0, h0 + 1, 0],
+            [-50, -40],
+            [50, 40],
+            64,
+        )])
+        .unwrap();
+        let meadow = biome::table().id("meadow").unwrap();
+        for x in cx - 50..cx + 50 {
+            for z in cz - 40..cz + 40 {
+                let c = p.column(x, z);
+                assert_eq!(c.height, h0, "x {x} z {z}");
+                assert_eq!(c.water, h0, "x {x} z {z}");
+                assert!(!c.river && !c.ice, "x {x} z {z}");
+                assert_eq!(c.biome, meadow, "x {x} z {z}");
+            }
+        }
+        // one block outside the footprint, the ground is within two blocks of the floor
+        for (x, z) in [(cx + 50, cz), (cx - 51, cz), (cx, cz + 40), (cx, cz - 41)] {
+            let c = p.column(x, z);
+            assert!((c.height - h0).abs() <= 2, "{c:?} at {x},{z}");
+        }
+        // 64 blocks out (the blend), the ground is the generated ground again
+        for (x, z) in [(cx + 49 + 64, cz), (cx - 50 - 64, cz), (cx, cz + 39 + 64)] {
+            assert_eq!(p.column(x, z), p.natural_column(x, z), "at {x},{z}");
+        }
+        assert_eq!(
+            p.column(cx + 500, cz + 300),
+            p.natural_column(cx + 500, cz + 300)
+        );
+    }
+
+    #[test]
+    fn a_place_across_the_wrap_is_flat_on_both_sides() {
+        let mut p = planet();
+        let w = p.width() as i32;
+        // on tile [0, 10], origin at map x -512: the footprint (x -562 to -463) straddles the wrap
+        let cz = 10 * TILE;
+        let h0 = p.natural_column(-512, cz).height;
+        p.set_places(vec![place(
+            [0, 10],
+            [-512, h0 + 1, 0],
+            [-50, -40],
+            [50, 40],
+            64,
+        )])
+        .unwrap();
+        for x in -562..-462 {
+            for z in cz - 40..cz + 40 {
+                let c = p.column(x, z);
+                assert_eq!(c.height, h0, "x {x} z {z}");
+                assert_eq!(c.water, h0, "x {x} z {z}");
+                // the same column reached through the wrap
+                assert_eq!(p.column(x + w, z), c, "x {x} z {z}");
+            }
+        }
+        for x in [-462, -563] {
+            let c = p.column(x, cz);
+            assert!((c.height - h0).abs() <= 2, "{c:?} at {x}");
+        }
+        for x in [-399, -626] {
+            assert_eq!(p.column(x, cz), p.natural_column(x, cz), "at {x}");
+        }
+    }
+
+    #[test]
+    fn set_places_refuses_what_it_cannot_shape() {
+        let mut p = planet();
+        let ok = place([10, 10], [0, 0, 0], [-50, -40], [50, 40], 64);
+        let mut refused = |bad: Vec<PlaceShape>| {
+            assert!(p.set_places(bad).is_err());
+            assert!(p.places().is_empty());
+        };
+        refused(vec![ok.clone(); 65]);
+        refused(vec![place([10, 10], [0, 0, 0], [-50, -40], [50, 40], 1025)]);
+        refused(vec![place([10, 10], [0, 0, 0], [-50, -40], [50, 40], -1)]);
+        refused(vec![place(
+            [10, 10],
+            [0, 0, 0],
+            [-2049, -40],
+            [2048, 40],
+            64,
+        )]);
+        refused(vec![place(
+            [10, 10],
+            [0, 0, 0],
+            [-50, -2049],
+            [50, 2048],
+            64,
+        )]);
+        refused(vec![place([10, 10], [0, 0, 0], [50, -40], [50, 40], 64)]);
+        refused(vec![place([10, 10], [0, 0, 0], [-50, 40], [50, 40], 64)]);
+        refused(vec![PlaceShape {
+            biome: "no_such_biome".into(),
+            ..ok.clone()
+        }]);
+        refused(vec![place([200, 0], [0, 0, 0], [-50, -40], [50, 40], 64)]);
+        refused(vec![place([-1, 0], [0, 0, 0], [-50, -40], [50, 40], 64)]);
+        refused(vec![place([0, 200], [0, 0, 0], [-50, -40], [50, 40], 64)]);
+        // the widest footprint (4096 a side) and the widest blend are allowed
+        p.set_places(vec![place(
+            [10, 10],
+            [0, 0, 0],
+            [-2048, -2048],
+            [2048, 2048],
+            1024,
+        )])
+        .unwrap();
+        assert_eq!(p.places().len(), 1);
     }
 }
