@@ -204,6 +204,10 @@ fn snow_edge(amount: f32, n: f32) -> f32 {
 // GPU against the yard's grass, gravel and cobblestones (block-catalogue.md P4.6).
 const NORMAL_STRENGTH: f32 = 0.5;
 
+// how much a charged face glows, in the glow's own units (the emissive; a lamp's is about 1 to 3).
+// It is added on top of the block's glow, and the char darkening dims it (block.wesl, below).
+const CHARGED_GLOW: f32 = 3.0;
+
 @fragment
 fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var in = vertex_output;
@@ -251,8 +255,8 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     // the arrays, at the shifted UV with the smooth rates (the parallax used the same rates)
     let flags = pbr_input.material.flags;
     let uv = in.uv;
-    // the colour: the shading is in red only (green is the char and wet levels, blue and alpha
-    // the snow flags)
+    // the colour: the shading is in red only (green is the char and wet levels, blue the sky and
+    // charged flags, alpha the snow flag)
     let colour = textureSampleGrad(colour_array, array_smp, uv, layer, ddx, ddy);
     // (set, not scaled: with VERTEX_COLORS on, Bevy has put the vertex colour, our packed flags,
     // into base_color; the world material's own base colour is white, so nothing is lost)
@@ -267,6 +271,16 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     // for every block, and each material has its own glow here.
     let own_glow = pbr_input.material.emissive;
     pbr_input.material.emissive = vec4(colour.rgb * data.b * t1.a, own_glow.a);
+    // a charged face (blue's second flag, see block_vertex.wesl) adds CHARGED_GLOW: the block's own
+    // colour where its glow mask is, or a warm light over the whole face for a block with no glow
+    let blue_bits = u32(floor(in.color.b * 3.0 + 0.5));
+    if (blue_bits & 2u) == 2u {
+        let has_glow = t1.a > 0.0;
+        let lit = select(vec3(1.0, 0.7, 0.4), colour.rgb, has_glow);
+        let mask = select(1.0, data.b, has_glow);
+        let em_now = pbr_input.material.emissive;
+        pbr_input.material.emissive = vec4(em_now.rgb + lit * CHARGED_GLOW * mask, em_now.a);
+    }
     // the normal: x and y from the array, z rebuilt (the normal points out of the surface). Our
     // packs are GL (green up the image), but the tangent frame's +y (the bitangent) runs down the
     // image, along +v (`FACES` in blocks.rs), so green is negated here. Without that every normal
@@ -372,7 +386,9 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     if in.color.a > 0.5 && up > -0.3 {
         cover = snow_edge(select(0.25, 0.85, up > 0.3), cell);
     }
-    if snow > 0.0 && up > 0.7 && in.color.b > 0.5 {
+    // the sky flag: blue's first bit (see block_vertex.wesl)
+    let sky_open = (u32(floor(in.color.b * 3.0 + 0.5)) & 1u) == 1u;
+    if snow > 0.0 && up > 0.7 && sky_open {
         cover = max(cover, snow_edge(snow, cell));
     }
     if cover > 0.0 {

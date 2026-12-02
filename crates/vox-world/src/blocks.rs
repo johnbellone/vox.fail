@@ -596,8 +596,8 @@ pub const ATTRIBUTE_BLOCK_SLOT: bevy::mesh::MeshVertexAttribute =
 /// Bits 0-2: the face (the order of `FACES`); bits 3-4: the wet level (0 dry, 1 to 3); bits
 /// 8-15: shading, 255 = full light; bits 16-21 and 22-27: the vertex's place across the face
 /// along u and v, in blocks, or in sixteenths when bit 5 is set; bit 5: set for a shaped block's
-/// face, whose place is in sixteenths of a block; bits 28-31: the mood ([`with_mood`]): the char level in 28-29, a sky-exposed top
-/// in 30, snow in 31.
+/// face, whose place is in sixteenths of a block; bit 6: charged (a lit face, [`CHARGED_BIT`]); bits
+/// 28-31: the mood ([`with_mood`]): the char level in 28-29, a sky-exposed top in 30, snow in 31.
 pub const ATTRIBUTE_BLOCK_FACE: bevy::mesh::MeshVertexAttribute =
     bevy::mesh::MeshVertexAttribute::new("BlockFace", 0x766f_7802, bevy::mesh::VertexFormat::Uint32);
 
@@ -621,11 +621,19 @@ pub fn pack_face(normal: [f32; 3], shade: f32) -> u32 {
 /// The face bits that hold the wet level (see [`with_mood`]).
 const WET_BITS: u32 = 0b11 << 3;
 
-/// `face` (from [`pack_face`]) with its mood set. The mood is six bits: bits 0-3 go to bits
-/// 28-31 (char in 0-1, a sky-exposed top in 2, snow in 3) and bits 4-5 (the wet level, 0 to 3)
-/// to face bits 3-4. The rest of the word is left alone.
+/// The face bit that means "charged": a lit face (`block.wesl` adds the glow). Bit 5 is the
+/// shaped flag, bits 6-7 are free; bit 6 is the one used.
+pub const CHARGED_BIT: u32 = 1 << 6;
+
+/// `face` (from [`pack_face`]) with its mood set. The mood is seven bits: bits 0-3 go to bits
+/// 28-31 (char in 0-1, a sky-exposed top in 2, snow in 3), bits 4-5 (the wet level, 0 to 3) to
+/// face bits 3-4, and bit 6 (charged) to face bit 6. Bit 7 is ignored. The rest of the word is
+/// left alone.
 pub fn with_mood(face: u32, mood: u8) -> u32 {
-    (face & 0x0FFF_FFFF & !WET_BITS) | u32::from(mood & 15) << 28 | u32::from((mood >> 4) & 3) << 3
+    (face & 0x0FFF_FFFF & !WET_BITS & !CHARGED_BIT)
+        | u32::from(mood & 15) << 28
+        | u32::from((mood >> 4) & 3) << 3
+        | u32::from((mood >> 6) & 1) << 6
 }
 
 #[derive(Default)]
@@ -795,7 +803,7 @@ pub fn mesh_world(world: &vox_core::World, pal: &Palette, rects: &HashMap<String
 pub fn mesh_cells(
     cells: impl IntoIterator<Item = (IVec3, u16)>,
     get: impl Fn(IVec3) -> u16,
-    // the mood of a block (its char, snow and wet level, see `with_mood`); only opaque faces read
+    // the mood of a block (its char, snow, wet and charged levels, see `with_mood`); only opaque faces read
     // it. A
     // top face also gets its sky-exposure bit here, from `get`.
     mood: impl Fn(IVec3) -> u8,
@@ -936,7 +944,7 @@ fn mesh_cells_roofs(
                 0
             } else {
                 let open = dir == IVec3::Y && roofs && sky(p);
-                (mood(p) & 0b11_1011) | if open { 0b100 } else { 0 }
+                (mood(p) & 0b111_1011) | if open { 0b100 } else { 0 }
             };
             // only a top is wet (the shader darkens tops alone): a side keeps no wet level, so
             // sides of wet and dry blocks still merge
@@ -2070,7 +2078,7 @@ mod packed_tests {
         for mood in 0..=255u8 {
             let f = with_mood(base, mood);
             assert_eq!(f >> 28, u32::from(mood & 15), "mood {mood}");
-            assert_eq!(f & 0x0FFF_FFFF & !WET_BITS, base, "mood {mood}: the face, shade and place are untouched");
+            assert_eq!(f & 0x0FFF_FFFF & !WET_BITS & !CHARGED_BIT, base, "mood {mood}: the face, shade and place are untouched");
             assert_eq!((f >> 3) & 3, u32::from((mood >> 4) & 3), "mood {mood}: the wet level");
         }
         // char in bits 28-29, the sky-exposed top in 30, snow in 31
@@ -2106,6 +2114,40 @@ mod packed_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_charged_bit_is_face_bit_6_and_with_mood_sets_and_clears_it() {
+        let base = pack_face([0.0, 1.0, 0.0], 0.5) | 3 << 16 | 2 << 22;
+        assert_eq!(CHARGED_BIT, 1 << 6, "bit 6 is free (5 is the shaped flag, 7 is unused)");
+        let lit = with_mood(base, 0b100_0000);
+        assert_eq!(lit & CHARGED_BIT, CHARGED_BIT, "a charged mood sets the bit");
+        assert_eq!(with_mood(0, 0b100_0000), CHARGED_BIT, "and nothing else");
+        // the other moods keep it out, and a later mood that is charged sets it again
+        assert_eq!(with_mood(lit, 0) & CHARGED_BIT, 0, "a mood without charge clears it");
+        assert_eq!(with_mood(lit, 0b100_1011) & CHARGED_BIT, CHARGED_BIT, "it survives a mood that keeps it");
+        assert_eq!(with_mood(lit, 0b100_1011), with_mood(base, 0b100_1011), "the same mood gives the same word, whatever was set before");
+        assert_eq!(with_mood(0, 0x80), 0, "bit 7 of the mood is not used");
+    }
+
+    #[test]
+    fn a_charged_block_sets_its_faces_bit_and_only_its_faces() {
+        let pal = palette();
+        let (rects, mats) = index_and_rects();
+        let stone = pal.id("stone").unwrap();
+        // a 3 x 3 floor, its middle block charged (mood bit 6): its top and bottom are lit, its
+        // sides are hidden by the floor's other blocks, and no other block's face is
+        let at = |p: IVec3| if (0..3).contains(&p.x) && (0..3).contains(&p.z) && p.y == 0 { stone } else { 0 };
+        let cells: Vec<_> = (0..3).flat_map(|z| (0..3).map(move |x| (IVec3::new(x, 0, z), stone))).collect();
+        let mood = |p: IVec3| if p == IVec3::new(1, 0, 1) { 0b100_0000 } else { 0 };
+        let mesh = mesh_cells(cells, at, mood, &pal, &rects, &mats, true).opaque.into_packed_mesh();
+        let Some(bevy::mesh::VertexAttributeValues::Uint32(f)) = mesh.attribute(ATTRIBUTE_BLOCK_FACE) else { panic!("face") };
+        let quads: Vec<&[u32]> = f.chunks(4).collect();
+        let lit: Vec<_> = quads.iter().filter(|q| q[0] & CHARGED_BIT != 0).collect();
+        assert!(lit.iter().all(|q| q.iter().all(|v| v & CHARGED_BIT != 0)), "a quad's four vertices agree");
+        let lit_tops = lit.iter().filter(|q| q[0] & 7 == 4).count();
+        assert_eq!(lit_tops, 1, "the charged block's top is lit");
+        assert!(lit.len() < quads.len(), "and most faces are not");
     }
 
     #[test]

@@ -3,9 +3,10 @@
 // holds which of the six faces this is (bits 0-2, in the mesher's FACES order), the wet level
 // (bits 3-4), the corner's shading (bits 8-15) and where the vertex is across the face, in
 // blocks (bits 16-21 along u, 22-27 along v: a merged face spans several), or in sixteenths of a
-// block when bit 5 is set (a shaped block's face, whose edges are not on whole blocks). The normal and
-// tangent are the face's, rebuilt here; the shading and the mood (bits 28-31) become the vertex
-// colour, with the wet level folded into the char's green. `uv` is the place on the texture: the
+// block when bit 5 is set (a shaped block's face, whose edges are not on whole blocks); bit 6 is
+// the charged flag (a lit face). The normal and tangent are the face's, rebuilt here; the shading
+// and the mood (bits 28-31) become the vertex colour, with the wet level folded into the char's
+// green and the charged flag folded into the sky flag's blue (see below). `uv` is the place on the texture: the
 // position projected on the face's u and v, in metres, so one texture covers 1 m (4 x 4 blocks)
 // and a merged face continues across its blocks. `uv_b.x` carries the slot as a float (the layer
 // in the material arrays, block.wesl rounds it back).
@@ -81,7 +82,11 @@ fn vertex(v: BlockVertex) -> VertexOutput {
     let mood = (v.face >> 28u) & 15u;
     let wet = (v.face >> 3u) & 3u;
     let char_wet = (mood & 3u) + 4u * wet;
-    out.color = vec4<f32>(shade, f32(char_wet) / 15.0, f32((mood >> 2u) & 1u), f32((mood >> 3u) & 1u));
+    // blue holds two flags as (sky + 2 * charged) / 3: bit 0 the sky-exposed top, bit 1 charged.
+    // Thirds, not 0 or 1, so a second flag fits; block.wesl rounds them back. Alpha stays the snow flag.
+    let charged = (v.face >> 6u) & 1u;
+    let sky_charge = f32(((mood >> 2u) & 1u) + 2u * charged) / 3.0;
+    out.color = vec4<f32>(shade, f32(char_wet) / 15.0, sky_charge, f32((mood >> 3u) & 1u));
     @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     out.instance_index = v.instance_index;
     @if(VISIBILITY_RANGE_DITHER)

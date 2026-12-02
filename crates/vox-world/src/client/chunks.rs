@@ -255,17 +255,24 @@ pub fn wet_level(value: u16) -> u8 {
     }
 }
 
+/// The mood bits a block's states give its opaque faces (`blocks::with_mood`): the char level,
+/// the snow bit, the wet level and the charged bit. Charged is one bit, so any strength sets it.
+pub fn state_mood(char_value: u16, snow: u16, wet: u16, charged: u16) -> u8 {
+    char_mood(char_value) | u8::from(snow > 0) << 3 | wet_level(wet) << 4 | u8::from(charged > 0) << 6
+}
+
 /// Whether a state changing from `old` to `new` changes what the chunk's opaque mesh shows: the
-/// char level, the snow bit or the wet level. Burning draws in the fire overlay (no remesh);
-/// PlantChar is drawn by the plant (no remesh). Charged does not draw yet (no remesh until its
-/// lit drawing step).
+/// char level, the snow bit, the wet level, or Charged turning on or off (one bit in the mesh, so
+/// a change of strength does not remesh). Burning draws in the fire overlay (no remesh);
+/// PlantChar is drawn by the plant (no remesh).
 pub fn state_marks(old: u16, new: u16, kind: vox_core::state::Kind) -> bool {
     use vox_core::state::Kind;
     match kind {
         Kind::Char => char_mood(old) != char_mood(new),
         Kind::Snow => (old > 0) != (new > 0),
         Kind::Wet => wet_level(old) != wet_level(new),
-        Kind::Burning | Kind::PlantChar | Kind::Charged => false,
+        Kind::Charged => (old > 0) != (new > 0),
+        Kind::Burning | Kind::PlantChar => false,
     }
 }
 
@@ -331,9 +338,13 @@ pub(super) fn spawn_chunk(
             return m;
         }
         let c = p.to_array();
-        let snow = u8::from(w.view.state(c, vox_core::state::Kind::Snow) > 0) << 3;
-        let wet = wet_level(w.view.state(c, vox_core::state::Kind::Wet)) << 4;
-        let m = char_mood(w.view.state(c, vox_core::state::Kind::Char)) | snow | wet;
+        use vox_core::state::Kind;
+        let m = state_mood(
+            w.view.state(c, Kind::Char),
+            w.view.state(c, Kind::Snow),
+            w.view.state(c, Kind::Wet),
+            w.view.state(c, Kind::Charged),
+        );
         last_mood.set((p, m));
         m
     };
@@ -422,5 +433,25 @@ mod mood_tests {
         assert!(state_marks(5, 0, Kind::Snow), "snow melts");
         assert!(!state_marks(0, 200, Kind::Burning), "fire is an overlay");
         assert!(!state_marks(0, 5, Kind::PlantChar), "plants are drawn by the plant");
+    }
+
+    #[test]
+    fn a_charge_on_or_off_remeshes_and_a_change_of_strength_does_not() {
+        assert!(state_marks(0, 1, Kind::Charged), "a charge arrives: the lit face shows");
+        assert!(!state_marks(3, 9, Kind::Charged), "a stronger charge is the same bit");
+        assert!(state_marks(4, 0, Kind::Charged), "the charge leaves");
+    }
+
+    #[test]
+    fn a_charged_state_sets_the_mood_bit_at_any_strength() {
+        assert_eq!(state_mood(0, 0, 0, 0), 0, "no states, no mood");
+        assert_eq!(state_mood(0, 0, 0, 1), 0b100_0000, "the lowest strength sets the bit");
+        assert_eq!(state_mood(0, 0, 0, 15), 0b100_0000, "and the highest");
+        assert_eq!(
+            crate::blocks::with_mood(0, state_mood(0, 0, 0, 7)) & crate::blocks::CHARGED_BIT,
+            crate::blocks::CHARGED_BIT,
+            "and the face carries it"
+        );
+        assert_eq!(state_mood(200, 5, 6, 0), char_mood(200) | 0b1000 | (wet_level(6) << 4), "the other states are as before");
     }
 }
