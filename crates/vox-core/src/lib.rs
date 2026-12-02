@@ -3,6 +3,7 @@
 //! - [`world`]: blocks in 32³ chunks, the world's bounds, edits and the checks on them.
 //! - [`ray`]: which block the crosshair is on (a voxel walk).
 //! - [`body`]: moving a box through the blocks (walking, falling, bumping into walls).
+//! - [`circuit`]: how charge moves through blocks in a tick (the solver, its rules and timers).
 //! - [`level`]: reading a level file (boxes of blocks) into a world.
 //! - [`wire`]: the messages between a world server and its players.
 //! - [`auth`]: sign-in tokens from the directory, checked by world servers.
@@ -25,6 +26,7 @@
 pub mod auth;
 pub mod biome;
 pub mod body;
+pub mod circuit;
 pub mod edit;
 pub mod entitle;
 pub mod entity;
