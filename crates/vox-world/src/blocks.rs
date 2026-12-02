@@ -72,6 +72,17 @@ pub struct BlockDef {
     /// how much rain it drinks, 0-1: what it doesn't stands in puddles in its dips
     #[serde(default)]
     pub soak: f32,
+    /// the material's name in the material index (`materials::MaterialIndex`); nothing draws
+    /// from it yet
+    #[serde(default)]
+    pub material: Option<String>,
+    /// a colour (rgb) multiplied into the material's colour, so one photo can serve several
+    /// blocks; nothing reads it yet
+    #[serde(default)]
+    pub tint: Option<[f32; 3]>,
+    /// labels for rules to read; nothing reads them yet
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 fn rough() -> f32 {
@@ -1280,6 +1291,21 @@ pub fn sky_mesh() -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_def_reads_material_tint_and_tags() {
+        let f: BlocksFile = serde_json::from_str(include_str!("../../../data/blocks.json")).expect("data/blocks.json parses");
+        assert!(f.blocks.iter().any(|b| b.name == "grass"));
+        let b: BlockDef = serde_json::from_str(
+            r#"{"name": "cloth_red", "top": "cloth", "material": "cloth", "tint": [0.5, 0.25, 1.0], "tags": ["metal"]}"#,
+        )
+        .expect("parses");
+        assert_eq!(b.material.as_deref(), Some("cloth"));
+        assert_eq!(b.tint, Some([0.5, 0.25, 1.0]));
+        assert_eq!(b.tags, vec!["metal".to_string()]);
+        let plain: BlockDef = serde_json::from_str(r#"{"name": "x", "top": "x"}"#).expect("parses");
+        assert!(plain.material.is_none() && plain.tint.is_none() && plain.tags.is_empty());
+    }
 
     #[test]
     fn tile_average_is_linear_light() {
