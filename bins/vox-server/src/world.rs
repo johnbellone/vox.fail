@@ -222,6 +222,8 @@ fn read_margin(path: &std::path::Path, at: [i32; 2], is_x: bool, lo: i32, hi: i3
     }
     let e = |e: rusqlite::Error| e.to_string();
     let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(e)?;
+    // the world thread reads this: a busy writer means try again next minute, never a stall
+    db.busy_timeout(std::time::Duration::ZERO).map_err(e)?;
     // the two statements differ only in the column, which is a constant here, never input
     let sql = if is_x {
         "SELECT x, y, z, version, data FROM chunks WHERE x BETWEEN ?1 AND ?2"
@@ -1565,8 +1567,14 @@ impl WorldState {
         let (sx0, sz0) = (i64::from(border.from[0]) * c, i64::from(border.from[1]) * c);
         let (ox, oz) = (i64::from(tile.at[0]) * c, i64::from(tile.at[1]) * c);
         let mut changed = Vec::new();
-        let mut dropped = 0usize;
+        let (mut dropped, mut over_cap) = (0usize, 0usize);
+        // the chunk rows this tile has: nothing above or below them can ever be wanted
+        let rows = chunk_y(self.cfg.bounds);
         for bc in border.chunks {
+            if !rows.contains(&bc.key[1]) {
+                dropped += 1;
+                continue;
+            }
             // the chunk in the sender's own keys: in its margin facing us, which is the side we are
             // on from it, turned round
             let (sx, sz) = (wrap(i64::from(bc.key[0]) - sx0, span), i64::from(bc.key[2]) - sz0);
@@ -1575,11 +1583,20 @@ impl WorldState {
             let (kx, kz) = (wrap(i64::from(bc.key[0]) - ox, span), i64::from(bc.key[2]) - oz);
             let near = |v: i64| (-20..=19).contains(&v);
             let outside = |v: i64| !(-16..=15).contains(&v);
-            if !facing || !near(kx) || !near(kz) || !(outside(kx) || outside(kz)) {
+            // and along the edge it must stay within the sender's own tile (a north neighbour can't
+            // speak for the diagonal tile's ground)
+            let own = |v: i64| (-16..=15).contains(&v);
+            let along = sides.iter().all(|d| if d[0] != 0 { own(sz) } else { own(sx) });
+            if !facing || !along || !near(kx) || !near(kz) || !(outside(kx) || outside(kz)) {
                 dropped += 1;
                 continue;
             }
             let key = ChunkKey([kx as i32, bc.key[1], kz as i32]);
+            // the same chunk again (a reconnect, or the offline read every minute) changes nothing:
+            // checked before decoding, which is the costly part
+            if self.neighbour_chunks.get(&key).is_some_and(|old| old.version == bc.version) {
+                continue;
+            }
             // empty data is air: the neighbour emptied the chunk
             let chunk = if bc.data.is_empty() {
                 let mut air = Chunk::filled(0);
@@ -1595,12 +1612,8 @@ impl WorldState {
                     }
                 }
             };
-            // the same chunk again (a reconnect, or the offline read every minute) changes nothing
-            if self.neighbour_chunks.get(&key).is_some_and(|old| old.version == chunk.version) {
-                continue;
-            }
             if self.neighbour_chunks.len() >= NEIGHBOUR_CHUNKS_MOST && !self.neighbour_chunks.contains_key(&key) {
-                dropped += 1;
+                over_cap += 1;
                 continue;
             }
             self.encoded.borrow_mut().remove(&key);
@@ -1610,6 +1623,9 @@ impl WorldState {
         }
         if dropped > 0 {
             eprintln!("{}: {dropped} chunk(s) from {from} were not in its margin or this tile's edge, and were dropped", self.cfg.name);
+        }
+        if over_cap > 0 {
+            eprintln!("{}: {over_cap} chunk(s) from {from} dropped: {NEIGHBOUR_CHUNKS_MOST} neighbours' chunks are kept at most", self.cfg.name);
         }
         // a view that was sent the old ground is sent the new one
         for k in changed {

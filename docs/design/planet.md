@@ -207,7 +207,7 @@ river, ice), `chunk.rs` (`Planet::chunk`, `Planet::fill`). What settled:
 
 ### Layer B: edits within 32 m
 
-- Over the neighbour link (`vox-server/src/neighbours.rs`, now heartbeat only), each tile sends
+- Over the neighbour link (`vox-server/src/neighbours.rs`), each tile sends
   its neighbour the edited chunks within 32 m of their shared edge on connect, and each edit
   there as it happens. The receiving tile lays them over its generated borrowed chunks and
   sends them to its players. This is the chunk part of `vox-7jh.2`.
@@ -220,8 +220,8 @@ message is refused by its tag before decoding, and anything over 1 KiB before th
 proved); each neighbour's outbox holds at most 256 messages and 16 MiB. A planet tile sends the
 edited chunks in its 4-chunk (32 m) margin facing a neighbour when their link comes up, and those
 edited each tick after that (a corner chunk to both edge neighbours, not the diagonal). The
-receiver checks the sender is the tile across an open edge and each chunk lies in the sender's
-facing margin, keeps it (capped at 8192), lays it over the borrowed ground and sends it again to
+receiver checks the sender is the tile across one of its edges, each chunk lies in the sender's
+facing margin within the sender's own tile and in this tile's rows, keeps it (capped at 8192), lays it over the borrowed ground and sends it again to
 views that had the chunk. Without a link, the neighbour's database (`tile_dir`, set by vox-host)
 is read read-only for its margin, then at most once a minute. Not yet: players across the edge,
 edits farther than 32 m (the far tiles stay generated), a restore's margin chunks before the

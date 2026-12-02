@@ -606,8 +606,8 @@ impl Server {
     }
 
     /// Queue a border for neighbour `to`, sent over its link once it is up. False when `to` is
-    /// not a neighbour now. For tests and the host for now: the world thread does not queue
-    /// borders yet.
+    /// not a neighbour now. The world thread queues its own margins through the same links; this
+    /// is for tests and the host.
     pub fn send_border(&self, to: &str, border: vox_core::neighbour::Border) -> bool {
         self.links.send_border(to, border)
     }
