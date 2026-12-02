@@ -9,7 +9,7 @@ This repository also holds **Block Avatar**, an app that turns your voice into a
 character for live streams. It uses the same characters and blocks, so a stream's audience can
 follow the streamer into a world.
 
-![Through the Void's doorway, the yard on the other side](docs/screenshots/void.png)
+![Through a doorway, the yard on the other side](docs/screenshots/void.png)
 
 ## Why Vox
 
@@ -95,8 +95,9 @@ The latest version is 0.3.0 (see its [release notes](docs/releases/0.3.0.md)). E
 [0.2.1](docs/releases/0.2.1.md) and [0.2.0](docs/releases/0.2.0.md); each lists what changes for
 players, server runners and developers. Tagging a version builds the desktop game for Windows and Linux and deploys vox.fail.
 
-**What you can do today.** Walk through five worlds (the Void, the yard, the floating islands,
-the Dark Sea and orbit) and one dungeon (the Crypt). If you host worlds yourself you can also
+**What you can do today.** Visit five worlds: Limbo, where you wait before you spawn; the yard;
+the floating islands; the Dark Sea; and the station in orbit, the Hub. The Crypt, a dungeon for
+raid parties, has no doorway yet: its entrance moves to the planet. If you host worlds yourself you can also
 run large generated maps. Build with others, claim a
 plot, open doorways to other worlds, add friends, form groups and raid parties, and talk by
 voice. Sign in with Steam, Discord, or a name and password. Playing earns Authority, which pays
@@ -120,13 +121,14 @@ Known bugs are in [GitHub Issues](https://github.com/johnbellone/vox.fail/issues
 ## Quick start: walk around in Vox
 
 ```bash
-tools/dev/play-local.sh                                    # five local worlds, then the game in the Void
+tools/dev/play-local.sh                                    # five local worlds, then the game in Limbo
 tools/dev/play-local.sh --name Sam --model models/dog.glb  # your name and character
 ```
 
 That builds in release mode (the first build compiles Bevy and takes several minutes), starts
-the Void, the yard, the islands, the Dark Sea and orbit on your machine with guests allowed, and
-opens the game in the Void. Click to look round, WASD to walk, left click breaks, right click
+Limbo, the yard, the islands, the Dark Sea and orbit on your machine with guests allowed, and
+opens the game in Limbo. In Limbo you wait before you spawn: after 5 seconds press Jump, or wait
+a minute. Click to look round, WASD to walk, left click breaks, right click
 places, E for every block, hold Tab for the block wheel and G for emotes, Esc for the menu. A
 controller works too, with its own button hints. Walk into a doorway to cross to another world.
 If a port is taken by a leftover server, `pkill vox-server`.

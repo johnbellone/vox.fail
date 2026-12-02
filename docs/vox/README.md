@@ -10,7 +10,7 @@ vox.fail see [deploy/README.md](../../deploy/README.md); the design documents ar
 A Vox world is a shared block space that stays: what people build is kept.
 
 1. **Run a world:** `cargo run --release -p vox-server -- --listen 0.0.0.0:7780 --db
-   world.db`. A new database starts as **the Void** (`--seed data/levels/yard.json` for the
+   world.db`. A new database starts as **Limbo** (the default seed; `--seed data/levels/yard.json` for the
    yard, or any level); after that it's whatever was built. Ctrl-C saves.
    `http://<server>:7780/` says who's in.
 2. **Join:** `block_avatar --world ws://<server>:7780 --name Sam`.
@@ -29,14 +29,14 @@ changes for players and for running servers in 0.2 is in [the 0.2.0 release note
 
 ## Play Vox from a web page
 
-Players sign in on a web page, make their character there, and walk into the Void in the
+Players sign in on a web page, make their character there, and walk into the game in the
 browser, or download the desktop client.
 
 1. **Run the directory** (accounts, characters, the pages):
    `cargo run --release -p vox-directory -- --listen 0.0.0.0:7700`. It makes a signing key
    the first time (`directory.key`) and writes its public half to `directory.key.pub`.
-2. **Run the Void so it checks sign-ins:**
-   `vox-server --listen 0.0.0.0:7780 --db void.db --directory-key directory.key.pub`
+2. **Run Limbo so it checks sign-ins:**
+   `vox-server --listen 0.0.0.0:7780 --db limbo.db --directory-key directory.key.pub`
    (add `--guests` to let people in without signing in, as guests).
 3. **Build the browser client and the pages:** `tools/dev/build_web.sh` (puts the client in
    `apps/site/public/pkg`; needs the wasm32 target and wasm-bindgen-cli, see the script), then
@@ -44,7 +44,7 @@ browser, or download the desktop client.
 4. Open `http://<server>:7700/`: **Sign in with Steam** or **Sign in with Discord** (when the
    directory has them, below), or **New account** with a name and password; pick who you are (Blue first; some in several outfits) and what
    you wear (a hat, something on your face, something in your hand, seen on a turntable),
-   **Save character**, then **Enter the Void**. The browser needs WebGPU (current Chrome,
+   **Save character**, then **Play** (it takes you to Limbo). The browser needs WebGPU (current Chrome,
    Edge, Safari and Firefox have it).
 
 **Desktop instead:** copy your launch code on the start page and run
@@ -53,7 +53,7 @@ lasts a day. List downloads on the page with
 `--download "Windows=https://…/vox-client.zip"`. On vox.fail each release's image lists that
 release's own builds (`VOX_VERSION` in `deploy/docker/Dockerfile`).
 
-Worlds on the page come from `--world "The Void=:7780"` (repeatable; `:7780` is the page's own
+Worlds on the page come from `--world "limbo=Limbo=:7780"` (repeatable; `id=name=url`; `:7780` is the page's own
 host, that port; `/w/7780/ws` a path on it).
 
 **Steam and Discord sign-in:** start the directory with `--steam` and `--public-url <its
@@ -104,7 +104,7 @@ broken again, adds nothing. A block that fire burns out counts as broken, agains
 fire lit it. It can't be sent: it's spent on feats. **Claim a plot** (20): 64 × 64 blocks (16 m) around where you last stood (in the last week), at least 12 m from the spawn, up to six in a world, holding up to two portals, which only you, or a
 group you share it with, can build in. **Open a portal** (30): a doorway in your plot to another
 world. **Issue a currency** (100): a world's owner gives it its own coin, with a fixed supply,
-which anyone can then send to anyone. **Dungeons**: the Low Door, south of the Circle in the Void, leads into the Crypt. A doorway
+which anyone can then send to anyone. **Dungeons**: the Crypt's entrance moves to the planet; until then it has no doorway. A doorway
 whose url is `dungeon:<name>` leads to your raid party's own copy of that
 dungeon (`data/levels/dungeons/<name>.json`): nobody else can come in, and it's gone an hour
 later or once it has been empty for five minutes. A party opens at most three copies an hour,
@@ -119,9 +119,9 @@ together) and raid parties (up to 8).
 
 For this, worlds report to the directory: start the directory and each world server with the
 same `VOX_WORLD_SECRET`, give each world `--directory-url http://<directory>`, and list worlds
-on the directory as `--world "void=The Void=:7780"` (the id is the server's `--name`). The
+on the directory as `--world "limbo=Limbo=:7780"` (the id is the server's `--name`). The
 operators make someone a world's owner with
-`vox-directory --db directory.db --world … admin own-world void "Sam Hill"`.
+`vox-directory --db directory.db --world … admin own-world limbo "Sam Hill"`.
 
 **vox.fail** runs on Cloudflare: a Worker serves the pages and game files, and one container
 runs the directory and every world (`wss://vox.fail/w/<port>/ws`), asleep when nobody is
@@ -138,27 +138,31 @@ the right bumper the emote wheel. The
 show's hotkeys are off while you're in a world. Others appear as their own characters, moving as
 they move. Every control is listed in [the player help](../help/controls.md).
 
-**The Void** is the first world: an ethereal, flat, luminous space. A pale polished floor goes
-on for ever into bright fog, three moons faint in the light. You arrive in a circle of pale
-pillars with glowing tops. To the north stands the **First Gate**, a lone doorway; to the west
-the black **Ember Door**. Far off in the fog: a stair to nowhere, monoliths, empty doorframes.
-`tools/assets/build_void.py` makes it. The old floating islands in dark fog are now their own world
+**Limbo** (id `limbo`, port 7780) is the first world: the white place you wait in before you
+spawn. Its floor and sky are the same white, with no horizon; nothing stands there and you can't
+build there. You come here when you join, when you fall out of a world (where the world has
+`--limbo :7780`), and on **Respawn** (or `world:respawn`). After 5 seconds you may respawn (press
+Jump); after 60 seconds it happens by itself. From Limbo you go on to the station in orbit, the
+Hub. `tools/assets/build_limbo.py` makes it (`data/levels/limbo.json`). The old floating islands in dark fog are now their own world
 (`data/levels/islands.json`, `tools/assets/build_islands.py`).
 
-**Portals:** walk towards the First Gate and an echo of the yard fades into it, faint and pale
+**Portals:** walk towards a portal and an echo of its far side fades into it, faint and pale
 at first, solid close up; walk through and you're there, facing away from the doorway you
-come out of (no fade or other effect on the way). The Ember Door (west) shows the
-islands; the Tide Door (east) the dark sea, a stormy ocean rolling in big swells, whose Sky Door leads
-up to orbit: a station 250 km above the planet. A
+come out of (no fade or other effect on the way). The station in orbit (the Hub), 250 km
+above the planet, has the **Down Gate** to the Dark Sea and the **Ember Gate** to the islands. The
+islands' **Pale Door** and the Dark Sea's **Sky Door** lead back up to the station. A
 level lists its doorways under `"portals"` in its `"world"` object (where, which way, how big,
 which level, which server, and the matching point on the far side); `":7781"` means another
 port on the same host. To try them all (or run `tools/dev/play-local.sh`):
 
-    vox-server --listen 127.0.0.1:7780 --db void.db
-    vox-server --listen 127.0.0.1:7781 --db yard.db --seed data/levels/yard.json --name yard
-    vox-server --listen 127.0.0.1:7782 --db islands.db --seed data/levels/islands.json --name islands
-    vox-server --listen 127.0.0.1:7783 --db sea.db --seed data/levels/sea.json --name sea
-    vox-server --listen 127.0.0.1:7784 --db orbit.db --seed data/levels/orbit.json --name orbit
+    vox-server --listen 127.0.0.1:7780 --db limbo.db
+    vox-server --listen 127.0.0.1:7781 --db yard.db --seed data/levels/yard.json --name yard --limbo :7780
+    vox-server --listen 127.0.0.1:7782 --db islands.db --seed data/levels/islands.json --name islands --limbo :7780
+    vox-server --listen 127.0.0.1:7783 --db sea.db --seed data/levels/sea.json --name sea --limbo :7780
+    vox-server --listen 127.0.0.1:7784 --db orbit.db --seed data/levels/orbit.json --name orbit --limbo :7780
+
+Falling out of a world takes you to Limbo only where the world has `--limbo :7780` (play-local.sh
+gives it to the other four). Without it you're put back at the world's spawn.
 
 If nobody answers on the other side, you're put back where you were. `world:portal:<name>`
 goes through by command.
@@ -182,7 +186,7 @@ storm, windy, snow), `world:wind:8:270` (m/s, from the west), `world:humidity:0.
 `world:temperature:-3`.
 
 **How worlds look:** a sky drawn by a shader (sun, clouds and stars on earth; bright light in
-the void; dark fog and three veiled moons on the islands), the same sky lighting everything
+Limbo; dark fog and three veiled moons on the islands), the same sky lighting everything
 softly and showing in glass, metal and water, sun or moon shadows, haze as far as the weather
 lets you see, sunken mortar and cobbles (parallax), moving water, flickering flames, glowing
 magma, and the nearest lamps and fires lighting what's around them. On earth the time of day can

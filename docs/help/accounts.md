@@ -36,7 +36,7 @@ Then choose what you wear. You can pick:
 - something in your hand.
 
 You see your choices on a turntable before you save. Press **Save character** to keep them.
-Then press **Enter the Void** to go in.
+Then press **Play** to go in.
 
 The browser needs WebGPU. Current Chrome, Edge, Safari and Firefox have it.
 

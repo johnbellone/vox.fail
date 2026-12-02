@@ -8,7 +8,7 @@ the browser. You need WebGPU. Current Chrome, Edge, Safari and Firefox have it.
 ## How do I sign in?
 
 Open the start page and choose **Sign in with Steam**, **Sign in with Discord**, or **New
-account** with a name and password. Then pick your character and choose **Enter the Void**.
+account** with a name and password. Then pick your character and choose **Play**.
 
 ## How do I play on the desktop?
 
@@ -17,12 +17,13 @@ a day. To connect to another server, add `--world ws://host:7780/ws`.
 
 ## Where are worlds saved?
 
-When you run worlds locally, they save to `void.db`, `yard.db` and `islands.db` in the
+When you run worlds locally, they save to `limbo.db`, `yard.db`, `islands.db`, `sea.db` and `orbit.db` in the
 repository root. Git ignores these files.
 
 ## What are the worlds?
 
-The Void, the yard and the islands. Walk through a portal to reach another world. Portals
+Limbo (where you wait before you spawn), the yard, the islands, the Dark Sea and orbit. Walk
+through a portal to reach another world. Portals
 name their destination by port.
 
 ## What do the button hints show?

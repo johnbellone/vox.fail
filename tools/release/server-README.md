@@ -21,7 +21,7 @@ against the list that came in the download.
 
 ```bash
 bin/vox-directory --listen 127.0.0.1:7700 --db directory.db --key directory.key &
-bin/vox-server --listen 127.0.0.1:7780 --db void.db --directory-key directory.key.pub
+bin/vox-server --listen 127.0.0.1:7780 --db limbo.db --directory-key directory.key.pub
 ```
 
 Then open http://127.0.0.1:7700/. The full guide, with sign-in sites, secrets and the
