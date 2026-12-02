@@ -146,7 +146,15 @@ pub fn exists(p: &Path) -> bool {
 /// Ask for a file that isn't here yet (in the browser; on the desktop everything is).
 pub fn want(p: &Path) {
     if cfg!(target_arch = "wasm32") {
-        WANTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(key(p));
+        let k = key(p);
+        // a file already kept is not fetched again: a failed fetch would put an empty file over it
+        // (a pack's files are kept this way, and the page has no such URL). A failed fetch is
+        // empty, so asking again after one still works.
+        let kept = FETCHED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&k)).is_some_and(|b| !b.is_empty());
+        if kept {
+            return;
+        }
+        WANTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(k);
     }
 }
 

@@ -74,6 +74,9 @@ pub(crate) struct Active {
     pub merged: Merged,
     /// every range the world has reserved, lowest first
     pub entries: Vec<Entry>,
+    /// the unpacked folder of each pack the world requires now, by pack id: where its
+    /// `props/catalogue.json` and `props/<hash>.voxp` are read (`PropLibrary::add_pack`)
+    pub prop_folders: Vec<(String, std::path::PathBuf)>,
 }
 
 impl Active {
@@ -93,19 +96,15 @@ impl Active {
     }
 
     /// The packs a joining client is told of: the required ones, with their ranges. A pack with
-    /// no blocks has no range to send (a `PackRef` counts at least one id), so it is left out.
+    /// no blocks has no range to send: it goes as `offset` 0 and `count` 0, so a client still
+    /// loads it (for its props) and merges no blocks from it (content-packs.md, f).
     pub fn refs(&self) -> Vec<vox_core::wire::PackRef> {
         self.entries
             .iter()
-            .filter(|e| e.state == State::Required && !e.names.is_empty())
+            .filter(|e| e.state == State::Required)
             .filter_map(|e| {
-                Some(vox_core::wire::PackRef {
-                    id: e.id.clone(),
-                    version: e.version.clone(),
-                    blake3: e.blake3.clone(),
-                    offset: u16::try_from(e.offset).ok()?,
-                    count: u16::try_from(e.names.len()).ok()?,
-                })
+                let (offset, count) = if e.names.is_empty() { (0, 0) } else { (u16::try_from(e.offset).ok()?, u16::try_from(e.names.len()).ok()?) };
+                Some(vox_core::wire::PackRef { id: e.id.clone(), version: e.version.clone(), blake3: e.blake3.clone(), offset, count })
             })
             .collect()
     }
@@ -282,12 +281,14 @@ pub(crate) fn resolve(
     let ids: Vec<&str> = required.iter().map(|r| r.id.as_str()).collect();
     let table = table_of(&entries)?.with_required(&ids)?;
     let mut blocks = Vec::with_capacity(required.len());
+    let mut prop_folders = Vec::new();
     if !required.is_empty() {
         let Some(dir) = dir else {
             return Err(format!("it requires {} pack(s) but there is no --packs folder", required.len()));
         };
         for r in required {
             let (b, version) = load(dir, r)?;
+            prop_folders.push((r.id.clone(), dir.join(&r.blake3)));
             match entries.iter_mut().find(|e| e.id == r.id) {
                 Some(e) => {
                     if e.blake3 == r.blake3 {
@@ -318,7 +319,7 @@ pub(crate) fn resolve(
     }
     entries.sort_by_key(|e| e.offset);
     let merged = pack::merge(base_json, &table, &blocks)?;
-    Ok(Some(Active { merged, entries }))
+    Ok(Some(Active { merged, entries, prop_folders }))
 }
 
 /// The defined blocks of a merged palette as `(name, id)` pairs, for `build_palette`.
@@ -369,6 +370,7 @@ mod tests {
         let a = Active {
             merged: pack::merge("{\"blocks\":[]}", &RangeTable::default(), &[]).unwrap(),
             entries: vec![entry("cave-stone", 256, &["slate", "chalk"], State::Required), entry("lunar-dust", 511, &[], State::Removed)],
+            prop_folders: Vec::new(),
         };
         let row = a.row().unwrap();
         assert_eq!(read_row(Some(&row)).unwrap(), a.entries);
@@ -379,6 +381,51 @@ mod tests {
         assert_eq!((refs[0].offset, refs[0].count), (256, 2));
         assert!(vox_core::wire::sane_packs(&refs));
         assert!(a.identity().is_some());
+    }
+
+    #[test]
+    fn a_pack_with_props_alone_is_announced_with_no_range() {
+        let a = Active {
+            merged: pack::merge("{\"blocks\":[]}", &RangeTable::default(), &[]).unwrap(),
+            entries: vec![
+                entry("cave-stone", 256, &["slate"], State::Required),
+                entry("props-only", 511, &[], State::Required),
+                entry("props-gone", 766, &[], State::Removed),
+            ],
+            prop_folders: Vec::new(),
+        };
+        let refs = a.refs();
+        assert_eq!(refs.iter().map(|r| (r.id.as_str(), r.offset, r.count)).collect::<Vec<_>>(), [("cave-stone", 256, 1), ("props-only", 0, 0)]);
+        assert!(vox_core::wire::sane_packs(&refs));
+    }
+
+    #[test]
+    fn a_props_only_pack_is_required_announced_and_its_folder_kept() {
+        let dir = std::env::temp_dir().join(format!("vox-packs-props-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cat = br#"{"props":{}}"#;
+        let manifest = serde_json::json!({
+            "schema": 1, "id": "props-only", "version": "1.0.0", "kind": "content", "name": "Props",
+            "protocol": { "min": 1, "max": 99 },
+            "files": [{ "path": "props/catalogue.json", "sha256": vox_dist::sha256_hex(cat), "size": cat.len() }],
+        })
+        .to_string();
+        let hash = vox_dist::pack::pack_hash(manifest.as_bytes());
+        fs::create_dir_all(dir.join(&hash).join("props")).unwrap();
+        fs::write(dir.join(&hash).join("pack.json"), manifest).unwrap();
+        fs::write(dir.join(&hash).join("props/catalogue.json"), cat).unwrap();
+        let req = Required { id: "props-only".into(), blake3: hash.clone() };
+        let a = resolve(Some("{\"blocks\":[]}"), None, &[req], Some(&dir)).unwrap().expect("active");
+        let refs = a.refs();
+        assert_eq!(refs.iter().map(|r| (r.id.as_str(), r.offset, r.count)).collect::<Vec<_>>(), [("props-only", 0, 0)]);
+        assert!(vox_core::wire::sane_packs(&refs));
+        assert_eq!(a.prop_folders, vec![("props-only".to_string(), dir.join(&hash))]);
+        // dropped from the list, it is no longer announced and its props are no longer added
+        let saved = a.row().unwrap();
+        let b = resolve(Some("{\"blocks\":[]}"), Some(&saved), &[], Some(&dir)).unwrap().expect("active");
+        assert!(b.refs().is_empty());
+        assert!(b.prop_folders.is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

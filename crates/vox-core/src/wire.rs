@@ -78,9 +78,11 @@ pub struct PackRef {
     pub version: String,
     /// BLAKE3-256 of the pack's `pack.json` bytes: 64 lowercase hex
     pub blake3: String,
-    /// the first server id of the pack's range: `256 + 255 * k` for `k` below [`MAX_PACK_RANGES`]
+    /// the first server id of the pack's range: `256 + 255 * k` for `k` below [`MAX_PACK_RANGES`];
+    /// 0 exactly when `count` is 0 (a pack that adds no blocks has no range to name)
     pub offset: u16,
-    /// how many ids from `offset` the pack uses, 1 to [`PACK_RANGE`]
+    /// how many ids from `offset` the pack uses, 1 to [`PACK_RANGE`]; 0 for a pack of props alone
+    /// (content-packs.md section f)
     pub count: u16,
 }
 
@@ -100,8 +102,10 @@ impl PackRef {
         let offset_ok = self.offset as u32 >= PACK_BASE_IDS
             && start % PACK_RANGE == 0
             && start / PACK_RANGE < MAX_PACK_RANGES;
-        let count_ok = (1..=PACK_RANGE).contains(&(self.count as u32));
-        id_ok && version_ok && hash_ok && offset_ok && count_ok
+        // a pack with no blocks has no range: `offset` 0 and `count` 0 go together, and `offset` 0
+        // with blocks (or a range with none) is refused
+        let range_ok = if self.count == 0 { self.offset == 0 } else { offset_ok && self.count as u32 <= PACK_RANGE };
+        id_ok && version_ok && hash_ok && range_ok
     }
 }
 
@@ -137,11 +141,12 @@ pub fn sane_sources(v: &[PackSource]) -> bool {
 }
 
 /// Whether a [`ToClient::Packs`] list is one to use: no longer than [`MAX_PACKS`], every
-/// reference valid, and no pack id twice and no range twice (a world refuses such a list).
+/// reference valid, and no pack id twice and no range twice (a world refuses such a list). Packs
+/// with no blocks (`count` 0) have no range, so they all share offset 0 and only their ids differ.
 pub fn sane_packs(v: &[PackRef]) -> bool {
     v.len() <= MAX_PACKS
         && v.iter().all(PackRef::valid)
-        && v.iter().enumerate().all(|(i, a)| v[..i].iter().all(|b| a.id != b.id && a.offset != b.offset))
+        && v.iter().enumerate().all(|(i, a)| v[..i].iter().all(|b| a.id != b.id && (a.count == 0 || a.offset != b.offset)))
 }
 
 /// Whether a [`ToClient::State`] is one to apply: no longer than [`MAX_STATE_CHANGES`].
@@ -664,8 +669,14 @@ mod tests {
         bad(&|p| p.offset = 257);
         bad(&|p| p.offset = 256 + 255 * 64);
         bad(&|p| p.offset = u16::MAX);
-        bad(&|p| p.count = 0);
         bad(&|p| p.count = 256);
+        // a pack with no blocks: offset 0 and count 0 together, never one without the other
+        bad(&|p| p.count = 0);
+        let props_only = PackRef { offset: 0, count: 0, ..good.clone() };
+        assert!(props_only.valid());
+        assert!(!PackRef { offset: 256, ..props_only.clone() }.valid(), "a range with no blocks");
+        assert!(!PackRef { offset: 0, count: 1, ..props_only.clone() }.valid(), "blocks with no range");
+        assert!(!PackRef { offset: 1, ..props_only }.valid());
     }
 
     #[test]
@@ -678,7 +689,17 @@ mod tests {
         assert!(!sane_packs(&long));
         assert!(!sane_packs(&[pack("same", 0), pack("same", 1)]), "one id twice");
         assert!(!sane_packs(&[pack("one-one", 0), pack("two-two", 0)]), "one range twice");
-        assert!(!sane_packs(&[PackRef { count: 0, ..pack("none", 0) }]));
+        assert!(!sane_packs(&[PackRef { count: 0, ..pack("none", 0) }]), "a range with no blocks");
+    }
+
+    #[test]
+    fn packs_with_no_blocks_may_share_offset_zero() {
+        let props = |id: &str| PackRef { offset: 0, count: 0, ..pack(id, 0) };
+        assert!(sane_packs(&[props("props-one")]));
+        assert!(sane_packs(&[props("props-one"), pack("cave-stone", 0), props("props-two")]));
+        assert!(!sane_packs(&[props("props-one"), props("props-one")]), "one id twice");
+        let m = ToClient::Packs { required: vec![props("props-one")] };
+        assert_eq!(decode::<ToClient>(&encode(&m)).unwrap(), m);
     }
 
     #[test]

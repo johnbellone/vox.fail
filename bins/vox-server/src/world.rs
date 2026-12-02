@@ -225,6 +225,10 @@ impl WorldState {
             ents.seed(seed);
         }
         let mut props = props::PropLibrary::load(&cfg.props);
+        // a required pack's props are accepted too, under the pack's name; a pack not required has none
+        for (id, dir) in required.iter().flat_map(|a| &a.prop_folders) {
+            props.add_pack(id, dir);
+        }
         props.index_all(ents.map.iter().map(|(id, (_, c))| (*id, c)));
         let climate = match meta("climate").and_then(|c| serde_json::from_str::<Climate>(&c).ok()) {
             Some(c) if !fresh => c.sane(),

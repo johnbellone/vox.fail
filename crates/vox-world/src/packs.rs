@@ -250,6 +250,17 @@ pub struct Loaded {
     pub blocks: Option<PackBlocks>,
     /// where its files are
     pub root: PathBuf,
+    /// its props' catalogue and palette, if it lists `props/catalogue.json` (section j)
+    pub props: Option<PropFiles>,
+}
+
+/// The bytes of a pack's `props/catalogue.json` and, if it has one, `props/palette.json`. They
+/// were checked against the pins in `pack.json` before they were kept; the blobs they name are
+/// read from `<root>/props/<hash>.voxp` when a prop is shown (`crate::props`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropFiles {
+    pub catalogue: Vec<u8>,
+    pub palette: Option<Vec<u8>>,
 }
 
 /// Where a load stands.
@@ -479,12 +490,26 @@ impl Loader {
         } else {
             None
         };
+        // read only what the manifest lists, so a stray file in the store is never used
+        let listed = |path: &str| m.files.iter().any(|f| f.path == path);
+        let props = if listed("props/catalogue.json") {
+            let catalogue = store.get(&want.blake3, "props/catalogue.json").ok_or_else(|| self.why(i, "props/catalogue.json can't be read"))?;
+            let palette = if listed("props/palette.json") {
+                // listed but unreadable: the same refusal as the catalogue, not a silent base palette
+                Some(store.get(&want.blake3, "props/palette.json").ok_or_else(|| self.why(i, "props/palette.json can't be read"))?)
+            } else {
+                None
+            };
+            Some(PropFiles { catalogue, palette })
+        } else {
+            None
+        };
         let n = blocks.as_ref().map_or(0, |b| b.names().len());
         if want.count.is_some_and(|c| usize::from(c) != n) {
             return Err(self.why(i, &format!("it has {n} blocks, the world counts on {}", want.count.unwrap_or(0))));
         }
         let root = store.root(&want.blake3);
-        self.jobs[i].phase = Phase::Done(Loaded { id: want.id, blake3: want.blake3, blocks, root });
+        self.jobs[i].phase = Phase::Done(Loaded { id: want.id, blake3: want.blake3, blocks, root, props });
         Ok(())
     }
 }
@@ -521,14 +546,25 @@ fn tile_header_ok(b: &[u8]) -> bool {
 
 /// The world's merged palette for `refs` and the tile folders its packs are read from. `base_json`
 /// is `data/blocks.json`. Each pack's range is the one its `offset` says (`256 + 255 * k`).
+///
+/// A pack the world gave no blocks (`count` 0, `offset` 0: a pack of props alone) has no range and
+/// adds nothing here. The props of every loaded pack are made known to `crate::props` once the
+/// merge has worked; no packs at all (the base set) clears them, so leaving a pack world drops its
+/// props.
 pub fn merge_loaded(base_json: &str, refs: &[PackRef], loaded: &[Loaded]) -> Result<(vox_core::pack::Merged, TileSources), String> {
-    let ks: serde_json::Map<String, serde_json::Value> =
-        refs.iter().map(|r| (r.id.clone(), serde_json::json!((usize::from(r.offset) - vox_core::pack::offset(0)) / vox_core::pack::RANGE))).collect();
-    let table: RangeTable = serde_json::from_value(serde_json::Value::Object(ks)).map_err(|e| e.to_string())?;
-    let blocks: Vec<PackBlocks> = loaded.iter().filter_map(|l| l.blocks.clone()).collect();
+    // `offset` 0 is only a props-only pack's, and `offset - 256` would underflow for it
+    let ks: serde_json::Map<String, serde_json::Value> = refs
+        .iter()
+        .filter(|r| r.count > 0)
+        .map(|r| (r.id.clone(), serde_json::json!((usize::from(r.offset) - vox_core::pack::offset(0)) / vox_core::pack::RANGE)))
+        .collect();
+    let table: RangeTable = serde_json::from_value(serde_json::Value::Object(ks.clone())).map_err(|e| e.to_string())?;
+    let with_blocks: Vec<&Loaded> = loaded.iter().filter(|l| ks.contains_key(&l.id)).collect();
+    let blocks: Vec<PackBlocks> = with_blocks.iter().filter_map(|l| l.blocks.clone()).collect();
     let merged = merge(base_json, &table, &blocks)?;
     let mut sources = TileSources::base_only();
-    sources.packs = loaded.iter().filter(|l| l.blocks.is_some()).map(|l| (l.id.clone(), l.root.join("blocks").join("tiles"))).collect();
+    sources.packs = with_blocks.iter().filter(|l| l.blocks.is_some()).map(|l| (l.id.clone(), l.root.join("blocks").join("tiles"))).collect();
+    crate::props::use_packs(loaded);
     Ok((merged, sources))
 }
 
@@ -790,5 +826,54 @@ pub(crate) mod tests {
         assert!(l.manifest(0, &j).unwrap_err().contains("version of the game"));
         let (l, j) = other("blocks/tiles/rock.png", "shaders/rock.wgsl");
         assert!(l.manifest(0, &j).unwrap_err().contains("not a file"));
+    }
+
+    /// Pack `props-only` 1.0.0: no blocks, a catalogue with one prop (hash `[0xEE; 16]`) and a palette.
+    fn props_only() -> (String, HashMap<String, Vec<u8>>) {
+        let mut cat = vox_format::prop::Catalogue::default();
+        let entry = vox_format::prop::CatalogueEntry { hash: vox_format::Hash([0xEE; 16]), name: "Crate".into(), tags: vec![] };
+        cat.props.insert("crate".into(), entry);
+        let files = vec![
+            ("props/catalogue.json".to_string(), cat.encode().unwrap()),
+            ("props/palette.json".to_string(), br#"{"1":{"version":1,"materials":[]}}"#.to_vec()),
+        ];
+        let listed: Vec<String> = files.iter().map(|(p, b)| format!(r#"{{"path":"{p}","sha256":"{}","size":{}}}"#, sha256_hex(b), b.len())).collect();
+        let pack_json = format!(
+            r#"{{"schema":1,"id":"props-only","version":"1.0.0","kind":"content","name":"Props","protocol":{{"min":15,"max":15}},"files":[{}]}}"#,
+            listed.join(",")
+        )
+        .into_bytes();
+        let hash = pack_hash(&pack_json);
+        let mut served = HashMap::new();
+        served.insert(format!("https://dir/api/packs/{hash}/files/pack.json"), pack_json);
+        for (p, b) in files {
+            served.insert(format!("https://dir/api/packs/{hash}/files/{p}"), b);
+        }
+        (hash, served)
+    }
+
+    #[test]
+    fn a_props_only_pack_loads_with_its_prop_files_and_merges_no_blocks() {
+        let (hash, served) = props_only();
+        let mut net = FakeNet { files: served, ..Default::default() };
+        let mut store = MemStore::default();
+        let mut w = want(&hash, Some(0));
+        w.id = "props-only".into();
+        let mut l = Loader::new(vec![w], "https://dir".into(), 0.0).unwrap();
+        let Poll::Done(loaded) = run(&mut l, &mut net, &mut store) else { panic!("not done") };
+        assert!(loaded[0].blocks.is_none());
+        let files = loaded[0].props.as_ref().expect("its prop files");
+        assert!(vox_format::prop::Catalogue::decode(&files.catalogue).is_ok());
+        assert!(files.palette.is_some());
+        // the server announces it with no range; merging it adds no block and does not underflow
+        let r = PackRef { id: "props-only".into(), version: "1.0.0".into(), blake3: hash.clone(), offset: 0, count: 0 };
+        let base = include_str!("../../../data/blocks.json");
+        let (merged, sources) = merge_loaded(base, &[r], &loaded).unwrap();
+        let (plain, _) = merge_loaded(base, &[], &[]).unwrap();
+        assert_eq!(merged.names, plain.names);
+        assert!(sources.packs.is_empty());
+        // a world that counts on blocks from a pack that has none is refused
+        let mut l = Loader::new(vec![Want { id: "props-only".into(), ..want(&hash, Some(1)) }], "https://dir".into(), 0.0).unwrap();
+        assert!(matches!(run(&mut l, &mut FakeNet { files: props_only().1, ..Default::default() }, &mut MemStore::default()), Poll::Failed(_)));
     }
 }
