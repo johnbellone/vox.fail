@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use bevy::math::IVec3;
 use vox_core::{BLOCK_M, CHUNK, ChunkKey, World};
-use vox_world::blocks::{self, Palette};
+use vox_world::blocks;
 use vox_world::files;
 
 /// Levels in the order they are printed.
@@ -347,17 +347,12 @@ fn print_parts(rows: &[Row]) {
 
 fn main() {
     let base = files::base();
-    let pal = Palette::load(&base.join("data/blocks.json")).expect("data/blocks.json");
-    let dir = base.join("assets/blocks/tiles");
-    let tiles = pal
-        .tiles()
-        .into_iter()
-        .map(|t| blocks::load_tile(&dir, &t).map(|px| (t, px)))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("block tiles");
-    let rects = blocks::build_atlas(&pal, &tiles).rects;
+    // the palette and atlas as the client builds them (a material's face needs no tile)
+    let index = blocks::read_index(&base);
+    let (pal, atlas) = blocks::load_palette_atlas(&base, &index).expect("data/blocks.json and its tiles");
+    let rects = atlas.rects;
     // the tables mesh_cells reads, built once for every level (the client builds them once too)
-    let tables = blocks::MeshTables::new(&pal, &rects, &vox_world::materials::MaterialIndex::empty());
+    let tables = blocks::MeshTables::new(&pal, &rects, &index);
 
     println!("mesh_profile: block {} m, chunk {} blocks, levels from data/levels", BLOCK_M, CHUNK);
     // MESH_PROFILE_LEVELS=sea,void runs only those levels; unset or empty runs all of them

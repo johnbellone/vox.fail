@@ -6,8 +6,10 @@
 //!   whether it's see-through (glass) or glows (lamp).
 //! - **Tiles** (`assets/blocks/tiles/`): a 128 x 128 colour PNG per tile, a `.height.png` for its
 //!   bumps and, for lamps, a `.glow.png`. `tools/assets/build_blocks.py` draws the built-in ones; any
-//!   tile can be repainted (keep it wrapping). At start they're packed into one atlas, with the
-//!   bumps turned into a normal map and the roughness into a roughness map.
+//!   tile can be repainted (keep it wrapping). At start the ones a face still names (glass, water
+//!   and fire) are packed into one atlas, with the bumps turned into a normal map and the roughness
+//!   into a roughness map. A face named as a material (`data/materials.json`) is drawn from the
+//!   material arrays and needs no tile.
 //! - **Levels** (`data/levels/<name>.json`, or `levels/` in your files folder): boxes of blocks.
 //!   A level is a set like the built-in ones: `set:yard`.
 //!
@@ -208,6 +210,34 @@ fn owner<'a>(pal: &'a Palette, tile: &str) -> Option<&'a BlockDef> {
     pal.defs.iter().find(|d| d.top == tile || d.side() == tile || d.bottom() == tile)
 }
 
+/// The material index, from `data/materials.json` under `base`. Empty (and noted) when the file is
+/// missing or does not read: the material arrays then fall back to one dummy layer.
+pub fn read_index(base: &Path) -> MaterialIndex {
+    match crate::files::read_string(&base.join("data/materials.json")) {
+        Some(text) => MaterialIndex::parse(&text).unwrap_or_else(|e| {
+            crate::note!("[blocks] {e}");
+            MaterialIndex::empty()
+        }),
+        None => MaterialIndex::empty(),
+    }
+}
+
+/// The palette and its atlas, from `base`, as `setup` builds them. A tile is read only when its name
+/// is not a material: a material's face is drawn from the material arrays, so it needs no tile.
+/// What is left (glass, water and fire, and any legacy name) goes into the atlas.
+pub fn load_palette_atlas(base: &Path, index: &MaterialIndex) -> Result<(Palette, Atlas), String> {
+    let pal = Palette::load(&base.join("data/blocks.json"))?;
+    let dir = base.join("assets/blocks/tiles");
+    let tiles = pal
+        .tiles()
+        .into_iter()
+        .filter(|t| index.slot(t).is_none())
+        .map(|t| load_tile(&dir, &t).map(|px| (t, px)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let atlas = build_atlas(&pal, &tiles);
+    Ok((pal, atlas))
+}
+
 pub fn build_atlas(pal: &Palette, tiles: &[(String, TilePixels)]) -> Atlas {
     let rows = tiles.len().div_ceil(COLS).max(1);
     let (w, h) = (COLS * CELL, rows * CELL);
@@ -322,13 +352,25 @@ pub fn tile_average(px: &TilePixels) -> [f32; 3] {
 }
 
 /// The far field's colour table, indexed by this palette's id: `[2 * id]` is the block's top
-/// colour, `[2 * id + 1]` its side colour (linear rgb, from `tile_average`). Alpha is the glow:
-/// the block's own `glow` strength (the near meshes' emissive is `glow` times the glow map). Id 0 (air) is zero, and so is any
-/// tile that can't be read (its error is noted).
+/// colour, `[2 * id + 1]` its side colour (linear rgb). Alpha is the glow: the block's own `glow`
+/// strength (the near meshes' emissive is `glow` times the glow map). Id 0 (air) is zero.
+///
+/// A face named as a material takes the material's `average` from the index (the faces the arrays
+/// draw). A name that is not a material is a legacy tile (glass, water and fire, whose meshes still
+/// draw the atlas): its tile's average, from its PNG. A tile that can't be read is zero (its error
+/// is noted). This reads the index from the game's data; `block_colours_with` takes it as given.
 pub fn block_colours(pal: &Palette, dir: &Path) -> Vec<[f32; 4]> {
+    block_colours_with(pal, dir, &read_index(&crate::files::base()))
+}
+
+/// [`block_colours`] with the material index given.
+pub fn block_colours_with(pal: &Palette, dir: &Path, materials: &MaterialIndex) -> Vec<[f32; 4]> {
     let mut out = vec![[0.0f32; 4]; 2 * (pal.defs.len() + 1)];
     let mut seen: HashMap<String, Option<[f32; 3]>> = HashMap::new();
     let mut colour = |name: &str| -> Option<[f32; 3]> {
+        if let Some(row) = materials.slot(name).and_then(|s| materials.row(s)) {
+            return Some(row.average);
+        }
         if let Some(c) = seen.get(name) {
             return *c;
         }
@@ -938,9 +980,9 @@ struct Tiles {
 /// slot of its face name when that name is a material in the index (grass: a grass top, dirt
 /// sides); otherwise the block's `material` slot; otherwise slot 0. A face is drawn when the
 /// atlas has its tile or its name is a material; a material with no atlas tile has a zero rect.
-/// The glass, water, flame and avatar meshes read the rect: `setup` keeps the atlas tiles of every
-/// face name that is not a material (or that still has its PNG), so glass, water and fire, which
-/// keep their tiles until P4.7, never meet a zero rect; a hand-built `rects` could.
+/// The glass, water, flame and avatar meshes read the rect: `setup` builds the atlas from the face
+/// names that are not materials, so glass, water and fire, which keep their tiles, never meet a
+/// zero rect; a hand-built `rects` could.
 fn tiles(pal: &Palette, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> Vec<Tiles> {
     let mut out = vec![Tiles::default()];
     for d in &pal.defs {
@@ -1089,29 +1131,10 @@ pub fn setup(
     mut flame_mats: ResMut<Assets<FlameMaterial>>,
 ) {
     let base = crate::files::base();
-    // the material index (`data/materials.json`), read first: a face may name a material instead
-    // of an atlas tile (block-catalogue.md P4), and such a face needs no tile PNG
-    let index = match crate::files::read_string(&base.join("data/materials.json")) {
-        Some(text) => crate::materials::MaterialIndex::parse(&text).unwrap_or_else(|e| {
-            crate::note!("[blocks] {e}");
-            crate::materials::MaterialIndex::empty()
-        }),
-        None => crate::materials::MaterialIndex::empty(),
-    };
-    let made = (|| -> Result<(Palette, Atlas), String> {
-        let pal = Palette::load(&base.join("data/blocks.json"))?;
-        let dir = base.join("assets/blocks/tiles");
-        // a name that is a material is skipped when it has no tile: the arrays draw it. The atlas
-        // still feeds glass, water and fire, which keep their tiles until the atlas is retired (P4.7)
-        let tiles = pal
-            .tiles()
-            .into_iter()
-            .filter(|t| index.slot(t).is_none() || crate::files::exists(&dir.join(format!("{t}.png"))))
-            .map(|t| load_tile(&dir, &t).map(|px| (t, px)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let atlas = build_atlas(&pal, &tiles);
-        Ok((pal, atlas))
-    })();
+    // the material index, read first: a face may name a material instead of an atlas tile
+    // (block-catalogue.md P4), and such a face needs no tile PNG
+    let index = read_index(&base);
+    let made = load_palette_atlas(&base, &index);
     let (palette, rects, solid, glass, world_solid, water, status, materials) = match made {
         Ok((pal, a)) => {
             let (w, h) = (a.width, a.height);
@@ -1373,6 +1396,17 @@ pub fn sky_mesh() -> Mesh {
         .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]))
 }
 
+/// The palette, the material index and the atlas as `setup` builds them, from the repo's data
+/// (tests only). A test that meshes real faces needs the index too: a face named as a material has
+/// no tile, so meshing with an empty index draws nothing for it.
+#[cfg(test)]
+pub(crate) fn test_tables() -> (Palette, MaterialIndex, Atlas) {
+    let base = crate::files::base();
+    let index = read_index(&base);
+    let (pal, atlas) = load_palette_atlas(&base, &index).expect("data/blocks.json and its tiles");
+    (pal, index, atlas)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1418,9 +1452,16 @@ mod tests {
         assert!(cols[2 * lamp][3] > 0.0, "a lamp glows");
         let glow_k = pal.defs.iter().map(|d| d.glow).fold(0.0, f32::max);
         assert!(cols[2 * lamp][3] <= glow_k, "the glow is the block's own strength, as the near emissive uses it");
-        // grass: its top and its side are different tiles
+        // grass: its top and its side are different materials
         let grass = pal.id("grass").unwrap() as usize;
         assert_ne!(cols[2 * grass], cols[2 * grass + 1]);
+        // a material's colour is its index average; glass, a legacy tile, is its PNG's average
+        let index = read_index(&crate::files::base());
+        let avg = |n: &str| index.row(index.slot(n).unwrap()).unwrap().average;
+        assert_eq!(cols[2 * grass][..3], avg("grass_meadow")[..]);
+        assert_eq!(cols[2 * grass + 1][..3], avg("dirt_earth")[..]);
+        let glass = pal.id("glass").unwrap() as usize;
+        assert!(cols[2 * glass][..3].iter().any(|&c| c > 0.0), "glass has a colour from its tile");
     }
 
     fn palette() -> Palette {
@@ -1431,8 +1472,13 @@ mod tests {
     fn every_block_has_its_tiles() {
         let pal = palette();
         assert!(pal.defs.len() >= 16);
+        let index = read_index(&crate::files::base());
         let dir = crate::files::base().join("assets/blocks/tiles");
         for t in pal.tiles() {
+            // a material is drawn from the arrays, so it has no tile to read here
+            if index.slot(&t).is_some() {
+                continue;
+            }
             let px = load_tile(&dir, &t).unwrap();
             assert_eq!(px.rgba.len(), TILE * TILE);
             let hmin = px.height.iter().copied().fold(1.0, f32::min);
@@ -1441,16 +1487,21 @@ mod tests {
         }
         assert!(pal.def(pal.id("glass").unwrap()).unwrap().glass);
         assert!(pal.def(pal.id("lamp").unwrap()).unwrap().glow > 0.0);
-        assert_eq!(pal.def(pal.id("grass").unwrap()).unwrap().bottom(), "dirt");
-        assert_eq!(pal.def(pal.id("grass").unwrap()).unwrap().side_covered.as_deref(), Some("dirt"));
+        assert_eq!(pal.def(pal.id("grass").unwrap()).unwrap().bottom(), "dirt_earth");
+        assert_eq!(pal.def(pal.id("grass").unwrap()).unwrap().side_covered.as_deref(), Some("dirt_earth"));
+        // only glass, water and fire still name atlas tiles; every other face is a material
+        let mut legacy: Vec<String> = pal.tiles().into_iter().filter(|t| index.slot(t).is_none()).collect();
+        legacy.sort();
+        assert_eq!(legacy, vec!["fire", "glass", "water"]);
     }
 
     #[test]
     fn atlas_layout() {
-        let pal = palette();
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let a = build_atlas(&pal, &tiles);
+        let (_, _, a) = test_tables();
+        // the atlas holds only the tiles of face names that are not materials
+        let mut names: Vec<String> = a.rects.keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, vec!["fire", "glass", "water"]);
         let bytes: usize = (0..MIPS).map(|m| (a.width >> m) * (a.height >> m) * 4).sum();
         assert_eq!(a.colour.len(), bytes);
         assert_eq!(a.normal.len(), bytes);
@@ -1474,16 +1525,15 @@ mod tests {
         let cells = load_level(lvl, &pal).unwrap();
         assert_eq!(cells.len(), 5, "air took one out");
         assert!(load_level(r#"{"boxes":[{"block":"unobtainium","from":[0,0,0],"to":[0,0,0]}]}"#, &pal).is_err());
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let rects = build_atlas(&pal, &tiles).rects;
+        let (_, mats, atlas) = test_tables();
+        let rects = atlas.rects;
         // a lone block: six faces; two touching: ten
         let one: HashMap<_, _> = [(IVec3::ZERO, pal.id("bricks").unwrap())].into();
-        assert_eq!(mesh_level(&one, &pal, &rects, &MaterialIndex::empty()).opaque.faces(), 6);
+        assert_eq!(mesh_level(&one, &pal, &rects, &mats).opaque.faces(), 6);
         let two: HashMap<_, _> = [(IVec3::ZERO, 2), (IVec3::X, 2)].into();
-        assert_eq!(mesh_level(&two, &pal, &rects, &MaterialIndex::empty()).opaque.faces(), 10);
+        assert_eq!(mesh_level(&two, &pal, &rects, &mats).opaque.faces(), 10);
         // glass, glass, stone in a row: the glass pane shows no inner face, stone shows the face behind the glass
-        let Meshes { opaque: o, glass: g, .. } = mesh_level(&cells, &pal, &rects, &MaterialIndex::empty());
+        let Meshes { opaque: o, glass: g, .. } = mesh_level(&cells, &pal, &rects, &mats);
         assert_eq!(g.faces(), 9, "two panes: 12 faces, less the 2 between them and the 1 against the stone");
         assert!(o.faces() >= 6 + 6 + 6);
         // every face: tangent square to the normal, counter-clockwise outward, uv inside its tile
@@ -1496,19 +1546,20 @@ mod tests {
                 assert!(Vec3::from(*n).dot(Vec3::new(tg[0], tg[1], tg[2])).abs() < 1e-6);
             }
         }
-        // grass under grass: the lower block's sides are dirt, the top one's keep the grass edge
+        // grass under grass: the lower block's sides are its side_covered material, the top one's are
+        // its side material. The data names dirt_earth for both, so sand stands in for the covered
+        // sides here, to see which of the two is drawn.
+        let mut pal = pal;
         let g = pal.id("grass").unwrap();
+        pal.defs[g as usize - 1].side_covered = Some("sand_beach".to_string());
         let stack: HashMap<_, _> = [(IVec3::ZERO, g), (IVec3::Y, g)].into();
-        let m = mesh_level(&stack, &pal, &rects, &MaterialIndex::empty()).opaque;
-        let in_tile = |uv: [f32; 2], t: &str| {
-            let r = rects[t];
-            uv[0] >= r[0] - 1e-6 && uv[0] <= r[2] + 1e-6 && uv[1] >= r[1] - 1e-6 && uv[1] <= r[3] + 1e-6
-        };
+        let m = mesh_level(&stack, &pal, &rects, &mats).opaque;
+        let slot = |name: &str| mats.slot(name).expect("a material");
         // positions are in metres: look near the foot of the lower block and of the upper one
         let b = vox_core::BLOCK_M;
-        let side_tiles = |y: f32, t: &str| m.pos.iter().zip(&m.uv).zip(&m.nrm).filter(|((p, uv), n)| n[1] == 0.0 && (p[1] - y).abs() < 0.6 * b && in_tile(**uv, t)).count();
-        assert!(side_tiles(0.25 * b, "dirt") > 0 && side_tiles(0.25 * b, "grass_side") == 0, "lower block: dirt sides");
-        assert!(side_tiles(1.25 * b, "grass_side") > 0, "upper block: grass sides");
+        let side_slots = |y: f32, s: u32| m.pos.iter().zip(&m.slot).zip(&m.nrm).filter(|((p, sl), n)| n[1] == 0.0 && (p[1] - y).abs() < 0.6 * b && **sl == s).count();
+        assert!(side_slots(0.25 * b, slot("sand_beach")) > 0 && side_slots(0.25 * b, slot("dirt_earth")) == 0, "lower block: covered sides");
+        assert!(side_slots(1.25 * b, slot("dirt_earth")) > 0, "upper block: side");
         // corner shading: a block on a floor is darker where it meets the floor
         let mut floor: HashMap<IVec3, u16> = HashMap::new();
         for x in -1..=1 {
@@ -1517,7 +1568,7 @@ mod tests {
             }
         }
         floor.insert(IVec3::new(0, 1, 0), 2);
-        let m = mesh_level(&floor, &pal, &rects, &MaterialIndex::empty()).opaque;
+        let m = mesh_level(&floor, &pal, &rects, &mats).opaque;
         let dark = m.col.iter().filter(|c| c[0] < 1.0).count();
         assert!(dark >= 8, "the floor darkens round the block's foot");
     }
@@ -1525,22 +1576,21 @@ mod tests {
     #[test]
     fn fire_is_flames() {
         let pal = palette();
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let rects = build_atlas(&pal, &tiles).rects;
+        let (_, mats, atlas) = test_tables();
+        let rects = atlas.rects;
         let fire = pal.id("fire").unwrap();
         assert!(pal.def(fire).unwrap().flame);
         // a fire beside a stone: the fire is four quads (two crossed, each both ways round) and
         // hides none of the stone's faces
         let cells: HashMap<_, _> = [(IVec3::ZERO, fire), (IVec3::X, pal.id("stone").unwrap())].into();
-        let m = mesh_level(&cells, &pal, &rects, &MaterialIndex::empty());
+        let m = mesh_level(&cells, &pal, &rects, &mats);
         assert_eq!(m.flame.faces(), 4);
         assert_eq!(m.opaque.faces(), 6);
         assert!(m.flame.uv.iter().all(|uv| (0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1])));
         // water: its surface sits below the block's top, and the stone beside it shows its face
         let water = pal.id("water").unwrap();
         let cells: HashMap<_, _> = [(IVec3::ZERO, water), (IVec3::X, pal.id("stone").unwrap())].into();
-        let m = mesh_level(&cells, &pal, &rects, &MaterialIndex::empty());
+        let m = mesh_level(&cells, &pal, &rects, &mats);
         assert_eq!(m.opaque.faces(), 6);
         assert_eq!(m.water.faces(), 5, "no face against the stone");
         let top = m.water.pos.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
@@ -1550,9 +1600,8 @@ mod tests {
     #[test]
     fn a_lake_keeps_one_face_per_side_and_its_bounds_cover_it() {
         let pal = palette();
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let rects = build_atlas(&pal, &tiles).rects;
+        let (_, mats, atlas) = test_tables();
+        let rects = atlas.rects;
         let (water, stone) = (pal.id("water").unwrap(), pal.id("stone").unwrap());
         // a 24 x 4 x 24 lake on a stone floor: water is not merged (its uv is one atlas tile per
         // face), so the count is the faces it shows: 24 x 24 tops and 4 x 4 x 24 sides
@@ -1565,7 +1614,7 @@ mod tests {
                 }
             }
         }
-        let m = mesh_level(&cells, &pal, &rects, &MaterialIndex::empty());
+        let m = mesh_level(&cells, &pal, &rects, &mats);
         assert_eq!(m.water.faces(), 24 * 24 + 4 * 4 * 24);
         // the bounds box every vertex, the top of the pool included (it sits below the block's top)
         let aabb = m.water.bounds().expect("a lake has vertices");
@@ -1586,6 +1635,8 @@ mod tests {
     fn a_level_held_as_chunks_meshes_as_the_map_does() {
         let pal = palette();
         let rects = HashMap::from([("stone".to_string(), [0.0, 0.0, 1.0, 1.0]), ("glass".to_string(), [0.0, 0.0, 1.0, 1.0])]);
+        // the real index: stone's top is the material stone_grey, drawn from the arrays
+        let mats = read_index(&crate::files::base());
         let level = r#"{"boxes": [
             {"block": "stone", "from": [-40, -1, -3], "to": [40, -1, 3]},
             {"block": "stone", "from": [28, 0, -2], "to": [36, 6, 2], "hollow": true},
@@ -1594,7 +1645,7 @@ mod tests {
         let map = load_level(level, &pal).unwrap();
         let world = load_level_world(level, &pal, None).unwrap();
         assert_eq!(world.count(), map.len());
-        let (a, b) = (mesh_level(&map, &pal, &rects, &MaterialIndex::empty()), mesh_world(&world, &pal, &rects, &MaterialIndex::empty()));
+        let (a, b) = (mesh_level(&map, &pal, &rects, &mats), mesh_world(&world, &pal, &rects, &mats));
         assert_eq!((a.opaque.faces(), a.glass.faces()), (b.opaque.faces(), b.glass.faces()));
         assert!(a.opaque.faces() > 0);
         // only a region: the floor's middle, nothing of the hut at x = 28 and beyond
@@ -1697,10 +1748,10 @@ mod packed_tests {
             .collect()
     }
 
-    fn stone_rects(pal: &Palette) -> HashMap<String, [f32; 4]> {
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        build_atlas(pal, &tiles).rects
+    /// The atlas's rectangles and the material index, as `setup` builds them.
+    fn index_and_rects() -> (HashMap<String, [f32; 4]>, MaterialIndex) {
+        let (_, mats, atlas) = test_tables();
+        (atlas.rects, mats)
     }
 
     /// A one-block level with a block made from `json` (a `BlockDef`), meshed without merging.
@@ -1792,13 +1843,13 @@ mod packed_tests {
     #[test]
     fn a_charred_top_does_not_merge_and_the_mood_is_packed() {
         let pal = palette();
-        let rects = stone_rects(&pal);
+        let (rects, mats) = index_and_rects();
         let stone = pal.id("stone").unwrap();
         // a 3 x 3 floor, its middle block charred (char 3 is the mood's bits 0-1)
         let at = |p: IVec3| if (0..3).contains(&p.x) && (0..3).contains(&p.z) && p.y == 0 { stone } else { 0 };
         let cells: Vec<_> = (0..3).flat_map(|z| (0..3).map(move |x| (IVec3::new(x, 0, z), stone))).collect();
         let mood = |p: IVec3| if p == IVec3::new(1, 0, 1) { 3 } else { 0 };
-        let mesh = mesh_cells(cells, at, mood, &pal, &rects, &MaterialIndex::empty(), true).opaque.into_packed_mesh();
+        let mesh = mesh_cells(cells, at, mood, &pal, &rects, &mats, true).opaque.into_packed_mesh();
         let tops = top_faces(&mesh);
         let charred: Vec<_> = tops.iter().filter(|t| t.0 == 3).collect();
         assert_eq!(charred.len(), 1, "the charred block's top is its own face");
@@ -1812,7 +1863,7 @@ mod packed_tests {
     #[test]
     fn a_wet_top_does_not_merge_with_dry_ones_but_a_level_does_merge() {
         let pal = palette();
-        let rects = stone_rects(&pal);
+        let (rects, mats) = index_and_rects();
         let stone = pal.id("stone").unwrap();
         let at = |p: IVec3| if (0..3).contains(&p.x) && (0..3).contains(&p.z) && p.y == 0 { stone } else { 0 };
         let cells = || (0..3).flat_map(|z| (0..3).map(move |x| (IVec3::new(x, 0, z), stone)));
@@ -1838,7 +1889,7 @@ mod packed_tests {
             [0, 0, 0] => 1 << 4,
             _ => 0,
         };
-        let mesh = mesh_cells(cells(), at, mood, &pal, &rects, &MaterialIndex::empty(), true).opaque.into_packed_mesh();
+        let mesh = mesh_cells(cells(), at, mood, &pal, &rects, &mats, true).opaque.into_packed_mesh();
         let tops = wet_tops(&mesh);
         assert!(tops.contains(&(3, 1)), "the level 3 top is one block: {tops:?}");
         assert!(tops.contains(&(1, 1)), "the level 1 top is one block: {tops:?}");
@@ -1847,7 +1898,7 @@ mod packed_tests {
         assert!(dry.len() < 7, "and they still merge: {} faces", dry.len());
         // the same level everywhere: one top over the whole floor
         let same = |_: IVec3| 2 << 4;
-        let tops = wet_tops(&mesh_cells(cells(), at, same, &pal, &rects, &MaterialIndex::empty(), true).opaque.into_packed_mesh());
+        let tops = wet_tops(&mesh_cells(cells(), at, same, &pal, &rects, &mats, true).opaque.into_packed_mesh());
         assert_eq!(tops, vec![(2, 9)], "one face for a level");
         // and the sides of the wet blocks carry no wet level (the first vertex of each quad)
         let Some(bevy::mesh::VertexAttributeValues::Uint32(f)) = mesh.attribute(ATTRIBUTE_BLOCK_FACE) else { panic!("face") };
@@ -1858,14 +1909,14 @@ mod packed_tests {
     #[test]
     fn a_top_under_a_roof_is_not_open_to_the_sky() {
         let pal = palette();
-        let rects = stone_rects(&pal);
+        let (rects, mats) = index_and_rects();
         let stone = pal.id("stone").unwrap();
         let mut cells: Vec<(IVec3, u16)> = (0..3).flat_map(|z| (0..3).map(move |x| (IVec3::new(x, 0, z), stone))).collect();
         // a roof over the middle block only, five blocks up
         cells.push((IVec3::new(1, 5, 1), stone));
         let solid = cells.clone();
         let at = move |p: IVec3| if solid.iter().any(|(q, _)| *q == p) { stone } else { 0 };
-        let mesh = mesh_cells(cells, at, |_| 0, &pal, &rects, &MaterialIndex::empty(), true).opaque.into_packed_mesh();
+        let mesh = mesh_cells(cells, at, |_| 0, &pal, &rects, &mats, true).opaque.into_packed_mesh();
         let tops = top_faces(&mesh);
         let under: u32 = tops.iter().filter(|t| t.1 == 0).map(|t| t.2).sum();
         let open: u32 = tops.iter().filter(|t| t.1 == 1).map(|t| t.2).sum();
@@ -1878,14 +1929,12 @@ mod packed_tests {
 mod merge_tests {
     use super::*;
 
-    fn level(name: &str) -> (Palette, HashMap<String, [f32; 4]>, HashMap<IVec3, u16>) {
+    fn level(name: &str) -> (Palette, MaterialIndex, HashMap<String, [f32; 4]>, HashMap<IVec3, u16>) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let pal = Palette::load(&root.join("data/blocks.json")).unwrap();
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| load_tile(&root.join("assets/blocks/tiles"), &t).map(|px| (t, px)).unwrap()).collect();
-        let atlas = build_atlas(&pal, &tiles);
+        let (pal, mats, atlas) = test_tables();
         let text = std::fs::read_to_string(root.join(format!("data/levels/{name}.json"))).unwrap();
         let cells = load_level(&text, &pal).unwrap();
-        (pal, atlas.rects, cells)
+        (pal, mats, atlas.rects, cells)
     }
 
     #[test]
@@ -1893,12 +1942,12 @@ mod merge_tests {
         // the yard is flat and built (most faces merge); the islands are crags, where shaded
         // corners keep faces apart so the shading stays right
         for (name, at_least) in [("yard", 0.6), ("islands", 0.2)] {
-            let (pal, rects, cells) = level(name);
+            let (pal, mats, rects, cells) = level(name);
             let mut keys: Vec<(IVec3, u16)> = cells.iter().map(|(p, b)| (*p, *b)).collect();
             keys.sort_by_key(|(p, _)| (p.y, p.z, p.x));
             let get = |p: IVec3| cells.get(&p).copied().unwrap_or(0);
-            let each = mesh_cells(keys.clone(), get, |_| 0, &pal, &rects, &MaterialIndex::empty(), false);
-            let merged = mesh_cells(keys, get, |_| 0, &pal, &rects, &MaterialIndex::empty(), true);
+            let each = mesh_cells(keys.clone(), get, |_| 0, &pal, &rects, &mats, false);
+            let merged = mesh_cells(keys, get, |_| 0, &pal, &rects, &mats, true);
             // the same area of solid surface, in blocks
             let area = |m: &MeshData| -> f32 {
                 m.idx.chunks(3).map(|t| {
@@ -1971,8 +2020,15 @@ mod mesh_equality_tests {
                         _ => def.side(),
                     },
                 };
-                let Some(rect) = rects.get(tile).copied() else { continue };
-                let slot = def.material.as_deref().and_then(|m| materials.slot(m)).unwrap_or(0);
+                // the rule of `tiles()`: a face named as a material takes its slot (else the block's
+                // material, else 0) and is drawn with a zero rect; any other name needs its atlas rect
+                let named = materials.slot(tile);
+                let slot = named.unwrap_or_else(|| def.material.as_deref().and_then(|m| materials.slot(m)).unwrap_or(0));
+                let rect = match (rects.get(tile).copied(), named) {
+                    (Some(rect), _) => rect,
+                    (None, Some(_)) => [0.0; 4],
+                    (None, None) => continue,
+                };
                 let r = Tile { slot, rect };
                 // the top of a pool sits a little below the block's top
                 let surface = def.liquid && !liquid(get(p + IVec3::Y));
@@ -2078,16 +2134,10 @@ mod mesh_equality_tests {
 
     #[test]
     fn patch_mesher_equals_the_reference() {
-        let mut pal = Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json");
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let rects = build_atlas(&pal, &tiles).rects;
-        // two materials: grass in layer 1, every other block in layer 0, so the merge has two
-        // kinds of face to keep apart (stone and grass are the opaque blocks of the field)
-        let mats = MaterialIndex::parse(r#"{"version": 1, "materials": [{"name": "stone_mat", "layer": 0}, {"name": "grass_mat", "layer": 1}]}"#).expect("index");
-        for d in pal.defs.iter_mut() {
-            d.material = Some(if d.name == "grass" { "grass_mat" } else { "stone_mat" }.to_string());
-        }
+        // the real palette and index: grass tops, dirt sides and stone tops are different layers, so
+        // the merge keeps grass and stone apart; glass, water and fire keep their legacy tiles
+        let (pal, mats, atlas) = test_tables();
+        let rects = atlas.rects;
         let (stone, grass, glass, water, fire) = (
             pal.id("stone").unwrap(),
             pal.id("grass").unwrap(),
@@ -2153,11 +2203,9 @@ mod mesh_equality_tests {
     #[test]
     fn cached_tables_equal_the_wrapper_on_yard_and_sea() {
         let base = crate::files::base();
-        let pal = Palette::load(&base.join("data/blocks.json")).expect("data/blocks.json");
-        let dir = base.join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let rects = build_atlas(&pal, &tiles).rects;
-        let tables = MeshTables::new(&pal, &rects, &MaterialIndex::empty());
+        let (pal, mats, atlas) = test_tables();
+        let rects = atlas.rects;
+        let tables = MeshTables::new(&pal, &rects, &mats);
         // a mood that changes from place to place, so the mood and roof bits are in the check
         let mood = |p: IVec3| (p.x.rem_euclid(16) as u8) | ((p.z.rem_euclid(2) as u8) << 3);
 
@@ -2166,7 +2214,7 @@ mod mesh_equality_tests {
         keys.sort_by_key(|(p, _)| (p.y, p.z, p.x));
         let get = |p: IVec3| yard.get(&p).copied().unwrap_or(0);
         for merge in [true, false] {
-            let wrapper = mesh_cells(keys.clone(), get, mood, &pal, &rects, &MaterialIndex::empty(), merge);
+            let wrapper = mesh_cells(keys.clone(), get, mood, &pal, &rects, &mats, merge);
             let cached = mesh_cells_with_tables(keys.clone(), get, mood, &tables, merge);
             same_meshes(&cached, &wrapper, merge);
         }
@@ -2195,7 +2243,7 @@ mod mesh_equality_tests {
             }
             let get = |p: IVec3| sea.get(p.to_array());
             for merge in [true, false] {
-                let wrapper = mesh_cells(cells.clone(), get, mood, &pal, &rects, &MaterialIndex::empty(), merge);
+                let wrapper = mesh_cells(cells.clone(), get, mood, &pal, &rects, &mats, merge);
                 let cached = mesh_cells_with_tables(cells.clone(), get, mood, &tables, merge);
                 same_meshes(&cached, &wrapper, merge);
                 if merge {

@@ -68,7 +68,15 @@ impl BlockIcons {
         }
         let pal = blocks.palette.as_ref()?;
         let def = pal.id(w.block_name(id)).and_then(|local| pal.def(local))?;
-        let h: Handle<Image> = assets.load(format!("blocks/tiles/{}.png", def.side()));
+        // a face that names a material shows that material's colour map; a legacy tile (glass,
+        // water, fire) its tile
+        let side = def.side();
+        let path = if blocks.materials.slot(side).is_some() {
+            format!("blocks/materials/{side}.colour.png")
+        } else {
+            format!("blocks/tiles/{side}.png")
+        };
+        let h: Handle<Image> = assets.load(path);
         self.0.insert(id, h.clone());
         Some(h)
     }
