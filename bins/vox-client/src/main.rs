@@ -247,6 +247,15 @@ fn load_pack(dir: &std::path::Path, root: &std::path::Path) -> Result<vox_world:
         return Err(format!("{:?} is not for protocol {}", m.id, vox_core::wire::PROTOCOL));
     }
     check_dir(dir, &m).map_err(|e| e.to_string())?;
+    // check_dir reads only a tile's PNG header. A tile with a good header and a broken body would
+    // pass it, and the loader reads a pack's tiles over the base's, so one such file would leave
+    // the world's blocks without their atlas. Decode every listed tile here, as the loader will.
+    for f in m.files.iter().filter(|f| f.path.starts_with("blocks/tiles/")) {
+        let bytes = std::fs::read(dir.join(&f.path)).map_err(|e| format!("{}: can't read: {e}", f.path))?;
+        if !tile_decodes(&bytes) {
+            return Err(format!("{} doesn't decode", f.path));
+        }
+    }
     // only what the base ships can be replaced, and only the kinds of file a resource pack may name
     // (the manifest check already holds to that; this keeps the reader safe on its own)
     let assets = root.join("assets");
@@ -260,6 +269,22 @@ fn load_pack(dir: &std::path::Path, root: &std::path::Path) -> Result<vox_world:
     }
     vox_world::note!("[pack] {} {}: {} files over the game's", m.id, m.version, files.len());
     Ok(vox_world::files::PackOverlay { dir: dir.to_path_buf(), files })
+}
+
+/// Whether a block tile's PNG decodes. It is read with the same transforms as `blocks.rs`'s
+/// `read_png`, so a file that passes here is one the loader can take.
+#[cfg(not(target_arch = "wasm32"))]
+fn tile_decodes(bytes: &[u8]) -> bool {
+    let mut d = png::Decoder::new(std::io::Cursor::new(bytes));
+    d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA);
+    let Ok(mut r) = d.read_info() else {
+        return false;
+    };
+    let Some(size) = r.output_buffer_size() else {
+        return false;
+    };
+    let mut buf = vec![0; size];
+    r.next_frame(&mut buf).is_ok()
 }
 
 /// The folder holding data/ and assets/: here, or above the executable.
@@ -336,5 +361,68 @@ mod tests {
         let none = std::env::temp_dir().join("vox-client-no-such-pack");
         let packs = load_packs(&[none.to_string_lossy().into_owned()], &find_root());
         assert!(packs.is_empty());
+    }
+
+    /// A scratch folder, emptied first.
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vox-client-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A 128 by 128 RGBA PNG. With `corrupt_body`, its header and IHDR stay and the rest is junk.
+    fn tile_png(corrupt_body: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 128, 128);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&vec![0x40; 128 * 128 * 4]).unwrap();
+        drop(w);
+        if corrupt_body {
+            // 8 signature bytes and the 25-byte IHDR chunk, then junk where the image data was
+            out.truncate(33);
+            out.extend(std::iter::repeat_n(0xa5, 512));
+        }
+        out
+    }
+
+    /// A resource pack folder holding one tile, and its root with the base's tile of that name.
+    fn tile_pack(tag: &str, tile: &[u8]) -> (PathBuf, PathBuf) {
+        let base = scratch(&format!("{tag}-root"));
+        std::fs::create_dir_all(base.join("assets/blocks/tiles")).unwrap();
+        std::fs::write(base.join("assets/blocks/tiles/rock.png"), tile).unwrap();
+        let pack = scratch(&format!("{tag}-pack"));
+        std::fs::create_dir_all(pack.join("blocks/tiles")).unwrap();
+        std::fs::write(pack.join("blocks/tiles/rock.png"), tile).unwrap();
+        let text = format!(
+            r#"{{"schema":1,"id":"test-pack","version":"1","kind":"resource","name":"Test","protocol":{{"min":{p},"max":{p}}},"files":[{{"path":"blocks/tiles/rock.png","sha256":"{h}","size":{n}}}]}}"#,
+            p = vox_core::wire::PROTOCOL,
+            h = vox_dist::sha256_hex(tile),
+            n = tile.len(),
+        );
+        std::fs::write(pack.join("pack.json"), text).unwrap();
+        (pack, base)
+    }
+
+    #[test]
+    fn a_tile_with_a_corrupt_body_leaves_the_pack_out() {
+        // the header passes check_dir, so only the decode catches it
+        let (pack, base) = tile_pack("corrupt", &tile_png(true));
+        let Err(why) = load_pack(&pack, &base) else {
+            panic!("a pack with a corrupt tile must be left out");
+        };
+        assert!(why.contains("blocks/tiles/rock.png doesn't decode"), "{why}");
+        let _ = std::fs::remove_dir_all(&pack);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_pack_with_good_tiles_loads() {
+        let (pack, base) = tile_pack("good", &tile_png(false));
+        assert!(load_pack(&pack, &base).is_ok());
+        let _ = std::fs::remove_dir_all(&pack);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

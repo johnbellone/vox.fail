@@ -7070,6 +7070,7 @@ dependencies = [
  "bevy",
  "getrandom 0.3.4",
  "js-sys",
+ "png",
  "serde",
  "serde_json",
  "steamworks",

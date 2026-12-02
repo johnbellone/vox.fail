@@ -26,6 +26,8 @@ bevy.workspace = true
 ureq = "3"
 # `--pack <dir>`: reads and checks a resource pack's pack.json and folder (pack.rs)
 vox-dist = { path = "../../crates/vox-dist" }
+# decodes a pack's block tiles before the game takes them (main.rs `tile_decodes`)
+png.workspace = true
 steamworks = { version = "0.13", optional = true }
 
 [features]
