@@ -53,8 +53,9 @@ described in RON with binary blocks instead of JSON.
 
 ## The generator
 
-All in `vox-core` (wasm-safe, no engine), integer or exactly rounded `f32` (`+ - * /` only), with
-golden tests natively and on wasm.
+All in `vox-core` (wasm-safe, no engine), integers only, with golden tests natively and on
+wasm. The plan below was written first; where it differs from the code, *As built (vox-pln.3)*
+is what was made (grid size, local octaves, the generator's place in `planet`, not `terrain`).
 
 ### Layers
 
@@ -95,12 +96,58 @@ places touch it.
 
 - `planet.ron` holds the numbers (land fraction, mountain height, erosion passes, river
   threshold, climate bands, tilt, storm frequency and strength).
-- `terrain::VERSION` (new), `biome::VERSION` (now 1, becomes 2), `relief::VERSION` pin the code.
+- `planet::VERSION` (1), `biome::VERSION` (1: the v2 rules live in `planet`, and the appended
+  biomes change nothing for atlases) and `relief::VERSION` pin the code.
   A tile's settings record the versions it was made with; a tile made by an older version keeps
   its stored edits but its unbuilt ground follows the version it records.
-- Tooling: `cargo run -p vox-core --example planet_map -- --seed 7 --out /tmp/planet.png`
-  writes the map (height, biomes, rivers, climate) for review; statistics tests hold the land
-  fraction, biome shares and highest peak within ranges.
+- Tooling: `cargo run --release -p vox-core --example planet_map -- --seed 7 --out /tmp/planet`
+  writes `height.png`, `biomes.png`, `climate.png` and `moisture.png` for review. Tests hold the
+  land fraction (within 3 %), a lower bound on the highest peak, and that every v2 biome appears
+  (`every_biome_v2_can_choose_appears`, ignored by default: 30 million columns, run in release);
+  biome shares are reviewed on the images, not tested.
+
+### As built (vox-pln.3)
+
+`crates/vox-core/src/planet/`: `mod.rs` (`Params`, `Planet::new`, the grid, periodic noise,
+continents), `map.rs` (plates, ridges, priority-flood erosion, rivers), `climate.rs`
+(temperature, moisture, coast distance), `ground.rs` (`Planet::column`: height, water, biome,
+river, ice), `chunk.rs` (`Planet::chunk`, `Planet::fill`). What settled:
+
+- **Grid:** a cell is `k` tiles, `k = ceil(max side / 2048)`, which must divide both sides; a
+  200 × 200 planet is 200 × 200 cells of 256 m. Built in about 40 ms natively (release, on the
+  developer's machine; `planet_map` prints it).
+- **Continents:** four octaves at W/4 to W/32 over a domain warp of W/16, thresholded at the
+  land share. The ice caps are not lowered: they are laid over the end rows (land or sea) by
+  the ground layer, with snow on the water's top block where it is sea.
+- **Ranges:** ridges along plate borders whose plates close in (relative motion divided by the
+  centres' distance), the border wiggled and the strength varied by noise (peaks and passes),
+  plus low plateaus on land. At default `mountain_m` the highest map cell was 236-381 m on seeds 7
+  and 11 at 200 × 200 (printed by the tuning run, not tested; the test asserts at least about
+  225 m, and `column` clamps at 510 m).
+- **Rivers:** routing heights get a 0-2 block jitter so flats don't drain in straight parallel
+  lines; a river is a cell with flow of 60 cells or more (`river_cells`). At block scale a river
+  is a channel from cell centre to downstream centre whose surface is the map's smooth height
+  at the nearest point (never below sea level); hills fade near it and the banks blend into the
+  ground over 4 widths, so there are no walls or floating water (`river_banks_sit_in_the_ground`
+  asserts neighbour steps of at most 12 blocks in a window round a river; it measured 8).
+- **Climate:** 28 C at the equator, -28 C at 90 degrees, 6.5 C per km; moisture swept along the
+  prevailing wind of each latitude band from the sea, wrung out where land rises, with a third
+  given back over land. Biome choice adds a little noise to both.
+- **Biomes v2** (`ground.rs` `biome_at`, in order): ice cap rows; under the sea, deep ocean
+  (deeper than 10 m) or sea; beach; below 0 C, tundra under 150 m above the sea, else ice cap;
+  above 200 m and below 15 C, alpine; above 175 m, mountain; then jungle, desert, savanna, swamp,
+  forest, meadow by temperature and moisture (rivers never beach or desert);
+  six biomes appended to `data/biomes.json` (existing ids unchanged, version 1).
+- **Cost** (release, the developer's machine; the ignored tests `column_cost` and
+  `timing_surface_chunks` print them): `column` about 70 ns; `chunk` about 0.28 ms.
+- **Determinism:** integers only; `planet::golden` gives four hashes that the tests pin, and
+  `tools/dev/wasm_golden.sh` checks wasm32 gives the same. `cargo run --release -p vox-core
+  --example planet_map -- --seed 7 --out /tmp/planet` draws height, biomes, climate and
+  moisture for review.
+- **Not yet:** the planet doesn't read `planet.ron` (the numbers are `Params`' defaults until
+  vox-pln.4 reads the world file); a 2,048-cell grid would take about 10-20 s to build
+  (priority flood and erosion passes, estimated, not measured), so large planets build once per
+  process, natively.
 
 ## Storage: edits only
 
