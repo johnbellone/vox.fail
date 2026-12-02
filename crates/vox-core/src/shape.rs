@@ -4,7 +4,7 @@
 //! cover, so the mesher can leave out a face that a neighbour hides. Collision is the drawn
 //! boxes: a body meets a block where it is drawn. No built-in shape needs a separate or taller
 //! collision box (block-catalogue.md, "Scale"), so `Shape` keeps no separate list for one.
-//! The built-in shapes (slabs, stairs, posts, doors, trapdoors) are pure functions here. The
+//! The built-in shapes (slabs, stairs, posts, doors, trapdoors, gates, paths) are pure functions here. The
 //! connected shapes (fence, wall, pane, stair corners) are [`connect`]'s, from the four neighbours.
 //! `data/shapes.json` names the families and the base blocks that take them; [`Families`] reads
 //! it, and [`expand`] makes the palette's variant names from it (block-catalogue.md, section 7).
@@ -287,6 +287,35 @@ impl Shape {
             Shape::new(vec![plate(1, !top, LEAF)])
         }
     }
+
+    /// A gate: two rails (as a fence's, at heights 6 to 9 and 12 to 15) across the cell, 2/16
+    /// thick. Shut, they run across the cell's front, through its middle. Open, they are swung 90
+    /// degrees about the low end of the cell, so they lie along the facing axis at the low edge
+    /// of the cell, as a door with a low hinge does.
+    pub fn gate(facing: Facing, open: bool) -> Shape {
+        let axis = facing.front().axis();
+        let across = 2 - axis;
+        let mut boxes = Vec::with_capacity(2);
+        for (y0, y1) in [(6, 9), (12, 15)] {
+            let mut min = [0, y0, 0];
+            let mut max = [UNITS, y1, UNITS];
+            if open {
+                min[across] = 0;
+                max[across] = 2;
+            } else {
+                min[axis] = 7;
+                max[axis] = 9;
+            }
+            boxes.push(Box16::new(min, max));
+        }
+        Shape::new(boxes)
+    }
+
+    /// A path: the top sixteenth of the block is missing, so a trodden strip sits a little lower
+    /// than the ground beside it.
+    pub fn path() -> Shape {
+        Shape::new(vec![Box16::new([0, 0, 0], [UNITS, UNITS - 1, UNITS])])
+    }
 }
 
 /// The sides that one of the boxes' union covers entirely: every unit cell in the layer next
@@ -335,7 +364,7 @@ fn variant_keys(family: &str) -> Option<Vec<String>> {
     let parts: Vec<Vec<&str>> = match family {
         "slab" => vec![vec!["bottom", "top"]],
         "stairs" => vec![FACINGS.to_vec(), vec!["bottom", "top"]],
-        "fence" | "wall" | "pane" | "carpet" => vec![vec![""]],
+        "fence" | "wall" | "pane" | "carpet" | "path" => vec![vec![""]],
         "gate" => vec![FACINGS.to_vec(), vec!["open", "shut"]],
         "door" => vec![FACINGS.to_vec(), vec!["open", "shut"], vec!["low", "high"]],
         "trapdoor" => vec![FACINGS.to_vec(), vec!["bottom", "top"], vec!["open", "shut"]],
@@ -488,7 +517,7 @@ pub struct Variant<'a> {
 }
 
 /// The families this build knows, in the order of [`variant_keys`].
-const FAMILY_NAMES: [&str; 9] = ["slab", "stairs", "fence", "wall", "pane", "carpet", "gate", "door", "trapdoor"];
+const FAMILY_NAMES: [&str; 10] = ["slab", "stairs", "fence", "wall", "pane", "carpet", "gate", "door", "trapdoor", "path"];
 
 /// Splits `name` into a base in `base_names` and one of the known families' variants, where
 /// `takes(family, base)` says the family takes that base. A base block's own name is not a
@@ -537,8 +566,8 @@ pub fn base_of_any<'a>(name: &str, base_names: &'a [String]) -> Option<&'a str> 
 }
 
 /// The shape of a variant, from its family and key (as [`variant_of`] reads them), built from the
-/// built-in shapes. `None` for a family with no built-in shape yet (`gate`) and for a key this
-/// build does not know. The palette gives such a variant no shape.
+/// built-in shapes. `None` for a family or a key this build does not know. The palette gives such
+/// a variant no shape.
 pub fn shape_of_variant(family: &str, key: &str) -> Option<Shape> {
     let parts: Vec<&str> = key.split('_').collect();
     match (family, parts.as_slice()) {
@@ -550,6 +579,8 @@ pub fn shape_of_variant(family: &str, key: &str) -> Option<Shape> {
         ("carpet", [""]) => Some(Shape::carpet()),
         ("door", [f, o, h]) => Some(Shape::door(facing_of(f)?, hinge_of(h)?, open_of(o)?)),
         ("trapdoor", [f, t, o]) => Some(Shape::trapdoor(facing_of(f)?, top_of(t)?, open_of(o)?)),
+        ("gate", [f, o]) => Some(Shape::gate(facing_of(f)?, open_of(o)?)),
+        ("path", [""]) => Some(Shape::path()),
         _ => None,
     }
 }
@@ -577,7 +608,7 @@ pub fn choose_variant(family: &str, facing: Facing, hit: [f32; 3], side: Option<
     Some(match family {
         "slab" => half.to_string(),
         "stairs" => format!("{f}_{half}"),
-        "fence" | "wall" | "pane" | "carpet" => String::new(),
+        "fence" | "wall" | "pane" | "carpet" | "path" => String::new(),
         "gate" => format!("{f}_shut"),
         "door" => format!("{f}_shut_{hinge}"),
         "trapdoor" => format!("{f}_{half}_shut"),
@@ -867,7 +898,11 @@ mod tests {
                     v.push(Shape::door(facing, hinge, open));
                 }
             }
+            for open in [false, true] {
+                v.push(Shape::gate(facing, open));
+            }
         }
+        v.push(Shape::path());
         v
     }
 
@@ -1113,9 +1148,10 @@ mod tests {
         let f = families_of(SHAPES).expect("shapes.json parses against blocks.json");
         let names = expand(&b, &f);
         assert_eq!(&names[..b.len()], &b[..]);
-        // 13 bases take slab (2 variants) and stairs (8 variants): 13 * 10 = 130 more; then 6 fences,
-        // 4 walls, 17 panes and 16 carpets, one variant each: 43 more
-        assert_eq!(names.len(), b.len() + 130 + 43);
+        // 26 bases take slab (2 variants) and stairs (8 variants): 26 * 10 = 260 more; then 6 fences,
+        // 7 walls, 17 panes and 16 carpets, one variant each: 46 more; 6 gates (8 variants each): 48;
+        // 7 doors and 7 trapdoors (16 variants each): 224; the path: 1
+        assert_eq!(names.len(), b.len() + 260 + 46 + 48 + 224 + 1);
     }
 
     #[test]
@@ -1150,7 +1186,7 @@ mod tests {
         assert!(at("stone_stairs_n_top") < at("stone_stairs_e_bottom"));
         // within a family, the bases follow blocks.json order (stone before cobblestone)
         assert!(at("stone_slab_top") < at("cobblestone_slab_bottom"));
-        assert_eq!(names.iter().filter(|n| n.ends_with("_stairs_w_top")).count(), 13);
+        assert_eq!(names.iter().filter(|n| n.ends_with("_stairs_w_top")).count(), 26);
     }
 
     #[test]
@@ -1229,15 +1265,52 @@ mod tests {
         assert_eq!(shape_of_variant("fence", ""), Some(Shape::fence_post()));
         assert_eq!(shape_of_variant("door", "e_open_high"), Some(Shape::door(Facing::East, Hinge::High, true)));
         assert_eq!(shape_of_variant("trapdoor", "w_top_shut"), Some(Shape::trapdoor(Facing::West, true, false)));
+        assert_eq!(shape_of_variant("gate", "e_open"), Some(Shape::gate(Facing::East, true)));
+        assert_eq!(shape_of_variant("path", ""), Some(Shape::path()));
     }
 
     #[test]
-    fn shape_of_variant_has_a_shape_for_every_key_but_gate() {
+    fn shape_of_variant_has_a_shape_for_every_key() {
         for family in FAMILY_NAMES {
             for key in variant_keys(family).unwrap_or_default() {
-                assert_eq!(shape_of_variant(family, &key).is_some(), family != "gate", "{family} {key:?}");
+                assert!(shape_of_variant(family, &key).is_some(), "{family} {key:?}");
             }
         }
+    }
+
+    #[test]
+    fn shape_family_bases_are_in_blocks_json_and_the_families_are_in_order() {
+        let b = bases();
+        let f = families_of(SHAPES).unwrap();
+        let order: Vec<&str> = f.list().iter().map(|x| x.family.as_str()).collect();
+        assert_eq!(order, ["slab", "stairs", "fence", "wall", "pane", "carpet", "gate", "door", "trapdoor", "path"]);
+        for fam in f.list() {
+            for base in &fam.bases {
+                assert!(b.contains(base), "{} names {base}, which is not in blocks.json", fam.family);
+            }
+        }
+    }
+
+    #[test]
+    fn shape_gate_boxes_are_inside_the_cell() {
+        for key in variant_keys("gate").unwrap() {
+            let shape = shape_of_variant("gate", &key).unwrap();
+            assert_eq!(shape.boxes().len(), 2, "two rails for {key:?}");
+            for b in shape.boxes() {
+                assert!(Box16::checked(b.min(), b.max()).is_some(), "{b:?} for {key:?}");
+                assert!(b.max().iter().all(|&m| m <= UNITS), "{b:?} for {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shape_path_is_fifteen_sixteenths_tall() {
+        let p = shape_of_variant("path", "").expect("a path has a shape");
+        assert_eq!(p.boxes(), &[Box16::new([0, 0, 0], [UNITS, 15, UNITS])]);
+        assert_eq!(p.boxes()[0].max()[1], 15);
+        assert_eq!(p.covered(), Side::NegY.bit());
+        let names = expand(&bases(), &families_of(SHAPES).unwrap());
+        assert!(names.contains(&"dirt_path".to_string()));
     }
 
     #[test]
@@ -1288,7 +1361,7 @@ mod tests {
 
     #[test]
     fn shape_choose_one_variant_families_have_no_key() {
-        for f in ["fence", "wall", "pane", "carpet"] {
+        for f in ["fence", "wall", "pane", "carpet", "path"] {
             assert_eq!(choose_variant(f, Facing::North, [0.5, 0.5, 0.5], None).as_deref(), Some(""));
         }
         assert_eq!(choose_variant("ladder", Facing::North, [0.5, 0.5, 0.5], None), None);

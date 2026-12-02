@@ -3,11 +3,11 @@
   "families": [
     {
       "family": "slab",
-      "bases": ["stone", "cobblestone", "bricks", "planks", "sandstone", "stone_bricks", "polished_stone", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "iron_block"]
+      "bases": ["stone", "cobblestone", "granite", "limestone", "slate", "marble", "tuff", "polished_stone", "stone_bricks", "worn_stone_bricks", "moss_cobblestone", "moss_stone_bricks", "sandstone", "red_sandstone", "sandstone_bricks", "bricks", "smooth_basalt", "planks", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "copper_block", "gold_block", "iron_block"]
     },
     {
       "family": "stairs",
-      "bases": ["stone", "cobblestone", "bricks", "planks", "sandstone", "stone_bricks", "polished_stone", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "iron_block"]
+      "bases": ["stone", "cobblestone", "granite", "limestone", "slate", "marble", "tuff", "polished_stone", "stone_bricks", "worn_stone_bricks", "moss_cobblestone", "moss_stone_bricks", "sandstone", "red_sandstone", "sandstone_bricks", "bricks", "smooth_basalt", "planks", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "copper_block", "gold_block", "iron_block"]
     },
     {
       "family": "fence",
@@ -15,7 +15,7 @@
     },
     {
       "family": "wall",
-      "bases": ["cobblestone", "stone_bricks", "bricks", "sandstone"]
+      "bases": ["cobblestone", "moss_cobblestone", "stone_bricks", "moss_stone_bricks", "bricks", "sandstone", "sandstone_bricks"]
     },
     {
       "family": "pane",
@@ -24,6 +24,22 @@
     {
       "family": "carpet",
       "bases": ["cloth_white", "cloth_light_grey", "cloth_grey", "cloth_black", "cloth_brown", "cloth_red", "cloth_orange", "cloth_yellow", "cloth_lime", "cloth_green", "cloth_cyan", "cloth_light_blue", "cloth_blue", "cloth_purple", "cloth_magenta", "cloth_pink"]
+    },
+    {
+      "family": "gate",
+      "bases": ["planks", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks"]
+    },
+    {
+      "family": "door",
+      "bases": ["planks", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "iron_block"]
+    },
+    {
+      "family": "trapdoor",
+      "bases": ["planks", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "iron_block"]
+    },
+    {
+      "family": "path",
+      "bases": ["dirt"]
     }
   ]
 }
