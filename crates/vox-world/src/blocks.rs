@@ -513,14 +513,15 @@ const FACES: [(IVec3, Vec3, Vec3); 6] = [
 /// `materials::MaterialIndex`; the shader reads the row's array layer from the table) as one u32,
 /// and one number holding the face (which of the six, so
 /// the shader can rebuild the normal and tangent), the corner's shading, and where the vertex is
-/// across the face in blocks (a merged face spans several). See `shaders/block_vertex.wesl` and
+/// across the face (in blocks, or in sixteenths of a block on a shaped face: bit 5 of
+/// `ATTRIBUTE_BLOCK_FACE`; a merged face spans several blocks). See `shaders/block_vertex.wesl` and
 /// `shaders/block.wesl`. Its own id, so a mesh built the old way (`BlockUv`) never binds here.
 pub const ATTRIBUTE_BLOCK_SLOT: bevy::mesh::MeshVertexAttribute =
     bevy::mesh::MeshVertexAttribute::new("BlockSlot", 0x766f_7803, bevy::mesh::VertexFormat::Uint32);
 /// Bits 0-2: the face (the order of `FACES`); bits 3-4: the wet level (0 dry, 1 to 3); bits
 /// 8-15: shading, 255 = full light; bits 16-21 and 22-27: the vertex's place across the face
-/// along u and v, in blocks; bit 5: set for a shaped block's face, whose place is in sixteenths
-/// of a block; bits 28-31: the mood ([`with_mood`]): the char level in 28-29, a sky-exposed top
+/// along u and v, in blocks, or in sixteenths when bit 5 is set; bit 5: set for a shaped block's
+/// face, whose place is in sixteenths of a block; bits 28-31: the mood ([`with_mood`]): the char level in 28-29, a sky-exposed top
 /// in 30, snow in 31.
 pub const ATTRIBUTE_BLOCK_FACE: bevy::mesh::MeshVertexAttribute =
     bevy::mesh::MeshVertexAttribute::new("BlockFace", 0x766f_7802, bevy::mesh::VertexFormat::Uint32);
@@ -2106,9 +2107,6 @@ mod merge_tests {
     }
 }
 
-/// The mesher as it was before the patch grids and the kind table, kept as the reference the
-/// new one must equal. One change: the merge visits its (face, slice) groups in sorted order;
-/// the old `HashMap` order differed from run to run, so there was no one order to match.
 /// Shaped blocks in the mesher: their boxes' faces, the covered-side culls and the packed place.
 #[cfg(test)]
 mod shape_mesh_tests {
@@ -2221,6 +2219,9 @@ mod shape_mesh_tests {
     }
 }
 
+/// The mesher as it was before the patch grids and the kind table, kept as the reference the
+/// new one must equal. One change: the merge visits its (face, slice) groups in sorted order;
+/// the old `HashMap` order differed from run to run, so there was no one order to match.
 #[cfg(test)]
 mod mesh_equality_tests {
     use super::*;

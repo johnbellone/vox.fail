@@ -1180,10 +1180,11 @@ reads).
    `assets/shaders/block_vertex.wesl`.
    Change: `crates/vox-world/src/blocks.rs` (`MeshTables` holds the shape per id; a shaped block
    emits faces from its boxes; culls by covered bits; does not merge), `assets/shaders/block_vertex.wesl`
-   (positions only; nothing else).
-   Acceptance: `cargo test -p vox-world blocks::` -> ok (new tests: a bottom slab under a full
-   block has no top face; two slabs side by side do not merge; a full cube's output is byte for
-   byte what it was).
+   (positions, and the unit of a shaped face's place: sixteenths when bit 5 of the face word is
+   set; nothing else).
+   Acceptance: `cargo test -p vox-world blocks::` -> ok (new tests: a cube above a bottom slab
+   keeps its bottom face, and the slab keeps its top face; two slabs side by side do not merge; a
+   full cube's output is byte for byte what it was).
 4. **P6.4 Collision.**
    Depends on: P6.1.
    Read: `crates/vox-core/src/body.rs` (whole, in pieces); `crates/vox-core/src/shape.rs`;

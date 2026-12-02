@@ -35,14 +35,15 @@ const PUSH_DEAD_ZONE: f32 = vox_core::in_blocks(0.1);
 const PUSH_REACH: f32 = vox_core::in_blocks(3.0);
 
 /// The boxes of each cell a walking body meets: a solid block's shape (a slab, stairs, a post),
-/// or a full cube where the block has none. Liquids, plants and air are `None`, as `stands_on`
-/// says. The floor and the palette-less client use cubes, as before shapes.
+/// or a full cube where the block has none. Air and liquids are `None`, as `stands_on` says. The
+/// cell holds the server's block id, so the shape is looked up by this app's id (`WorldClient::local`).
+/// The floor and the palette-less client use cubes, as before shapes.
 fn block_boxes<'a>(w: &'a WorldClient, pal: Option<&'a crate::blocks::Palette>) -> impl Fn(Cell) -> Option<&'a [Box16]> + Copy + 'a {
     move |c: Cell| {
         if !w.stands_on(c) {
             return None;
         }
-        match pal.and_then(|p| p.shape(w.view.get(c))) {
+        match pal.and_then(|p| p.shape(w.local(w.view.get(c)))) {
             Some(s) => Some(s.boxes()),
             None => Some(FULL_CUBE),
         }
@@ -607,7 +608,7 @@ fn pick_boxes<'a>(w: &'a WorldClient, pal: Option<&'a crate::blocks::Palette>) -
         if !w.pick_solid_at(c) {
             return None;
         }
-        match pal.and_then(|p| p.shape(w.view.get(c))) {
+        match pal.and_then(|p| p.shape(w.local(w.view.get(c)))) {
             Some(s) => Some(s.boxes()),
             None => Some(FULL_CUBE),
         }
@@ -629,11 +630,13 @@ fn side_of(n: [i32; 3]) -> Option<vox_core::shape::Side> {
     })
 }
 
-/// The way a player faces, as one of the four: the direction the walk and the controller take
-/// `yaw` to be, `(sin, cos)` on the ground. North is -z, east +x.
+/// The way a stair, door or trapdoor faces, for a player whose heading is `yaw` (radians, as
+/// `WorldClient::yaw`: the heading is `(sin, cos)` on the ground). It is the way back toward the
+/// player, so a stair's step lands on the far side from them: looking north (yaw pi) gives South,
+/// whose step is on the north half. North is -z, east +x.
 fn facing_of_yaw(yaw: f32) -> vox_core::shape::Facing {
     use vox_core::shape::Facing;
-    let (x, z) = (yaw.sin(), yaw.cos());
+    let (x, z) = (-yaw.sin(), -yaw.cos());
     if z.abs() >= x.abs() {
         if z < 0.0 { Facing::North } else { Facing::South }
     } else if x > 0.0 {
@@ -808,9 +811,36 @@ mod tests {
         assert_eq!(family_block("planks", "stairs", Facing::East, [0.5, 0.25, 0.5], None, lookup), None);
         assert_eq!(side_of([0, 1, 0]), Some(Side::PosY));
         assert_eq!(side_of([0, 0, 0]), None);
-        // yaw 0 looks along +z (south); a quarter turn looks along +x (east)
-        assert_eq!(facing_of_yaw(0.0), Facing::South);
-        assert_eq!(facing_of_yaw(std::f32::consts::FRAC_PI_2), Facing::East);
+    }
+
+    #[test]
+    fn looking_north_places_stairs_that_climb_away_from_you() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        use vox_core::shape::{Facing, Shape};
+        // yaw 0 heads along +z (south), so its stairs face north; a quarter turn heads east
+        assert_eq!(facing_of_yaw(0.0), Facing::North);
+        assert_eq!(facing_of_yaw(FRAC_PI_2), Facing::West);
+        // looking north (yaw pi, heading -z): the stairs face south, and the raised step of a
+        // bottom stair (y 8 to 16) is on the north half (z 0 to 8), away from the player
+        assert_eq!(facing_of_yaw(PI), Facing::South);
+        let stair = Shape::stairs(facing_of_yaw(PI), false);
+        assert!(stair.boxes().iter().any(|b| b.min() == [0, 8, 0] && b.max() == [16, 16, 8]), "{:?}", stair.boxes());
+    }
+
+    #[test]
+    fn a_shape_is_looked_up_by_this_apps_id_not_the_servers() {
+        // this app's palette, and a world that numbers its blocks in another order: the server's
+        // id 1 is a bottom slab here, and this app's id 1 is some other block
+        let pal = crate::blocks::Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json");
+        let slab = vox_core::shape::Shape::slab(false);
+        let slab_id = (1..=pal.defs.len() as u16).find(|&id| pal.shape(id) == Some(&slab)).expect("a bottom slab in the palette");
+        assert_ne!(slab_id, 1);
+        let mut w = WorldClient::new(Some("ws://x".into()), "me".into());
+        w.remap = vec![0, slab_id];
+        w.view = View::new(vox_core::World::new(vox_core::Bounds::default(), 2));
+        w.view.confirmed.set([3, 0, 3], 1);
+        assert_eq!(block_boxes(&w, Some(&pal))([3, 0, 3]), Some(slab.boxes()));
+        assert_eq!(pick_boxes(&w, Some(&pal))([3, 0, 3]), Some(slab.boxes()));
     }
 
     #[test]
