@@ -79,7 +79,7 @@ instead of guessing. No kind runs: every entry goes only to a decoder the client
 (`assets/shaders/`), `wasm` and script files are never packed; `vox-pack build` refuses them by
 path and by format tag.
 
-An entry also has a **format** tag (short ASCII: `json`, `png`, `glb`, `ktx2-bc`, `ktx2-astc`,
+An entry also has a **format** tag (1 to 16 bytes of `a-z 0-9 -`, `pack::MAX_FORMAT_BYTES`: `json`, `png`, `glb`, `ktx2-bc`, `ktx2-astc`,
 `ktx2-etc2`, `ktx2-raw`; proposed names; a texture array's tag is `ktx2-` and the format name of
 block-catalogue section 4, while its file name carries the bare name, as in
 `textures/colour.256.bc.ktx2`), a **px** (the texture size, 0 for anything else), its
@@ -144,7 +144,8 @@ with one hash and swap them after approval. 32 bytes keep collisions out of reac
 128-bit security of the signature. The pack code uses its own `[u8; 32]` types in `vox-core`
 (`vox-format` depends on `vox-core`, not the other way round), and the two never mix.
 
-**Caps (all proposed).** Signed manifest at most 1 MiB; at most 4096 entries (the block texture
+**Caps (all proposed).** Manifest body at most 1 MiB (the signed file is that plus its 64-byte
+signature; `pack::MAX_BODY_BYTES`); at most 4096 entries (the block texture
 pack has about 80: 4 sizes, 4 formats, 5 maps); path at most 128 bytes; one file at most 256 MiB
 (the 1024 px BC7 colour array is about 200 MiB: 1 byte a pixel, a third more for mips, about 150
 layers; block-catalogue section 5); the entries of one pack add up to at most 4 GiB, summed with
