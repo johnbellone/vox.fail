@@ -181,8 +181,8 @@ The client builds the same merged name vector from `Packs` (base names from `Wel
 **A client missing a pack refuses to join.** It closes with a clear message ("This world needs
 pack `cave-stone` version 2. Install it from the launcher, then join again.") and never falls
 back to stone for a pack block. A different hash counts as missing; the bytes are dropped. The
-launcher, or a client started without one, fetches by hash from `/dl/p/<blake3>` (h), checks the
-BLAKE3, caches, and joins again. The browser fetches `pack.json` and the files it pins from `/dl/p/<blake3>/<path>` (h) instead of the zip, and checks the BLAKE3 of `pack.json` and each file's SHA-256 pin before use (e).
+launcher, or a client started without one, fetches by hash from `/api/packs/<blake3>/files/<path>` (h), checks the
+BLAKE3, caches, and joins again. The browser fetches `pack.json` and the files it pins from the same route (h) instead of the zip, and checks the BLAKE3 of `pack.json` and each file's SHA-256 pin before use (e).
 
 **Travel.** A client cannot be dropped mid-hop. The destination's `required` packs travel before
 the hop: the directory's ticket answer (`POST /api/world/travel`, `bins/vox-directory/src/state.rs:290`)
@@ -240,11 +240,28 @@ world whose list differs from the last one.
   "<why>"`. The pending-in-own-unlisted-world case can only happen once unlisted owned worlds
   exist (today they are atlas tiles, which nothing gives owners). There is no self-approval, so approval by "the owner or a moderator" in launcher.md
   becomes a moderator alone.
-- **Serving.** Accepted packs live in R2: the zip under `p/<blake3>` (64 hex digits), and its unpacked files under `p/<blake3>/<path>`. The Worker serves the zip at `/dl/p/<blake3>` for the launcher, and the files at `/dl/p/<blake3>/<path>` for the browser, so the browser never reads a zip. Both are immutable and long-cached, since the name is the hash (launcher.md, "Formats (as built)"). The routes need new entries in `DL_KEYS` (`apps/edge/src/worker.ts:300-307`): `^p\/[0-9a-f]{64}$` for the zip, and one for the files, matching the paths in i. Same-origin from the site, so no CORS.
+- **Serving.** The vox.fail container's disk is wiped at every restart and only SQLite is kept
+  (Litestream to R2, `deploy/docker/litestream.yml`), so the directory keeps each uploaded zip as
+  a blob in SQLite, `pack_blobs(blake3 PRIMARY KEY, zip BLOB)`, written in the same transaction as
+  the `packs` row. The unpacked files under `--packs-dir` (`/var/lib/vox/packs` on Cloudflare) are
+  a cache: when a pack's folder is missing, the directory unpacks the blob again, with every check
+  of i. Approved packs' files are public at `GET /api/packs/<blake3>/files/<path>` (`pack.json`
+  included), with `cache-control: public, max-age=31536000, immutable` and `nosniff`, since the
+  name is the hash. A pack that is pending, rejected or unknown answers 404. No session is needed,
+  and it is same-origin from the site, so no CORS. **This is the URL clients fetch packs from.**
+  There is no public zip route. The `p/<blake3>` and `p/<blake3>/<path>` keys that the Worker's `DL_KEYS`
+  read from R2 (`apps/edge/src/worker.ts`) are **not populated yet**: a later sync may fill
+  them, and nothing relies on them.
+- **Known costs of this choice.** Each blob (up to 16 MiB) grows the WAL on upload, every daily
+  Litestream snapshot and every cold-start restore; nothing bounds the total yet, and a rejected
+  pack's blob stays because worlds that already had it may keep it. Every file request reaches the
+  container (the Worker does not cache it; `immutable` helps browsers only), and a pack rejected
+  after approval stays in browsers' caches. A Worker-side cache and the R2 sync are follow-ups.
 - **Uploads and moderation** use the directory's authenticated `/api/packs/*`, never
   `/api/world/*`, which the edge refuses from outside. The Worker's `DL` binding is read only
   (`worker.ts:22`), and Litestream's token covers `vox-data` only (`deploy/docker/litestream.yml:6-8`),
-  so the directory needs its own write token for the `vox-dl` bucket. That token is new.
+  so a sync to the `vox-dl` bucket would need its own write token. That token is new, and not
+  needed while the directory serves the files itself.
 
 ## i. Untrusted zips and limits
 
@@ -303,7 +320,7 @@ and dependencies between packs.
 5. **Consumers** and `vox-host` are listed (e); the **client rebuild** has a section (g).
 6. **Removing a pack** keeps its range and draws "missing"; only `--drop-pack` makes air (d).
 7. **Gate:** pending packs only in the uploader's own unlisted worlds; moderators approve (h).
-8. **Serving:** `/dl/p/<blake3>` (zip) and `/dl/p/<blake3>/<path>` (files, for the browser) from R2; uploads under `/api/packs/*` (h).
+8. **Serving:** zips are blobs in the directory's SQLite (Litestream keeps them), unpacked on demand; approved packs' files are public at `/api/packs/<blake3>/files/<path>`, immutable; uploads under `/api/packs/*`. The `/dl/p/...` R2 keys wait for a later sync (h).
 9. **The required list** changes only at world start (e).
 
 ## Implementation steps
@@ -338,5 +355,5 @@ One bead each, in dependency order, each with its own check. Step 8's fetch depe
 9. **Client: props.** `crates/vox-world/src/props.rs`: palettes keyed `(pack id, palette_version)`,
    `<pack>:<id>` ids. `cargo test -p vox-world props`.
 10. **Fetch.** `crates/vox-world/src/files.rs` (browser: fetch `pack.json` and its files by hash, check the BLAKE3 of `pack.json` and each SHA-256 pin in wasm) and
-    the launcher's crate (launcher.md, "Layout"): fetch `/dl/p/<blake3>`, verify, cache, retry.
+    the launcher's crate (launcher.md, "Layout"): fetch `/api/packs/<blake3>/files/<path>` (h), verify, cache, retry.
     `cargo check -p vox-world --target wasm32-unknown-unknown`.

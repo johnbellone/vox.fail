@@ -160,9 +160,11 @@ async fn a_good_zip_is_kept_pending_and_a_bad_one_is_refused() {
     assert_eq!((v["id"].as_str(), v["version"].as_str(), v["state"].as_str(), v["owner"].as_str()), (Some("cave-stone"), Some("1"), Some("pending"), Some("Ann")));
     let hash = v["blake3"].as_str().unwrap().to_string();
     assert_eq!(hash.len(), 64);
-    // the unpacked files and the zip are under the packs folder
+    // the unpacked files are under the packs folder and the zip is in the database
     assert!(s.dir.join("packs").join(&hash).join("blocks/tiles/stone.png").is_file());
-    assert!(s.dir.join("packs").join(format!("{hash}.zip")).is_file());
+    let db = rusqlite::Connection::open(&s.db).unwrap();
+    let blob: Vec<u8> = db.query_row("SELECT zip FROM pack_blobs WHERE blake3 = ?1", rusqlite::params![hash], |r| r.get(0)).unwrap();
+    assert_eq!(blob, pack_zip("cave-stone", "1"));
     // she lists it, and sends it again to the same answer
     assert_eq!(ann.get("/api/packs").await.1["packs"][0]["blake3"], hash.as_str());
     assert_eq!(ann.upload(pack_zip("cave-stone", "1")).await.1["blake3"], hash.as_str());
@@ -183,7 +185,9 @@ async fn a_good_zip_is_kept_pending_and_a_bad_one_is_refused() {
     assert_eq!(r.status().as_u16(), 401);
     // a refused upload leaves nothing behind
     let left: Vec<_> = std::fs::read_dir(s.dir.join("packs")).unwrap().flatten().collect();
-    assert_eq!(left.len(), 4, "two packs, each a folder and a zip: {left:?}");
+    assert_eq!(left.len(), 2, "two packs, a folder each: {left:?}");
+    let blobs: i64 = db.query_row("SELECT COUNT(*) FROM pack_blobs", [], |r| r.get(0)).unwrap();
+    assert_eq!(blobs, 2, "and a blob each, none for a refused upload");
 }
 
 #[tokio::test]
@@ -399,4 +403,67 @@ async fn an_account_uploads_one_pack_at_a_time_and_not_too_large() {
     assert_eq!(got, 200);
     // a body over the limit is refused
     assert_eq!(send(vec![0; vox_format::pack::ZIP_MAX + 1]).await, 413);
+}
+
+#[tokio::test]
+async fn a_pack_survives_losing_its_unpacked_folder() {
+    let s = serve("blob").await;
+    let (ann, moll) = (P::new(&s.base, "Ann").await, P::new(&s.base, "Moll").await);
+    s.d.add_pack_moderator("Moll").unwrap();
+    let hash = ann.upload(pack_zip("cave-stone", "1")).await.1["blake3"].as_str().unwrap().to_string();
+    assert_eq!(moll.review(&hash, "approved").await, 200);
+    // a restart wipes the disk: the folder goes, the database stays
+    std::fs::remove_dir_all(s.dir.join("packs")).unwrap();
+    let c = Client::new();
+    let tile = c.get(format!("{}/api/packs/{hash}/files/blocks/tiles/stone.png", s.base)).send().await.unwrap();
+    assert_eq!(tile.status().as_u16(), 200);
+    assert_eq!(tile.bytes().await.unwrap().as_ref(), png().as_slice());
+    assert!(s.dir.join("packs").join(&hash).join("pack.json").is_file(), "unpacked again");
+    // the world route unpacks on demand too, and the zip is the upload
+    std::fs::remove_dir_all(s.dir.join("packs").join(&hash)).unwrap();
+    let url = format!("{}/api/world/pack/{hash}/pack.json", s.base);
+    let json: Value = c.get(&url).bearer_auth(SECRET).send().await.unwrap().json().await.unwrap();
+    assert_eq!(json["id"], "cave-stone");
+    std::fs::remove_dir_all(s.dir.join("packs")).unwrap();
+    let zip = c.get(format!("{}/api/world/pack/{hash}", s.base)).bearer_auth(SECRET).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(zip.as_ref(), pack_zip("cave-stone", "1").as_slice());
+}
+
+#[tokio::test]
+async fn approved_packs_files_are_public() {
+    let s = serve("public").await;
+    let (ann, moll) = (P::new(&s.base, "Ann").await, P::new(&s.base, "Moll").await);
+    s.d.add_pack_moderator("Moll").unwrap();
+    let hash = ann.upload(pack_zip("cave-stone", "1")).await.1["blake3"].as_str().unwrap().to_string();
+    let other = ann.upload(pack_zip("cave-stone", "2")).await.1["blake3"].as_str().unwrap().to_string();
+    let c = Client::new();
+    let url = |h: &str, path: &str| format!("{}/api/packs/{h}/files/{path}", s.base);
+    // pending, rejected and unknown are the same 404, with no session needed to ask
+    assert_eq!(c.get(url(&hash, "pack.json")).send().await.unwrap().status().as_u16(), 404);
+    assert_eq!(moll.review(&other, "rejected").await, 200);
+    assert_eq!(c.get(url(&other, "pack.json")).send().await.unwrap().status().as_u16(), 404);
+    assert_eq!(c.get(url(&"0".repeat(64), "pack.json")).send().await.unwrap().status().as_u16(), 404);
+    assert_eq!(c.get(url("not-a-hash", "pack.json")).send().await.unwrap().status().as_u16(), 404);
+    // approved: its manifest and a tile, long-cached
+    assert_eq!(moll.review(&hash, "approved").await, 200);
+    let r = c.get(url(&hash, "pack.json")).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let h = r.headers().clone();
+    assert_eq!(h["cache-control"], "public, max-age=31536000, immutable");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["content-type"], "application/json");
+    let json: Value = r.json().await.unwrap();
+    assert_eq!((json["id"].as_str(), json["version"].as_str()), (Some("cave-stone"), Some("1")));
+    let r = c.get(url(&hash, "blocks/tiles/stone.png")).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers()["content-type"].to_str().unwrap().to_string()), (200, "image/png".into()));
+    assert_eq!(r.bytes().await.unwrap().as_ref(), png().as_slice());
+    // not a file, and not a way out of the folder
+    for path in ["missing.json", "blocks", "..%2fpack.json", "blocks/..%2f..%2fcave.zip", "a/b/c/d.png"] {
+        let u = url(&hash, path);
+        let r = c.get(&u).send().await.unwrap();
+        assert_eq!([u.as_str(), &r.status().as_u16().to_string()], [u.as_str(), "404"]);
+    }
+    // approval taken back: closed again
+    assert_eq!(moll.review(&hash, "rejected").await, 200);
+    assert_eq!(c.get(url(&hash, "pack.json")).send().await.unwrap().status().as_u16(), 404);
 }

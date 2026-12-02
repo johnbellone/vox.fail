@@ -24,3 +24,5 @@ sea=The Dark Sea=/w/7783/ws
 orbit=Orbit=/w/7784/ws
 --instances-at
 http://127.0.0.1:7790
+--packs-dir
+/var/lib/vox/packs

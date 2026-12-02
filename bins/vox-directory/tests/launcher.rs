@@ -227,3 +227,84 @@ async fn the_21st_device_is_refused() {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
 }
+
+/// A file-backed database path for a test that edits rows directly, and its cleanup.
+fn temp_db(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("vox-launcher-test-{tag}-{}-{}.db", std::process::id(), now()))
+}
+
+fn remove_db(path: &PathBuf) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+#[tokio::test]
+async fn an_expired_code_is_refused() {
+    let path = temp_db("expired");
+    let (_d, base) = serve_at(path.clone()).await;
+    let c = client();
+    signed_up_with_character(&base, &c, "alice").await;
+    let code = code(&base, &c, VERIFIER).await;
+    rusqlite::Connection::open(&path).unwrap().execute("UPDATE launcher_codes SET expires = 1", []).unwrap();
+    let (st, v) = exchange(&base, &code, VERIFIER).await;
+    assert_eq!(st, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("run out"), "{v}");
+    remove_db(&path);
+}
+
+#[tokio::test]
+async fn a_device_unused_for_180_days_is_forgotten() {
+    let path = temp_db("idle");
+    let (_d, base) = serve_at(path.clone()).await;
+    let c = client();
+    signed_up_with_character(&base, &c, "alice").await;
+    let cred = signed_in_launcher(&base, &c, VERIFIER).await;
+    assert_eq!(trade(&base, &cred).await.0, 200);
+    let old = now() as i64 - 181 * 24 * 3600;
+    rusqlite::Connection::open(&path).unwrap().execute("UPDATE launcher_devices SET used = ?1", [old]).unwrap();
+    assert_eq!(trade(&base, &cred).await.0, 401);
+    let list: Value = c.get(format!("{base}/api/launcher/devices")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 0);
+    remove_db(&path);
+}
+
+#[tokio::test]
+async fn an_account_keeps_five_pending_codes() {
+    let (_d, base) = serve().await;
+    let c = client();
+    signed_up_with_character(&base, &c, "alice").await;
+    let mut codes = vec![];
+    for _ in 0..6 {
+        codes.push(code(&base, &c, VERIFIER).await);
+    }
+    // the sixth code pushed the first out; the newest still works
+    assert_eq!(exchange(&base, &codes[0], VERIFIER).await.0, 400);
+    assert_eq!(exchange(&base, &codes[5], VERIFIER).await.0, 200);
+}
+
+#[tokio::test]
+async fn asking_for_codes_too_often_is_limited() {
+    let (_d, base) = serve().await;
+    let c = client();
+    signed_up_with_character(&base, &c, "alice").await;
+    let body = json!({"challenge": challenge(VERIFIER), "device": "laptop"});
+    let url = format!("{base}/api/launcher/code");
+    for _ in 0..20 {
+        assert_eq!(post(&c, url.clone(), body.clone()).await.0, 200);
+    }
+    let (st, v) = post(&c, url, body).await;
+    assert_eq!(st, 429, "{v}");
+}
+
+#[tokio::test]
+async fn an_account_with_no_character_gets_no_launch_token() {
+    let (_d, base) = serve().await;
+    let c = client();
+    let (st, v) = post(&c, format!("{base}/api/signup"), json!({"name": "carol", "password": "correct horse"})).await;
+    assert_eq!(st, 200, "{v}");
+    let cred = signed_in_launcher(&base, &c, VERIFIER).await;
+    let (st, v) = trade(&base, &cred).await;
+    assert_eq!(st, 400, "{v}");
+    assert_eq!(v["error"], "make your character first");
+}

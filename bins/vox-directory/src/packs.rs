@@ -12,6 +12,7 @@
 //!   read, and an account has one upload at a time: a second gets 429), `GET /api/packs` (yours; a moderator's list also has the
 //!   packs waiting for review), `GET /api/packs/{blake3}`, `POST /api/packs/review` (moderators
 //!   only, never for their own pack: there is no self-approval).
+//! - Anyone: `GET /api/packs/{blake3}/files/{path}`, an approved pack's files (below).
 //! - World servers and the host (with the world secret): `GET /api/world/pack/{blake3}` is the
 //!   zip and `GET /api/world/pack/{blake3}/{path}` one of its unpacked files. The edge refuses
 //!   `/api/world/*` from outside.
@@ -34,11 +35,18 @@
 //! owners exist (today only atlas tiles are unlisted, and nothing gives them owners but the
 //! database). The tests make that case by writing the owner row by hand.
 //!
-//! Files are kept under `--packs-dir` (see [`Directory::set_packs_dir`]): the unpacked files in
-//! `<blake3>/` and the zip as `<blake3>.zip`. Serving them to the public from R2 (`p/<blake3>`
-//! and `p/<blake3>/<path>` in the `vox-dl` bucket, which the Worker reads at `/dl/p/...`) is a
-//! sync the deployment does from that folder, with the write token section h calls for; this
-//! module has no R2 client. Moderators are made by the operators (`--pack-moderator <name>`,
+//! Where packs live. The vox.fail container's disk is wiped at every restart and only SQLite is
+//! kept (Litestream to R2), so the zip of each upload is a blob in the database
+//! (`pack_blobs(blake3, zip)`), written in the same transaction as the `packs` row. The unpacked
+//! files are a cache under `--packs-dir` (see [`Directory::set_packs_dir`]), `<blake3>/`;
+//! [`ensure_unpacked`] makes the folder again from the blob when it is missing.
+//!
+//! The public route `GET /api/packs/{blake3}/files/{path}` (`pack.json` included) needs no
+//! session and serves the files of an **approved** pack only; any other pack answers 404, as an
+//! unknown one does. The name is the hash, so the answer is `immutable` and cached for a year.
+//! This is the URL clients fetch packs from. The `p/<blake3>` keys the Worker reads from R2 at
+//! `/dl/p/...` are not populated: nothing syncs to them yet, and this module has no R2 client.
+//! Moderators are made by the operators (`--pack-moderator <name>`,
 //! [`Directory::add_pack_moderator`]).
 
 use std::{
@@ -155,15 +163,15 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 
 const COLUMNS: &str = "p.blake3, p.id, p.version, p.state, p.size, p.created, a.name";
 
-/// Remove what an upload left on disk (a refused pack's folder and zip).
+/// Remove what an upload left on disk (a refused pack's folder).
 fn discard(dir: &std::path::Path, hash: &str) {
     let _ = std::fs::remove_dir_all(dir.join(hash));
-    let _ = std::fs::remove_file(dir.join(format!("{hash}.zip")));
 }
 
 /// Put an unpacked pack in the registry as pending, or say it already is (the same account sent
-/// it again). Refuses a pack id someone else holds, a version already taken, and a long queue.
-fn register(d: &Directory, me: u64, hash: &str, meta: &Meta, size: usize) -> Res<Value> {
+/// it again), with its zip in `pack_blobs` in the same transaction. Refuses a pack id someone
+/// else holds, a version already taken, and a long queue.
+fn register(d: &Directory, me: u64, hash: &str, meta: &Meta, zip: &[u8]) -> Res<Value> {
     let mut db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
     let tx = db.transaction().map_err(oops)?;
     let known: Option<i64> = tx.query_row("SELECT owner FROM packs WHERE blake3 = ?1", params![hash], |r| r.get(0)).optional().map_err(oops)?;
@@ -192,10 +200,12 @@ fn register(d: &Directory, me: u64, hash: &str, meta: &Meta, size: usize) -> Res
         }
         tx.execute(
             "INSERT INTO packs (blake3, id, version, owner, state, size, created) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)",
-            params![hash, meta.id, meta.version, me as i64, size as i64, now() as i64],
+            params![hash, meta.id, meta.version, me as i64, zip.len() as i64, now() as i64],
         )
         .map_err(oops)?;
     }
+    // also for a pack sent again: the same hash unpacks to the same files, so the blob that is there stays
+    tx.execute("INSERT OR IGNORE INTO pack_blobs (blake3, zip) VALUES (?1, ?2)", params![hash, zip]).map_err(oops)?;
     let out = tx
         .query_row(&format!("SELECT {COLUMNS} FROM packs p JOIN accounts a ON a.id = p.owner WHERE p.blake3 = ?1"), params![hash], row_json)
         .map_err(oops)?;
@@ -232,15 +242,7 @@ pub(crate) async fn upload(State(d): State<Directory>, req: Request) -> Res<Json
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .ok_or_else(|| no(StatusCode::INTERNAL_SERVER_ERROR, "something went wrong: try again"))?;
-    let kept = dir.join(format!("{hash}.zip"));
-    // written aside and renamed, so a crash can't leave a cut-off zip that `exists()` then trusts
-    let aside = dir.join(format!("{hash}.zip.tmp"));
-    if !kept.exists() && (std::fs::write(&aside, &body).is_err() || std::fs::rename(&aside, &kept).is_err()) {
-        let _ = std::fs::remove_file(&aside);
-        discard(&dir, &hash);
-        return Err(oops(()));
-    }
-    let done = register(&d, me, &hash, &meta, body.len());
+    let done = register(&d, me, &hash, &meta, &body);
     if done.is_err() {
         let known = {
             let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -428,12 +430,69 @@ fn bytes_of(content_type: &'static str, bytes: Vec<u8>) -> Response {
     ([(header::CONTENT_TYPE, content_type)], bytes).into_response()
 }
 
+/// The pack's zip, as uploaded, from the database.
+fn blob_of(d: &Directory, hash: &str) -> Res<Vec<u8>> {
+    let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
+    db.query_row("SELECT zip FROM pack_blobs WHERE blake3 = ?1", params![hash], |r| r.get(0)).optional().map_err(oops)?.ok_or_else(missing)
+}
+
+/// The pack's unpacked folder, made again from its blob when it is missing (a restart wipes the
+/// container's disk). `unpack` runs every check of section i once more and gives the same hash.
+/// One at a time with uploads, which share `unpack`'s folder. `hash` must be a registered pack's.
+pub(crate) async fn ensure_unpacked(d: &Directory, hash: &str) -> Res<PathBuf> {
+    let dir = d.packs_dir()?;
+    let folder = dir.join(hash);
+    let ready = |f: &std::path::Path| std::fs::symlink_metadata(f.join("pack.json")).is_ok_and(|m| m.file_type().is_file());
+    if ready(&folder) {
+        return Ok(folder);
+    }
+    let _one_at_a_time = d.0.packs_busy.lock().await;
+    // another request may have made it while this one waited
+    if ready(&folder) {
+        return Ok(folder);
+    }
+    let zip = blob_of(d, hash)?;
+    let (got, path) = tokio::task::spawn_blocking(move || vox_format::pack::unpack(&zip, &dir))
+        .await
+        .map_err(oops)?
+        .map_err(|e| {
+            eprintln!("vox-directory: pack {hash} can't be unpacked from its blob: {e}");
+            oops(e)
+        })?;
+    if got != hash {
+        eprintln!("vox-directory: pack {hash}'s blob unpacks to {got}");
+        return Err(oops(()));
+    }
+    Ok(path)
+}
+
+/// The file `path` (`pack.json`, `blocks/tiles/stone.png`, …) of an unpacked pack, if it is one a
+/// pack may hold: plain names only, never `..`, as the pack rules allow nothing else.
+fn file_in(folder: PathBuf, path: &str) -> Option<PathBuf> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let plain = |s: &&str| !s.is_empty() && *s != "." && *s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if parts.len() > 3 || !parts.iter().all(plain) {
+        return None;
+    }
+    Some(parts.iter().fold(folder, |p, s| p.join(s)))
+}
+
+/// Read `file` if it is a regular file: not a link, not a folder.
+async fn read_regular(file: PathBuf) -> Res<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let regular = std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file());
+        if regular { std::fs::read(file).ok() } else { None }
+    })
+    .await
+    .map_err(oops)?
+    .ok_or_else(missing)
+}
+
 /// The pack's zip.
 pub(crate) async fn world_zip(State(d): State<Directory>, h: HeaderMap, Path(hash): Path<String>) -> Res<Response> {
     d.from_world(&h)?;
     registered(&d, &hash)?;
-    let file = d.packs_dir()?.join(format!("{hash}.zip"));
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(file)).await.map_err(oops)?.map_err(|_| missing())?;
+    let bytes = blob_of(&d, &hash)?;
     Ok(bytes_of("application/zip", bytes))
 }
 
@@ -441,20 +500,44 @@ pub(crate) async fn world_zip(State(d): State<Directory>, h: HeaderMap, Path(has
 pub(crate) async fn world_file(State(d): State<Directory>, h: HeaderMap, Path((hash, path)): Path<(String, String)>) -> Res<Response> {
     d.from_world(&h)?;
     registered(&d, &hash)?;
-    // plain names only, never `..`: what the pack rules allow are names of these characters
-    let parts: Vec<&str> = path.split('/').collect();
-    let plain = |s: &&str| !s.is_empty() && *s != "." && *s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-    if parts.len() > 3 || !parts.iter().all(plain) {
+    let file = file_in(ensure_unpacked(&d, &hash).await?, &path).ok_or_else(missing)?;
+    Ok(bytes_of("application/octet-stream", read_regular(file).await?))
+}
+
+// ---- what everyone fetches
+
+/// What a file's name says it is. Anything a pack may hold that isn't listed is bytes.
+fn type_of(path: &str) -> &'static str {
+    match path.rsplit('.').next() {
+        Some("png") => "image/png",
+        Some("wav") => "audio/wav",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+/// One file of an approved pack, for anyone: no session. A pack that is pending, rejected or
+/// unknown is the same 404. The name is the hash, so the file never changes.
+pub(crate) async fn public_file(State(d): State<Directory>, Path((hash, path)): Path<(String, String)>) -> Res<Response> {
+    if !hash_ok(&hash) {
         return Err(missing());
     }
-    let file = parts.iter().fold(d.packs_dir()?.join(&hash), |p, s| p.join(s));
-    let bytes = tokio::task::spawn_blocking(move || {
-        // a regular file only: not a link, not a folder
-        let regular = std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file());
-        if regular { std::fs::read(file).ok() } else { None }
-    })
-    .await
-    .map_err(oops)?
-    .ok_or_else(missing)?;
-    Ok(bytes_of("application/octet-stream", bytes))
+    let approved = {
+        let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
+        db.query_row("SELECT 1 FROM packs WHERE blake3 = ?1 AND state = 'approved'", params![hash], |_| Ok(())).optional().map_err(oops)?.is_some()
+    };
+    if !approved {
+        return Err(missing());
+    }
+    let file = file_in(ensure_unpacked(&d, &hash).await?, &path).ok_or_else(missing)?;
+    let bytes = read_regular(file).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, type_of(&path)),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
