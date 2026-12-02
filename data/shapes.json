@@ -3,11 +3,11 @@
   "families": [
     {
       "family": "slab",
-      "bases": ["stone", "cobblestone", "granite", "limestone", "slate", "marble", "tuff", "polished_stone", "stone_bricks", "worn_stone_bricks", "moss_cobblestone", "moss_stone_bricks", "sandstone", "red_sandstone", "sandstone_bricks", "bricks", "smooth_basalt", "planks", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "copper_block", "gold_block", "iron_block"]
+      "bases": ["stone", "cobblestone", "granite", "limestone", "slate", "marble", "tuff", "polished_stone", "stone_bricks", "worn_stone_bricks", "moss_cobblestone", "moss_stone_bricks", "sandstone", "red_sandstone", "sandstone_bricks", "bricks", "smooth_basalt", "planks", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "copper_block", "gold_block", "iron_block", "etched_stone"]
     },
     {
       "family": "stairs",
-      "bases": ["stone", "cobblestone", "granite", "limestone", "slate", "marble", "tuff", "polished_stone", "stone_bricks", "worn_stone_bricks", "moss_cobblestone", "moss_stone_bricks", "sandstone", "red_sandstone", "sandstone_bricks", "bricks", "smooth_basalt", "planks", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "copper_block", "gold_block", "iron_block"]
+      "bases": ["stone", "cobblestone", "granite", "limestone", "slate", "marble", "tuff", "polished_stone", "stone_bricks", "worn_stone_bricks", "moss_cobblestone", "moss_stone_bricks", "sandstone", "red_sandstone", "sandstone_bricks", "bricks", "smooth_basalt", "planks", "birch_planks", "spruce_planks", "acacia_planks", "cherry_planks", "walnut_planks", "copper_block", "gold_block", "iron_block", "etched_stone"]
     },
     {
       "family": "fence",
@@ -15,7 +15,7 @@
     },
     {
       "family": "wall",
-      "bases": ["cobblestone", "moss_cobblestone", "stone_bricks", "moss_stone_bricks", "bricks", "sandstone", "sandstone_bricks"]
+      "bases": ["cobblestone", "moss_cobblestone", "stone_bricks", "moss_stone_bricks", "bricks", "sandstone", "sandstone_bricks", "worn_stone_bricks"]
     },
     {
       "family": "pane",

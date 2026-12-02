@@ -1165,10 +1165,10 @@ mod tests {
         let f = families_of(SHAPES).expect("shapes.json parses against blocks.json");
         let names = expand(&b, &f);
         assert_eq!(&names[..b.len()], &b[..]);
-        // 26 bases take slab (2 variants) and stairs (8 variants): 26 * 10 = 260 more; then 6 fences,
-        // 7 walls, 17 panes and 16 carpets, one variant each: 46 more; 6 gates (8 variants each): 48;
+        // 27 bases take slab (2 variants) and stairs (8 variants): 27 * 10 = 270 more; then 6 fences,
+        // 8 walls, 17 panes and 16 carpets, one variant each: 47 more; 6 gates (8 variants each): 48;
         // 7 doors and 7 trapdoors (16 variants each): 224; the path: 1
-        assert_eq!(names.len(), b.len() + 260 + 46 + 48 + 224 + 1);
+        assert_eq!(names.len(), b.len() + 270 + 47 + 48 + 224 + 1);
     }
 
     #[test]
@@ -1203,7 +1203,7 @@ mod tests {
         assert!(at("stone_stairs_n_top") < at("stone_stairs_e_bottom"));
         // within a family, the bases follow blocks.json order (stone before cobblestone)
         assert!(at("stone_slab_top") < at("cobblestone_slab_bottom"));
-        assert_eq!(names.iter().filter(|n| n.ends_with("_stairs_w_top")).count(), 26);
+        assert_eq!(names.iter().filter(|n| n.ends_with("_stairs_w_top")).count(), 27);
     }
 
     #[test]
@@ -1264,7 +1264,7 @@ mod tests {
 
     #[test]
     fn shape_refuses_more_families_or_bases_than_the_caps() {
-        // only nine families exist, so more than 32 can only repeat one: refused either way
+        // only ten families exist, so more than 32 can only repeat one: refused either way
         let many: Vec<String> = (0..=MAX_FAMILIES).map(|_| r#"{"family":"fence","bases":[]}"#.to_string()).collect();
         let text = format!(r#"{{"version":1,"families":[{}]}}"#, many.join(","));
         let err = families_of(&text).unwrap_err();

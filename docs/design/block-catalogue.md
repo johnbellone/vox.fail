@@ -206,7 +206,7 @@ the order of these groups. Shapes (slab, stairs and so on) are not rows: they co
 | red_sand | red desert sand | cube | Ground | S |
 | sandstone | sand pressed to rock | cube | Rock (sandstone) | |
 | red_sandstone | the same, red | cube | Rock | |
-| path | trodden earth strip, a little lower than a full block | cube (shape table, P6) | Ground | S |
+| path | trodden earth strip, a little lower than a full block | the path shape of dirt (3.8; the block is `dirt_path`) | Ground | S |
 | moss | thick moss | cube | Moss or Grass | B S |
 | ice | clear ice | cube, see-through | procedural alpha plus Ice | |
 | dense_ice | dense opaque ice | cube | Ice | |
@@ -290,12 +290,13 @@ light_blue, blue, purple, magenta, pink.
 | slab | stone family, woods' planks, bricks, sandstone, metal blocks | half a block high | bottom, top |
 | stairs | the same | step up | 4 facings x bottom or top |
 | fence | woods' planks | post and rails, connects to neighbours | none (connections come from neighbours) |
-| wall | cobblestone, stone bricks, bricks, sandstone | thick fence of stone | none |
-| pane | glass, tinted glass, metal grate | thin plate, connects | none |
+| wall | cobblestone, moss cobblestone, stone bricks, worn stone bricks, moss stone bricks, bricks, sandstone, sandstone bricks | thick fence of stone | none |
+| pane | glass, tinted glass (no metal grate block yet) | thin plate, connects | none |
 | carpet | cloth colours | one sixteenth of a block high | none |
 | gate | woods' planks | a door in a fence | 4 facings x open or shut |
 | door | each wood, plus metal | a panel; connected panels open together (see Scale below) | 4 facings x open or shut x hinge side |
 | trapdoor | each wood, plus metal | a hatch in a floor or wall | 4 facings x bottom or top x open or shut |
+| path | dirt (the block is `dirt_path`) | a strip 15 sixteenths high; it covers only its bottom face | none |
 
 ### 3.9 Working blocks (P7)
 
@@ -597,10 +598,11 @@ player steps up 0.525 m (`body::STEP_UP`, 2.1 blocks), so the reference game's o
 not carry over by size: a one-cell fence is walked over and a two-cell door is half a metre tall.
 So: **fences and walls** are a full-height post (with rails to connected neighbours) in every
 cell, and a fence is built as tall as wanted by stacking cells, like any wall here; collision is
-the drawn boxes (no taller collision box). **Doors, trapdoors and gates** are thin panel cells
+the drawn boxes (no taller collision box). **Doors and trapdoors** are thin panel cells
 (3/16 thick); a door is a grid of panel cells of one base (a person-sized door is about 4 wide by
 8 tall), and using any cell opens or shuts every connected panel cell of that base and orientation,
-up to a cap (section 8). The door variants are facing x open or shut x hinge side; there is no
+up to a cap (section 8). **Gates** are two rails, 2/16 thick, through the cell's middle. A gate
+is not a connected shape yet, so a fence arm does not reach a gate's rail (P6.9 to look at). The door variants are facing x open or shut x hinge side; there is no
 lower or upper half.
 
 ## 8. Working blocks and circuits (P7)

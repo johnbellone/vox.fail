@@ -111,6 +111,14 @@ impl WorldState {
                 }
             }
             cfg.palette = names;
+            // the far field's classes are indexed by id, so they follow the palette the world keeps,
+            // not the one the code lists now (main and host built them from the latter). Without a
+            // blocks file (tests) the classes the caller set stay.
+            if let Some(text) = cfg.blocks_json.as_deref()
+                && let Ok(classes) = vox_core::octree::Classes::from_palette(&cfg.palette, text)
+            {
+                cfg.far_classes = classes;
+            }
         }
         let seq: u64 = meta("seq").and_then(|s| s.parse().ok()).unwrap_or(0);
         let sim_tick: u64 = meta("sim_tick").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -5492,5 +5500,38 @@ mod palette_tests {
         assert_eq!(s.cfg.palette, ["stone", "dirt", "glass"]);
         assert_eq!(s.world.get(cell), 1);
         assert_eq!(s.cfg.palette[usize::from(s.world.get(cell)) - 1], "stone");
+    }
+
+    #[test]
+    fn far_classes_follow_the_stored_palette() {
+        const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+        const SHAPES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/shapes.json"));
+        let fresh = vox_core::palette_names_with(BLOCKS, SHAPES).unwrap();
+        let bases = vox_core::palette_names(BLOCKS).unwrap();
+        // the first planks variant the code lists (a slab), which the old world had and planks did not
+        let variant = fresh
+            .iter()
+            .find(|n| vox_core::shape::base_of_any(n, &bases) == Some("planks"))
+            .unwrap()
+            .clone();
+        let path = db("palette-far");
+        {
+            let mut s = open(&path, &["stone", variant.as_str()]);
+            let cell = [1, -1, 1];
+            s.world.set(cell, 1);
+            s.dirty.insert(ChunkKey::of(cell));
+            s.flush().unwrap();
+        }
+        // the open the server does: the classes come from the fresh palette, as main builds them
+        let mut c = Config::new(&path, fresh.clone());
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        c.far_classes = vox_core::octree::Classes::from_palette(&fresh, BLOCKS).unwrap();
+        let s = WorldState::open(c).unwrap();
+        assert_eq!(s.cfg.palette[1], variant, "the stored order holds");
+        let at = |name: &str| s.cfg.palette.iter().position(|n| n == name).unwrap() as u16 + 1;
+        let fresh_at = fresh.iter().position(|n| n == "planks").unwrap() as u16 + 1;
+        assert_ne!(at("planks"), fresh_at, "the two palettes must put planks at different ids");
+        assert_eq!(s.cfg.far_classes.base(2), at("planks"), "the variant counts as its base in this world");
     }
 }
