@@ -20,4 +20,8 @@ zstd = "0.14"
 ron.workspace = true
 # the content-pack reader (`pack`): unpacks a zip the directory and the launcher check
 vox-dist = { path = "../vox-dist" }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
+# deflate's backend for zip, named here because zip 9 sets none with `deflate-flate2`. Miniz (the
+# rust backend), as png uses: zip's `deflate` would switch every flate2 in the build to zlib-rs,
+# which compresses to other bytes and so changes the props' PNG hashes.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
