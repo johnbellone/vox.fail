@@ -7136,6 +7136,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vox-pack"
+version = "0.3.0"
+dependencies = [
+ "blake3",
+ "vox-core",
+]
+
+[[package]]
 name = "vox-props"
 version = "0.3.0"
 dependencies = [
