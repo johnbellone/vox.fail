@@ -100,7 +100,7 @@ impl PackRef {
         let hash_ok = self.blake3.len() == 64 && self.blake3.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         let start = (self.offset as u32).wrapping_sub(PACK_BASE_IDS);
         let offset_ok = self.offset as u32 >= PACK_BASE_IDS
-            && start % PACK_RANGE == 0
+            && start.is_multiple_of(PACK_RANGE)
             && start / PACK_RANGE < MAX_PACK_RANGES;
         // a pack with no blocks has no range: `offset` 0 and `count` 0 go together, and `offset` 0
         // with blocks (or a range with none) is refused

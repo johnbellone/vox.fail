@@ -233,7 +233,7 @@ fn temp_db(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("vox-launcher-test-{tag}-{}-{}.db", std::process::id(), now()))
 }
 
-fn remove_db(path: &PathBuf) {
+fn remove_db(path: &std::path::Path) {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
