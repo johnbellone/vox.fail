@@ -1,10 +1,10 @@
 ---
 type: Decision
-title: "Decision (proposed): The Planet, Limbo, and Worlds as Files (ADR 0007)"
-description: "The yard becomes home, a generated planet of 256 m tiles wrapping east-west with edge view, planet weather (seasons, storms) over local sims, RON world files; the Void becomes Limbo, the white place before (re)spawning; the orbit fall lands on home."
+title: "Decision (built): The Planet, Limbo, and Worlds as Files (ADR 0007)"
+description: "Built 2026-12-02: the yard is home, a generated planet of 256 m tiles wrapping east-west with edge view, planet weather (seasons, storms) over local sims, RON world folders; the Void became Limbo, the white place before (re)spawning; the orbit fall lands on home."
 tags: [decision, proposed, planet, terrain, generation, weather, limbo, format, worlds, atlas]
-generated: { by: agent/mcp, at: "2026-12-02T05:03:45Z" }
-status: draft
+generated: { by: agent/mcp, at: "2026-12-02T11:46:49Z" }
+status: stable
 ---
 
 # The Planet, Limbo, and Worlds as Files (ADR 0007, proposed)
@@ -23,14 +23,15 @@ Source: docs/decisions/0007-the-planet-and-limbo.md, design docs/design/planet.m
 Pure integer functions of (seed, map x, z) in vox-core: planet map (continents, plates, erosion, rivers, climate base) -> regional -> local (today's base_height, biome shaping, relief); biomes from climate; per-chunk generation; places (hand-made pieces) set into the ground; edits-only storage; versions pinned (terrain::VERSION).
 
 ## Status
-Phase 1 (Limbo, vox-pln.1) built 2026-12-02: Style::Limbo and a flat white sky; data/levels/limbo.json (build:false, limbo:true, respawn -> orbit :7784, wait 5 s, auto 60 s); ToServer::Respawn (protocol 15); --limbo :7780 flag sends falls and Respawn to Limbo; vox-host alias /w/void/; the Ember Gate in orbit's Hub (islands), the sea's Tide Door removed; directory renames void ids once (rename.rs). Decided in review: Limbo starts new (no void.db move: a world is seeded once). Respawn points: stub (Limbo's settings name the destination).
-
-Phases 2-4 built 2026-12-02:
-- World folders (vox_format::level: world.ron + zone blobs), vox-convert, data/worlds/**; servers seed from folders.
-- Planet generator in vox-core::planet (integers only; planet::VERSION 2; wasm golden check tools/dev/wasm_golden.sh; planet_map example).
-- Planet home: data/worlds/home (seed 7, 200x200, places yard on tile 39,154 at y 21 and crypt-gate); vox-host --world home@7781 makes tiles atlas-home-i-j (alias home/7781 -> atlas-home-39-154), tile list atlas-home.db; tiles generate ground on open and store only edited chunks (snapshots too).
-- Decided: the directory lists the planet by its landing tile id (tickets must name the world that checks them); a planet's owner, editors and currency are planet-wide (rights_key), plots per tile; doorways and raids name listed worlds only; clients refuse planets over 1024 tiles a side.
-Remaining phases: Phases: Limbo (vox-pln.1, split into writer beads), world files (.2), generator (.3), planet (.4), edge view A/B (.5/.6), weather (.7), retarget the fall (.8).
+Built 2026-12-02 (epics vox-pln and vox-81l closed; ADR 0007 accepted and built).
+- Phase 1 Limbo: Style::Limbo, data/levels/limbo.json (build:false, limbo:true, respawn -> orbit :7784, wait 5 s, auto 60 s), ToServer::Respawn (protocol 15), --limbo :7780, /w/void/ alias; Limbo starts new (no void.db move: a world is seeded once).
+- Phase 2 world folders: vox_format::level (world.ron + zone blobs, checked reads), bins/vox-convert, data/worlds/**; servers seed from folders.
+- Phase 3 generator: vox-core::planet (map/plates/erosion/rivers/climate/ground/chunks; integers only; planet::VERSION 2; tools/dev/wasm_golden.sh: five hashes native == wasm; planet_map example).
+- Phase 4 home: data/worlds/home (seed 7, 200x200, yard on tile 39,154 at y 21, crypt-gate); vox-host --world home@7781; tiles atlas-home-i-j; edits-only storage and snapshots; directory lists the landing tile id; planet-wide owner/editors/currency (rights_key).
+- Phase 5-6 edge view: borrowed chunks and far tiles past the bounds (remote far tiles as encodings, built off-thread under a process cap); 32 m border margin edits over the neighbour link (protocol 2) or a stopped neighbour's database.
+- Phase 7 weather: planet::sky Formula behind PlanetWeather (clock, seasons, systems, storms, blizzards, lightning); per-column forcing, open edges, ground-following grid; lightning fires never in plots; catch-up on waking; client steps the same forcing.
+- Phase 8 the fall (ADR 0004): per-world falling, orbit descent 8 km for 250->2 km, edge:down onto the yard 2 km up, sky at altitude with re-entry glow and home's map from orbit, Prepare by time with watcher links, make-before-break client; playtest docs/design/fall-playtest-2026-12-02.md.
+- Follow-up: vox-g6d (far field look 200-600 m above a planet tile).
 
 # Related Concepts
 - [Seamless transitions](seamless-transitions.md): amended; the fall lands on home

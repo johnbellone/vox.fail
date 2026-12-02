@@ -1,6 +1,8 @@
 # ADR 0007: The planet (the yard, generated), Limbo, and worlds as files
 
-- **Status:** proposed
+- **Status:** accepted and built (2026-12-02; epics `vox-pln`, `vox-81l`); what differs from the
+  decisions below is in [planet.md](../design/planet.md)'s *As built* notes and ADR 0004's
+  playtest section
 - **Date:** 2026-12-02
 - **Decider:** the owner
 - **Design:** [planet.md](../design/planet.md)

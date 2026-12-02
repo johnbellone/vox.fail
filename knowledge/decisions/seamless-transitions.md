@@ -1,9 +1,9 @@
 ---
 type: Decision
-title: "Decision (proposed): Seamless Transitions, Falling from Orbit into the Sea"
-description: "ADR 0004: make-before-break crossings between worlds (Prepare, a second connection, streaming through a frame, velocity in the ticket, fail safe); orbit to sea by falling through a shared planet frame, orbit's compressed high descent, edge:down and the sea's tall sky."
+title: "Decision (built): Seamless Transitions, Falling from Orbit onto Home"
+description: "ADR 0004 built 2026-12-02 (amended by ADR 0007): Prepare by time with ticketless watcher links, make-before-break client crossings, per-world falling, orbit's 8 km descent for 250->2 km, edge:down onto home's landing tile, sky at any altitude; playtest docs/design/fall-playtest-2026-12-02.md."
 tags: [decision, proposed, travel, worlds, orbit, streaming, physics]
-generated: { by: agent/mcp, at: "2026-12-01T21:23:16Z" }
+generated: { by: agent/mcp, at: "2026-12-02T11:46:49Z" }
 status: draft
 ---
 

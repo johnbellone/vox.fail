@@ -1,4 +1,7 @@
 ## 2026-12-02
+* **Update** [2026-12-02T11:46:49Z]: Updated concept `decisions/seamless-transitions.md`. — Built and playtested
+* **Update** [2026-12-02T11:46:49Z]: Updated concept `architecture/worlds-catalogue.md`. — Limbo, home and orbit as built
+* **Update** [2026-12-02T11:46:49Z]: Updated concept `decisions/the-planet-and-limbo.md`. — All phases built
 * **Update** [2026-12-02T05:03:45Z]: Updated concept `decisions/the-planet-and-limbo.md`. — Phases 2-4 built
 * **Update** [2026-12-02T01:54:56Z]: Updated concept `decisions/the-planet-and-limbo.md`. — Limbo phase built
 

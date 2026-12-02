@@ -1,6 +1,7 @@
-# Design: the planet, Limbo, and worlds as files (proposed)
+# Design: the planet, Limbo, and worlds as files (built)
 
-Status: **proposed**, 2026-12-02. Decision: [ADR 0007](../decisions/0007-the-planet-and-limbo.md).
+Status: **built**, 2026-12-02 (proposed and built the same day; the *As built* notes in each
+section say what settled). Decision: [ADR 0007](../decisions/0007-the-planet-and-limbo.md).
 Epic: `vox-pln` (see *Beads*).
 
 Related: [world-network.md](world-network.md) (the atlas), [world-scaling.md](world-scaling.md)

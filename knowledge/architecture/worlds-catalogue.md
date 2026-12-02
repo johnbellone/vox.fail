@@ -3,7 +3,7 @@ type: Fact
 title: "Worlds, Levels and Blocks"
 description: "The level file format, the block palette, the three shipped worlds and how portals connect them."
 tags: [worlds, levels, blocks, portals]
-generated: { by: agent/mcp, at: "2026-12-01T21:23:16Z" }
+generated: { by: agent/mcp, at: "2026-12-02T11:46:49Z" }
 status: stable
 code_refs: [data/levels/, data/blocks.json, assets/blocks/tiles/, tools/assets/build_void.py, tools/assets/build_islands.py, tools/assets/build_blocks.py]
 ---
@@ -38,8 +38,12 @@ User levels go in `levels/` in the user folder (`set:<file>` in the avatar app).
 - **The islands** (`islands.json`, `tools/assets/build_islands.py`): the Threshold, Ember Wastes, Crystal Hollow, Shattered Keep, The Dark, Magma Falls, bridges, and 44 islets.
 - **The dark sea** (`sea.json`) and **orbit** (`orbit.json`), plus the Crypt dungeon (`dungeons/crypt.json`).
 
-## Planned (ADR 0007, not built)
-The Void is to be renamed **Limbo** (white, no doorways, the place before spawning); the yard becomes **home**, a generated planet with the yard as its first place; the islands and sea doorways move to the station. See [the planet and Limbo](../decisions/the-planet-and-limbo.md).
+## Since ADR 0007 (built 2026-12-02)
+- **Limbo** (`limbo`, port 7780, was the Void): endless white, no building; you wait there before (re)spawning, then go on to the station (respawn settings). The old id `void` reaches it through vox-host for one release.
+- **Home** (`data/worlds/home`): a generated planet of 200 x 200 tiles of 256 m (`atlas-home-<i>-<j>`), the yard is a place on its landing tile `atlas-home-39-154` (port 7781), the Crypt's gate is a place beside it.
+- **Orbit**: the Hub has the Down Gate (sea), the Ember Gate (islands) and the Planet Gate (home); falling off the station goes down the 8 km descent onto the yard.
+- Worlds are seeded from world folders (`data/worlds/**`, made by `vox-convert` from `data/levels`).
+See [the planet and Limbo](../decisions/the-planet-and-limbo.md).
 
 ## Portals
 - Walk towards a doorway and an echo fades in; walk through and you arrive at the matching point, facing on.
