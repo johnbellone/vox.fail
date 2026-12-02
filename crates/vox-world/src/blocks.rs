@@ -74,8 +74,8 @@ pub struct BlockDef {
     /// how much rain it drinks, 0-1: what it doesn't stands in puddles in its dips
     #[serde(default)]
     pub soak: f32,
-    /// the material's name in the material index (`materials::MaterialIndex`); nothing draws
-    /// from it yet
+    /// the material's name in the material index (`materials::MaterialIndex`): the slot of every
+    /// face whose own name (`top`, `side`, ...) is not itself a material
     #[serde(default)]
     pub material: Option<String>,
     /// a colour (rgb) multiplied into the material's colour, so one photo can serve several
@@ -934,14 +934,25 @@ struct Tiles {
     covered: Option<Option<Tile>>,
 }
 
-/// The [`Tiles`] of every id, in the same index as [`flags`]: air's are empty. A block's faces
-/// all take its material's slot; a block with no material, or one the index does not have, is
-/// slot 0.
+/// The [`Tiles`] of every id, in the same index as [`flags`]: air's are empty. A face takes the
+/// slot of its face name when that name is a material in the index (grass: a grass top, dirt
+/// sides); otherwise the block's `material` slot; otherwise slot 0. A face is drawn when the
+/// atlas has its tile or its name is a material; a material with no atlas tile has a zero rect.
+/// The glass, water, flame and avatar meshes read the rect, but they are only built for blocks
+/// whose tiles are in the atlas, so the zero rect never reaches them.
 fn tiles(pal: &Palette, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> Vec<Tiles> {
     let mut out = vec![Tiles::default()];
     for d in &pal.defs {
-        let slot = d.material.as_deref().and_then(|m| materials.slot(m)).unwrap_or(0);
-        let tile = |t: &str| rects.get(t).map(|&rect| Tile { slot, rect });
+        let block_slot = d.material.as_deref().and_then(|m| materials.slot(m)).unwrap_or(0);
+        let tile = |t: &str| {
+            let named = materials.slot(t);
+            let slot = named.unwrap_or(block_slot);
+            match (rects.get(t), named) {
+                (Some(&rect), _) => Some(Tile { slot, rect }),
+                (None, Some(_)) => Some(Tile { slot, rect: [0.0; 4] }),
+                (None, None) => None,
+            }
+        };
         out.push(Tiles {
             top: tile(d.top.as_str()),
             bottom: tile(d.bottom()),
@@ -1680,6 +1691,48 @@ mod packed_tests {
         let dir = crate::files::base().join("assets/blocks/tiles");
         let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
         build_atlas(pal, &tiles).rects
+    }
+
+    /// A one-block level with a block made from `json` (a `BlockDef`), meshed without merging.
+    fn lone_block_mesh(json: &str, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> MeshData {
+        let def: BlockDef = serde_json::from_str(json).expect("block def");
+        let pal = Palette { size: 0.25, defs: vec![def] };
+        let cells: HashMap<IVec3, u16> = [(IVec3::ZERO, 1)].into();
+        mesh_level(&cells, &pal, rects, materials).opaque
+    }
+
+    /// The slot of every vertex whose normal is `n` (four per face).
+    fn slot_of_normal(m: &MeshData, n: [f32; 3]) -> Vec<u32> {
+        m.nrm.iter().zip(&m.slot).filter(|(nn, _)| **nn == n).map(|(_, s)| *s).collect()
+    }
+
+    #[test]
+    fn face_names_pick_their_material_slot() {
+        let mats = MaterialIndex::parse(r#"{"version": 1, "materials": [{"name": "mat_a", "layer": 0}, {"name": "mat_b", "layer": 1}, {"name": "mat_c", "layer": 2}]}"#).expect("index");
+        // the top names mat_a and the sides mat_b; the block's own material (mat_c) is the fallback
+        let m = lone_block_mesh(r#"{"name": "turf", "top": "mat_a", "side": "mat_b", "material": "mat_c"}"#, &HashMap::new(), &mats);
+        assert_eq!(m.faces(), 6, "every face is named as a material");
+        assert!(slot_of_normal(&m, [0.0, 1.0, 0.0]).iter().all(|s| *s == 0), "top: mat_a");
+        for n in [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+            let s = slot_of_normal(&m, n);
+            assert_eq!(s.len(), 4, "a side is one face");
+            assert!(s.iter().all(|s| *s == 1), "side: mat_b");
+        }
+    }
+
+    #[test]
+    fn a_block_with_only_a_material_takes_it_on_every_face() {
+        let mats = MaterialIndex::parse(r#"{"version": 1, "materials": [{"name": "mat_c", "layer": 0}]}"#).expect("index");
+        let rects = HashMap::from([("stone".to_string(), [0.0, 0.0, 1.0, 1.0])]);
+        let m = lone_block_mesh(r#"{"name": "rock", "top": "stone", "material": "mat_c"}"#, &rects, &mats);
+        assert_eq!(m.faces(), 6);
+        assert!(m.slot.iter().all(|s| *s == 0), "the face names are not materials, so every face takes mat_c");
+    }
+
+    #[test]
+    fn a_face_named_neither_in_the_atlas_nor_the_index_is_not_drawn() {
+        let m = lone_block_mesh(r#"{"name": "ghost", "top": "nothing_here"}"#, &HashMap::new(), &MaterialIndex::empty());
+        assert_eq!(m.faces(), 0);
     }
 
     #[test]
