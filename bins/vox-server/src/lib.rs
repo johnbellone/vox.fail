@@ -203,6 +203,15 @@ pub struct Config {
     /// wetness (docs/design/block-state.md §4): rain wets exposed tops, dry air dries them, and wet
     /// ground does not catch fire. Off: no wetness is made or dried. A world with no weather has none.
     pub wet: bool,
+    /// circuits (docs/design/block-catalogue.md §8): charge runs from the sources through the
+    /// conductors and sinks take it, a door panel opening while it is charged. Off: no circuit is
+    /// solved. A world with no circuit part in its palette has nothing to solve.
+    pub circuits: bool,
+    /// most `Charged` states one circuit tick sets (`--circuit-cap`); the rest are set on a later
+    /// tick, in cell order, as the solver's charge is the same then
+    pub circuit_cap: usize,
+    /// the text of `data/circuits.json`; None reads as a file with no parts
+    pub circuits_json: Option<String>,
     /// `data/blocks.json`'s text, for the burn rules (`sim::Rules`). None: the built-in defaults.
     pub blocks_json: Option<String>,
     /// the toggle pairs and free bases a `Use` acts on (`data/works.json`, see `works.rs`)
@@ -251,6 +260,9 @@ impl Config {
             fire_cap: 256,
             snow: true,
             wet: true,
+            circuits: true,
+            circuit_cap: 4096,
+            circuits_json: None,
             blocks_json: None,
             works: works::Works::builtin(),
         }
@@ -818,6 +830,16 @@ struct WorldState {
     wet_logged_at: u64,
     /// the wetness changes refused in all (a full chunk), for the tests and the log
     wet_refused: usize,
+    /// the circuit's rules (block-catalogue.md §8), read at open against the palette
+    circuit_rules: vox_core::circuit::Rules,
+    /// the palette ids the circuit tick scans for; empty: the palette has no circuit part, so no tick runs
+    circuit_scan: Vec<u16>,
+    /// the solver's memory between ticks: the pending logic outputs and the last solve's charge
+    circuit_timers: vox_core::circuit::Timers,
+    /// the charges refused in all (a full chunk), for the tests
+    circuit_refused: usize,
+    /// whether a refused charge has been logged (once per world)
+    circuit_noted: bool,
 }
 
 /// A place in a world to reach: a dungeon's objective.

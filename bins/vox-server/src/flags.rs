@@ -12,7 +12,8 @@
 //! `--packs-allow-loopback` (local play only: packs may be fetched from loopback; [`packs_allow_loopback`]).
 //!
 //! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3), `--snow off|on`
-//! (snow, §2) and `--wet off|on` (wetness, §4) are here too, so `vox-host` takes them for every world it runs.
+//! (snow, §2), `--wet off|on` (wetness, §4), `--circuits off|on` and `--circuit-cap <1 to 16384>` (circuits,
+//! block-catalogue.md §8) are here too, so `vox-host` takes them for every world it runs.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -21,6 +22,9 @@ use crate::Config;
 /// Most burning cells one tick may spread from (`--fire-cap`); the range the flag accepts is 1 to
 /// this, as docs/design/block-state.md §3 says.
 const FIRE_CAP_MAX: usize = 4096;
+
+/// Most `Charged` states one circuit tick may set (`--circuit-cap`), as the design's range says.
+const CIRCUIT_CAP_MAX: usize = 16_384;
 
 /// Apply the shared flags in `args` to `cfg`. Call after `cfg.db` is set: the snapshots folder
 /// is named after it.
@@ -130,6 +134,18 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
         Some("off") => cfg.wet = false,
         Some(other) => return Err(format!("--wet takes off or on, not {other}")),
     }
+    match arg("--circuits").as_deref() {
+        None | Some("on") => cfg.circuits = true,
+        Some("off") => cfg.circuits = false,
+        Some(other) => return Err(format!("--circuits takes off or on, not {other}")),
+    }
+    if let Some(n) = arg("--circuit-cap") {
+        cfg.circuit_cap = n
+            .parse()
+            .ok()
+            .filter(|n| (1..=CIRCUIT_CAP_MAX).contains(n))
+            .ok_or_else(|| format!("--circuit-cap takes a number of cells from 1 to {CIRCUIT_CAP_MAX}, not {n}"))?;
+    }
     Ok(())
 }
 
@@ -221,6 +237,22 @@ mod tests {
         assert_eq!(c.snapshots, None);
         let mut c = Config::new("a.db", vec![]);
         assert!(apply(&mut c, &args("x --directory-key abc")).is_err());
+    }
+
+    #[test]
+    fn circuit_flags() {
+        let mut c = Config::new("a.db", vec![]);
+        assert!(c.circuits);
+        assert_eq!(c.circuit_cap, 4096);
+        apply(&mut c, &args("x --circuits off --circuit-cap 16384")).unwrap();
+        assert!(!c.circuits);
+        assert_eq!(c.circuit_cap, 16384);
+        apply(&mut c, &args("x --circuits on --circuit-cap 1")).unwrap();
+        assert!(c.circuits);
+        assert_eq!(c.circuit_cap, 1);
+        for bad in ["x --circuits maybe", "x --circuit-cap 0", "x --circuit-cap 16385", "x --circuit-cap many"] {
+            assert!(apply(&mut c, &args(bad)).is_err(), "{bad} was accepted");
+        }
     }
 
     #[test]

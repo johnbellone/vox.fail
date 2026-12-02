@@ -14,6 +14,7 @@ use crate::works;
 use vox_core::edit::{self, Ctx, EYES, PlotArea, REACH, Role};
 use vox_core::entity::{Axis, Component, Dest, EntityWhy, Portal, Prop, Settings, Spawn, prop_cell};
 use vox_core::portal::Door;
+use vox_core::circuit;
 use vox_core::state::{ChunkStates, Kind, StateChange};
 use vox_core::travel::{DoorState, Frame, Motion};
 
@@ -218,6 +219,7 @@ impl WorldState {
         let weather = weather_from(climate, &set, name_seed(&cfg.name));
         let build_palette = vox_graph::entity::build_palette(&cfg.palette);
         let rules = sim::Rules::from_palette(&cfg.palette, cfg.blocks_json.as_deref());
+        let (circuit_rules, circuit_scan) = circuit_rules_for(&cfg);
         let sim_seed = name_seed(&cfg.name);
         // a fire that was burning when the world closed goes on: its states are woken here (the
         // end ticks are compared with the saved sim tick, so they still read right). A woken fire
@@ -322,6 +324,11 @@ impl WorldState {
             wet: wet::WetSweep::new(),
             wet_logged_at: 0,
             wet_refused: 0,
+            circuit_rules,
+            circuit_scan,
+            circuit_timers: circuit::Timers::default(),
+            circuit_refused: 0,
+            circuit_noted: false,
             packs,
             opened_settings,
         };
@@ -1277,7 +1284,7 @@ impl WorldState {
     /// is that the rules give the same changes for the same Env sequence (`sim::tests`), and two
     /// servers agree while they see the same weather.
     pub(super) fn sim_step(&mut self) {
-        if !self.cfg.fire && !self.cfg.snow && !self.cfg.wet {
+        if !self.cfg.fire && !self.cfg.snow && !self.cfg.wet && !self.cfg.circuits {
             return;
         }
         let tick = Duration::from_millis(sim::TICK_MS);
@@ -1303,6 +1310,9 @@ impl WorldState {
             }
             if self.cfg.wet {
                 self.wet_one(tick);
+            }
+            if self.cfg.circuits {
+                self.circuit_one(tick);
             }
         }
     }
@@ -1461,6 +1471,140 @@ impl WorldState {
             self.wet_logged_at = tick;
             eprintln!("{}: wet: {refused} change(s) refused at tick {tick} (a full chunk)", self.cfg.name);
         }
+    }
+
+    /// The circuit's tick (docs/design/block-catalogue.md §8), after wetness. The solver reads the
+    /// blocks, their wetness and their charge as they are now, and its changes are applied as
+    /// `Charged` states. A sink that is a door panel opens while its grid holds charge and shuts
+    /// when it does not, by edits under `CIRCUIT_PLAYER`. A world with no circuit part in its
+    /// palette has nothing to solve.
+    fn circuit_one(&mut self, tick: u64) {
+        if self.circuit_scan.is_empty() {
+            return;
+        }
+        let (sources, sinks) = self.circuit_parts();
+        let changes = circuit::solve(&CircuitView { world: &self.world }, &self.circuit_rules, &sources, tick, &mut self.circuit_timers);
+        // The cap bounds the charges set this tick; clears always go, so no charge outlives its
+        // source. A charge over the cap stays in the solver's reach, so the next tick sets it.
+        let cap = self.cfg.circuit_cap;
+        let mut charges = 0usize;
+        let mut refused = 0usize;
+        for change in changes {
+            match change {
+                circuit::Change::Charge { cell, strength } => {
+                    if charges == cap {
+                        continue;
+                    }
+                    charges += 1;
+                    // a full chunk refuses the state: the cell is not charged; the solver offers it again
+                    if !self.set_cell_state(cell, Kind::Charged, strength) {
+                        refused += 1;
+                    }
+                }
+                circuit::Change::Clear { cell } => {
+                    self.set_cell_state(cell, Kind::Charged, 0);
+                }
+            }
+        }
+        if refused > 0 {
+            self.circuit_refused += refused;
+            if !self.circuit_noted {
+                self.circuit_noted = true;
+                eprintln!("{}: circuits: a charge was refused at tick {tick} (a full chunk); further refusals are not logged", self.cfg.name);
+            }
+        }
+        // A door is one grid: it is open while any sink in it is charged. Each grid is done once.
+        let mut applied = Vec::new();
+        let mut done: HashSet<[i32; 3]> = HashSet::new();
+        for &sink in &sinks {
+            if done.contains(&sink) {
+                continue;
+            }
+            let grid = works::door_grid(sink, |c| self.block_name(c));
+            let open = sinks.iter().any(|s| grid.contains(s) && self.world.state(*s, Kind::Charged) > 0);
+            for c in grid {
+                done.insert(c);
+                let Some(to) = self.block_name(c).and_then(|n| works::set_open(n, open)) else {
+                    continue;
+                };
+                let Some(id) = self.cfg.palette.iter().position(|p| *p == to).and_then(|i| u16::try_from(i + 1).ok()) else {
+                    continue;
+                };
+                if id == self.world.get(c) {
+                    continue;
+                }
+                // the swap clears the cell's states; its charge is the solver's, so it is set again
+                let charged = self.world.state(c, Kind::Charged);
+                if let Some(a) = self.circuit_swap(c, id) {
+                    applied.push(a);
+                    if charged > 0 {
+                        self.set_cell_state(c, Kind::Charged, charged);
+                    }
+                }
+            }
+        }
+        if !applied.is_empty() {
+            self.broadcast_edits(applied);
+        }
+    }
+
+    /// One block swap the circuit makes (a door panel), as a player's edit is made: logged as
+    /// "circuit", sent as `CIRCUIT_PLAYER`. None when the world refuses it.
+    fn circuit_swap(&mut self, c: [i32; 3], block: u16) -> Option<Applied> {
+        let old = self.world.edit(c, block).ok()?;
+        self.flora.invalidate_column(c[0], c[2]);
+        self.seq += 1;
+        self.log.push((self.seq, now_unix(), "circuit".into(), None, c, old, block));
+        self.dirty.insert(ChunkKey::of(c));
+        let now_secs = self.started.elapsed().as_secs_f64();
+        self.far.edit(c, |k| self.world.get(k), &self.cfg.far_classes, now_secs);
+        self.snap_changed.insert(vox_format::zone_of(ChunkKey::of(c)));
+        Some(Applied { seq: self.seq, player: wire::CIRCUIT_PLAYER, id: 0, cell: c, block })
+    }
+
+    /// The cells the circuit tick lists: sources and generators (on while their block is their
+    /// part), the logic parts (a clock of inverters runs with no source), and the sinks that are
+    /// door panels. Both lists are sorted, so the solve does not depend on the order of the chunks.
+    fn circuit_parts(&self) -> (Vec<[i32; 3]>, Vec<[i32; 3]>) {
+        let mut sources = Vec::new();
+        let mut sinks = Vec::new();
+        let size = vox_core::world::CHUNK;
+        for key in self.world.chunk_keys() {
+            let Some(chunk) = self.world.chunk(key) else {
+                continue;
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            let origin = key.origin();
+            for dy in 0..size {
+                for dz in 0..size {
+                    for dx in 0..size {
+                        let c = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
+                        let block = chunk.get(c);
+                        let Some(part) = self.circuit_rules.part(block) else {
+                            continue;
+                        };
+                        match part.kind {
+                            circuit::PartKind::Sink => {
+                                let door = usize::from(block)
+                                    .checked_sub(1)
+                                    .and_then(|i| self.cfg.palette.get(i))
+                                    .is_some_and(|n| works::panel_open(n).is_some());
+                                if door {
+                                    sinks.push(c);
+                                }
+                            }
+                            circuit::PartKind::Conductor | circuit::PartKind::Sensor => {}
+                            _ => sources.push(c),
+                        }
+                    }
+                }
+            }
+        }
+        sources.sort_unstable();
+        sinks.sort_unstable();
+        (sources, sinks)
     }
 
     /// Light `cell` (a block, or a plant's anchor) with `value` as its `Burning` state. The snow on
@@ -3199,6 +3343,41 @@ impl WorldState {
             self.ignite_around(cell, account);
         }
     }
+}
+
+/// The solver's view of a world: each block, its wetness and its charge, as the states hold them.
+struct CircuitView<'a> {
+    world: &'a vox_core::world::World,
+}
+
+impl circuit::Grid for CircuitView<'_> {
+    fn block(&self, c: [i32; 3]) -> u16 {
+        self.world.get(c)
+    }
+    fn wet(&self, c: [i32; 3]) -> u16 {
+        self.world.state(c, Kind::Wet)
+    }
+    fn charged(&self, c: [i32; 3]) -> u16 {
+        self.world.state(c, Kind::Charged)
+    }
+}
+
+/// The circuit's rules for a world, read from `cfg.circuits_json` against the palette, and the
+/// palette ids the tick scans for (every part but conductors and sensors, which nothing lists). A
+/// file that does not read is logged and the world runs with no parts, so a bad file cannot stop
+/// it. `data/blocks.json` names no conducting blocks, so none is passed.
+fn circuit_rules_for(cfg: &Config) -> (circuit::Rules, Vec<u16>) {
+    const EMPTY: &str = r#"{"version": 1, "conducts_tag": "conducts", "parts": []}"#;
+    let text = cfg.circuits_json.as_deref().unwrap_or(EMPTY);
+    let rules = circuit::Rules::from_json(text, &cfg.palette, &[]).unwrap_or_else(|why| {
+        eprintln!("{}: circuits: {why}; the world runs with no circuit parts", cfg.name);
+        circuit::Rules::from_json(EMPTY, &[], &[]).expect("the empty circuits file reads")
+    });
+    let scan = (1..=cfg.palette.len())
+        .filter_map(|i| u16::try_from(i).ok())
+        .filter(|&id| rules.part(id).is_some_and(|p| !matches!(p.kind, circuit::PartKind::Conductor | circuit::PartKind::Sensor)))
+        .collect();
+    (rules, scan)
 }
 
 /// The body of a directory `Make` call for a new portal: where, which way, how big, and where it
@@ -5616,5 +5795,175 @@ mod palette_tests {
         let fresh_at = fresh.iter().position(|n| n == "planks").unwrap() as u16 + 1;
         assert_ne!(at("planks"), fresh_at, "the two palettes must put planks at different ids");
         assert_eq!(s.cfg.far_classes.base(2), at("planks"), "the variant counts as its base in this world");
+    }
+}
+
+#[cfg(test)]
+mod circuit_tests {
+    //! The circuit's tick without a socket (block-catalogue.md §8): a generator, conductors and a
+    //! sink charge in one tick; a door panel sink opens while it is charged and shuts when it is not;
+    //! the circuit runs with fire, snow and wetness off; a source that goes clears what it charged,
+    //! through wet cells too; the cap bounds the charges a tick sets; and 600 ticks with one seed give
+    //! the same states twice. Each world gets its own rules, from `PARTS`.
+
+    use super::*;
+    use vox_core::state::Kind;
+
+    /// The test palette: the parts, a plain block (`stone`, which conducts only when wet), and both
+    /// states of an oak door panel facing north.
+    const PALETTE: [&str; 7] = ["gen", "wire", "lamp", "stone", "oak_door_n_shut_low", "oak_door_n_open_low", "relay"];
+
+    /// The test rules: a generator, a conductor, a sink lamp, the two door panels (both sinks, so a
+    /// door stays on the list whichever way it swings), and a relay that passes on after two ticks.
+    const PARTS: &str = r#"{"version": 1, "conducts_tag": "conducts", "parts": [
+        {"name": "gen", "kind": "generator"},
+        {"name": "wire", "kind": "conductor"},
+        {"name": "lamp", "kind": "sink"},
+        {"name": "oak_door_n_shut_low", "kind": "sink"},
+        {"name": "oak_door_n_open_low", "kind": "sink"},
+        {"name": "relay", "kind": "relay", "delay": 2, "facing": "+x"}
+    ]}"#;
+
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-circuit-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    /// A world with the test rules; `live` sets `--fire`, `--snow` and `--wet` together.
+    fn open_with(name: &str, live: bool) -> WorldState {
+        let mut c = Config::new(db(name), PALETTE.iter().map(|n| n.to_string()).collect());
+        c.name = "unit".into();
+        c.circuits_json = Some(PARTS.into());
+        c.fire = live;
+        c.snow = live;
+        c.wet = live;
+        WorldState::open(c).unwrap()
+    }
+
+    fn id(s: &WorldState, name: &str) -> u16 {
+        (s.cfg.palette.iter().position(|n| n == name).unwrap() + 1) as u16
+    }
+
+    fn put(s: &mut WorldState, c: [i32; 3], name: &str) {
+        let b = id(s, name);
+        s.world.set(c, b);
+    }
+
+    fn charged(s: &WorldState, c: [i32; 3]) -> u16 {
+        s.world.state(c, Kind::Charged)
+    }
+
+    /// A generator at `(0, 0, z)`, three wires along x, and a lamp at the end; returns the lamp.
+    fn lamp_row(s: &mut WorldState, z: i32) -> [i32; 3] {
+        put(s, [0, 0, z], "gen");
+        for x in 1..=3 {
+            put(s, [x, 0, z], "wire");
+        }
+        put(s, [4, 0, z], "lamp");
+        [4, 0, z]
+    }
+
+    #[test]
+    fn circuit_generator_wires_and_a_sink_charge_in_one_tick() {
+        let mut s = open_with("charge", true);
+        let lamp = lamp_row(&mut s, 0);
+        s.sim_run(1);
+        assert_eq!(charged(&s, [1, 0, 0]), 14, "the first wire is one less than the generator");
+        assert_eq!(charged(&s, [3, 0, 0]), 12);
+        assert_eq!(charged(&s, lamp), 11, "the lamp is charged after one tick");
+    }
+
+    #[test]
+    fn circuit_door_sink_opens_when_charged_and_stays_open() {
+        let mut s = open_with("door", true);
+        put(&mut s, [0, 0, 10], "gen");
+        put(&mut s, [1, 0, 10], "wire");
+        put(&mut s, [2, 0, 10], "oak_door_n_shut_low");
+        let door = [2, 0, 10];
+        let (shut, open) = (id(&s, "oak_door_n_shut_low"), id(&s, "oak_door_n_open_low"));
+        s.sim_run(1);
+        assert_eq!(s.world.get(door), open, "a charged door opens");
+        assert_eq!(charged(&s, door), 13, "the door keeps its charge through the swap");
+        assert!(s.log.iter().any(|e| e.2 == "circuit"), "the swap is logged as a circuit edit");
+        s.sim_run(5);
+        assert_eq!(s.world.get(door), open, "the door stays open while it is charged");
+        s.world.set([0, 0, 10], 0);
+        s.sim_run(1);
+        assert_eq!(s.world.get(door), shut, "the door shuts once its charge is gone");
+        assert_eq!(charged(&s, door), 0);
+    }
+
+    #[test]
+    fn circuit_runs_with_fire_snow_and_wet_off() {
+        let mut s = open_with("alone", false);
+        let lamp = lamp_row(&mut s, 0);
+        s.sim_run(1);
+        assert_eq!(charged(&s, lamp), 11, "the circuit ran with fire, snow and wetness off");
+    }
+
+    #[test]
+    fn circuit_source_removed_clears_every_charge_through_wet_cells() {
+        let mut s = open_with("clear", false);
+        put(&mut s, [0, 0, 20], "gen");
+        put(&mut s, [1, 0, 20], "wire");
+        for x in [2, 3] {
+            put(&mut s, [x, 0, 20], "stone");
+            s.world.set_state([x, 0, 20], Kind::Wet, 4).unwrap();
+        }
+        put(&mut s, [4, 0, 20], "lamp");
+        s.sim_run(1);
+        assert_eq!(charged(&s, [4, 0, 20]), 11, "the charge goes through the wet stone");
+        s.world.set([0, 0, 20], 0);
+        s.sim_run(1);
+        for x in 1..=4 {
+            assert_eq!(charged(&s, [x, 0, 20]), 0, "the cell at x={x} keeps its charge after the source went");
+        }
+    }
+
+    #[test]
+    fn circuit_cap_sets_at_most_cap_charges_a_tick() {
+        let mut s = open_with("cap", false);
+        s.cfg.circuit_cap = 2;
+        put(&mut s, [0, 0, 30], "gen");
+        for x in 1..=5 {
+            put(&mut s, [x, 0, 30], "wire");
+        }
+        let cells: Vec<[i32; 3]> = (0..=5).map(|x| [x, 0, 30]).collect();
+        let lit = |s: &WorldState| cells.iter().filter(|c| charged(s, **c) > 0).count();
+        s.sim_run(1);
+        assert_eq!(lit(&s), 2, "two charges a tick, in cell order");
+        s.sim_run(10);
+        assert_eq!(lit(&s), 6, "the rest are set on later ticks");
+    }
+
+    /// A generator, a wire, a relay, a wire and a lamp in a row, with fire, snow and wetness on.
+    fn busy(name: &str) -> WorldState {
+        let mut s = open_with(name, true);
+        put(&mut s, [0, 0, 50], "gen");
+        put(&mut s, [1, 0, 50], "wire");
+        put(&mut s, [2, 0, 50], "relay");
+        put(&mut s, [3, 0, 50], "wire");
+        put(&mut s, [4, 0, 50], "lamp");
+        s
+    }
+
+    /// Every chunk's states, encoded, in chunk order.
+    fn state_bytes(s: &WorldState) -> Vec<(ChunkKey, Vec<u8>)> {
+        let mut keys = s.world.state_chunks();
+        keys.sort();
+        keys.into_iter().map(|k| (k, s.world.states(k).unwrap().encode())).collect()
+    }
+
+    #[test]
+    fn circuit_600_ticks_with_one_seed_give_the_same_states() {
+        let mut a = busy("det-a");
+        let mut b = busy("det-b");
+        a.sim_run(600);
+        b.sim_run(600);
+        assert!(charged(&a, [4, 0, 50]) > 0, "the lamp is lit after 600 ticks");
+        assert_eq!(state_bytes(&a), state_bytes(&b));
     }
 }
