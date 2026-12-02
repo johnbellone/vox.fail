@@ -6,6 +6,7 @@ fetch_materials.py and build_materials.py (maps from originals and from our own 
 """
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -1269,6 +1270,257 @@ def test_pack_refuses_a_file_over_25_mib_unless_allowed():
             assert man["packs"][0]["bytes"] == build_materials.PACK_MAX_BYTES + 1, man["packs"][0]
     finally:
         build_materials.encode_array = real
+
+
+def _write_blocks(d, blocks):
+    path = Path(d) / "blocks.json"
+    path.write_text(json.dumps({"blocks": blocks}), encoding="utf-8")
+    return path
+
+
+def _write_manifest(d, *entries):
+    path = Path(d) / "sources.json"
+    path.write_text(json.dumps(manifest(*entries)), encoding="utf-8")
+    return path
+
+
+def _two_materials(d):
+    """Two own materials, the second glowing, with the index and fallback maps the build makes.
+    Returns (manifest, index path, fallback dir)."""
+    maps_dir = Path(d) / "maps"
+    _write_material_maps(maps_dir, "fix_a")
+    _write_material_maps(maps_dir, "fix_b", glow=True)
+    man = manifest(_own_entry("fix_a"), _own_entry("fix_b"))
+    index_path = Path(d) / "materials.json"
+    build_materials.index(man, {"blocks": [{"name": "b", "material": "fix_b", "glow": 1.0}]}, maps_dir, index_path)
+    fallback_dir = Path(d) / "fallback"
+    for name in ("fix_a", "fix_b"):
+        build_materials.fallback(name, maps_dir, fallback_dir)
+    return man, index_path, fallback_dir
+
+
+def test_check_empty_repo_manifest_passes():
+    with tempfile.TemporaryDirectory() as d:
+        notes = []
+        problems = build_materials.check(
+            materials.MANIFEST, Path(d) / "originals", Path(d) / "none.json", Path(d) / "fallback",
+            _write_blocks(d, [{"name": "a", "top": "a"}]), notes)
+        assert problems == [], problems
+        assert any("no index at" in n for n in notes), notes
+
+
+def test_check_non_cc0_manifest_fails():
+    with tempfile.TemporaryDirectory() as d:
+        man = _write_manifest(d, entry(licence="CC-BY-4.0"))
+        problems = build_materials.check(man, Path(d) / "o", Path(d) / "i.json", Path(d) / "f", _write_blocks(d, []))
+        assert any("licence" in p and "CC-BY-4.0" in p for p in problems), problems
+
+
+def test_check_present_original_with_wrong_md5_fails():
+    with tempfile.TemporaryDirectory() as d:
+        originals = Path(d) / "originals"
+        (originals / "granite").mkdir(parents=True)
+        (originals / "granite" / "Example.zip").write_bytes(b"not the file")
+        blocks = _write_blocks(d, [])
+        man = _write_manifest(d, entry())  # GOOD_FILE's md5 is not the md5 of these bytes
+        problems = build_materials.check(man, originals, Path(d) / "i.json", Path(d) / "f", blocks)
+        assert any("granite" in p and "md5" in p for p in problems), problems
+        right = dict(GOOD_FILE, md5=hashlib.md5(b"not the file").hexdigest())
+        man = _write_manifest(d, entry(files=[right]))
+        problems = build_materials.check(man, originals, Path(d) / "i.json", Path(d) / "f", blocks)
+        assert problems == [], problems
+
+
+def test_check_missing_original_is_a_note_and_a_foreign_link_fails():
+    with tempfile.TemporaryDirectory() as d:
+        blocks = _write_blocks(d, [])
+        notes = []
+        man = _write_manifest(d, entry())
+        problems = build_materials.check(man, Path(d) / "o", Path(d) / "i.json", Path(d) / "f", blocks, notes)
+        assert problems == [], problems
+        assert any("Example.zip not downloaded" in n for n in notes), notes
+        man = _write_manifest(d, entry(files=[dict(GOOD_FILE, url="https://evil.example/Example.zip")]))
+        problems = build_materials.check(man, Path(d) / "o", Path(d) / "i.json", Path(d) / "f", blocks)
+        assert any("evil.example" in p for p in problems), problems
+
+
+def test_check_complete_materials_pass():
+    with tempfile.TemporaryDirectory() as d:
+        man, index_path, fallback_dir = _two_materials(d)
+        man_path = _write_manifest(d, *man["materials"])
+        blocks = _write_blocks(d, [{"name": "b", "material": "fix_b"}])
+        problems = build_materials.check(man_path, Path(d) / "o", index_path, fallback_dir, blocks)
+        assert problems == [], problems
+
+
+def test_check_deleted_normal_map_fails_naming_it():
+    with tempfile.TemporaryDirectory() as d:
+        man, index_path, fallback_dir = _two_materials(d)
+        man_path = _write_manifest(d, *man["materials"])
+        blocks = _write_blocks(d, [])
+        (fallback_dir / "fix_b.normal.png").unlink()
+        problems = build_materials.check(man_path, Path(d) / "o", index_path, fallback_dir, blocks)
+        assert problems == ["missing normal map for fix_b"], problems
+
+
+def test_check_wrong_size_fallback_fails():
+    with tempfile.TemporaryDirectory() as d:
+        man, index_path, fallback_dir = _two_materials(d)
+        man_path = _write_manifest(d, *man["materials"])
+        (fallback_dir / "fix_a.rough.png").write_bytes(_png_bytes(np.full((64, 64), 200, dtype=np.uint8)))
+        problems = build_materials.check(man_path, Path(d) / "o", index_path, fallback_dir, _write_blocks(d, []))
+        assert problems == ["fix_a: rough map is 64 by 64, not 128 by 128"], problems
+
+
+def test_check_glowing_material_needs_its_glow_map():
+    with tempfile.TemporaryDirectory() as d:
+        man, index_path, fallback_dir = _two_materials(d)
+        man_path = _write_manifest(d, *man["materials"])
+        (fallback_dir / "fix_b.glow.png").unlink()
+        problems = build_materials.check(man_path, Path(d) / "o", index_path, fallback_dir, _write_blocks(d, []))
+        assert problems == ["missing glow map for fix_b"], problems
+
+
+def test_check_block_naming_unknown_material_fails():
+    with tempfile.TemporaryDirectory() as d:
+        man, index_path, fallback_dir = _two_materials(d)
+        man_path = _write_manifest(d, *man["materials"])
+        blocks = _write_blocks(d, [{"name": "x", "material": "nope"}])
+        problems = build_materials.check(man_path, Path(d) / "o", index_path, fallback_dir, blocks)
+        assert problems == ["block 'x' names unknown material 'nope'"], problems
+
+
+def test_check_block_names_need_no_index():
+    # With no index, the block check still runs against the manifest's names.
+    with tempfile.TemporaryDirectory() as d:
+        man = _write_manifest(d, _own_entry("fix_a"))
+        none = Path(d) / "none.json"
+        blocks = _write_blocks(d, [{"name": "x", "material": "nope"}])
+        problems = build_materials.check(man, Path(d) / "o", none, Path(d) / "f", blocks)
+        assert problems == ["block 'x' names unknown material 'nope'"], problems
+        blocks = _write_blocks(d, [{"name": "y", "material": "fix_a"}, {"name": "z"}])
+        problems = build_materials.check(man, Path(d) / "o", none, Path(d) / "f", blocks)
+        assert problems == [], problems
+
+
+def test_check_block_names_also_take_the_index_rows():
+    # An index that exists adds its rows' names, since the engine reads the index.
+    with tempfile.TemporaryDirectory() as d:
+        _, index_path, fallback_dir = _two_materials(d)
+        man = _write_manifest(d, _own_entry("fix_a"))
+        blocks = _write_blocks(d, [{"name": "y", "material": "fix_b"}])
+        problems = build_materials.check(man, Path(d) / "o", index_path, fallback_dir, blocks)
+        assert problems == [], problems
+        blocks = _write_blocks(d, [{"name": "y", "material": "fix_c"}])
+        problems = build_materials.check(man, Path(d) / "o", index_path, fallback_dir, blocks)
+        assert problems == ["block 'y' names unknown material 'fix_c'"], problems
+
+
+def test_check_refuses_a_non_https_link_for_a_source_without_a_fetcher():
+    with tempfile.TemporaryDirectory() as d:
+        checked = {"url": "https://cgbookcase.com/terms", "date": "2026-12-01"}
+        http = _write_manifest(d, entry(source="cgbookcase", licence_checked=checked,
+                                        files=[dict(GOOD_FILE, url="http://cgbookcase.com/Example.zip")]))
+        problems = build_materials.check(http, Path(d) / "o", Path(d) / "i.json", Path(d) / "f", _write_blocks(d, []))
+        assert any("not an https link" in p for p in problems), problems
+        good = _write_manifest(d, entry(source="cgbookcase", licence_checked=checked,
+                                        files=[dict(GOOD_FILE, url="https://cgbookcase.com/Example.zip")]))
+        notes = []
+        problems = build_materials.check(good, Path(d) / "o", Path(d) / "i.json", Path(d) / "f",
+                                         _write_blocks(d, []), notes)
+        assert problems == [], problems
+        assert any("no fetcher for source cgbookcase" in n for n in notes), notes
+
+
+def test_check_reports_an_unreadable_original_and_a_duplicate_file_name():
+    with tempfile.TemporaryDirectory() as d:
+        originals = Path(d) / "originals"
+        (originals / "granite").mkdir(parents=True)
+        (originals / "granite" / "Example.zip").write_bytes(b"x")
+        blocks = _write_blocks(d, [])
+        man = _write_manifest(d, entry())
+        real = fetch_materials.check_md5
+
+        def unreadable(path, expected):
+            raise PermissionError(13, "Permission denied")
+
+        fetch_materials.check_md5 = unreadable
+        try:
+            problems = build_materials.check(man, originals, Path(d) / "i.json", Path(d) / "f", blocks)
+        finally:
+            fetch_materials.check_md5 = real
+        assert any("cannot read" in p and "Permission denied" in p for p in problems), problems
+        f1 = dict(GOOD_FILE, url="https://ambientcg.com/get?file=Example.zip")
+        f2 = dict(GOOD_FILE, url="https://ambientcg.com/download/Example.zip")
+        man = _write_manifest(d, entry(files=[f1, f2]))
+        problems = build_materials.check(man, Path(d) / "o", Path(d) / "i.json", Path(d) / "f", blocks)
+        assert problems == ["granite: two files are named Example.zip"], problems
+
+
+def test_check_cli_exit_codes():
+    with tempfile.TemporaryDirectory() as d:
+        man, index_path, fallback_dir = _two_materials(d)
+        man_path = _write_manifest(d, *man["materials"])
+        args = ["check", "--manifest", str(man_path), "--originals", str(Path(d) / "o"),
+                "--index", str(index_path), "--fallback", str(fallback_dir),
+                "--blocks", str(_write_blocks(d, []))]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert build_materials.main(args) == 0
+        assert out.getvalue().strip().splitlines()[-1] == "OK", out.getvalue()
+        (fallback_dir / "fix_a.colour.png").unlink()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert build_materials.main(args) == 1
+        assert "missing colour map for fix_a" in err.getvalue(), err.getvalue()
+
+
+def test_credits_are_stable_and_name_the_asset():
+    with tempfile.TemporaryDirectory() as d:
+        first = _write_manifest(d, entry(), _own_entry("fix_own"))
+        out = Path(d) / "CREDITS.md"
+        text = build_materials.credits(first, out)
+        assert build_materials.credits(first, out) == text
+        assert out.read_text(encoding="utf-8") == text
+        assert "CC0 1.0" in text
+        assert "| granite | ambientcg | Granite001 | CC0-1.0 | [https://ambientcg.com/view?id=Granite001](https://ambientcg.com/view?id=Granite001) |" in text
+        assert "| fix_own | own | made by tools/assets/build_materials.py from noise | CC0-1.0 |" in text
+        # Rows are sorted by name, so the manifest's order does not change the file.
+        reordered = _write_manifest(d, _own_entry("fix_own"), entry())
+        assert build_materials.credits(reordered, out) == text
+
+
+def test_cell_escapes_markdown_and_keeps_one_line():
+    cell = build_materials._cell
+    assert cell("a|b") == "a\\|b", cell("a|b")
+    # The backslash is escaped first: \ becomes \\, then | becomes \|.
+    assert cell("a\\|b") == "a\\\\\\|b", cell("a\\|b")
+    assert cell("x\r\ny\tz\nw") == "x y z w", cell("x\r\ny\tz\nw")
+    assert cell("<b>") == "\\<b\\>", cell("<b>")
+    assert cell("`code`") == "\\`code\\`", cell("`code`")
+    assert cell("[x](y)") == "\\[x\\](y)", cell("[x](y)")
+    assert cell("  plain  ") == "plain", cell("  plain  ")
+
+
+def test_link_cell_links_only_https_and_encodes_the_destination():
+    link = build_materials._link_cell
+    assert link("https://ambientcg.com/view?id=Granite001") == (
+        "[https://ambientcg.com/view?id=Granite001](https://ambientcg.com/view?id=Granite001)")
+    assert link("http://example.com/x") == "http://example.com/x", link("http://example.com/x")
+    assert link("javascript:alert(1)") == "javascript:alert(1)", link("javascript:alert(1)")
+    assert link("https://a.example/(x) y") == "[https://a.example/(x) y](https://a.example/%28x%29%20y)", link("https://a.example/(x) y")
+    assert link("https://a.example/x|y") == "[https://a.example/x\\|y](https://a.example/x%7Cy)", link("https://a.example/x|y")
+
+
+def test_credits_escape_a_hostile_asset_id():
+    with tempfile.TemporaryDirectory() as d:
+        hostile = "Gr|a\\n\rite"  # a pipe, a backslash and a CR in the id
+        man = _write_manifest(d, entry(asset_id=hostile))
+        text = build_materials.credits(man, Path(d) / "CREDITS.md")
+        row = ("| granite | ambientcg | Gr\\|a\\\\n ite | CC0-1.0 | "
+               "[https://ambientcg.com/view?id=Granite001](https://ambientcg.com/view?id=Granite001) |")
+        assert row in text.split("\n"), text
+        assert "\r" not in text, repr(text)
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

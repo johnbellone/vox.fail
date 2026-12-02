@@ -31,6 +31,15 @@ BLAKE3 hash of its bytes, and packs.json listing them. It needs ctt, b3sum and k
 in $CTT, $B3SUM and $KTX (docs/design/block-catalogue-spike-encoder.md has the commands).
 
     python3 tools/assets/build_materials.py pack [--sizes 1024,512,256,128] [--formats bc,astc,raw]
+
+check reads the manifest, the originals, the index, the fallback maps and blocks.json, and lists
+what is wrong: an invalid manifest or a licence other than CC0-1.0, an original whose md5 differs
+(an original not downloaded is a note, since it can be fetched), a fallback map missing or not
+128 px, and a block naming a material that the manifest or the index does not list. It downloads nothing. credits writes the
+credits file (assets/blocks/materials/CREDITS.md): one row per material.
+
+    python3 tools/assets/build_materials.py check
+    python3 tools/assets/build_materials.py credits [--out PATH]
 """
 import argparse
 import io
@@ -44,6 +53,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 import numpy as np
 from PIL import Image
@@ -51,6 +61,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import build_blocks as bb  # noqa: E402
+import fetch_materials  # noqa: E402
 import materials  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -730,6 +741,196 @@ def pack(index_path=INDEX_OUT, maps_dir=MAPS, out_dir=PACKS_OUT, sizes=PACK_SIZE
     return manifest
 
 
+CREDITS_OUT = FALLBACK_OUT / "CREDITS.md"
+
+
+def _check_map(problems, fallback_dir, name, kind):
+    """Append a problem unless the fallback map <name>.<kind>.png exists and is FALLBACK_PX square."""
+    path = Path(fallback_dir) / f"{name}.{kind}.png"
+    if not path.is_file():
+        problems.append(f"missing {kind} map for {name}")
+        return
+    try:
+        with Image.open(path) as im:
+            size = im.size
+    except (OSError, Image.DecompressionBombError) as e:
+        problems.append(f"{name}: {kind} map is unreadable: {e}")
+        return
+    if size != (FALLBACK_PX, FALLBACK_PX):
+        problems.append(f"{name}: {kind} map is {size[0]} by {size[1]}, not {FALLBACK_PX} by {FALLBACK_PX}")
+
+
+def check(manifest_path=materials.MANIFEST, originals_dir=ORIGINALS, index_path=INDEX_OUT,
+          fallback_dir=FALLBACK_OUT, blocks_path=BLOCKS, notes=None):
+    """Check the materials build and return a list of problems (empty when all is well).
+
+    Nothing is downloaded. An original that is not on disk is a note, not a problem, because the
+    fetcher can get it, provided its link is on the source's allowed host; a link that is not is a
+    problem. A source with no fetcher yet has no host list, so its link only has to be https. Notes
+    (things not checked, or not yet downloaded) are appended to `notes` when a list is given. A block's
+    material must be a name in the manifest (or in the index, when one exists), so the block check runs
+    without an index; the index's rows and fallback maps are checked only when the index exists.
+    """
+    problems = []
+    notes = [] if notes is None else notes
+    try:
+        manifest = materials.load(Path(manifest_path))
+    except (OSError, ValueError) as e:
+        return [f"manifest {manifest_path}: {e}"]
+    # materials.validate also refuses any licence other than CC0-1.0. Stop here if it fails, since
+    # the checks below read the fields it has not confirmed.
+    errors = materials.validate(manifest)
+    if errors:
+        return errors
+
+    for m in manifest["materials"]:
+        name = m["name"]
+        hosts = fetch_materials.SOURCE_HOSTS.get(m["source"])
+        seen = set()
+        for f in m["files"]:
+            url = f["url"]
+            try:
+                fname = fetch_materials.file_name(url)
+            except ValueError as e:
+                problems.append(f"{name}: {e}")
+                continue
+            # Two files with one name would overwrite each other in originals/<name>/.
+            if fname in seen:
+                problems.append(f"{name}: two files are named {fname}")
+            seen.add(fname)
+            if hosts is None:
+                # No fetcher for this source yet, so its host is not known; the link must still be https.
+                if not _is_https(url):
+                    problems.append(f"{name}: {url!r} is not an https link")
+                notes.append(f"{name}: no fetcher for source {m['source']} yet; its host is not checked")
+            elif not fetch_materials.host_allowed(url, hosts):
+                problems.append(f"{name}: {url!r} is not an https link on {', '.join(hosts)}")
+            path = Path(originals_dir) / name / fname
+            if not path.is_file():
+                notes.append(f"{name}: {fname} not downloaded")
+                continue
+            try:
+                same = fetch_materials.check_md5(path, f["md5"])
+            except OSError as e:
+                problems.append(f"{name}: cannot read {path}: {e}")
+                continue
+            if not same:
+                problems.append(f"{name}: {path} md5 is not {f['md5']}")
+
+    # The block check needs only the names, so it runs without an index. An index that exists adds
+    # its rows' names too: the engine reads the index, so a name in it is one the engine accepts.
+    names = {m["name"] for m in manifest["materials"]}
+    index_file = Path(index_path)
+    rows = []
+    if not index_file.is_file():
+        notes.append(f"no index at {index_file}; its rows and the fallback maps are not checked")
+    else:
+        try:
+            rows = json.loads(index_file.read_text(encoding="utf-8"))["materials"]
+            if not isinstance(rows, list):
+                raise ValueError("materials is not a list")
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            problems.append(f"index {index_file}: {e}")
+            rows = []
+
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+            problems.append("index: a row has no name")
+            continue
+        name = row["name"]
+        if not materials.NAME_RE.fullmatch(name):
+            problems.append(f"index: name {name!r} is not a valid material name")
+            continue
+        names.add(name)
+        for kind in FALLBACK_KINDS:
+            _check_map(problems, fallback_dir, name, kind)
+        glow = row.get("glow")
+        if not _finite(glow):
+            problems.append(f"{name}: glow in the index is not a finite number")
+        elif glow > 0:
+            _check_map(problems, fallback_dir, name, FALLBACK_OPTIONAL)
+
+    blocks_file = Path(blocks_path)
+    try:
+        blocks = json.loads(blocks_file.read_text(encoding="utf-8"))
+        blocks = blocks.get("blocks", []) if isinstance(blocks, dict) else None
+        if not isinstance(blocks, list):
+            raise ValueError("no blocks list")
+    except (OSError, ValueError) as e:
+        problems.append(f"blocks {blocks_file}: {e}")
+        return problems
+    for block in blocks:
+        if not isinstance(block, dict) or "material" not in block:
+            continue
+        material = block["material"]
+        if not (isinstance(material, str) and material in names):
+            problems.append(f"block {block.get('name')!r} names unknown material {material!r}")
+    return problems
+
+
+def _is_https(url):
+    """True for an https URL that names a host. Anything that is not a string, or will not parse, is not."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme == "https" and bool(parts.netloc)
+
+
+def _cell(text):
+    """Text for one markdown table cell. A row is one line, so whitespace (a tab, a CR or an LF) becomes a
+    space. Each character that could end the cell or start markup gets a backslash. The backslash goes
+    first, so the escapes added after it are not escaped again."""
+    s = " ".join(str(text).split())
+    for ch in ("\\", "|", "<", ">", "`", "[", "]"):
+        s = s.replace(ch, "\\" + ch)
+    return s
+
+
+# What a link destination may keep unencoded. Everything else (a space, a parenthesis, a pipe, a
+# bracket, a backslash) is percent-encoded, so it cannot end the link or the table cell early.
+URL_SAFE = "%:/?#&=+,;@!*'~"
+
+
+def _link_cell(text):
+    """A table cell for a URL: a link when the URL is https, plain escaped text otherwise. Only https is
+    linked, so a licence_url cannot make a clickable link to anything but a secure host."""
+    s = " ".join(str(text).split())
+    if not _is_https(s):
+        return _cell(s)
+    return f"[{_cell(s)}]({quote(s, safe=URL_SAFE)})"
+
+
+def credits(manifest_path=materials.MANIFEST, out_path=CREDITS_OUT):
+    """Write the credits file and return its text: a heading, the licence line, and one table row per
+    material in name order. Nothing in it depends on the clock or the machine, so the same manifest
+    always gives the same bytes. Refuses a manifest that does not validate."""
+    manifest = materials.load(Path(manifest_path))
+    errors = materials.validate(manifest)
+    if errors:
+        raise ValueError("invalid materials manifest: " + "; ".join(errors))
+
+    lines = [
+        "# Block material credits",
+        "",
+        "All the block materials here are CC0 1.0 (no rights reserved). Each row names where its files came from.",
+        "",
+        "| name | source | asset id | licence | link |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for m in sorted(manifest["materials"], key=lambda e: e["name"]):
+        asset = "made by tools/assets/build_materials.py from noise" if m["source"] == "own" else m["asset_id"]
+        cells = [_cell(m["name"]), _cell(m["source"]), _cell(asset), _cell(m["licence"]), _link_cell(m["licence_url"])]
+        lines.append("| " + " | ".join(cells) + " |")
+    text = "\n".join(lines) + "\n"
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(text.encode("utf-8"))
+    return text
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Make block material maps (see the module docstring).")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -764,6 +965,17 @@ def main(argv=None):
     k.add_argument("--formats", type=lambda s: tuple(s.split(",")), default=PACK_FORMATS)
     k.add_argument("--allow-big", action="store_true", help="warn, not fail, on a pack over 25 MiB")
 
+    c = sub.add_parser("check", help="check the manifest, originals, fallback maps and block material names")
+    c.add_argument("--manifest", type=Path, default=materials.MANIFEST)
+    c.add_argument("--originals", type=Path, default=ORIGINALS)
+    c.add_argument("--index", type=Path, default=INDEX_OUT)
+    c.add_argument("--fallback", type=Path, default=FALLBACK_OUT)
+    c.add_argument("--blocks", type=Path, default=BLOCKS)
+
+    r = sub.add_parser("credits", help="write the materials' credits file")
+    r.add_argument("--manifest", type=Path, default=materials.MANIFEST)
+    r.add_argument("--out", type=Path, default=CREDITS_OUT)
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "maps":
@@ -778,6 +990,21 @@ def main(argv=None):
         elif args.cmd == "pack":
             manifest = pack(args.index, args.maps, args.out, args.sizes, args.formats, args.allow_big)
             print(f"{args.out}: {len(manifest['packs'])} packs for {manifest['materials']} materials")
+        elif args.cmd == "check":
+            notes = []
+            problems = check(args.manifest, args.originals, args.index, args.fallback, args.blocks, notes)
+            for n in notes:
+                print(f"note: {n}")
+            for p in problems:
+                _say(f"problem: {p}")
+            if problems:
+                _say(f"{len(problems)} problem(s)")
+                return 1
+            print("OK")
+            return 0
+        elif args.cmd == "credits":
+            credits(args.manifest, args.out)
+            print(f"{args.out}: written")
         else:
             table = index(args.manifest, args.blocks, args.maps, args.out)
             print(f"{args.out}: {len(table['materials'])} materials")
