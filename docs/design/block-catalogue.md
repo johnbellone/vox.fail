@@ -439,7 +439,7 @@ the 48 coloured layers (3 sets x 16) would add about a third to every pack's dow
 (against about 150 photos) for no new detail. The table also carries what the atlas's heights texture holds in G, B, A today (bump,
 relief, soak), which are per tile there.
 
-**Variants (P5.6).** A material can be a `variant` of another (`of`, a non-variant earlier in the manifest). It has its own row, so its own tint and values, and the row's `layer` is its base's, so the two read the same photos. The arrays and packs hold only the bases, one layer each. The table is three texels a row: texel `(2, slot)` is `[layer, 0, 0, 0]`, and the shader samples every array at that layer, not at the slot. `slot(name)` is the row, so a face still names a slot.
+**Variants (P5.6).** A material can be a `variant` of another (`of`, a non-variant earlier in the manifest). It has its own row, so its own tint and values, and the row's `layer` is its base's, so the two read the same photos. The arrays and packs hold only the bases, one layer each. The table is three texels a row: texel `(2, slot)` is `[layer, 0, 0, 0]`, and the shader samples every array at that layer, not at the slot. `slot(name)` is the row, so a face still names a slot. A row's `average` (the far-field colour) is its photo's linear average times the row's tint, for bases and variants alike, so a tinted block looks tinted from far off too. The manifest holds at most 256 materials, the engine's row limit.
 
 **Vertex.** The packed vertex keeps its 20 bytes. The `tile` attribute (two 16-bit fractions,
 the corner of a tile in the atlas) becomes the **material slot** (16 bits) and a spare. The

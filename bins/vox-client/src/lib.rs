@@ -1031,7 +1031,15 @@ mod web {
             let index = vox_world::files::read_string(std::path::Path::new("data/materials.json"))
                 .and_then(|t| vox_world::materials::MaterialIndex::parse(&t).ok())
                 .unwrap_or_else(vox_world::materials::MaterialIndex::empty);
-            let rows = index.rows().iter().map(|r| (r.name.clone(), r.glow > 0.0)).collect::<Vec<_>>();
+            // one PNG set per array layer: a variant shares its base's layer and has no PNGs of its own,
+            // so only the first row of each layer (the base) names files
+            let mut seen_layers = std::collections::HashSet::new();
+            let rows = index
+                .rows()
+                .iter()
+                .filter(|r| seen_layers.insert(r.layer))
+                .map(|r| (r.name.clone(), r.glow > 0.0))
+                .collect::<Vec<_>>();
             let tiles: Vec<String> = vox_world::blocks::Palette::load(std::path::Path::new("data/blocks.json"))
                 .map(|p| p.tiles())
                 .unwrap_or_default()

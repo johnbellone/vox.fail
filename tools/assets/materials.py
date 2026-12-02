@@ -216,6 +216,9 @@ def _check_entry(index, entry, names, errors, bases):
                 _check_file(where, i, f, source, errors)
 
 
+MAX_MATERIALS = 256
+
+
 def validate(manifest):
     """Return a list of error strings for a parsed manifest. An empty list means valid."""
     errors = []
@@ -229,6 +232,10 @@ def validate(manifest):
     materials = manifest["materials"]
     if not isinstance(materials, list):
         errors.append("manifest: materials must be a list")
+    elif len(materials) > MAX_MATERIALS:
+        # every material (variants too) is a row of the index, and the engine reads at most 256 rows
+        # (MAX_ROWS in crates/vox-world/src/materials.rs): refused here, not silently at run time
+        errors.append(f"manifest: {len(materials)} materials, at most {MAX_MATERIALS}")
         return errors
 
     names = set()

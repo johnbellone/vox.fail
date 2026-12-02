@@ -1,5 +1,5 @@
 // The world's block faces, packed: 20 bytes a vertex instead of 64. The position comes as
-// usual; the face's material slot (its layer in the material arrays) as one u32; and one number
+// usual; the face's material slot (its row in the material table, which names its array layer) as one u32; and one number
 // holds which of the six faces this is (bits 0-2, in the mesher's FACES order), the wet level
 // (bits 3-4), the corner's shading (bits 8-15) and where the vertex is across the face, in
 // blocks (bits 16-21 along u, 22-27 along v: a merged face spans several). The normal and
