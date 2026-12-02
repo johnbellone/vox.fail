@@ -7,13 +7,19 @@
 //! The state machine does no I/O of its own and never blocks: the network is behind [`Fetcher`]
 //! and the disk behind [`Cache`], and the caller drives it by calling [`PackFetch::poll`].
 
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+
+use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats};
+use bevy::prelude::{DetectChanges, NonSendMut, Res, Resource};
 use vox_core::pack::{
     Entry, HighWater, Kind, Manifest, PackId, PackRef, PackUse, Trust, Verified, accepts, check_file, check_uses,
     key_from_hex, key_hex, verify, MAX_BODY_BYTES,
 };
 
+use crate::detail::Detail;
 use crate::files;
-use crate::materials::{PackFormat, effective_px};
+use crate::materials::{PackFormat, effective_px, pick_format};
 
 /// The kinds this client reads from a pack. `shapes`, `reactions` and `materials` are not built
 /// yet (resource-packs.md, section 2), so no decoder for them exists and no entry of those kinds
@@ -141,6 +147,9 @@ impl Pack {
     }
 }
 
+/// The entries a manifest says this device uses (see [`wanted_for`]).
+type Wanted = Box<dyn Fn(&Manifest) -> Vec<Entry>>;
+
 /// The fetch for one world's packs. Each pack runs its own state machine; [`PackFetch::poll`]
 /// drives them. Only one request is outstanding at a time, for the first pack that is not
 /// finished, so the fetcher's answers never meet two packs asking for one address.
@@ -149,7 +158,7 @@ pub struct PackFetch {
     trust: Trust,
     high: HighWater,
     /// the files a manifest says this device uses ([`select`] and [`texture_entries`] pick them)
-    wanted: fn(&Manifest) -> Vec<Entry>,
+    wanted: Wanted,
     /// the most bytes the world's packs may take together
     budget: u64,
     inflight: bool,
@@ -165,10 +174,10 @@ impl PackFetch {
         uses: Vec<PackUse>,
         trust: Trust,
         high: HighWater,
-        wanted: fn(&Manifest) -> Vec<Entry>,
+        wanted: impl Fn(&Manifest) -> Vec<Entry> + 'static,
         budget_bytes: u64,
     ) -> Result<PackFetch, String> {
-        Ok(PackFetch { packs: packs_of(uses)?, trust, high, wanted, budget: budget_bytes, inflight: false, changed: false })
+        Ok(PackFetch { packs: packs_of(uses)?, trust, high, wanted: Box::new(wanted), budget: budget_bytes, inflight: false, changed: false })
     }
 
     /// A new list (a `Travel` to another world). Ready packs that the new list holds again keep
@@ -420,6 +429,235 @@ impl PackFetch {
         p.wanted.clear();
         p.state = PackState::Missing(why);
     }
+}
+
+/// The built-in official key (resource-packs.md, sections 4 and 6). It is not built in yet (step
+/// R2.4), so no pack is fetched: a world that names packs gets a note that says so.
+pub const OFFICIAL_KEY: Option<[u8; 32]> = None;
+
+/// The most bytes one world's packs may take together. A first guess to measure (resource-packs.md,
+/// section 9). The browser holds every byte in memory, so it gets less.
+#[cfg(target_arch = "wasm32")]
+const BUDGET: u64 = 256 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+const BUDGET: u64 = 1 << 30;
+
+/// The packs the world named in its `Welcome`, kept until the next one. A `Travel` clears them, and
+/// the driver then forgets the files of the world the player left.
+#[derive(Resource, Default, Debug, Clone, PartialEq)]
+pub struct WorldPacks(pub Vec<PackUse>);
+
+/// The entries a device at `px` in `fmt` uses: its texture size and format, and every entry of the
+/// other kinds the client reads ([`select`]).
+fn wanted_for(px: u32, fmt: PackFormat) -> impl Fn(&Manifest) -> Vec<Entry> + 'static {
+    let px = effective_px(px, fmt);
+    move |m: &Manifest| -> Vec<Entry> {
+        USED_KINDS.iter().flat_map(|k| select(m, *k, Some(px), Some(fmt.as_str()))).cloned().collect()
+    }
+}
+
+/// The high-water marks from `path`. A missing or damaged file gives none, so the client takes the
+/// first version it verifies, as on a first run (resource-packs.md, section 4).
+fn load_high(path: Option<&Path>) -> HighWater {
+    let Some(path) = path else { return HighWater::default() };
+    match std::fs::read_to_string(path) {
+        Ok(text) => HighWater::from_text(&text).unwrap_or_else(|e| {
+            crate::note!("packs: the high-water file is damaged ({e}); starting from none");
+            HighWater::default()
+        }),
+        Err(_) => HighWater::default(),
+    }
+}
+
+/// Keeps a world's packs fetched: the app's fetcher, the cache, and the [`PackFetch`] for the list
+/// in use. It is a non-send resource, since the browser's fetcher holds `Rc`s. [`drive_packs`] feeds
+/// it the list and polls it each frame.
+pub struct PackDriver {
+    /// the built-in official key, if any (see [`OFFICIAL_KEY`])
+    official: Option<[u8; 32]>,
+    fetcher: Box<dyn Fetcher>,
+    cache: Box<dyn Cache>,
+    /// where the high-water marks are written; none in the browser, which keeps no mark of its own
+    high_path: Option<PathBuf>,
+    fetch: Option<PackFetch>,
+    /// the list in use has finished and been reported
+    reported: bool,
+}
+
+impl PackDriver {
+    pub fn new(
+        official: Option<[u8; 32]>,
+        fetcher: Box<dyn Fetcher>,
+        cache: Box<dyn Cache>,
+        high_path: Option<PathBuf>,
+    ) -> PackDriver {
+        PackDriver { official, fetcher, cache, high_path, fetch: None, reported: false }
+    }
+
+    /// The driver for the desktop: a disk cache and the high-water file under the player's own
+    /// folder, not the install's (a Steam install may be read-only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn desktop(fetcher: Box<dyn Fetcher>) -> PackDriver {
+        let root = files::user_dir().join("cache");
+        let cache = DiskCache { dir: root.join("packs") };
+        PackDriver::new(OFFICIAL_KEY, fetcher, Box::new(cache), Some(root.join("high-water.txt")))
+    }
+
+    /// The driver for the browser: nothing is kept across visits, and no mark is written.
+    pub fn browser(fetcher: Box<dyn Fetcher>) -> PackDriver {
+        PackDriver::new(OFFICIAL_KEY, fetcher, Box::new(NoCache), None)
+    }
+
+    /// A world's list, or the empty one after a `Travel`. The first non-empty list starts the fetch;
+    /// later ones are handed to it ([`PackFetch::set_uses`] forgets what the new list drops). With
+    /// no official key built in, nothing starts.
+    pub fn set_list(&mut self, uses: &[PackUse], px: u32, fmt: PackFormat) {
+        self.reported = false;
+        if let Some(f) = self.fetch.as_mut() {
+            if let Err(e) = f.set_uses(uses.to_vec()) {
+                crate::note!("packs: {e}");
+            }
+            return;
+        }
+        if uses.is_empty() {
+            return;
+        }
+        let Some(official) = self.official else {
+            crate::note!("packs: the world names {} packs, but no official key is built in yet, so none are fetched", uses.len());
+            return;
+        };
+        let high = load_high(self.high_path.as_deref());
+        match PackFetch::new(uses.to_vec(), Trust { official, list: None }, high, wanted_for(px, fmt), BUDGET) {
+            Ok(f) => self.fetch = Some(f),
+            Err(e) => crate::note!("packs: {e}"),
+        }
+    }
+
+    /// One step of the fetch (it never waits). A moved high-water mark is written, and the list's
+    /// end is said once.
+    pub fn poll(&mut self) {
+        let PackDriver { fetcher, cache, high_path, fetch, reported, .. } = self;
+        let Some(f) = fetch.as_mut() else { return };
+        let p = f.poll(&mut **fetcher, &mut **cache);
+        if f.high_water_changed() && let Some(path) = high_path.as_ref() {
+            write_later(path.clone(), f.high_water().to_text().into_bytes());
+        }
+        if p.done && !*reported {
+            *reported = true;
+            crate::note!("packs: {} ready, {} missing", p.ready, p.missing);
+        }
+    }
+}
+
+/// Hands the world's list to the driver when it changes, then polls the fetch. Runs each frame and
+/// never blocks.
+pub fn drive_packs(
+    worlds: Res<WorldPacks>,
+    detail: Option<Res<Detail>>,
+    support: Option<Res<CompressedImageFormatSupport>>,
+    mut driver: NonSendMut<PackDriver>,
+) {
+    if worlds.is_changed() {
+        let px = Detail::of(detail.as_deref()).texture_px;
+        let fmt = pick_format(support.map_or(CompressedImageFormats::NONE, |s| s.0));
+        driver.set_list(&worlds.0, px, fmt);
+    }
+    driver.poll();
+}
+
+/// The desktop's cache: one file per hash in `dir`. A file is checked when it is read, so a damaged
+/// copy is deleted and fetched again (resource-packs.md, section 9).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct DiskCache {
+    dir: PathBuf,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Cache for DiskCache {
+    fn get(&mut self, hash: &[u8; 32]) -> Option<Vec<u8>> {
+        let path = self.dir.join(key_hex(hash));
+        let bytes = std::fs::read(&path).ok()?;
+        if blake3::hash(&bytes).as_bytes() == hash {
+            return Some(bytes);
+        }
+        crate::note!("packs: a cached file is damaged; it is fetched again");
+        let _ = std::fs::remove_file(&path);
+        None
+    }
+
+    fn put(&mut self, hash: &[u8; 32], bytes: &[u8]) {
+        write_later(self.dir.join(key_hex(hash)), bytes.to_vec());
+    }
+}
+
+/// The browser keeps nothing between visits.
+pub struct NoCache;
+
+impl Cache for NoCache {
+    fn get(&mut self, _hash: &[u8; 32]) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn put(&mut self, _hash: &[u8; 32], _bytes: &[u8]) {}
+}
+
+/// Writes `bytes` to `path` on a thread, so the frame does not wait for the disk. The bytes go to a
+/// `.tmp` file first and are renamed into place. Two writes of one name can share the temporary
+/// file; the file is then damaged, and the check on read deletes it.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_later(path: PathBuf, bytes: Vec<u8>) {
+    std::thread::spawn(move || {
+        let Some(dir) = path.parent() else { return };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    });
+}
+
+/// No threads and no disk in the browser: nothing calls this there.
+#[cfg(target_arch = "wasm32")]
+fn write_later(_path: PathBuf, _bytes: Vec<u8>) {}
+
+/// Whether packs may not be fetched from `ip` (resource-packs.md, section 10): loopback, private,
+/// link-local, unique-local, carrier-grade NAT, unspecified, multicast and broadcast, also in their
+/// IPv4-mapped, NAT64, 6to4 and Teredo forms. A copy of the rules in `bins/vox-server/src/packs.rs`;
+/// the two are kept in step by hand, since the server's are not in a shared crate.
+pub fn forbidden(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => forbidden_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return forbidden_v4(v4);
+            }
+            let s = v6.segments();
+            // the IPv4 address is in the last 32 bits of both forms
+            let embedded = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+            if s[..6] == [0u16; 6] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return forbidden_v4(embedded);
+            }
+            // 6to4 and Teredo carry an IPv4 address in a public prefix; NAT64's local-use prefix is not routed
+            if s[0] == 0x2002 || (s[0] == 0x2001 && s[1] == 0) || s[..3] == [0x64, 0xff9b, 0x1] {
+                return true;
+            }
+            // multicast ff00::/8, unique-local fc00::/7, link-local fe80::/10
+            v6.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn forbidden_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 0 // 0.0.0.0/8: unspecified, and "this network"
+        || ip.is_loopback() // 127.0.0.0/8
+        || ip.is_private() // 10/8, 172.16/12, 192.168/16
+        || ip.is_link_local() // 169.254.0.0/16
+        || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10, carrier-grade NAT
+        || ip.is_multicast() // 224.0.0.0/4
+        || a >= 240 // 240.0.0.0/4, reserved, and the broadcast address
 }
 
 /// The packs of a list, checked (`check_uses`) and in list order.
@@ -979,5 +1217,82 @@ mod state {
         let mut again = start(vec![p.usage.clone()], 47, f.high_water().clone(), 1 << 20);
         run(&mut again, &mut fake, &mut cache);
         assert!(!again.high_water_changed());
+    }
+
+    #[test]
+    fn with_no_official_key_no_pack_is_fetched() {
+        let one: &[u8] = b"one";
+        let p = publish(48, 1, &[("data/x.json", one)]);
+        let mut fake = Fake::default();
+        serve(&mut fake, A, &p, &[("data/x.json", one)]);
+        let mut d = PackDriver::new(None, Box::new(fake), Box::new(Mem::default()), None);
+        d.set_list(&[p.usage.clone()], 256, PackFormat::Bc);
+        for _ in 0..8 {
+            d.poll();
+        }
+        assert!(d.fetch.is_none());
+        assert_eq!(read_back(&p, "data/x.json"), None);
+    }
+
+    #[test]
+    fn the_driver_fetches_the_list_it_is_given_and_forgets_it_on_an_empty_one() {
+        let one: &[u8] = b"one";
+        let p = publish(49, 1, &[("data/x.json", one)]);
+        let mut fake = Fake::default();
+        serve(&mut fake, A, &p, &[("data/x.json", one)]);
+        // the publisher is the official key here, so its manifest is asked at the official host first
+        let official = key_from_seed([49; 32]).verifying_key().to_bytes();
+        let mut d = PackDriver::new(Some(official), Box::new(fake), Box::new(Mem::default()), None);
+        d.set_list(&[p.usage.clone()], 256, PackFormat::Bc);
+        for _ in 0..64 {
+            d.poll();
+        }
+        assert_eq!(read_back(&p, "data/x.json"), Some(one.to_vec()));
+        d.set_list(&[], 256, PackFormat::Bc);
+        assert_eq!(read_back(&p, "data/x.json"), None);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod disk {
+    use super::*;
+
+    #[test]
+    fn a_damaged_cached_file_is_deleted_and_a_good_one_is_read() {
+        let dir = std::env::temp_dir().join(format!("vox-packs-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good: &[u8] = b"{\"a\":1}";
+        let hash = *blake3::hash(good).as_bytes();
+        let mut cache = DiskCache { dir: dir.clone() };
+        std::fs::write(dir.join(key_hex(&hash)), good).unwrap();
+        assert_eq!(cache.get(&hash), Some(good.to_vec()));
+        // the same name, other bytes: refused, and the file is gone
+        std::fs::write(dir.join(key_hex(&hash)), b"{\"a\":9}").unwrap();
+        assert_eq!(cache.get(&hash), None);
+        assert!(!dir.join(key_hex(&hash)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod addresses {
+    use super::*;
+
+    #[test]
+    fn the_refused_addresses_are_refused() {
+        for ip in [
+            "127.0.0.1", "10.1.2.3", "172.16.0.9", "192.168.1.1", "169.254.1.1", "100.64.0.1", "0.1.2.3", "224.0.0.1",
+            "240.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "fc00::1", "ff02::1", "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1", "::127.0.0.1", "64:ff9b::7f00:1", "64:ff9b:1::1", "2002:c000:201::1", "2001::1",
+        ] {
+            assert!(forbidden(ip.parse().unwrap()), "{ip} should be refused");
+        }
+    }
+
+    #[test]
+    fn public_addresses_are_allowed() {
+        for ip in ["8.8.8.8", "1.1.1.1", "100.63.0.1", "172.32.0.1", "2606:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(!forbidden(ip.parse().unwrap()), "{ip} should be allowed");
+        }
     }
 }

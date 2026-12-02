@@ -113,6 +113,8 @@ pub fn receive(
     mut far_note_at: Local<f64>,
     mut state_note_at: Local<f64>,
     mut fire_dirty: ResMut<crate::fire_draw::FireDirty>,
+    // optional: a client without the pack driver (block_avatar) has no resource for it
+    mut worlds: Option<ResMut<crate::packs::WorldPacks>>,
 ) {
     // how far this device sees (its profile can change: the page picks one for a phone)
     let d = crate::detail::Detail::of(detail.as_deref());
@@ -195,13 +197,17 @@ pub fn receive(
             Incoming::Data(b) => {
                 let Ok(msg) = wire::decode::<ToClient>(&b) else { continue };
                 match msg {
-                    // the packs are fetched by R4.5; here they are only held to the rules, so a
-                    // Welcome with a list the client would refuse is dropped like any bad message
+                    // the packs are held to the rules here, so a Welcome with a list the client
+                    // would refuse is dropped like any bad message; then they go to WorldPacks
                     ToClient::Welcome { you, world, palette, block_size, bounds, spawn, settings, name, packs } => {
                         if !wire::sane_packs(&packs) {
                             continue;
                         }
                         w.name = name;
+                        // the packs this world names: the driver fetches them (packs.rs, R4.5)
+                        if let Some(wp) = worlds.as_mut() {
+                            wp.0 = packs;
+                        }
                         // the editor (edit mode only) hears the world it is in, and its palette
                         // and what it told the page of the last world no longer holds. A rejoin of
                         // the same world keeps the author's build undo (the server restores it)
@@ -374,7 +380,13 @@ pub fn receive(
                         w.status = if w.travel.is_some() { format!("Can't reach the world: {why}") } else { why };
                         w.ready = false;
                     }
-                    ToClient::Travel { url, ticket, arrive, motion, frame } => w.travelled(&url, ticket, arrive, motion, frame),
+                    ToClient::Travel { url, ticket, arrive, motion, frame } => {
+                        // the world left behind is no longer named: the driver forgets its files
+                        if let Some(wp) = worlds.as_mut() {
+                            wp.0.clear();
+                        }
+                        w.travelled(&url, ticket, arrive, motion, frame)
+                    }
                     // what a doorway shows about where it leads: kept by name for its look and for
                     // whether it lets you through (a name from the network: short, plain, and
                     // only so many)

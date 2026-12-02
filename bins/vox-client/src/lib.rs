@@ -206,13 +206,16 @@ pub fn app(start: Start, assets: String) -> App {
     .insert_resource(start)
 
     .init_resource::<outdoors::Outdoors>()
+    // the packs the world names, and the driver that fetches them (packs.rs, R4.5)
+    .init_resource::<vox_world::packs::WorldPacks>()
+    .insert_non_send(pack_driver())
     .init_resource::<portals::Portals>()
     .init_resource::<vox_world::entities::WorldEntities>()
     .init_resource::<world::FarDraw>()
     .init_resource::<world::FarStats>()
     .add_systems(Startup, (blocks::setup, setup, spawn_fps.run_if(playing)))
     // the block packs for this device replace the fallback arrays once they are read (P2.9)
-    .add_systems(Update, materials::swap_packs)
+    .add_systems(Update, (materials::swap_packs, vox_world::packs::drive_packs))
     .add_systems(
         Update,
         (load_me, walk, world::receive, world::attach, world::controls, world::remesh, world::far_rings, world::hide_far_chunks, world::hud).chain(),
@@ -619,12 +622,126 @@ fn queue_admits(count: usize, bytes: usize, size: usize) -> bool {
     count < MAX_QUEUED && bytes.saturating_add(size) <= MAX_QUEUED_BYTES
 }
 
+/// The pack driver for this target, with its fetcher (packs.rs; resource-packs.md, step R4.5).
+fn pack_driver() -> vox_world::packs::PackDriver {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        vox_world::packs::PackDriver::desktop(Box::new(native_packs::NativeFetcher::default()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        vox_world::packs::PackDriver::browser(Box::new(web::WebFetcher::default()))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_packs {
+    //! The desktop's pack fetcher (resource-packs.md, section 10): one thread per request, https
+    //! only, redirects followed here (three at most, each checked), and every address a host
+    //! resolves to checked before the connection is made.
+
+    use std::collections::HashMap;
+    use std::io::{self, Read};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use ureq::config::Config;
+    use ureq::http::Uri;
+    use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+    use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+    use ureq::Agent;
+    use vox_world::packs::{Fetcher, forbidden};
+
+    /// Redirects followed by hand, each under the same address and scheme rules.
+    const MAX_REDIRECTS: u32 = 3;
+
+    type Answers = Arc<Mutex<HashMap<String, Result<Vec<u8>, String>>>>;
+
+    /// Starts each request on its own thread and keeps the answer until [`Fetcher::take`] asks.
+    #[derive(Default)]
+    pub struct NativeFetcher {
+        answers: Answers,
+    }
+
+    impl Fetcher for NativeFetcher {
+        fn request(&mut self, url: &str, max_bytes: u64) {
+            let answers = self.answers.clone();
+            let url = url.to_string();
+            std::thread::spawn(move || {
+                let answer = get(&url, max_bytes);
+                answers.lock().unwrap_or_else(|e| e.into_inner()).insert(url, answer);
+            });
+        }
+
+        fn take(&mut self, url: &str) -> Option<Result<Vec<u8>, String>> {
+            self.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(url)
+        }
+    }
+
+    /// The default resolver, with every address it finds checked. One refused address refuses the
+    /// host, and the connection then goes to the addresses that were checked.
+    struct Checked(DefaultResolver);
+
+    impl std::fmt::Debug for Checked {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Checked")
+        }
+    }
+
+    impl Resolver for Checked {
+        fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let addrs = self.0.resolve(uri, config, timeout)?;
+            if addrs.iter().any(|a| forbidden(a.ip())) {
+                return Err(ureq::Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, "the host's address is not allowed for packs")));
+            }
+            Ok(addrs)
+        }
+    }
+
+    /// A GET of `url`, reading at most `max_bytes`. 10 seconds to connect, 10 minutes in all.
+    fn get(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+        let config = Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(600)))
+            .build();
+        let agent = Agent::with_parts(config, DefaultConnector::default(), Checked(DefaultResolver::default()));
+        let mut url = url.to_string();
+        for _ in 0..=MAX_REDIRECTS {
+            let mut r = agent.get(url.as_str()).call().map_err(|e| format!("can't reach {url} ({e})"))?;
+            let status = r.status().as_u16();
+            if (300..400).contains(&status) {
+                // only an absolute https address is followed; it is checked like the first one
+                let to = r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                if !to.starts_with("https://") {
+                    return Err(format!("{url} redirects to an address that is not https"));
+                }
+                url = to;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(format!("{url} answered {status}"));
+            }
+            let mut bytes = Vec::new();
+            r.body_mut().as_reader().take(max_bytes).read_to_end(&mut bytes).map_err(|e| format!("can't read {url} ({e})"))?;
+            return Ok(bytes);
+        }
+        Err(format!("too many redirects from {url}"))
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web {
     //! The browser: fetch the game's files before starting, and others as they're wanted.
 
     use std::cell::{Cell, RefCell};
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
+    use std::rc::Rc;
+
+    use vox_world::packs::Fetcher;
 
     use bevy::prelude::ResMut;
     use super::queue_admits;
@@ -663,6 +780,65 @@ mod web {
                 }
             });
         }
+    }
+
+    /// The browser's pack fetcher: each request is a task on the page's queue (no threads), and its
+    /// answer waits in a map that the frame reads. The browser checks the origin and the CORS
+    /// headers itself; the address rules of resource-packs.md section 10 are the server's job.
+    #[derive(Default)]
+    pub struct WebFetcher {
+        answers: Rc<RefCell<HashMap<String, Result<Vec<u8>, String>>>>,
+    }
+
+    impl Fetcher for WebFetcher {
+        fn request(&mut self, url: &str, max_bytes: u64) {
+            let answers = self.answers.clone();
+            let url = url.to_string();
+            // the browser holds every byte in memory, so the cap is the wasm one whatever the entry says
+            let cap = max_bytes.min(vox_core::pack::max_file_bytes());
+            spawn_local(async move {
+                let answer = get_capped(&url, cap).await;
+                answers.borrow_mut().insert(url, answer);
+            });
+        }
+
+        fn take(&mut self, url: &str) -> Option<Result<Vec<u8>, String>> {
+            self.answers.borrow_mut().remove(url)
+        }
+    }
+
+    /// Reads `url` in pieces from its stream, and stops as soon as the bytes would pass `max`.
+    async fn get_capped(url: &str, max: u64) -> Result<Vec<u8>, String> {
+        let win = web_sys::window().ok_or("no window")?;
+        let resp: web_sys::Response = JsFuture::from(win.fetch_with_str(url))
+            .await
+            .map_err(|_| format!("can't reach {url}"))?
+            .dyn_into()
+            .map_err(|_| format!("no response from {url}"))?;
+        if !resp.ok() {
+            return Err(format!("{url} answered {}", resp.status()));
+        }
+        let body = resp.body().ok_or_else(|| format!("{url} sent no body"))?;
+        let reader: web_sys::ReadableStreamDefaultReader = body.get_reader().dyn_into().map_err(|_| "no reader".to_string())?;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let step = JsFuture::from(reader.read()).await.map_err(|_| format!("can't read {url}"))?;
+            let done = js_sys::Reflect::get(&step, &JsValue::from_str("done")).ok().and_then(|v| v.as_bool()).unwrap_or(true);
+            if done {
+                break;
+            }
+            let value = js_sys::Reflect::get(&step, &JsValue::from_str("value")).map_err(|_| format!("can't read {url}"))?;
+            let piece = js_sys::Uint8Array::new(&value);
+            let len = piece.length() as usize;
+            if (out.len() as u64).saturating_add(len as u64) > max {
+                let _ = reader.cancel();
+                return Err(format!("{url} is longer than its entry says"));
+            }
+            let at = out.len();
+            out.resize(at + len, 0);
+            piece.copy_to(&mut out[at..]);
+        }
+        Ok(out)
     }
 
     thread_local! {

@@ -33,5 +33,6 @@ bevy = { workspace = true, features = ["webgpu"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["Window", "Response", "Request", "RequestInit", "Headers"] }
+# ReadableStream and its reader: a pack file is read in pieces, with a byte cap (packs in lib.rs)
+web-sys = { workspace = true, features = ["Window", "Response", "Request", "RequestInit", "Headers", "ReadableStream", "ReadableStreamDefaultReader"] }
 getrandom = { workspace = true, features = ["wasm_js"] }
