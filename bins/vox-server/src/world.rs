@@ -10,6 +10,7 @@ use crate::props;
 use crate::sim;
 use crate::snow;
 use crate::wet;
+use crate::works;
 use vox_core::edit::{self, Ctx, EYES, PlotArea, REACH, Role};
 use vox_core::entity::{Axis, Component, Dest, EntityWhy, Portal, Prop, Settings, Spawn, prop_cell};
 use vox_core::portal::Door;
@@ -1154,6 +1155,69 @@ impl WorldState {
     /// Edits to everyone who sees them: everything to those who don't stream by view, and to
     /// those who do, the edits in chunks within their view (not in one still queued, which will
     /// carry them).
+    /// The palette name of the block at `c`: `None` for air, or for an id the palette does not have.
+    fn block_name(&self, c: [i32; 3]) -> Option<&str> {
+        let b = self.world.get(c);
+        if b == 0 {
+            return None;
+        }
+        self.cfg.palette.get(usize::from(b) - 1).map(String::as_str)
+    }
+
+    /// A `Use` (protocol 15). Reach comes first, as an edit's (`Why::TooFar`). A block that is not
+    /// usable (`works.rs`) does nothing and says nothing. A lever needs the build rights an edit
+    /// needs; doors, gates and trapdoors do not (the lead's decision, P7.2). A door panel opens or
+    /// shuts its whole grid of panels, each set to the used panel's new state. The changes are
+    /// applied here as edits under `CIRCUIT_PLAYER` and returned for the broadcast.
+    fn use_block(&mut self, account: Option<u64>, at: Option<[f32; 3]>, cell: [i32; 3]) -> Result<Vec<Applied>, Why> {
+        if !self.cfg.bounds.contains(cell) {
+            return Err(Why::Outside);
+        }
+        if !within_reach(at, cell) {
+            return Err(Why::TooFar);
+        }
+        let Some(name) = self.block_name(cell).map(str::to_string) else {
+            return Ok(Vec::new());
+        };
+        let Some(target) = self.cfg.works.toggle_of(&name) else {
+            return Ok(Vec::new());
+        };
+        if !self.cfg.works.usable_without_rights(&name) {
+            let claimed = self.plots.iter().any(|pl| pl.holds(cell) && !account.is_some_and(|a| pl.builders.contains(&a)));
+            if claimed {
+                return Err(Why::Claimed);
+            }
+        }
+        // a palette name's id: 1-based, 0 is air
+        let id_of = |n: &str| self.cfg.palette.iter().position(|p| p == n).and_then(|i| u16::try_from(i + 1).ok());
+        let changes: Vec<([i32; 3], u16)> = match works::panel_open(&target) {
+            Some(open) => works::door_grid(cell, |c| self.block_name(c))
+                .into_iter()
+                .filter_map(|c| {
+                    let to = works::set_open(self.block_name(c)?, open)?;
+                    let id = id_of(&to)?;
+                    (id != self.world.get(c)).then_some((c, id))
+                })
+                .collect(),
+            None => id_of(&target).map(|id| vec![(cell, id)]).unwrap_or_default(),
+        };
+        let mut applied = Vec::new();
+        for (c, block) in changes {
+            let Ok(old) = self.world.edit(c, block) else {
+                continue;
+            };
+            self.flora.invalidate_column(c[0], c[2]);
+            self.seq += 1;
+            self.log.push((self.seq, now_unix(), "circuit".into(), None, c, old, block));
+            self.dirty.insert(ChunkKey::of(c));
+            let now_secs = self.started.elapsed().as_secs_f64();
+            self.far.edit(c, |k| self.world.get(k), &self.cfg.far_classes, now_secs);
+            self.snap_changed.insert(vox_format::zone_of(ChunkKey::of(c)));
+            applied.push(Applied { seq: self.seq, player: wire::CIRCUIT_PLAYER, id: 0, cell: c, block });
+        }
+        Ok(applied)
+    }
+
     fn broadcast_edits(&mut self, applied: Vec<Applied>) {
         let everyone = self.players.values().all(|p| p.interest.is_none()) && self.watcher_interest.is_empty();
         if everyone {
@@ -2888,8 +2952,25 @@ impl WorldState {
         let mut lit_by: Option<([i32; 3], Option<u64>)> = None;
         match msg {
             ToServer::Hello { .. } | ToServer::Watch { .. } => {}
-            // `Use` (protocol 15) is not handled yet: the server acts on it in step P7.2
-            ToServer::Use { .. } => {}
+            ToServer::Use { id, cell } => {
+                // a use takes the same rate budget as an edit
+                let took = p.bucket.take(now);
+                let (account, at) = (p.account, p.at);
+                let done = if took { self.use_block(account, at, cell) } else { Err(Why::TooFast) };
+                match done {
+                    Err(why) => {
+                        let sent = match self.players.get(&conn) {
+                            Some(p) => Self::send_to(&p.tx, &ToClient::Refused { id: u32::from(id), why }),
+                            None => true,
+                        };
+                        if !sent {
+                            self.leave(conn);
+                        }
+                    }
+                    Ok(applied) if !applied.is_empty() => self.broadcast_edits(applied),
+                    Ok(_) => {}
+                }
+            }
             ToServer::Put { id, entity, expect, component } => {
                 self.entity_edit(conn, id, Edit::Put { entity, expect, component });
             }

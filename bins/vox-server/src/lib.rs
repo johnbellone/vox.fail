@@ -40,6 +40,7 @@ mod sim;
 // snow on the tops of blocks and plants (docs/design/block-state.md §2), read by the world's sim tick
 mod snow;
 mod wet;
+mod works;
 mod snapshot;
 mod world;
 #[allow(unused_imports)]
@@ -204,6 +205,8 @@ pub struct Config {
     pub wet: bool,
     /// `data/blocks.json`'s text, for the burn rules (`sim::Rules`). None: the built-in defaults.
     pub blocks_json: Option<String>,
+    /// the toggle pairs and free bases a `Use` acts on (`data/works.json`, see `works.rs`)
+    pub works: works::Works,
 }
 
 impl Config {
@@ -249,6 +252,7 @@ impl Config {
             snow: true,
             wet: true,
             blocks_json: None,
+            works: works::Works::builtin(),
         }
     }
 }
