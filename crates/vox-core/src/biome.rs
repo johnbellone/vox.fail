@@ -399,6 +399,40 @@ fn planet_source(p: &serde_json::Value, v: &serde_json::Value) -> Option<Source>
     Some(Source::Planet { planet, origin, sky })
 }
 
+/// The planet a world hangs over (an orbit station): its map and weather, and the tile it is
+/// over (`over`, in blocks: the tile's corner), read from a `"planet_below"` settings block.
+#[derive(Clone)]
+pub struct PlanetBelow {
+    pub planet: Arc<Planet>,
+    pub sky: Arc<dyn PlanetWeather>,
+    pub over: [i32; 2],
+}
+
+/// The planet under a world, from its settings' `"planet_below": {"seed", "size", "version",
+/// "over": [tile x, tile z]}` (and optional `"params"`, the generator's own defaults when left out).
+/// None when there is none, or when this build would refuse the planet (a version other than
+/// [`crate::planet::VERSION`], or too big for a client: the settings come from the network).
+pub fn planet_below(settings: &serde_json::Value) -> Option<PlanetBelow> {
+    let p = settings.get("planet_below")?;
+    if p.get("version")?.as_u64()? != u64::from(crate::planet::VERSION) {
+        return None;
+    }
+    let seed = p.get("seed")?.as_u64()?;
+    let size = pair(p.get("size")?)?;
+    let params: Params = match p.get("params") {
+        Some(v) => serde_json::from_value(v.clone()).ok()?,
+        None => Params::default(),
+    };
+    if too_big_for_a_client(size, &params) {
+        return None;
+    }
+    let tile = pair(p.get("over")?)?;
+    let over = [tile[0].checked_mul(TILE)?, tile[1].checked_mul(TILE)?];
+    // no places: only the natural ground is read from above, so the places' shapes don't matter
+    let (planet, sky) = planet_for(seed, size, params, Vec::new())?;
+    Some(PlanetBelow { planet, sky, over })
+}
+
 /// `[a, b]` as two whole numbers.
 fn pair(v: &serde_json::Value) -> Option<[i32; 2]> {
     let a = v.as_array()?;

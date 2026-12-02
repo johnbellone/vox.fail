@@ -906,6 +906,23 @@ mod tests {
         assert_eq!(planet.column(origin_x, origin_z).height, ground);
     }
 
+    #[test]
+    fn orbit_hangs_over_the_planet_home_and_the_yards_tile() {
+        let home = Level::read_dir(&worlds_dir().join("home")).unwrap();
+        let orbit = Level::read_dir(&worlds_dir().join("orbit")).unwrap();
+        let Some(Generator::Planet { seed, size, version }) = home.file.generator else { panic!("home has no planet") };
+        let yard = home.file.places.iter().find(|p| p.name == "yard").expect("home has a yard");
+        let below = &orbit.file.settings["planet_below"];
+        assert_eq!(below["seed"], seed);
+        assert_eq!(below["size"], serde_json::json!(size));
+        assert_eq!(below["version"], version);
+        assert_eq!(below["over"], serde_json::json!(yard.tile));
+        // orbit gives no numbers of its own, so the client uses the generator's defaults: home's
+        // planet.ron must be those
+        assert_eq!(home.params, Some(Params::default()));
+        assert!(below.get("params").is_none());
+    }
+
     /// Reads a copy of `home`'s `world.ron` in a folder of its own, with `from` replaced by `to`.
     fn home_copy_with(dir: &TempDir, from: &str, to: &str) -> Result<Level, Error> {
         let ron = fs::read_to_string(worlds_dir().join("home").join(WORLD_FILE)).unwrap();

@@ -585,7 +585,7 @@ pub fn update(
         // its sky, its light and (the void) its endless floor
         let sky = commands.spawn((
             Mesh3d(meshes.add(crate::outdoors::dome_mesh())),
-            MeshMaterial3d(sky_mats.add(SkyMaterial { sky: crate::outdoors::sky_uniform(&look, clouds, Vec4::ZERO) })),
+            MeshMaterial3d(sky_mats.add(SkyMaterial { sky: crate::outdoors::sky_uniform(&look, clouds, Vec4::ZERO), map: None })),
             Transform::from_translation(o),
             NotShadowCaster,
             NotShadowReceiver,

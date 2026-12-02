@@ -14,6 +14,14 @@
 //!   slowly beneath with clouds, oceans that catch the sun, and cities on the night side; a
 //!   thin blue line of atmosphere along its rim. As the clock runs you pass into its shadow.
 //!
+//! With a `"planet_below"` setting (the orbit world: the planet home, and the tile the station
+//! hangs over) the sky follows the true altitude, in km ([`vox_core::travel::descent_altitude_km`]
+//! falling from the station): the orbit look above 100 km, the earth look below 20 km and a blend
+//! between ([`altitude_look`]), with a re-entry glow round the faller from about 120 to 40 km
+//! ([`reentry_glow`]). The planet drawn from orbit is home's own map (land, sea, ice and biomes
+//! from its natural ground) with its weather's cloud cover, in a texture made once ([`planet_map`]).
+//! On a planet tile the altitude is the height over sea level. Worlds without either are unchanged.
+//!
 //! A world can also set how its water looks (`"water": {"colour": [r, g, b], "swell": metres,
 //! "opacity": 0-1}`): the colour it's tinted, how high its swell rolls, and how much it hides
 //! what's under it (see `shaders/water.wesl`).
@@ -52,9 +60,10 @@ use crate::client::{LightKind, WorldClient};
 use crate::props::{PropCache, light_spots};
 use crate::entities::WorldEntities;
 use vox_core::weather::Weather;
-use vox_core::biome::Source;
-use vox_core::planet::{Params, Planet, PlanetWeather, Sky, declination_deg, planet_time};
-use vox_core::terrain::TILE;
+use vox_core::biome::{PlanetBelow, Source};
+use vox_core::planet::{Column, Params, Planet, PlanetWeather, Sky, declination_deg, planet_time};
+use vox_core::terrain::{SEA, TILE};
+use vox_core::travel::descent_altitude_km;
 
 /// Faces of the sky cube used for lighting, in pixels.
 const ENV_SIZE: u32 = 64;
@@ -106,12 +115,21 @@ pub struct SkyUniform {
     pub moon_c_colour: Vec4,
     /// x, z: the wind (m/s) the clouds drift on; w: how grey the clouds are (rain)
     pub wind: Vec4,
+    /// x: the altitude (km) the planet is seen from, y: the re-entry glow (0-1)
+    pub orbit: Vec4,
+    /// the planet's map texture: x: 1 when there is one, y, z: the km it spans east and south,
+    /// w: the km from its north edge to the point the station hangs over
+    pub map: Vec4,
 }
 
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
 pub struct SkyMaterial {
     #[uniform(0)]
     pub sky: SkyUniform,
+    /// the planet's map (`planet_map`), drawn on the planet in orbit; none: the procedural planet
+    #[texture(1)]
+    #[sampler(2)]
+    pub map: Option<Handle<Image>>,
 }
 
 impl Material for SkyMaterial {
@@ -256,7 +274,7 @@ pub struct Outdoors {
     dome: Option<(Entity, Handle<SkyMaterial>)>,
     env: Option<Handle<Image>>,
     /// what the environment map was last drawn for
-    env_for: Option<(Style, f32, Vec3)>,
+    env_for: Option<(Style, f32, Vec3, f32)>,
     pool: Vec<Entity>,
     /// what each pool light shows, from the last pick (None: off)
     drive: Vec<Option<Drive>>,
@@ -288,6 +306,13 @@ pub struct Outdoors {
     /// a planet's tile: the planet's sky over the player, and when it was taken (real seconds);
     /// None off a planet's tile
     planet_sky: Option<(f32, PlanetSky)>,
+    /// the planet a world hangs over, from its `"planet_below"` setting, and its map texture
+    /// (made once, when first wanted)
+    below: Option<PlanetBelow>,
+    below_tex: Option<Handle<Image>>,
+    /// the true altitude this frame (km): in a world with a planet below, from how far you have
+    /// fallen; on a planet's tile, the height over sea level; none otherwise
+    altitude_km: Option<f32>,
 }
 
 impl Default for Outdoors {
@@ -318,6 +343,9 @@ impl Default for Outdoors {
             hand_time: false,
             sun: None,
             planet_sky: None,
+            below: None,
+            below_tex: None,
+            altitude_km: None,
         }
     }
 }
@@ -349,8 +377,18 @@ impl Outdoors {
 }
 
 impl Outdoors {
-    /// The sky now: a planet's sun (earth only) when the clock gives one, else the hour's.
+    /// The sky now: a planet's sun (earth only) when the clock gives one, else the hour's. Where
+    /// there is an altitude, the orbit and earth looks blended for it ([`altitude_look`]).
     pub fn sky(&self) -> SkyLook {
+        if let Some(alt) = self.altitude_km
+            && matches!(self.style, Style::Earth | Style::Orbit)
+        {
+            let (earth, orbit) = match self.sun {
+                Some(sun) => (earth_with_sun(sun), orbit_with_sun(sun, alt)),
+                None => (earth_at(self.hours), orbit_with_sun(day_sun(self.hours), alt)),
+            };
+            return altitude_look(earth, orbit, alt);
+        }
         match self.sun {
             Some(sun) if self.style == Style::Earth => earth_with_sun(sun),
             _ => sky_at(self.style, self.hours),
@@ -388,6 +426,11 @@ pub struct SkyLook {
     /// how far you can see through the haze, metres
     pub visibility: f32,
     pub moons: [Option<Moon>; 3],
+    /// the altitude (km) the planet is seen from: [`ORBIT_KM`] in orbit, 0 for the other styles
+    /// until [`altitude_look`] sets it
+    pub altitude_km: f32,
+    /// the re-entry glow round you, 0-1 ([`reentry_glow`])
+    pub glow: f32,
 }
 
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
@@ -512,8 +555,13 @@ pub fn sky_at(style: Style, hours: f32) -> SkyLook {
 /// The sun rises in the east (+x) at 6, is highest at noon, sets in the west at 18, and
 /// stands a little to the south (+z, behind the camera's starting view).
 fn earth_at(hours: f32) -> SkyLook {
+    earth_with_sun(day_sun(hours))
+}
+
+/// The sun's direction at `hours` for the worlds that keep their own clock (earth and orbit).
+fn day_sun(hours: f32) -> Vec3 {
     let phase = (hours - 6.0) / 24.0 * TAU;
-    earth_with_sun(Vec3::new(phase.cos(), phase.sin() * 0.88, 0.42).normalize())
+    Vec3::new(phase.cos(), phase.sin() * 0.88, 0.42).normalize()
 }
 
 /// The earth sky with the sun at `sun` (a unit vector, y up). Its colours follow the sun's height,
@@ -556,6 +604,8 @@ fn earth_with_sun(sun: Vec3) -> SkyLook {
         ambient: 450.0 + 350.0 * day,
         visibility: 520.0 - 260.0 * night,
         moons: [moon, None, None],
+        altitude_km: 0.0,
+        glow: 0.0,
     }
 }
 
@@ -580,24 +630,31 @@ fn limbo_at(_hours: f32) -> SkyLook {
         // the floor dissolves into the white by about 250 m, short of the sky's far edge
         visibility: 250.0,
         moons: [None, None, None],
+        altitude_km: 0.0,
+        glow: 0.0,
     }
 }
 
 /// How high orbit is: 250 km above a planet the Earth's size.
 pub const ORBIT_KM: f32 = 250.0;
 const PLANET_KM: f32 = 6371.0;
+/// Below this altitude (km) the sky is the earth's, and the planet is no longer drawn.
+pub const AIR_KM: f32 = 20.0;
+/// Above this altitude (km) the sky is the orbit's.
+pub const SPACE_KM: f32 = 100.0;
 
-/// The height of the planet's rim below eye level, as `dir.y` (sine of the dip): -0.272, the
-/// planet's edge 15.8° down. Everything below it is the planet.
-pub fn orbit_limb() -> f32 {
-    let h = 1.0 + ORBIT_KM / PLANET_KM;
+/// The height of the planet's rim below eye level at `alt_km`, as `dir.y` (sine of the dip):
+/// -0.272 at 250 km (the planet's edge 15.8° down), nearly level at 2 km. Everything below it is
+/// the planet.
+pub fn orbit_limb(alt_km: f32) -> f32 {
+    let h = 1.0 + alt_km / PLANET_KM;
     -(1.0 - 1.0 / (h * h)).sqrt()
 }
 
-/// Where a look in direction `dir` meets the planet, as the surface's up there (a unit
-/// vector from the planet's centre), or None if it goes past into space.
-pub fn orbit_ground(dir: Vec3) -> Option<Vec3> {
-    let h = 1.0 + ORBIT_KM / PLANET_KM;
+/// Where a look in direction `dir` from `alt_km` up meets the planet, as the surface's up there (a
+/// unit vector from the planet's centre), or None if it goes past into space.
+pub fn orbit_ground(dir: Vec3, alt_km: f32) -> Option<Vec3> {
+    let h = 1.0 + alt_km / PLANET_KM;
     let b = h * dir.y;
     let disc = b * b - (h * h - 1.0);
     if disc < 0.0 || b >= 0.0 {
@@ -607,13 +664,70 @@ pub fn orbit_ground(dir: Vec3) -> Option<Vec3> {
     Some((Vec3::new(0.0, h, 0.0) + dir * t).normalize())
 }
 
+/// How much of the sky is the orbit's at `alt_km`: 1 from 100 km up, 0 from 20 km down, a
+/// smoothstep between.
+pub fn orbit_weight(alt_km: f32) -> f32 {
+    smooth(AIR_KM, SPACE_KM, alt_km)
+}
+
+/// The re-entry glow round a faller at `alt_km`, 0-1: none above 120 km or below 40 km, its peak at
+/// 70 km. It builds from 40 km up to the peak and fades slowly towards 120.
+pub fn reentry_glow(alt_km: f32) -> f32 {
+    smooth(40.0, 70.0, alt_km) * (1.0 - smooth(70.0, 120.0, alt_km))
+}
+
+/// The sky at `alt_km` from the earth look and the orbit look for the same sun: the orbit look
+/// above 100 km, the earth look below 20 km, a blend between (colours, light, ambient, haze,
+/// night). The style is the one with the larger weight, so the shader draws that sky; it still
+/// draws the planet below while there is one to see (above [`AIR_KM`]).
+pub fn altitude_look(earth: SkyLook, orbit: SkyLook, alt_km: f32) -> SkyLook {
+    let w = orbit_weight(alt_km);
+    let mut look = if w >= 1.0 {
+        orbit
+    } else if w <= 0.0 {
+        earth
+    } else {
+        mix_looks(&earth, &orbit, w)
+    };
+    look.altitude_km = alt_km;
+    look.glow = reentry_glow(alt_km);
+    look
+}
+
+/// `a` towards `b` by `w` (0-1). The haze's reach is mixed as a ratio (a straight mix of 500 m and
+/// 20 km would keep it in the thousands for most of the way), the moons are the larger weight's.
+fn mix_looks(a: &SkyLook, b: &SkyLook, w: f32) -> SkyLook {
+    let v = |x: Vec3, y: Vec3| x.lerp(y, w);
+    let f = |x: f32, y: f32| x + (y - x) * w;
+    let dom = if w >= 0.5 { b } else { a };
+    SkyLook {
+        style: dom.style,
+        sun: v(a.sun, b.sun).try_normalize().unwrap_or(a.sun),
+        zenith: v(a.zenith, b.zenith),
+        horizon: v(a.horizon, b.horizon),
+        ground: v(a.ground, b.ground),
+        light: v(a.light, b.light),
+        lux: f(a.lux, b.lux),
+        key: v(a.key, b.key).try_normalize().unwrap_or(a.key),
+        night: f(a.night, b.night),
+        ambient: f(a.ambient, b.ambient),
+        visibility: (f(a.visibility.ln(), b.visibility.ln())).exp(),
+        moons: dom.moons,
+        altitude_km: f(a.altitude_km, b.altitude_km),
+        glow: 0.0,
+    }
+}
+
 /// Orbit: no air, so the sky is black and the sun white and hard; the day goes round with the
 /// clock as on the ground, but it's night only while the planet is between you and the sun.
 fn orbit_at(hours: f32) -> SkyLook {
-    let phase = (hours - 6.0) / 24.0 * TAU;
-    let sun = Vec3::new(phase.cos(), phase.sin() * 0.88, 0.42).normalize();
+    orbit_with_sun(day_sun(hours), ORBIT_KM)
+}
+
+/// The orbit sky with the sun at `sun`, seen from `alt_km` up (the planet's rim moves with it).
+fn orbit_with_sun(sun: Vec3, alt_km: f32) -> SkyLook {
     // the planet covers everything below its rim: the sun sets behind it there
-    let limb = orbit_limb();
+    let limb = orbit_limb(alt_km);
     let night = 1.0 - smooth(limb - 0.03, limb + 0.01, sun.y);
     // how much of the planet below is in daylight
     let below = smooth(-0.6, 0.5, sun.y);
@@ -635,7 +749,114 @@ fn orbit_at(hours: f32) -> SkyLook {
         ambient: 260.0 + 340.0 * below,
         visibility: 20000.0,
         moons: [Some(moon), None, None],
+        altitude_km: alt_km,
+        glow: 0.0,
     }
+}
+
+/// Texels across the planet's map texture, each way.
+pub const MAP_N: usize = 256;
+
+/// A map colour (linear, before the shader's lighting) for a biome by its id in `data/biomes.json`.
+fn biome_albedo(id: &str) -> [f32; 3] {
+    match id {
+        "deep_ocean" => [0.016, 0.055, 0.17],
+        "sea" => [0.03, 0.1, 0.26],
+        "beach" => [0.5, 0.42, 0.25],
+        "ice_cap" => [0.85, 0.9, 0.95],
+        "tundra" => [0.45, 0.47, 0.42],
+        "alpine" => [0.7, 0.72, 0.75],
+        "mountain" => [0.3, 0.28, 0.26],
+        "meadow" => [0.16, 0.3, 0.09],
+        "forest" => [0.07, 0.18, 0.06],
+        "jungle" => [0.05, 0.22, 0.07],
+        "savanna" => [0.4, 0.36, 0.14],
+        "desert" => [0.55, 0.42, 0.22],
+        "swamp" => [0.12, 0.2, 0.1],
+        "ash_wastes" => [0.14, 0.12, 0.12],
+        _ => [0.3, 0.3, 0.3],
+    }
+}
+
+/// The colour of a natural map column on the planet (0-255 each): its biome's, ice caps white,
+/// rivers the sea's, land a little darker low and lighter high.
+pub fn map_colour(c: &Column) -> [u8; 3] {
+    let id = vox_core::biome::table().get(c.biome).id.as_str();
+    let water = matches!(id, "sea" | "deep_ocean");
+    let rgb = if c.ice {
+        biome_albedo("ice_cap")
+    } else if c.river && !water {
+        biome_albedo("sea")
+    } else {
+        biome_albedo(id)
+    };
+    let shade = if water || c.ice { 1.0 } else { 0.8 + 0.4 * ((c.height - SEA) as f32 / 900.0).clamp(0.0, 1.0) };
+    rgb.map(|v| ((v * shade).clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// The planet's map as an RGBA texture ([`MAP_N`] square) of the whole map: each texel the colour
+/// of the natural ground at its map column ([`map_colour`]) and in alpha the weather's cloud cover
+/// there at planet time `t`. East to west the map wraps, so the columns are rolled to put `over_x`
+/// (the tile corner the station hangs over, in blocks) at column `MAP_N/2`, and the sampler
+/// repeats. North to south the rows run from the map's north edge (row `j` is at z = `j` * height /
+/// `MAP_N`, not rolled) and the sampler clamps: past either end the planet is the edge row's
+/// colour, ice (see [`map_uv`]).
+pub fn planet_map(planet: &Planet, sky: &dyn PlanetWeather, over_x: i32, t: f64) -> Vec<u8> {
+    let w = i64::from(planet.size[0]) * i64::from(TILE);
+    let h = i64::from(planet.size[1]) * i64::from(TILE);
+    let n = MAP_N as i64;
+    let mut out = Vec::with_capacity(MAP_N * MAP_N * 4);
+    for j in 0..n {
+        // both bounded by the map's size: they fit an i32
+        let z = (j * h / n) as i32;
+        for i in 0..n {
+            let x = (i64::from(over_x) + (i - n / 2) * w / n).rem_euclid(w) as i32;
+            let [r, g, b] = map_colour(&planet.natural_column(x, z));
+            let cloud = sky.sky(x, z, t).cloud.clamp(0.0, 1.0);
+            out.extend_from_slice(&[r, g, b, (cloud * 255.0).round() as u8]);
+        }
+    }
+    out
+}
+
+/// Texture coordinates on the planet's map ([`planet_map`]) for a point `off_km` (east, south) from
+/// the station's sub-point, where the station is `over_z_km` from the map's north edge and the map
+/// spans `span_km` (east, south). Texel `i` holds the point `(i - MAP_N/2) / MAP_N` of the span
+/// east of the station, and texel `j` the point `j / MAP_N` of the span south of the north edge;
+/// a texel's centre is `+ 0.5` of it, hence the half texel. The shader does the same sum.
+pub fn map_uv(off_km: Vec2, over_z_km: f32, span_km: Vec2) -> Vec2 {
+    let half = 0.5 / MAP_N as f32;
+    Vec2::new(off_km.x / span_km.x + 0.5 + half, (over_z_km + off_km.y) / span_km.y + half)
+}
+
+/// The texel a point of the map's texture coordinates falls in, as the sampler addresses it: `u`
+/// repeats (the planet wraps east to west), `v` clamps to the first and last rows (past the map's
+/// north and south ends it is ice).
+pub fn map_texel(uv: Vec2) -> (usize, usize) {
+    let n = MAP_N as i64;
+    let i = ((uv.x * MAP_N as f32).floor() as i64).rem_euclid(n);
+    let j = ((uv.y * MAP_N as f32).floor() as i64).clamp(0, n - 1);
+    (i as usize, j as usize)
+}
+
+/// The map as an image the sky shader samples: linear filtered, repeating east to west and
+/// clamped north to south.
+fn map_image(data: Vec<u8>) -> Image {
+    let mut img = Image::new(
+        Extent3d { width: MAP_N as u32, height: MAP_N as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        ..default()
+    });
+    img
 }
 
 /// The dark sea: a storm at night. Black cloud overhead, slate at the horizon where the
@@ -660,6 +881,8 @@ fn sea_at(hours: f32) -> SkyLook {
         ambient: 900.0,
         visibility: 120.0,
         moons: [Some(moon), None, None],
+        altitude_km: 0.0,
+        glow: 0.0,
     }
 }
 
@@ -689,6 +912,8 @@ fn islands_at(hours: f32) -> SkyLook {
         ambient: 1600.0,
         visibility: 95.0,
         moons: [Some(pale), Some(red), Some(cold)],
+        altitude_km: 0.0,
+        glow: 0.0,
     }
 }
 
@@ -862,7 +1087,7 @@ pub fn sky_colour(look: &SkyLook, dir: Vec3) -> Vec3 {
         c += look.light * (1.0 - look.night) * (towards.powf(10.0) * 0.35 + towards.powf(300.0) * 2.0);
     } else if look.style == Style::Orbit {
         let towards = dir.dot(look.sun).max(0.0);
-        match orbit_ground(dir) {
+        match orbit_ground(dir, look.altitude_km) {
             Some(n) => {
                 // the ground: lit where the sun is up over it, bluer and brighter as the
                 // look grazes the atmosphere towards the rim
@@ -872,7 +1097,7 @@ pub fn sky_colour(look: &SkyLook, dir: Vec3) -> Vec3 {
                 c = c.lerp(Vec3::new(0.25, 0.45, 0.9) * (0.1 + 0.9 * day), graze * 0.7);
             }
             None => {
-                let above = e - orbit_limb();
+                let above = e - orbit_limb(look.altitude_km);
                 c = look.zenith + look.horizon * (-above / 0.015).exp();
                 // the sun, unsoftened by any air
                 c += look.light * (1.0 - look.night) * (towards.powf(800.0) * 2.0 + towards.powf(60.0) * 0.04);
@@ -896,7 +1121,7 @@ pub fn sky_colour(look: &SkyLook, dir: Vec3) -> Vec3 {
     };
     for m in look.moons.iter().flatten() {
         // the planet hides what's behind it
-        if look.style == Style::Orbit && orbit_ground(dir).is_some() {
+        if look.style == Style::Orbit && orbit_ground(dir, look.altitude_km).is_some() {
             break;
         }
         let a = angle(dir, m.dir);
@@ -1048,6 +1273,9 @@ pub fn sky_uniform(look: &SkyLook, clouds: f32, wind: Vec4) -> SkyUniform {
         moon_b_colour: bc,
         moon_c_colour: cc,
         wind,
+        orbit: Vec4::new(look.altitude_km, look.glow, 0.0, 0.0),
+        // set by `update` when the world has a map texture
+        map: Vec4::ZERO,
     }
 }
 
@@ -1116,6 +1344,9 @@ pub fn update(
         // a half-made fog texture is for the old world's air
         out.fog_bake = None;
         out.planet_sky = None;
+        // the planet this world hangs over, if it says so; its map is made when first drawn
+        out.below = vox_core::biome::planet_below(&s);
+        out.below_tex = None;
     }
     // a planet's tile: its clock sets the hour and the sun, from wall time, the place's longitude
     // and latitude and the season (ADR 0007; docs/design/planet.md "The clock"). It overwrites
@@ -1154,6 +1385,15 @@ pub fn update(
             }
         }
     }
+    // the true altitude: falling from the station over a planet, or the height over sea level on a
+    // planet's tile; hand-built worlds have none and look as they always did
+    out.altitude_km = if out.below.is_some() {
+        Some(descent_altitude_km(w.body.pos[1]))
+    } else if matches!(&w.biomes.source, Some(Source::Planet { .. })) {
+        Some((w.body.pos[1] - SEA as f32) * vox_core::BLOCK_M / 1000.0)
+    } else {
+        None
+    };
     let mut look = out.sky();
     // the biome you're in tints the sky and the haze, and changes the light and how far you see
     if let Some(b) = biome.as_deref() {
@@ -1169,7 +1409,7 @@ pub fn update(
     if !out.set_up {
         out.set_up = true;
         let mesh = dome_mesh();
-        let mat = sky_mats.add(SkyMaterial { sky: sky_uniform(&look, out.clouds, Vec4::ZERO) });
+        let mat = sky_mats.add(SkyMaterial { sky: sky_uniform(&look, out.clouds, Vec4::ZERO), map: None });
         let dome = commands
             .spawn((
                 Mesh3d(meshes.add(mesh)),
@@ -1235,6 +1475,14 @@ pub fn update(
         ambient.brightness = amb;
         ambient.color = Color::linear_rgb(look.horizon.x, look.horizon.y, look.horizon.z).mix(&Color::WHITE, 0.5);
     }
+    // ---- the planet's map, made once for a world that hangs over one (a few hundred milliseconds
+    // at most; the planet itself was made with the settings)
+    if out.below_tex.is_none()
+        && let Some(b) = out.below.clone()
+    {
+        let t = planet_time(&b.planet.params, wall_unix_s());
+        out.below_tex = Some(images.add(map_image(planet_map(&b.planet, b.sky.as_ref(), b.over[0], t))));
+    }
     // ---- the dome follows the camera; its colours follow the time
     if let Some((dome, mat)) = &out.dome {
         if let Ok(mut t) = domes.get_mut(*dome) {
@@ -1264,10 +1512,17 @@ pub fn update(
             }
             None => (out.clouds, Vec4::ZERO),
         };
-        let u = sky_uniform(&look, cover, wind);
-        if sky_mats.get(mat).is_some_and(|m| m.sky != u) {
+        let mut u = sky_uniform(&look, cover, wind);
+        if let (Some(b), Some(_)) = (&out.below, &out.below_tex) {
+            // how far the map reaches, km: all of it, each tile 256 m across
+            let km = |tiles: i32| tiles as f32 * TILE as f32 * vox_core::BLOCK_M / 1000.0;
+            // w: how far the station is from the map's north edge
+            u.map = Vec4::new(1.0, km(b.planet.size[0]), km(b.planet.size[1]), b.over[1] as f32 * vox_core::BLOCK_M / 1000.0);
+        }
+        if sky_mats.get(mat).is_some_and(|m| m.sky != u || m.map != out.below_tex) {
             if let Some(mut m) = sky_mats.get_mut(mat) {
                 m.sky = u;
+                m.map = out.below_tex.clone();
             }
         }
     }
@@ -1276,7 +1531,13 @@ pub fn update(
     let stale = match out.env_for {
         None => true,
         // the sun too: a planet's season moves it when the hour has not changed
-        Some((st, h, s)) => st != out.style || (out.hours - h).abs() > 0.1 || look.sun.distance(s) > 0.025,
+        // the altitude's blend too: a fall changes the sky without the hour moving
+        Some((st, h, s, o)) => {
+            st != out.style
+                || (out.hours - h).abs() > 0.1
+                || look.sun.distance(s) > 0.025
+                || (orbit_weight(look.altitude_km) - o).abs() > 0.04
+        }
     };
     if stale && studio.env_maps {
         let cube = sky_cube(&look, ENV_SIZE);
@@ -1295,12 +1556,13 @@ pub fn update(
             ..default()
         });
         out.env = Some(handle);
-        out.env_for = Some((out.style, out.hours, look.sun));
+        out.env_for = Some((out.style, out.hours, look.sun, orbit_weight(look.altitude_km)));
     }
     let volumetric = out.volume.is_some();
     // ---- haze: the horizon's colour, warmed by the sun when looking towards it; as far as
     // the weather lets you see (the fog volume, when there is one, does the near fog itself)
-    let h = look.horizon;
+    // the re-entry glow warms the haze (the sky shader draws the glow itself)
+    let h = look.horizon.lerp(Vec3::new(1.0, 0.4, 0.12), look.glow * 0.5);
     let sun_haze = match look.style {
         Style::Islands | Style::Sea => look.light * 0.06,
         Style::Limbo | Style::Orbit => look.light * 0.0,
@@ -1847,11 +2109,12 @@ mod tests {
     #[test]
     fn in_orbit() {
         // the rim of the planet is 15.8 degrees below eye level, 250 km up
-        assert!((orbit_limb().asin().to_degrees() + 15.8).abs() < 0.1, "{}", orbit_limb().asin().to_degrees());
-        assert!(orbit_ground(Vec3::NEG_Y).is_some_and(|n| (n - Vec3::Y).length() < 1e-4));
-        assert!(orbit_ground(Vec3::X).is_none());
-        assert!(orbit_ground(Vec3::new(1.0, -0.25, 0.0).normalize()).is_none(), "just above the rim");
-        assert!(orbit_ground(Vec3::new(1.0, -0.3, 0.0).normalize()).is_some(), "just below it");
+        let limb = orbit_limb(ORBIT_KM);
+        assert!((limb.asin().to_degrees() + 15.8).abs() < 0.1, "{}", limb.asin().to_degrees());
+        assert!(orbit_ground(Vec3::NEG_Y, ORBIT_KM).is_some_and(|n| (n - Vec3::Y).length() < 1e-4));
+        assert!(orbit_ground(Vec3::X, ORBIT_KM).is_none());
+        assert!(orbit_ground(Vec3::new(1.0, -0.25, 0.0).normalize(), ORBIT_KM).is_none(), "just above the rim");
+        assert!(orbit_ground(Vec3::new(1.0, -0.3, 0.0).normalize(), ORBIT_KM).is_some(), "just below it");
         // by day: black overhead, the planet below lit, the sun far the brightest thing
         let day = sky_at(Style::Orbit, 12.0);
         assert!(day.night < 0.01 && day.lux > 10000.0);
@@ -1999,5 +2262,112 @@ mod tests {
         // out-of-range inputs are held to 0..1
         let f = visibility_factor(9.0, -3.0);
         assert!((f - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_sky_blends_between_100_and_20_km() {
+        // the orbit's above 100 km, the earth's below 20, half and half midway
+        assert_eq!(orbit_weight(250.0), 1.0);
+        assert_eq!(orbit_weight(100.0), 1.0);
+        assert!((orbit_weight(60.0) - 0.5).abs() < 1e-6);
+        assert_eq!(orbit_weight(20.0), 0.0);
+        assert_eq!(orbit_weight(2.0), 0.0);
+        let (earth, orbit) = (earth_at(12.0), orbit_at(12.0));
+        let top = altitude_look(earth, orbit, 250.0);
+        assert_eq!(top.style, Style::Orbit);
+        assert_eq!(top.zenith, orbit.zenith);
+        let low = altitude_look(earth, orbit, 2.0);
+        assert_eq!(low.style, Style::Earth);
+        assert_eq!(low.zenith, earth.zenith);
+        // between: the colours, the light and the haze lie between the two, and the style is the
+        // one with the larger weight
+        let mid = altitude_look(earth, orbit, 60.0);
+        assert!(mid.zenith.z > orbit.zenith.z && mid.zenith.z < earth.zenith.z);
+        assert!(mid.visibility > earth.visibility && mid.visibility < orbit.visibility);
+        let (a, b) = (earth.lux.min(orbit.lux), earth.lux.max(orbit.lux));
+        assert!(mid.lux > a && mid.lux < b);
+        assert_eq!(altitude_look(earth, orbit, 80.0).style, Style::Orbit);
+        assert_eq!(altitude_look(earth, orbit, 40.0).style, Style::Earth);
+        assert_eq!(mid.altitude_km, 60.0);
+    }
+
+    #[test]
+    fn the_re_entry_glow_peaks_at_70_km() {
+        assert_eq!(reentry_glow(30.0), 0.0);
+        assert_eq!(reentry_glow(40.0), 0.0);
+        assert!((reentry_glow(70.0) - 1.0).abs() < 1e-6);
+        assert_eq!(reentry_glow(120.0), 0.0);
+        assert_eq!(reentry_glow(200.0), 0.0);
+        assert!(reentry_glow(55.0) > 0.0 && reentry_glow(55.0) < 1.0);
+        assert!(reentry_glow(95.0) > 0.0 && reentry_glow(95.0) < 1.0);
+        // the look carries it
+        assert!((altitude_look(earth_at(12.0), orbit_at(12.0), 70.0).glow - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_rim_closes_in_as_you_come_down() {
+        // 2 km up the planet's edge is only 1.4 degrees below eye level
+        let limb = orbit_limb(2.0);
+        assert!((limb.asin().to_degrees() + 1.44).abs() < 0.05, "{}", limb.asin().to_degrees());
+        assert!(orbit_limb(2.0) > orbit_limb(100.0) && orbit_limb(100.0) > orbit_limb(250.0));
+        assert!(orbit_ground(Vec3::new(1.0, -0.03, 0.0).normalize(), 2.0).is_some(), "below the rim");
+        assert!(orbit_ground(Vec3::new(1.0, -0.02, 0.0).normalize(), 2.0).is_none(), "above the rim");
+        assert!(orbit_ground(Vec3::NEG_Y, 2.0).is_some_and(|n| (n - Vec3::Y).length() < 1e-4));
+    }
+
+    #[test]
+    fn the_planet_below_is_homes_own_map() {
+        use serde_json::json;
+        let below = vox_core::biome::planet_below(&json!({
+            "planet_below": {"seed": 7, "size": [200, 200], "version": 2, "over": [39, 154]}
+        }))
+        .unwrap();
+        assert_eq!(below.over, [39 * TILE, 154 * TILE]);
+        let map = planet_map(&below.planet, below.sky.as_ref(), below.over[0], 0.0);
+        assert_eq!(map.len(), MAP_N * MAP_N * 4);
+        // the yard is meadow, and the texel under the station is the ground at its own sample point
+        let ground = below.planet.natural_column(below.over[0], below.over[1]);
+        assert_eq!(vox_core::biome::table().get(ground.biome).id, "meadow");
+        let span = Vec2::new((200 * TILE) as f32, (200 * TILE) as f32) * vox_core::BLOCK_M / 1000.0;
+        let over_z_km = below.over[1] as f32 * vox_core::BLOCK_M / 1000.0;
+        let (i, j) = map_texel(map_uv(Vec2::ZERO, over_z_km, span));
+        assert_eq!(i, MAP_N / 2);
+        let (x, z) = (below.over[0], (j as i64 * 200 * i64::from(TILE) / MAP_N as i64) as i32);
+        let at = (j * MAP_N + i) * 4;
+        assert_eq!(map[at..at + 3], map_colour(&below.planet.natural_column(x, z)));
+        // the whole map is there: water and land both
+        let texel = |i: usize, j: usize| &map[(j * MAP_N + i) * 4..][..3];
+        let sea = map_colour(&Column { height: SEA - 40, water: SEA, biome: vox_core::biome::table().id("sea").unwrap(), river: false, ice: false });
+        assert!((0..MAP_N).any(|i| (0..MAP_N).any(|j| texel(i, j) == sea)), "no sea on the map");
+        let distinct: std::collections::HashSet<&[u8]> = (0..MAP_N).flat_map(|j| (0..MAP_N).map(move |i| (i, j))).map(|(i, j)| texel(i, j)).collect();
+        assert!(distinct.len() > 8, "{} colours", distinct.len());
+        // the map's north and south edge rows are ice all along, so what the clamp repeats past them is
+        let ice = map_colour(&Column { height: SEA + 10, water: 0, biome: vox_core::biome::table().id("ice_cap").unwrap(), river: false, ice: true });
+        assert!((0..MAP_N).all(|i| texel(i, 0) == ice && texel(i, MAP_N - 1) == ice), "the edge rows are not all ice");
+        // settings that name no planet, or another version of it, give none
+        assert!(vox_core::biome::planet_below(&json!({})).is_none());
+        assert!(vox_core::biome::planet_below(&json!({"planet_below": {"seed": 7, "size": [200, 200], "version": 1, "over": [0, 0]}})).is_none());
+    }
+
+    #[test]
+    fn the_map_repeats_east_west_and_clamps_north_south() {
+        let span = Vec2::new(51.2, 51.2);
+        let half = 0.5 / MAP_N as f32;
+        // the station's point: column MAP_N/2, and the row of its distance from the north edge
+        let uv = map_uv(Vec2::ZERO, 38.4, span);
+        assert!((uv.x - (0.5 + half)).abs() < 1e-6 && (uv.y - (0.75 + half)).abs() < 1e-6);
+        assert_eq!(map_texel(uv), (MAP_N / 2, MAP_N * 3 / 4));
+        // a whole span east or west is the same texel: u repeats
+        for k in [-3.0, -1.0, 1.0, 7.0] {
+            let there = map_texel(map_uv(Vec2::new(5.0 + k * span.x, 0.0), 38.4, span));
+            assert_eq!(there, map_texel(map_uv(Vec2::new(5.0, 0.0), 38.4, span)), "{k} spans east");
+        }
+        // past the north or south end, v clamps to the first or last row, whatever u
+        let north = map_texel(map_uv(Vec2::new(3.0, -500.0), 38.4, span));
+        assert_eq!(north.1, 0);
+        let south = map_texel(map_uv(Vec2::new(3.0, 500.0), 38.4, span));
+        assert_eq!(south.1, MAP_N - 1);
+        // and a span south is not the same row as here: v does not repeat
+        assert_ne!(map_texel(map_uv(Vec2::new(0.0, 51.2), 10.0, span)).1, map_texel(map_uv(Vec2::new(0.0, 0.0), 10.0, span)).1);
     }
 }

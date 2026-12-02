@@ -54,6 +54,18 @@
             "obsidian",
             "crystal",
         ],
+        "planet_below": {
+            "over": [
+                39,
+                154,
+            ],
+            "seed": 7,
+            "size": [
+                200,
+                200,
+            ],
+            "version": 2,
+        },
         "sky": "orbit",
         "time": 10.0,
         "weather": "none",
