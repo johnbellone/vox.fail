@@ -535,6 +535,55 @@ pub fn base_of_any<'a>(name: &str, base_names: &'a [String]) -> Option<&'a str> 
     variant_in(name, base_names, |_, _| true).map(|v| v.base)
 }
 
+/// The shape of a variant, from its family and key (as [`variant_of`] reads them), built from the
+/// built-in shapes. `None` for a family with no built-in shape yet (`gate`) and for a key this
+/// build does not know. The palette gives such a variant no shape.
+pub fn shape_of_variant(family: &str, key: &str) -> Option<Shape> {
+    let parts: Vec<&str> = key.split('_').collect();
+    match (family, parts.as_slice()) {
+        ("slab", [t]) => Some(Shape::slab(top_of(t)?)),
+        ("stairs", [f, t]) => Some(Shape::stairs(facing_of(f)?, top_of(t)?)),
+        ("fence", [""]) => Some(Shape::fence_post()),
+        ("wall", [""]) => Some(Shape::wall_post()),
+        ("pane", [""]) => Some(Shape::pane_center()),
+        ("carpet", [""]) => Some(Shape::carpet()),
+        ("door", [f, o, h]) => Some(Shape::door(facing_of(f)?, hinge_of(h)?, open_of(o)?)),
+        ("trapdoor", [f, t, o]) => Some(Shape::trapdoor(facing_of(f)?, top_of(t)?, open_of(o)?)),
+        _ => None,
+    }
+}
+
+/// A key's facing letter, in the order of [`FACINGS`].
+fn facing_of(s: &str) -> Option<Facing> {
+    FACINGS.iter().position(|f| *f == s).map(|i| Facing::ALL[i])
+}
+
+/// `bottom` is false, `top` is true.
+fn top_of(s: &str) -> Option<bool> {
+    match s {
+        "bottom" => Some(false),
+        "top" => Some(true),
+        _ => None,
+    }
+}
+
+/// `shut` is false, `open` is true.
+fn open_of(s: &str) -> Option<bool> {
+    match s {
+        "shut" => Some(false),
+        "open" => Some(true),
+        _ => None,
+    }
+}
+
+fn hinge_of(s: &str) -> Option<Hinge> {
+    match s {
+        "low" => Some(Hinge::Low),
+        "high" => Some(Hinge::High),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,5 +961,32 @@ mod tests {
         let bases: Vec<String> = (0..=MAX_BASES).map(|_| "\"stone\"".to_string()).collect();
         let text = format!(r#"{{"version":1,"families":[{{"family":"slab","bases":[{}]}}]}}"#, bases.join(","));
         assert!(families_of(&text).is_err(), "more than {MAX_BASES} bases");
+    }
+
+    #[test]
+    fn shape_of_variant_is_the_built_in_shape_for_its_key() {
+        assert_eq!(shape_of_variant("stairs", "n_bottom"), Some(Shape::stairs(Facing::North, false)));
+        assert_eq!(shape_of_variant("stairs", "w_top"), Some(Shape::stairs(Facing::West, true)));
+        assert_eq!(shape_of_variant("slab", "top"), Some(Shape::slab(true)));
+        assert_eq!(shape_of_variant("fence", ""), Some(Shape::fence_post()));
+        assert_eq!(shape_of_variant("door", "e_open_high"), Some(Shape::door(Facing::East, Hinge::High, true)));
+        assert_eq!(shape_of_variant("trapdoor", "w_top_shut"), Some(Shape::trapdoor(Facing::West, true, false)));
+    }
+
+    #[test]
+    fn shape_of_variant_has_a_shape_for_every_key_but_gate() {
+        for family in FAMILY_NAMES {
+            for key in variant_keys(family).unwrap_or_default() {
+                assert_eq!(shape_of_variant(family, &key).is_some(), family != "gate", "{family} {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shape_of_variant_refuses_a_key_it_does_not_know() {
+        assert_eq!(shape_of_variant("stairs", "x_bottom"), None);
+        assert_eq!(shape_of_variant("slab", "n_top"), None);
+        assert_eq!(shape_of_variant("fence", "n"), None);
+        assert_eq!(shape_of_variant("ladder", ""), None);
     }
 }

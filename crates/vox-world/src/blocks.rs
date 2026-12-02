@@ -91,6 +91,30 @@ pub struct BlockDef {
     /// one group, and a block without one comes first
     #[serde(default)]
     pub group: Option<String>,
+    /// a shape variant's shape (`vox_core::shape`); None for a base block, and for a variant the
+    /// built-in shapes do not give one (gate). Not in the file: `Palette::load` sets it.
+    #[serde(skip)]
+    pub shape: Option<vox_core::shape::Shape>,
+}
+
+/// Appends the shape variants to the bases, in the order `vox_core::palette_names_with` gives
+/// them: each is a copy of its base's definition under the variant's name, with its shape. The
+/// base names are the ones `vox_core` checks the file against, so the ids agree with the server's.
+fn with_variants(bases: Vec<BlockDef>, shapes: &str) -> Result<Vec<BlockDef>, String> {
+    let names: Vec<String> = bases.iter().map(|d| d.name.clone()).collect();
+    let families = vox_core::shape::Families::parse(shapes, &names)?;
+    let all = vox_core::shape::expand(&names, &families);
+    let mut defs = bases;
+    for name in all.iter().skip(names.len()) {
+        let v = vox_core::shape::variant_of(name, &families, &names).ok_or_else(|| format!("{name}: not a variant"))?;
+        // a base's index in `names` is its index in `defs`: both are in data/blocks.json order
+        let at = names.iter().position(|n| n == v.base).ok_or_else(|| format!("{name}: no base {}", v.base))?;
+        let mut def = defs[at].clone();
+        def.name = name.clone();
+        def.shape = vox_core::shape::shape_of_variant(v.family, &v.key);
+        defs.push(def);
+    }
+    Ok(defs)
 }
 
 fn rough() -> f32 {
@@ -128,13 +152,23 @@ impl Palette {
         // every size measured in blocks is worked out for vox_core::BLOCK_M
         let size = vox_core::block_size(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         debug_assert_eq!(size, f.block_size);
-        Ok(Palette { size, defs: f.blocks })
+        // data/shapes.json beside blocks.json, when it is there, adds the variants after the bases
+        let mut defs = f.blocks;
+        if let Some(shapes) = crate::files::read_string(&path.with_file_name("shapes.json")) {
+            defs = with_variants(defs, &shapes).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(Palette { size, defs })
     }
     pub fn id(&self, name: &str) -> Option<u16> {
         self.defs.iter().position(|d| d.name == name).map(|i| i as u16 + 1)
     }
     pub fn def(&self, id: u16) -> Option<&BlockDef> {
         self.defs.get((id as usize).checked_sub(1)?)
+    }
+    /// The shape of a variant. None for a base block, and for a variant with no shape (see
+    /// [`BlockDef::shape`]).
+    pub fn shape(&self, id: u16) -> Option<&vox_core::shape::Shape> {
+        self.def(id)?.shape.as_ref()
     }
     /// Every tile name used, in a fixed order.
     pub fn tiles(&self) -> Vec<String> {
@@ -1472,6 +1506,32 @@ mod tests {
 
     fn palette() -> Palette {
         Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json")
+    }
+
+    /// The palette's names are the expanded palette the server and the host use, id for id.
+    #[test]
+    fn palette_names_are_the_expanded_palette() {
+        const BLOCKS: &str = include_str!("../../../data/blocks.json");
+        const SHAPES: &str = include_str!("../../../data/shapes.json");
+        let want = vox_core::palette_names_with(BLOCKS, SHAPES).expect("the palette");
+        let pal = palette();
+        let got: Vec<String> = pal.defs.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(got, want);
+        assert!(pal.defs.len() > 13, "the variants come after the bases");
+    }
+
+    /// A planks stair is a planks block in every way but its name and its shape.
+    #[test]
+    fn palette_planks_stair_has_planks_material_and_a_stairs_shape() {
+        let pal = palette();
+        let planks = pal.def(pal.id("planks").unwrap()).unwrap();
+        let id = pal.id("planks_stairs_n_bottom").expect("a planks stair");
+        let stair = pal.def(id).unwrap();
+        assert_eq!(stair.name, "planks_stairs_n_bottom");
+        assert_eq!(stair.material, planks.material);
+        assert_eq!(stair.top, planks.top);
+        assert_eq!(pal.shape(id), Some(&vox_core::shape::Shape::stairs(vox_core::shape::Facing::North, false)));
+        assert_eq!(pal.shape(pal.id("planks").unwrap()), None, "a base block has no shape");
     }
 
     #[test]

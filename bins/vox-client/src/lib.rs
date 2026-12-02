@@ -1021,6 +1021,8 @@ mod web {
         spawn_local(async move {
             tell("Fetching the world's blocks…");
             let _ = get("data/blocks.json").await;
+            // the shape variants (Palette::load reads them beside blocks.json); a missing file is none
+            let _ = get("data/shapes.json").await;
             for f in ["data/head_fit.json", "data/bare_heads.json", "data/wardrobe.json"] {
                 let _ = get(f).await;
             }

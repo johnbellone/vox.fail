@@ -47,7 +47,15 @@ async fn main() {
     let game = find_data();
     let blocks_path = arg("--blocks").map(PathBuf::from).unwrap_or_else(|| game.join("blocks.json"));
     let blocks = std::fs::read_to_string(&blocks_path).unwrap_or_else(|e| panic!("can't read {}: {e}", blocks_path.display()));
-    let palette = vox_core::palette_names(&blocks).expect("block palette");
+    // data/shapes.json beside blocks.json adds the shape variants; without it there are none
+    let shapes_path = blocks_path.with_file_name("shapes.json");
+    let palette = match std::fs::read_to_string(&shapes_path) {
+        Ok(shapes) => vox_core::palette_names_with(&blocks, &shapes).expect("block palette"),
+        Err(_) => {
+            eprintln!("vox-host: no {}: the palette has no shape variants", shapes_path.display());
+            vox_core::palette_names(&blocks).expect("block palette")
+        }
+    };
 
     let worlds: Vec<String> = args.windows(2).filter(|w| w[0] == "--world").map(|w| w[1].clone()).collect();
     if worlds.is_empty() && !args.iter().any(|a| a == "--atlas") {

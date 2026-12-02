@@ -649,9 +649,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn shared_caps_reach_every_world() {
         const BLOCKS: &str = include_str!("../../../data/blocks.json");
+        const SHAPES: &str = include_str!("../../../data/shapes.json");
         const LEVEL: &str = r#"{ "world": { "sky": "void" }, "boxes": [ { "block": "grass", "from": [-4, -1, -4], "to": [4, -1, 4] } ] }"#;
         let args: Vec<String> = ["vox-host", "--max-players", "24", "--max-watchers", "20"].map(String::from).to_vec();
-        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let palette = vox_core::palette_names_with(BLOCKS, SHAPES).unwrap();
         let listen = "127.0.0.1:7790";
         let dir = std::env::temp_dir().join(format!("vox-host-caps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
