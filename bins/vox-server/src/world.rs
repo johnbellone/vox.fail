@@ -191,12 +191,13 @@ impl WorldState {
         }
         // the packs the settings name are opened here, before the world runs: a fetch may take
         // seconds, and a pack that cannot be loaded stops the world (resource-packs.md section 6)
+        let opened_settings = settings_of(&ents);
         let packs = crate::packs::open_world(
             cfg.packs.as_deref(),
             cfg.official_key.as_ref(),
-            &settings_of(&ents).to_string(),
+            &opened_settings.to_string(),
             &cfg.name,
-            &crate::packs::HttpsFetcher { allow_loopback: false },
+            &crate::packs::HttpsFetcher { allow_loopback: cfg.packs_allow_loopback },
         )?;
         let mut props = props::PropLibrary::load(&cfg.props);
         props.index_all(ents.map.iter().map(|(id, (_, c))| (*id, c)));
@@ -312,6 +313,7 @@ impl WorldState {
             wet_logged_at: 0,
             wet_refused: 0,
             packs,
+            opened_settings,
         };
         // the entities are the source of truth: where the stored settings differ from them, the
         // world takes the entities' (a change made while it was closed)
@@ -2748,7 +2750,7 @@ impl WorldState {
                 // level's own settings are ("that's not yours"): packs are changed in the level file.
                 if let Component::Settings(s) = component {
                     let new: serde_json::Value = serde_json::from_str(&s.json).unwrap_or_default();
-                    if crate::packs::packs_changed(&settings_of(&self.entities), &new) {
+                    if crate::packs::packs_changed(&self.opened_settings, &new) {
                         return Err(EntityWhy::NotYours);
                     }
                 }

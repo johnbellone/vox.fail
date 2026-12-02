@@ -409,14 +409,15 @@ fn join_url(base: &str, rel: &str) -> String {
 }
 
 /// Gets the bytes at a URL: at most `max_bytes` of them, and a longer body is an error, not a cut.
-/// The network sits behind this trait so the fetching rules can be tested with a fake.
-pub trait Fetcher {
+/// The network sits behind this trait so the fetching rules can be tested with a fake. `Sync`, so
+/// that `open_world` can call it from its own thread.
+pub trait Fetcher: Sync {
     fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String>;
 }
 
 /// The network fetcher (section 10). `allow_loopback` is `--packs-allow-loopback`, for local play:
 /// with it, loopback addresses may be fetched from, over http as well. It blocks while it fetches,
-/// so call it from a plain thread, never from inside an async task.
+/// `open_world` calls it from a plain thread, so the caller may be async.
 pub struct HttpsFetcher {
     pub allow_loopback: bool,
 }
@@ -775,7 +776,9 @@ pub fn packs_changed(stored: &serde_json::Value, new: &serde_json::Value) -> boo
 /// A world whose settings have a `packs` key gets every pack it lists. A pack that cannot be
 /// fetched or verified, or a missing dependency, is an error, and the world does not open. A world
 /// with no `packs` key gets the defaults `vox` and `vox-textures`, each loaded when the folder
-/// holds it; one it lacks is skipped with a note, and the world uses its built-in data for it.
+/// holds it; one it lacks, or cannot verify, is skipped with a note, and the world uses its built-in
+/// data for it. The defaults that load are used together: if one needs another that did not load,
+/// the world uses its built-in data for both.
 /// Without an official key the defaults are skipped, and a world that lists packs does not open,
 /// since its list always includes `vox`. The official key is None until step R2.4 builds the
 /// official key in; then this takes the built-in key.
@@ -783,6 +786,25 @@ pub fn packs_changed(stored: &serde_json::Value, new: &serde_json::Value) -> boo
 /// Fetching may block for seconds, so this runs in `WorldState::open`, before the world starts,
 /// and never in the tick loop.
 pub fn open_world(
+    folder: Option<&Path>,
+    official: Option<&[u8; 32]>,
+    settings: &str,
+    world: &str,
+    net: &dyn Fetcher,
+) -> Result<Vec<Resolved>, String> {
+    // Fetching blocks in `reqwest::blocking`, which must not run on an async runtime's thread. The
+    // single-world server opens its world on its `#[tokio::main]` thread, so the whole resolution
+    // runs on a plain thread here and the caller waits for it. The thread is scoped because `net`
+    // is borrowed.
+    std::thread::scope(|s| {
+        s.spawn(|| open_here(folder, official, settings, world, net))
+            .join()
+            .unwrap_or_else(|_| Err(format!("{world}: opening the packs failed")))
+    })
+}
+
+/// [`open_world`]'s work, on the thread it runs on.
+fn open_here(
     folder: Option<&Path>,
     official: Option<&[u8; 32]>,
     settings: &str,
@@ -806,6 +828,8 @@ pub fn open_world(
         return Ok(Vec::new());
     };
     let mut store = PackStore::open(dir)?;
+    // why only the official key: a publisher list is read only from step R5.3, so until then a pack
+    // by any other publisher does not open, whatever the world names
     let trust = Trust {
         official: *official,
         list: None,
@@ -836,7 +860,15 @@ pub fn open_world(
         });
         verified.push(v);
     }
-    pack::check_deps(&verified).map_err(|e| format!("{world}: {e}"))?;
+    if let Err(e) = pack::check_deps(&verified) {
+        if explicit {
+            return Err(format!("{world}: {e}"));
+        }
+        // the defaults are used together or not at all: a default that needs one that did not
+        // load leaves the world on its built-in data, rather than stopping it
+        eprintln!("{world}: default packs are not loaded ({e}); the world uses its built-in data");
+        return Ok(Vec::new());
+    }
     let names: Vec<String> = resolved.iter().map(|p| format!("{} {}", p.name, p.version)).collect();
     eprintln!("{world}: packs {}", if names.is_empty() { "none".into() } else { names.join(", ") });
     Ok(resolved)
@@ -1806,6 +1838,84 @@ mod world {
         assert!(packs_changed(&listed, &none));
         assert!(!packs_changed(&none, &serde_json::json!({"sky": "none"})));
         assert!(!packs_changed(&listed, &serde_json::json!({"packs": [], "sky": "none"})));
+    }
+
+    #[test]
+    fn packs_are_compared_by_value_so_key_order_and_other_keys_do_not_count() {
+        let stored = serde_json::json!({"packs": [{"name": "x", "publisher": "00", "urls": []}], "sky": "earth"});
+        let reordered = serde_json::json!({"sky": "none", "packs": [{"urls": [], "publisher": "00", "name": "x"}]});
+        assert!(!packs_changed(&stored, &reordered));
+        let longer = serde_json::json!({"packs": [{"name": "x", "publisher": "00", "urls": []}, {"name": "y", "publisher": "00", "urls": []}]});
+        assert!(packs_changed(&stored, &longer));
+    }
+
+    /// A fetcher that records, for each call, whether it ran inside a tokio runtime. Packs are fetched
+    /// with blocking calls, so none may.
+    #[derive(Default)]
+    struct OnRuntime(Mutex<Vec<bool>>);
+
+    impl Fetcher for OnRuntime {
+        fn get(&self, _url: &str, _max_bytes: u64) -> Result<Vec<u8>, String> {
+            let inside = tokio::runtime::Handle::try_current().is_ok();
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(inside);
+            Err("nothing is served".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn packs_are_fetched_off_the_runtime_even_when_the_world_opens_on_it() {
+        let dir = scratch("world-runtime");
+        let other = key_from_seed([9; 32]);
+        let settings = format!(
+            r#"{{"packs":[{{"name":"acme-castle","publisher":"{}","urls":["https://packs.test/p"]}}]}}"#,
+            key_hex(&other.verifying_key().to_bytes())
+        );
+        let net = OnRuntime::default();
+        let err = open_world(Some(&dir), Some(&official_bytes()), &settings, "test", &net).unwrap_err();
+        assert!(err.contains("does not open"), "{err}");
+        let calls = net.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(calls, vec![false]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_default_that_needs_a_missing_one_is_not_used_and_the_world_still_opens() {
+        use vox_core::pack::{Depend, Entry, FORMAT, Kind, Manifest, pack_id, sign};
+        // vox-textures depends on vox, and the folder holds only vox-textures
+        let dir = scratch("world-dep");
+        let key = official();
+        let f = files(1);
+        let entries = f
+            .iter()
+            .map(|(path, bytes)| Entry {
+                path: (*path).into(),
+                kind: Kind::Texture,
+                format: "png".into(),
+                px: 0,
+                len: bytes.len() as u64,
+                hash: pack_id(bytes).0,
+            })
+            .collect();
+        let m = Manifest {
+            format: FORMAT,
+            name: "vox-textures".into(),
+            version: 1,
+            publisher: key.verifying_key().to_bytes(),
+            depends: vec![Depend {
+                name: "vox".into(),
+                publisher: key.verifying_key().to_bytes(),
+                min_version: 0,
+            }],
+            entries,
+            mirrors: Vec::new(),
+        };
+        let signed = sign(&m, &key);
+        let id = pack_id(&signed);
+        put(&dir, &f, &signed, id);
+        set_head(&dir, &key, "vox-textures", &signed);
+        let got = open_world(Some(&dir), Some(&official_bytes()), "{}", "test", &Offline).unwrap();
+        assert!(got.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -89,6 +89,8 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
         let hex = arg("--packs-official-key").ok_or("--packs-official-key takes a key in hex")?;
         cfg.official_key = Some(vox_core::pack::key_from_hex(&hex).map_err(|e| format!("--packs-official-key: {e}"))?);
     }
+    // loopback for the packs' fetching (local play only; refused with a directory, see below)
+    cfg.packs_allow_loopback = packs_allow_loopback(args)?;
     // Oxen: `--oxen` alone finds `oxen` on the PATH; `--oxen /path/to/oxen` names it
     let oxen_flag = args.iter().position(|a| a == "--oxen").map(|i| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned());
     cfg.snapshot_oxen = match (oxen_flag, std::env::var("VOX_OXEN").ok().filter(|v| !v.trim().is_empty())) {
@@ -134,8 +136,8 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
 /// `--packs-allow-loopback`: lets the packs' fetching reach loopback addresses (`127.0.0.1`, `::1`
 /// and their IPv4-mapped forms), for local play with a pack folder served on this machine
 /// (resource-packs.md section 10). Refused with a directory, as `--editors-all` is: a world under a
-/// directory must not fetch from its own machine. Off by default. This only parses the flag; the
-/// world's `Config` gets the value when its packs are opened (step R3.3).
+/// directory must not fetch from its own machine. Off by default. [`apply`] sets
+/// `Config::packs_allow_loopback` from it, and the world's packs are fetched with that value.
 pub fn packs_allow_loopback(args: &[String]) -> Result<bool, String> {
     let on = args.iter().any(|a| a == "--packs-allow-loopback");
     if on
@@ -211,6 +213,9 @@ mod tests {
         apply(&mut c, &args("x --packs /srv/packs")).unwrap();
         assert_eq!(c.packs, Some(PathBuf::from("/srv/packs")));
         assert!(apply(&mut c, &args("x --packs")).is_err());
+        assert!(!c.packs_allow_loopback);
+        apply(&mut c, &args("x --packs-allow-loopback")).unwrap();
+        assert!(c.packs_allow_loopback);
         let mut c = Config::new("a.db", vec![]);
         apply(&mut c, &args("x --no-snapshots")).unwrap();
         assert_eq!(c.snapshots, None);

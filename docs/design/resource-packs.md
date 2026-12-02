@@ -279,17 +279,17 @@ verifies the same packs. It resolves each reference once, when the world opens: 
 version that is allowed, or the pinned one. A listed pack it cannot get or verify stops the world
 opening, with a `crate::problem!` line. It does not re-resolve while running; a restart does. The
 `packs` key is read when the world opens and an editor's `Put` of the world's `Settings` cannot
-change it (the server refuses an edit that does): an editor could otherwise make the server
+change it (the server refuses an edit that does, judged against the Settings the world opened with): an editor could otherwise make the server
 fetch from an address of their choosing. The list changes in the level file, at the next open.
 
 **The transition (until R2.4).** This build has no built-in official key, so the server takes one
 from `--packs-official-key <hex>` (`Config::official_key`), and without it the official packs are
 skipped. A world with no `packs` key gets its defaults `vox` and `vox-textures` when the pack folder
-holds them, and any it lacks are skipped with a note, so the world runs on its built-in data. A
+holds them, and any it lacks or cannot verify (a bad signature, a revoked key, a damaged file) is skipped with a note, so the world runs on its built-in data. The defaults that load are used together: if one needs another that did not load, the world uses its built-in data for both. A
 world with a `packs` key must get each listed pack: one that cannot be fetched or verified stops the
 world opening, with the name in the error, and so does a world that lists packs when there is no
 official key (its list always includes `vox`). Fetching happens in the open, before the world runs,
-never in the tick loop. R2.4 replaces the flag with the built-in key and keeps these rules.
+never in the tick loop. R2.4 replaces the flag with the built-in key and keeps these rules. Until R5.3 builds the publisher list in, only the official key is trusted: a listed pack by any other publisher does not open, so for now a world can name only packs the official key signs (such as `vox` and `vox-textures`), whatever `urls` it gives. `--packs-allow-loopback` (local play, refused with a directory) lets the fetch reach loopback.
 
 **On the wire.** `ToClient::Welcome` gets a `packs` field: the **resolved** list, one
 `{ name, publisher, version, id, urls }` for each pack, so every player in a world uses exactly

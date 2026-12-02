@@ -166,6 +166,9 @@ pub struct Config {
     /// builds the built-in key in: then the defaults are skipped, and a world that lists packs
     /// does not open. Set by `flags::apply`: `--packs-official-key <hex>`.
     pub official_key: Option<[u8; 32]>,
+    /// `--packs-allow-loopback`: the packs' fetching may reach loopback addresses, over http too
+    /// (local play; packs.rs, resource-packs.md section 10). Set by `flags::apply`.
+    pub packs_allow_loopback: bool,
     /// every signed-in player is an editor (advanced edits), with no question to the directory,
     /// and so is every guest (judged as a local account, see `world::guest_account`). For local
     /// play and tests only: a live world asks the directory who may edit, and a world with a
@@ -235,6 +238,7 @@ impl Config {
             props: PathBuf::from("data/props"),
             packs: None,
             official_key: None,
+            packs_allow_loopback: false,
             ways: None,
             view_radius_m: 128.0,
             view_rings: 3,
@@ -671,6 +675,9 @@ struct WorldState {
     /// them in `Welcome`; read nowhere yet.
     #[allow(dead_code)]
     packs: Vec<packs::Resolved>,
+    /// the world's Settings as they were when it opened. `packs` is compared against these, not the
+    /// live Settings, so a Settings entity removed while the world runs cannot change the packs.
+    opened_settings: serde_json::Value,
     cfg: Config,
     db: Connection,
     world: World,
