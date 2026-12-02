@@ -288,6 +288,9 @@ enum Event {
     Editor { conn: u64, account: u64, editor: Option<bool> },
     /// the directory's answer to a player's portal call (`status` None: no answer in time)
     Portal { conn: u64, account: u64, id: u32, call: PortalCall, status: Option<u16>, body: serde_json::Value },
+    /// a far tile built off the world thread (`world.rs`, `start_far_build`); None if the build
+    /// panicked
+    FarBuilt { key: vox_core::octree::TileKey, tile: Option<vox_core::octree::Tile> },
     Shutdown,
 }
 
@@ -520,6 +523,7 @@ impl Server {
             state.rules_now = Some(rules_now.clone());
         }
         let (tx, rx) = mpsc::channel(4096);
+        state.far_events = Some(tx.clone());
         let thread = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || state.run(rx))
@@ -687,6 +691,13 @@ struct WorldState {
     watcher_far: HashMap<u64, far::FarInterest>,
     /// the far field: the octrees of the tiles somebody wants, kept up to date by edits
     far: far::FarField,
+    /// the world's own channel, so a far tile built on a thread can come back to it (`Event::FarBuilt`).
+    /// None only where no server runs the world (the unit tests): a far tile is then built here
+    far_events: Option<mpsc::Sender<Event>>,
+    /// a planet tile's ground beyond its own bounds, made for the views that want it (`world.rs`,
+    /// `stream_borrowed`): None where the ground is empty. Never saved, and never edited (edits
+    /// beyond the bounds are refused), so a chunk here is what the neighbouring tile makes.
+    borrowed: HashMap<ChunkKey, Option<Chunk>>,
     /// chunks' encoded bytes with the version they were encoded at, so many players joining
     /// costs copies, not encoding (a chunk that changed is encoded again)
     encoded: std::cell::RefCell<HashMap<ChunkKey, (u32, Vec<u8>)>>,

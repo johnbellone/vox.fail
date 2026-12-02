@@ -1,0 +1,288 @@
+//! A planet tile's edge (ADR 0007 decision 6, docs/design/planet.md "Layer A"): a player near the
+//! edge of a tile is sent the next tile's ground, made by the same rules as that tile's own, with
+//! the places on that tile laid over it. An edit past the tile's edge is still refused.
+
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use vox_core::{
+    Chunk, Why, World,
+    planet::{Params, PlaceShape, Planet},
+    terrain::{Tile, tile_id},
+    wire::{self, PROTOCOL, ToClient, ToServer, View},
+    world::{Bounds, CHUNK, ChunkKey},
+};
+use vox_format::level::Level;
+use vox_server::{Config, Server};
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Two stone boxes and a block of planks at a place's origin (a single cell in both readings of
+/// the box corners, so the test does not depend on whether `to` is included).
+const LEVEL: &str = r#"{ "world": {}, "boxes": [
+    { "block": "stone", "from": [-2, -2, -2], "to": [2, 0, 2] },
+    { "block": "planks", "from": [0, 0, 0], "to": [1, 1, 1] } ] }"#;
+
+fn palette() -> Vec<String> {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json")).unwrap();
+    vox_core::palette_names(&text).unwrap()
+}
+
+/// A block's id in `palette()`.
+fn id(name: &str) -> u16 {
+    palette().iter().position(|n| n == name).map(|i| i as u16 + 1).unwrap()
+}
+
+/// A place on tile `[2, 1]`, 500 blocks in from its west edge: its footprint lies across the edge,
+/// into tile `[1, 1]`, in chunk column 16.
+fn place() -> PlaceShape {
+    PlaceShape {
+        name: "edge".into(),
+        tile: [2, 1],
+        at: [-500, 0, 0],
+        lo: [-8, -8],
+        hi: [8, 8],
+        floor: -1,
+        blend: 16,
+        biome: "meadow".into(),
+    }
+}
+
+/// The planet, with `shape` laid on it (as tests/planet.rs does), and the place's level.
+fn planet(shape: &PlaceShape) -> (Arc<Planet>, Arc<Level>) {
+    let mut laid = Planet::new(7, [4, 3], Params::default()).unwrap();
+    laid.set_places(vec![shape.clone()]).unwrap();
+    let level = Arc::new(Level::from_json(LEVEL, &palette()).unwrap());
+    (Arc::new(laid), level)
+}
+
+/// A server for tile `[1, 1]` of `planet`, with 32 m (4 chunks) of full detail and the place.
+async fn serve(planet: Arc<Planet>, shape: PlaceShape, level: Arc<Level>) -> (Server, String) {
+    let tile = Tile::of_planet(&tile_id("earth", [1, 1]), "earth", planet).unwrap();
+    let mut cfg = Config::new(":memory:", palette());
+    cfg.name = tile.id();
+    cfg.tile = Some(tile);
+    cfg.places = vec![(shape, level)];
+    cfg.view_radius_m = 32.0;
+    // guests may edit, as in local play; nothing changes a chunk on its own
+    cfg.editors_all = true;
+    cfg.snow = false;
+    cfg.wet = false;
+    cfg.fire = false;
+    let server = Server::start(cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let router = server.router();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (server, url)
+}
+
+async fn send(ws: &mut Ws, m: &ToServer) {
+    ws.send(Message::Binary(wire::encode(m).into())).await.unwrap();
+}
+
+/// Every message until `Ready` (the world as joining sends it).
+async fn until_ready(ws: &mut Ws) -> Vec<ToClient> {
+    let mut out = Vec::new();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(10), ws.next()).await.expect("no Ready").unwrap().unwrap();
+        if let Message::Binary(b) = m {
+            let m: ToClient = wire::decode(&b).unwrap();
+            let ready = matches!(m, ToClient::Ready);
+            out.push(m);
+            if ready {
+                return out;
+            }
+        }
+    }
+}
+
+/// Messages for `secs` seconds.
+async fn gather(ws: &mut Ws, secs: f32) -> Vec<ToClient> {
+    let until = tokio::time::Instant::now() + Duration::from_secs_f32(secs);
+    let mut out = Vec::new();
+    while let Ok(Some(Ok(m))) = tokio::time::timeout_at(until, ws.next()).await {
+        if let Message::Binary(b) = m {
+            out.push(wire::decode(&b).unwrap());
+        }
+    }
+    out
+}
+
+/// Joins with `view` sent before the hello, as a client that streams does.
+async fn join(url: &str, view: View) -> (Ws, Vec<ToClient>) {
+    let (mut ws, _) = connect_async(url).await.unwrap();
+    send(&mut ws, &ToServer::View(view)).await;
+    send(&mut ws, &ToServer::Hello { protocol: PROTOCOL, name: "Ann".into(), avatar: vec![], token: None }).await;
+    let got = until_ready(&mut ws).await;
+    (ws, got)
+}
+
+/// The chunk the view should be sent at `key`, past the edge of tile `[1, 1]`: tile `[2, 1]` makes
+/// it at `key - [32, 0, 0]` (its own frame, one tile east), with the place laid over it, as its own
+/// chunk has it. None when that is empty (the server sends no empty chunk).
+fn expected(planet: &Planet, shape: &PlaceShape, level: &Level, key: ChunkKey) -> Option<Vec<u8>> {
+    let palette = palette();
+    let own = ChunkKey([key.0[0] - 32, key.0[1], key.0[2]]);
+    let lo = own.0.map(|v| v * CHUNK);
+    let hi = own.0.map(|v| (v + 1) * CHUNK);
+    let mut w = World::new(Bounds { lo, hi }, palette.len() as u16);
+    w.put_chunk(own, planet.chunk([2, 1], own, &palette));
+    level.overlay(&mut w, &palette, shape.at).unwrap();
+    let c = w.chunk(own)?;
+    (!c.is_empty()).then(|| c.encode())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_past_the_tile_edge_gets_the_next_tiles_ground_with_its_place() {
+    let shape = place();
+    let (planet, level) = planet(&shape);
+    let (_server, url) = serve(planet.clone(), shape.clone(), level.clone()).await;
+
+    // a client starts at the spawn (the origin), and its view is centred there when it joins: a
+    // join ignores the view's centre, which is where the player starts (`join` in world.rs)
+    let spawn = View { centre: ChunkKey([0, 0, 0]), radius: 4, rings: 0, budget_kbps: 0 };
+    let (mut ws, mut got) = join(&url, spawn).await;
+    // then it walks to the east edge: the centre is 15 chunks east of the tile's middle, so the
+    // tile's own chunks end at 15 and the view reaches 4 chunks, 16 to 19 past the edge
+    let east = View { centre: ChunkKey([15, 0, 0]), ..spawn };
+    send(&mut ws, &ToServer::View(east)).await;
+    got.extend(gather(&mut ws, 4.0).await);
+
+    let bounds = got
+        .iter()
+        .find_map(|m| match m {
+            ToClient::Welcome { bounds, .. } => Some(*bounds),
+            _ => None,
+        })
+        .expect("no welcome");
+
+    // (a) the chunks past the edge that are sent
+    let sent: HashMap<ChunkKey, Vec<u8>> = got
+        .iter()
+        .filter_map(|m| match m {
+            ToClient::Chunk { key, data, .. } if key.0[0] >= 16 => Some((*key, data.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(!sent.is_empty(), "no chunk past the edge was sent");
+
+    // (b) each of them is what tile [2, 1] makes there, and each chunk in the view with blocks is
+    // sent (the view wants the same set the server queues)
+    let mut wanted = 0;
+    let mut made = Duration::ZERO;
+    for x in 16..=19 {
+        for y in -4..=4 {
+            for z in -4..=4 {
+                // inside the view's sphere: 4 chunks of the centre (15, 0, 0)
+                if (x - 15) * (x - 15) + y * y + z * z > 16 {
+                    continue;
+                }
+                let k = ChunkKey([x, y, z]);
+                let began = Instant::now();
+                let want = expected(&planet, &shape, &level, k);
+                made += began.elapsed();
+                match want {
+                    Some(bytes) => {
+                        wanted += 1;
+                        assert_eq!(sent.get(&k), Some(&bytes), "chunk {:?} is not the neighbour's", k.0);
+                    }
+                    None => assert!(!sent.contains_key(&k), "an empty chunk {:?} was sent", k.0),
+                }
+            }
+        }
+    }
+    assert!(wanted > 0, "the view past the edge has no ground in it");
+    assert_eq!(sent.len(), wanted, "a chunk past the edge was sent that the view does not want, or one is missing");
+    eprintln!(
+        "{wanted} chunks past the edge: {:?} each to make in-process (Planet::chunk and the place's overlay)",
+        made / wanted as u32
+    );
+
+    // (c) the place lies on the ground past the edge: its planks at the origin, in tile [1, 1]'s
+    // frame (-500 + 1024), and the stone under them
+    assert!(sent.contains_key(&ChunkKey([16, 0, 0])), "the place's chunk was not sent");
+    let mut world = World::new(bounds, palette().len() as u16);
+    for m in &got {
+        if let ToClient::Chunk { key, version, data } = m {
+            world.put_chunk(*key, Chunk::decode(data, *version).unwrap());
+        }
+    }
+    assert_eq!(world.get([524, 0, 0]), id("planks"), "the place's planks");
+    assert_eq!(world.get([524, -1, 0]), id("stone"), "the place's stone");
+
+    // (d) an edit past the tile's edge is still refused, as it was before the view streamed it
+    send(&mut ws, &ToServer::Edit { id: 9, cell: [600, 0, 0], block: id("stone") }).await;
+    let why = loop {
+        let m = tokio::time::timeout(Duration::from_secs(10), ws.next()).await.expect("no answer").unwrap().unwrap();
+        if let Message::Binary(b) = m
+            && let ToClient::Refused { id: 9, why } = wire::decode(&b).unwrap()
+        {
+            break why;
+        }
+    };
+    assert!(matches!(why, Why::Outside), "an edit past the edge: {why:?}");
+}
+
+/// The far field past a planet tile's edge (ADR 0007 decision 6, docs/design/far-field-octree.md): a
+/// far tile past the tile's bounds is made on a thread from the planet's ground, and sent as the
+/// others are. Its bytes are what `Tile::build` makes of that ground over its box.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_far_tile_past_the_edge_is_the_planets_ground() {
+    let shape = place();
+    let (planet, level) = planet(&shape);
+    let (_server, url) = serve(planet.clone(), shape.clone(), level.clone()).await;
+
+    // rings 3 reach 1024 blocks past the centre (the rings double from 128 blocks of full detail),
+    // so from the east edge (centre at 480 blocks) the far tile at x 1024 to 2048 is wanted
+    let spawn = View { centre: ChunkKey([0, 0, 0]), radius: 4, rings: 3, budget_kbps: 0 };
+    let (mut ws, mut got) = join(&url, spawn).await;
+    let east = View { centre: ChunkKey([15, 0, 0]), ..spawn };
+    send(&mut ws, &ToServer::View(east)).await;
+
+    // a tile past the edge is made on a background thread, so give it time
+    let until = Instant::now() + Duration::from_secs(30);
+    let (key, depth, bytes) = loop {
+        let found = got.iter().find_map(|m| match m {
+            ToClient::FarTile { key, depth, bytes } if key[0] >= 1 => Some((*key, *depth, bytes.clone())),
+            _ => None,
+        });
+        if let Some(f) = found {
+            break f;
+        }
+        assert!(Instant::now() < until, "no far tile past the edge within 30 s");
+        got.extend(gather(&mut ws, 1.0).await);
+    };
+
+    let bounds = got
+        .iter()
+        .find_map(|m| match m {
+            ToClient::Welcome { bounds, .. } => Some(*bounds),
+            _ => None,
+        })
+        .expect("no welcome");
+
+    // the ground the planet makes over the far tile's box, in the tile's own frame (the frame the
+    // far tile is in), cut to the world's height as the server cuts it
+    let began = Instant::now();
+    let lo = vox_core::octree::tile_origin(key);
+    let hi = lo.map(|v| v + vox_core::octree::TILE_BLOCKS);
+    let scratch = Bounds {
+        lo: [lo[0], lo[1].max(bounds.lo[1]), lo[2]],
+        hi: [hi[0], hi[1].min(bounds.hi[1]), hi[2]],
+    };
+    let mut w = World::new(scratch, palette().len() as u16);
+    planet.fill(&mut w, [1, 1], &palette());
+    let chunk_y = bounds.lo[1].div_euclid(CHUNK)..=(bounds.hi[1] - 1).div_euclid(CHUNK);
+    let tile = vox_core::octree::Tile::build(key, |k| w.chunk(k), chunk_y, &vox_core::octree::Classes::all_solid());
+    let want = tile.encode(depth);
+    eprintln!("far tile {key:?} at depth {depth}: {:?} to make in-process (the planet's ground over its box)", began.elapsed());
+    assert!(!bytes.is_empty());
+    assert_eq!(bytes, want, "far tile {key:?} at depth {depth} is not the planet's ground over its box");
+}

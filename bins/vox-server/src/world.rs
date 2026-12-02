@@ -56,6 +56,14 @@ const STATE_PER_TICK: usize = 2048;
 const FIRE_EDITS_PER_MESSAGE: usize = 2048;
 /// Most sim ticks one `sim_step` runs: a stall catches up over this many, and the rest is not owed.
 const SIM_CATCH_UP: u32 = 4;
+/// Most of a planet tile's borrowed chunks (the ground past its bounds, `WorldState::borrowed`)
+/// kept once no view wants them. Past this, the unwanted ones farthest from every view are dropped;
+/// a view that wants one again makes it again, so the cap costs time, not data. A wanted chunk is
+/// never dropped (see `trim_borrowed`).
+const BORROWED_MOST: usize = 8192;
+/// Time a tick may spend making borrowed chunks. A tick is 100 ms and edits wait behind the same
+/// tick, so this stays small; at least one chunk is made each tick, so a view always gets some.
+const BORROWED_PER_TICK: Duration = Duration::from_millis(4);
 
 /// The sim ticks due after `behind`, the wall clock since the sim's clock was last brought up to
 /// date: whole ticks, at most [`SIM_CATCH_UP`]. Returns the count and the time they account for,
@@ -150,6 +158,108 @@ fn place_components(shape: &vox_core::planet::PlaceShape, level: &vox_format::le
 
 fn moved_by(p: [f32; 3], at: [i32; 3]) -> [f32; 3] {
     [p[0] + at[0] as f32, p[1] + at[1] as f32, p[2] + at[2] as f32]
+}
+
+/// Chunk `key` of a planet's tile, past the tile's own bounds: the ground the neighbouring tile makes
+/// there (`Planet::chunk` takes keys past the tile and wraps east to west), with the places on that
+/// neighbour laid over it, as the neighbour's own chunk has them. None where the chunk is empty, or
+/// where the map has no tile (past its north or south edge).
+fn borrowed_chunk(cfg: &Config, key: ChunkKey) -> Option<Chunk> {
+    use vox_core::{terrain::TILE, world::CHUNK};
+    let t = cfg.tile.as_ref()?;
+    let planet = t.planet.as_ref()?;
+    // a tile's own bounds are -512..512 blocks round its centre, so a chunk falls in the tile its
+    // block's offset in whole tiles from this one takes it to
+    let tile_offset = |k: i32| (i64::from(k) * i64::from(CHUNK) + i64::from(TILE) / 2).div_euclid(i64::from(TILE));
+    let (dx, dz) = (tile_offset(key.0[0]), tile_offset(key.0[2]));
+    let [w, h] = planet.size.map(i64::from);
+    let ny = i64::from(t.at[1]) + dz;
+    if !(0..h).contains(&ny) {
+        return None;
+    }
+    let neighbour = [(i64::from(t.at[0]) + dx).rem_euclid(w) as i32, ny as i32];
+    let mut chunk = planet.chunk(t.at, key, &cfg.palette);
+    // a place reaches this chunk when its footprint and blend margin do, in this tile's blocks; the
+    // neighbour's origin is `dx` and `dz` tiles from this one's. An overlay decodes the level's zones,
+    // so a place that can't reach the chunk is left out
+    let reaches = |s: &vox_core::planet::PlaceShape| {
+        let ox = i64::from(s.at[0]) + dx * i64::from(TILE);
+        let oz = i64::from(s.at[2]) + dz * i64::from(TILE);
+        let m = i64::from(s.blend);
+        let (x0, x1) = (ox + i64::from(s.lo[0]) - m, ox + i64::from(s.hi[0]) + m);
+        let (z0, z1) = (oz + i64::from(s.lo[1]) - m, oz + i64::from(s.hi[1]) + m);
+        let size = i64::from(CHUNK);
+        let (cx, cz) = (i64::from(key.0[0]) * size, i64::from(key.0[2]) * size);
+        cx < x1 && cx + size > x0 && cz < z1 && cz + size > z0
+    };
+    let here: Vec<_> = cfg.places.iter().filter(|(s, _)| s.tile == neighbour && reaches(s)).collect();
+    if !here.is_empty() {
+        // a scratch world of just this chunk: an overlay writes only the cells inside its bounds
+        let lo = key.0.map(|v| v.saturating_mul(CHUNK));
+        let hi = key.0.map(|v| v.saturating_add(1).saturating_mul(CHUNK));
+        let mut w = World::new(Bounds { lo, hi }, cfg.palette.len() as u16);
+        w.put_chunk(key, chunk);
+        for (shape, level) in here {
+            // the neighbour's origin is `dx` (`dz`) tiles from this tile's, in blocks
+            let x = i64::from(shape.at[0]) + dx * i64::from(TILE);
+            let z = i64::from(shape.at[2]) + dz * i64::from(TILE);
+            let (Ok(x), Ok(z)) = (i32::try_from(x), i32::try_from(z)) else { continue };
+            if let Err(err) = level.overlay(&mut w, &cfg.palette, [x, shape.at[1], z]) {
+                eprintln!("place {}: {err}", shape.name);
+            }
+        }
+        chunk = w.chunk(key)?.clone();
+    }
+    (!chunk.is_empty()).then_some(chunk)
+}
+
+/// What a far tile's build needs, cloned from the world before its thread starts (`start_far_build`).
+struct FarJob {
+    key: TileKey,
+    /// the planet the tile is made from, and the planet tile it is seen from (`at`), whose frame
+    /// the far tile's box is in
+    planet: std::sync::Arc<vox_core::planet::Planet>,
+    at: [i32; 2],
+    /// the far tile's box, cut to the world's height
+    scratch: Bounds,
+    /// the world's own chunks in the far tile's part of its bounds (an absent one is air)
+    own: Vec<(ChunkKey, Chunk)>,
+    places: Vec<(vox_core::planet::PlaceShape, std::sync::Arc<vox_format::level::Level>)>,
+    palette: Vec<String>,
+    classes: vox_core::octree::Classes,
+    chunk_y: std::ops::RangeInclusive<i32>,
+}
+
+/// Far tile `job.key`, made as a planet tile's far ground is: the planet's ground over the box (the
+/// planet wraps east to west, so any box is ground), the places that reach the box laid over it as
+/// their own tile has them, then the world's own chunks over the part inside its bounds. The same
+/// as `Tile::build` over a world filled that way, which the tests check.
+fn build_far_tile(job: FarJob) -> vox_core::octree::Tile {
+    use vox_core::terrain::TILE;
+    let mut scratch = World::new(job.scratch, job.palette.len() as u16);
+    job.planet.fill(&mut scratch, job.at, &job.palette);
+    // the far tile's box is 1024 blocks in the tile's own frame, which the planet's tiles (1024 wide,
+    // 512 blocks off, see `borrowed_chunk`) reach at offsets kx and kx + 1, and likewise in z
+    let [w, h] = job.planet.size;
+    let [kx, _, kz] = job.key;
+    for dz in [kz, kz + 1] {
+        for dx in [kx, kx + 1] {
+            let neighbour = [(job.at[0] + dx).rem_euclid(w), job.at[1] + dz];
+            if !(0..h).contains(&neighbour[1]) {
+                continue;
+            }
+            for (shape, level) in job.places.iter().filter(|(s, _)| s.tile == neighbour) {
+                let at = [shape.at[0] + dx * TILE, shape.at[1], shape.at[2] + dz * TILE];
+                if let Err(err) = level.overlay(&mut scratch, &job.palette, at) {
+                    eprintln!("place {}: {err}", shape.name);
+                }
+            }
+        }
+    }
+    for (k, c) in job.own {
+        scratch.put_chunk(k, c);
+    }
+    vox_core::octree::Tile::build(job.key, |k| scratch.chunk(k), job.chunk_y, &job.classes)
 }
 
 impl WorldState {
@@ -380,6 +490,8 @@ impl WorldState {
             watcher_interest: HashMap::new(),
             watcher_far: HashMap::new(),
             far: far::FarField::default(),
+            far_events: None,
+            borrowed: HashMap::new(),
             encoded: std::cell::RefCell::new(HashMap::new()),
             streamed_at: Instant::now(),
             dirty,
@@ -577,6 +689,14 @@ impl WorldState {
                 }
                 Event::Editor { conn, account, editor } => self.editor_answer(conn, account, editor),
                 Event::Portal { conn, account, id, call, status, body } => self.portal_answer(conn, account, id, call, status, body),
+                Event::FarBuilt { key, tile: Some(tile) } => {
+                    let tick = self.far.current_tick();
+                    self.far.insert_built(key, tile, tick);
+                }
+                Event::FarBuilt { key, tile: None } => {
+                    eprintln!("far tile {key:?}: its build panicked; it will be asked for again");
+                    self.far.build_failed(key);
+                }
                 Event::Shutdown => break,
             }
         }
@@ -907,7 +1027,7 @@ impl WorldState {
         // a watcher sees round the spawn (it can't send another view to move it)
         let centre = ChunkKey::of(from.map(|v| v.floor() as i32));
         let mut interest = view.map(|v| Interest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
-        let far = view.map(|v| FarInterest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
+        let far = view.map(|v| FarInterest::new(View { centre, ..v }, self.limits(), self.far_bounds()));
         if self.send_world(&tx, u32::MAX, "", false, from, interest.as_mut()) {
             self.watchers.insert(conn, tx);
             if let Some(i) = interest {
@@ -937,7 +1057,7 @@ impl WorldState {
         let from = arrive.unwrap_or(self.spawn);
         let centre = ChunkKey::of(from.map(|v| v.floor() as i32));
         let mut interest = view.map(|v| Interest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
-        let far = view.map(|v| FarInterest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
+        let far = view.map(|v| FarInterest::new(View { centre, ..v }, self.limits(), self.far_bounds()));
         let ok = self.send_world(&tx, id, &name, true, from, interest.as_mut());
         if !ok {
             return;
@@ -1281,7 +1401,21 @@ impl WorldState {
 
     /// A chunk as a message, its encoding kept until the chunk changes.
     fn chunk_message(&self, key: ChunkKey) -> Option<ToClient> {
-        let c = self.world.chunk(key)?;
+        // past a planet tile's bounds, the chunk is borrowed (`borrowed`); it is encoded and cached
+        // as the tile's own are, which is safe because the same key always makes the same ground
+        let c = match self.world.chunk(key) {
+            Some(c) => c,
+            None => match self.borrowed.get(&key) {
+                Some(made) => made.as_ref()?,
+                None => {
+                    // queued, but its ground is not kept: a wanted chunk is not dropped (see
+                    // `trim_borrowed`), so this is a backstop. Make it now rather than send nothing;
+                    // it is not kept here (this is `&self`), and the next pass keeps it if a view wants it
+                    let c = borrowed_chunk(&self.cfg, key)?;
+                    return Some(ToClient::Chunk { key, version: c.version, data: c.encode() });
+                }
+            },
+        };
         let mut cache = self.encoded.borrow_mut();
         let data = match cache.get(&key) {
             Some((v, data)) if *v == c.version => data.clone(),
@@ -1735,12 +1869,139 @@ impl WorldState {
         }
     }
 
+    /// A planet tile's ground past its bounds, for the views that want it (ADR 0007 decision 6,
+    /// docs/design/planet.md "Layer A"). A view whose wanted chunks past the bounds are all made and
+    /// queued (`Interest::outside_done`) costs nothing here, so a tick with everyone standing still
+    /// walks no view. The views that moved, or still wait for chunks, are walked once: their chunks
+    /// not made yet are made, nearest any such view first, for as long as this tick's time lasts (at
+    /// least one). Then each of those views is queued the made chunks it wants, which go out like the
+    /// tile's own. With no view at all, nothing borrowed is kept. A tile with no planet has none of this.
+    fn stream_borrowed(&mut self) {
+        if !self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) {
+            return;
+        }
+        let bounds = self.cfg.bounds;
+        let has_view = self.players.values().any(|p| p.interest.is_some()) || !self.watcher_interest.is_empty();
+        if !has_view {
+            self.forget_borrowed();
+            return;
+        }
+        // one walk per view that needs it: (centre, the chunks it wants past the bounds), or None for
+        // a view that is done. In the same order as the views are visited below.
+        let per_view: Vec<Option<(ChunkKey, Vec<ChunkKey>)>> = self
+            .players
+            .values()
+            .filter_map(|p| p.interest.as_ref())
+            .chain(self.watcher_interest.values())
+            .map(|i| (!i.outside_done()).then(|| (i.centre(), i.wanted_outside(bounds))))
+            .collect();
+        if per_view.iter().all(Option::is_none) {
+            return;
+        }
+        let near = Self::nearest(per_view.iter().flatten().map(|(c, keys)| (*c, keys.as_slice())));
+        let mut need: Vec<(i64, ChunkKey)> =
+            near.iter().filter(|&(k, _)| !self.borrowed.contains_key(k)).map(|(k, d)| (*d, *k)).collect();
+        need.sort_unstable();
+        let started = Instant::now();
+        for (n, (_, k)) in need.into_iter().enumerate() {
+            // at least one is made each tick, so a view always gets some
+            if n > 0 && started.elapsed() >= BORROWED_PER_TICK {
+                break;
+            }
+            let c = borrowed_chunk(&self.cfg, k);
+            self.borrowed.insert(k, c);
+        }
+        if self.borrowed.len() > BORROWED_MOST {
+            let all = self.wanted_outside_all();
+            self.trim_borrowed(BORROWED_MOST, &all);
+        }
+        // the made chunks with blocks, each view taking the ones it wants (`queue` skips what it
+        // holds or has queued). A view is done once every chunk it wants is made; one the time ran
+        // out before makes the view come round again next tick.
+        let borrowed = &self.borrowed;
+        let views = self.players.values_mut().filter_map(|p| p.interest.as_mut()).chain(self.watcher_interest.values_mut());
+        for (i, entry) in views.zip(per_view) {
+            let Some((_, keys)) = entry else { continue };
+            let ready: Vec<ChunkKey> = keys.iter().copied().filter(|k| matches!(borrowed.get(k), Some(Some(_)))).collect();
+            if !ready.is_empty() {
+                i.queue(ready);
+            }
+            i.set_outside_done(keys.iter().all(|k| borrowed.contains_key(k)));
+        }
+    }
+
+    /// The distance from each chunk to the nearest view that wants it: `views` are each a view's
+    /// centre and the chunks it wants.
+    fn nearest<'a>(views: impl Iterator<Item = (ChunkKey, &'a [ChunkKey])>) -> HashMap<ChunkKey, i64> {
+        let mut near: HashMap<ChunkKey, i64> = HashMap::new();
+        for (c, keys) in views {
+            for k in keys {
+                let d = interest::dist2(*k, c);
+                near.entry(*k).and_modify(|e| *e = (*e).min(d)).or_insert(d);
+            }
+        }
+        near
+    }
+
+    /// Every view's wanted chunks past the bounds, with the distance to the nearest view: the set a
+    /// trim must keep. Walks every view, so it is only taken when the cap is passed.
+    fn wanted_outside_all(&self) -> HashMap<ChunkKey, i64> {
+        let bounds = self.cfg.bounds;
+        let lists: Vec<(ChunkKey, Vec<ChunkKey>)> = self
+            .players
+            .values()
+            .filter_map(|p| p.interest.as_ref())
+            .chain(self.watcher_interest.values())
+            .map(|i| (i.centre(), i.wanted_outside(bounds)))
+            .collect();
+        Self::nearest(lists.iter().map(|(c, keys)| (*c, keys.as_slice())))
+    }
+
+    /// Drops every borrowed chunk and its encoding: with no view, none is wanted.
+    fn forget_borrowed(&mut self) {
+        let mut encoded = self.encoded.borrow_mut();
+        for (k, _) in self.borrowed.drain() {
+            encoded.remove(&k);
+        }
+    }
+
+    /// Drops the borrowed chunks no view wants (`wanted`: every view's chunks past the bounds, with
+    /// their distances) until `most` are left, with their encodings; the farthest from every view go
+    /// first. A wanted chunk is never dropped. A view that wants one again would make it again on
+    /// every tick, and a queued key could be left with nothing to send. So above `most` only the
+    /// unwanted go, and a cap below the wanted count drops what it can and no more.
+    fn trim_borrowed(&mut self, most: usize, wanted: &HashMap<ChunkKey, i64>) {
+        if self.borrowed.len() <= most {
+            return;
+        }
+        let centres: Vec<ChunkKey> = self
+            .players
+            .values()
+            .filter_map(|p| p.interest.as_ref())
+            .chain(self.watcher_interest.values())
+            .map(|i| i.centre())
+            .collect();
+        let mut unwanted: Vec<(i64, ChunkKey)> = self
+            .borrowed
+            .keys()
+            .filter(|k| !wanted.contains_key(*k))
+            .map(|k| (centres.iter().map(|c| interest::dist2(*k, *c)).min().unwrap_or(i64::MAX), *k))
+            .collect();
+        unwanted.sort_unstable();
+        let drop = self.borrowed.len() - most;
+        for (_, k) in unwanted.into_iter().rev().take(drop) {
+            self.borrowed.remove(&k);
+            self.encoded.borrow_mut().remove(&k);
+        }
+    }
+
     /// Chunks queued for those who stream by view, paced to each one's budget, then the far tiles
     /// (see [`WorldState::stream_far`]). Run every tick; edits and poses never wait behind these.
     fn stream_step(&mut self) {
         let dt = self.streamed_at.elapsed().as_secs_f64();
         self.streamed_at = Instant::now();
         let now = self.started.elapsed().as_secs_f64();
+        self.stream_borrowed();
         let waiting = self.players.values().any(|p| p.interest.as_ref().is_some_and(|i| i.has_pending()))
             || self.watcher_interest.values().any(|i| i.has_pending());
         if waiting {
@@ -1808,9 +2069,17 @@ impl WorldState {
                 far::pick_build(&interests, &self.far, tick as usize)
             };
             if let Some(key) = pick {
-                let started = Instant::now();
-                self.far.ensure(key, |k| self.world.chunk(k), chunk_y.clone(), &self.cfg.far_classes, tick);
-                self.far.note_build(started.elapsed());
+                if self.far_events.is_some() && self.far_tile_is_remote(key) {
+                    // past the world's own bounds: built on a thread, a couple at once. A tile not
+                    // started now is still not held, so it is picked again next tick
+                    if self.far.building() < far::BUILDS_AT_ONCE {
+                        self.start_far_build(key);
+                    }
+                } else {
+                    let started = Instant::now();
+                    self.far.ensure(key, |k| self.world.chunk(k), chunk_y.clone(), &self.cfg.far_classes, tick);
+                    self.far.note_build(started.elapsed());
+                }
             }
         }
         let mut gone = Vec::new();
@@ -1830,6 +2099,85 @@ impl WorldState {
         }
         for conn in gone {
             self.leave(conn);
+        }
+    }
+
+    /// The bounds far tiles are worked out in (`far::FarInterest`). On a planet tile they reach over
+    /// the map round it (ADR 0007 decision 6): the planet wraps east to west, so any x is ground, and
+    /// north and south are the map's edges, in this tile's blocks (its own bounds are -512..512 round
+    /// its centre, see `planet_ground`). Other worlds keep their bounds.
+    fn far_bounds(&self) -> Bounds {
+        let Some(t) = self.cfg.tile.as_ref().filter(|t| t.planet.is_some()) else { return self.cfg.bounds };
+        let tile = vox_core::terrain::TILE;
+        let north = -tile / 2 - t.at[1] * tile;
+        let south = t.size[1] * tile - tile / 2 - t.at[1] * tile;
+        Bounds { lo: [-(1 << 20), self.cfg.bounds.lo[1], north], hi: [1 << 20, self.cfg.bounds.hi[1], south] }
+    }
+
+    /// Whether far tile `key` reaches past the world's own bounds on a planet tile. Its ground is then
+    /// not all in the world's chunks, so it is built off the world thread (`start_far_build`).
+    fn far_tile_is_remote(&self, key: TileKey) -> bool {
+        if !self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) {
+            return false;
+        }
+        let b = self.cfg.bounds;
+        let lo = vox_core::octree::tile_origin(key).map(i64::from);
+        let hi = lo.map(|v| v + i64::from(vox_core::octree::TILE_BLOCKS));
+        (0..3).any(|i| lo[i] < i64::from(b.lo[i]) || hi[i] > i64::from(b.hi[i]))
+    }
+
+    /// Starts far tile `key` (past the world's own bounds, see `far_tile_is_remote`) on a thread. The
+    /// world's chunks inside the tile are cloned here, before the thread starts: where the world holds
+    /// a chunk it is the ground, and where it holds none the chunk is air. The rest of the tile is made
+    /// on the thread from the planet (`build_far_tile`), and the tile comes back as `Event::FarBuilt`.
+    /// An edit made after the clone is caught by `FarField::edit`, which drops this build.
+    fn start_far_build(&mut self, key: TileKey) {
+        let Some(tile) = self.cfg.tile.clone() else { return };
+        let Some(planet) = tile.planet.clone() else { return };
+        let Some(events) = self.far_events.clone() else { return };
+        let bounds = self.cfg.bounds;
+        let lo = vox_core::octree::tile_origin(key);
+        let hi = lo.map(|v| v.saturating_add(vox_core::octree::TILE_BLOCKS));
+        let scratch = Bounds { lo: [lo[0], lo[1].max(bounds.lo[1]), lo[2]], hi: [hi[0], hi[1].min(bounds.hi[1]), hi[2]] };
+        let size = vox_core::world::CHUNK;
+        let inside = |ck: ChunkKey| {
+            (0..3).all(|i| {
+                let v = ck.0[i] * size;
+                v >= bounds.lo[i] && v + size <= bounds.hi[i]
+            })
+        };
+        let (c0, c1) = (lo.map(|v| v.div_euclid(size)), hi.map(|v| v.div_euclid(size)));
+        let mut own = Vec::new();
+        for x in c0[0]..c1[0] {
+            for y in c0[1]..c1[1] {
+                for z in c0[2]..c1[2] {
+                    let ck = ChunkKey([x, y, z]);
+                    if inside(ck) {
+                        own.push((ck, self.world.chunk(ck).cloned().unwrap_or_default()));
+                    }
+                }
+            }
+        }
+        let job = FarJob {
+            key,
+            planet,
+            at: tile.at,
+            scratch,
+            own,
+            places: self.cfg.places.clone(),
+            palette: self.cfg.palette.clone(),
+            classes: self.cfg.far_classes.clone(),
+            chunk_y: chunk_y(bounds),
+        };
+        let spawned = std::thread::Builder::new().name(format!("far-{}", self.cfg.name)).spawn(move || {
+            // a panic is caught, so the tile is reported and asked for again rather than left in flight
+            let tile = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_far_tile(job))).ok();
+            // the world has stopped when this fails, and nothing is left to hold the tile
+            let _ = events.blocking_send(Event::FarBuilt { key, tile });
+        });
+        match spawned {
+            Ok(_) => self.far.begin_build(key),
+            Err(err) => eprintln!("far tile {key:?}: couldn't start its build: {err}"),
         }
     }
 
@@ -3080,6 +3428,7 @@ impl WorldState {
             // a player who starts streaming only now is sent what's in view again
             ToServer::View(v) => {
                 let (limits, bounds) = (self.limits(), self.cfg.bounds);
+                let far_bounds = self.far_bounds();
                 let Some(p) = self.players.get_mut(&conn) else { return };
                 let changed = match p.interest.as_mut() {
                     Some(i) => i.set_view(v, limits, bounds),
@@ -3091,9 +3440,9 @@ impl WorldState {
                 // the far tiles follow the same view
                 match p.far.as_mut() {
                     Some(f) => {
-                        f.set_view(v, limits, bounds);
+                        f.set_view(v, limits, far_bounds);
                     }
-                    None => p.far = Some(FarInterest::new(v, limits, bounds)),
+                    None => p.far = Some(FarInterest::new(v, limits, far_bounds)),
                 }
                 // the same view again: nothing new to queue
                 if changed && let Some(i) = p.interest.as_mut() {
@@ -4001,6 +4350,89 @@ mod build_queue_tests {
         let sent = rights_sent(&mut rx);
         assert_eq!(sent.len(), 1);
         assert!(sent[0].0, "the plots changing does not take the editor's rights away");
+    }
+}
+
+#[cfg(test)]
+mod borrowed_tests {
+    //! A planet tile's borrowed chunks (`stream_borrowed`, `trim_borrowed`): a wanted chunk is kept
+    //! by a trim, a chunk queued without its ground is still made when sent, and no borrowed chunk
+    //! is kept once the last view has left.
+
+    use super::*;
+    use std::sync::Arc;
+    use vox_core::{
+        planet::{Params, Planet},
+        terrain::{Tile, tile_id},
+        wire::View,
+    };
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A world of tile [1, 1] of a planet with no places. Its ground past the east edge is the
+    /// neighbour's, made as the edge test makes it.
+    fn tile_world() -> WorldState {
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        let tile = Tile::of_planet(&tile_id("earth", [1, 1]), "earth", planet).unwrap();
+        let mut c = Config::new(":memory:", vox_core::palette_names(BLOCKS).unwrap());
+        c.name = tile.id();
+        c.tile = Some(tile);
+        c.view_radius_m = 32.0;
+        c.snow = false;
+        c.wet = false;
+        c.fire = false;
+        WorldState::open(c).unwrap()
+    }
+
+    /// A view 15 chunks east of the tile's middle, 4 chunks out: chunks 16 to 19 past the edge are
+    /// wanted by it.
+    fn east_view(s: &WorldState) -> Interest {
+        let view = View { centre: ChunkKey([15, 0, 0]), radius: 4, rings: 0, budget_kbps: 0 };
+        Interest::new(view, s.limits(), s.cfg.bounds)
+    }
+
+    #[test]
+    fn a_trim_never_drops_a_wanted_chunk() {
+        let mut s = tile_world();
+        let wanted: HashMap<ChunkKey, i64> = (16..19).map(|x| (ChunkKey([x, 0, 0]), 0)).collect();
+        for x in 16..30 {
+            s.borrowed.insert(ChunkKey([x, 0, 0]), None);
+            s.encoded.borrow_mut().insert(ChunkKey([x, 0, 0]), (0, vec![0]));
+        }
+        // 14 borrowed, 3 wanted: a cap of 4 drops the 10 unwanted, and no wanted chunk
+        s.trim_borrowed(4, &wanted);
+        assert_eq!(s.borrowed.len(), 4);
+        assert!(wanted.keys().all(|k| s.borrowed.contains_key(k)), "a wanted chunk was dropped");
+        assert!(s.encoded.borrow().keys().all(|k| s.borrowed.contains_key(k)), "an encoding outlived its chunk");
+        // a cap below the wanted count drops the one unwanted left, and no wanted chunk
+        s.trim_borrowed(1, &wanted);
+        assert_eq!(s.borrowed.len(), 3);
+        assert!(wanted.keys().all(|k| s.borrowed.contains_key(k)), "a wanted chunk was dropped");
+    }
+
+    #[test]
+    fn borrowed_is_empty_once_the_last_view_leaves() {
+        let mut s = tile_world();
+        s.watcher_interest.insert(1, east_view(&s));
+        s.stream_borrowed();
+        let k: ChunkKey = s.borrowed.iter().find_map(|(k, c)| c.as_ref().map(|_| *k)).expect("no ground made past the edge");
+        assert!(s.chunk_message(k).is_some());
+        assert!(s.encoded.borrow().contains_key(&k));
+        s.leave(1);
+        s.stream_borrowed();
+        assert!(s.borrowed.is_empty(), "a chunk is kept with no view");
+        assert!(!s.encoded.borrow().contains_key(&k), "an encoding is kept with no view");
+    }
+
+    #[test]
+    fn a_queued_chunk_whose_ground_is_missing_is_made_when_sent() {
+        let s = tile_world();
+        let k = (16..20)
+            .flat_map(|x| (-4..=4).flat_map(move |y| (-4..=4).map(move |z| ChunkKey([x, y, z]))))
+            .find(|k| borrowed_chunk(&s.cfg, *k).is_some())
+            .expect("no ground past the edge in view");
+        assert!(!s.borrowed.contains_key(&k));
+        assert!(matches!(s.chunk_message(k), Some(ToClient::Chunk { key, .. }) if key == k));
     }
 }
 

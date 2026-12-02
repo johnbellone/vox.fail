@@ -31,6 +31,9 @@ pub const MAX_WANTED_TILES: usize = 16_384;
 /// A build (see [`FarField::note_build`]) that takes longer than this skips the next tick's build,
 /// so the world thread's other work is not held up for more than one such build in two ticks.
 pub const SLOW_BUILD: Duration = Duration::from_millis(8);
+/// Tiles built off the world thread at once (`world.rs`, `start_far_build`). A planet tile's far
+/// tiles past its own bounds are built that way, and at most this many run together.
+pub const BUILDS_AT_ONCE: usize = 2;
 /// The floor of the far tiles' budget, kilobits a second.
 const MIN_FAR_KBPS: u32 = 16;
 /// The far tiles get this fraction of the view's budget; the chunks get the rest.
@@ -121,6 +124,11 @@ pub struct FarField {
     builds: u64,
     /// the last build took longer than [`SLOW_BUILD`]
     slow: bool,
+    /// tiles being built off the world thread (`begin_build`): not picked again until they come back
+    pending: HashSet<TileKey>,
+    /// pending tiles that an edit or a restore landed in while they were built: their result is
+    /// dropped when it comes back, so the tile is built again from the chunks as they are then
+    stale: HashSet<TileKey>,
 }
 
 impl FarField {
@@ -176,6 +184,14 @@ impl FarField {
             h.last_used = now_tick;
             return;
         }
+        self.make_room(now_tick);
+        self.builds += 1;
+        let tile = Tile::build(key, chunk, chunk_y, classes);
+        self.insert(key, tile, now_tick);
+    }
+
+    /// When the field is full, drops the tile used longest ago (see [`FarField::ensure`]).
+    fn make_room(&mut self, now_tick: u64) {
         if self.tiles.len() >= MAX_HELD_TILES {
             let oldest = self.tiles.iter().min_by_key(|(_, h)| h.last_used).map(|(k, h)| (*k, h.last_used));
             if let Some((k, used)) = oldest
@@ -184,16 +200,64 @@ impl FarField {
                 self.tiles.remove(&k);
             }
         }
-        self.builds += 1;
-        let tile = Tile::build(key, chunk, chunk_y, classes);
+    }
+
+    fn insert(&mut self, key: TileKey, tile: Tile, now_tick: u64) {
         let version = self.next_version();
         self.tiles.insert(key, Held { tile, version, changed_at: None, last_used: now_tick, wire: HashMap::new() });
+    }
+
+    /// The tick the last [`FarField::next_tick`] started.
+    pub fn current_tick(&self) -> u64 {
+        self.ticks
+    }
+
+    /// Marks tile `key` as being built off the world thread. It is not picked again until the build
+    /// comes back ([`FarField::insert_built`]) or fails ([`FarField::build_failed`]).
+    pub fn begin_build(&mut self, key: TileKey) {
+        self.pending.insert(key);
+    }
+
+    /// How many tiles are being built off the world thread.
+    pub fn building(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Whether tile `key` is being built off the world thread.
+    pub fn is_pending(&self, key: TileKey) -> bool {
+        self.pending.contains(&key)
+    }
+
+    /// Holds a tile built off the world thread (see `begin_build`), as [`FarField::ensure`] would
+    /// hold it. The build is dropped if an edit or a restore landed in it while it was built (see
+    /// `stale`): the tile is then wanted and not held, so it is built again from the chunks as they
+    /// are now. A tile already held is kept as it is.
+    pub fn insert_built(&mut self, key: TileKey, tile: Tile, now_tick: u64) {
+        self.pending.remove(&key);
+        if self.stale.remove(&key) || self.tiles.contains_key(&key) {
+            return;
+        }
+        self.make_room(now_tick);
+        self.builds += 1;
+        self.insert(key, tile, now_tick);
+    }
+
+    /// A build that failed (its thread panicked) is no longer in flight. The tile is wanted and not
+    /// held, so it is asked for again.
+    pub fn build_failed(&mut self, key: TileKey) {
+        self.pending.remove(&key);
+        self.stale.remove(&key);
     }
 
     /// An edit at `cell`, whose block is now what `get` says. Only a held tile changes: one not
     /// held is built from the chunks (which already have the edit) when it is next wanted.
     pub fn edit(&mut self, cell: Cell, get: impl Fn(Cell) -> u16, classes: &Classes, now_secs: f64) {
         let key = tile_of(cell);
+        // a tile being built off the thread was cloned from the chunks before this edit, so its
+        // result would lack it: the result is dropped when it comes back (see `insert_built`)
+        if self.pending.contains(&key) {
+            self.stale.insert(key);
+        }
         if !self.tiles.contains_key(&key) {
             return;
         }
@@ -209,6 +273,8 @@ impl FarField {
     /// Forget every tile (after a snapshot restore): they are rebuilt from the chunks when wanted.
     pub fn clear(&mut self) {
         self.tiles.clear();
+        // a build in flight was cloned from the chunks before the restore: its result is dropped
+        self.stale.extend(self.pending.iter().copied());
     }
 
     /// The encoded tile at `depth` (clamped to the octree's range), from the cache when the
@@ -408,7 +474,7 @@ impl FarInterest {
 
     /// The nearest tile wanted and not held, with its distance (`wanted` is nearest first).
     fn nearest_missing(&self, held: &FarField) -> Option<(i64, TileKey)> {
-        self.wanted.iter().find(|w| !held.holds(w.key)).map(|w| (w.dist, w.key))
+        self.wanted.iter().find(|w| !held.holds(w.key) && !held.is_pending(w.key)).map(|w| (w.dist, w.key))
     }
 
     /// Bytes a second for far tiles: a quarter of the view's budget, at least 16 kbps.
@@ -461,7 +527,8 @@ impl FarInterest {
     }
 }
 
-/// The tile to build this tick: the nearest wanted tile not held, across the interests. A tie goes
+/// The tile to build this tick: the nearest wanted tile not held and not being built, across the
+/// interests. A tie goes
 /// round the interests from `start`, so no player is always first.
 pub fn pick_build(interests: &[&FarInterest], held: &FarField, start: usize) -> Option<TileKey> {
     let n = interests.len();
@@ -552,6 +619,35 @@ mod tests {
 
     fn build(field: &mut FarField, w: &World, key: TileKey, tick: u64) {
         field.ensure(key, |k| w.chunk(k), ys(), &Classes::all_solid(), tick);
+    }
+
+    #[test]
+    fn a_tile_built_off_the_thread_is_held_unless_an_edit_landed_in_it() {
+        let w = flat_world();
+        let classes = Classes::all_solid();
+        let built = |k: TileKey| Tile::build(k, |c| w.chunk(c), ys(), &classes);
+        let mut field = FarField::default();
+        let i = FarInterest::new(view([0, 0, 0], 8, 4), LIMITS, BOUNDS);
+
+        // a tile being built is not picked again, and is not held until it comes back
+        field.begin_build([0, 0, 0]);
+        assert_ne!(pick_build(&[&i], &field, 0), Some([0, 0, 0]));
+        field.insert_built([0, 0, 0], built([0, 0, 0]), 1);
+        assert!(field.holds([0, 0, 0]) && !field.is_pending([0, 0, 0]));
+        assert_eq!(field.building(), 0);
+
+        // an edit that lands while tile [2, 0, 0] is built is not in its chunks: the result is dropped,
+        // and the tile is wanted again
+        field.begin_build([2, 0, 0]);
+        field.edit([2048, 0, 0], |_| 1, &classes, 0.0);
+        field.insert_built([2, 0, 0], built([2, 0, 0]), 1);
+        assert!(!field.holds([2, 0, 0]));
+        assert!(pick_build(&[&i], &field, 0).is_some());
+
+        // the build begun after the edit is kept
+        field.begin_build([2, 0, 0]);
+        field.insert_built([2, 0, 0], built([2, 0, 0]), 1);
+        assert!(field.holds([2, 0, 0]));
     }
 
     #[test]
