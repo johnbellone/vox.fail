@@ -9,19 +9,25 @@
 //! Decisions (lead, P7.2): doors, gates, trapdoors, buttons and plates may be used by anyone who
 //! can reach them. Levers need the same build rights as an edit, since they change a circuit for
 //! good. Reach is an edit's (`Why::TooFar`). `works.json`'s `free` lists the bases that need no
-//! rights (buttons and plates, P7.7); panels are free by their family.
+//! rights (buttons and plates, P7.7); panels are free by their family. Only the panel used is checked
+//! for reach and rights: the rest of its grid changes with it, wherever it stands (doors are free to use).
+//! A grid is walked only as far as [`GRID_VISIT_MOST`] panels, so one use stays cheap on a huge wall.
 //!
 //! Variant keys (from `vox-core::shape`): a door is `<facing>_<open|shut>_<low|high>`, a trapdoor
 //! `<facing>_<bottom|top>_<open|shut>`, a gate `<facing>_<open|shut>`. Names are read here by
 //! their shape, not by the families file, so the server needs no `shapes.json`.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 /// A block position, as the world uses it.
 pub type Cell = [i32; 3];
 
 /// Most cells one door use opens or shuts (block-catalogue.md, section 8).
 pub const GRID_MOST: usize = 64;
+/// Most panels one door use visits while it walks its grid. A builder can lay a wall of thousands
+/// of panels, and a use runs on the world's one thread, so the walk stops here. The walk is
+/// breadth-first, so the panels it stops short of are the far ones.
+pub const GRID_VISIT_MOST: usize = 1024;
 
 const FACINGS: [&str; 4] = ["n", "e", "s", "w"];
 
@@ -114,18 +120,23 @@ fn dist2(a: Cell, b: Cell) -> i64 {
 /// neighbours, of the same family, base and facing (a door with doors, a trapdoor with trapdoors,
 /// a gate with gates). `get` gives the palette name at a cell, `None` for air or outside. A
 /// panel's open or shut state does not matter: the whole grid is one set. If the grid has more
-/// than [`GRID_MOST`] cells, only the nearest by squared distance from `start` are returned, ties
-/// in cell order (x, y, z), so the same use always picks the same cells. `start` is always first
+/// than [`GRID_MOST`] cells, the walk stops at [`GRID_VISIT_MOST`] panels and only the nearest
+/// [`GRID_MOST`] of those are returned (nearest by squared distance from `start`, ties in cell order
+/// (x, y, z)), so the same use always picks the same cells: the nearest 64 of the first 1024 panels reached. `start` is always first
 /// when it is a panel, and nothing is returned when it is not.
 pub fn door_grid<'a>(start: Cell, get: impl Fn(Cell) -> Option<&'a str>) -> Vec<Cell> {
     let Some(first) = get(start).and_then(parse_panel) else {
         return Vec::new();
     };
+    // breadth-first, so the walk reaches the panels nearest `start` (in steps) first
     let mut seen = HashSet::from([start]);
-    let mut stack = vec![start];
+    let mut queue = VecDeque::from([start]);
     let mut cells = Vec::new();
-    while let Some(c) = stack.pop() {
+    while let Some(c) = queue.pop_front() {
         cells.push(c);
+        if cells.len() == GRID_VISIT_MOST {
+            break;
+        }
         for n in neighbours(c) {
             if seen.contains(&n) {
                 continue;
@@ -135,7 +146,7 @@ pub fn door_grid<'a>(start: Cell, get: impl Fn(Cell) -> Option<&'a str>) -> Vec<
                 .is_some_and(|p| p.family == first.family && p.base == first.base && p.facing == first.facing);
             if joined {
                 seen.insert(n);
-                stack.push(n);
+                queue.push_back(n);
             }
         }
     }
@@ -289,10 +300,11 @@ mod tests {
 
     #[test]
     fn a_four_by_eight_door_is_one_grid() {
+        // low and high name the hinge end of the wall (x here), not the height; the grid ignores them
         let mut names = Vec::new();
         for x in 0..4 {
             for y in 0..8 {
-                names.push(([x, y, 0], if y < 4 { "oak_door_n_shut_low" } else { "oak_door_n_shut_high" }));
+                names.push(([x, y, 0], if x < 2 { "oak_door_n_shut_low" } else { "oak_door_n_shut_high" }));
             }
         }
         let cells = grid_of(&names, [0, 0, 0]);
@@ -321,6 +333,23 @@ mod tests {
         let cells = grid_of(&names, [0, 0, 0]);
         assert_eq!(cells.len(), 9);
         assert!(cells.iter().all(|c| c[0] < 3 && c[2] < 3));
+    }
+
+    #[test]
+    fn a_wall_of_panels_is_walked_only_as_far_as_the_cap() {
+        // 100 by 100 panels in one wall: the walk must stop at GRID_VISIT_MOST, not visit them all
+        let calls = std::cell::Cell::new(0usize);
+        let wall = |c: Cell| {
+            calls.set(calls.get() + 1);
+            let on = c[1] == 0 && (0..100).contains(&c[0]) && (0..100).contains(&c[2]);
+            on.then_some("oak_door_n_shut_low")
+        };
+        let first = door_grid([0, 0, 0], wall);
+        assert_eq!(first.len(), GRID_MOST);
+        assert!(calls.get() <= 6 * GRID_VISIT_MOST + 1, "{} lookups", calls.get());
+        assert_eq!(first, door_grid([0, 0, 0], wall), "the same set twice");
+        // breadth-first from the corner, 1024 panels reach at most 44 steps out (45 * 46 / 2 > 1024)
+        assert!(first.iter().all(|c| c[0] + c[2] <= 44), "{first:?}");
     }
 
     #[test]
@@ -482,7 +511,8 @@ mod use_tests {
         let mut s = open("tall-door");
         for x in 0..4 {
             for y in 0..8 {
-                let name = if y < 4 { "oak_door_n_shut_low" } else { "oak_door_n_shut_high" };
+                // low and high are the hinge end (x here), as in the test above
+                let name = if x < 2 { "oak_door_n_shut_low" } else { "oak_door_n_shut_high" };
                 put(&mut s, [x, y, 0], name);
             }
         }
@@ -492,7 +522,7 @@ mod use_tests {
         assert_eq!(cells.len(), 32, "all 32 panels open with the one used");
         for x in 0..4 {
             for y in 0..8 {
-                let want = if y < 4 { "oak_door_n_open_low" } else { "oak_door_n_open_high" };
+                let want = if x < 2 { "oak_door_n_open_low" } else { "oak_door_n_open_high" };
                 assert_eq!(name_at(&s, [x, y, 0]), want, "panel {x} {y}");
             }
         }

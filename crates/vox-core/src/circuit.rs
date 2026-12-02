@@ -37,6 +37,13 @@ pub const MAX_CHARGED: usize = 16_384;
 /// Most logic parts (relays, inverters, gates) evaluated in one tick. Like [`MAX_CHARGED`], the
 /// first in cell order are kept.
 pub const MAX_LOGIC: usize = 16_384;
+/// Most sources (listed cells, emitters and logic parts alike) one solve takes. The first this many
+/// in cell order are active; the rest are off this tick, as an unlisted source is. It bounds the
+/// flood, which starts from every source, before the flood runs.
+pub const MAX_SOURCES: usize = 4096;
+/// How many blocks away a sensor reads a player. The solver never reads players; a caller that
+/// lists a sensor as active uses this range, so the number lives with the other circuit rules.
+pub const SENSOR_RANGE: i32 = 8;
 /// A plain block whose `Wet` is this or more conducts. It is the same number as `WET_NO_CATCH` in
 /// `bins/vox-server/src/sim.rs` (one fact about wetness); vox-core cannot read the server's value,
 /// so the two are kept equal by hand.
@@ -277,10 +284,20 @@ pub struct Timers {
     /// the logic outputs still to come, as (tick they are due, cell); each is a full-strength
     /// charge at the cell's front. An output that is off is not kept.
     pending: BTreeSet<(u64, Cell)>,
-    /// the logic parts evaluated every tick, so an inverter keeps running with no input
+    /// the logic parts evaluated every tick: the inverters, which run with no input, and any part
+    /// with an output still due. Other logic parts wait until charge reaches them.
     live: BTreeSet<Cell>,
     /// the cells the last solve charged, with their strength
     charged: BTreeMap<Cell, u16>,
+}
+
+impl Timers {
+    /// Whether a solve with no sources would change nothing: no output is due, no logic part is
+    /// kept and no charge is held. A caller may skip the solve when this is true and it lists no
+    /// sources. An inverter keeps the timers busy, so a world with one is never idle.
+    pub fn is_idle(&self) -> bool {
+        self.pending.is_empty() && self.live.is_empty() && self.charged.is_empty()
+    }
 }
 
 /// The strengths reached this tick, and the cells waiting at each strength. Cells are taken from
@@ -327,6 +344,7 @@ pub fn solve(grid: &dyn Grid, rules: &Rules, sources: &[Cell], tick: u64, timers
     let mut listed: Vec<Cell> = sources.to_vec();
     listed.sort_unstable();
     listed.dedup();
+    listed.truncate(MAX_SOURCES);
     let mut reach = Reach {
         grid,
         rules,
@@ -398,8 +416,13 @@ pub fn solve(grid: &dyn Grid, rules: &Rules, sources: &[Cell], tick: u64, timers
         if fired {
             timers.pending.insert((due, cell));
         }
-        live.insert(cell);
+        // An inverter runs with no input, so it is always kept. Any other part is kept only while
+        // an output is due (below): with no charge near it, a relay or gate has nothing to do.
+        if part.kind == PartKind::Inverter {
+            live.insert(cell);
+        }
     }
+    live.extend(timers.pending.iter().map(|&(_, c)| c));
     timers.live = live;
 
     // The cap keeps the first cells in cell order.
@@ -698,6 +721,127 @@ mod tests {
         assert!(ok(r#"{"version":1,"conducts_tag":"Conducts!","parts":[]}"#).is_err());
         assert!(ok(r#"{"version":1,"conducts_tag":"conducts","parts":[{"name":"lamp","kind":"sink"},{"name":"lamp","kind":"sink"}]}"#).is_err());
         assert!(Rules::from_json(r#"{"version":1,"conducts_tag":"conducts","parts":[]}"#, &n, &["gold".to_string()]).is_err());
+    }
+
+    #[test]
+    fn circuit_relay_delay_is_exactly_its_ticks() {
+        let names4: Vec<String> = names()[..4].to_vec();
+        for d in [1u8, 2, 4, 8] {
+            let text = format!(
+                r#"{{"version":1,"conducts_tag":"conducts","parts":[{{"name":"lever","kind":"source"}},{{"name":"relay","kind":"relay","delay":{d},"facing":"+x"}}]}}"#
+            );
+            let r = Rules::from_json(&text, &names4, &["copper".to_string()]).unwrap();
+            let mut f = Field::default();
+            f.put(&[[0, 0, 0]], LEVER);
+            f.put(&[[1, 0, 0]], COPPER);
+            f.put(&[[2, 0, 0]], RELAY);
+            f.put(&[[3, 0, 0]], COPPER);
+            let mut t = Timers::default();
+            tick(&mut f, &r, &mut t, &[[0, 0, 0]], 0);
+            for now in 1..=u64::from(d) {
+                tick(&mut f, &r, &mut t, &[], now);
+                let want = if now == u64::from(d) { CHARGE_MAX } else { 0 };
+                assert_eq!(f.charge([3, 0, 0]), want, "delay {d}, tick {now}");
+            }
+        }
+    }
+
+    #[test]
+    fn circuit_inverter_loop_runs_and_keeps_running() {
+        let r = rules();
+        let mut f = Field::default();
+        // an inverter facing +x at the origin; its output wire goes round a square back to its input
+        f.put(&[[0, 0, 0]], INVERTER);
+        f.put(&[[1, 0, 0], [1, 0, 1], [0, 0, 1], [-1, 0, 1], [-1, 0, 0]], COPPER);
+        let mut t = Timers::default();
+        // the charge it sends round turns its input on, so the output goes off: a period of two ticks
+        for now in 0..10u64 {
+            tick(&mut f, &r, &mut t, &[[0, 0, 0]], now);
+            assert_eq!(f.charge([1, 0, 0]) > 0, now % 2 == 1, "tick {now}");
+        }
+        assert!(!t.is_idle(), "the inverter keeps the solver busy");
+    }
+
+    #[test]
+    fn circuit_idle_once_a_relay_has_done_its_output() {
+        let r = rules();
+        let mut f = relay_scene();
+        let mut t = Timers::default();
+        assert!(t.is_idle(), "a new solver has nothing to carry");
+        tick(&mut f, &r, &mut t, &[[0, 0, 0]], 0);
+        assert!(!t.is_idle(), "the relay has an output due");
+        tick(&mut f, &r, &mut t, &[], 1);
+        tick(&mut f, &r, &mut t, &[], 2);
+        assert_eq!(f.charge([3, 0, 0]), CHARGE_MAX);
+        tick(&mut f, &r, &mut t, &[], 3);
+        assert!(f.charged.is_empty());
+        assert!(t.is_idle(), "no output, no kept part and no charge");
+    }
+
+    #[test]
+    fn circuit_unlisted_source_blocks_the_charge() {
+        let r = rules();
+        let mut f = Field::default();
+        // lever A is listed at the origin; lever B at x = 4 is not, so it neither takes nor passes charge
+        f.put(&[[0, 0, 0]], LEVER);
+        f.put(&row(1, 3), COPPER);
+        f.put(&[[4, 0, 0]], LEVER);
+        f.put(&row(5, 7), COPPER);
+        let mut t = Timers::default();
+        tick(&mut f, &r, &mut t, &[[0, 0, 0]], 0);
+        assert_eq!(f.charge([3, 0, 0]), 12);
+        assert_eq!(f.charge([4, 0, 0]), 0, "B is off");
+        assert!(row(5, 7).iter().all(|&c| f.charge(c) == 0), "nothing past B");
+    }
+
+    #[test]
+    fn circuit_source_order_does_not_change_the_answer() {
+        let r = rules();
+        let scene = || {
+            let mut f = Field::default();
+            f.put(&[[0, 0, 0], [0, 0, 2]], LEVER);
+            f.put(&[[1, 0, 0], [1, 0, 1], [1, 0, 2]], COPPER);
+            f
+        };
+        let forward = [[0, 0, 0], [0, 0, 2]];
+        let backward = [[0, 0, 2], [0, 0, 0], [0, 0, 0]];
+        let a = solve(&scene(), &r, &forward, 0, &mut Timers::default());
+        let b = solve(&scene(), &r, &backward, 0, &mut Timers::default());
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn circuit_sources_past_the_cap_are_off() {
+        let r = rules();
+        let mut f = Field::default();
+        // one lever more than a solve takes, in a row; the last in cell order is past the cap
+        let n = MAX_SOURCES + 1;
+        let levers: Vec<Cell> = (0..n as i32).map(|x| [x, 1, 0]).collect();
+        f.put(&levers, LEVER);
+        let changes = solve(&f, &r, &levers, 0, &mut Timers::default());
+        let charged: Vec<Cell> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Charge { cell, .. } => Some(*cell),
+                Change::Clear { .. } => None,
+            })
+            .collect();
+        assert_eq!(charged.len(), MAX_SOURCES);
+        assert!(!charged.contains(&[MAX_SOURCES as i32, 1, 0]), "the first past the cap is off");
+    }
+
+    #[test]
+    fn circuit_charges_at_most_max_charged_cells_a_solve() {
+        let r = rules();
+        let mut f = Field::default();
+        // a copper plane of 41,600 cells with a lever above every 16th cell: they reach more than the cap
+        let plane: Vec<Cell> = (0..260).flat_map(|x| (0..160).map(move |z| [x, 0, z])).collect();
+        f.put(&plane, COPPER);
+        let levers: Vec<Cell> = (0..260).step_by(16).flat_map(|x| (0..160).step_by(16).map(move |z| [x, 1, z])).collect();
+        f.put(&levers, LEVER);
+        let changes = solve(&f, &r, &levers, 0, &mut Timers::default());
+        assert_eq!(changes.len(), MAX_CHARGED);
     }
 
     #[test]

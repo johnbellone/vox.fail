@@ -57,6 +57,34 @@ async fn main() {
         }
     };
 
+    // data/circuits.json and data/works.json beside blocks.json, as vox-server reads them: every
+    // world this host makes gets the same rules
+    let circuits_path = blocks_path.with_file_name("circuits.json");
+    let circuits: Option<String> = match std::fs::read_to_string(&circuits_path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            eprintln!("vox-host: no {}: the worlds have no circuit parts", circuits_path.display());
+            None
+        }
+    };
+    let works_path = blocks_path.with_file_name("works.json");
+    let works = match std::fs::read_to_string(&works_path) {
+        Ok(text) => vox_server::Works::parse(&text).unwrap_or_else(|e| {
+            eprintln!("vox-host: {e}");
+            std::process::exit(2);
+        }),
+        Err(_) => {
+            eprintln!("vox-host: no {}: the worlds have no toggles", works_path.display());
+            vox_server::Works::default()
+        }
+    };
+    let configure = |db: PathBuf, pal: Vec<String>| {
+        let mut cfg = hosted_config(db, pal, &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
+        cfg.circuits_json = circuits.clone();
+        cfg.works = works.clone();
+        cfg
+    };
+
     let worlds: Vec<String> = args.windows(2).filter(|w| w[0] == "--world").map(|w| w[1].clone()).collect();
     if worlds.is_empty() && !args.iter().any(|a| a == "--atlas") {
         eprintln!("vox-host: name at least one world: --world void@7780 (or an --atlas)");
@@ -74,7 +102,7 @@ async fn main() {
         let (id, seed, alias) = parse_world(w).unwrap_or_else(|e| panic!("--world {w}: {e}"));
         let seed = seed.map(PathBuf::from).unwrap_or_else(|| game.join(format!("levels/{id}.json")));
         // the shared flags (caps, snapshots, ...) reach every world this way, instances and tiles too
-        let mut cfg = hosted_config(data_dir.join(format!("{id}.db")), palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
+        let mut cfg = configure(data_dir.join(format!("{id}.db")), palette.clone());
         cfg.name = id.clone();
         cfg.seed = std::fs::read_to_string(&seed).ok();
         if cfg.seed.is_none() {
@@ -91,7 +119,7 @@ async fn main() {
     let instances = args.iter().position(|a| a == "--instances").map(|i| {
         let dir = args.get(i + 1).filter(|v| !v.starts_with("--")).map_or_else(|| game.join("levels/dungeons"), PathBuf::from);
         let secret = std::env::var("VOX_WORLD_SECRET").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| panic!("--instances needs VOX_WORLD_SECRET (the directory's)"));
-        let base = hosted_config(":memory:", palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
+        let base = configure(":memory:".into(), palette.clone());
         let minutes = |k: &str, d: f64| arg(k).map_or(d, |v| v.parse().ok().filter(|m: &f64| m.is_finite() && *m >= 1.0).unwrap_or_else(|| panic!("{k} takes minutes, at least 1")));
         let count = |k: &str, d: usize| arg(k).map_or(d, |v| v.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| panic!("{k} takes a number")));
         Instances {
@@ -112,7 +140,7 @@ async fn main() {
             let (dims, seed) = rest.split_once('@').map_or((rest, "1"), |(d, s)| (d, s));
             let (wd, ht) = dims.split_once('x').unwrap_or_else(|| bad_atlas(a));
             let n = |s: &str| s.parse::<i32>().ok().filter(|n| *n > 0).unwrap_or_else(|| bad_atlas(a));
-            let base = hosted_config(data_dir.join(format!("atlas-{name}.db")), palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
+            let base = configure(data_dir.join(format!("atlas-{name}.db")), palette.clone());
             let snapshots = base.snapshots.is_some();
             Atlas { name: name.into(), seed: seed.parse().unwrap_or_else(|_| bad_atlas(a)), size: [n(wd), n(ht)], base, data: data_dir.clone(), snapshots }
         })

@@ -48,6 +48,8 @@ pub use connection::*;
 #[allow(unused_imports)]
 pub use world::*;
 pub use neighbours::Neighbour;
+// the toggle table a Config holds; the binaries read data/works.json into it (see works.rs)
+pub use works::Works;
 pub use snapshot::{Restore, SnapStore, list_snapshots, restore};
 
 use std::{

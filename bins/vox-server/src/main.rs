@@ -57,6 +57,27 @@ async fn main() {
     let mut cfg = vox_server::Config::new(arg("--db").unwrap_or_else(|| "world.db".into()), palette);
     cfg.block_size = vox_core::block_size(&blocks).expect("block palette");
     cfg.blocks_json = Some(blocks.clone());
+    // data/circuits.json and data/works.json beside blocks.json. A missing file is noted: no circuit
+    // parts, or no toggles. A works file that does not parse stops the server rather than run without it.
+    let circuits_path = blocks_path.with_file_name("circuits.json");
+    cfg.circuits_json = match std::fs::read_to_string(&circuits_path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            eprintln!("vox-server: no {}: the world has no circuit parts", circuits_path.display());
+            None
+        }
+    };
+    let works_path = blocks_path.with_file_name("works.json");
+    cfg.works = match std::fs::read_to_string(&works_path) {
+        Ok(text) => vox_server::Works::parse(&text).unwrap_or_else(|e| {
+            eprintln!("vox-server: {e}");
+            std::process::exit(2);
+        }),
+        Err(_) => {
+            eprintln!("vox-server: no {}: the world has no toggles", works_path.display());
+            vox_server::Works::default()
+        }
+    };
     cfg.far_classes = far_classes;
     cfg.name = arg("--name").unwrap_or_else(|| "void".into());
     // a new world starts as the void, the first world everyone enters
