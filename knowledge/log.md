@@ -1,3 +1,6 @@
+## 2026-12-02
+* **Update** [2026-12-02T01:54:56Z]: Updated concept `decisions/the-planet-and-limbo.md`. — Limbo phase built
+
 ## 2026-12-01
 * **Update** [2026-12-01T21:23:16Z]: Updated concept `architecture/worlds-catalogue.md`. — Planned changes from ADR 0007
 * **Update** [2026-12-01T21:23:16Z]: Updated concept `decisions/seamless-transitions.md`. — Amended by ADR 0007: the fall lands on home

@@ -3,7 +3,7 @@ type: Decision
 title: "Decision (proposed): The Planet, Limbo, and Worlds as Files (ADR 0007)"
 description: "The yard becomes home, a generated planet of 256 m tiles wrapping east-west with edge view, planet weather (seasons, storms) over local sims, RON world files; the Void becomes Limbo, the white place before (re)spawning; the orbit fall lands on home."
 tags: [decision, proposed, planet, terrain, generation, weather, limbo, format, worlds, atlas]
-generated: { by: agent/mcp, at: "2026-12-01T21:23:16Z" }
+generated: { by: agent/mcp, at: "2026-12-02T01:54:56Z" }
 status: draft
 ---
 
@@ -23,7 +23,8 @@ Source: docs/decisions/0007-the-planet-and-limbo.md, design docs/design/planet.m
 Pure integer functions of (seed, map x, z) in vox-core: planet map (continents, plates, erosion, rivers, climate base) -> regional -> local (today's base_height, biome shaping, relief); biomes from climate; per-chunk generation; places (hand-made pieces) set into the ground; edits-only storage; versions pinned (terrain::VERSION).
 
 ## Status
-Proposed; nothing built. Phases: Limbo (vox-pln.1, split into writer beads), world files (.2), generator (.3), planet (.4), edge view A/B (.5/.6), weather (.7), retarget the fall (.8).
+Phase 1 (Limbo, vox-pln.1) built 2026-12-02: Style::Limbo and a flat white sky; data/levels/limbo.json (build:false, limbo:true, respawn -> orbit :7784, wait 5 s, auto 60 s); ToServer::Respawn (protocol 15); --limbo :7780 flag sends falls and Respawn to Limbo; vox-host alias /w/void/; the Ember Gate in orbit's Hub (islands), the sea's Tide Door removed; directory renames void ids once (rename.rs). Decided in review: Limbo starts new (no void.db move: a world is seeded once). Respawn points: stub (Limbo's settings name the destination).
+Remaining phases: Phases: Limbo (vox-pln.1, split into writer beads), world files (.2), generator (.3), planet (.4), edge view A/B (.5/.6), weather (.7), retarget the fall (.8).
 
 # Related Concepts
 - [Seamless transitions](seamless-transitions.md): amended; the fall lands on home
