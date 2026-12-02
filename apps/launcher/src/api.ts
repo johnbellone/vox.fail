@@ -103,6 +103,52 @@ export function onGameExit(handler: (x: GameExit) => void): Promise<UnlistenFn> 
   return listen<GameExit>("game-exit", (e) => handler(e.payload));
 }
 
+/** What account_state and sign_in return: whether a credential is kept, and the account's name. */
+export interface AccountState {
+  signed_in: boolean;
+  name: string | null;
+}
+
+/** Whether a credential is kept in the system keychain. */
+export function accountState(): Promise<AccountState> {
+  return invoke<AccountState>("account_state");
+}
+
+/**
+ * Signs in through the system browser. Resolves when the sign-in is done and rejects when it is
+ * cancelled, runs out (five minutes) or fails.
+ */
+export function signIn(): Promise<AccountState> {
+  return invoke<AccountState>("sign_in");
+}
+
+/** Ends the sign-in that is waiting; the pending signIn() then rejects. */
+export function cancelSignIn(): Promise<void> {
+  return invoke<void>("cancel_sign_in");
+}
+
+export function signOut(): Promise<void> {
+  return invoke<void>("sign_out");
+}
+
+/** The `signed-out` event: the credential was refused or removed. */
+export function onSignedOut(handler: () => void): Promise<UnlistenFn> {
+  return listen<null>("signed-out", () => handler());
+}
+
+export type AccountView = "signed-out" | "signing-in" | "signed-in";
+
+/** Which of the three account controls to show. Pure: it makes no calls. */
+export function accountView(state: AccountState | null, signingIn: boolean): AccountView {
+  if (signingIn) return "signing-in";
+  return state?.signed_in ? "signed-in" : "signed-out";
+}
+
+/** The name to show for a signed-in account; the name may be missing from the saved file. */
+export function accountName(state: AccountState): string {
+  return state.name?.trim() || "your account";
+}
+
 export type PlayAction = "install" | "play" | "none";
 
 export interface PlayButton {

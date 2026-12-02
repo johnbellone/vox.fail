@@ -80,8 +80,8 @@ pub fn player_dir() -> Result<PathBuf, String> {
     .ok_or_else(|| "could not find the player's folder".to_string())
 }
 
-/// The command that starts the game. `token` is the launch code (`VOX_TOKEN`); sign-in is not
-/// built yet, so callers pass None. The code goes in the environment because the command line
+/// The command that starts the game. `token` is the launch code (`VOX_TOKEN`) from
+/// `account::launch_token`, or None for a guest start. The code goes in the environment because the command line
 /// shows in `ps`. `VOX_TOKEN_NOSAVE` keeps the client from saving it to disk.
 pub fn command(program: &Path, cwd: &Path, player_dir: &Path, token: Option<&str>) -> Command {
     let mut cmd = Command::new(program);

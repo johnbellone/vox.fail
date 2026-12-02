@@ -23,7 +23,14 @@ const CHANNELS = ["stable", "beta"];
 /** The lines of game output the page keeps; the launcher keeps the same number. */
 const KEEP_LINES = 500;
 
-export function Play() {
+interface Props {
+  /** Whether a player is signed in; if not, the game starts as a guest. */
+  signedIn: boolean;
+  /** A sign-in is waiting in the browser: Play waits too. */
+  locked: boolean;
+}
+
+export function Play({ signedIn, locked }: Props) {
   const [channel, setChannel] = useState("stable");
   const [state, setState] = useState<VersionsState | null>(null);
   const [installing, setInstalling] = useState<InstallProgress | null>(null);
@@ -124,12 +131,15 @@ export function Play() {
           {summary(state)}
         </Text>
         {button.note && <Text size="sm">{button.note}</Text>}
+        {!signedIn && (
+          <Text size="sm">You are not signed in. Sign in above to play as your character; without it you can join guest worlds only.</Text>
+        )}
         {state?.error && state.version && <Text size="sm" c="ember">{state.error}</Text>}
         {error && <Alert color="ember" title="Something went wrong">{error}</Alert>}
         {stopped && <Alert color="ember" title={stopped} />}
 
         <Group>
-          <Button onClick={press} disabled={button.action === "none" || installing !== null} loading={installing !== null}>
+          <Button onClick={press} disabled={button.action === "none" || installing !== null || locked} loading={installing !== null}>
             {button.label}
           </Button>
           <Button variant="default" onClick={showLog}>

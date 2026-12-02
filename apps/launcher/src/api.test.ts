@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { describeExit, describeUpdate, percent, playButton, type VersionsState } from "./api";
+import {
+  accountName,
+  accountView,
+  describeExit,
+  describeUpdate,
+  percent,
+  playButton,
+  type VersionsState,
+} from "./api";
 
 describe("describeUpdate", () => {
   test("says the launcher is current when there is no update", () => {
@@ -93,5 +101,32 @@ describe("percent", () => {
     expect(percent(5, 5)).toBe(100);
     expect(percent(9, 5)).toBe(100);
     expect(percent(1, 0)).toBe(0);
+  });
+});
+
+describe("accountView", () => {
+  test("shows Sign in before the first answer and when nobody is signed in", () => {
+    expect(accountView(null, false)).toBe("signed-out");
+    expect(accountView({ signed_in: false, name: null }, false)).toBe("signed-out");
+  });
+
+  test("shows the name and Sign out when signed in", () => {
+    expect(accountView({ signed_in: true, name: "Sam" }, false)).toBe("signed-in");
+  });
+
+  test("shows Signing in while a sign-in waits, whatever the state", () => {
+    expect(accountView({ signed_in: true, name: "Sam" }, true)).toBe("signing-in");
+    expect(accountView(null, true)).toBe("signing-in");
+  });
+});
+
+describe("accountName", () => {
+  test("uses the saved name", () => {
+    expect(accountName({ signed_in: true, name: " Sam " })).toBe("Sam");
+  });
+
+  test("falls back when the name is missing or blank", () => {
+    expect(accountName({ signed_in: true, name: null })).toBe("your account");
+    expect(accountName({ signed_in: true, name: "  " })).toBe("your account");
   });
 });

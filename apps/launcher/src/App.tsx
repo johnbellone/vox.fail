@@ -2,7 +2,7 @@
 // panel (Play.tsx) that installs and starts the game.
 
 import { Alert, Button, Container, Group, Paper, Stack, Text, Title } from "@mantine/core";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   checkUpdate,
   describeUpdate,
@@ -11,6 +11,7 @@ import {
   type LauncherInfo,
   type UpdateInfo,
 } from "./api";
+import { Account, type AccountStatus } from "./Account";
 import { Play } from "./Play";
 
 export function App() {
@@ -19,6 +20,8 @@ export function App() {
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [account, setAccount] = useState<AccountStatus>({ signedIn: false, signingIn: false });
+  const accountError = useCallback((message: string | null) => setError(message), []);
 
   useEffect(() => {
     launcherInfo().then(setInfo).catch((e: unknown) => setError(String(e)));
@@ -48,13 +51,16 @@ export function App() {
   return (
     <Container size="sm" py="xl">
       <Stack gap="lg">
-        <Group justify="space-between" align="baseline">
-          <Title order={1}>Vox</Title>
-          {info && (
-            <Text c="dimmed" size="sm">
-              Launcher {info.version} · {info.platform}
-            </Text>
-          )}
+        <Group justify="space-between" align="center">
+          <Group align="baseline" gap="md">
+            <Title order={1}>Vox</Title>
+            {info && (
+              <Text c="dimmed" size="sm">
+                Launcher {info.version} · {info.platform}
+              </Text>
+            )}
+          </Group>
+          <Account onStatus={setAccount} onError={accountError} />
         </Group>
 
         {error && (
@@ -87,7 +93,7 @@ export function App() {
           </Stack>
         </Paper>
 
-        <Play />
+        <Play signedIn={account.signedIn} locked={account.signingIn} />
       </Stack>
     </Container>
   );

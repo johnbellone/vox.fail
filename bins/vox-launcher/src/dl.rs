@@ -129,7 +129,7 @@ pub fn valid_channel(name: &str) -> Result<(), String> {
 /// Whether `url` may be fetched: https to any host, or in debug builds plain http to the loopback
 /// address a test server runs on. The URL is parsed, not matched by its start: a prefix match
 /// would take `http://127.0.0.1:1@evil.example/` (host `evil.example`) for a local address.
-fn url_ok(url: &str, allow_local: bool) -> bool {
+pub(crate) fn url_ok(url: &str, allow_local: bool) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
     };
@@ -151,13 +151,10 @@ fn url_ok(url: &str, allow_local: bool) -> bool {
 /// `VOX_RELEASE_PUBKEY` at run time, for local testing. A release build ignores both, so nothing
 /// in a player's environment can point it at another server or key.
 pub fn config() -> Result<Dl, String> {
-    let mut base = BASE.to_string();
+    let base = base_url();
     let mut key_hex = option_env!("VOX_RELEASE_PUBKEY").map(str::to_string);
     #[cfg(debug_assertions)]
     {
-        if let Ok(b) = std::env::var("VOX_DL_BASE") {
-            base = b;
-        }
         if let Ok(k) = std::env::var("VOX_RELEASE_PUBKEY") {
             key_hex = Some(k);
         }
@@ -167,6 +164,16 @@ pub fn config() -> Result<Dl, String> {
         .ok_or_else(|| NO_KEY.to_string())?;
     let key = verifying_key_from_hex(&key_hex).map_err(|e| format!("the release key: {e}"))?;
     Dl::new(&base, key, cfg!(debug_assertions))
+}
+
+/// The server's address: vox.fail, or in a debug build `VOX_DL_BASE`. The sign-in (`account`)
+/// reads it from here too, so one setting points the launcher at a local server.
+pub fn base_url() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(b) = std::env::var("VOX_DL_BASE") {
+        return b;
+    }
+    BASE.to_string()
 }
 
 /// Why a read of the index failed: the network (no retry) or its signature check (one retry).

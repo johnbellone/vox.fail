@@ -35,6 +35,11 @@
     ]
   },
   "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["vox"]
+      }
+    },
     "updater": {
       "pubkey": "REPLACE_WITH_TAURI_UPDATER_PUBKEY",
       "endpoints": ["https://vox.fail/dl/launcher/latest.json"]

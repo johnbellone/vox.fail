@@ -22,9 +22,14 @@ The page calls only the commands in `bins/vox-launcher/src/lib.rs` (`src/api.ts`
 
 - `launcher_info`, `check_update`, `install_update`: the launcher's own version and updates.
 - `versions_state`, `install_channel`, `start_game`, `game_log_tail`: the game (`src/Play.tsx`).
+- `account_state`, `sign_in`, `cancel_sign_in`, `sign_out`: the account (`src/Account.tsx`). Sign-in
+  opens the system browser; the credential is kept in the system keychain by Rust and never
+  reaches the page.
 
-It listens to three events from Rust: `install-progress`, `game-line` and `game-exit`. It makes no
-network requests of its own; the updater and every download run in Rust.
+It listens to four events from Rust: `install-progress`, `game-line`, `game-exit` and
+`signed-out`. It makes no network requests of its own; the updater, the sign-in and every
+download run in Rust. The page has no plugin permissions: the browser opener, the `vox://` deep
+link and the single-instance plugin are used from Rust only.
 
 ## Trying the Play panel against a local server
 
@@ -33,3 +38,11 @@ digits) and downloads only from `https://vox.fail`. Without a key, the Play pane
 build has no release key". A debug build (`cargo run` or `cargo tauri dev`) also reads
 `VOX_RELEASE_PUBKEY` and `VOX_DL_BASE` (for example `http://127.0.0.1:8000`) from the
 environment. Over http only `127.0.0.1` and `localhost` are accepted. A release build ignores both.
+
+## Trying the sign-in against a local directory
+
+A debug build also reads `VOX_DL_BASE` for the sign-in, so the same setting that points the Play
+panel at a local server points the sign-in at a local directory (for example
+`http://127.0.0.1:7700`). The browser still opens that address's `/launcher` page. On Linux a debug
+build registers the `vox://` scheme for itself when it starts. The credential needs a keychain
+service: on Linux, the Secret Service (GNOME Keyring or KWallet) on the session bus.

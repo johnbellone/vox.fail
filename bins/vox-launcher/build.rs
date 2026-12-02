@@ -11,6 +11,10 @@ fn main() {
             "install_channel",
             "start_game",
             "game_log_tail",
+            "account_state",
+            "sign_in",
+            "cancel_sign_in",
+            "sign_out",
         ]),
     ))
     .expect("tauri build script failed");

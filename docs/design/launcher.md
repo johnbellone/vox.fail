@@ -1,6 +1,6 @@
 # Design: the desktop launcher
 
-- **Status:** being built (phases 1 and 2 built; see the phase list), 2026-12-01
+- **Status:** being built (phases 1 and 2 built, phase 3's sign-in built; see the phase list), 2026-12-01
 - **Decisions:** [ADR 0007](../decisions/0007-launcher-updates-and-links.md) (release key, `vox://`)
 - **Builds on:** [signed release downloads](../help/verify-downloads.md) (`tools/release/pack.py`),
   [cloudflare-hosting.md](cloudflare-hosting.md) (the edge Worker, R2), the launch code
@@ -167,7 +167,8 @@ prefix. The launcher's own updates are under `launcher/` (`launcher/latest.json`
 - **Start:** reads the signed index (so it needs the network), refuses a version whose protocol
   differs from the worlds' (an unknown protocol does not block), and runs
   `versions/<id>/<entry>` there with `VOX_HOME` set to the player's folder and
-  `VOX_TOKEN_NOSAVE=1`. `VOX_TOKEN` is set only once sign-in exists (phase 3).
+  `VOX_TOKEN_NOSAVE=1`. `VOX_TOKEN` is the launch token when a player is signed in (see
+  "Sign-in"); a guest start has none.
 - **Output:** the last 500 lines of stdout and stderr, each scrubbed, are kept and sent to the page
   as `game-line`; the exit is `game-exit` (no code when a signal ended the game). "Show vox.log"
   reads the last 200 lines of `vox.log` in the player's folder.
@@ -188,7 +189,7 @@ to a signed-in browser session. The launcher needs to keep a player signed in fo
 day without keeping a password:
 
 1. The launcher makes a random `state` and a PKCE verifier, starts a loopback listener on
-   `127.0.0.1:<port>`, and opens the system browser at `https://vox.fail/launcher/link?...`.
+   `127.0.0.1:<port>`, and opens the system browser at `https://vox.fail/launcher?...`.
 2. The page (signed in as usual) asks the directory for a one-time code (new
    `POST /api/launcher/code`). The browser is sent to `http://127.0.0.1:<port>/cb?code&state`.
 3. The launcher exchanges the code and its verifier (new `POST /api/launcher/session`) for a
@@ -197,6 +198,39 @@ day without keeping a password:
    `POST /api/launcher/token`, the same answer as `/api/token`).
 
 The credential is kept in the OS keychain (`keyring` crate).
+
+**As built** (`bins/vox-launcher/src/account.rs`):
+
+- **Browser:** the page is `https://vox.fail/launcher?port&state&challenge&device`. The verifier is
+  64 characters of `[A-Za-z0-9-._~]`, the challenge its SHA-256 in unpadded base64url, the state 32
+  random bytes in base64url; all from the system's random numbers. The device name is the
+  computer's name (`COMPUTERNAME`, `HOSTNAME` or `/etc/hostname`), cut to 64 characters, or "This
+  computer". Only a debug build reads another address, from `VOX_DL_BASE`.
+- **Listener:** `127.0.0.1` on a free port, for at most five minutes, one sign-in at a time. It
+  reads at most 8 KiB and answers only `GET /cb?code&state` with the pending state (compared in
+  constant time); everything else gets a 404 and the wait goes on. Each connection is answered on
+  its own thread, so an idle one does not hold up the callback. Redirects are never followed
+  when the launcher posts a code or a credential.
+- **Keychain:** service `fail.vox.launcher`, account `device`. The account's name, which is not
+  secret, is in `account.json` in the launcher's data folder. If the keychain refuses the
+  credential, the launcher signs the device out again on the server.
+- **`vox://`:** `tauri-plugin-deep-link` registers the scheme and `tauri-plugin-single-instance`
+  hands a link to the running launcher. `vox://login/cb?code&state` finishes the pending sign-in
+  only with the pending state. Every other link, the old `vox://login/<token>` included, only
+  brings the window forward. The log keeps a link's scheme and host, never its path or query.
+  A Linux debug build registers the scheme itself at start.
+- **Start:** with a credential, the launcher posts it to `/api/launcher/token` just before it
+  starts the game and passes the token as `VOX_TOKEN`. A 401 removes the credential and the saved
+  name, sends `signed-out` to the page and refuses the start ("signed out: sign in again"). With
+  no credential the game starts without a token, so only guest worlds work; the page says so. If
+  the keychain cannot be read and no account is saved, the start is a guest start and the log says
+  why; with a saved account the start is refused.
+- **Sign out:** posts `/api/launcher/signout` (a network failure is ignored), removes both, sends
+  `signed-out`.
+- **Page:** no plugin permissions. The opener, deep-link and single-instance plugins are Rust
+  only; the page has the commands `account_state`, `sign_in`, `cancel_sign_in` and `sign_out`.
+- **Linux build:** the keychain's Secret Service client needs `libdbus-1-dev` (added to the CI
+  launcher job).
 
 The launch code goes to the client in the environment (`VOX_TOKEN`), not on the command line,
 where other users of the machine can see it with `ps`. **New:** `VOX_TOKEN_NOSAVE=1` tells the
@@ -317,7 +351,7 @@ The directory keeps packs, next to `structures`:
    - the Tauri shell and self-update;
    - install, check and start a version, and show its logs;
    - `VOX_TOKEN_NOSAVE` in the client.
-3. **Sign-in and profiles:** the loopback flow and device credentials, the keychain, `vox://`,
+3. **Sign-in and profiles:** (sign-in, the keychain and `vox://` built; profiles not) the loopback flow and device credentials, the keychain, `vox://`,
    profiles as flags.
 4. **Packaging:** `launcher.yml` and installers; the scheme moves off the client's Info.plist.
 5. **Resource packs:** `--pack`, the pack format, local install.

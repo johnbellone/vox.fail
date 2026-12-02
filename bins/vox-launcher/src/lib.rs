@@ -1,9 +1,11 @@
 //! The launcher's Tauri shell: one window that shows the launcher's version, checks for and
 //! installs the launcher's own updates, and installs, checks and starts a game version. The
 //! page is apps/launcher. The page can call only the commands here (see
-//! capabilities/default.json); the updater plugin and every download are Rust only, so the page
-//! never reaches the network itself. The downloads are in `dl`, the game process in `game`.
+//! capabilities/default.json); the updater, opener and deep-link plugins and every download are
+//! Rust only, so the page never reaches the network itself. The downloads are in `dl`, the game
+//! process in `game`, the sign-in, the keychain and `vox://` links in `account`.
 
+pub mod account;
 pub mod dl;
 pub mod game;
 
@@ -261,6 +263,7 @@ async fn start_game(app: AppHandle, channel: String) -> Result<(), String> {
     let platform = this_platform()?;
     let dirs = dl::Dirs::new(data_dir(&app)?);
     let handle = app.clone();
+    let root = dirs.root().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let launcher = handle.state::<Launcher>();
         let events = handle.clone();
@@ -276,29 +279,48 @@ async fn start_game(app: AppHandle, channel: String) -> Result<(), String> {
                 let _ = events.emit("game-exit", exit);
             }
         });
-        start_channel(
-            &launcher,
-            &dirs,
-            platform,
-            &channel,
-            sink,
-            &|msg| log_line(&handle, msg),
-        )
+        // Asked just before the start, so the token is as fresh as it can be. A refused
+        // credential is gone by the time this returns, and the page is told.
+        let token = || -> Result<Option<String>, String> {
+            let api = account::Api::new(&dl::base_url())?;
+            let log = |m: &str| log_line(&handle, m);
+            account::launch_token(&account::OsKeychain, &api, &root, &log).map_err(|e| {
+                if e == account::LaunchError::SignedOut {
+                    log_line(&handle, "the launch token was refused: signed out");
+                    let _ = handle.emit("signed-out", ());
+                }
+                e.message()
+            })
+        };
+        start_channel(&launcher, &dirs, platform, &channel, sink, &token, &|msg| {
+            log_line(&handle, msg)
+        })
     })
     .await
     .map_err(|e| fail(&app, "start", e))?
-    .map_err(|e| fail(&app, "start", e))
+    // The sign-in message is shown as it is, without "start failed:" in front.
+    .map_err(|e| {
+        if e == account::SIGNED_OUT {
+            e
+        } else {
+            fail(&app, "start", e)
+        }
+    })
 }
 
 /// The part of `start_game` that can be tested without the app: the install lock, the checks,
 /// the start. The install lock is held until the start is recorded, so an install cannot replace
-/// the version in between. `log` gets the lines for the launcher's log.
+/// the version in between. `token` gives the launch token for the player who is signed in (none
+/// for a guest start, an error to refuse the start); it is asked once the checks pass, and while
+/// the install lock is held, so an install asked for meanwhile is refused until the start is
+/// recorded. `log` gets the lines for the launcher's log.
 fn start_channel(
     launcher: &Launcher,
     dirs: &dl::Dirs,
     platform: Platform,
     channel: &str,
     sink: Arc<dyn Fn(game::Event) + Send + Sync>,
+    token: &dyn Fn() -> Result<Option<String>, String>,
     log: &dyn Fn(&str),
 ) -> Result<(), String> {
     let _one_at_a_time = match launcher.install.try_lock() {
@@ -325,8 +347,7 @@ fn start_channel(
     let program = install::entry_path(&dirs.versions(), &manifest)
         .map_err(|e| format!("the entry is refused: {e}"))?;
     let cwd = dirs.versions().join(&version.id);
-    // No launch code until sign-in is built (phase 3 of docs/design/launcher.md).
-    let token: Option<String> = None;
+    let token = token()?;
     let command = game::command(&program, &cwd, &game::player_dir()?, token.as_deref());
     // Recorded before the start, so the next install keeps this version for rollback. A failure
     // here does not stop the game: the record only decides what an install keeps.
@@ -336,6 +357,90 @@ fn start_channel(
     launcher.game.start(command, sink)?;
     log(&format!("started {}", version.id));
     Ok(())
+}
+
+/// Whether a credential is kept, and the account's name.
+#[tauri::command]
+async fn account_state(app: AppHandle) -> Result<account::AccountState, String> {
+    let root = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || account::state(&account::OsKeychain, &root))
+        .await
+        .map_err(|e| fail(&app, "account", e))
+}
+
+/// Signs in through the system browser; answers when the sign-in is done, cancelled or timed
+/// out. One at a time.
+#[tauri::command]
+async fn sign_in(app: AppHandle) -> Result<account::AccountState, String> {
+    let root = data_dir(&app)?;
+    let handle = app.clone();
+    let name = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let api = account::Api::new(&dl::base_url())?;
+        let open = |url: &str| {
+            use tauri_plugin_opener::OpenerExt;
+            handle
+                .opener()
+                .open_url(url, None::<&str>)
+                .map_err(|e| e.to_string())
+        };
+        let pending = handle.state::<account::Account>();
+        let name = account::sign_in_waiting(&pending, &account::OsKeychain, &api, &root, &open)?;
+        log_line(&handle, "signed in");
+        Ok(name)
+    })
+    .await
+    .map_err(|e| fail(&app, "sign-in", e))?
+    .map_err(|e| fail(&app, "sign-in", e))?;
+    // A link may have finished the sign-in while the window was behind the browser.
+    focus_main(&app);
+    Ok(account::AccountState {
+        signed_in: true,
+        name: Some(name),
+    })
+}
+
+/// Ends the sign-in that is waiting, if any.
+#[tauri::command]
+fn cancel_sign_in(pending: tauri::State<account::Account>) {
+    pending.cancel();
+}
+
+/// Forgets the credential here and tells the server (a network failure does not stop it).
+#[tauri::command]
+async fn sign_out(app: AppHandle) -> Result<(), String> {
+    let root = data_dir(&app)?;
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let api = account::Api::new(&dl::base_url())?;
+        account::sign_out(&account::OsKeychain, &api, &root)
+    })
+    .await
+    .map_err(|e| fail(&app, "sign-out", e))?;
+    let _ = app.emit("signed-out", ());
+    log_line(&app, "signed out");
+    result.map_err(|e| fail(&app, "sign-out", e))
+}
+
+/// Brings the window forward, for a `vox://` link or a second start.
+fn focus_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// A `vox://` link: the window comes forward, and the link finishes the pending sign-in only if
+/// it carries that sign-in's state. Any other link does nothing more. The log has the link's
+/// host only: the old `vox://login/<token>` form has a token in its path.
+fn handle_link(app: &AppHandle, link: &str) {
+    focus_main(app);
+    let took = app.state::<account::Account>().deliver(link);
+    let what = if took {
+        "finished the sign-in"
+    } else {
+        "ignored"
+    };
+    log_line(app, &format!("link {} {what}", account::link_label(link)));
 }
 
 /// The last lines of the game's own log, `vox.log` in the player's folder.
@@ -351,8 +456,34 @@ fn scrub_text(text: &str) -> String {
 
 pub fn run() {
     tauri::Builder::default()
+        // First, so a second start hands its link to the running launcher and quits.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main(app);
+        }))
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Launcher::default())
+        .manage(account::Account::default())
+        .setup(|app| {
+            use tauri_plugin_deep_link::DeepLinkExt;
+            // An unbundled debug run has no installed scheme handler of its own.
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            app.deep_link().register_all()?;
+            let handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    handle_link(&handle, url.as_str());
+                }
+            });
+            // The link the launcher was started with (Windows and Linux pass it as an argument).
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for url in urls {
+                    handle_link(app.handle(), url.as_str());
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             launcher_info,
             check_update,
@@ -360,7 +491,11 @@ pub fn run() {
             versions_state,
             install_channel,
             start_game,
-            game_log_tail
+            game_log_tail,
+            account_state,
+            sign_in,
+            cancel_sign_in,
+            sign_out
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Vox launcher");
@@ -434,6 +569,10 @@ mod tests {
             "allow-install-channel",
             "allow-start-game",
             "allow-game-log-tail",
+            "allow-account-state",
+            "allow-sign-in",
+            "allow-cancel-sign-in",
+            "allow-sign-out",
         ];
         want.sort_unstable();
         assert_eq!(got, want);
@@ -460,11 +599,34 @@ mod tests {
             Platform::WindowsX64,
             "stable",
             sink,
+            &|| panic!("no token is asked while an install holds the lock"),
             &|_| {},
         )
         .unwrap_err();
         assert_eq!(err, "an install is running");
         assert!(!launcher.game.is_running());
+    }
+
+    #[test]
+    fn the_deep_link_scheme_is_vox_and_no_plugin_is_given_to_the_page() {
+        let c = conf();
+        assert_eq!(
+            c["plugins"]["deep-link"]["desktop"]["schemes"],
+            serde_json::json!(["vox"])
+        );
+        let cap = include_str!("../capabilities/default.json");
+        for plugin in [
+            "opener",
+            "deep-link",
+            "single-instance",
+            "updater",
+            "keyring",
+        ] {
+            assert!(
+                !cap.contains(&format!("{plugin}:")),
+                "the page may use {plugin}"
+            );
+        }
     }
 
     #[test]
