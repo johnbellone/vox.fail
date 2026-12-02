@@ -52,10 +52,12 @@ async fn main() {
             vox_core::palette_names(&blocks).expect("block palette")
         }
     };
+    // the far field's classes read the palette, so they are made before the palette moves into the config
+    let far_classes = vox_core::octree::Classes::from_palette(&palette, &blocks).unwrap_or_default();
     let mut cfg = vox_server::Config::new(arg("--db").unwrap_or_else(|| "world.db".into()), palette);
     cfg.block_size = vox_core::block_size(&blocks).expect("block palette");
     cfg.blocks_json = Some(blocks.clone());
-    cfg.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
+    cfg.far_classes = far_classes;
     cfg.name = arg("--name").unwrap_or_else(|| "void".into());
     // a new world starts as the void, the first world everyone enters
     let seed = arg("--seed").map(PathBuf::from).unwrap_or_else(|| data.join("levels/void.json"));
