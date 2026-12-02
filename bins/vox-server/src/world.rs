@@ -67,6 +67,59 @@ fn sim_ticks_due(behind: Duration) -> (u32, Duration) {
     (due, tick * due)
 }
 
+/// Puts the stored chunks (the `chunks` table) into `world`, each in place of what it had there.
+fn load_chunks(db: &Connection, world: &mut World) -> Result<(), String> {
+    let e = |e: rusqlite::Error| e.to_string();
+    let mut q = db.prepare("SELECT x, y, z, version, data FROM chunks").map_err(e)?;
+    let rows = q
+        .query_map([], |r| Ok((ChunkKey([r.get(0)?, r.get(1)?, r.get(2)?]), r.get::<_, u32>(3)?, r.get::<_, Vec<u8>>(4)?)))
+        .map_err(e)?;
+    for row in rows {
+        let (k, version, data) = row.map_err(e)?;
+        world.put_chunk(k, Chunk::decode(&data, version)?);
+    }
+    Ok(())
+}
+
+/// The entities of a planet's place, as they stand on its tile: moved by the place's origin
+/// `shape.at`. Its Settings and Spawn stay out: the tile's own settings stand, and its spawn is the
+/// place's floor (see `open`). Portals, objectives and props move. A node or a biome paint is left
+/// out with a note: a node names its parent by entity id, and a paint is on the 4 m cell grid, so
+/// neither moves by a whole number here yet.
+fn place_components(shape: &vox_core::planet::PlaceShape, level: &vox_format::level::Level) -> Vec<Component> {
+    let at = shape.at;
+    let mut out = Vec::new();
+    for c in level.components() {
+        let moved = match c {
+            Component::Portal(mut p) => {
+                p.at = moved_by(p.at, at);
+                Component::Portal(p)
+            }
+            Component::Objective(mut o) => {
+                o.at = moved_by(o.at, at);
+                Component::Objective(o)
+            }
+            Component::Prop(mut p) => {
+                // a prop's position is in 5 cm units, so the origin is scaled to them
+                let units = vox_core::entity::PROP_UNITS_PER_BLOCK;
+                p.at = std::array::from_fn(|i| p.at[i].saturating_add(at[i].saturating_mul(units)));
+                Component::Prop(p)
+            }
+            Component::Settings(_) | Component::Spawn(_) => continue,
+            other => {
+                eprintln!("place {}: a {} is left out (not moved onto a tile)", shape.name, other.name());
+                continue;
+            }
+        };
+        out.push(moved);
+    }
+    out
+}
+
+fn moved_by(p: [f32; 3], at: [i32; 3]) -> [f32; 3] {
+    [p[0] + at[0] as f32, p[1] + at[1] as f32, p[2] + at[2] as f32]
+}
+
 impl WorldState {
     pub(super) fn open(mut cfg: Config) -> Result<WorldState, String> {
         let e = |e: rusqlite::Error| e.to_string();
@@ -92,6 +145,11 @@ impl WorldState {
             && let Some(b) = level_bounds
         {
             cfg.bounds = b;
+        }
+        // a planet's tile runs from 128 m (-512 blocks of 0.25 m) below the sea to 640 m (2560
+        // blocks) above it; the planet's ground stays inside
+        if cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) {
+            cfg.bounds = vox_core::Bounds { lo: [-512, -512, -512], hi: [512, 2560, 512] };
         }
         // a log from before accounts were recorded gets the column (the table is kept as it is)
         crate::entities::ensure_account_column(&db, "edits")?;
@@ -131,7 +189,18 @@ impl WorldState {
         };
         let mut world = World::new(cfg.bounds, cfg.palette.len() as u16);
         let mut dirty = HashSet::new();
-        if fresh && let Some(t) = &cfg.tile {
+        if let Some(t) = cfg.tile.as_ref().filter(|t| t.planet.is_some()) {
+            // a planet's tile: its ground is made on every open and never stored, so it is not in
+            // `dirty`. The places on it go over the ground, and then the stored chunks (only the
+            // ones changed) go over those.
+            vox_core::terrain::fill(&mut world, t, &cfg.palette);
+            for (shape, level) in cfg.places.iter().filter(|(s, _)| s.tile == t.at) {
+                level.overlay(&mut world, &cfg.palette, shape.at).map_err(|err| format!("place {}: {err}", shape.name))?;
+            }
+            if !fresh {
+                load_chunks(&db, &mut world)?;
+            }
+        } else if fresh && let Some(t) = &cfg.tile {
             vox_core::terrain::fill(&mut world, t, &cfg.palette);
             dirty.extend(world.keys());
         } else if fresh {
@@ -143,16 +212,7 @@ impl WorldState {
                 dirty.extend(world.keys());
             }
         } else {
-            let mut q = db.prepare("SELECT x, y, z, version, data FROM chunks").map_err(e)?;
-            let rows = q
-                .query_map([], |r| {
-                    Ok((ChunkKey([r.get(0)?, r.get(1)?, r.get(2)?]), r.get::<_, u32>(3)?, r.get::<_, Vec<u8>>(4)?))
-                })
-                .map_err(e)?;
-            for row in rows {
-                let (k, version, data) = row.map_err(e)?;
-                world.put_chunk(k, Chunk::decode(&data, version)?);
-            }
+            load_chunks(&db, &mut world)?;
         }
         // states after the chunks: a chunk put clears its states. A row that doesn't read is
         // logged and left out (it stays in the table), and the open goes on.
@@ -175,9 +235,15 @@ impl WorldState {
                 }
             }
         }
-        let spawn = match world.ground(0, 0, cfg.bounds.hi[1] - 1) {
-            Some(y) => [0.5, y as f32, 0.5],
-            None => [0.5, 0.0, 0.5],
+        // a planet's tile starts on its first place, standing on the place's floor; any other world
+        // starts on the ground under (0, 0)
+        let on_place = cfg.tile.as_ref().filter(|t| t.planet.is_some()).and_then(|t| cfg.places.iter().find(|(s, _)| s.tile == t.at));
+        let spawn = match on_place {
+            Some((s, _)) => [s.at[0] as f32 + 0.5, s.at[1].saturating_add(s.floor).saturating_add(1) as f32, s.at[2] as f32 + 0.5],
+            None => match world.ground(0, 0, cfg.bounds.hi[1] - 1) {
+                Some(y) => [0.5, y as f32, 0.5],
+                None => [0.5, 0.0, 0.5],
+            },
         };
         let set: serde_json::Value = serde_json::from_str(&settings).unwrap_or_default();
         let ground = ground_of(&set, cfg.block_size);
@@ -199,6 +265,12 @@ impl WorldState {
             } else {
                 Vec::new()
             };
+            // a planet's tile also takes the entities of the places on it, moved to where they are
+            if let Some(t) = cfg.tile.as_ref().filter(|t| t.planet.is_some()) {
+                for (shape, level) in cfg.places.iter().filter(|(s, _)| s.tile == t.at) {
+                    seed.extend(place_components(shape, level));
+                }
+            }
             seed.push(Component::Spawn(Spawn { at: spawn, yaw: 0.0 }));
             ents.seed(seed);
         }
@@ -490,9 +562,12 @@ impl WorldState {
         if self.clear_state_table {
             t.execute("DELETE FROM chunk_state", []).map_err(e)?;
         }
+        // a planet's tile keeps an emptied chunk as a row: its ground is made again on every open,
+        // so only a row can say the chunk is air. Other worlds drop an empty chunk's row.
+        let keep_empty = self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some());
         for &k in self.dirty.iter() {
             match self.world.chunk(k) {
-                Some(c) if !c.is_empty() => {
+                Some(c) if keep_empty || !c.is_empty() => {
                     t.execute(
                         "INSERT OR REPLACE INTO chunks(x, y, z, version, data) VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![k.0[0], k.0[1], k.0[2], c.version, c.encode()],

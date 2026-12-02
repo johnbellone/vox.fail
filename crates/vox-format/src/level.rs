@@ -27,6 +27,7 @@ use vox_core::{
     Bounds, CHUNK, Chunk, ChunkKey, World,
     entity::{Component, Settings},
     level as json_level,
+    planet::Params,
 };
 
 use crate::{
@@ -62,6 +63,12 @@ const MAX_ZONES: usize = 4096;
 /// a level needs; it bounds what a folder can make a read take.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_ZONE_BYTES: u64 = 1 << 30;
+/// The planet's numbers, beside `world.ron` in a planet's folder (see [`Params`]).
+#[cfg(not(target_arch = "wasm32"))]
+const PLANET_FILE: &str = "planet.ron";
+/// Most places a planet's `world.ron` may list (the planet takes at most this many).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PLACES: usize = 64;
 
 /// What a world folder's `world.ron` says. Blocks are not here: they are in the zones.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -81,6 +88,41 @@ pub struct WorldFile {
     /// [`vox_core::level::entities`] gives them. The settings are not here: see `settings`.
     #[serde(default)]
     pub entities: Vec<Component>,
+    /// What makes the ground, when a generator does (a planet). A hand-built world has none, and
+    /// its `world.ron` then says nothing about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator: Option<Generator>,
+    /// The hand-made places set into a planet's ground, in the order they are listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<PlaceRef>,
+}
+
+/// What makes a world's ground, from `world.ron`'s `generator`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum Generator {
+    /// A planet (`vox_core::planet`, ADR 0007): its seed, its size in tiles (east to west, then
+    /// north to south), and the version of the code it was made for. Its numbers are in
+    /// `planet.ron` beside `world.ron`.
+    Planet { seed: u64, size: [i32; 2], version: u32 },
+}
+
+/// A hand-made place in a planet, from `world.ron`'s `places`: another world folder, set into a
+/// tile. `world` names a folder beside this one (`"yard"` is `<worlds>/yard`). The place's origin
+/// is `at`, in its tile's blocks. Its own y is `y`, or else the one that puts its `floor` on the
+/// ground under the origin. The ground round it eases to the generated ground over `blend` blocks.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PlaceRef {
+    pub name: String,
+    pub world: String,
+    pub tile: [i32; 2],
+    pub at: [i32; 2],
+    #[serde(default)]
+    pub y: Option<i32>,
+    /// The top of the place's ground, in its own y (the yard's grass top is -1).
+    pub floor: i32,
+    pub blend: i32,
+    /// The biome inside the footprint, by name (`data/biomes.json`).
+    pub biome: String,
 }
 
 /// A world: what `world.ron` says, and its zones' blocks.
@@ -89,6 +131,9 @@ pub struct Level {
     pub file: WorldFile,
     /// Sorted by key, each non-empty.
     pub zones: Vec<Zone>,
+    /// A planet's numbers, from `planet.ron` (the defaults when the file is absent). `None` for
+    /// a world with no planet generator.
+    pub params: Option<Params>,
 }
 
 impl Level {
@@ -139,8 +184,11 @@ impl Level {
                 palette: palette.to_vec(),
                 settings,
                 entities,
+                generator: None,
+                places: Vec::new(),
             },
             zones,
+            params: None,
         })
     }
 
@@ -168,6 +216,17 @@ impl Level {
     /// as it is: the folder's chunks hold the blocks, so a fresh world gets exactly them.
     /// Returns how many blocks were set.
     pub fn fill(&self, world: &mut World, palette: &[String]) -> Result<usize, Error> {
+        self.put(world, palette, [0; 3])
+    }
+
+    /// Like [`Level::fill`], with every block `offset` from where the folder has it: how a place
+    /// goes into a planet's tile. Air is left out (as `fill` leaves it), so the ground round the
+    /// place stays. Cells outside `world.bounds` are skipped.
+    pub fn overlay(&self, world: &mut World, palette: &[String], offset: [i32; 3]) -> Result<usize, Error> {
+        self.put(world, palette, offset)
+    }
+
+    fn put(&self, world: &mut World, palette: &[String], offset: [i32; 3]) -> Result<usize, Error> {
         // ids are u16, so a build's palette longer than that can't be numbered
         if palette.len() > usize::from(u16::MAX) {
             return Err(Error("a palette of more than 65535 blocks".into()));
@@ -190,7 +249,10 @@ impl Level {
             for (k, chunk) in z.decode_chunks()? {
                 // the chunk's lowest block in i64: a key from a folder can be any i32, and
                 // key * 32 overflows i32 (ChunkKey::origin would panic in a debug build)
-                let origin = k.0.map(|v| i64::from(v) * i64::from(CHUNK));
+                let mut origin = k.0.map(|v| i64::from(v) * i64::from(CHUNK));
+                for (o, d) in origin.iter_mut().zip(offset) {
+                    *o = o.checked_add(i64::from(d)).ok_or_else(|| Error("a place's offset is too far out".into()))?;
+                }
                 if !box_overlaps(origin, &world.bounds) {
                     continue;
                 }
@@ -200,7 +262,8 @@ impl Level {
                             let Some(c) = cell_in(origin, [x, y, dz], &world.bounds) else {
                                 continue;
                             };
-                            let id = chunk.get(c);
+                            // read at the folder's own cell (chunk-local), not where it lands
+                            let id = chunk.get([x, y, dz]);
                             if id == 0 {
                                 continue;
                             }
@@ -224,6 +287,10 @@ impl Level {
     pub fn write_dir(&self, dir: &Path) -> Result<(), Error> {
         let zones_dir = dir.join(ZONES_DIR);
         fs::create_dir_all(&zones_dir)?;
+        // planet.ron belongs to a planet and only to one: what is written must read back the same
+        if self.file.generator.is_some() != self.params.is_some() {
+            return Err(Error("a planet's tuning (params) goes with a generator, and only with one".into()));
+        }
         let text = ron::ser::to_string_pretty(&self.file, ron::ser::PrettyConfig::default())
             .map_err(|e| Error(format!("{WORLD_FILE}: {e}")))?;
         let mut keep = std::collections::BTreeSet::new();
@@ -238,6 +305,20 @@ impl Level {
             keep.insert(name);
         }
         fs::write(dir.join(WORLD_FILE), text)?;
+        // a planet's numbers go beside world.ron; a level without them has no planet.ron to keep
+        let planet_path = dir.join(PLANET_FILE);
+        match &self.params {
+            Some(p) => {
+                let text = ron::ser::to_string_pretty(p, ron::ser::PrettyConfig::default())
+                    .map_err(|e| Error(format!("{PLANET_FILE}: {e}")))?;
+                fs::write(&planet_path, text)?;
+            }
+            None => match fs::remove_file(&planet_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            },
+        }
         for entry in fs::read_dir(&zones_dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -246,6 +327,96 @@ impl Level {
             }
         }
         Ok(())
+    }
+
+    /// The planet this folder makes, with its places (its `generator` must be a planet): the map
+    /// from its seed, size and `planet.ron`, with each place set into its tile. A place's folder
+    /// is `worlds/<world>`, read like any folder. Refused: a version other than
+    /// [`vox_core::planet::VERSION`] (this build makes only its own version), and a place whose
+    /// folder doesn't read. Returns the planet, and the places with their levels in the order
+    /// `world.ron` lists them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn planet(
+        &self,
+        worlds: &Path,
+    ) -> Result<(vox_core::planet::Planet, Vec<(PlaceRef, Level)>), Error> {
+        let Some(Generator::Planet { seed, size, version }) = self.file.generator.clone() else {
+            return Err(Error("not a planet: world.ron has no planet generator".into()));
+        };
+        if version != vox_core::planet::VERSION {
+            return Err(Error(format!(
+                "planet version {version}: this build makes planet version {} only",
+                vox_core::planet::VERSION
+            )));
+        }
+        let params = self.params.clone().unwrap_or_default();
+        let mut planet = vox_core::planet::Planet::new(seed, size, params).map_err(Error)?;
+
+        let mut shapes = Vec::with_capacity(self.file.places.len());
+        let mut places = Vec::with_capacity(self.file.places.len());
+        // the same checks as reading: a Level made in memory reaches here too
+        check_file(&self.file)?;
+        for place in &self.file.places {
+            let level = Level::read_dir(&worlds.join(&place.world))
+                .map_err(|e| Error(format!("place {}: {e}", place.name)))?;
+            let (lo, hi) = level
+                .footprint()
+                .map_err(|e| Error(format!("place {}: {e}", place.name)))?;
+            // the origin on the map: the tile's centre plus the place's offset in its tile
+            let tile = i64::from(vox_core::terrain::TILE);
+            let origin = [
+                i64::from(place.tile[0]) * tile + i64::from(place.at[0]),
+                i64::from(place.tile[1]) * tile + i64::from(place.at[1]),
+            ];
+            let y = match place.y {
+                Some(y) => y,
+                None => {
+                    // the ground under the origin, so the place's floor lands on it
+                    let map = |v: i64| {
+                        i32::try_from(v).map_err(|_| Error(format!("place {}: its origin is off the map", place.name)))
+                    };
+                    let ground = planet.natural_column(map(origin[0])?, map(origin[1])?).height;
+                    i32::try_from(i64::from(ground) - i64::from(place.floor))
+                        .map_err(|_| Error(format!("place {}: its floor is off the map", place.name)))?
+                }
+            };
+            shapes.push(vox_core::planet::PlaceShape {
+                name: place.name.clone(),
+                tile: place.tile,
+                at: [place.at[0], y, place.at[1]],
+                lo,
+                hi,
+                floor: place.floor,
+                blend: place.blend,
+                biome: place.biome.clone(),
+            });
+            places.push((place.clone(), level));
+        }
+        planet.set_places(shapes).map_err(Error)?;
+        Ok((planet, places))
+    }
+
+    /// The footprint of a place: its chunks' extents in x and z, in its own blocks, as the low
+    /// corner and the high corner (exclusive). A folder with no blocks gets 8 blocks either way.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn footprint(&self) -> Result<([i32; 2], [i32; 2]), String> {
+        let mut lo = [i64::MAX; 2];
+        let mut hi = [i64::MIN; 2];
+        for zone in &self.zones {
+            for (key, _, _) in &zone.chunks {
+                // the key's x and z (its y is the middle one)
+                for (a, axis) in [0usize, 2].into_iter().enumerate() {
+                    let c = i64::from(key.0[axis]) * i64::from(CHUNK);
+                    lo[a] = lo[a].min(c);
+                    hi[a] = hi[a].max(c + i64::from(CHUNK));
+                }
+            }
+        }
+        if lo[0] > hi[0] || lo[1] > hi[1] {
+            return Ok(([-8, -8], [8, 8]));
+        }
+        let conv = |v: i64| i32::try_from(v).map_err(|_| format!("footprint {v} is off the map"));
+        Ok(([conv(lo[0])?, conv(lo[1])?], [conv(hi[0])?, conv(hi[1])?]))
     }
 
     /// Read a folder written by [`Level::write_dir`] (or made by hand): checked, never panics.
@@ -259,6 +430,10 @@ impl Level {
         let text = String::from_utf8(text).map_err(|_| Error(format!("{WORLD_FILE} isn't UTF-8")))?;
         let file: WorldFile = ron::de::from_str(&text).map_err(|e| Error(format!("{WORLD_FILE}: {e}")))?;
         check_file(&file)?;
+        let params = match &file.generator {
+            Some(Generator::Planet { .. }) => Some(read_params(dir)?),
+            None => None,
+        };
 
         // list the zone files and add up their sizes before reading any, so a folder that is
         // too big is refused early
@@ -301,7 +476,7 @@ impl Level {
             zones.push(zone);
         }
         zones.sort_by_key(|z| z.key);
-        Ok(Level { file, zones })
+        Ok(Level { file, zones, params })
     }
 }
 
@@ -339,6 +514,28 @@ fn check_file(file: &WorldFile) -> Result<(), Error> {
         c.validate()
             .map_err(|e| Error(format!("{WORLD_FILE}: entity {i}: {e}")))?;
     }
+    if file.places.len() > MAX_PLACES {
+        return Err(Error(format!(
+            "{WORLD_FILE}: {} places: at most {MAX_PLACES}",
+            file.places.len()
+        )));
+    }
+    // a name is a folder's name, so it can't reach outside the worlds folder; and names are
+    // unique, so a place can be found by its name
+    let mut seen = std::collections::BTreeSet::new();
+    for p in &file.places {
+        if !seen.insert(p.name.as_str()) {
+            return Err(Error(format!("{WORLD_FILE}: two places are called \"{}\"", p.name)));
+        }
+        for name in [&p.name, &p.world] {
+            if !is_folder_name(name) {
+                return Err(Error(format!(
+                    "{WORLD_FILE}: place \"{}\": \"{name}\" must be lower-case letters, digits, '-' and '_' only",
+                    p.name
+                )));
+            }
+        }
+    }
     if !matches!(file.settings, Value::Null | Value::Object(_)) {
         return Err(Error(format!("{WORLD_FILE}: settings must be a JSON object or null")));
     }
@@ -347,6 +544,31 @@ fn check_file(file: &WorldFile) -> Result<(), Error> {
     })
     .validate()
     .map_err(|e| Error(format!("{WORLD_FILE}: settings: {e}")))
+}
+
+/// Whether `name` can name a world folder or a place: not empty, and only lower-case letters,
+/// digits, '-' and '_' (no '/' and no '.', so never a path).
+#[cfg(not(target_arch = "wasm32"))]
+fn is_folder_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// The numbers in `planet.ron`, or the generator's defaults when the folder has no such file.
+/// The file is read like `world.ron`: capped, and only if it is a regular file.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_params(dir: &Path) -> Result<Params, Error> {
+    let path = dir.join(PLANET_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Params::default()),
+        Err(e) => return Err(e.into()),
+    }
+    let text = read_capped(&path, MAX_WORLD_FILE)?;
+    let text = String::from_utf8(text).map_err(|_| Error(format!("{PLANET_FILE} isn't UTF-8")))?;
+    ron::de::from_str::<Params>(&text).map_err(|e| Error(format!("{PLANET_FILE}: {e}")))
 }
 
 /// The settings as JSON text: `null` (none) is `{}`.
@@ -483,6 +705,8 @@ mod tests {
             same_blocks(&direct, &from_dir);
 
             assert_eq!(back.components(), json_level::entities(&text).unwrap(), "{name}: components");
+            // a converted level is not a planet, so its folder says nothing of one
+            assert!(back.params.is_none() && back.file.generator.is_none() && back.file.places.is_empty(), "{name}: planet keys");
             assert_eq!(back.file.name, serde_json::from_str::<Value>(&text).unwrap()["name"].as_str().unwrap_or(""));
             println!("{name}: {} zones, {} blocks, round trip {:?}", back.zones.len(), from_dir.count(), started.elapsed());
         }
@@ -549,8 +773,11 @@ mod tests {
                 palette: vec!["stone".into()],
                 settings: Value::Null,
                 entities: Vec::new(),
+                generator: None,
+                places: Vec::new(),
             },
             zones: vec![zone],
+            params: None,
         };
         let dir = TempDir::new("crafted-chunk");
         level.write_dir(&dir.0).unwrap();
@@ -576,8 +803,11 @@ mod tests {
                     at: [f32::NAN, 0.0, 0.0],
                     yaw: 0.0,
                 })],
+                generator: None,
+                places: Vec::new(),
             },
             zones: Vec::new(),
+            params: None,
         };
         level.write_dir(&dir.0).unwrap();
         let err = Level::read_dir(&dir.0).unwrap_err();
@@ -607,5 +837,94 @@ mod tests {
         let dir = TempDir::new("round-trip");
         level.write_dir(&dir.0).unwrap();
         assert_eq!(Level::read_dir(&dir.0).unwrap(), level);
+    }
+
+    /// `data/worlds/`, where the committed world folders are (`home` and the places it uses).
+    fn worlds_dir() -> PathBuf {
+        data_dir().join("worlds")
+    }
+
+    #[test]
+    fn home_is_a_planet_with_the_yard_as_its_first_place() {
+        let home = Level::read_dir(&worlds_dir().join("home")).unwrap();
+        assert_eq!(home.file.name, "Home");
+        assert_eq!(
+            home.file.generator,
+            Some(Generator::Planet { seed: 7, size: [200, 200], version: 2 })
+        );
+        assert_eq!(home.params, Some(Params::default()));
+        assert_eq!(home.file.palette, palette());
+        assert!(home.zones.is_empty(), "the planet makes the ground; home has no blocks of its own");
+        assert_eq!(home.file.places.len(), 1);
+        let yard = &home.file.places[0];
+        assert_eq!((yard.name.as_str(), yard.world.as_str()), ("yard", "yard"));
+        assert_eq!((yard.at, yard.y, yard.floor), ([0, 0], None, -1));
+    }
+
+    #[test]
+    fn home_makes_its_planet_with_the_yard_on_the_ground() {
+        let worlds = worlds_dir();
+        let home = Level::read_dir(&worlds.join("home")).unwrap();
+        let (planet, places) = home.planet(&worlds).unwrap();
+        assert_eq!(planet.size, [200, 200]);
+        assert_eq!(planet.places().len(), 1);
+        let shape = &planet.places()[0];
+        let (_, yard) = &places[0];
+        assert_eq!(shape.name, "yard");
+
+        // the footprint covers every chunk of the yard's blocks (footprints are whole chunks)
+        let mut blocks = 0;
+        for zone in &yard.zones {
+            for (k, chunk) in zone.decode_chunks().unwrap() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                blocks += 1;
+                let o = k.origin();
+                for a in 0..2 {
+                    let axis = [0, 2][a];
+                    assert!(
+                        shape.lo[a] <= o[axis] && o[axis] + CHUNK <= shape.hi[a],
+                        "chunk {o:?} outside the footprint {:?}..{:?}",
+                        shape.lo,
+                        shape.hi
+                    );
+                }
+            }
+        }
+        assert!(blocks > 0, "the yard has no blocks");
+
+        // the floor sits on the natural ground at the origin, and the planet's ground there is
+        // the floor, so the yard stands on the ground it was set into
+        let origin_x = i32::try_from(i64::from(shape.tile[0]) * 1024 + i64::from(shape.at[0])).unwrap();
+        let origin_z = i32::try_from(i64::from(shape.tile[1]) * 1024 + i64::from(shape.at[2])).unwrap();
+        let ground = planet.natural_column(origin_x, origin_z).height;
+        assert_eq!(shape.at[1] + shape.floor, ground);
+        assert_eq!(planet.column(origin_x, origin_z).height, ground);
+    }
+
+    /// Reads a copy of `home`'s `world.ron` in a folder of its own, with `from` replaced by `to`.
+    fn home_copy_with(dir: &TempDir, from: &str, to: &str) -> Result<Level, Error> {
+        let ron = fs::read_to_string(worlds_dir().join("home").join(WORLD_FILE)).unwrap();
+        assert!(ron.contains(from), "home's world.ron has no {from}");
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.0.join(WORLD_FILE), ron.replace(from, to)).unwrap();
+        Level::read_dir(&dir.0)
+    }
+
+    #[test]
+    fn a_place_outside_the_worlds_folder_is_refused() {
+        let dir = TempDir::new("place-escape");
+        let err = home_copy_with(&dir, "world: \"yard\"", "world: \"../x\"").unwrap_err();
+        assert!(err.0.contains("../x"), "{err}");
+    }
+
+    #[test]
+    fn a_planet_of_another_version_is_refused() {
+        let dir = TempDir::new("planet-version");
+        let (now, next) = (vox_core::planet::VERSION, vox_core::planet::VERSION + 1);
+        let level = home_copy_with(&dir, &format!("version: {now}"), &format!("version: {next}")).unwrap();
+        let err = level.planet(&worlds_dir()).unwrap_err();
+        assert!(err.0.contains(&format!("planet version {next}")), "{err}");
     }
 }

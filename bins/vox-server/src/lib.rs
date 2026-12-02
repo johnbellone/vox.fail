@@ -198,6 +198,10 @@ pub struct Config {
     /// Limbo's url (`:7780`), where a player goes to respawn from any other world and where a fall
     /// out of the world sends them (ADR 0007). None: no Limbo; a fall puts you back where you last stood, a Respawn at the spawn.
     pub limbo: Option<String>,
+    /// a planet's hand-made places and their levels (ADR 0007 decision 5, `docs/design/planet.md`).
+    /// A planet's tile lays those whose tile is its own, over its generated ground (see `world`).
+    /// Empty: none.
+    pub places: Vec<(vox_core::planet::PlaceShape, std::sync::Arc<vox_format::level::Level>)>,
 }
 
 impl Config {
@@ -242,6 +246,7 @@ impl Config {
             wet: true,
             blocks_json: None,
             limbo: None,
+            places: Vec::new(),
         }
     }
 }

@@ -99,9 +99,17 @@ fn layers(seed: u64, mx: i32, mz: i32, col: &Column, blocks: &Blocks) -> Layers 
 
 /// The blocks of chunk `key`, from the layers of its 32 × 32 columns (`cols`, `z` major).
 fn fill_chunk(key: ChunkKey, cols: &[Layers], blocks: &Blocks) -> Chunk {
-    let mut out = Chunk::default();
     // i64: a key from outside the map can be far up or down, and its y must not overflow
     let y0 = i64::from(key.0[1]) * i64::from(CHUNK);
+    // Fast path: when every column is deep (below its under-layer) through this whole chunk, and
+    // they all name the same deep block, the chunk is that block throughout. Most of a tile is
+    // like this, so it is made without a cell-by-cell pass.
+    let top_y = y0 + i64::from(CHUNK) - 1;
+    let deep = cols.first().and_then(|l| l.deep);
+    if !cols.is_empty() && cols.iter().all(|l| l.deep == deep && top_y < l.height - i64::from(l.depth)) {
+        return Chunk::filled(deep.unwrap_or(0));
+    }
+    let mut out = Chunk::default();
     for cz in 0..CHUNK {
         for cx in 0..CHUNK {
             let l = cols[(cz * CHUNK + cx) as usize];
@@ -219,6 +227,49 @@ mod tests {
         names.sort();
         names.dedup();
         names
+    }
+
+    /// A column that is deep through the whole chunk (below its under-layer, with the same deep block).
+    fn deep_column(deep: Option<u16>) -> Layers {
+        Layers { height: 1000, water: 1000, ice: false, top: Some(1), under: Some(2), depth: 3, deep }
+    }
+
+    /// Every cell of `a` and `b` is the same block.
+    fn same_cells(a: &Chunk, b: &Chunk) -> bool {
+        (0..CHUNK).all(|y| (0..CHUNK).all(|z| (0..CHUNK).all(|x| a.get([x, y, z]) == b.get([x, y, z]))))
+    }
+
+    #[test]
+    fn a_deep_stone_chunk_is_the_same_as_one_made_cell_by_cell() {
+        let blocks = Blocks { biomes: Vec::new(), water: None, snow: None };
+        // chunk 0 is y 0..31: under every column's ground (its deep layer starts 997 down)
+        let cols = vec![deep_column(Some(3)); (CHUNK * CHUNK) as usize];
+        let fast = fill_chunk(ChunkKey([0, 0, 0]), &cols, &blocks);
+        let mut slow = Chunk::default();
+        for y in 0..CHUNK {
+            for z in 0..CHUNK {
+                for x in 0..CHUNK {
+                    slow.set([x, y, z], 3);
+                }
+            }
+        }
+        assert!(same_cells(&fast, &slow));
+        assert_eq!(fast.is_empty(), slow.is_empty());
+        // one column that names no deep block breaks the run: the chunk is made cell by cell, and
+        // that column is air
+        let mut mixed = cols.clone();
+        mixed[5] = deep_column(None);
+        let made = fill_chunk(ChunkKey([0, 0, 0]), &mixed, &blocks);
+        assert_eq!(made.get([5, 0, 0]), 0);
+        assert_eq!(made.get([6, 0, 0]), 3);
+    }
+
+    #[test]
+    fn filled_zero_is_empty_and_filled_stone_is_solid() {
+        assert!(Chunk::filled(0).is_empty());
+        let stone = Chunk::filled(3);
+        assert!(!stone.is_empty());
+        assert_eq!(stone.get([31, 31, 31]), 3);
     }
 
     fn ids_of(palette: &[String]) -> HashMap<&str, u16> {

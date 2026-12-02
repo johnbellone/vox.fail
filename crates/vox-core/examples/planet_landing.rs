@@ -1,0 +1,143 @@
+//! Lists candidate tiles for a planet's landing place, the yard in `data/worlds/home`
+//! (ADR 0007 decision 5, `docs/design/planet.md`, "Places"). It prints and writes nothing: a
+//! person reads the list and picks the tile for the place's `tile` in `world.ron`.
+//!
+//! Run it with `cargo run --release -p vox-core --example planet_landing -- --seed 7 --size 200x200`.
+//! Flags, both optional:
+//!
+//! - `--seed N` (default 7);
+//! - `--size WxH` in tiles (default 200x200, as `Planet::new` takes it).
+//!
+//! A tile's centre is its block (0, 0), which is map block `(i * TILE, j * TILE)`. A candidate
+//! has a meadow or forest centre, is not ice and not in a river, and lies between 25 and 50
+//! degrees of latitude either way. Its flatness is the height range over the middle 128 x 128
+//! blocks of the tile, sampled every 8 blocks (16 x 16 columns). The candidates are sorted by
+//! that range, flattest first, and the first 20 are printed.
+
+use std::process::ExitCode;
+
+use vox_core::BLOCK_M;
+use vox_core::biome;
+use vox_core::planet::{Params, Planet};
+use vox_core::terrain::TILE;
+
+/// How many tiles are printed.
+const SHOW: usize = 20;
+/// The latitude band, in millidegrees, either way from the equator.
+const LAT_MIN_MDEG: i32 = 25_000;
+const LAT_MAX_MDEG: i32 = 50_000;
+
+/// One tile that passes the rules.
+struct Candidate {
+    tile: [i32; 2],
+    /// The centre column's natural height, in blocks.
+    height: i32,
+    biome: String,
+    /// The height range over the sampled columns, in blocks.
+    range: i32,
+    /// The latitude at the centre row, in degrees (north is positive).
+    lat_deg: f32,
+}
+
+fn main() -> ExitCode {
+    match parse(std::env::args().skip(1)).and_then(|(seed, size)| run(seed, size)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("planet_landing: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The seed and size from the command line; the defaults are 7 and 200x200.
+fn parse(args: impl IntoIterator<Item = String>) -> Result<(u64, [i32; 2]), String> {
+    let mut seed = 7u64;
+    let mut size = [200, 200];
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--seed" => {
+                let v = args.next().ok_or("--seed needs a value")?;
+                seed = v.parse().map_err(|_| format!("--seed {v}: not a whole number"))?;
+            }
+            "--size" => {
+                let v = args.next().ok_or("--size needs a value, WxH")?;
+                let (w, h) = v.split_once('x').ok_or(format!("--size {v}: expected WxH"))?;
+                size = [
+                    w.parse().map_err(|_| format!("--size {v}: width isn't a whole number"))?,
+                    h.parse().map_err(|_| format!("--size {v}: height isn't a whole number"))?,
+                ];
+            }
+            other => return Err(format!("unknown flag {other}")),
+        }
+    }
+    Ok((seed, size))
+}
+
+fn run(seed: u64, size: [i32; 2]) -> Result<(), String> {
+    let planet = Planet::new(seed, size, Params::default())?;
+    let table = biome::table();
+    let meadow = table.id("meadow");
+    let forest = table.id("forest");
+
+    let mut found: Vec<Candidate> = Vec::new();
+    let mut in_band = 0usize;
+    for j in 0..size[1] {
+        // the centre row of the tile; latitude depends on the row only
+        let z = j * TILE;
+        let lat = planet.latitude_mdeg(z);
+        if !(LAT_MIN_MDEG..=LAT_MAX_MDEG).contains(&lat.abs()) {
+            continue;
+        }
+        for i in 0..size[0] {
+            in_band += 1;
+            let x = i * TILE;
+            let centre = planet.column(x, z);
+            let biome_ok = Some(centre.biome) == meadow || Some(centre.biome) == forest;
+            if centre.ice || centre.river || !biome_ok {
+                continue;
+            }
+            let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+            for a in 0..16 {
+                for b in 0..16 {
+                    let h = planet.column(x - 64 + 8 * a, z - 64 + 8 * b).height;
+                    lo = lo.min(h);
+                    hi = hi.max(h);
+                }
+            }
+            found.push(Candidate {
+                tile: [i, j],
+                height: centre.height,
+                biome: table.get(centre.biome).id.clone(),
+                range: hi - lo,
+                lat_deg: lat as f32 / 1000.0,
+            });
+        }
+    }
+
+    found.sort_by_key(|c| (c.range, c.tile[0], c.tile[1]));
+    println!(
+        "planet seed {seed}, {}x{} tiles, {in_band} tiles in the latitude band, {} pass the biome, ice and river rules",
+        size[0],
+        size[1],
+        found.len()
+    );
+    if found.is_empty() {
+        println!("no tile passes; try another seed");
+    }
+    println!("tile          height (m)     biome   range  latitude");
+    for c in found.iter().take(SHOW) {
+        println!(
+            "({:>4},{:>4})  {:>5} ({:>6.2})  {:<7} {:>5}  {:>7.1}",
+            c.tile[0],
+            c.tile[1],
+            c.height,
+            c.height as f32 * BLOCK_M,
+            c.biome,
+            c.range,
+            c.lat_deg
+        );
+    }
+    println!("heights and ranges are in blocks; range is over the middle 128 x 128 blocks, sampled every 8");
+    Ok(())
+}
