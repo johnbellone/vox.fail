@@ -7111,6 +7111,8 @@ dependencies = [
  "tokio",
  "tower-http",
  "vox-core",
+ "vox-format",
+ "zip",
 ]
 
 [[package]]
@@ -7208,6 +7210,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "vox-art",
  "vox-core",
+ "vox-dist",
  "vox-format",
  "vox-graph",
  "vox-link",

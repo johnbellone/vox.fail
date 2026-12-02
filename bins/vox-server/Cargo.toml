@@ -8,6 +8,8 @@ description = "A Vox world server: one shared build space, its players and its b
 getrandom.workspace = true
 vox-core.workspace = true
 vox-format.workspace = true
+# a content pack's pack.json and folder checks (packs.rs)
+vox-dist = { path = "../../crates/vox-dist" }
 # the dialling end of links to neighbouring worlds (neighbours.rs)
 vox-link.workspace = true
 vox-art = { path = "../../crates/vox-art" }

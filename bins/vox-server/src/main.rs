@@ -3,7 +3,7 @@
 //! [--voice-radius <blocks, default 64, which is 16 m>]
 //! [--directory-key <hex or file> [--guests]] [--directory-url http://127.0.0.1:7700]
 //! [--snapshots <dir> | --no-snapshots] [--snapshot-every <seconds>] [--oxen [<binary>]]
-//! [--fire off|on] [--fire-cap <1 to 4096: burning cells spreading per tick, default 256>] [--snow off|on] [--wet off|on]`.
+//! [--packs <folder of unpacked content packs>] [--fire off|on] [--fire-cap <1 to 4096: burning cells spreading per tick, default 256>] [--snow off|on] [--wet off|on]`.
 //!
 //! Snapshots (vox-format) go to `<db>.snapshots/` by default: the zones that changed (and their regions), every
 //! five minutes and on closing, kept a week. With `--oxen` (or `VOX_OXEN=<binary>`; the

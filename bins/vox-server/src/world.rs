@@ -121,14 +121,43 @@ impl WorldState {
                 None => cfg.seed.as_deref().map(vox_core::level::settings).unwrap_or_else(|| "{}".into()),
             },
         };
-        let mut world = World::new(cfg.bounds, cfg.palette.len() as u16);
+        // entities are read before the blocks: the Settings entity says which content packs the
+        // world requires, and the packs decide how many block ids the world has
+        let mut ents = Entities::load(&db)?;
+        // a world not yet seeded with entities takes them from `settings` (see below), so its
+        // required list is read from there
+        let required = if meta("entities_seeded").is_some() {
+            packs::required(&settings_of(&ents).to_string())
+        } else {
+            packs::required(&settings)
+        }
+        .and_then(|r| packs::resolve(cfg.blocks_json.as_deref(), meta("packs").as_deref(), &r, cfg.packs.as_deref()))
+        .map_err(|why| format!("{}: can't start: {why}", cfg.name))?;
+        if let Some(active) = &required {
+            // pack ids sit after the base's, so the world's saved base names must be the base the
+            // merge was made from (a stale name would take a pack's id)
+            if !active.merged.names.starts_with(&cfg.palette) {
+                return Err(format!("{}: can't start: the saved palette does not match blocks.json, so packs can't be merged", cfg.name));
+            }
+            // the far tiles' light classes cover pack blocks too (a placeholder is inert)
+            cfg.far_classes = vox_core::octree::Classes::from_blocks_json(&active.merged.blocks_json).unwrap_or_else(|why| {
+                eprintln!("{}: the far field's block classes do not read ({why}): every block is solid there", cfg.name);
+                vox_core::octree::Classes::default()
+            });
+        }
+        // the names by id: the merged palette (holes are "") when the world has packs, else the base.
+        // `cfg.palette` stays the base: it is what Welcome sends and the `palette` row keeps.
+        let names: &[String] = required.as_ref().map_or(&cfg.palette, |a| &a.merged.names);
+        // `kinds` is the highest reserved id, so a removed pack's saved ids still load; edits are
+        // held to the defined ids (`WorldState::block_defined`)
+        let mut world = World::new(cfg.bounds, names.len() as u16);
         let mut dirty = HashSet::new();
         if fresh && let Some(t) = &cfg.tile {
-            vox_core::terrain::fill(&mut world, t, &cfg.palette);
+            vox_core::terrain::fill(&mut world, t, names);
             dirty.extend(world.keys());
         } else if fresh {
             if let Some(level) = &cfg.seed {
-                vox_core::level::fill(&mut world, level, &cfg.palette)?;
+                vox_core::level::fill(&mut world, level, names)?;
                 dirty.extend(world.keys());
             }
         } else {
@@ -173,7 +202,6 @@ impl WorldState {
         // entities: a new world takes its seed level (or an atlas tile's settings); a world
         // from before entities existed takes its stored settings once; then the spawn. The
         // mark, not the map, says whether a world was seeded: an emptied world stays empty.
-        let mut ents = Entities::load(&db)?;
         let mut reseeded = false;
         if meta("entities_seeded").is_none() {
             reseeded = true;
@@ -196,8 +224,16 @@ impl WorldState {
             _ => Climate::from_settings(set.get("weather"), ground),
         };
         let weather = weather_from(climate, &set, name_seed(&cfg.name));
-        let build_palette = vox_graph::entity::build_palette(&cfg.palette);
-        let rules = sim::Rules::from_palette(&cfg.palette, cfg.blocks_json.as_deref());
+        // a Build names blocks of the world's palette; only defined blocks go in (no placeholder
+        // reaches vox-art), and a palette vox-art refuses (over 255 blocks, say) refuses every Build
+        let build_palette = match &required {
+            Some(a) => vox_graph::entity::build_palette(&packs::defined_blocks(&a.merged)),
+            None => vox_graph::entity::build_palette(&cfg.palette),
+        };
+        if build_palette.is_none() {
+            eprintln!("{}: Build is refused: vox-art does not take this world's block names (at most 255 blocks)", cfg.name);
+        }
+        let rules = sim::Rules::from_palette(names, required.as_ref().map_or(cfg.blocks_json.as_deref(), |a| Some(a.merged.blocks_json.as_str())));
         let sim_seed = name_seed(&cfg.name);
         // a fire that was burning when the world closed goes on: its states are woken here (the
         // end ticks are compared with the saved sim tick, so they still read right). A woken fire
@@ -281,6 +317,7 @@ impl WorldState {
             applied: set,
             settings_unsaved: false,
             build_palette,
+            packs: required,
             builds: VecDeque::new(),
             last_build: None,
             kept_away: HashMap::new(),
@@ -518,6 +555,10 @@ impl WorldState {
         }
         let palette = serde_json::to_string(&self.cfg.palette).map_err(|e| e.to_string())?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('palette', ?1)", [palette]).map_err(e)?;
+        // the ranges ever reserved, so a pack left out of the list keeps its ids (step 4b adds the rest)
+        if let Some(p) = &self.packs {
+            t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('packs', ?1)", [packs::row_of(&p.table)?]).map_err(e)?;
+        }
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('seq', ?1)", [self.seq.to_string()]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sim_tick', ?1)", [self.sim_tick.to_string()]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('settings', ?1)", [self.settings.clone()]).map_err(e)?;
@@ -2418,6 +2459,14 @@ impl WorldState {
         let now = self.started.elapsed().as_secs_f64();
         let Some(p) = self.players.get(&conn) else { return };
         let (player, name, account, tx, at) = (p.id, p.name.clone(), p.account, p.tx.clone(), p.at);
+        // a block no base or required pack defines (a hole, or a removed pack's) may not be placed
+        let named = match mode {
+            edit::FillMode::Replace { from } => [block, from],
+            _ => [block, 0],
+        };
+        if named.iter().any(|b| !self.block_defined(*b)) {
+            return self.refuse_entity(conn, &tx, id, EntityWhy::Invalid);
+        }
         // who is judged, and as what: a guest is an editor only on a local `--editors-all` world
         // (judged as its local account, see `guest_account`); a signed-in account whose rights are
         // not known (the kept answer lasts EDITOR_CACHE) is asked of the directory, and the fill is
@@ -2446,7 +2495,9 @@ impl WorldState {
             },
         };
         let plots: Vec<PlotArea> = self.plots.iter().map(Plot::area).collect();
-        let check = edit::FillCheck { role, account: judged, bounds: self.cfg.bounds, plots: &plots, palette_len: self.cfg.palette.len() };
+        // ids run to the highest reserved one; holes and removed packs' ids were refused above
+        let palette_len = self.packs.as_ref().map_or(self.cfg.palette.len(), |p| p.merged.names.len());
+        let check = edit::FillCheck { role, account: judged, bounds: self.cfg.bounds, plots: &plots, palette_len };
         let (min, max, count) = match edit::check_fill(&check, min, max, block, mode) {
             Ok(ok) => ok,
             Err(why) => return self.refuse_entity(conn, &tx, id, why),
@@ -2517,6 +2568,12 @@ impl WorldState {
         }
     }
 
+    /// Whether a player may place block `block`: air, or an id the base or a required pack
+    /// defines. A world without packs leaves that to `World::check`, as it always did.
+    fn block_defined(&self, block: u16) -> bool {
+        block == 0 || self.packs.as_ref().is_none_or(|p| p.merged.is_defined(block))
+    }
+
     /// The blocks a node's recipe builds, as (cell, block id), or why they can't be built: the
     /// node must be there, the world must have a palette vox-art takes, the recipe must expand
     /// (`Invalid`, or `TooBig` over the cap), and every cell must be inside the world and outside
@@ -2535,6 +2592,9 @@ impl WorldState {
         let mut blocks = Vec::with_capacity(cells.len());
         for (at, name) in cells {
             let block = *ids.get(&name).ok_or(EntityWhy::Invalid)?;
+            if !self.block_defined(block) {
+                return Err(EntityWhy::Invalid);
+            }
             if !self.cfg.bounds.contains(at) {
                 return Err(EntityWhy::Outside);
             }
@@ -3027,7 +3087,10 @@ impl WorldState {
                     // the world's own checks first (bounds, palette), then reach, then plots
                     let account = p.account;
                     let claimed = self.plots.iter().any(|pl| pl.holds(cell) && !account.is_some_and(|a| pl.builders.contains(&a)));
-                    self.world.check(cell, block).and_then(|_| {
+                    // a pack's block that no required pack defines is refused as an unknown block
+                    let defined = block == 0 || self.packs.as_ref().is_none_or(|k| k.merged.is_defined(block));
+                    let known = if defined { self.world.check(cell, block) } else { Err(Why::NoSuchBlock) };
+                    known.and_then(|_| {
                         // a solid block may not go where a colliding prop stands (breaking one is
                         // not refused here: a prop that loses its support is removed after it,
                         // see `drop_unsupported`)
@@ -5426,5 +5489,206 @@ mod wet_tests {
         assert_eq!(s.world.state(top, Kind::Wet), 0, "a full chunk took new wetness");
         assert!(s.wet_refused > 0, "the refused wetness was not counted");
         assert!(s.world.states(ChunkKey::of(top)).unwrap().len() <= 4096);
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    //! A world with content packs on the world thread, without a socket: the pack's blocks take ids
+    //! from 256, an edit or fill may name only a defined id, Build gets the defined blocks, and a
+    //! pack left out of the Settings keeps its range in the `packs` row (docs/design/content-packs.md,
+    //! d and e).
+
+    use super::*;
+    use std::path::Path;
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A fresh folder for one test's database and packs.
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("vox-packs-unit-{}", std::process::id())).join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Unpacks a content pack of `blocks` into `packs/<blake3>/` and returns that name.
+    fn make_pack(packs: &Path, id: &str, blocks: &[&str]) -> String {
+        let entries: Vec<_> = blocks.iter().map(|n| serde_json::json!({ "name": n, "top": n })).collect();
+        let blocks_json = serde_json::json!({ "blocks": entries }).to_string();
+        let manifest = serde_json::json!({
+            "schema": 1, "id": id, "version": "1.0.0", "kind": "content", "name": "Test pack",
+            "protocol": { "min": 1, "max": 99 },
+            "files": [{ "path": "blocks.json", "sha256": vox_dist::sha256_hex(blocks_json.as_bytes()), "size": blocks_json.len() }],
+        })
+        .to_string();
+        let hash = vox_dist::pack::pack_hash(manifest.as_bytes());
+        let folder = packs.join(&hash);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("pack.json"), manifest).unwrap();
+        std::fs::write(folder.join("blocks.json"), blocks_json).unwrap();
+        hash
+    }
+
+    /// A new world whose level requires `required` (pack id, blake3), with a floor of stone.
+    fn config(d: &Path, required: &[(&str, &str)]) -> Config {
+        let list: Vec<_> = required.iter().map(|(id, h)| serde_json::json!({ "id": id, "blake3": h })).collect();
+        let level = serde_json::json!({
+            "world": { "packs": list },
+            "boxes": [{ "block": "stone", "from": [-8, -1, -8], "to": [8, -1, 8] }],
+        });
+        let mut c = Config::new(d.join("w.db").to_str().unwrap(), vox_core::palette_names(BLOCKS).unwrap());
+        c.name = "unit".into();
+        c.seed = Some(level.to_string());
+        c.blocks_json = Some(BLOCKS.into());
+        c.packs = Some(d.join("packs"));
+        c.editors_all = true;
+        c
+    }
+
+    fn join(s: &mut WorldState) -> mpsc::Receiver<Message> {
+        let (tx, rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], Some(7), Some([0.5, 3.0, 0.5]), None);
+        rx
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                out.push(wire::decode(&b).unwrap());
+            }
+        }
+        out
+    }
+
+    fn finish(s: &mut WorldState) {
+        for _ in 0..10_000 {
+            if s.builds.is_empty() {
+                return;
+            }
+            s.build_step();
+        }
+        panic!("the queue did not empty");
+    }
+
+    #[test]
+    fn a_world_without_packs_is_the_base_alone() {
+        let d = dir("none");
+        let mut c = config(&d, &[]);
+        c.packs = None;
+        let s = WorldState::open(c).unwrap();
+        assert!(s.packs.is_none());
+        assert_eq!(s.world.kinds as usize, s.cfg.palette.len());
+        assert!(s.build_palette.is_some());
+    }
+
+    #[test]
+    fn a_packs_blocks_take_ids_from_256() {
+        let d = dir("ids");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
+        let s = WorldState::open(config(&d, &[("cave-stone", &hash)])).unwrap();
+        let p = s.packs.as_ref().expect("packs");
+        assert_eq!(p.merged.names[255], "cave-stone:slate");
+        assert_eq!(p.merged.names[256], "cave-stone:chalk");
+        // `kinds` is the highest reserved id (the range's last), not the last defined one
+        assert_eq!(s.world.kinds, 510);
+        // the base alone goes to clients in Welcome
+        assert_eq!(s.cfg.palette, vox_core::palette_names(BLOCKS).unwrap());
+        // the burn rules are sized to the merged ids
+        assert!(s.rules.burn(256).is_none());
+        let (_, ids) = s.build_palette.as_ref().expect("a merged palette builds");
+        assert_eq!((ids["cave-stone:slate"], ids["cave-stone:chalk"]), (256, 257));
+        assert!(!ids.contains_key(""));
+        assert_eq!(ids.len(), s.cfg.palette.len() + 2);
+    }
+
+    #[test]
+    fn an_edit_may_name_a_defined_pack_id_and_not_a_hole() {
+        let d = dir("edit");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
+        let mut s = WorldState::open(config(&d, &[("cave-stone", &hash)])).unwrap();
+        let mut rx = join(&mut s);
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 256 });
+        assert_eq!(s.world.get([1, 2, 1]), 256, "a defined pack id is accepted");
+        // 258 is in the pack's range but past its two blocks: a hole
+        s.message(1, ToServer::Edit { id: 2, cell: [2, 2, 1], block: 258 });
+        assert_eq!(s.world.get([2, 2, 1]), 0);
+        // so is a base id that no block has
+        s.message(1, ToServer::Edit { id: 3, cell: [3, 2, 1], block: 200 });
+        assert_eq!(s.world.get([3, 2, 1]), 0);
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::Refused { id: 2, why: Why::NoSuchBlock })));
+        assert!(got.iter().any(|m| matches!(m, ToClient::Refused { id: 3, why: Why::NoSuchBlock })));
+        assert!(!got.iter().any(|m| matches!(m, ToClient::Refused { id: 1, .. })));
+
+        // fills are held to the same ids
+        s.message(1, ToServer::Fill { id: 10, min: [0, 1, 0], max: [1, 1, 1], block: 257, mode: edit::FillMode::Solid });
+        s.message(1, ToServer::Fill { id: 11, min: [0, 3, 0], max: [1, 3, 1], block: 258, mode: edit::FillMode::Solid });
+        finish(&mut s);
+        assert_eq!(s.world.get([0, 1, 0]), 257);
+        assert_eq!(s.world.get([0, 3, 0]), 0);
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 10, changed: 4, .. })));
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 11, why: EntityWhy::Invalid })));
+    }
+
+    #[test]
+    fn a_pack_missing_from_the_folder_stops_the_world() {
+        let d = dir("missing");
+        std::fs::create_dir_all(d.join("packs")).unwrap();
+        let err = WorldState::open(config(&d, &[("cave-stone", &"0".repeat(64))])).err().expect("refused");
+        assert!(err.contains("cave-stone") && err.contains("not found"), "{err}");
+        // and so does a required list with no --packs folder at all
+        let mut c = config(&d, &[("cave-stone", &"0".repeat(64))]);
+        c.packs = None;
+        let err = WorldState::open(c).err().expect("refused");
+        assert!(err.contains("--packs"), "{err}");
+    }
+
+    #[test]
+    fn a_pack_whose_files_do_not_match_its_pin_stops_the_world() {
+        let d = dir("tampered");
+        let packs = d.join("packs");
+        let hash = make_pack(&packs, "cave-stone", &["slate"]);
+        std::fs::write(packs.join(&hash).join("blocks.json"), r#"{"blocks":[{"name":"evil"}]}"#).unwrap();
+        let err = WorldState::open(config(&d, &[("cave-stone", &hash)])).err().expect("refused");
+        assert!(err.contains("cave-stone"), "{err}");
+    }
+
+    #[test]
+    fn a_pack_left_out_of_the_settings_keeps_its_range() {
+        let d = dir("removed");
+        let packs = d.join("packs");
+        let a = make_pack(&packs, "cave-stone", &["slate"]);
+        let b = make_pack(&packs, "lunar-dust", &["dust"]);
+        let mut s = WorldState::open(config(&d, &[("cave-stone", &a)])).unwrap();
+        s.flush().unwrap();
+        let row: String = s.db.query_row("SELECT value FROM meta WHERE key = 'packs'", [], |r| r.get(0)).unwrap();
+        assert_eq!(row, r#"[{"id":"cave-stone","offset":256}]"#);
+        drop(s);
+
+        // the owner takes cave-stone out and adds lunar-dust; the world starts with it
+        let settings = Component::Settings(Settings { json: serde_json::json!({ "packs": [{ "id": "lunar-dust", "blake3": b }] }).to_string() });
+        let db = rusqlite::Connection::open(d.join("w.db")).unwrap();
+        db.execute("UPDATE entities SET data = ?1 WHERE name = 'vox::Settings'", [wire::encode(&settings)]).unwrap();
+        drop(db);
+        let mut s = WorldState::open(config(&d, &[])).unwrap();
+        let p = s.packs.as_ref().expect("packs");
+        assert_eq!(p.merged.names[255], "", "cave-stone's range is a hole");
+        assert_eq!(p.merged.names[510], "lunar-dust:dust", "lunar-dust took the next range, 511");
+        assert!(!p.merged.is_defined(256));
+        assert!(p.merged.is_defined(511));
+        assert_eq!(s.world.kinds, 765);
+        s.flush().unwrap();
+        let row: String = s.db.query_row("SELECT value FROM meta WHERE key = 'packs'", [], |r| r.get(0)).unwrap();
+        assert_eq!(row, r#"[{"id":"cave-stone","offset":256},{"id":"lunar-dust","offset":511}]"#);
+        // the removed pack's id is no longer placeable
+        let mut rx = join(&mut s);
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 256 });
+        assert_eq!(s.world.get([1, 2, 1]), 0);
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::Refused { why: Why::NoSuchBlock, .. })));
+        // and a Build palette has no placeholder in it
+        assert_eq!(s.build_palette.as_ref().unwrap().1.len(), s.cfg.palette.len() + 1);
     }
 }

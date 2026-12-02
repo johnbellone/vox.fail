@@ -3,7 +3,7 @@
 //!
 //! `--directory-url` (with `VOX_WORLD_SECRET`), `--max-players`, `--max-watchers`,
 //! `--trust-moves`, `--voice-radius <blocks>`, `--directory-key <hex or file>` with `--guests`, `--no-snapshots`,
-//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, and `--editors-all` (local play and tests
+//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, `--packs <folder>` (unpacked content packs, by BLAKE3), and `--editors-all` (local play and tests
 //! only, refused with a directory: every signed-in player may make advanced edits, with no question to the
 //! directory), `--link-base <ws url>` (where this host answers, for links to neighbouring worlds; by default
 //! its `--listen`, see [`listening`]). Snapshots go next to the world's database (`<db>.snapshots/`) unless turned off or the world is in
@@ -84,6 +84,8 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
     if let Some(dir) = arg("--props") {
         cfg.props = PathBuf::from(dir);
     }
+    // the content packs a world requires, unpacked by hash (see packs.rs)
+    cfg.packs = arg("--packs").map(PathBuf::from);
     match arg("--fire").as_deref() {
         None | Some("on") => cfg.fire = true,
         Some("off") => cfg.fire = false,
@@ -142,6 +144,9 @@ mod tests {
         assert_eq!(c.props, PathBuf::from("data/props"));
         apply(&mut c, &args("x --props /srv/props")).unwrap();
         assert_eq!(c.props, PathBuf::from("/srv/props"));
+        assert_eq!(c.packs, None);
+        apply(&mut c, &args("x --packs /srv/packs")).unwrap();
+        assert_eq!(c.packs, Some(PathBuf::from("/srv/packs")));
         apply(&mut c, &args("x --voice-radius 48")).unwrap();
         assert_eq!(c.voice_radius, 48.0);
         assert!(apply(&mut c, &args("x --voice-radius 0")).is_err());
