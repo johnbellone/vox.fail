@@ -23,6 +23,8 @@
     "run_worker_first": true
   },
   "durable_objects": { "bindings": [{ "name": "SERVERS", "class_name": "VoxServers" }] },
+  // the resource packs, served at /packs/ (deploy/cloudflare-setup.sh makes the bucket; resource-packs.md R7)
+  "r2_buckets": [{ "binding": "PACKS", "bucket_name": "vox-packs" }],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["VoxServers"] }],
   "containers": [
     {

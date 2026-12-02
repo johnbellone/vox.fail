@@ -1,7 +1,7 @@
 // vox.fail's front door on Cloudflare (docs/design/cloudflare-hosting.md). The Worker serves the
 // site itself: the pages, the browser client (/pkg/), /assets/ and /data/, from its static files,
-// with the headers the directory used to set. Only /api/, /auth/ and /w/ go on to the servers,
-// which run in a container behind the Durable Object SERVERS (src/container.ts). When they can't
+// with the headers the directory used to set, and /packs/ (the resource packs) from the vox-packs
+// bucket. Only /api/, /auth/ and /w/ go on to the servers, which run in a container behind the Durable Object SERVERS (src/container.ts). When they can't
 // be started, the API answers a JSON 503 that the site turns into the offline page, and a page
 // request gets that page.
 
@@ -17,8 +17,15 @@ export interface Env {
       isRunning(): Promise<boolean>;
     };
   };
+  /** The resource packs, the vox-packs R2 bucket (wrangler.jsonc's PACKS binding), at /packs/. */
+  PACKS: PackBucket;
   /** The Worker's cache for the world list; production uses `caches.default`, tests a stand-in. */
   CACHE?: WorldsCache;
+}
+
+/** The part of an R2 bucket that /packs/ uses: a get by key, with the body streamed (never buffered). */
+export interface PackBucket {
+  get(key: string): Promise<{ body: ReadableStream; size: number; httpEtag: string } | null>;
 }
 
 /** The part of the Cache API the world list uses (`caches.default` in production). */
@@ -278,6 +285,43 @@ function worldsAnswer(body: string, type: string | null, cacheControl: string): 
   });
 }
 
+/**
+ * /packs/: the resource packs (resource-packs.md section 4). A file and a signed manifest are named
+ * by their hash, so they never change and are kept a year; a head (the latest version under
+ * heads/<publisher>/<name>) moves, so it is kept a minute. Only those two name forms are read; any
+ * other name under /packs/ is a 404, and nothing lists. The path is matched as the URL gives it,
+ * never decoded: a %2e%2e or a %2F stays in the name, which then fails to match.
+ */
+const PACK_FILE = /^\/packs\/[0-9a-f]{64}$/;
+const PACK_HEAD = /^\/packs\/heads\/[0-9a-f]{64}\/[a-z0-9][a-z0-9-]{0,31}$/;
+const PACK_HEADERS = { ...SECURITY, "access-control-allow-origin": "*" };
+
+async function pack(req: Request, env: Env, path: string): Promise<Response> {
+  const head = PACK_HEAD.test(path);
+  if (!head && !PACK_FILE.test(path)) {
+    return new Response("not found", { status: 404, headers: { ...PACK_HEADERS, "cache-control": "no-store" } });
+  }
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response("method not allowed", { status: 405, headers: { ...PACK_HEADERS, allow: "GET, HEAD" } });
+  }
+  // the key is the name without /packs/: a file's hash, or heads/<publisher>/<name>
+  const obj = await env.PACKS.get(path.slice("/packs/".length));
+  // no-store: a file uploaded later must not be hidden behind a cached miss
+  if (!obj) return new Response("not found", { status: 404, headers: { ...PACK_HEADERS, "cache-control": "no-store" } });
+  // a HEAD gets the headers only; the body is dropped, not read
+  if (req.method === "HEAD") obj.body.cancel().catch(() => {});
+  return new Response(req.method === "HEAD" ? null : obj.body, {
+    status: 200,
+    headers: {
+      ...PACK_HEADERS,
+      "content-type": "application/octet-stream",
+      "content-length": String(obj.size),
+      etag: obj.httpEtag,
+      "cache-control": head ? "public, max-age=60" : "public, max-age=31536000, immutable",
+    },
+  });
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
@@ -285,6 +329,8 @@ export default {
     if (internal(path)) {
       return Response.json({ error: "not found" }, { status: 404, headers: { ...SECURITY, "cache-control": "no-store" } });
     }
+    // ahead of the servers and the site's files: nothing under /packs/ goes anywhere else
+    if (path === "/packs" || path.startsWith("/packs/")) return pack(req, env, path);
     if (path === WORLDS_PATH && req.method === "GET" && url.search === "") return worldsList(req, env, url);
     if (path === ME_PATH && req.method === "GET") {
       const me = await signedOutMe(req, env, url);
