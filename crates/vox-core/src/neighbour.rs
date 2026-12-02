@@ -301,7 +301,7 @@ mod tests {
     fn a_border_may_be_longer_than_a_link_message_but_nothing_else_may() {
         // a chunk with many scattered edits: its border is well over a link message
         let mut busy = crate::world::Chunk::filled(0);
-        for i in (0..(32 * 32 * 32) as i32).step_by(7) {
+        for i in (0..32 * 32 * 32).step_by(7) {
             busy.set([i % 32, (i / 32) % 32, i / 1024], 3);
         }
         let big = Border { from: [0, 0], chunks: vec![BorderChunk { key: [0, 0, 0], version: busy.version, data: busy.encode() }] };

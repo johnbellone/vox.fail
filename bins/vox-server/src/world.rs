@@ -7308,7 +7308,7 @@ mod lightning_tests {
     /// on, dry air, and the sky `lightning`.
     fn storm(name: &str, lightning: f32) -> WorldState {
         let palette = vox_core::palette_names(BLOCKS).unwrap();
-        let mut c = Config::new(&db(name), palette);
+        let mut c = Config::new(db(name), palette);
         c.name = "unit".into();
         c.blocks_json = Some(BLOCKS.into());
         c.fire = true;

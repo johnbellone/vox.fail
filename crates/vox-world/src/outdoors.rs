@@ -1657,11 +1657,11 @@ pub fn update(
                 Some(_) => {}
             }
         }
-        if sky_mats.get(mat).is_some_and(|m| m.sky != u || m.map != out.below_tex) {
-            if let Some(mut m) = sky_mats.get_mut(mat) {
-                m.sky = u;
-                m.map = out.below_tex.clone();
-            }
+        if sky_mats.get(mat).is_some_and(|m| m.sky != u || m.map != out.below_tex)
+            && let Some(mut m) = sky_mats.get_mut(mat)
+        {
+            m.sky = u;
+            m.map = out.below_tex.clone();
         }
     }
     // ---- the environment map, redrawn when the sky has changed enough (about every 6 game
