@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1352,9 +1352,36 @@ pub(crate) async fn objective(State(d): State<Directory>, h: HeaderMap, Json(r):
     Ok(Json(json!({ "raid": true, "won_by": present })))
 }
 
+/// Most doorway addresses a world may ask about in one rules request, and the longest of them.
+const ASKED_MAX: usize = 64;
+const ASKED_URL_MAX: usize = 512;
+/// A world that reported this long ago (s) is live: a doorway to it on another host opens.
+const LIVE_WITHIN: i64 = 180;
+
+/// A rules request's query: `urls`, the doorway addresses the world asks about, as a JSON array
+/// of strings (a query, not a body, so the request stays a GET through the edge's proxy).
+#[derive(Deserialize)]
+pub(crate) struct RulesAsk {
+    urls: Option<String>,
+}
+
+/// The doorway addresses asked about. Not a JSON array of strings, or too long for the cap, asks
+/// about none.
+fn asked_urls(json: Option<&str>) -> Vec<String> {
+    let Some(json) = json else { return Vec::new() };
+    if json.len() > ASKED_MAX * ASKED_URL_MAX * 2 {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<String>>(json)
+        .map(|urls| urls.into_iter().filter(|u| u.len() <= ASKED_URL_MAX).take(ASKED_MAX).collect())
+        .unwrap_or_default()
+}
+
 /// What a world server enforces and shows: who may build where, and the portals players
-/// opened (in the level format, `world/src/portals.rs`).
-pub(crate) async fn rules(State(d): State<Directory>, h: HeaderMap, Path(world): Path<String>) -> Res<Json<Value>> {
+/// opened (in the level format, `world/src/portals.rs`). The doorways' addresses on other hosts
+/// the world asks about (`ways`): whether the directory knows the world there (`known`: a listed
+/// world or a tile of an atlas has that way) and whether it reported lately (`live`).
+pub(crate) async fn rules(State(d): State<Directory>, h: HeaderMap, Path(world): Path<String>, Query(ask): Query<RulesAsk>) -> Res<Json<Value>> {
     d.from_world(&h)?;
     d.known_world(&world)?;
     let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -1458,7 +1485,25 @@ pub(crate) async fn rules(State(d): State<Directory>, h: HeaderMap, Path(world):
     let key = d.rights_key(&world);
     let owner: Option<u64> = crate::editors::owner_of(&db, &key)?;
     let editors = crate::editors::editor_ids(&db, &key)?;
-    Ok(Json(json!({ "plots": plots, "portals": portals, "parties": parties, "owner": owner, "editors": editors })))
+    // only addresses on other hosts: `:port` and `/path` are this host's, and the world has them
+    let t = now() as i64;
+    let mut ways = Vec::new();
+    for url in asked_urls(ask.urls.as_deref()).iter().filter(|u| !u.trim().starts_with(':') && !u.trim().starts_with('/')) {
+        let known_id = way(url).and_then(|w| match d.0.worlds.iter().find(|x| way(&x.url).as_deref() == Some(w.as_str())) {
+            Some(listed) => Some(listed.id.clone()),
+            None => d.tile(&w).then_some(w),
+        });
+        let live = match &known_id {
+            Some(id) => db
+                .query_row("SELECT reported FROM world_state WHERE world = ?1", params![id], |r| r.get::<_, i64>(0))
+                .optional()
+                .map_err(oops)?
+                .is_some_and(|reported| t - reported <= LIVE_WITHIN),
+            None => false,
+        };
+        ways.push(json!({ "url": url, "known": known_id.is_some(), "live": live }));
+    }
+    Ok(Json(json!({ "plots": plots, "portals": portals, "parties": parties, "owner": owner, "editors": editors, "ways": ways })))
 }
 
 // ---- tickets

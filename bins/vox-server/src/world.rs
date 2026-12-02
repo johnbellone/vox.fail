@@ -20,6 +20,13 @@ use vox_core::travel::{DoorState, Frame, Motion};
 const DOOR_CHECK: Duration = Duration::from_secs(1);
 /// How near a doorway (blocks) a player is told what it shows: 24 m.
 const DOOR_NEAR: f32 = vox_core::in_blocks(24.0);
+/// An answer from the directory on doorways' addresses on other hosts older than this is no
+/// answer: the directory can't be reached now, so those doorways are unknown (three rules
+/// fetches at the default 30 s).
+const REMOTE_STALE: Duration = Duration::from_secs(90);
+/// Most addresses on other hosts asked about, and the longest (as the directory caps them).
+const DOOR_URLS_MAX: usize = 64;
+const DOOR_URL_MAX: usize = 512;
 /// The longest a player is held at a waking doorway before the way counts as closed (the host's
 /// slowest start, a big world loading, with room).
 const HOLD_MOST: Duration = Duration::from_secs(90);
@@ -697,6 +704,8 @@ impl WorldState {
             refunds_due: Vec::new(),
             last_keyed_commit: None,
             rules_now: None,
+            door_urls: None,
+            remote: None,
             applied: set,
             settings_unsaved: false,
             build_palette,
@@ -832,8 +841,12 @@ impl WorldState {
                         "world": self.cfg.name, "level": self.cfg.level, "spawn": self.spawn, "players": players,
                     }));
                 }
-                Event::Rules(plots, portals, parties, started) => {
+                Event::Rules(plots, portals, parties, ways, started) => {
                     self.set_plots(plots);
+                    // an answer that came without the directory's `ways` (an older one) is no answer
+                    if let Some(ways) = ways {
+                        self.remote = Some((started, ways));
+                    }
                     // a list fetched before this world last changed a keyed portal predates that
                     // change, and would undo it: it is not applied, and the fetch the change woke
                     // brings the portals up to date
@@ -1327,25 +1340,67 @@ impl WorldState {
         }
     }
 
-    /// Where a doorway leads, as far as this world knows ([`doors::Dest`]). Only addresses on
-    /// this host (`":7781"`, `"/w/<id>/ws"`) are asked of the host; one elsewhere stays unchecked.
-    fn door_dest(&self, p: &Portal) -> doors::Dest {
-        let url = match &p.to {
-            Dest::Here { .. } => return doors::Dest::Here,
-            Dest::Dungeon { .. } => return doors::Dest::Dungeon,
-            Dest::Url { url, .. } => url.clone(),
+    /// The address a doorway leads to, as the level or the directory gives it. `Err` is where it
+    /// leads when that isn't an address (here, a dungeon, a route the directory hasn't given or
+    /// gave as nowhere).
+    fn door_target(&self, p: &Portal) -> Result<String, doors::Dest> {
+        match &p.to {
+            Dest::Here { .. } => Err(doors::Dest::Here),
+            Dest::Dungeon { .. } => Err(doors::Dest::Dungeon),
+            Dest::Url { url, .. } => Ok(url.clone()),
             Dest::World { .. } | Dest::Pair { .. } => match p.key.and_then(|k| self.portal_routes.get(&k)) {
-                None => return doors::Dest::Unrouted,
+                None => Err(doors::Dest::Unrouted),
                 Some(r) => match &r.url {
-                    None => return doors::Dest::Nowhere,
-                    Some(u) => u.clone(),
+                    None => Err(doors::Dest::Nowhere),
+                    Some(u) => Ok(u.clone()),
                 },
             },
+        }
+    }
+
+    /// Where a doorway leads, as far as this world knows ([`doors::Dest`]). An address on this
+    /// host (`":7781"`, `"/w/<id>/ws"`) is asked of the host; one on another host is what the
+    /// directory said of it (unknown until it has said).
+    fn door_dest(&self, p: &Portal) -> doors::Dest {
+        let url = match self.door_target(p) {
+            Ok(url) => url,
+            Err(dest) => return dest,
         };
-        let here = url.starts_with(':') || url.starts_with('/');
-        match doors::name_of(&url).filter(|_| here) {
-            Some(name) => doors::Dest::World(name),
+        if url.starts_with(':') || url.starts_with('/') {
+            return doors::name_of(&url).map_or(doors::Dest::Unrouted, doors::Dest::World);
+        }
+        let fresh = self.remote.as_ref().filter(|(at, _)| at.elapsed() < REMOTE_STALE);
+        match fresh.and_then(|(_, ways)| ways.get(&url)) {
+            Some(r) => doors::Dest::Remote(*r),
             None => doors::Dest::Unrouted,
+        }
+    }
+
+    /// Hands the directory the whole addresses the doorways here lead to, when they change, and
+    /// has the rules fetched at once so the answer on them comes soon (see `WorldState::door_urls`).
+    fn share_door_urls(&mut self) {
+        let Some(shared) = self.door_urls.clone() else { return };
+        let mut urls: Vec<String> = self
+            .entities
+            .map
+            .values()
+            .filter_map(|(_, c)| match c {
+                Component::Portal(p) => self.door_target(p).ok(),
+                _ => None,
+            })
+            .filter(|u| !u.starts_with(':') && !u.starts_with('/') && u.len() <= DOOR_URL_MAX)
+            .collect();
+        urls.sort();
+        urls.dedup();
+        urls.truncate(DOOR_URLS_MAX);
+        let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if *held == urls {
+            return;
+        }
+        *held = urls;
+        drop(held);
+        if let Some(rules_now) = &self.rules_now {
+            rules_now.notify_one();
         }
     }
 
@@ -1357,6 +1412,7 @@ impl WorldState {
     /// Every player near a doorway is told what it shows, when that changes (ADR 0004 decision
     /// 12). Run every [`DOOR_CHECK`].
     fn check_doors(&mut self) {
+        self.share_door_urls();
         let near: Vec<(String, [f32; 3], doors::Dest)> = self
             .entities
             .map

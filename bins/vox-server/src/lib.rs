@@ -282,10 +282,11 @@ enum Event {
     Status(oneshot::Sender<Status>),
     /// who's here for the directory (and start counting edits again)
     Report(oneshot::Sender<serde_json::Value>),
-    /// the directory's plots, portals and raid parties (lists of account ids), and when the fetch
-    /// that got them began (a portal list that began before the world's last keyed-portal change
-    /// predates it, and is not applied)
-    Rules(Vec<Plot>, Vec<serde_json::Value>, Vec<Vec<u64>>, Instant),
+    /// the directory's plots, portals and raid parties (lists of account ids), its answer on the
+    /// doorways' addresses on other hosts (None: it gave none), and when the fetch that got them
+    /// began (a portal list that began before the world's last keyed-portal change predates it,
+    /// and is not applied)
+    Rules(Vec<Plot>, Vec<serde_json::Value>, Vec<Vec<u64>>, Option<HashMap<String, doors::Remote>>, Instant),
     /// the directory's answer for a trip: where to go, and the ticket (if it gave one)
     Ticket { conn: u64, url: String, ticket: Option<String>, arrive: [f32; 3], motion: vox_core::travel::Motion, frame: vox_core::travel::Frame },
     /// the directory's answer on whether an account may make advanced edits (None: no answer,
@@ -506,6 +507,8 @@ impl Server {
         let (portal_tx, portal_rx) = mpsc::channel(PORTAL_ASKS_QUEUED);
         // woken when the directory has changed its portals, so the rules are fetched at once
         let rules_now = Arc::new(Notify::new());
+        // the whole addresses on other hosts the doorways here lead to (see `WorldState::door_urls`)
+        let door_urls = Arc::new(Mutex::new(Vec::new()));
         let link = match (&cfg.directory_url, &cfg.world_secret) {
             (Some(u), Some(s)) => Some((u.trim_end_matches('/').to_string(), s.clone(), cfg.name.clone(), cfg.report_every, cfg.rules_every)),
             _ => None,
@@ -532,6 +535,7 @@ impl Server {
             state.editors = Some(ask_tx);
             state.portals = Some(portal_tx);
             state.rules_now = Some(rules_now.clone());
+            state.door_urls = Some(door_urls.clone());
         }
         let (tx, rx) = mpsc::channel(4096);
         state.far_events = Some(tx.clone());
@@ -549,7 +553,7 @@ impl Server {
             }
         });
         if let Some(link) = link {
-            tokio::spawn(directory_link(tx.clone(), link, rules_now.clone()));
+            tokio::spawn(directory_link(tx.clone(), link, rules_now.clone(), door_urls.clone()));
         }
         if let Some(plan) = plan {
             tokio::spawn(neighbours::keep_links(links.clone(), plan, tx.clone()));
@@ -802,6 +806,12 @@ struct WorldState {
     /// woken after a keyed-portal change here, so the rules are fetched again at once and the
     /// fetch that follows is one that began after the change (None: no directory)
     rules_now: Option<Arc<Notify>>,
+    /// the whole addresses on other hosts that doorways here lead to, which the rules request
+    /// asks the directory about; set when they change, with `rules_now` woken (None: no directory)
+    door_urls: Option<Arc<Mutex<Vec<String>>>>,
+    /// the directory's answer on those addresses, and when the fetch that got it began; None
+    /// until it has answered
+    remote: Option<(Instant, HashMap<String, doors::Remote>)>,
     /// the directory's answers on advanced rights, by account, with when they came
     editor_cache: HashMap<u64, (Instant, bool)>,
     /// the settings the ground, climate and sun were last built from
