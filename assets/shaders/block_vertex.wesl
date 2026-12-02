@@ -2,7 +2,8 @@
 // usual; the face's material slot (its row in the material table, which names its array layer) as one u32; and one number
 // holds which of the six faces this is (bits 0-2, in the mesher's FACES order), the wet level
 // (bits 3-4), the corner's shading (bits 8-15) and where the vertex is across the face, in
-// blocks (bits 16-21 along u, 22-27 along v: a merged face spans several). The normal and
+// blocks (bits 16-21 along u, 22-27 along v: a merged face spans several), or in sixteenths of a
+// block when bit 5 is set (a shaped block's face, whose edges are not on whole blocks). The normal and
 // tangent are the face's, rebuilt here; the shading and the mood (bits 28-31) become the vertex
 // colour, with the wet level folded into the char's green. `uv` is the place on the texture: the
 // position projected on the face's u and v, in metres, so one texture covers 1 m (4 x 4 blocks)
@@ -67,7 +68,10 @@ fn vertex(v: BlockVertex) -> VertexOutput {
     // every metre, so the phase is kept), and the small place is added back.
     let tu = face_tangent(f).xyz;
     let tv = cross(face_normal(f), tu) * face_tangent(f).w;
-    let place = vec2<f32>(f32((v.face >> 16u) & 63u), f32((v.face >> 22u) & 63u)) * BLOCK_M;
+    // a shaped face's place is in sixteenths (bit 5); its origin is still a whole block's corner,
+    // so every vertex of the face gives the same origin
+    let unit = select(BLOCK_M, BLOCK_M / 16.0, ((v.face >> 5u) & 1u) == 1u);
+    let place = vec2<f32>(f32((v.face >> 16u) & 63u), f32((v.face >> 22u) & 63u)) * unit;
     let origin = v.position - place.x * tu - place.y * tv;
     let origin_uv = vec2<f32>(dot(origin, tu), dot(origin, tv));
     out.uv = origin_uv - floor(origin_uv) + place;

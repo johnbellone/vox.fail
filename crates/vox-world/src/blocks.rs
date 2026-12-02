@@ -519,8 +519,9 @@ pub const ATTRIBUTE_BLOCK_SLOT: bevy::mesh::MeshVertexAttribute =
     bevy::mesh::MeshVertexAttribute::new("BlockSlot", 0x766f_7803, bevy::mesh::VertexFormat::Uint32);
 /// Bits 0-2: the face (the order of `FACES`); bits 3-4: the wet level (0 dry, 1 to 3); bits
 /// 8-15: shading, 255 = full light; bits 16-21 and 22-27: the vertex's place across the face
-/// along u and v, in blocks; bits 28-31: the mood ([`with_mood`]): the char level in 28-29, a
-/// sky-exposed top in 30, snow in 31.
+/// along u and v, in blocks; bit 5: set for a shaped block's face, whose place is in sixteenths
+/// of a block; bits 28-31: the mood ([`with_mood`]): the char level in 28-29, a sky-exposed top
+/// in 30, snow in 31.
 pub const ATTRIBUTE_BLOCK_FACE: bevy::mesh::MeshVertexAttribute =
     bevy::mesh::MeshVertexAttribute::new("BlockFace", 0x766f_7802, bevy::mesh::VertexFormat::Uint32);
 
@@ -563,6 +564,9 @@ pub struct MeshData {
     /// face spans several), and the face's material slot (see [`ATTRIBUTE_BLOCK_SLOT`])
     pub local: Vec<[u8; 2]>,
     pub slot: Vec<u32>,
+    /// for the packed form: whether the vertex's face is a shaped block's ([`Place::Cells`]), so
+    /// its `local` is in sixteenths of a block, not blocks
+    pub sub: Vec<bool>,
     /// for the packed form: the mood bits of each vertex's face (six bits, see [`with_mood`]);
     /// glass and water keep 0
     pub mood: Vec<u8>,
@@ -617,7 +621,8 @@ impl MeshData {
             .zip(&self.local)
             .enumerate()
             .map(|(i, ((n, c), l))| {
-                let face = pack_face(*n, c[0]) | (l[0].min(63) as u32) << 16 | (l[1].min(63) as u32) << 22;
+                let sub = u32::from(self.sub.get(i).copied().unwrap_or(false));
+                let face = pack_face(*n, c[0]) | (l[0].min(63) as u32) << 16 | (l[1].min(63) as u32) << 22 | sub << 5;
                 with_mood(face, self.mood.get(i).copied().unwrap_or(0))
             })
             .collect();
@@ -767,11 +772,14 @@ fn mesh_cells_roofs(
     roofs: bool,
 ) -> Meshes {
     // the neighbour checks read one byte a block (`flags`); the tiles are read per drawn face
-    let (flags, tiles) = (&tables.flags, &tables.tiles);
+    let (flags, tiles, shapes) = (&tables.flags, &tables.tiles, &tables.shapes);
     let flag = |id: u16, bit: u8| flags.get(id as usize).is_some_and(|f| f & bit != 0);
     // see-through: glass and water
     let clear = |id: u16| flag(id, CLEAR);
     let liquid = |id: u16| flag(id, LIQUID);
+    // a side is covered when the block's shape covers it (`Shape::covers`); an id with no shape
+    // is a full cube, which covers all six
+    let covers = |id: u16, side: vox_core::shape::Side| shapes.get(id as usize).and_then(Option::as_ref).is_none_or(|s| s.covers(side));
     let solid_at = |p: IVec3| {
         let b = get(p);
         b != 0 && !clear(b)
@@ -793,14 +801,19 @@ fn mesh_cells_roofs(
             continue;
         }
         let t = tiles[id as usize];
+        let shape = shapes.get(id as usize).and_then(Option::as_ref);
         for (fi, (dir, udir, vdir)) in FACES.into_iter().enumerate() {
             let n = p + dir;
-            // hidden behind a solid block, or glass next to the same glass
-            match get(n) {
-                0 => {}
-                nb if !clear(nb) => continue,
-                nb if nb == id => continue,
-                _ => {}
+            // hidden behind a solid block that covers the side facing this one (the opposite face
+            // of `FACES` is `fi ^ 1`, and `Side::ALL` is in the same order), or glass next to the
+            // same glass. A shaped block's own faces are checked box by box, below.
+            let hidden = match get(n) {
+                0 => false,
+                nb if !clear(nb) => covers(nb, vox_core::shape::Side::ALL[fi ^ 1]),
+                nb => nb == id,
+            };
+            if hidden && shape.is_none() {
+                continue;
             }
             let tile = match dir {
                 IVec3::Y => t.top,
@@ -838,12 +851,6 @@ fn mesh_cells_roofs(
             if dir != IVec3::Y {
                 md &= !0b11_0000;
             }
-            if merge && plain && ao.iter().all(|a| *a == ao[0]) {
-                // a candidate for merging: by its slice, and where it is across the face
-                let (u, v) = (p.as_vec3().dot(udir).round() as i32, p.as_vec3().dot(vdir).round() as i32);
-                patches.set(fi, p.as_vec3().dot(nrm).round() as i32, u, v, (r, ao[0], md));
-                continue;
-            }
             let out = if f & LIQUID != 0 {
                 &mut m.water
             } else if f & GLASS != 0 {
@@ -851,6 +858,36 @@ fn mesh_cells_roofs(
             } else {
                 &mut m.opaque
             };
+            if let Some(shape) = shape {
+                // a shaped block's faces never merge (they are few): each box gives its face toward
+                // `dir`, unless the face lies on this cell's edge and the neighbour covers that side.
+                // The corner shading is the full face's, from the cell in front (`ao`).
+                let origin = Vec3::from_array(std::array::from_fn(|a| if udir[a] < 0.0 || vdir[a] < 0.0 { 1.0 } else { 0.0 }));
+                let positive = dir.element_sum() > 0;
+                for b in shape.boxes() {
+                    let lo = Vec3::from_array(b.min().map(|v| f32::from(v) / 16.0));
+                    let hi = Vec3::from_array(b.max().map(|v| f32::from(v) / 16.0));
+                    let on_edge = if positive { nrm.dot(hi) == 1.0 } else { nrm.dot(lo) == 0.0 };
+                    if on_edge && hidden {
+                        continue;
+                    }
+                    let local = CORNERS.map(|c| box_corner(lo, hi, dir, udir, vdir, c));
+                    // each corner's place across the face, in sixteenths from the origin corner
+                    let place = local.map(|c| {
+                        let d = c - origin;
+                        [(d.dot(udir) * 16.0).round().clamp(0.0, 16.0) as u8, (d.dot(vdir) * 16.0).round().clamp(0.0, 16.0) as u8]
+                    });
+                    let corners = local.map(|c| (p.as_vec3() + c) * s);
+                    quad(out, corners, (dir, udir, vdir), r, Place::Cells(place), ao, md);
+                }
+                continue;
+            }
+            if merge && plain && ao.iter().all(|a| *a == ao[0]) {
+                // a candidate for merging: by its slice, and where it is across the face
+                let (u, v) = (p.as_vec3().dot(udir).round() as i32, p.as_vec3().dot(vdir).round() as i32);
+                patches.set(fi, p.as_vec3().dot(nrm).round() as i32, u, v, (r, ao[0], md));
+                continue;
+            }
             let top = (p.y as f32 + 1.0) * s;
             let centre = (p.as_vec3() + Vec3::splat(0.5) + nrm * 0.5) * s;
             let corners = CORNERS.map(|(cu, cv)| {
@@ -860,7 +897,7 @@ fn mesh_cells_roofs(
                 }
                 c
             });
-            quad(out, corners, (dir, udir, vdir), r, [1, 1], ao, md);
+            quad(out, corners, (dir, udir, vdir), r, Place::Blocks([1, 1]), ao, md);
         }
     }
     // merge: the greedy way, row by row, each face as wide and then as tall as it can go. The
@@ -905,17 +942,42 @@ fn mesh_cells_roofs(
             corner(block(u1, v1), 1.0, 1.0),
             corner(block(u0, v1), -1.0, 1.0),
         ];
-        quad(&mut m.opaque, corners, (dir, udir, vdir), r, [w as u8, h as u8], [shade; 4], md);
+        quad(&mut m.opaque, corners, (dir, udir, vdir), r, Place::Blocks([w as u8, h as u8]), [shade; 4], md);
     }
     m
+}
+
+/// The corner of a box's face in cell units (0 to 1 on each axis) for `(cu, cv)` in [`CORNERS`]:
+/// along the normal it is the face's plane, across it the box's low or high end.
+fn box_corner(lo: Vec3, hi: Vec3, dir: IVec3, udir: Vec3, vdir: Vec3, (cu, cv): (f32, f32)) -> Vec3 {
+    let w = udir * cu + vdir * cv;
+    Vec3::from_array(std::array::from_fn(|a| {
+        if dir[a] > 0 {
+            hi[a]
+        } else if dir[a] < 0 || w[a] < 0.0 {
+            lo[a]
+        } else {
+            hi[a]
+        }
+    }))
 }
 
 /// A face's corners, as (u, v) signs: they go round the face in this order.
 const CORNERS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
 
-/// One face (`size` blocks across along u and v) into `out`: its corners in [`CORNERS`] order,
+/// Where a face's four vertices sit across it, for the packed mesh (see [`MeshData::local`]).
+#[derive(Clone, Copy)]
+enum Place {
+    /// a face `size` blocks across along u and v, from its low corner (a merged face spans several)
+    Blocks([u8; 2]),
+    /// a shaped block's face: each corner's place in sixteenths of a block, from the origin corner
+    /// of the face's texture (a whole block's corner, so every vertex agrees on it)
+    Cells([[u8; 2]; 4]),
+}
+
+/// One face (`place` across along u and v) into `out`: its corners in [`CORNERS`] order,
 /// counter-clockwise seen from outside, split along the brighter diagonal.
-fn quad(out: &mut MeshData, corners: [Vec3; 4], (dir, udir, vdir): (IVec3, Vec3, Vec3), r: Tile, size: [u8; 2], ao: [f32; 4], mood: u8) {
+fn quad(out: &mut MeshData, corners: [Vec3; 4], (dir, udir, vdir): (IVec3, Vec3, Vec3), r: Tile, place: Place, ao: [f32; 4], mood: u8) {
     let nrm = dir.as_vec3();
     let base = out.pos.len() as u32;
     let w = if nrm.cross(udir).dot(vdir) >= 0.0 { 1.0 } else { -1.0 };
@@ -925,7 +987,12 @@ fn quad(out: &mut MeshData, corners: [Vec3; 4], (dir, udir, vdir): (IVec3, Vec3,
         out.tan.push([udir.x, udir.y, udir.z, w]);
         out.uv.push([if cu < 0.0 { r.rect[0] } else { r.rect[2] }, if cv < 0.0 { r.rect[1] } else { r.rect[3] }]);
         out.col.push([ao[k], ao[k], ao[k], 1.0]);
-        out.local.push([if cu < 0.0 { 0 } else { size[0] }, if cv < 0.0 { 0 } else { size[1] }]);
+        let local = match place {
+            Place::Blocks(size) => [if cu < 0.0 { 0 } else { size[0] }, if cv < 0.0 { 0 } else { size[1] }],
+            Place::Cells(c) => c[k],
+        };
+        out.local.push(local);
+        out.sub.push(matches!(place, Place::Cells(_)));
         out.slot.push(r.slot);
         out.mood.push(mood);
     }
@@ -987,11 +1054,14 @@ pub struct MeshTables {
     flags: Vec<u8>,
     /// the [`tiles`], by id
     tiles: Vec<Tiles>,
+    /// each id's shape ([`Palette::shape`]); None is a full cube, and air has none
+    shapes: Vec<Option<vox_core::shape::Shape>>,
 }
 
 impl MeshTables {
     pub fn new(pal: &Palette, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> MeshTables {
-        MeshTables { size: pal.size, flags: flags(pal), tiles: tiles(pal, rects, materials) }
+        let shapes = std::iter::once(None).chain((1..=pal.defs.len()).map(|id| pal.shape(id as u16).cloned())).collect();
+        MeshTables { size: pal.size, flags: flags(pal), tiles: tiles(pal, rects, materials), shapes }
     }
 }
 
@@ -2039,6 +2109,118 @@ mod merge_tests {
 /// The mesher as it was before the patch grids and the kind table, kept as the reference the
 /// new one must equal. One change: the merge visits its (face, slice) groups in sorted order;
 /// the old `HashMap` order differed from run to run, so there was no one order to match.
+/// Shaped blocks in the mesher: their boxes' faces, the covered-side culls and the packed place.
+#[cfg(test)]
+mod shape_mesh_tests {
+    use super::*;
+    use vox_core::shape::{Facing, Shape};
+
+    /// Cube (id 1), bottom slab (id 2) and north stairs (id 3), all with the material `mat_a`.
+    fn palette() -> (Palette, HashMap<String, [f32; 4]>, MaterialIndex) {
+        let mats = MaterialIndex::parse(r#"{"version": 1, "materials": [{"name": "mat_a", "layer": 0}]}"#).expect("index");
+        let def = |shape: Option<Shape>| {
+            let mut d: BlockDef = serde_json::from_str(r#"{"name": "b", "top": "mat_a", "side": "mat_a", "bottom": "mat_a", "material": "mat_a"}"#).expect("block def");
+            d.shape = shape;
+            d
+        };
+        let defs = vec![def(None), def(Some(Shape::slab(false))), def(Some(Shape::stairs(Facing::North, false)))];
+        (Palette { size: 0.25, defs }, HashMap::new(), mats)
+    }
+
+    /// The opaque mesh of `cells`, merged or not.
+    fn mesh(cells: &[(IVec3, u16)], merge: bool) -> MeshData {
+        let (pal, rects, mats) = palette();
+        let map: HashMap<IVec3, u16> = cells.iter().copied().collect();
+        mesh_cells(cells.iter().copied(), |p| map.get(&p).copied().unwrap_or(0), |_| 0, &pal, &rects, &mats, merge).opaque
+    }
+
+    /// The quads whose normal is `n`, and whose four corners all sit at height `y` (metres) when given.
+    fn quads(m: &MeshData, n: [f32; 3], y: Option<f32>) -> usize {
+        m.nrm.chunks(4).zip(m.pos.chunks(4)).filter(|(ns, ps)| ns[0] == n && y.is_none_or(|y| ps.iter().all(|p| p[1] == y))).count()
+    }
+
+    const UP: [f32; 3] = [0.0, 1.0, 0.0];
+    const DOWN: [f32; 3] = [0.0, -1.0, 0.0];
+
+    #[test]
+    fn a_cube_above_a_bottom_slab_keeps_its_bottom_and_the_slab_keeps_its_top() {
+        let m = mesh(&[(IVec3::ZERO, 2), (IVec3::Y, 1)], false);
+        assert_eq!(m.faces(), 12, "six faces for the slab and six for the cube: none is hidden");
+        assert_eq!(quads(&m, DOWN, Some(0.25)), 1, "the cube's bottom faces the slab's top, which the slab does not cover");
+        assert_eq!(quads(&m, UP, Some(0.125)), 1, "the slab's top is drawn");
+    }
+
+    #[test]
+    fn a_slab_under_a_slab_keeps_its_top() {
+        let m = mesh(&[(IVec3::ZERO, 2), (IVec3::Y, 2)], false);
+        assert_eq!(m.faces(), 12);
+        assert_eq!(quads(&m, UP, Some(0.125)), 1, "the lower slab's top is 8 sixteenths up, inside its cell: drawn");
+        assert_eq!(quads(&m, DOWN, Some(0.25)), 1, "the upper slab's bottom is on the lower cell's edge, and a slab covers only its own bottom");
+    }
+
+    #[test]
+    fn two_slabs_side_by_side_do_not_merge() {
+        let m = mesh(&[(IVec3::ZERO, 2), (IVec3::X, 2)], true);
+        assert_eq!(quads(&m, UP, Some(0.125)), 2, "two tops, one per slab");
+        // the control: two cubes side by side make one merged top
+        let c = mesh(&[(IVec3::ZERO, 1), (IVec3::X, 1)], true);
+        assert_eq!(quads(&c, UP, None), 1);
+    }
+
+    #[test]
+    fn stairs_draw_both_boxes_faces() {
+        let (pal, _, _) = palette();
+        assert_eq!(pal.shape(3).expect("stairs").boxes().len(), 2);
+        assert_eq!(mesh(&[(IVec3::ZERO, 3)], false).faces(), 12, "six faces for each of the two boxes");
+    }
+
+    /// A full cube's mesh does not depend on the shape table: the same cells with every shape
+    /// cleared are identical, field for field, merged and not.
+    #[test]
+    fn full_cubes_mesh_the_same_with_or_without_shapes() {
+        let (pal, rects, mats) = palette();
+        let cells: Vec<(IVec3, u16)> = (0..3).flat_map(|x| (0..2).flat_map(move |y| (0..3).map(move |z| (IVec3::new(x, y, z), 1)))).collect();
+        let map: HashMap<IVec3, u16> = cells.iter().copied().collect();
+        let get = |p: IVec3| map.get(&p).copied().unwrap_or(0);
+        let with = MeshTables::new(&pal, &rects, &mats);
+        let mut without = MeshTables::new(&pal, &rects, &mats);
+        without.shapes = vec![None; without.shapes.len()];
+        for merge in [false, true] {
+            let a = mesh_cells_with_tables(cells.iter().copied(), get, |_| 0, &with, merge).opaque;
+            let b = mesh_cells_with_tables(cells.iter().copied(), get, |_| 0, &without, merge).opaque;
+            assert!(a.faces() > 0);
+            assert_eq!(a.pos, b.pos, "merge {merge}: pos");
+            assert_eq!(a.nrm, b.nrm, "merge {merge}: nrm");
+            assert_eq!(a.uv, b.uv, "merge {merge}: uv");
+            assert_eq!(a.tan, b.tan, "merge {merge}: tan");
+            assert_eq!(a.col, b.col, "merge {merge}: col");
+            assert_eq!(a.idx, b.idx, "merge {merge}: idx");
+            assert_eq!(a.local, b.local, "merge {merge}: local");
+            assert_eq!(a.slot, b.slot, "merge {merge}: slot");
+            assert_eq!(a.mood, b.mood, "merge {merge}: mood");
+            assert!(a.sub.iter().all(|s| !s), "merge {merge}: no cube is a shaped face");
+        }
+    }
+
+    /// A slab on a block edge that crosses a metre (block 3 runs 0.75 to 1.0 m): every vertex of
+    /// its top gives the same origin in the shader's terms (`pos - place`), so the texture is
+    /// continuous across the face.
+    #[test]
+    fn a_shaped_face_places_its_vertices_from_one_whole_block_corner() {
+        let m = mesh(&[(IVec3::new(3, 0, 0), 2)], false);
+        let tops: Vec<usize> = m.nrm.iter().enumerate().filter(|(_, n)| **n == UP).map(|(i, _)| i).collect();
+        assert_eq!(tops.len(), 4);
+        for &i in &tops {
+            assert!(m.sub[i], "a shaped face is flagged");
+            // the shader's `place * BLOCK_M / 16`, subtracted from the position
+            let origin_x = m.pos[i][0] - f32::from(m.local[i][0]) * 0.25 / 16.0;
+            let origin_z = m.pos[i][2] - f32::from(m.local[i][1]) * 0.25 / 16.0;
+            assert_eq!(origin_x, 0.75, "vertex {i}");
+            assert_eq!(origin_z, 0.0, "vertex {i}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod mesh_equality_tests {
     use super::*;
@@ -2133,7 +2315,7 @@ mod mesh_equality_tests {
                     }
                     c
                 });
-                quad(out, corners, (dir, udir, vdir), r, [1, 1], ao, 0);
+                quad(out, corners, (dir, udir, vdir), r, Place::Blocks([1, 1]), ao, 0);
             }
         }
         // merge: the greedy way, row by row, each face as wide and then as tall as it can go
@@ -2175,7 +2357,7 @@ mod mesh_equality_tests {
                     corner(block(u1, v1), 1.0, 1.0),
                     corner(block(u0, v1), -1.0, 1.0),
                 ];
-                quad(&mut m.opaque, corners, (dir, udir, vdir), r, [w as u8, h as u8], [shade; 4], 0);
+                quad(&mut m.opaque, corners, (dir, udir, vdir), r, Place::Blocks([w as u8, h as u8]), [shade; 4], 0);
             }
         }
         m
