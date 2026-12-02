@@ -10,6 +10,7 @@ creator.
 """
 import json
 import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,6 +53,16 @@ FAMILIES = {
     "riot": ("Riot officer", [("riot_a", "A"), ("riot_b", "B")]),
     "rally": ("Rally-goer", [("rally_hat", "Bucket hat"), ("rally_sign", "Sign")]),
 }
+# the cat family (tools/assets/build_cats.py): names, outfits and looks come from its builder
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_cats  # noqa: E402
+
+for _entry in build_cats.CATS:
+    _spec = build_cats.spec_for(_entry)
+    GROUPS[_spec["name"]] = "Animals"
+    NAMES[_spec["name"]] = _spec["label"]
+    ABOUT[_spec["name"]] = _spec["note"]
+FAMILIES["cat"] = ("Cat", [(e[0], e[2]) for e in build_cats.CATS])
 FAMILY_OF = {cid: (fid, fname, outfit, i) for fid, (fname, members) in FAMILIES.items() for i, (cid, outfit) in enumerate(members)}
 
 chars = []
