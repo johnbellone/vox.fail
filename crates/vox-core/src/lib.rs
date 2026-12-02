@@ -33,6 +33,7 @@ pub mod level;
 pub mod moves;
 pub mod neighbour;
 pub mod octree;
+pub mod pack;
 pub mod plants;
 pub mod portal;
 pub mod predict;
