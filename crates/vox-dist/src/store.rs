@@ -66,12 +66,16 @@ impl Store {
             .join(format!(".tmp-{sha}-{}-{}", std::process::id(), next_id()));
         let result = write_checked(&tmp, sha, size, reader).and_then(|()| {
             // A rename replaces an object already there (a damaged one, say) with the checked bytes.
+            // Windows will not rename over a read-only file, so its flag is cleared first.
+            clear_read_only(&dest)?;
             fs::rename(&tmp, &dest)?;
             sync_dir(&self.objects);
             Ok(dest)
         });
         if result.is_err() {
-            let _ = fs::remove_file(&tmp);
+            // remove_path, not remove_file: the temporary file is read-only by now, which Windows
+            // will not delete.
+            let _ = remove_path(&tmp);
         }
         result
     }
@@ -85,6 +89,9 @@ impl Store {
     /// Returns how many things were removed.
     ///
     /// Call it when no `put` is running: a write in progress is a temporary file too.
+    ///
+    /// On Windows, deleting a version's links clears the read-only flag it shares with each
+    /// object (see [`clear_read_only`]), so the objects kept are locked again here.
     pub fn remove_unreferenced(&self, keep: &HashSet<String>) -> Result<usize, Error> {
         let mut removed = 0;
         for entry in fs::read_dir(&self.objects)? {
@@ -95,7 +102,13 @@ impl Store {
                 continue;
             };
             let stale_tmp = name.starts_with(".tmp-");
-            if !stale_tmp && (!is_hash(name) || keep.contains(name)) {
+            if !stale_tmp && is_hash(name) && keep.contains(name) {
+                // Best effort: an object that cannot be locked is still a good object, and an
+                // install locks it again before it links it.
+                let _ = lock_read_only(&entry.path());
+                continue;
+            }
+            if !stale_tmp && !is_hash(name) {
                 continue;
             }
             remove_path(&entry.path())?;
@@ -144,7 +157,21 @@ fn write_checked(tmp: &Path, sha: &str, size: u64, reader: impl Read) -> Result<
         // Objects are plain files; the mode is set here so installs can link them as they are.
         file.set_permissions(fs::Permissions::from_mode(0o644))?;
     }
+    // Synced while still writable (a read-only file cannot be flushed on Windows), then locked.
     file.sync_all()?;
+    // An object is read-only, so nothing can change it in place: an install links to it, and a
+    // write through one link would change every version that shares it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o444))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perm = file.metadata()?.permissions();
+        perm.set_readonly(true);
+        file.set_permissions(perm)?;
+    }
     Ok(())
 }
 
@@ -152,7 +179,13 @@ fn write_checked(tmp: &Path, sha: &str, size: u64, reader: impl Read) -> Result<
 /// there already is not an error.
 pub(crate) fn remove_path(p: &Path) -> io::Result<()> {
     match fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => fs::remove_dir_all(p),
+        Ok(m) if m.is_dir() => {
+            #[cfg(windows)]
+            {
+                clear_read_only_tree(p)?;
+            }
+            fs::remove_dir_all(p)
+        }
         Ok(_) => remove_file_or_link(p),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -164,12 +197,75 @@ pub(crate) fn remove_path(p: &Path) -> io::Result<()> {
 fn remove_file_or_link(p: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
+        clear_read_only(p)?;
         fs::remove_file(p).or_else(|e| fs::remove_dir(p).map_err(|_| e))
     }
     #[cfg(not(windows))]
     {
         fs::remove_file(p)
     }
+}
+
+/// Clear the read-only flag on a regular file, so Windows lets it be deleted or renamed over. A
+/// hard link shares its object's flag, so this also makes the object writable until it is stored
+/// again. Links and folders are left alone. On unix, deleting or renaming needs write access to
+/// the folder only, so nothing is done there.
+#[cfg(windows)]
+pub(crate) fn clear_read_only(p: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_file() && m.permissions().readonly() => {
+            let mut perm = m.permissions();
+            perm.set_readonly(false);
+            // Through the path, which is a file here (a symlink was not matched above).
+            fs::set_permissions(p, perm)
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn clear_read_only(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Set the read-only flag on a regular file that lacks it, the reverse of [`clear_read_only`]. A
+/// hard link shares its object's flag, so locking a link locks the object and every other link.
+/// Links and folders are left alone. Unix keeps objects read-only by mode, which deleting a link
+/// never changes, so nothing is done there.
+#[cfg(not(unix))]
+pub(crate) fn lock_read_only(p: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_file() && !m.permissions().readonly() => {
+            let mut perm = m.permissions();
+            perm.set_readonly(true);
+            fs::set_permissions(p, perm)
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn lock_read_only(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// [`clear_read_only`] for every file under `dir`, so `remove_dir_all` can delete them.
+#[cfg(windows)]
+fn clear_read_only_tree(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        // symlink_metadata: a link is not followed into what it points at.
+        if fs::symlink_metadata(&p)?.is_dir() {
+            clear_read_only_tree(&p)?;
+        } else {
+            clear_read_only(&p)?;
+        }
+    }
+    Ok(())
 }
 
 /// Make the renames in `dir` durable. Best effort, on unix only: a folder cannot be synced on
@@ -263,6 +359,15 @@ mod tests {
         let path = store.put(&sha, n, &bytes[..]).unwrap();
         assert_eq!(path, store.objects.join(&sha));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o444
+            );
+        }
         assert!(store.has(&sha, n));
         assert!(!store.has(&sha, n + 1));
         assert_eq!(count(&store), 1);
@@ -324,6 +429,38 @@ mod tests {
     }
 
     #[test]
+    fn put_over_a_read_only_object_replaces_it() {
+        let dir = TempDir::new("replace");
+        let store = Store::open(&dir.0).unwrap();
+        let bytes = b"damaged then fixed";
+        let sha = sha256_hex(bytes);
+        let path = store.put_bytes(&sha, bytes).unwrap();
+        // Replace it with damaged bytes that are read-only, as a stored object is.
+        remove_path(&path).unwrap();
+        fs::write(&path, b"damaged bytes").unwrap();
+        let mut perm = fs::metadata(&path).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&path, perm).unwrap();
+        store.put_bytes(&sha, bytes).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_unreferenced_locks_the_objects_it_keeps() {
+        let dir = TempDir::new("relock");
+        let store = Store::open(&dir.0).unwrap();
+        let path = store.put_bytes(&sha256_hex(b"aaa"), b"aaa").unwrap();
+        // As if a link's deletion had cleared the flag the link shared with the object.
+        clear_read_only(&path).unwrap();
+        assert!(!fs::metadata(&path).unwrap().permissions().readonly());
+        let keep: HashSet<String> = [sha256_hex(b"aaa")].into_iter().collect();
+        assert_eq!(store.remove_unreferenced(&keep).unwrap(), 0);
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    }
+
+    #[test]
     fn remove_unreferenced_keeps_referenced_objects() {
         let dir = TempDir::new("gc");
         let store = Store::open(&dir.0).unwrap();
@@ -332,6 +469,8 @@ mod tests {
         let sc = store.put_bytes(&sha256_hex(b"ccc"), b"ccc").unwrap();
         fs::write(store.objects.join(".tmp-stale-1-1"), b"x").unwrap();
 
+        // The objects are read-only; removing them must still work.
+        assert!(fs::metadata(&sb).unwrap().permissions().readonly());
         let keep: HashSet<String> = [sha256_hex(b"aaa")].into_iter().collect();
         assert_eq!(store.remove_unreferenced(&keep).unwrap(), 3);
         assert!(sa.is_file());

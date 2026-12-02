@@ -144,50 +144,71 @@ fn stage(store: &Store, staging: &Path, m: &Manifest) -> Result<(), Error> {
 
 /// Put the object at `src` at `dest`.
 ///
-/// A file that is not executable is hard-linked, which costs no disk. An executable one is
-/// copied: a link shares its object's mode, so setting the execute bit on it would change the
-/// object and every other version that links to it.
+/// A file that is not executable is hard-linked, which costs no disk. The object is read-only
+/// already, so the link needs no change of mode. An executable one is copied: a link shares its
+/// object's mode, so setting the execute bit on it would change the object and every other version
+/// that links to it. An object in another mode (a store from before objects were read-only, at
+/// 0o644) is copied too: the link would share a mode the install does not want. The object keeps
+/// its mode either way. On Windows there is no mode to differ, only the read-only flag that every
+/// link shares with its object, and deleting any link clears it for all. A link without the flag
+/// is locked again in place, not copied; `stage` hashes the bytes right after, so an object that
+/// was changed while it was writable is still caught.
 fn place(src: &Path, dest: &Path, exec: bool) -> Result<(), Error> {
     if !exec && fs::hard_link(src, dest).is_ok() {
         if link_mode_ok(dest)? {
+            // The object was synced when the store wrote it, so the link needs no sync.
             return Ok(());
         }
-        // The object has another mode (a damaged store). The link shares it, so take a copy.
-        fs::remove_file(dest)?;
+        store::remove_path(dest)?;
     }
-    fs::copy(src, dest)?;
+    copy(src, dest)?;
     set_mode(dest, exec)?;
-    // Synced before the folder is renamed into place. Write access is asked for because Windows
-    // cannot flush a file opened read-only.
-    File::options().write(true).open(dest)?.sync_all()?;
     Ok(())
 }
 
-/// Whether a hard link to an object has the mode a plain file gets (0o644), so it needs no change.
+/// Copy `src` to a new file at `dest`, synced. It is written before its mode is set, because a
+/// read-only file cannot be written (or flushed, on Windows).
+fn copy(src: &Path, dest: &Path) -> io::Result<()> {
+    let mut out = File::create_new(dest)?;
+    io::copy(&mut File::open(src)?, &mut out)?;
+    out.sync_all()
+}
+
+/// Whether a hard link to an object has the mode objects are stored in (read-only, 0o444), so it
+/// needs no change. An object in another mode is copied instead (see [`place`]).
 #[cfg(unix)]
 fn link_mode_ok(p: &Path) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
-    Ok(fs::metadata(p)?.permissions().mode() & 0o777 == 0o644)
+    Ok(fs::metadata(p)?.permissions().mode() & 0o777 == 0o444)
 }
 
+/// On Windows the read-only flag is kept by the file, so every hard link to an object has it too.
+/// Removing any link to the object (an old version's, a staging folder's) cleared the flag for all
+/// of them, so a link without it is locked again here, and the object with it. Copying instead
+/// would double the disk use after the first update.
 #[cfg(not(unix))]
-fn link_mode_ok(_: &Path) -> io::Result<bool> {
+fn link_mode_ok(p: &Path) -> io::Result<bool> {
+    store::lock_read_only(p)?;
     Ok(true)
 }
 
-/// 0o755 for an executable file, 0o644 for any other. Windows has no such bits.
+/// 0o755 for an executable file, 0o444 for any other, as objects are: read-only, so nothing
+/// changes them in place. On Windows there are no such bits, and every installed file is set
+/// read-only, as its object is.
 #[cfg(unix)]
 fn set_mode(p: &Path, exec: bool) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(
         p,
-        fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }),
+        fs::Permissions::from_mode(if exec { 0o755 } else { 0o444 }),
     )
 }
 
 #[cfg(not(unix))]
-fn set_mode(_: &Path, _: bool) -> io::Result<()> {
-    Ok(())
+fn set_mode(p: &Path, _: bool) -> io::Result<()> {
+    let mut perm = fs::metadata(p)?.permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(p, perm)
 }
 
 /// Write `versions/<id>.ok` (the id and a newline) through a temporary file, so the marker
@@ -373,8 +394,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = |p: &str| fs::metadata(path.join(p)).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode("vox-client"), 0o755);
-            assert_eq!(mode("assets/a.glb"), 0o644);
-            assert_eq!(mode("data/x/b.json"), 0o644);
+            assert_eq!(mode("assets/a.glb"), 0o444);
+            assert_eq!(mode("data/x/b.json"), 0o444);
         }
     }
 
@@ -418,8 +439,10 @@ mod tests {
         let dir = TempDir::new("damaged");
         let versions = dir.0.join("versions");
         let store = stock(&dir.0, &sample());
-        // Same length as "{}", so the size check passes and only the hash can catch it.
+        // Same length as "{}", so the size check passes and only the hash can catch it. The
+        // object is read-only, so it is removed before the damaged bytes are written.
         let obj = store.object_path(&sha256_hex(b"{}")).unwrap();
+        store::remove_path(&obj).unwrap();
         fs::write(&obj, b"[]").unwrap();
 
         let err = install(&store, &versions, &manifest("v0.3.0", &sample())).unwrap_err();
@@ -496,9 +519,96 @@ mod tests {
         install(&store, &versions, &b).unwrap();
 
         let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(versions.join("v0.1.0/data.bin")), 0o644);
+        assert_eq!(mode(versions.join("v0.1.0/data.bin")), 0o444);
         assert_eq!(mode(versions.join("v0.2.0/data.bin")), 0o755);
-        assert_eq!(mode(store.object_path(&sha256_hex(shared)).unwrap()), 0o644);
+        assert_eq!(mode(store.object_path(&sha256_hex(shared)).unwrap()), 0o444);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_files_are_links_to_read_only_objects() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = TempDir::new("links");
+        let versions = dir.0.join("versions");
+        let store = stock(&dir.0, &sample());
+        install(&store, &versions, &manifest("v0.3.0", &sample())).unwrap();
+
+        let object = store.object_path(&sha256_hex(b"glb bytes")).unwrap();
+        let installed = versions.join("v0.3.0/assets/a.glb");
+        // Same inode: a hard link, not a copy.
+        assert_eq!(
+            fs::metadata(&object).unwrap().ino(),
+            fs::metadata(&installed).unwrap().ino()
+        );
+        assert!(fs::metadata(&installed).unwrap().permissions().readonly());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installs_lock_objects_that_a_removal_made_writable() {
+        let dir = TempDir::new("relink");
+        let versions = dir.0.join("versions");
+        let store = stock(&dir.0, &sample());
+        install(&store, &versions, &manifest("v0.3.0", &sample())).unwrap();
+        install(&store, &versions, &manifest("v0.4.0", &sample())).unwrap();
+        // Removing v0.3.0 clears the flag its links share with the objects.
+        remove(&versions, "v0.3.0").unwrap();
+        let obj = store.object_path(&sha256_hex(b"glb bytes")).unwrap();
+        assert!(!fs::metadata(&obj).unwrap().permissions().readonly());
+        // The next install locks the object again, and links to it: the flag shows on both.
+        install(&store, &versions, &manifest("v0.5.0", &sample())).unwrap();
+        let linked = versions.join("v0.5.0/assets/a.glb");
+        assert!(fs::metadata(&obj).unwrap().permissions().readonly());
+        assert!(fs::metadata(&linked).unwrap().permissions().readonly());
+        // Writing through the link would be refused.
+        assert!(fs::OpenOptions::new().append(true).open(&linked).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn old_store_object_in_0o644_is_copied_and_left_alone() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = TempDir::new("oldstore");
+        let versions = dir.0.join("versions");
+        let store = stock(&dir.0, &sample());
+        // A store from before objects were read-only.
+        let object = store.object_path(&sha256_hex(b"glb bytes")).unwrap();
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o644)).unwrap();
+
+        install(&store, &versions, &manifest("v0.3.0", &sample())).unwrap();
+        let installed = versions.join("v0.3.0/assets/a.glb");
+        assert_ne!(
+            fs::metadata(&object).unwrap().ino(),
+            fs::metadata(&installed).unwrap().ino()
+        );
+        assert_eq!(fs::read(&installed).unwrap(), b"glb bytes");
+        assert_eq!(
+            fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert_eq!(
+            fs::metadata(&object).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
+    fn reinstall_and_remove_work_over_read_only_files() {
+        let dir = TempDir::new("readonly-reinstall");
+        let versions = dir.0.join("versions");
+        let store = stock(&dir.0, &sample());
+        let m = manifest("v0.3.0", &sample());
+        install(&store, &versions, &m).unwrap();
+        let installed = versions.join("v0.3.0/assets/a.glb");
+        assert!(fs::metadata(&installed).unwrap().permissions().readonly());
+
+        install(&store, &versions, &m).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"glb bytes");
+        assert!(is_installed(&versions, "v0.3.0"));
+
+        remove(&versions, "v0.3.0").unwrap();
+        assert!(!versions.join("v0.3.0").exists());
+        assert!(!is_installed(&versions, "v0.3.0"));
     }
 
     #[test]
@@ -511,6 +621,13 @@ mod tests {
         }
         fs::create_dir_all(versions.join(".v0.9.0.tmp").join("junk")).unwrap();
 
+        // The installed files are read-only; prune must still remove them.
+        assert!(
+            fs::metadata(versions.join("v0.1.0/assets/a.glb"))
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
         let removed = prune(&versions, &["v0.2.0"]).unwrap();
         assert_eq!(removed, ["v0.1.0", "v0.3.0"]);
         assert_eq!(installed(&versions), ["v0.2.0"]);
