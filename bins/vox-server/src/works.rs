@@ -17,7 +17,7 @@
 //! `<facing>_<bottom|top>_<open|shut>`, a gate `<facing>_<open|shut>`. Names are read here by
 //! their shape, not by the families file, so the server needs no `shapes.json`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A block position, as the world uses it.
 pub type Cell = [i32; 3];
@@ -153,6 +153,90 @@ pub fn door_grid<'a>(start: Cell, get: impl Fn(Cell) -> Option<&'a str>) -> Vec<
     cells.sort_by_key(|c| (dist2(*c, start), *c));
     cells.truncate(GRID_MOST);
     cells
+}
+
+/// How many sim ticks a pressed button stays pressed. A use at tick T presses it; it is released
+/// in tick T + `BUTTON_TICKS`, so the solve of tick T + 1 sees it as a source and no later one does.
+/// A pressed button the server finds with no timer (a world just opened, or a builder's own block)
+/// is released in the tick after the one it is found in, so a reopened world never holds one
+/// pressed and its pulse is as long as a use's.
+pub const BUTTON_TICKS: u64 = 2;
+
+/// How far above a plate's cell (blocks) a player's feet may be and still stand on it. A plate is
+/// a sixteenth high, but a body may rest on the cell's top as on a full block, so the cell above
+/// counts too, with this much room for the feet to be a little off the top.
+const PLATE_SLACK: f32 = 0.25;
+
+/// The palette ids of plates and buttons, read once from the palette's names (`<base>_plate_pressed`,
+/// `<base>_button_<side>_pressed` and their `released` twins, from `vox-core::shape`). The tick
+/// reads blocks by id, so it must not parse a name per cell.
+#[derive(Clone, Debug, Default)]
+pub struct Presses {
+    /// plate id -> (is it pressed, the id of its other state)
+    plates: HashMap<u16, (bool, u16)>,
+    /// pressed button id -> the id of its released state
+    buttons: HashMap<u16, u16>,
+}
+
+impl Presses {
+    /// The plates and buttons in a palette (id = index + 1). A pressed name whose released twin is
+    /// not in the palette is left out.
+    pub fn from_palette(names: &[String]) -> Presses {
+        let id_of = |n: &str| names.iter().position(|p| p == n).and_then(|i| u16::try_from(i + 1).ok());
+        let mut out = Presses::default();
+        for (i, name) in names.iter().enumerate() {
+            let Some(me) = u16::try_from(i + 1).ok() else { break };
+            let Some(stem) = name.strip_suffix("_pressed") else { continue };
+            if let Some(base) = stem.strip_suffix("_plate") {
+                if let Some(up) = id_of(&format!("{base}_plate_released")) {
+                    out.plates.insert(me, (true, up));
+                    out.plates.insert(up, (false, me));
+                }
+            } else if let Some((head, side)) = stem.rsplit_once('_') {
+                let is_side = side.len() == 1 && "udnesw".contains(side);
+                let up = head.strip_suffix("_button").filter(|_| is_side).and_then(|base| id_of(&format!("{base}_button_{side}_released")));
+                if let Some(up) = up {
+                    out.buttons.insert(me, up);
+                }
+            }
+        }
+        out
+    }
+
+    /// For a plate block: whether it is pressed, and the id of its other state.
+    pub fn plate(&self, block: u16) -> Option<(bool, u16)> {
+        self.plates.get(&block).copied()
+    }
+
+    /// For a pressed button block: the id of its released state.
+    pub fn button_up(&self, block: u16) -> Option<u16> {
+        self.buttons.get(&block).copied()
+    }
+}
+
+/// Whether a player whose feet are at `feet` (blocks) is on or in the plate at `cell`: the feet are
+/// in the cell, or in the cell above it and no more than [`PLATE_SLACK`] over its top.
+pub fn stands_on(feet: [f32; 3], cell: Cell) -> bool {
+    if !feet.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let at = [feet[0].floor(), feet[1].floor(), feet[2].floor()];
+    if at[0] != cell[0] as f32 || at[2] != cell[2] as f32 {
+        return false;
+    }
+    at[1] == cell[1] as f32 || (at[1] == cell[1] as f32 + 1.0 && feet[1] - at[1] <= PLATE_SLACK)
+}
+
+/// Whether a player whose feet are at `feet` is within [`vox_core::circuit::SENSOR_RANGE`] blocks of
+/// the sensor at `cell`: the straight-line (Euclidean) distance from the middle of the cell to the
+/// feet, not a box distance.
+pub fn near_sensor(feet: [f32; 3], cell: Cell) -> bool {
+    if !feet.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let range = f64::from(vox_core::circuit::SENSOR_RANGE);
+    let d2: f64 = (0..3).map(|i| (f64::from(cell[i]) + 0.5 - f64::from(feet[i])).powi(2)).sum();
+    d2 <= range * range
 }
 
 /// The toggle table and the free bases, from `data/works.json`.
@@ -590,5 +674,283 @@ mod use_tests {
         let (cells, _) = edited(&drain(&mut rx));
         assert_eq!(cells, [[0, 0, 0]]);
         assert_eq!(name_at(&s, [0, 0, 0]), "lever_on");
+    }
+}
+
+/// The real data files in a world: `data/blocks.json`, `shapes.json`, `circuits.json` and
+/// `works.json` (the server's built-in table), so a mistake in a block's name or a part's facing
+/// shows here. The tests are under `works::` so `cargo test -p vox-server works::` runs them, and
+/// the circuit ones are named `circuit_` so `cargo test -p vox-server circuit` runs them too.
+#[cfg(test)]
+mod real_tests {
+    use super::*;
+    use crate::{Config, WorldState};
+    use axum::extract::ws::Message;
+    use tokio::sync::mpsc;
+    use vox_core::circuit::{Facing, PartKind};
+    use vox_core::state::Kind;
+    use vox_core::wire::{self, PROTOCOL, ToClient, ToServer};
+
+    const BLOCKS: &str = include_str!("../../../data/blocks.json");
+    const SHAPES: &str = include_str!("../../../data/shapes.json");
+    const CIRCUITS: &str = include_str!("../../../data/circuits.json");
+
+    /// Where the test player stands: in reach of the origin, and 2.5 blocks from a sensor there.
+    const AT: [f32; 3] = [0.5, 3.0, 0.5];
+
+    /// A world over the real palette and parts, with fire, snow and wetness off.
+    fn open(name: &str) -> WorldState {
+        let dir = std::env::temp_dir().join(format!("vox-works-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        let palette = vox_core::palette_names_with(BLOCKS, SHAPES).unwrap();
+        let mut c = Config::new(p.to_str().unwrap(), palette);
+        c.name = "unit".into();
+        c.circuits_json = Some(CIRCUITS.into());
+        c.fire = false;
+        c.snow = false;
+        c.wet = false;
+        c.edit_rate = 1_000_000.0;
+        WorldState::open(c).unwrap()
+    }
+
+    fn id(s: &WorldState, name: &str) -> u16 {
+        (s.cfg.palette.iter().position(|n| n == name).unwrap_or_else(|| panic!("no block {name}")) + 1) as u16
+    }
+
+    fn put(s: &mut WorldState, cell: [i32; 3], name: &str) {
+        let b = id(s, name);
+        s.world.set(cell, b);
+    }
+
+    fn name_at(s: &WorldState, cell: [i32; 3]) -> String {
+        s.cfg.palette[usize::from(s.world.get(cell)) - 1].clone()
+    }
+
+    fn charged(s: &WorldState, c: [i32; 3]) -> u16 {
+        s.world.state(c, Kind::Charged)
+    }
+
+    fn join(s: &mut WorldState) -> (u64, mpsc::Receiver<Message>) {
+        let (tx, mut rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], Some(7), Some(AT), None);
+        while rx.try_recv().is_ok() {}
+        (1, rx)
+    }
+
+    fn move_to(s: &mut WorldState, conn: u64, to: [f32; 3]) {
+        s.players.get_mut(&conn).unwrap().at = Some(to);
+    }
+
+    fn use_cell(s: &mut WorldState, conn: u64, cell: [i32; 3]) {
+        s.message(conn, ToServer::Use { id: 9, cell });
+    }
+
+    /// The cells the messages edited, and the players the edits are under.
+    fn edited(rx: &mut mpsc::Receiver<Message>) -> (Vec<[i32; 3]>, Vec<u32>) {
+        let (mut cells, mut players) = (Vec::new(), Vec::new());
+        while let Ok(m) = rx.try_recv() {
+            let Message::Binary(b) = m else { continue };
+            if let ToClient::Edits(v) = wire::decode(&b).unwrap() {
+                for a in v {
+                    cells.push(a.cell);
+                    players.push(a.player);
+                }
+            }
+        }
+        (cells, players)
+    }
+
+    /// Two wires along +x from `from`, then a switch lamp; returns the lamp's cell.
+    fn wires_and_lamp(s: &mut WorldState, from: [i32; 3]) -> [i32; 3] {
+        put(s, from, "wire_wire");
+        put(s, [from[0] + 1, from[1], from[2]], "wire_wire");
+        let lamp = [from[0] + 2, from[1], from[2]];
+        put(s, lamp, "switch_lamp");
+        lamp
+    }
+
+    #[test]
+    fn circuits_file_reads_against_the_real_palette() {
+        let s = open("parts");
+        let part = |n: &str| s.circuit_rules.part(id(&s, n)).copied().unwrap_or_else(|| panic!("{n} is not a part"));
+        assert_eq!(part("lever_lever_u_on").kind, PartKind::Source);
+        assert_eq!(part("plate_metal_plate_pressed").kind, PartKind::Source);
+        assert_eq!(part("generator").kind, PartKind::Generator);
+        assert_eq!(part("wire_wire").kind, PartKind::Conductor);
+        assert_eq!(part("switch_lamp").kind, PartKind::Sink);
+        assert_eq!(part("sensor").kind, PartKind::Sensor);
+        let relay = part("relay_relay_e_4");
+        assert_eq!((relay.kind, relay.delay, relay.facing), (PartKind::Relay, 4, Some(Facing::PosX)));
+        assert_eq!(part("gate_xor_logic_n").facing, Some(Facing::NegZ));
+        assert_eq!(part("inverter_logic_w").facing, Some(Facing::NegX));
+        assert!(s.circuit_rules.part(id(&s, "lever_lever_u_off")).is_none(), "an off lever is not a source");
+        assert!(s.circuit_rules.part(id(&s, "button_wood_button_u_released")).is_none());
+    }
+
+    #[test]
+    fn a_lever_toggles_and_needs_rights_but_a_button_does_not() {
+        let mut s = open("lever");
+        for side in ["u", "d", "n", "e", "s", "w"] {
+            let (off, on) = (format!("lever_lever_{side}_off"), format!("lever_lever_{side}_on"));
+            assert_eq!(s.cfg.works.toggle_of(&off).as_deref(), Some(on.as_str()));
+            assert_eq!(s.cfg.works.toggle_of(&on).as_deref(), Some(off.as_str()));
+            assert!(!s.cfg.works.usable_without_rights(&off), "a lever needs build rights");
+        }
+        assert!(s.cfg.works.usable_without_rights("button_stone_button_n_released"));
+        assert!(s.cfg.works.usable_without_rights("plate_wood_plate_released"));
+        put(&mut s, [0, 0, 0], "lever_lever_u_off");
+        let (conn, mut rx) = join(&mut s);
+        use_cell(&mut s, conn, [0, 0, 0]);
+        let (cells, players) = edited(&mut rx);
+        assert_eq!((cells, players), (vec![[0, 0, 0]], vec![wire::CIRCUIT_PLAYER]), "one edit, as the circuit's");
+        assert_eq!(name_at(&s, [0, 0, 0]), "lever_lever_u_on");
+        use_cell(&mut s, conn, [0, 0, 0]);
+        assert_eq!(name_at(&s, [0, 0, 0]), "lever_lever_u_off");
+    }
+
+    #[test]
+    fn circuit_lever_wires_and_switch_lamp_charge_and_clear() {
+        let mut s = open("lever-lamp");
+        put(&mut s, [0, 0, 0], "lever_lever_u_on");
+        let lamp = wires_and_lamp(&mut s, [1, 0, 0]);
+        s.sim_run(1);
+        assert_eq!(charged(&s, [1, 0, 0]), 14);
+        assert_eq!(charged(&s, lamp), 12, "the lamp is charged after one tick");
+        put(&mut s, [0, 0, 0], "lever_lever_u_off");
+        s.sim_run(1);
+        assert_eq!(charged(&s, lamp), 0, "and dark once the lever is off");
+        assert_eq!(charged(&s, [1, 0, 0]), 0);
+    }
+
+    #[test]
+    fn a_button_presses_and_goes_up_after_two_ticks() {
+        let mut s = open("button");
+        put(&mut s, [0, 0, 0], "button_wood_button_u_released");
+        let lamp = wires_and_lamp(&mut s, [1, 0, 0]);
+        let (conn, mut rx) = join(&mut s);
+        use_cell(&mut s, conn, [0, 0, 0]);
+        assert_eq!(edited(&mut rx).0, [[0, 0, 0]]);
+        assert_eq!(name_at(&s, [0, 0, 0]), "button_wood_button_u_pressed");
+        s.sim_run(1);
+        assert_eq!(name_at(&s, [0, 0, 0]), "button_wood_button_u_pressed", "still down after one tick");
+        assert!(charged(&s, lamp) > 0, "the pulse reaches the lamp");
+        s.sim_run(1);
+        assert_eq!(name_at(&s, [0, 0, 0]), "button_wood_button_u_released", "up after two");
+        assert_eq!(charged(&s, lamp), 0);
+        assert!(edited(&mut rx).0.contains(&[0, 0, 0]), "the release is sent as an edit");
+        s.sim_run(3);
+        assert_eq!(name_at(&s, [0, 0, 0]), "button_wood_button_u_released", "it stays up");
+    }
+
+    #[test]
+    fn a_pressed_button_with_no_timer_is_released() {
+        // a world just opened holds no timers, so the button would stay down for good without this
+        let mut s = open("button-open");
+        put(&mut s, [0, 0, 0], "button_stone_button_n_pressed");
+        s.sim_run(1);
+        assert_eq!(name_at(&s, [0, 0, 0]), "button_stone_button_n_pressed");
+        s.sim_run(1);
+        assert_eq!(name_at(&s, [0, 0, 0]), "button_stone_button_n_released");
+        assert!(s.button_timers.is_empty());
+    }
+
+    #[test]
+    fn a_plate_presses_while_a_player_stands_on_it() {
+        let mut s = open("plate");
+        put(&mut s, [0, 0, 0], "plate_stone_plate_released");
+        let lamp = wires_and_lamp(&mut s, [1, 0, 0]);
+        let (conn, _rx) = join(&mut s);
+        s.sim_run(1);
+        assert_eq!(name_at(&s, [0, 0, 0]), "plate_stone_plate_released", "nobody on it");
+        assert_eq!(charged(&s, lamp), 0);
+        move_to(&mut s, conn, [0.5, 0.0625, 0.5]);
+        s.sim_run(1);
+        assert_eq!(name_at(&s, [0, 0, 0]), "plate_stone_plate_pressed");
+        assert_eq!(charged(&s, lamp), 12, "the plate is a source in the tick it is pressed");
+        s.sim_run(3);
+        assert_eq!(name_at(&s, [0, 0, 0]), "plate_stone_plate_pressed", "down while they stand");
+        move_to(&mut s, conn, [3.5, 0.0, 3.5]);
+        s.sim_run(1);
+        assert_eq!(name_at(&s, [0, 0, 0]), "plate_stone_plate_released");
+        assert_eq!(charged(&s, lamp), 0);
+    }
+
+    #[test]
+    fn stands_on_means_in_the_cell_or_just_above_it() {
+        let cell = [4, 2, -3];
+        assert!(stands_on([4.5, 2.06, -2.5], cell), "in the cell");
+        assert!(stands_on([4.5, 3.0, -2.5], cell), "on the cell's top");
+        assert!(!stands_on([4.5, 3.6, -2.5], cell), "jumping over it");
+        assert!(!stands_on([5.5, 2.06, -2.5], cell), "next to it");
+        assert!(!stands_on([4.5, 1.9, -2.5], cell), "below it");
+        assert!(!stands_on([f32::NAN, 2.0, -2.5], cell));
+    }
+
+    #[test]
+    fn a_sensor_reads_the_straight_line_distance() {
+        let cell = [0, 0, 0];
+        assert!(near_sensor([8.5, 0.5, 0.5], cell), "8 blocks away is in range");
+        assert!(!near_sensor([9.0, 0.5, 0.5], cell), "8.5 is not");
+        assert!(!near_sensor([6.5, 6.5, 6.5], cell), "6 along each axis is 10.4 blocks away, not in range");
+        assert!(!near_sensor([f32::INFINITY, 0.0, 0.0], cell));
+    }
+
+    #[test]
+    fn circuit_sensor_charges_while_a_player_is_near() {
+        let mut s = open("sensor");
+        put(&mut s, [0, 0, 0], "sensor");
+        let lamp = wires_and_lamp(&mut s, [1, 0, 0]);
+        s.sim_run(1);
+        assert_eq!(charged(&s, lamp), 0, "no player, no charge");
+        let (conn, _rx) = join(&mut s);
+        s.sim_run(1);
+        assert_eq!(charged(&s, lamp), 12, "a player 2.5 blocks away");
+        move_to(&mut s, conn, [40.0, 3.0, 40.0]);
+        s.sim_run(1);
+        assert_eq!(charged(&s, lamp), 0, "gone");
+    }
+
+    /// A gate facing east at (1, 0, 0), a lever at each side input (z - 1 and z + 1) when asked
+    /// for, and a wire and a lamp in front. Whether the lamp is charged after a few ticks.
+    fn gate_lit(kind: &str, name: &str, left: bool, right: bool) -> bool {
+        let mut s = open(name);
+        put(&mut s, [1, 0, 0], &format!("gate_{kind}_logic_e"));
+        if left {
+            put(&mut s, [1, 0, -1], "lever_lever_u_on");
+        }
+        if right {
+            put(&mut s, [1, 0, 1], "lever_lever_u_on");
+        }
+        put(&mut s, [2, 0, 0], "wire_wire");
+        put(&mut s, [3, 0, 0], "switch_lamp");
+        s.sim_run(4);
+        charged(&s, [3, 0, 0]) > 0
+    }
+
+    #[test]
+    fn circuit_gates_follow_their_tables_on_the_real_data() {
+        for (l, r) in [(false, false), (true, false), (false, true), (true, true)] {
+            let tag = format!("{}{}", u8::from(l), u8::from(r));
+            assert_eq!(gate_lit("and", &format!("and{tag}"), l, r), l && r, "and {l} {r}");
+            assert_eq!(gate_lit("or", &format!("or{tag}"), l, r), l || r, "or {l} {r}");
+            assert_eq!(gate_lit("xor", &format!("xor{tag}"), l, r), l != r, "xor {l} {r}");
+        }
+    }
+
+    #[test]
+    fn circuit_inverter_is_charged_when_its_input_is_not() {
+        let mut s = open("inverter");
+        // the input is behind it (west of an east-facing inverter): an off lever there
+        put(&mut s, [0, 0, 0], "lever_lever_u_off");
+        put(&mut s, [1, 0, 0], "inverter_logic_e");
+        put(&mut s, [2, 0, 0], "wire_wire");
+        put(&mut s, [3, 0, 0], "switch_lamp");
+        s.sim_run(4);
+        assert!(charged(&s, [3, 0, 0]) > 0, "no input, so the output is on");
+        put(&mut s, [0, 0, 0], "lever_lever_u_on");
+        s.sim_run(4);
+        assert_eq!(charged(&s, [3, 0, 0]), 0, "input on, so the output is off");
     }
 }

@@ -43,35 +43,35 @@
     },
     {
       "family": "lever",
-      "bases": []
+      "bases": ["lever"]
     },
     {
       "family": "button",
-      "bases": []
+      "bases": ["button_wood", "button_stone"]
     },
     {
       "family": "plate",
-      "bases": []
+      "bases": ["plate_wood", "plate_stone", "plate_metal"]
     },
     {
       "family": "torch",
-      "bases": []
+      "bases": ["torch"]
     },
     {
       "family": "lantern",
-      "bases": []
+      "bases": ["lantern"]
     },
     {
       "family": "wire",
-      "bases": []
+      "bases": ["wire"]
     },
     {
       "family": "relay",
-      "bases": []
+      "bases": ["relay"]
     },
     {
       "family": "logic",
-      "bases": []
+      "bases": ["inverter", "gate_and", "gate_or", "gate_xor"]
     }
   ]
 }

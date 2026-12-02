@@ -220,6 +220,7 @@ impl WorldState {
         let build_palette = vox_graph::entity::build_palette(&cfg.palette);
         let rules = sim::Rules::from_palette(&cfg.palette, cfg.blocks_json.as_deref());
         let (circuit_rules, circuit_scan) = circuit_rules_for(&cfg);
+        let presses = works::Presses::from_palette(&cfg.palette);
         let sim_seed = name_seed(&cfg.name);
         // a fire that was burning when the world closed goes on: its states are woken here (the
         // end ticks are compared with the saved sim tick, so they still read right). A woken fire
@@ -329,6 +330,8 @@ impl WorldState {
             circuit_timers: circuit::Timers::default(),
             circuit_refused: 0,
             circuit_noted: false,
+            presses,
+            button_timers: std::collections::BTreeMap::new(),
             packs,
             opened_settings,
         };
@@ -1221,6 +1224,10 @@ impl WorldState {
             self.far.edit(c, |k| self.world.get(k), &self.cfg.far_classes, now_secs);
             self.snap_changed.insert(vox_format::zone_of(ChunkKey::of(c)));
             applied.push(Applied { seq: self.seq, player: wire::CIRCUIT_PLAYER, id: 0, cell: c, block });
+            // a pressed button goes up again by itself (`circuit_one` releases it when this is due)
+            if self.presses.button_up(block).is_some() {
+                self.button_timers.insert(c, self.sim_tick + works::BUTTON_TICKS);
+            }
         }
         Ok(applied)
     }
@@ -1298,7 +1305,7 @@ impl WorldState {
     }
 
     /// `ticks` sim ticks, without the clock: `sim_step` calls this, and the tests drive it.
-    fn sim_run(&mut self, ticks: u32) {
+    pub(super) fn sim_run(&mut self, ticks: u32) {
         for _ in 0..ticks {
             self.sim_tick += 1;
             let tick = self.sim_tick;
@@ -1478,11 +1485,51 @@ impl WorldState {
     /// `Charged` states. A sink that is a door panel opens while its grid holds charge and shuts
     /// when it does not, by edits under `CIRCUIT_PLAYER`. A world with no circuit part in its
     /// palette has nothing to solve.
+    ///
+    /// Before the solve, the parts that read the world are settled, so a change counts in the same
+    /// tick: a pressed button that is due goes up, a plate goes down while a player's feet are on it
+    /// (`works::stands_on`) and up when none are, and a sensor is listed while a player is within
+    /// `works::near_sensor`. Everything depends on the players' last poses and the tick only.
     fn circuit_one(&mut self, tick: u64) {
         if self.circuit_scan.is_empty() {
             return;
         }
-        let (sources, sinks) = self.circuit_parts();
+        let CircuitScan { mut sources, sinks, plates, buttons, sensors } = self.circuit_parts();
+        let mut applied = Vec::new();
+        let mut released: HashSet<[i32; 3]> = HashSet::new();
+        // a timer is kept only while its button is still pressed; a pressed button with none (a
+        // world just opened) is released next tick
+        self.button_timers.retain(|c, _| buttons.binary_search_by_key(c, |b| b.0).is_ok());
+        for &(c, up) in &buttons {
+            let due = *self.button_timers.entry(c).or_insert(tick + works::BUTTON_TICKS - 1);
+            if due > tick {
+                continue;
+            }
+            self.button_timers.remove(&c);
+            if let Some(a) = self.circuit_swap(c, up) {
+                applied.push(a);
+                released.insert(c);
+            }
+        }
+        let feet: Vec<[f32; 3]> = self.players.values().filter_map(|p| p.at).collect();
+        for &(c, pressed, other) in &plates {
+            let down = feet.iter().any(|f| works::stands_on(*f, c));
+            if down == pressed {
+                continue;
+            }
+            if let Some(a) = self.circuit_swap(c, other) {
+                applied.push(a);
+                if down {
+                    sources.push(c);
+                } else {
+                    released.insert(c);
+                }
+            }
+        }
+        if !released.is_empty() {
+            sources.retain(|c| !released.contains(c));
+        }
+        sources.extend(sensors.into_iter().filter(|c| feet.iter().any(|f| works::near_sensor(*f, *c))));
         let changes = circuit::solve(&CircuitView { world: &self.world }, &self.circuit_rules, &sources, tick, &mut self.circuit_timers);
         // The cap bounds the charges set this tick; clears always go, so no charge outlives its
         // source. A charge over the cap stays in the solver's reach, so the next tick sets it.
@@ -1514,7 +1561,6 @@ impl WorldState {
             }
         }
         // A door is one grid: it is open while any sink in it is charged. Each grid is done once.
-        let mut applied = Vec::new();
         let mut done: HashSet<[i32; 3]> = HashSet::new();
         for &sink in &sinks {
             if done.contains(&sink) {
@@ -1563,11 +1609,16 @@ impl WorldState {
     }
 
     /// The cells the circuit tick lists: sources and generators (on while their block is their
-    /// part), the logic parts (a clock of inverters runs with no source), and the sinks that are
-    /// door panels. Both lists are sorted, so the solve does not depend on the order of the chunks.
-    fn circuit_parts(&self) -> (Vec<[i32; 3]>, Vec<[i32; 3]>) {
+    /// part), the logic parts (a clock of inverters runs with no source), the sinks that are door
+    /// panels, the plates and pressed buttons (with the id they swap to), and the sensors (listed
+    /// by the caller only while a player is near). Every list is sorted, so the solve does not
+    /// depend on the order of the chunks.
+    fn circuit_parts(&self) -> CircuitScan {
         let mut sources = Vec::new();
         let mut sinks = Vec::new();
+        let mut plates = Vec::new();
+        let mut buttons = Vec::new();
+        let mut sensors = Vec::new();
         let size = vox_core::world::CHUNK;
         for key in self.world.chunk_keys() {
             let Some(chunk) = self.world.chunk(key) else {
@@ -1582,6 +1633,12 @@ impl WorldState {
                     for dx in 0..size {
                         let c = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
                         let block = chunk.get(c);
+                        if let Some((pressed, other)) = self.presses.plate(block) {
+                            plates.push((c, pressed, other));
+                        }
+                        if let Some(up) = self.presses.button_up(block) {
+                            buttons.push((c, up));
+                        }
                         let Some(part) = self.circuit_rules.part(block) else {
                             continue;
                         };
@@ -1595,7 +1652,8 @@ impl WorldState {
                                     sinks.push(c);
                                 }
                             }
-                            circuit::PartKind::Conductor | circuit::PartKind::Sensor => {}
+                            circuit::PartKind::Sensor => sensors.push(c),
+                            circuit::PartKind::Conductor => {}
                             _ => sources.push(c),
                         }
                     }
@@ -1604,7 +1662,10 @@ impl WorldState {
         }
         sources.sort_unstable();
         sinks.sort_unstable();
-        (sources, sinks)
+        plates.sort_unstable_by_key(|p| p.0);
+        buttons.sort_unstable_by_key(|b| b.0);
+        sensors.sort_unstable();
+        CircuitScan { sources, sinks, plates, buttons, sensors }
     }
 
     /// Light `cell` (a block, or a plant's anchor) with `value` as its `Burning` state. The snow on
@@ -3362,8 +3423,19 @@ impl circuit::Grid for CircuitView<'_> {
     }
 }
 
+/// What one scan of the world finds for the circuit tick (`circuit_parts`), every list in cell order.
+struct CircuitScan {
+    sources: Vec<[i32; 3]>,
+    sinks: Vec<[i32; 3]>,
+    /// plate cells: (cell, whether it is pressed, the id of its other state)
+    plates: Vec<([i32; 3], bool, u16)>,
+    /// pressed button cells: (cell, the id of its released state)
+    buttons: Vec<([i32; 3], u16)>,
+    sensors: Vec<[i32; 3]>,
+}
+
 /// The circuit's rules for a world, read from `cfg.circuits_json` against the palette, and the
-/// palette ids the tick scans for (every part but conductors and sensors, which nothing lists). A
+/// palette ids the tick scans for (every part but conductors, which nothing lists). A
 /// file that does not read is logged and the world runs with no parts, so a bad file cannot stop
 /// it. `data/blocks.json` names no conducting blocks, so none is passed.
 fn circuit_rules_for(cfg: &Config) -> (circuit::Rules, Vec<u16>) {
@@ -3375,7 +3447,7 @@ fn circuit_rules_for(cfg: &Config) -> (circuit::Rules, Vec<u16>) {
     });
     let scan = (1..=cfg.palette.len())
         .filter_map(|i| u16::try_from(i).ok())
-        .filter(|&id| rules.part(id).is_some_and(|p| !matches!(p.kind, circuit::PartKind::Conductor | circuit::PartKind::Sensor)))
+        .filter(|&id| rules.part(id).is_some_and(|p| !matches!(p.kind, circuit::PartKind::Conductor)))
         .collect();
     (rules, scan)
 }

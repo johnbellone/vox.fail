@@ -842,6 +842,11 @@ struct WorldState {
     circuit_refused: usize,
     /// whether a refused charge has been logged (once per world)
     circuit_noted: bool,
+    /// the palette ids of plates and buttons, read once at open (`works.rs`)
+    presses: works::Presses,
+    /// pressed buttons waiting to be released: cell -> the sim tick they go up. In memory only: a
+    /// reopened world releases them (block-catalogue.md §8, "Persistence")
+    button_timers: std::collections::BTreeMap<[i32; 3], u64>,
 }
 
 /// A place in a world to reach: a dungeon's objective.

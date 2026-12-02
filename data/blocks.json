@@ -143,6 +143,23 @@
     { "name": "glass_purple", "material": "glass_purple_tint", "top": "glass_purple", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
     { "name": "glass_magenta", "material": "glass_magenta_tint", "top": "glass_magenta", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
     { "name": "glass_pink", "material": "glass_pink_tint", "top": "glass_pink", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
-    { "name": "ice", "material": "ice_clear", "top": "ice", "roughness": 0.05, "bump": 0.4, "glass": true, "group": "natural" }
+    { "name": "ice", "material": "ice_clear", "top": "ice", "roughness": 0.05, "bump": 0.4, "glass": true, "group": "natural" },
+    { "name": "lever", "material": "metal_steel", "top": "metal_steel", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "group": "works" },
+    { "name": "button_wood", "material": "planks_tan", "top": "planks_tan", "roughness": 0.7, "bump": 1.0, "group": "works" },
+    { "name": "button_stone", "material": "stone_grey", "top": "stone_grey", "roughness": 0.8, "bump": 0.8, "group": "works" },
+    { "name": "plate_wood", "material": "planks_tan", "top": "planks_tan", "roughness": 0.7, "bump": 1.0, "group": "works" },
+    { "name": "plate_stone", "material": "stone_grey", "top": "stone_grey", "roughness": 0.8, "bump": 0.8, "group": "works" },
+    { "name": "plate_metal", "material": "metal_steel", "top": "metal_steel", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "group": "works" },
+    { "name": "switch_lamp", "material": "lamp_brass", "top": "lamp_brass", "roughness": 0.5, "metallic": 0.3, "bump": 0.8, "glow": 0.0, "group": "works" },
+    { "name": "lantern", "material": "lamp_brass", "top": "lamp_brass", "roughness": 0.5, "metallic": 0.3, "bump": 0.8, "glow": 4.0, "group": "works" },
+    { "name": "torch", "material": "planks_tan", "top": "planks_tan", "roughness": 0.7, "bump": 1.0, "glow": 5.0, "group": "works" },
+    { "name": "generator", "material": "copper_plate", "top": "copper_plate", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "glow": 1.0, "group": "works" },
+    { "name": "wire", "material": "copper_plate", "top": "copper_plate", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "group": "works" },
+    { "name": "relay", "material": "iron_plate", "top": "iron_plate", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "group": "works" },
+    { "name": "inverter", "material": "iron_plate", "top": "iron_plate", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "group": "works" },
+    { "name": "gate_and", "material": "iron_plate", "top": "iron_plate", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "group": "works" },
+    { "name": "gate_or", "material": "iron_plate", "top": "iron_plate", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "group": "works" },
+    { "name": "gate_xor", "material": "iron_plate", "top": "iron_plate", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "group": "works" },
+    { "name": "sensor", "material": "iron_plate", "top": "iron_plate", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "group": "works" }
   ]
 }

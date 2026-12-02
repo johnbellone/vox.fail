@@ -1375,8 +1375,9 @@ mod tests {
         assert_eq!(&names[..b.len()], &b[..]);
         // 27 bases take slab (2 variants) and stairs (8 variants): 27 * 10 = 270 more; then 6 fences,
         // 8 walls, 17 panes and 16 carpets, one variant each: 47 more; 6 gates (8 variants each): 48;
-        // 7 doors and 7 trapdoors (16 variants each): 224; the path: 1
-        assert_eq!(names.len(), b.len() + 270 + 47 + 48 + 224 + 1);
+        // 7 doors and 7 trapdoors (16 variants each): 224; the path: 1; then the working blocks' 82
+        // (see `WORKING_VARIANTS`)
+        assert_eq!(names.len(), b.len() + 270 + 47 + 48 + 224 + 1 + WORKING_VARIANTS);
     }
 
     #[test]
@@ -1608,15 +1609,30 @@ mod tests {
         }
     }
 
-    /// The working-block families (block-catalogue.md, sections 3.9 and 3.10), added with no bases yet.
+    /// The working-block families (block-catalogue.md, sections 3.9 and 3.10).
     const WORKING: [&str; 8] = ["lever", "button", "plate", "torch", "lantern", "wire", "relay", "logic"];
 
+    /// The variants the working families add to the palette: a lever 12, two buttons 12 each, three
+    /// plates 2 each, a torch 5, a lantern 2, a wire 1, a relay 16 and four logic parts 4 each.
+    const WORKING_VARIANTS: usize = 12 + 24 + 6 + 5 + 2 + 1 + 16 + 16;
+
     #[test]
-    fn shape_working_families_are_listed_with_no_bases_yet() {
+    fn shape_working_families_take_their_bases() {
         let f = families_of(SHAPES).unwrap();
-        for family in WORKING {
+        let want: [(&str, &[&str]); 8] = [
+            ("lever", &["lever"]),
+            ("button", &["button_wood", "button_stone"]),
+            ("plate", &["plate_wood", "plate_stone", "plate_metal"]),
+            ("torch", &["torch"]),
+            ("lantern", &["lantern"]),
+            ("wire", &["wire"]),
+            ("relay", &["relay"]),
+            ("logic", &["inverter", "gate_and", "gate_or", "gate_xor"]),
+        ];
+        assert_eq!(want.len(), WORKING.len());
+        for (family, bases) in want {
             let def = f.list().iter().find(|x| x.family == family).unwrap_or_else(|| panic!("{family} is not listed"));
-            assert!(def.bases.is_empty(), "{family} takes no base until the next bead");
+            assert_eq!(def.bases, bases, "{family}");
         }
     }
 
@@ -1719,9 +1735,9 @@ mod tests {
     }
 
     #[test]
-    fn shape_working_families_parse_with_no_bases() {
+    fn shape_working_families_add_their_variants_to_the_palette() {
         let f = families_of(SHAPES).expect("shapes.json parses against blocks.json");
-        assert_eq!(expand(&bases(), &f).len(), bases().len() + 270 + 47 + 48 + 224 + 1, "no working block is in the palette yet");
+        assert_eq!(expand(&bases(), &f).len(), bases().len() + 270 + 47 + 48 + 224 + 1 + WORKING_VARIANTS);
     }
 
     #[test]

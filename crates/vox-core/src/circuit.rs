@@ -846,8 +846,12 @@ mod tests {
 
     #[test]
     fn circuit_shipped_data_loads() {
-        let names = crate::palette_names(include_str!("../../../data/blocks.json")).unwrap();
+        // the parts are mostly shape variants (`lever_lever_u_on`), so the whole palette is read
+        let names = crate::palette_names_with(include_str!("../../../data/blocks.json"), include_str!("../../../data/shapes.json")).unwrap();
         let r = Rules::from_json(include_str!("../../../data/circuits.json"), &names, &[]).unwrap();
         assert_eq!(r.conducts_tag(), "conducts");
+        let id = |n: &str| u16::try_from(names.iter().position(|x| x == n).unwrap() + 1).unwrap();
+        assert_eq!(r.part(id("lever_lever_u_on")).map(|p| p.kind), Some(PartKind::Source));
+        assert_eq!(r.part(id("relay_relay_n_8")).map(|p| (p.delay, p.facing)), Some((8, Some(Facing::NegZ))));
     }
 }
