@@ -30,9 +30,7 @@ mod far;
 mod interest;
 mod neighbours;
 // the folder of signed packs and verified loading (resource-packs.md sections 4 and 6). A world
-// opens its packs with it (`packs::open_world`); the resolved list is read by R4.2 (`Welcome`),
-// so the items it has for that are unused until then
-#[allow(dead_code)]
+// opens its packs with it (`packs::open_world`) and sends the resolved list in `Welcome`
 mod packs;
 mod props;
 mod rescale;
@@ -671,9 +669,7 @@ struct Held {
 type BlockEdit = (u64, u64, String, Option<u64>, [i32; 3], u16, u16);
 
 struct WorldState {
-    /// the packs this world opened with, in load order (`vox` first). Kept for R4.2, which sends
-    /// them in `Welcome`; read nowhere yet.
-    #[allow(dead_code)]
+    /// the packs this world opened with, in load order (`vox` first), sent in `Welcome`
     packs: Vec<packs::Resolved>,
     /// the world's Settings as they were when it opened. `packs` is compared against these, not the
     /// live Settings, so a Settings entity removed while the world runs cannot change the packs.

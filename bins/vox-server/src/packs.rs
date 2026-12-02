@@ -343,6 +343,8 @@ pub struct Loaded {
 impl Loaded {
     /// The bytes of the file at logical path `path` (`textures/a.png`), checked against its entry.
     /// Refused if the pack has no such path, or the file is missing or no longer matches.
+    // read when a pack's blocks join the palette (resource-packs.md step R3.4)
+    #[allow(dead_code)]
     pub fn file(&self, path: &str) -> Result<Vec<u8>, String> {
         let e = self
             .verified
