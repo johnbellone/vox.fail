@@ -1,8 +1,9 @@
 name: CI
 
 # The pull request gate. Every pull request, and every push to main, runs:
-#   rust   cargo test and check (native, and the browser client for wasm32), and clippy warnings
-#          on the lines a pull request adds (tools/ci/clippy_new.sh)
+#   rust   cargo test and check (native, and the browser client for wasm32), clippy warnings
+#          on the lines a pull request adds (tools/ci/clippy_new.sh), and the signed pack
+#          manifests (data/packs/*.signed, resource-packs.md step R6.4)
 #   site   the site's typecheck, tests and build, and the edge Worker's tests, typecheck and build
 #   docs   markdown links, okf validate, the lint of the workflow files and shell scripts, the
 #          Steam upload's dry run (tools/ci/steam_dry_run.sh: no upload), and the release
@@ -55,6 +56,22 @@ jobs:
         run: cargo check --workspace --locked
       - name: Check the browser client (wasm32)
         run: cargo check -p vox-client --target wasm32-unknown-unknown --locked
+      - name: Verify signed pack manifests
+        # The official public key is a repository variable, not a secret: it is public, and
+        # vox-pack takes it until the key is built into the client (resource-packs.md step R2.4).
+        # No private key belongs in CI. With no .signed file the loop does nothing and passes.
+        if: vars.VOX_PACKS_OFFICIAL_KEY != ''
+        env:
+          VOX_PACKS_OFFICIAL_KEY: ${{ vars.VOX_PACKS_OFFICIAL_KEY }}
+        run: |
+          shopt -s nullglob
+          for f in data/packs/*.signed; do
+            cargo run -q --locked -p vox-pack -- verify --official --official-key "$VOX_PACKS_OFFICIAL_KEY" "$f"
+          done
+      - name: Signed pack manifests not verified (no official key variable)
+        if: vars.VOX_PACKS_OFFICIAL_KEY == ''
+        run: |
+          echo "::notice::Signed pack manifests are not verified. Set the repository variable VOX_PACKS_OFFICIAL_KEY to the official public key (hex)."
       - name: Clippy script self-test
         run: bash tools/ci/clippy_new.sh --self-test
       - name: Clippy warnings on added lines
