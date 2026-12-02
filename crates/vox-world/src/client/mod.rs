@@ -65,7 +65,7 @@ use vox_core::{
     predict::View,
     ray::{self, Hit},
     weather::{Air, Climate, Weather},
-    wire::{self, PROTOCOL, ToClient, ToServer, VoicePacket},
+    wire::{self, PROTOCOL, PackRef, ToClient, ToServer, VoicePacket},
 };
 
 use crate::pose::{self as net, Remote, Rig, Stream};
@@ -96,6 +96,31 @@ const HOTBAR: [&str; 9] = ["grass", "dirt", "stone", "cobblestone", "bricks", "p
 enum Incoming {
     Status(String),
     Data(Vec<u8>),
+}
+
+/// What a load of packs is for (content-packs.md, steps 8 and 10).
+enum Then {
+    /// the world's own `Packs`: build its blocks, then take in the chunks held back
+    Join(Vec<PackRef>),
+    /// leaving a pack world for one with none: build the base blocks again
+    Base,
+    /// a portal's destination: go through once they are all here; stay where you are if not
+    Travel(Box<(String, Option<String>, Arrival)>),
+    /// a `Prepare`: have them ready; nothing waits for it
+    Warm,
+}
+
+/// The one load of packs in progress. `loader` is none for [`Then::Base`], which has nothing to get.
+struct PackJob {
+    loader: Option<crate::packs::Loader>,
+    then: Then,
+}
+
+/// The packs the blocks are built for now, and the merged names that came of them, so a rejoin
+/// of a world with the same list needs no rebuild.
+struct ActivePacks {
+    refs: Vec<PackRef>,
+    names: Vec<String>,
 }
 
 /// The link to the world server: vox-link's thread on the desktop, the page's WebSocket in
@@ -280,6 +305,8 @@ const ASK_WITHIN: f64 = 5.0;
 const HELD_WITHIN: f64 = 95.0;
 /// Most doorway states kept (a world's own doorways; a hostile world can't grow this).
 const DOOR_STATES_MOST: usize = 256;
+/// The most bytes of the link's messages kept while a load of packs runs (`receive::hold`).
+const HELD_MAX: usize = 64 * 1024 * 1024;
 /// Chunks held past the view's radius before they are dropped (the server forgets them there too).
 const STREAM_KEEP_BEYOND: i64 = 2;
 /// A watcher's radius, in chunks: 48 m.
@@ -316,6 +343,15 @@ pub struct WorldClient {
     block_size: f32,
     pub ready: bool,
     dirty: HashSet<ChunkKey>,
+    /// the load of packs in progress, if any
+    pack_job: Option<PackJob>,
+    /// the packs `Blocks` is built for (none: the base set)
+    pack_active: Option<ActivePacks>,
+    /// a Welcome came while `Blocks` holds a pack world's blocks: the base set goes back before
+    /// the first chunk unless a `Packs` says otherwise
+    pack_stale: bool,
+    /// what the link said while a load of packs held it back, in order
+    deferred: Vec<Incoming>,
     /// the order `remesh` meshes `dirty` in (kept here, not in a system's `Local`, so a reset
     /// of `dirty` in `welcome` also resets it)
     remesh: chunks::RemeshQueue,
@@ -447,6 +483,9 @@ pub struct WorldClient {
     /// on the way to another world: the one you came from, when you left and where you stood
     /// (to go back to if the way turns out to be closed)
     travel: Option<(String, f64, [f32; 3])>,
+    /// `travel`, kept past the new world's Welcome until it says Ready: its `Packs` come after
+    /// the Welcome, and one that can't be had must still turn the trip back (`refuse_world`)
+    back: Option<(String, f64, [f32; 3])>,
     /// a trip asked for and not yet answered: the arrival worked out here (the world's answer
     /// says where exactly) and when it was asked
     asked: Option<(Arrival, f64)>,
@@ -513,6 +552,10 @@ impl Default for WorldClient {
             block_size: vox_core::BLOCK_M,
             ready: false,
             dirty: HashSet::new(),
+            pack_job: None,
+            pack_active: None,
+            pack_stale: false,
+            deferred: Vec::new(),
             remesh: chunks::RemeshQueue::default(),
             meshes: HashMap::new(),
             cmds: Vec::new(),
@@ -588,6 +631,7 @@ impl Default for WorldClient {
             portals_gen: 0,
             arrival: None,
             travel: None,
+            back: None,
             asked: None,
             ticket: None,
             portal_go: None,
@@ -853,6 +897,8 @@ impl WorldClient {
         }
         crate::note!("[world] through a portal to {url}");
         self.url = Some(url);
+        self.back = None;
+        self.pack_reset();
         self.link = None;
         self.status.clear();
         // nothing goes out until the new world has said hello (a pose first would be refused)
@@ -864,7 +910,7 @@ impl WorldClient {
     /// checks we're there and answers with where to go and a ticket for it
     /// ([`WorldClient::travelled`]). Not in a world (nothing to ask): straight there.
     pub fn through(&mut self, portal: &str, side: f32, url: &str, a: Arrival) {
-        if !self.ready || self.asked.is_some() {
+        if !self.ready || self.asked.is_some() || self.travel_pending() {
             if self.link.is_none() {
                 self.travel(url, a);
             }
@@ -975,7 +1021,7 @@ impl WorldClient {
     /// `arrive` (where the world there will put us), still falling as `motion` says. `frame` (how
     /// the two worlds meet) is for drawing the far side in place, once crossings stream it
     /// (vox-81l.3); one that isn't sane is not used.
-    pub fn travelled(&mut self, url: &str, ticket: Option<String>, arrive: [f32; 3], motion: vox_core::travel::Motion, frame: vox_core::travel::Frame) {
+    pub fn travelled(&mut self, url: &str, ticket: Option<String>, arrive: [f32; 3], motion: vox_core::travel::Motion, frame: vox_core::travel::Frame, packs: Vec<vox_core::wire::PackSource>) {
         if !arrive.iter().all(|v| v.is_finite()) {
             return;
         }
@@ -987,8 +1033,23 @@ impl WorldClient {
         };
         a.pos = arrive;
         a.vy = motion.sane(self.block_size).velocity[1];
+        // the packs the world there requires come first: the hop waits for them, and a pack that
+        // can't be had leaves you here (`pack_step`)
+        if !packs.is_empty() {
+            if !vox_core::wire::sane_sources(&packs) {
+                crate::note!("[world] a travel with a list of packs that is not sane: staying");
+                return self.notice("The way is closed");
+            }
+            let wants = packs.iter().map(crate::packs::Want::from).collect();
+            return self.start_pack_job(wants, Then::Travel(Box::new((url.to_string(), ticket, a))));
+        }
         self.ticket = ticket;
         self.travel(url, a);
+    }
+
+    /// Whether a portal's packs are being fetched: the trip is decided, but not started.
+    pub(crate) fn travel_pending(&self) -> bool {
+        matches!(&self.pack_job, Some(PackJob { then: Then::Travel(_), .. }))
     }
 
     /// At an edge of a tile that leads on: ask the world the way over it. Once per trip: an
@@ -1050,6 +1111,7 @@ impl WorldClient {
         let a = self.arrival(pos, 0.0);
         crate::note!("[world] the way is closed ({}): back to {back}", self.status);
         self.url = Some(back);
+        self.pack_reset();
         self.link = None;
         self.status.clear();
         self.ready = false;

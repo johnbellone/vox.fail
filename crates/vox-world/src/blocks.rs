@@ -1319,6 +1319,15 @@ impl Blocks {
     }
 }
 
+/// The asset stores a rebuild of [`Blocks`] fills (`WorldClient`'s load of a world's packs).
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct BlockAssets<'w> {
+    pub images: ResMut<'w, Assets<Image>>,
+    pub mats: ResMut<'w, Assets<StandardMaterial>>,
+    pub block_mats: ResMut<'w, Assets<BlockMaterial>>,
+    pub water_mats: ResMut<'w, Assets<WaterMaterial>>,
+}
+
 /// A level standing in as the set.
 #[derive(Component)]
 pub struct LevelRoot(pub String);

@@ -174,6 +174,15 @@ struct Me {
 
 /// The app, ready to run.
 pub fn app(start: Start, assets: String) -> App {
+    // a world's content packs are fetched from the directory the player signed in with
+    // (`--directory`, as `main` reads it for Steam); the browser fetches from its own origin
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(d) = args.iter().position(|a| a == "--directory").and_then(|i| args.get(i + 1)) {
+            vox_world::packs::set_directory(d);
+        }
+    }
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     let start_edit = start.edit;
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
@@ -274,7 +283,7 @@ pub fn app(start: Start, assets: String) -> App {
         (world::send_pose, world::apply_others).chain().before(bevy::transform::TransformSystems::Propagate),
     );
     #[cfg(target_arch = "wasm32")]
-    app.add_systems(Update, (web::fetch_wanted, web::remember_position.after(world::controls)));
+    app.add_systems(Update, (web::fetch_wanted, web::fetch_packs, web::remember_position.after(world::controls)));
     // the editor talks to a page, so it exists only in the browser: its commands come in before
     // the editor acts, its events go out after it
     #[cfg(target_arch = "wasm32")]
@@ -709,6 +718,29 @@ mod web {
                 if !get(&p).await {
                     vox_world::files::put(&p, Vec::new());
                 }
+            });
+        }
+    }
+
+    /// `GET url` (a path on this page's origin), or why not.
+    async fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
+        let win = web_sys::window().ok_or("no window")?;
+        let resp = JsFuture::from(win.fetch_with_str(url)).await.map_err(|e| format!("{e:?}"))?;
+        let resp: web_sys::Response = resp.dyn_into().map_err(|_| "not a response")?;
+        if !resp.ok() {
+            return Err(format!("the server answered {}", resp.status()));
+        }
+        let buf = JsFuture::from(resp.array_buffer().map_err(|e| format!("{e:?}"))?).await.map_err(|e| format!("{e:?}"))?;
+        Ok(js_sys::Uint8Array::new(&buf).to_vec())
+    }
+
+    /// The pack files a world needs (`vox_world::packs`): fetch the URLs it asks for and hand back
+    /// what came. The loader checks every size and hash; a slow or silent answer fails there.
+    pub fn fetch_packs() {
+        for url in vox_world::packs::take_requests() {
+            spawn_local(async move {
+                let answer = fetch_url(&url).await;
+                vox_world::packs::deliver(&url, answer);
             });
         }
     }

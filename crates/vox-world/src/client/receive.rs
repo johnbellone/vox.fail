@@ -14,6 +14,188 @@ impl WorldClient {
     }
 }
 
+impl WorldClient {
+    /// Whether the world's blocks are not known yet, so nothing it sent after its `Packs` may be
+    /// used: a load of its packs, or of the base set, is running.
+    pub(crate) fn packs_wait(&self) -> bool {
+        matches!(&self.pack_job, Some(PackJob { then: Then::Join(_) | Then::Base, .. }))
+    }
+
+    /// Forget a load and what was held back for it (the link it was for is gone).
+    pub(super) fn pack_reset(&mut self) {
+        if self.packs_wait() || self.travel_pending() {
+            self.pack_job = None;
+        }
+        self.deferred.clear();
+    }
+
+    /// Starts getting `wants`. A list the loader will not take is the same as a pack that can't
+    /// be had.
+    pub(super) fn start_pack_job(&mut self, wants: Vec<crate::packs::Want>, then: Then) {
+        let loader = if matches!(then, Then::Base) {
+            None
+        } else {
+            match crate::packs::Loader::new(wants, crate::packs::directory(), self.now()) {
+                // a portal's ticket runs out soon: its fetch gets less time than a join's
+                Ok(l) if matches!(then, Then::Travel(_)) => Some(l.within(crate::packs::TRAVEL_S)),
+                Ok(l) => Some(l),
+                Err(why) => return self.pack_failed(then, why),
+            }
+        };
+        self.pack_job = Some(PackJob { loader, then });
+    }
+
+    /// A load ended without the packs: say why, and either refuse the world (it is joined, and
+    /// its blocks can't be drawn) or stay put (a portal's world, or only a prefetch).
+    fn pack_failed(&mut self, then: Then, why: String) {
+        match then {
+            Then::Join(_) | Then::Base => self.refuse_world(why),
+            Then::Travel(_) => {
+                crate::note!("[world] the way is closed: {why}");
+                self.notice(why);
+            }
+            Then::Warm => crate::note!("[world] packs for the next world not fetched: {why}"),
+        }
+    }
+
+    /// The world's `Packs` came: refuse a list that is not sane, reuse the blocks built for the
+    /// same list, or start the load. Returns whether the world was refused here and now, so the
+    /// caller drops the rest of the batch: a chunk after it would be meshed against the wrong
+    /// palette, and a `Ready` would undo the refusal.
+    pub(super) fn packs_arrived(&mut self, required: Vec<PackRef>, local: &crate::blocks::Palette) -> bool {
+        self.pack_stale = false;
+        if !vox_core::wire::sane_packs(&required) {
+            self.refuse_world("This world sent a list of packs this game can't read".into());
+            return true;
+        }
+        if let Some(a) = self.pack_active.as_ref().filter(|a| a.refs == required) {
+            // the same packs as the last world: the blocks are built already
+            let names = a.names.clone();
+            self.use_merged_names(names, local);
+            return false;
+        }
+        let wants = required.iter().map(crate::packs::Want::from).collect();
+        self.start_pack_job(wants, Then::Join(required));
+        // a load that started is still there; one the loader would not take was refused
+        self.pack_job.is_none()
+    }
+
+    /// Hold back what the link said while the packs load, in order. Past [`HELD_MAX`] bytes the
+    /// world is refused: a server must not make the client keep an unbounded queue.
+    pub(super) fn hold(&mut self, held: impl Iterator<Item = Incoming>) {
+        self.deferred.extend(held);
+        let bytes: usize = self.deferred.iter().map(|m| match m {
+            Incoming::Status(s) => s.len(),
+            Incoming::Data(b) => b.len(),
+        }).sum();
+        if bytes > HELD_MAX {
+            self.refuse_world("This world sent too much before its packs were here".into());
+        }
+    }
+
+    /// Leave a world whose blocks can't be drawn, with `why` on screen. The link is dropped, so
+    /// nothing more of the world is taken in. After a portal, the status turns the trip back
+    /// (`travel_check`): `back` is where you came from, kept past the Welcome for this; otherwise
+    /// the player stays here, told, until they join again.
+    pub(super) fn refuse_world(&mut self, why: String) {
+        crate::note!("[world] not joining {}: {why}", self.world);
+        self.pack_job = None;
+        self.deferred.clear();
+        self.ready = false;
+        self.link = None;
+        if self.travel.is_none() {
+            self.travel = self.back.take();
+        }
+        self.back = None;
+        self.status = if self.travel.is_some() { format!("Can't reach the world: {why}") } else { why.clone() };
+        self.notice(why);
+    }
+
+    /// Takes in what the loader has, each frame, and when it is done builds the blocks (before a
+    /// chunk is meshed: `receive` holds the link's messages back until then) or acts on the
+    /// failure. See [`crate::packs`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pack_step(
+        &mut self,
+        net: &mut dyn crate::packs::Fetcher,
+        store: &mut dyn crate::packs::Store,
+        blocks: &mut crate::blocks::Blocks,
+        images: &mut Assets<Image>,
+        mats: &mut Assets<StandardMaterial>,
+        block_mats: &mut Assets<crate::blocks::BlockMaterial>,
+        water_mats: &mut Assets<crate::blocks::WaterMaterial>,
+    ) {
+        use crate::packs::Poll;
+        let now = self.now();
+        let Some(job) = self.pack_job.as_mut() else { return };
+        let loaded = match job.loader.as_mut().map(|l| l.poll(net, store, now)) {
+            None => Ok(Vec::new()),
+            Some(Poll::Pending) => return,
+            Some(Poll::Done(l)) => Ok(l),
+            Some(Poll::Failed(why)) => Err(why),
+        };
+        let Some(PackJob { then, .. }) = self.pack_job.take() else { return };
+        let loaded = match (loaded, then) {
+            (Err(why), then) => return self.pack_failed(then, why),
+            (Ok(l), then) => (l, then),
+        };
+        match loaded {
+            (l, Then::Join(refs)) => {
+                if let Err(why) = self.pack_build(&refs, &l, blocks, images, mats, block_mats, water_mats) {
+                    self.refuse_world(why);
+                } else {
+                    self.pack_active = Some(ActivePacks { refs, names: self.names.clone() });
+                }
+            }
+            (_, Then::Base) => {
+                if let Err(why) = self.pack_build(&[], &[], blocks, images, mats, block_mats, water_mats) {
+                    self.refuse_world(why);
+                } else {
+                    self.pack_active = None;
+                }
+            }
+            (_, Then::Travel(t)) => {
+                let (url, ticket, a) = *t;
+                self.ticket = ticket;
+                self.travel(&url, a);
+            }
+            (_, Then::Warm) => crate::note!("[world] the next world's packs are here"),
+        }
+    }
+
+    /// Builds the blocks for `refs` and their loaded packs (none: the base set), and gives the
+    /// client the merged names.
+    #[allow(clippy::too_many_arguments)]
+    fn pack_build(
+        &mut self,
+        refs: &[PackRef],
+        loaded: &[crate::packs::Loaded],
+        blocks: &mut crate::blocks::Blocks,
+        images: &mut Assets<Image>,
+        mats: &mut Assets<StandardMaterial>,
+        block_mats: &mut Assets<crate::blocks::BlockMaterial>,
+        water_mats: &mut Assets<crate::blocks::WaterMaterial>,
+    ) -> Result<(), String> {
+        let base = crate::files::read_string(&crate::files::base().join("data/blocks.json")).ok_or("The game's own blocks can't be read")?;
+        let fail = |e: String| format!("This world's packs don't fit together: {e}");
+        let (merged, sources) = crate::packs::merge_loaded(&base, refs, loaded).map_err(fail)?;
+        blocks.rebuild(&merged, sources, images, mats, block_mats, water_mats).map_err(|e| format!("This world's blocks can't be built: {e}"))?;
+        let palette = blocks.palette.as_ref().ok_or("This world's blocks can't be built")?;
+        // the server's ids are the Welcome's (base) names then its packs'; only this client's own
+        // base list can stand in for them if it is the same list (else ids would draw as other
+        // blocks). With no packs the Welcome's names stand, as for any world
+        if refs.is_empty() {
+            let names = self.names.clone();
+            self.use_merged_names(names, palette);
+        } else if merged.names.starts_with(&self.names) {
+            self.use_merged_names(merged.names, palette);
+        } else {
+            return Err("This game's blocks are not the ones this world was built with".into());
+        }
+        Ok(())
+    }
+}
+
 /// Apply the server's state changes to the confirmed world. A change is kept only when its cell is
 /// inside the world and its chunk is held: a state for a chunk this client doesn't hold has nothing
 /// to sit on, and the chunk's own states come with the chunk when it arrives. Returns each kept
@@ -103,8 +285,9 @@ fn arrival_marks(s: &vox_core::state::ChunkStates, key: ChunkKey) -> (Vec<vox_co
 pub fn receive(
     mut w: ResMut<WorldClient>,
     av: Res<crate::LocalAvatar>,
-    blocks: Res<crate::blocks::Blocks>,
+    mut blocks: ResMut<crate::blocks::Blocks>,
     assets: Res<AssetServer>,
+    mut block_assets: crate::blocks::BlockAssets,
     mut entities: ResMut<crate::entities::WorldEntities>,
     mut editor: Option<ResMut<crate::editor::EditorOutbox>>,
     mut editing: Option<ResMut<crate::editor::EditorState>>,
@@ -138,18 +321,35 @@ pub fn receive(
     // the far store keeps what is nearest the player when it runs out of room
     let here = vox_core::octree::tile_of(w.body.pos.map(|v| v.floor() as i32));
     w.far.set_centre(here);
+    // packs being fetched: take in what has come, and build the blocks when all are here
+    if w.pack_job.is_some() {
+        let a = &mut block_assets;
+        w.pack_step(&mut crate::packs::Net, crate::packs::platform_store().as_mut(), &mut blocks, &mut a.images, &mut a.mats, &mut a.block_mats, &mut a.water_mats);
+    }
     let Some(local) = blocks.palette.as_ref() else { return };
     if w.link.is_none() && w.status.is_empty() {
         w.connect();
     }
     #[cfg(target_arch = "wasm32")]
     web_link::pump();
-    let msgs: Vec<Incoming> = match &w.link {
-        Some(l) => l.drain(),
-        None => return,
-    };
+    // what a load of packs held back comes first
+    let mut msgs: Vec<Incoming> = std::mem::take(&mut w.deferred);
+    match &w.link {
+        Some(l) => msgs.extend(l.drain()),
+        None => {
+            w.deferred = msgs;
+            return;
+        }
+    }
     let now = w.now();
-    for m in msgs {
+    let mut msgs = msgs.into_iter();
+    while let Some(m) = msgs.next() {
+        // the world's blocks are not known until its packs are here: nothing it said after
+        // `Packs` is used before then (content-packs.md, g)
+        if w.packs_wait() {
+            w.hold(std::iter::once(m).chain(msgs.by_ref()));
+            break;
+        }
         match m {
             Incoming::Status(s) => {
                 // streaming by view: say how far you see before saying hello, so joining sends
@@ -194,6 +394,16 @@ pub fn receive(
             }
             Incoming::Data(b) => {
                 let Ok(msg) = wire::decode::<ToClient>(&b) else { continue };
+                // no `Packs` came after this Welcome, so the world has none: the base set goes back
+                // before its first chunk
+                if w.pack_stale
+                    && matches!(msg, ToClient::Chunk { .. } | ToClient::ChunkState { .. } | ToClient::Ready | ToClient::FarTile { .. } | ToClient::Edits(_) | ToClient::State(_))
+                {
+                    w.pack_stale = false;
+                    w.start_pack_job(Vec::new(), Then::Base);
+                    w.hold(std::iter::once(Incoming::Data(b)).chain(msgs.by_ref()));
+                    break;
+                }
                 match msg {
                     ToClient::Welcome { you, world, palette, block_size, bounds, spawn, settings, name } => {
                         w.name = name;
@@ -214,6 +424,7 @@ pub fn receive(
                             commands.entity(e).try_despawn();
                         }
                         w.welcome(you, world, palette, block_size, bounds, spawn, local);
+                        w.pack_stale = w.pack_active.is_some();
                         w.settings = Some(serde_json::from_str(&settings).unwrap_or(serde_json::json!({})));
                         let set = w.settings.clone().unwrap_or_default();
                         w.biomes.source = vox_core::biome::Source::from_settings(&set);
@@ -238,7 +449,7 @@ pub fn receive(
                             .map(|a| a.iter().filter_map(|e| e.as_str()).take(4).map(String::from).collect())
                             .unwrap_or_default();
                         w.portals_gen = w.portals_gen.wrapping_add(1);
-                        w.travel = None;
+                        w.back = w.travel.take();
                         if let Some(a) = w.arrival.take() {
                             w.arrive(a);
                         }
@@ -281,6 +492,7 @@ pub fn receive(
                             out.0.push(crate::editor::bridge::Event::Selected { entity: None });
                         }
                         w.ready = true;
+                        w.back = None;
                         w.status = format!("In {}", w.world);
                         crate::note!("[world] in {}: {} blocks", w.world, w.view.confirmed.count());
                     }
@@ -369,15 +581,18 @@ pub fn receive(
                         w.status = if w.travel.is_some() { format!("Can't reach the world: {why}") } else { why };
                         w.ready = false;
                     }
-                    // `packs` is ignored until the client fetches and checks them (content-packs.md, steps 8 and 10)
-                    ToClient::Travel { url, ticket, arrive, motion, frame, packs: _ } => w.travelled(&url, ticket, arrive, motion, frame),
+                    ToClient::Travel { url, ticket, arrive, motion, frame, packs } => w.travelled(&url, ticket, arrive, motion, frame, packs),
                     // what a doorway shows about where it leads: kept by name for its look and for
                     // whether it lets you through (a name from the network: short, plain, and
                     // only so many)
                     ToClient::DoorState { portal, state } => w.door_state(portal, state),
-                    // the far side drawn ahead of time comes with vox-81l.3; until then it is
-                    // heard and left
-                    ToClient::Prepare { .. } => {}
+                    // the far side drawn ahead of time comes with vox-81l.3; until then only its packs
+                    // are fetched, so a crossing finds them here (nothing else is loading)
+                    ToClient::Prepare { packs, .. } => {
+                        if !packs.is_empty() && w.pack_job.is_none() && vox_core::wire::sane_sources(&packs) {
+                            w.start_pack_job(packs.iter().map(crate::packs::Want::from).collect(), Then::Warm);
+                        }
+                    }
                     // the far field (vox-cti.13): kept for the coarser rings, which the renderer
                     // draws from the store. Off, they are heard and left.
                     ToClient::FarTile { key, depth, bytes } => {
@@ -496,11 +711,15 @@ pub fn receive(
                             }
                         }
                     }
-                    // the world's required packs (protocol 15): heard and left. The names come
-                    // from loading the packs, which is the join-refusal step (content-packs.md,
-                    // step 8); it then calls `Blocks::rebuild` and `WorldClient::use_merged_names`
-                    // before any chunk is meshed
-                    ToClient::Packs { .. } => {}
+                    // the world's required packs (protocol 15): fetch and check what is missing, build
+                    // the blocks for the merged palette, and only then take in the chunks (they are
+                    // held back above); a pack that can't be had refuses the world
+                    ToClient::Packs { required } => {
+                        // a refusal here ends the batch: what follows is not this client's to use
+                        if w.packs_arrived(required, local) {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -599,5 +818,269 @@ mod tests {
         apply_state_changes(&mut view, &[change(c, 5)]);
         apply_state_changes(&mut view, &[change(c, 0)]);
         assert_eq!(view.confirmed.state(c, Kind::Char), 0);
+    }
+}
+
+/// A world's packs, with a fake directory and no network (content-packs.md, steps 8 and 10).
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+    use crate::packs::tests::{FakeNet, cave_stone};
+    use crate::packs::{DiskStore, Want};
+    use vox_core::wire::{PackRef, PackSource};
+
+    struct Rig {
+        w: WorldClient,
+        blocks: crate::blocks::Blocks,
+        images: Assets<Image>,
+        mats: Assets<StandardMaterial>,
+        block_mats: Assets<crate::blocks::BlockMaterial>,
+        water_mats: Assets<crate::blocks::WaterMaterial>,
+        net: FakeNet,
+        store: DiskStore,
+    }
+
+    fn rig(name: &str, served: std::collections::HashMap<String, Vec<u8>>) -> Rig {
+        // the loader's URLs are under the directory these tests give
+        crate::packs::set_directory("https://dir");
+        let dir = std::env::temp_dir().join(format!("vox-packs-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocks = crate::blocks::Blocks {
+            palette: None,
+            rects: HashMap::new(),
+            tables: None,
+            solid: Handle::default(),
+            glass: Handle::default(),
+            world_solid: Handle::default(),
+            water: Handle::default(),
+            flame: Handle::default(),
+            status: String::new(),
+            sources: crate::blocks::TileSources::base_only(),
+            generation: 0,
+        };
+        Rig {
+            w: WorldClient::new(Some("ws://a.test/w/1/ws".into()), "me".into()),
+            blocks,
+            images: Assets::default(),
+            mats: Assets::default(),
+            block_mats: Assets::default(),
+            water_mats: Assets::default(),
+            net: FakeNet { files: served, ..Default::default() },
+            store: DiskStore(dir),
+        }
+    }
+
+    impl Rig {
+        /// A frame of `pack_step`.
+        fn step(&mut self) {
+            self.w.pack_step(&mut self.net, &mut self.store, &mut self.blocks, &mut self.images, &mut self.mats, &mut self.block_mats, &mut self.water_mats);
+        }
+
+        /// Frames until the load is over (or it is clear it will not be).
+        fn run(&mut self) {
+            for _ in 0..40 {
+                self.step();
+                if self.w.pack_job.is_none() {
+                    return;
+                }
+            }
+            panic!("the load never ended");
+        }
+    }
+
+    fn refs(hash: &str) -> Vec<PackRef> {
+        vec![PackRef { id: "cave-stone".into(), version: "1.0.0".into(), blake3: hash.into(), offset: 256, count: 2 }]
+    }
+
+    fn join(r: &mut Rig, hash: &str) {
+        let required = refs(hash);
+        r.w.start_pack_job(required.iter().map(Want::from).collect(), Then::Join(required));
+    }
+
+    #[test]
+    fn a_good_pack_builds_the_blocks_before_anything_else_is_taken_in() {
+        let (hash, served) = cave_stone();
+        let mut r = rig("good", served);
+        join(&mut r, &hash);
+        assert!(r.w.packs_wait(), "the link's messages are held back while the packs load");
+        for _ in 0..40 {
+            r.step();
+            // the atlas is not rebuilt until every file is checked: nothing can mesh before it
+            assert!(r.blocks.generation == 0 || !r.w.packs_wait());
+            if !r.w.packs_wait() {
+                break;
+            }
+        }
+        assert!(!r.w.packs_wait());
+        assert_eq!(r.blocks.generation, 1, "the blocks were rebuilt once");
+        assert_eq!(r.blocks.palette.as_ref().unwrap().id("cave-stone:rock"), Some(256));
+        assert_eq!(r.w.block_name(256), "cave-stone:rock");
+        assert_eq!(r.w.block_span(), 255 + 255);
+        assert!(r.w.pack_active.is_some());
+        assert!(r.store.0.join(&hash).join("blocks/tiles/rock.png").exists(), "kept for next time");
+        // leaving for a world with no packs: the base set comes back
+        r.w.pack_stale = true;
+        r.w.start_pack_job(Vec::new(), Then::Base);
+        assert!(r.w.packs_wait());
+        r.run();
+        assert_eq!(r.blocks.generation, 2);
+        assert!(r.blocks.palette.as_ref().unwrap().id("cave-stone:rock").is_none());
+        assert!(r.w.pack_active.is_none());
+        let _ = std::fs::remove_dir_all(&r.store.0);
+    }
+
+    #[test]
+    fn a_pack_with_the_wrong_blake3_refuses_the_world() {
+        let (hash, served) = cave_stone();
+        let mut r = rig("bad-hash", served);
+        // the world names another hash than the file the directory has under that name
+        let other = "0".repeat(64);
+        let mut moved = std::collections::HashMap::new();
+        for (u, b) in &r.net.files {
+            moved.insert(u.replace(&hash, &other), b.clone());
+        }
+        r.net.files = moved;
+        join(&mut r, &other);
+        r.run();
+        assert!(r.w.status.contains("cave-stone") && r.w.status.contains("hash"), "{}", r.w.status);
+        assert!(r.w.link.is_none() && !r.w.ready);
+        assert_eq!(r.blocks.generation, 0, "nothing was built");
+        assert!(r.w.notice.is_some(), "the player is told");
+    }
+
+    #[test]
+    fn a_file_with_the_wrong_sha256_refuses_the_world() {
+        let (hash, mut served) = cave_stone();
+        served.get_mut(&format!("https://dir/api/packs/{hash}/files/blocks.json")).unwrap()[3] = b'x';
+        let mut r = rig("bad-sha", served);
+        join(&mut r, &hash);
+        r.run();
+        assert!(r.w.status.contains("blocks.json"), "{}", r.w.status);
+        assert_eq!(r.blocks.generation, 0);
+        let _ = std::fs::remove_dir_all(&r.store.0);
+    }
+
+    fn source(hash: &str) -> Vec<PackSource> {
+        vec![PackSource { id: "cave-stone".into(), version: "1.0.0".into(), blake3: hash.into() }]
+    }
+
+    fn through(r: &mut Rig, packs: Vec<PackSource>) {
+        let motion = vox_core::travel::Motion { velocity: [0.0; 3], yaw: 0.0 };
+        r.w.travelled("ws://b.test/w/2/ws", None, [1.0, 2.0, 3.0], motion, vox_core::travel::Frame::SAME, packs);
+    }
+
+    #[test]
+    fn a_portal_to_a_world_whose_pack_cannot_be_had_stays_in_the_old_world() {
+        let (hash, _) = cave_stone();
+        let mut r = rig("travel-no", std::collections::HashMap::new());
+        through(&mut r, source(&hash));
+        assert!(r.w.travel_pending(), "the hop waits for the packs");
+        assert_eq!(r.w.url.as_deref(), Some("ws://a.test/w/1/ws"));
+        r.run();
+        assert!(!r.w.travel_pending());
+        assert_eq!(r.w.url.as_deref(), Some("ws://a.test/w/1/ws"), "still in the old world");
+        assert!(!r.w.travelling());
+        assert!(r.w.notice.as_ref().is_some_and(|(n, _)| n.contains("cave-stone")));
+    }
+
+    #[test]
+    fn a_portal_goes_through_once_its_packs_are_here() {
+        let (hash, served) = cave_stone();
+        let mut r = rig("travel-yes", served);
+        through(&mut r, source(&hash));
+        r.run();
+        assert_eq!(r.w.url.as_deref(), Some("ws://b.test/w/2/ws"));
+        assert!(r.w.travelling());
+        let _ = std::fs::remove_dir_all(&r.store.0);
+    }
+
+    #[test]
+    fn a_list_that_is_not_sane_is_refused_without_a_fetch() {
+        let (hash, _) = cave_stone();
+        let mut r = rig("travel-twice", std::collections::HashMap::new());
+        let mut twice = source(&hash);
+        twice.push(twice[0].clone());
+        through(&mut r, twice);
+        assert!(!r.w.travel_pending());
+        assert_eq!(r.w.url.as_deref(), Some("ws://a.test/w/1/ws"));
+    }
+
+    fn base_palette() -> crate::blocks::Palette {
+        crate::blocks::Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json")
+    }
+
+    /// Two packs that name one hash: the list is sane (ids and offsets differ), the loader refuses it.
+    fn same_hash_twice(hash: &str) -> Vec<PackRef> {
+        let mut two = refs(hash);
+        two.push(PackRef { id: "other-stone".into(), offset: 511, ..two[0].clone() });
+        two
+    }
+
+    #[test]
+    fn a_refusal_at_packs_ends_the_batch() {
+        let (hash, _) = cave_stone();
+        let pal = base_palette();
+        // the same pack and range twice, and the same hash twice: both are refused on the spot
+        let mut r = rig("batch", std::collections::HashMap::new());
+        let mut twice = refs(&hash);
+        twice.push(twice[0].clone());
+        assert!(r.w.packs_arrived(twice, &pal), "an insane list ends the batch");
+        assert!(r.w.link.is_none() && !r.w.ready && r.w.deferred.is_empty());
+        assert!(r.w.status.contains("can't read"), "{}", r.w.status);
+        let mut r = rig("batch-hash", std::collections::HashMap::new());
+        assert!(r.w.packs_arrived(same_hash_twice(&hash), &pal), "a list the loader will not take ends the batch");
+        assert!(r.w.pack_job.is_none() && !r.w.packs_wait(), "nothing is waiting, so a Ready after it would be taken in: `receive` must stop");
+        assert!(r.w.notice.is_some());
+        // a good list starts a load and the batch is held, not dropped
+        let mut r = rig("batch-ok", std::collections::HashMap::new());
+        assert!(!r.w.packs_arrived(refs(&hash), &pal));
+        assert!(r.w.packs_wait());
+    }
+
+    #[test]
+    fn a_world_whose_packs_fail_after_a_portal_turns_the_trip_back() {
+        let (hash, _) = cave_stone();
+        let mut r = rig("join-back", std::collections::HashMap::new());
+        // the Welcome moved `travel` to `back`
+        r.w.back = Some(("ws://a.test/w/1/ws".into(), 0.0, [1.0, 2.0, 3.0]));
+        r.w.url = Some("ws://b.test/w/2/ws".into());
+        join(&mut r, &hash);
+        r.run();
+        assert!(r.w.travelling() && r.w.status.starts_with("Can't reach the world"), "{}", r.w.status);
+        assert!(r.w.link.is_none() && !r.w.ready);
+        r.w.travel_check();
+        assert_eq!(r.w.url.as_deref(), Some("ws://a.test/w/1/ws"), "back where you came from");
+        assert!(!r.w.travelling());
+    }
+
+    #[test]
+    fn a_world_joined_directly_that_fails_stays_with_its_message() {
+        let (hash, _) = cave_stone();
+        let mut r = rig("join-stay", std::collections::HashMap::new());
+        join(&mut r, &hash);
+        r.run();
+        assert!(!r.w.travelling() && r.w.status.contains("cave-stone"), "{}", r.w.status);
+    }
+
+    #[test]
+    fn what_a_load_holds_back_has_a_limit() {
+        let mut r = rig("held", std::collections::HashMap::new());
+        let chunk = || Incoming::Data(vec![0; 1024 * 1024]);
+        r.w.hold((0..60).map(|_| chunk()));
+        assert_eq!(r.w.deferred.len(), 60, "under the limit it is kept");
+        r.w.hold((0..10).map(|_| chunk()));
+        assert!(r.w.deferred.is_empty() && r.w.status.contains("too much"), "{}", r.w.status);
+    }
+
+    #[test]
+    fn a_game_whose_base_blocks_differ_from_the_worlds_refuses_it() {
+        let (hash, served) = cave_stone();
+        let mut r = rig("skew", served);
+        // the Welcome's names (the server's base list) are not this game's
+        r.w.names = vec!["not-a-block".into()];
+        join(&mut r, &hash);
+        r.run();
+        assert!(r.w.status.contains("not the ones this world was built with"), "{}", r.w.status);
+        let _ = std::fs::remove_dir_all(&r.store.0);
     }
 }
