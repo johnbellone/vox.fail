@@ -190,6 +190,9 @@ pub struct Config {
     pub wet: bool,
     /// `data/blocks.json`'s text, for the burn rules (`sim::Rules`). None: the built-in defaults.
     pub blocks_json: Option<String>,
+    /// Limbo's url (`:7780`), where a player goes to respawn from any other world and where a fall
+    /// out of the world sends them (ADR 0007). None: no Limbo; a fall puts you back at the spawn.
+    pub limbo: Option<String>,
 }
 
 impl Config {
@@ -232,6 +235,7 @@ impl Config {
             snow: true,
             wet: true,
             blocks_json: None,
+            limbo: None,
         }
     }
 }
@@ -629,6 +633,12 @@ struct Player {
     /// the rights last sent to them (`ToClient::Rights`): a plot change sends them again only
     /// when they differ
     last_rights: Option<ToClient>,
+    /// when they joined, in seconds since the world started: a Limbo's respawn waits from here
+    joined_at: f64,
+    /// sent on from Limbo by its automatic respawn already (once per visit)
+    auto_sent: bool,
+    /// fell out of the world and sent to Limbo for it; cleared once they are back in bounds
+    fell: bool,
 }
 
 /// A player held at a waking doorway's sill until the world it leads to is up (ADR 0004
@@ -733,6 +743,8 @@ struct WorldState {
     held: Vec<Held>,
     /// when doorways were last checked for the players near them
     doors_at: Instant,
+    /// when a Limbo last looked for players whose automatic respawn is due (once a second)
+    limbo_at: Instant,
     /// woken after a keyed-portal change here, so the rules are fetched again at once and the
     /// fetch that follows is one that began after the change (None: no directory)
     rules_now: Option<Arc<Notify>>,

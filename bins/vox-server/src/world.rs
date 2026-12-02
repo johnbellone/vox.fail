@@ -275,6 +275,7 @@ impl WorldState {
             portal_routes: HashMap::new(),
             held: Vec::new(),
             doors_at: Instant::now(),
+            limbo_at: Instant::now(),
             refunds_due: Vec::new(),
             last_keyed_commit: None,
             rules_now: None,
@@ -379,6 +380,7 @@ impl WorldState {
                     self.sim_step();
                     self.broadcast_states();
                     self.stream_step();
+                    self.limbo_step();
                     if self.doors_at.elapsed() >= DOOR_CHECK {
                         self.doors_at = Instant::now();
                         self.check_doors();
@@ -820,7 +822,7 @@ impl WorldState {
             Some(a) => self.take_away(a),
             None => VecDeque::new(),
         };
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None });
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None, joined_at: now, auto_sent: false, fell: false });
         // their rights, after the world (so after `Welcome`). A signed-in account whose role is not
         // known is asked of the directory now, so the answer (`editor_answer`) comes soon.
         let ask = account.filter(|&a| self.role_of(a).is_none());
@@ -848,6 +850,42 @@ impl WorldState {
             _ => {
                 let _ = Self::send_to(tx, &ToClient::Travel { url, ticket: None, arrive, motion, frame });
             }
+        }
+    }
+
+    /// Send `conn` on to Limbo (`cfg.limbo`), arriving at its floor: a respawn from elsewhere, or a
+    /// fall out of the world. Nothing when this world has no Limbo.
+    fn to_limbo(&self, conn: u64, account: Option<u64>, tx: &mpsc::Sender<Message>) {
+        if let Some(url) = self.cfg.limbo.clone() {
+            self.send_on(conn, account, tx, url, [0.0; 3], Motion::still(0.0), Frame::SAME);
+        }
+    }
+
+    /// In Limbo, sends on each player who has waited `auto_s` since joining and has not been sent
+    /// yet (ADR 0007 decision 15). Looked at once a second, so it costs next to nothing between.
+    fn limbo_step(&mut self) {
+        if self.limbo_at.elapsed().as_secs_f32() < 1.0 {
+            return;
+        }
+        self.limbo_at = Instant::now();
+        if !is_limbo(&self.applied) {
+            return;
+        }
+        let r = respawn_of(&self.applied);
+        let Some(url) = r.url.clone() else { return };
+        let now = self.started.elapsed().as_secs_f64();
+        let due: Vec<(u64, Option<u64>, mpsc::Sender<Message>)> = self
+            .players
+            .iter()
+            .filter(|(_, p)| !p.auto_sent && now - p.joined_at >= r.auto_s)
+            .map(|(conn, p)| (*conn, p.account, p.tx.clone()))
+            .collect();
+        for (conn, account, tx) in due {
+            // marked first: the trip is asked once, whatever the directory's answer
+            if let Some(p) = self.players.get_mut(&conn) {
+                p.auto_sent = true;
+            }
+            self.send_on(conn, account, &tx, url.clone(), r.arrive, Motion::still(r.yaw), Frame::SAME);
         }
     }
 
@@ -2874,6 +2912,29 @@ impl WorldState {
             ToServer::Unbuild { id, build } => self.start_unbuild(conn, id, build),
             // a box fill (protocol 14): judged and queued by `start_fill`
             ToServer::Fill { id, min, max, block, mode } => self.start_fill(conn, id, min, max, block, mode),
+            // ask to respawn (protocol 15, ADR 0007): on from Limbo once its wait has passed, or from
+            // any other world to Limbo; rate limited like a doorway
+            ToServer::Respawn => {
+                if !p.bucket.take(now) {
+                    return;
+                }
+                let (account, tx, joined) = (p.account, p.tx.clone(), p.joined_at);
+                if is_limbo(&self.applied) {
+                    let r = respawn_of(&self.applied);
+                    if now - joined >= r.wait_s
+                        && let Some(url) = r.url
+                    {
+                        self.send_on(conn, account, &tx, url, r.arrive, Motion::still(r.yaw), Frame::SAME);
+                    }
+                } else if self.cfg.limbo.is_some() {
+                    self.to_limbo(conn, account, &tx);
+                } else {
+                    // no Limbo here: back to the spawn, and the moves check starts from there
+                    p.moves.start(self.spawn, now);
+                    p.at = Some(self.spawn);
+                    let _ = Self::send_to(&tx, &ToClient::Correct { at: self.spawn });
+                }
+            }
             // where they are and how far they see: what comes into view is queued, nearest first;
             // a player who starts streaming only now is sent what's in view again
             ToServer::View(v) => {
@@ -2966,8 +3027,21 @@ impl WorldState {
                 self.send_weather();
             }
             ToServer::Pose { at, blob } => {
-                // where they say they are must be somewhere they could have got to
                 let b = self.cfg.bounds;
+                // a fall 64 blocks under the floor goes to Limbo, once per fall, where this world has
+                // one (a Limbo itself has no fall to take). Once they are back in bounds the next
+                // fall counts again; until then the pose is corrected as any out-of-bounds one is.
+                if at.iter().all(|v| v.is_finite())
+                    && at[1] < (b.lo[1] - 64) as f32
+                    && self.cfg.limbo.is_some()
+                    && !is_limbo(&self.applied)
+                    && !p.fell
+                {
+                    p.fell = true;
+                    let (account, tx) = (p.account, p.tx.clone());
+                    return self.to_limbo(conn, account, &tx);
+                }
+                // where they say they are must be somewhere they could have got to
                 let inside = at.iter().all(|v| v.is_finite())
                     && (at[0] as i32) > b.lo[0] - 64
                     && (at[0] as i32) < b.hi[0] + 64
@@ -2985,6 +3059,7 @@ impl WorldState {
                 match checked {
                     Ok(()) => {
                         p.at = Some(at);
+                        p.fell = false;
                         let m = ToClient::Pose { player: p.id, blob };
                         self.broadcast(&m, Some(conn));
                         if !self.reached && self.objective.as_ref().is_some_and(|o| o.holds(at)) {
@@ -3886,6 +3961,84 @@ mod net_tests {
         out
     }
 
+    /// The trips in `got`: each one's url and arrival point.
+    fn trips_in(got: &[ToClient]) -> Vec<(String, [f32; 3])> {
+        got.iter()
+            .filter_map(|m| match m {
+                ToClient::Travel { url, arrive, .. } => Some((url.clone(), *arrive)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn respawn_too_soon_is_ignored() {
+        let mut s = open_with_settings("respawn-soon", r#"{"limbo": true, "respawn": {"url": ":7784", "arrive": [1, 2, 3], "yaw": 90, "wait_s": 5, "auto_s": 60}}"#);
+        let (conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        s.message(conn, ToServer::Respawn);
+        assert!(trips_in(&received(&mut rx)).is_empty(), "the wait has not passed: no trip");
+    }
+
+    #[test]
+    fn respawn_after_the_wait_travels_to_the_destination() {
+        let mut s = open_with_settings("respawn-after", r#"{"limbo": true, "respawn": {"url": ":7784", "arrive": [1, 2, 3], "yaw": 90, "wait_s": 0}}"#);
+        let (conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        s.message(conn, ToServer::Respawn);
+        assert_eq!(trips_in(&received(&mut rx)), vec![(":7784".to_string(), [1.0, 2.0, 3.0])]);
+    }
+
+    #[test]
+    fn respawn_is_automatic_after_auto_s_and_only_once() {
+        let mut s = open_with_settings("respawn-auto", r#"{"limbo": true, "respawn": {"url": ":7784", "auto_s": 0}}"#);
+        let (_conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        // limbo_step looks once a second: pretend the last look was long ago
+        s.limbo_at = Instant::now().checked_sub(Duration::from_secs(2)).expect("a clock that far back");
+        s.limbo_step();
+        assert_eq!(trips_in(&received(&mut rx)), vec![(":7784".to_string(), [0.0; 3])]);
+        s.limbo_at = Instant::now().checked_sub(Duration::from_secs(2)).expect("a clock that far back");
+        s.limbo_step();
+        assert!(trips_in(&received(&mut rx)).is_empty(), "sent on once");
+    }
+
+    #[test]
+    fn respawn_elsewhere_goes_to_limbo() {
+        let mut s = open("respawn-elsewhere");
+        s.cfg.limbo = Some(":7780".into());
+        let (conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        s.message(conn, ToServer::Respawn);
+        assert_eq!(trips_in(&received(&mut rx)), vec![(":7780".to_string(), [0.0; 3])]);
+    }
+
+    #[test]
+    fn respawn_without_limbo_goes_to_spawn() {
+        let mut s = open("respawn-spawn");
+        let (conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        s.message(conn, ToServer::Respawn);
+        let spawn = s.spawn;
+        let got = received(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::Correct { at } if *at == spawn)), "back at the spawn");
+        assert!(trips_in(&got).is_empty(), "no Limbo, no trip");
+    }
+
+    #[test]
+    fn falling_out_goes_to_limbo() {
+        let mut s = open("falling-out");
+        s.cfg.limbo = Some(":7780".into());
+        let (conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        let below = s.cfg.bounds.lo[1] as f32 - 65.0;
+        s.message(conn, ToServer::Pose { at: [AT[0], below, AT[2]], blob: vec![] });
+        assert_eq!(trips_in(&received(&mut rx)), vec![(":7780".to_string(), [0.0; 3])]);
+        // still below: the same fall is not sent on again
+        s.message(conn, ToServer::Pose { at: [AT[0], below - 1.0, AT[2]], blob: vec![] });
+        assert!(trips_in(&received(&mut rx)).is_empty(), "once per fall");
+    }
+
     #[test]
     fn build_false_refuses_edits() {
         let mut s = open_with_settings("build-false-edit", r#"{"build": false}"#);
@@ -4389,6 +4542,51 @@ fn settings_of(ents: &Entities) -> serde_json::Value {
 /// not to build, ADR 0007 decision 13). Any other value, or none, leaves building on.
 fn building_allowed(applied: &serde_json::Value) -> bool {
     !matches!(applied.get("build"), Some(serde_json::Value::Bool(false)))
+}
+
+/// What a Limbo sends players on to: its Settings' `respawn` (ADR 0007 decisions 14 to 16).
+#[derive(Debug, Clone, PartialEq)]
+struct Respawn {
+    /// the world to go on to (`:7784`); None: no respawn is possible
+    url: Option<String>,
+    /// where they arrive, in the arriving world's blocks
+    arrive: [f32; 3],
+    /// which way they face on arrival, radians (`Motion::still` takes radians)
+    yaw: f32,
+    /// seconds after joining before a `Respawn` is taken
+    wait_s: f64,
+    /// seconds after joining before the respawn is automatic
+    auto_s: f64,
+}
+
+/// Whether the applied settings make this world a Limbo (`"limbo": true`).
+fn is_limbo(applied: &serde_json::Value) -> bool {
+    matches!(applied.get("limbo"), Some(serde_json::Value::Bool(true)))
+}
+
+/// A Limbo's respawn settings, with safe defaults: wait 5 s, automatic after 60 s, arrive at the
+/// origin, facing 0. A wait or an automatic time that is negative or not a number counts as
+/// missing. An angle may be any finite number (it is turned into a facing as it is).
+fn respawn_of(applied: &serde_json::Value) -> Respawn {
+    let r = applied.get("respawn");
+    let num = |k: &str| r.and_then(|r| r.get(k)).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+    let time = |k: &str, default: f64| num(k).filter(|v| *v >= 0.0).unwrap_or(default);
+    let arrive = r
+        .and_then(|r| r.get("arrive"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| {
+            // finite as f32 too: 1e300 is a finite f64 but an infinite f32
+            let v: Vec<f64> = a.iter().filter_map(|x| x.as_f64()).filter(|x| (*x as f32).is_finite()).collect();
+            (a.len() == 3 && v.len() == 3).then(|| [v[0] as f32, v[1] as f32, v[2] as f32])
+        })
+        .unwrap_or([0.0; 3]);
+    let url = r
+        .and_then(|r| r.get("url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Respawn { url, arrive, yaw: num("yaw").unwrap_or(0.0).to_radians() as f32, wait_s: time("wait_s", 5.0), auto_s: time("auto_s", 60.0) }
 }
 
 /// The world's objective, from its Objective entity (the first, if there are two).

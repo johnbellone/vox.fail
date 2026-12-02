@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the Void, the yard, the islands, the dark sea and orbit locally (guests allowed, so portals work) and join the
-# Void with the desktop client. --editors-all: local worlds accept edits from guests (no directory, so nobody is
+# Run Limbo, the yard, the islands, the dark sea and orbit locally (guests allowed, so portals work) and join
+# Limbo with the desktop client. --editors-all: local worlds accept edits from guests (no directory, so nobody is
 # asked about editor rights). Never run a directory-backed world with it; the world refuses that combination.
 # This script serves no site, so the /edit page is not started here.
 # Usage: tools/dev/play-local.sh [client args...]   e.g. --name Sam --model models/dog.glb
@@ -18,10 +18,13 @@ cargo build --release -p vox-server -p vox-client
 
 pids=()
 start() { # name port seed
-  ./target/release/vox-server --listen "127.0.0.1:$2" --name "$1" --db "$1.db" --seed "data/levels/$3.json" --editors-all &
+  # every world but Limbo sends a respawn and a fall out of the world to Limbo (ADR 0007)
+  local limbo=(--limbo :7780)
+  if [[ "$1" == limbo ]]; then limbo=(); fi
+  ./target/release/vox-server --listen "127.0.0.1:$2" --name "$1" --db "$1.db" --seed "data/levels/$3.json" --editors-all "${limbo[@]}" &
   pids+=($!)
 }
-start void 7780 void
+start limbo 7780 limbo
 start yard 7781 yard
 start islands 7782 islands
 start sea 7783 sea

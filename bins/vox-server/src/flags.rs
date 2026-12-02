@@ -11,6 +11,7 @@
 //!
 //! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3), `--snow off|on`
 //! (snow, §2) and `--wet off|on` (wetness, §4) are here too, so `vox-host` takes them for every world it runs.
+//! `--limbo <url>` (where a respawn or a fall out of the world goes, ADR 0007) is shared the same way.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -101,6 +102,9 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
         Some("off") => cfg.snow = false,
         Some(other) => return Err(format!("--snow takes off or on, not {other}")),
     }
+    // Limbo's url (`:7780`): where a respawn or a fall out of the world goes (ADR 0007); each
+    // world on a host gets the same one
+    cfg.limbo = arg("--limbo");
     match arg("--wet").as_deref() {
         None | Some("on") => cfg.wet = true,
         Some("off") => cfg.wet = false,
@@ -185,6 +189,18 @@ mod tests {
             let mut c = Config::new("a.db", vec![]);
             assert!(apply(&mut c, &args(bad)).is_err(), "{bad} was taken");
         }
+    }
+
+    #[test]
+    fn limbo_flag() {
+        let mut c = Config::new("a.db", vec![]);
+        apply(&mut c, &args("x")).unwrap();
+        assert_eq!(c.limbo, None);
+        apply(&mut c, &args("x --limbo :7780")).unwrap();
+        assert_eq!(c.limbo.as_deref(), Some(":7780"));
+        // a flag not given again turns it off again, as the other shared flags do
+        apply(&mut c, &args("x")).unwrap();
+        assert_eq!(c.limbo, None);
     }
 
     #[test]

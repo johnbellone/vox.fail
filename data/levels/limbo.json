@@ -8,6 +8,18 @@
   "weather": "luminous",
   "build": false,
   "limbo": true,
+  "respawn": {
+   "url": ":7784",
+   "level": "orbit",
+   "arrive": [
+    0,
+    0,
+    0
+   ],
+   "yaw": 0,
+   "wait_s": 5,
+   "auto_s": 60
+  },
   "camera": {
    "yaw": 0,
    "zoom": 14
