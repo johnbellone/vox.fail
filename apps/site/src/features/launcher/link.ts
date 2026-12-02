@@ -124,6 +124,15 @@ function checkStored(raw: string, now: number): Link | undefined {
   return parseLink(query);
 }
 
+/**
+ * True for an account that is signed in but has no character. The directory won't give it a launch
+ * token, so the launcher's sign-in waits until a character is made (/create comes back to "/",
+ * which follows the remembered link).
+ */
+export function needsCharacter(me: { name?: string | null; character?: unknown }): boolean {
+  return Boolean(me.name) && !me.character;
+}
+
 /** Forget the remembered link: after Allow or Cancel. */
 export function forgetLink(store: LinkStore | undefined = tabStore()): void {
   try {

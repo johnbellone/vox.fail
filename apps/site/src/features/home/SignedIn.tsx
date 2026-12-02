@@ -6,7 +6,6 @@ import { api, findCast, messageOf, post } from "../../api/client";
 import { useApi } from "../../api/hooks";
 import type { Catalogue, Me, Token, Wallet, Worlds } from "../../api/types";
 import { Devices } from "./Devices";
-import { launchUrl } from "./launchUrl";
 import { NameChange } from "./NameChange";
 import { SITES } from "./SignIn";
 
@@ -109,9 +108,9 @@ export function SignedIn({ me, onSignOut, onChanged }: { me: Me; onSignOut: () =
 }
 
 /**
- * A launch code (a sign-in token for the desktop app). Copying it is the main way in: the app
- * takes it after --token. The app button is secondary, and only works where the installer has
- * registered the vox:// link.
+ * A launch code (a sign-in token for the desktop app), for a client started by hand: it takes it
+ * after --token. The desktop launcher owns vox:// and signs in by itself (ADR 0007), so there is no
+ * open-in-app button any more.
  */
 function LaunchCode() {
   const [code, setCode] = useState<string>();
@@ -150,25 +149,9 @@ function LaunchCode() {
             Copy launch code
           </Button>
         )}
-        <Button
-          variant="default"
-          size="xs"
-          onClick={async () => {
-            try {
-              const url = launchUrl(await fetchCode());
-              if (!url) {
-                setNote("This code can't be opened in the app. Copy it and run vox-client --token <code>.");
-                return;
-              }
-              setNote("If nothing happens, copy the code instead.");
-              window.location.href = url;
-            } catch (err) {
-              setNote(messageOf(err));
-            }
-          }}
-        >
-          Open in the desktop app (if installed)
-        </Button>
+        <Anchor href="/help#launcher" fz="sm">
+          Or use the desktop launcher
+        </Anchor>
         {code && (
           <Text c="moon.5" fz="sm">
             It works for a day.
@@ -176,7 +159,7 @@ function LaunchCode() {
         )}
       </Group>
       <Text c="moon.5" fz="sm">
-        The open button works only where the desktop app's installer has registered the vox:// link.
+        Run the game with vox-client --token &lt;code&gt;. The desktop launcher signs you in by itself.
       </Text>
       {note && (
         <Text c="moon.5" fz="sm">

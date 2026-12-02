@@ -22,7 +22,8 @@ The Windows installer is not signed with a Windows certificate yet, so SmartScre
 [Windows warnings](verify-downloads.md#windows-warnings).
 
 The launcher updates itself. **Check for launcher updates** looks for a new version, and
-**Install** with its number installs it.
+**Install** with its number installs it. The Windows installer, the Mac app and the AppImage are
+updated this way. A `.deb` has no update file, so install a newer `.deb` from the releases page.
 
 ## Signing in
 
@@ -82,7 +83,8 @@ launcher checks the pack before it unpacks it, and refuses anything else. A reso
 replace block tiles, ambience sounds and fonts. It cannot contain shaders.
 
 **Remove** deletes a pack and takes it out of every profile. Close the game first. A pack that
-may not work with the current version is still shown, with a note, and is not blocked.
+may not work with the current version is still shown, with a note, and is not blocked. The game
+leaves such a pack out and writes a note to `vox.log`.
 
 ## Where its files are
 

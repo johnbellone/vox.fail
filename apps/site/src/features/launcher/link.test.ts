@@ -1,7 +1,7 @@
 // The launcher's sign-in link: each part checked, and the way back built from the port alone.
 
 import { expect, test } from "bun:test";
-import { forgetLink, parseLink, pendingLink, redirectUrl, rememberLink, type LinkStore } from "./link";
+import { forgetLink, needsCharacter, parseLink, pendingLink, redirectUrl, rememberLink, type LinkStore } from "./link";
 
 const STATE = "abcdefghijklmnop"; // 16 characters, the least allowed
 const CHALLENGE = "A".repeat(43);
@@ -164,4 +164,12 @@ test("without storage nothing is remembered and nothing breaks", () => {
   expect(rememberLink(query(), undefined, T0)).toBe(false);
   expect(pendingLink(undefined, T0)).toBeNull();
   expect(() => forgetLink(undefined)).not.toThrow();
+});
+
+test("an account with a name and no character needs one first", () => {
+  expect(needsCharacter({ name: "Sam" })).toBe(true);
+  expect(needsCharacter({ name: "Sam", character: null })).toBe(true);
+  expect(needsCharacter({ name: "Sam", character: { id: "x" } })).toBe(false);
+  // signed out is a different step: sign in comes first
+  expect(needsCharacter({})).toBe(false);
 });

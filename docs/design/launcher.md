@@ -1,6 +1,6 @@
 # Design: the desktop launcher
 
-- **Status:** being built (phases 1 and 2 built, phase 3's sign-in and profiles built, phase 5's local pack install built; see the phase list), 2026-12-01
+- **Status:** being built (phases 1 to 4 built, phase 4's workflow not yet run on a real tag; phase 5's local pack install built; see the phase list), 2026-12-01
 - **Decisions:** [ADR 0007](../decisions/0007-launcher-updates-and-links.md) (release key, `vox://`)
 - **Builds on:** [signed release downloads](../help/verify-downloads.md) (`tools/release/pack.py`),
   [cloudflare-hosting.md](cloudflare-hosting.md) (the edge Worker, R2), the launch code
@@ -218,7 +218,21 @@ The credential is kept in the OS keychain (`keyring` crate).
   hands a link to the running launcher. `vox://login/cb?code&state` finishes the pending sign-in
   only with the pending state. Every other link, the old `vox://login/<token>` included, only
   brings the window forward. The log keeps a link's scheme and host, never its path or query.
-  A Linux debug build registers the scheme itself at start.
+  A Linux debug build registers the scheme itself at start (`register_all`); a release build does
+  not, so an AppImage never has `vox://` and only the `.deb` does. The loopback listener is the
+  main route and needs no registration.
+- **Limits** (`bins/vox-directory/src/launcher.rs`): a one-time code lasts five minutes and is used
+  once; an account keeps at most five pending codes. An account may have 20 signed-in devices; the
+  21st trade answers 409 ("too many devices; remove one on your account page"), and a launcher that
+  is one of the 20 signs out first, then signs in again. A device unused for 180 days is
+  forgotten. Asking for codes, or for launch tokens, too often answers 429. The launcher shows the
+  directory's own message for these. The browser's "has your sign-in code" page appears before the
+  trade, so a failed trade is reported in the launcher.
+- **Removing a launcher** (on the site, or by idle expiry) stops its credential at once, but does
+  not recall launch tokens already issued: they last until their day ends
+  (`vox_core::auth::LIFETIME`, 24 hours).
+- **No character yet:** the sign-in page sends an account with no character to `/create` and
+  remembers the link, so the trip comes back to the page afterwards.
 - **Start:** with a credential, the launcher posts it to `/api/launcher/token` just before it
   starts the game and passes the token as `VOX_TOKEN`. A 401 removes the credential and the saved
   name, sends `signed-out` to the page and refuses the start ("signed out: sign in again"). With
@@ -263,7 +277,8 @@ could (it reads only its command line; `deploy/steam/README.md`, "The vox:// lin
 
 - The launcher turns the selected profile into the flags `vox-client` already takes, in this order:
   `--world <url>`, `--detail <name>`, `--far-<key> <value>` (by key), `--no-intro` when `intro` is
-  false, and `--pack <data>/packs/<blake3>` for each pack in order. No client change.
+  false, and `--pack <data>/packs/<blake3>` for each pack in order (`--pack` is new in the client,
+  desktop only; see Resource packs).
   `VOX_HOME` is `game_dir` when it is set (the launcher makes the folder), else the player's folder.
   Play and the log tail use the selected profile.
 - Checked on load and on save, in Rust (`bins/vox-launcher/src/profiles.rs`): `id` and `channel` are
@@ -326,15 +341,22 @@ names zones. Packs never contain code.
   `<data>/packs/<blake3>/`. That reader refuses any file `resource_path_ok` does not name (a shader
   among them), checks sizes, hashes and PNG headers, and stages the folder privately before it
   renames it into place. A height or glow map may be 8-bit grayscale; a plain tile must be 8-bit
-  RGBA; all are 128 by 128. One ambience `.wav` may be up to 8 MiB and one font up to 4 MiB. The
-  folder is the only record: the list is read from each folder's `pack.json`, and a folder not
-  named by its own hash is ignored. Removing a pack deletes its folder and drops it from every
+  RGBA; all are 128 by 128. The folder is the only record: the list is read from each folder's
+  `pack.json`, and a folder not named by its own hash is ignored. Removing a pack deletes its folder and drops it from every
   profile (not while the game runs). A pack whose protocol range leaves out the current game's
-  protocol is shown as "may not work with this version"; it is not blocked.
+  protocol is shown as "may not work with this version"; the launcher does not block it, but the
+  client leaves it out, with a note in `vox.log`.
+- **Limits** on the zip (`vox_format::pack`, refused above them): the zip itself 16 MiB; 1,024
+  entries, files and folders together; 64 MiB uncompressed in all; no entry may expand more than
+  100 bytes per byte it takes in the zip; `pack.json` 64 KiB; one block tile 96 KiB; one ambience
+  `.wav` 8 MiB; one font 4 MiB. A zip that breaks any of these is refused, and the folder is
+  never made.
 - **Built:** `vox-client --pack <dir>`, repeatable (desktop only). Each folder is checked
   (`pack.json`, kind resource, the protocol, `check_dir`); a bad one is left out with a note.
   Bevy's asset reader and `vox-world::files` look in the packs, last first, then in `assets/`.
-- A pack can only replace files the base ships, and only the files its `pack.json` lists.
+- A pack can only replace files the base ships, and only the files its `pack.json` lists. A file
+  the base does not ship (a height or glow map for a tile that has none) is ignored, with a note in
+  `vox.log`.
 
 ### Content packs (a world requires them)
 
@@ -388,8 +410,6 @@ not run on a real tag yet):
   `vox-launcher`).
 - Windows has no Authenticode signing yet, so SmartScreen will warn about the installer (a known
   gap).
-- Still to do: `deploy/steam/macos/Info.plist` stops declaring `vox`, so the launcher's app is the
-  only one that does (ADR 0007).
 
 ## Phases
 
@@ -405,7 +425,8 @@ not run on a real tag yet):
    - `VOX_TOKEN_NOSAVE` in the client.
 3. **Sign-in and profiles:** (built) the loopback flow and device credentials, the keychain, `vox://`,
    profiles as flags.
-4. **Packaging:** `launcher.yml` and installers; the scheme moves off the client's Info.plist.
+4. **Packaging:** (built; the workflow has not run on a real tag yet) `launcher.yml` and installers;
+   the scheme moves off the client's Info.plist.
 5. **Resource packs:** (built: `--pack`, the pack format, local install and per-profile use; not built: the registry)
 6. **Content packs:** the palette design, `required_packs`, the registry and review.
 7. **Settings:** `settings.toml`, `--data-dir`, bindings in the launcher.

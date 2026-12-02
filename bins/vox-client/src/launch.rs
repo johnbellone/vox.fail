@@ -2,8 +2,8 @@
 //! hands one over without a terminal.
 //!
 //! A launch code is a sign-in token (`vox_core::auth`: `v1.<claims>.<signature>`), good for a day.
-//! The site's "Open in the desktop app" button opens `vox://login/<code>`; the operating system
-//! starts the client with that link as an argument. A code given by `--token` or `VOX_TOKEN` is
+//! A `vox://login/<code>` link on the command line hands one over (the site no longer makes these
+//! links: the desktop launcher owns `vox://`, ADR 0007, but a link passed by hand still works). A code given by `--token` or `VOX_TOKEN` is
 //! saved in `launch-code.txt` in the player's folder, so a Start menu or dock launch with no
 //! argument still signs in until the code runs out. The exception is `VOX_TOKEN` with
 //! `VOX_TOKEN_NOSAVE=1` (`nosave`), which is how the desktop launcher passes its codes

@@ -9,7 +9,7 @@ import { useApi } from "../../api/hooks";
 import type { Me } from "../../api/types";
 import { Problem } from "../../components/Problem";
 import { SignIn } from "../home/SignIn";
-import { forgetLink, parseLink, redirectUrl, rememberLink } from "./link";
+import { forgetLink, needsCharacter, parseLink, redirectUrl, rememberLink } from "./link";
 
 export function LinkPage() {
   // read once: the link is the page's address, and checking it again on each render gains nothing
@@ -24,6 +24,15 @@ export function LinkPage() {
     if (link && me.data && !me.data.name) rememberLink(location.search);
   }, [link, me.data]);
 
+  // signed in with no character: the directory would refuse the launcher's launch token, so make
+  // one first. The link is kept, and the create page comes back to "/", which returns here.
+  const characterFirst = Boolean(link && me.data && needsCharacter(me.data));
+  useEffect(() => {
+    if (!link || !characterFirst) return;
+    rememberLink(location.search);
+    location.href = "/create";
+  }, [link, characterFirst]);
+
   if (!link) {
     return (
       <Frame>
@@ -37,6 +46,14 @@ export function LinkPage() {
 
   if (me.loading && !me.data) return <Frame><Loader mx="auto" display="block" /></Frame>;
   if (me.error) return <Frame><Problem error={me.error} /></Frame>;
+
+  if (characterFirst) {
+    return (
+      <Frame>
+        <Text>Make your character first. This page brings you back to allow the launcher.</Text>
+      </Frame>
+    );
+  }
 
   if (!me.data?.name) {
     return (

@@ -54,7 +54,7 @@ pub const SIGNED_OUT: &str = "signed out: sign in again";
 const VERIFIER_CHARS: &[u8; 66] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
 
-const DONE_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Vox</title></head><body><p>The Vox launcher has your sign-in. You can close this tab.</p></body></html>";
+const DONE_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Vox</title></head><body><p>The Vox launcher has your sign-in code and is finishing the sign-in. Go back to the launcher: it tells you there if the sign-in fails. You can close this tab.</p></body></html>";
 
 /// Equal bytes, compared without stopping at the first difference.
 fn same(a: &[u8], b: &[u8]) -> bool {
@@ -458,6 +458,26 @@ pub enum Reply {
     Failed(String),
 }
 
+/// The directory's own words for a 4xx answer (`{"error": "..."}`), cleaned for showing: control
+/// characters out, at most 200 characters. None when the body has no such text. The directory
+/// writes these for players ("too many devices; remove one on your account page"), so they say
+/// more than a status code does.
+fn directory_message(status: StatusCode, bytes: &[u8]) -> Option<String> {
+    if !status.is_client_error() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let text: String = value
+        .get("error")?
+        .as_str()?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 /// The directory's launcher routes. Redirects are not followed: a credential must go to the
 /// address it was meant for and nowhere else.
 pub struct Api {
@@ -535,9 +555,16 @@ impl Api {
         let body = serde_json::json!({ "code": code, "verifier": verifier });
         let (status, bytes) = self.post("/api/launcher/session", Some(&body), None)?;
         if !status.is_success() {
-            return Err(format!(
-                "the sign-in was refused (the server answered {status}); try again"
-            ));
+            let mut message = match directory_message(status, &bytes) {
+                Some(m) => format!("the sign-in was refused: {m}"),
+                None => format!("the sign-in was refused (the server answered {status}); try again"),
+            };
+            if status == StatusCode::CONFLICT {
+                // This launcher may be one of the devices that fill the account; its own
+                // sign-out frees a place, and signing in again then works.
+                message.push_str("; if this launcher is one of them, sign out here first, then sign in again");
+            }
+            return Err(message);
         }
         let answer: SessionAnswer = serde_json::from_slice(&bytes)
             .map_err(|_| "the server's sign-in answer was not understood".to_string())?;
@@ -565,9 +592,10 @@ impl Api {
             return Err(Reply::Unauthorized);
         }
         if !status.is_success() {
-            return Err(Reply::Failed(format!(
-                "the server would not give a launch token (it answered {status})"
-            )));
+            return Err(Reply::Failed(match directory_message(status, &bytes) {
+                Some(m) => format!("the server would not give a launch token: {m}"),
+                None => format!("the server would not give a launch token (it answered {status})"),
+            }));
         }
         let answer: TokenAnswer = serde_json::from_slice(&bytes).map_err(|_| {
             Reply::Failed("the server's launch token answer was not understood".into())
@@ -1166,6 +1194,34 @@ mod tests {
         assert_eq!(keychain.get().unwrap(), None);
         assert!(!dir.0.join("account.json").exists());
         assert!(!account.is_pending());
+    }
+
+    #[test]
+    fn the_directorys_own_message_is_shown_for_a_refused_trade() {
+        let server = Server::start(&[(
+            "/api/launcher/session",
+            409,
+            "{\"error\":\"too many devices; remove one on your account page\"}",
+        )]);
+        let api = Api::new(&server.base).unwrap();
+        let err = api.exchange("c", "v").unwrap_err();
+        assert!(err.contains("too many devices; remove one on your account page"), "{err}");
+        assert!(err.contains("sign out here first"), "{err}");
+    }
+
+    #[test]
+    fn the_directorys_own_message_is_shown_for_a_refused_launch_token() {
+        let server = Server::start(&[(
+            "/api/launcher/token",
+            400,
+            "{\"error\":\"make your character first\"}",
+        )]);
+        let api = Api::new(&server.base).unwrap();
+        let err = api.launch_token(CRED).unwrap_err();
+        assert_eq!(
+            err,
+            Reply::Failed("the server would not give a launch token: make your character first".into())
+        );
     }
 
     #[test]

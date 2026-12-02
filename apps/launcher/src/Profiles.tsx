@@ -130,7 +130,7 @@ export function Profiles({ book, packs, protocol, running, onBook, onError }: Pr
         <NativeSelect label="Channel" value={p.channel} data={CHANNELS.includes(p.channel) ? CHANNELS : [...CHANNELS, p.channel]} onChange={(e) => set({ channel: e.currentTarget.value })} />
         <TextInput
           label="World"
-          description="A ws:// or wss:// address. Empty uses the game's own default."
+          description="A ws:// or wss:// address. Empty uses the game's own default. When you are signed in, the game sends your launch token to this world, so use only worlds you trust, and wss:// where you can."
           value={p.world ?? ""}
           maxLength={256}
           onChange={(e) => set({ world: e.currentTarget.value.trim() || null })}
