@@ -231,8 +231,9 @@ fn steer(pointer: Vec2, actions: &Actions) -> Vec2 {
     p
 }
 
-/// Every block of this world you can hold (not water and the like), for the All blocks wheel.
-fn all_blocks(w: &WorldClient) -> Vec<u16> {
+/// Every block of this world you can hold (not water and the like, and no hole in a pack's id
+/// range), for the All blocks wheel and the Inventory page.
+pub(crate) fn all_blocks(w: &WorldClient) -> Vec<u16> {
     w.block_ids().filter(|id| !w.is_liquid(*id)).collect()
 }
 
@@ -673,6 +674,15 @@ mod tests {
         assert_eq!(page_turn(None, -3.0), 1, "the wheel down turns on");
         assert_eq!(page_turn(None, 1.0), -1);
         assert_eq!(page_turn(None, f32::NAN), 0);
+    }
+
+    #[test]
+    fn the_all_blocks_wheel_skips_holes() {
+        let (w, _) = WorldClient::merged_for_test();
+        let ids = all_blocks(&w);
+        assert!(ids.contains(&256) && ids.contains(&257));
+        assert!(ids.iter().all(|id| !w.block_name(*id).is_empty()), "no hole is offered");
+        assert!(!ids.contains(&100));
     }
 
     #[test]

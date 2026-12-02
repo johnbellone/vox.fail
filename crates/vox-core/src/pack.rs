@@ -46,6 +46,13 @@ pub fn valid_block_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// A tile name inside a pack: `[a-z0-9_]`, 1 to 64 characters. Clients read `<name>.png` from the
+/// pack's folder, so a name must not be able to leave it (no `/`, `\` or `..`).
+pub fn valid_tile_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// A pack's block list, as its `blocks.json` gives it: the same shape as `data/blocks.json`,
 /// without `block_size` (the base's size applies to every pack).
 #[derive(Clone, Debug, PartialEq)]
@@ -59,7 +66,7 @@ pub struct PackBlocks {
 
 impl PackBlocks {
     /// Reads `blocks_json` as the block list of pack `id`. Checks the id, the block count, each
-    /// name, and that no name is given twice.
+    /// name, that no name is given twice, and each block's tile names.
     pub fn parse(id: &str, blocks_json: &str) -> Result<Self, String> {
         if !valid_pack_id(id) {
             return Err(format!("pack id `{id}` must be 3 to 32 of a-z, 0-9 and -"));
@@ -90,6 +97,14 @@ impl PackBlocks {
             }
             if !seen.insert(name) {
                 return Err(fail(&format!("block name `{name}` appears twice")));
+            }
+            // `top` is the one tile every block needs; the others are optional but just as checked.
+            for key in ["top", "side", "bottom", "side_covered"] {
+                match e.get(key) {
+                    None if key != "top" => {}
+                    Some(t) if t.as_str().is_some_and(valid_tile_name) => {}
+                    _ => return Err(fail(&format!("block `{name}`: `{key}` must be a tile name of 1 to 64 of a-z, 0-9 and _"))),
+                }
             }
             names.push(name.to_string());
         }
@@ -373,6 +388,26 @@ mod tests {
         assert!(check_upgrade(&saved, &pack("cave-stone", &["slate", "flint"])).is_err());
         assert!(check_upgrade(&saved, &pack("cave-stone", &["slate"])).is_err());
         assert!(check_upgrade(&saved, &pack("cave-stone", &["chalk", "slate"])).is_err());
+    }
+
+    #[test]
+    fn pack_tile_names_cannot_leave_the_folder() {
+        let one = |extra: &str| format!(r#"{{"blocks":[{{"name":"a","top":"a"{extra}}}]}}"#);
+        assert!(PackBlocks::parse("cave-stone", &one(r#","side":"a_2","bottom":"b","side_covered":"c""#)).is_ok());
+        for bad in ["../x", "/abs/x", "a\\\\b", "a.b", "A", "", "a:b"] {
+            for key in ["top", "side", "bottom", "side_covered"] {
+                let text = if key == "top" {
+                    format!(r#"{{"blocks":[{{"name":"a","top":"{bad}"}}]}}"#)
+                } else {
+                    one(&format!(r#","{key}":"{bad}""#))
+                };
+                assert!(PackBlocks::parse("cave-stone", &text).is_err(), "{key} = {bad:?}");
+            }
+        }
+        let long = "a".repeat(65);
+        assert!(PackBlocks::parse("cave-stone", &one(&format!(r#","side":"{long}""#))).is_err());
+        assert!(PackBlocks::parse("cave-stone", r#"{"blocks":[{"name":"a"}]}"#).is_err(), "no top");
+        assert!(PackBlocks::parse("cave-stone", &one(r#","side":7"#)).is_err());
     }
 
     #[test]

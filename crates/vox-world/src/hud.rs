@@ -56,20 +56,40 @@ struct HandName;
 #[derive(Component)]
 struct HintRow;
 
-/// Block pictures by world block id: the block's side tile.
+/// Block pictures by world block id: the block's side tile. They are forgotten when the blocks
+/// are rebuilt (`Blocks::generation`), as the same id can be another block in the next world.
 #[derive(Resource, Default)]
-pub struct BlockIcons(HashMap<u16, Handle<Image>>);
+pub struct BlockIcons {
+    pictures: HashMap<u16, Handle<Image>>,
+    generation: u32,
+}
 
 impl BlockIcons {
-    /// The picture for world block `id`, loading it the first time.
+    /// Forgets every picture when the blocks were rebuilt.
+    fn follow(&mut self, generation: u32) {
+        if self.generation != generation {
+            self.pictures.clear();
+            self.generation = generation;
+        }
+    }
+
+    /// The picture for world block `id`, loading it the first time. A base tile is an asset file;
+    /// a pack's (`<pack>:<tile>`) is read from the pack's folder through `Blocks::sources`, and an
+    /// unreadable one shows the missing block's tile.
     pub fn get(&mut self, id: u16, w: &WorldClient, blocks: &Blocks, assets: &AssetServer) -> Option<Handle<Image>> {
-        if let Some(h) = self.0.get(&id) {
+        self.follow(blocks.generation);
+        if let Some(h) = self.pictures.get(&id) {
             return Some(h.clone());
         }
         let pal = blocks.palette.as_ref()?;
         let def = pal.id(w.block_name(id)).and_then(|local| pal.def(local))?;
-        let h: Handle<Image> = assets.load(format!("blocks/tiles/{}.png", def.side()));
-        self.0.insert(id, h.clone());
+        let tile = def.side();
+        let h: Handle<Image> = if tile.contains(':') || tile == crate::blocks::MISSING_TILE {
+            assets.add(crate::blocks::tile_icon(&blocks.sources.load(tile).ok()?))
+        } else {
+            assets.load(format!("blocks/tiles/{tile}.png"))
+        };
+        self.pictures.insert(id, h.clone());
         Some(h)
     }
 }
@@ -384,6 +404,25 @@ impl Plugin for HudPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_icons_are_forgotten_when_the_blocks_are_rebuilt() {
+        let mut icons = BlockIcons::default();
+        icons.pictures.insert(3, Handle::default());
+        icons.follow(0);
+        assert_eq!(icons.pictures.len(), 1, "the same blocks keep their pictures");
+        icons.follow(1);
+        assert!(icons.pictures.is_empty(), "id 3 may be another block now");
+        assert_eq!(icons.generation, 1);
+    }
+
+    #[test]
+    fn a_pack_tile_makes_a_plain_icon() {
+        let img = crate::blocks::tile_icon(&crate::blocks::missing_tile());
+        let t = crate::blocks::TILE;
+        assert_eq!((img.width() as usize, img.height() as usize), (t, t));
+        assert_eq!(img.data.as_ref().map(Vec::len), Some(t * t * 4));
+    }
 
     #[test]
     fn mic_marker_shows_only_while_sending_with_voice_on() {

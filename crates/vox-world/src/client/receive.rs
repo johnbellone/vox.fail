@@ -369,7 +369,7 @@ pub fn receive(
                         w.status = if w.travel.is_some() { format!("Can't reach the world: {why}") } else { why };
                         w.ready = false;
                     }
-                    // `packs` is ignored until bead vox-85x.12 makes the client fetch and check them
+                    // `packs` is ignored until the client fetches and checks them (content-packs.md, steps 8 and 10)
                     ToClient::Travel { url, ticket, arrive, motion, frame, packs: _ } => w.travelled(&url, ticket, arrive, motion, frame),
                     // what a doorway shows about where it leads: kept by name for its look and for
                     // whether it lets you through (a name from the network: short, plain, and
@@ -496,8 +496,10 @@ pub fn receive(
                             }
                         }
                     }
-                    // the world's required packs (protocol 15): heard and left until bead
-                    // vox-85x.12 loads them and refuses the join when one is missing
+                    // the world's required packs (protocol 15): heard and left. The names come
+                    // from loading the packs, which is the join-refusal step (content-packs.md,
+                    // step 8); it then calls `Blocks::rebuild` and `WorldClient::use_merged_names`
+                    // before any chunk is meshed
                     ToClient::Packs { .. } => {}
                 }
             }

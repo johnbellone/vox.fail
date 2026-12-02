@@ -310,6 +310,9 @@ pub struct WorldClient {
     /// the server's block names, and its ids mapped to this app's palette
     names: Vec<String>,
     remap: Vec<u16>,
+    /// this app's palette id that draws where the server's id is in no required range (1, stone,
+    /// until a world's merged palette has a missing block: `use_merged_names`)
+    missing: u16,
     block_size: f32,
     pub ready: bool,
     dirty: HashSet<ChunkKey>,
@@ -506,6 +509,7 @@ impl Default for WorldClient {
             view: View::default(),
             names: Vec::new(),
             remap: Vec::new(),
+            missing: 1,
             block_size: vox_core::BLOCK_M,
             ready: false,
             dirty: HashSet::new(),
@@ -705,7 +709,7 @@ impl WorldClient {
 
     /// This app's palette id for a server block id.
     fn local(&self, id: u16) -> u16 {
-        if id == 0 { 0 } else { self.remap.get(id as usize).copied().unwrap_or(1) }
+        if id == 0 { 0 } else { self.remap.get(id as usize).copied().unwrap_or(self.missing) }
     }
 
     /// This app's palette id for a server block id (public for the far field's colour table).
@@ -1218,9 +1222,29 @@ impl WorldClient {
         self.hotbar[i] = block;
     }
 
-    /// Every block this world has, by id (1 up).
-    pub fn block_ids(&self) -> std::ops::RangeInclusive<u16> {
-        1..=self.names.len() as u16
+    /// Every block this world defines, by id (1 up). A hole in the merged palette (a name of
+    /// `""`: an id in no required pack's range) is not a block, so every list built from this
+    /// (the wheel, Inventory, the editor's lists and fills) leaves it out.
+    pub fn block_ids(&self) -> impl Iterator<Item = u16> + '_ {
+        self.names.iter().enumerate().filter(|(_, n)| !n.is_empty()).map(|(i, _)| i as u16 + 1)
+    }
+
+    /// The highest id the palette runs to, holes included (0 before a Welcome): what an id must
+    /// stay within, as against [`Self::block_ids`], which lists only the defined ones.
+    pub fn block_span(&self) -> u16 {
+        u16::try_from(self.names.len()).unwrap_or(u16::MAX)
+    }
+
+    /// Takes the world's merged names (the Welcome's base names, then each required pack's names
+    /// at its offset, holes `""`: `vox_core::pack::Merged::names`) in place of the Welcome's, once
+    /// `local` is the palette rebuilt for them (`blocks::Blocks::rebuild`). The block kinds,
+    /// `block_ids()` and the map to this app's ids follow. Without it the Welcome's names stand.
+    pub fn use_merged_names(&mut self, names: Vec<String>, local: &crate::blocks::Palette) {
+        self.view.confirmed.kinds = u16::try_from(names.len()).unwrap_or(u16::MAX);
+        self.remap = remap_of(&names, local);
+        self.liquid = liquid_of(&names, local);
+        self.missing = local.missing().unwrap_or(1);
+        self.names = names;
     }
 
     pub fn selected(&self) -> u16 {
@@ -1239,6 +1263,22 @@ impl WorldClient {
     #[cfg(test)]
     pub(crate) fn add_other_for_test(&mut self, player: u32, name: &str) {
         self.others.insert(player, Other { name: name.into(), entity: None, stream: Stream::default(), places: VecDeque::new() });
+    }
+
+    /// A test's world with the base blocks and pack `cave-stone`'s two (`rock` and `vein`, ids 256
+    /// and 257), its names merged as a `Packs` would leave them: ids 26 to 255 are holes. Also
+    /// the palette rebuilt for them.
+    #[cfg(test)]
+    pub(crate) fn merged_for_test() -> (WorldClient, crate::blocks::Palette) {
+        use vox_core::pack::{PackBlocks, RangeTable, merge};
+        let base = include_str!("../../../../data/blocks.json");
+        let table = RangeTable::default().with_required(&["cave-stone"]).unwrap();
+        let pack = PackBlocks::parse("cave-stone", r#"{"blocks":[{"name":"rock","top":"rock"},{"name":"vein","top":"rock"}]}"#).unwrap();
+        let merged = merge(base, &table, &[pack]).unwrap();
+        let local = crate::blocks::Palette::merged(&merged).unwrap();
+        let mut w = WorldClient::new(None, "me".into());
+        w.use_merged_names(merged.names, &local);
+        (w, local)
     }
 
     pub fn players(&self) -> Vec<String> {
@@ -1323,8 +1363,8 @@ impl WorldClient {
         // the last world's air stays behind: this one sends its own, or has none (orbit)
         self.set_weather(None);
         self.view = View::new(vox_core::World::new(bounds, palette.len() as u16));
-        let fallback = local.id("stone").unwrap_or(1);
-        self.remap = std::iter::once(0).chain(palette.iter().map(|n| local.id(n).unwrap_or(fallback))).collect();
+        self.remap = remap_of(&palette, local);
+        self.missing = local.missing().unwrap_or(1);
         self.names = palette;
         if (block_size - local.size).abs() > 1e-4 {
             crate::note!("[world] the world's blocks are {block_size} m, this app's {} m", local.size);
@@ -1353,10 +1393,35 @@ impl WorldClient {
         self.lamp_id = self.block_id("lamp").unwrap_or(0);
         self.fire_id = self.block_id("fire").unwrap_or(0);
         self.lights.clear();
-        self.liquid = std::iter::once(false)
-            .chain(self.names.iter().map(|n| local.id(n).and_then(|i| local.def(i)).is_some_and(|d| d.liquid || d.flame)))
-            .collect();
+        self.liquid = liquid_of(&self.names, local);
     }
+}
+
+/// The map from server ids to this app's palette ids (index 0 is air). A base name this app
+/// lacks falls back to stone, as it always has. A hole, and a pack block this palette lacks, take
+/// the missing block, so a pack block is never drawn as stone; stone stands in only for
+/// a palette with no missing block (the base set).
+fn remap_of(names: &[String], local: &crate::blocks::Palette) -> Vec<u16> {
+    // one index for the whole list: `Palette::id` scans every def, and a world with packs has up
+    // to about 16k names (this runs on the main thread in the browser)
+    let index = local.index();
+    let stone = index.get("stone").copied().unwrap_or(1);
+    let missing = local.missing().unwrap_or(stone);
+    let id = |n: &String| {
+        if n.is_empty() {
+            return missing;
+        }
+        index.get(n.as_str()).copied().unwrap_or(if n.contains(':') { missing } else { stone })
+    };
+    std::iter::once(0).chain(names.iter().map(id)).collect()
+}
+
+/// Which server ids are liquid or flame, by id (index 0 is air).
+fn liquid_of(names: &[String], local: &crate::blocks::Palette) -> Vec<bool> {
+    let index = local.index();
+    std::iter::once(false)
+        .chain(names.iter().map(|n| index.get(n.as_str()).and_then(|i| local.def(*i)).is_some_and(|d| d.liquid || d.flame)))
+        .collect()
 }
 
 /// A world's settings as the Settings entity holds them: without the keys the server merges
@@ -1495,6 +1560,25 @@ mod tests {
         assert!(facing(0.0, -0.5).y < 0.0);
         // a quarter turn left
         assert!((facing(std::f32::consts::FRAC_PI_2, 0.0) - Vec3::NEG_X).length() < 1e-6);
+    }
+
+    #[test]
+    fn merged_names_with_a_hole_list_only_defined_ids() {
+        let (w, local) = WorldClient::merged_for_test();
+        let ids: Vec<u16> = w.block_ids().collect();
+        assert_eq!(ids.len(), 27, "25 base blocks and the pack's two");
+        assert!(ids.contains(&1) && ids.contains(&25) && ids.contains(&256) && ids.contains(&257));
+        assert!(!ids.contains(&26) && !ids.contains(&255) && !ids.contains(&258), "holes are not blocks");
+        assert_eq!(w.block_span(), 510, "the span runs to the end of the pack's range");
+        assert_eq!(w.view.confirmed.kinds, 510, "the world's kinds follow the merged names");
+        assert_eq!(w.block_name(256), "cave-stone:rock");
+        // the map to this app's ids: a pack block to its own def, a hole and an id in no range
+        // to the missing block
+        let missing = local.missing().unwrap();
+        assert_eq!(w.local(256), local.id("cave-stone:rock").unwrap());
+        assert_eq!(w.local(100), missing);
+        assert_eq!(w.local(9999), missing);
+        assert_eq!(w.local(0), 0);
     }
 
     #[test]

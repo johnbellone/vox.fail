@@ -152,7 +152,7 @@ pub fn judged(w: &WorldClient, spec: &FillSpec) -> (u32, Option<EntityWhy>) {
         account,
         bounds: w.view.confirmed.bounds,
         plots: &plots,
-        palette_len: usize::from(*w.block_ids().end()),
+        palette_len: usize::from(w.block_span()),
     };
     preview(spec, &check)
 }
