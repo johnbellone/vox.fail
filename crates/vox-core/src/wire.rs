@@ -577,8 +577,10 @@ mod tests {
             urls: vec!["https://example.org/packs".into()],
         };
         assert!(sane_packs(&[]));
-        assert!(sane_packs(&vec![pack.clone(); crate::pack::MAX_WORLD_PACKS]));
-        assert!(!sane_packs(&vec![pack.clone(); crate::pack::MAX_WORLD_PACKS + 1]));
+        let many = |n: usize| -> Vec<PackUse> { (0..n).map(|i| PackUse { name: format!("vox-p{i}"), ..pack.clone() }).collect() };
+        assert!(sane_packs(&many(crate::pack::MAX_WORLD_PACKS)));
+        assert!(!sane_packs(&many(crate::pack::MAX_WORLD_PACKS + 1)));
+        assert!(!sane_packs(&[pack.clone(), pack.clone()]), "a name twice is refused");
         assert!(!sane_packs(&[PackUse { urls: vec!["http://example.org/packs".into()], ..pack.clone() }]), "http is refused");
         assert!(!sane_packs(&[PackUse { publisher: "AB".repeat(32), ..pack.clone() }]), "keys are lower-case hex");
         assert!(!sane_packs(&[PackUse { id: "cd".repeat(31), ..pack.clone() }]), "an id is 64 hex digits");
