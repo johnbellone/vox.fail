@@ -935,9 +935,9 @@ fn open_here(
     let explicit = names_packs(settings);
     let Some(official) = official else {
         if explicit {
-            return Err(format!("{world}: the world names packs, but this build has no official key to check them with"));
+            return Err(format!("{world}: the world names packs, but no official key is set to check them with"));
         }
-        eprintln!("{world}: this build has no official key; the default packs vox and vox-textures are not loaded");
+        eprintln!("{world}: no official key is set; the default packs vox and vox-textures are not loaded");
         return Ok(Vec::new());
     };
     let refs = pack::refs_from_settings(settings, official)?;

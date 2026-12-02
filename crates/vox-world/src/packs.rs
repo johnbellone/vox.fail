@@ -637,7 +637,7 @@ impl PackDriver {
             return;
         }
         if self.official.is_none() {
-            crate::note!("packs: the world names {} packs, but no official key is built in yet, so none are fetched", uses.len());
+            crate::note!("packs: the world names {} packs, but no official key is set, so none are fetched", uses.len());
             return;
         }
         match self.pending.as_mut() {

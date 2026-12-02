@@ -283,14 +283,13 @@ opening, with a `crate::problem!` line. It does not re-resolve while running; a 
 change it (the server refuses an edit that does, judged against the Settings the world opened with): an editor could otherwise make the server
 fetch from an address of their choosing. The list changes in the level file, at the next open.
 
-**The transition (until R2.4).** This build has no built-in official key, so the server takes one
-from `--packs-official-key <hex>` (`Config::official_key`), and without it the official packs are
-skipped. A world with no `packs` key gets its defaults `vox` and `vox-textures` when the pack folder
+**Loading rules.** The official key is built in (`vox_core::pack::official_key`, step R2.4);
+`--packs-official-key <hex>` replaces it for tests and local play. A world with no `packs` key gets its defaults `vox` and `vox-textures` when the pack folder
 holds them, and any it lacks or cannot verify (a bad signature, a revoked key, a damaged file) is skipped with a note, so the world runs on its built-in data. The defaults that load are used together: if one needs another that did not load, the world uses its built-in data for both. A
 world with a `packs` key must get each listed pack: one that cannot be fetched or verified stops the
 world opening, with the name in the error, and so does a world that lists packs when there is no
 official key (its list always includes `vox`). Fetching happens in the open, before the world runs,
-never in the tick loop. R2.4 replaces the flag with the built-in key and keeps these rules. With the publisher list (R5.3, section 5) a listed pack by an approved publisher opens; with no list only the official key is trusted, so a world can name only packs the official key signs (such as `vox` and `vox-textures`). `--packs-allow-loopback` (local play, refused with a directory) lets the pack fetch reach loopback; the list fetch from `--directory-url` is not held to that flag.
+never in the tick loop. With the publisher list (R5.3, section 5) a listed pack by an approved publisher opens; with no list only the official key is trusted, so a world can name only packs the official key signs (such as `vox` and `vox-textures`). `--packs-allow-loopback` (local play, refused with a directory) lets the pack fetch reach loopback; the list fetch from `--directory-url` is not held to that flag.
 
 **On the wire.** `ToClient::Welcome` gets a `packs` field: the **resolved** list, one
 `{ name, publisher, version, id, urls }` for each pack, so every player in a world uses exactly
@@ -336,7 +335,7 @@ A new native program, `bins/vox-pack` (the workspace already takes `bins/*`). It
 | --- | --- |
 | `vox-pack build <dir> --name <n> --version <v> --publisher <hex> [--out <file>]` | Hashes the files under `<dir>`, assigns each a kind by its path and extension, writes the unsigned manifest (the body only) to `--out`, by default `<dir>.manifest` beside the folder (`build/packs/vox-textures/` gives `build/packs/vox-textures.manifest`). A file named `textures/<map>.<px>.<format>.ktx2` gets kind `texture`, that `px` and the tag `ktx2-<format>`. Refuses shaders, WASM and scripts. |
 | `vox-pack sign <manifest> --key <file>` | Reads the key file (a 32-byte seed in hex; it is the `key_from_seed` input of `auth.rs`), refuses one inside a git work tree, writes the signed manifest to `<manifest>.signed` and prints the pack id. |
-| `vox-pack verify [--unsigned] [--official] <file> [<dir>]` | Checks the signature, the canonical encoding and the caps, and, with a folder, every file's length and hash. `--unsigned` takes the unsigned manifest `build` wrote and skips the signature (for dry runs and fixtures). `--official` also demands the official key. Exit non-zero on any failure. CI runs it on each signed manifest with `--official` and no folder, because the files are too many for CI (step R6.4). |
+| `vox-pack verify [--unsigned] [--official [--official-key <hex>]] <file> [<dir>]` | Checks the signature, the canonical encoding and the caps, and, with a folder, every file's length and hash. `--unsigned` takes the unsigned manifest `build` wrote and skips the signature (for dry runs and fixtures). `--official` also demands the official key (the built-in one; `--official-key` replaces it). Exit non-zero on any failure. CI runs it on each signed manifest with `--official` and no folder, because the files are too many for CI (step R6.4). |
 | `vox-pack list [--unsigned] <file>` | Prints a manifest as text. |
 | `vox-pack upload <signed> <dir> --dry-run` | Prints the commands that would put each file under its hash name in R2 (the manifest last). It does not run them; the owner does. |
 | `vox-pack keygen --out <file>` | Makes a key file and prints the public key. |
