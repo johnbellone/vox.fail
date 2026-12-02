@@ -5,18 +5,22 @@
 import { Alert, Button, Code, Group, Paper, Progress, ScrollArea, Select, Stack, Text, Title } from "@mantine/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  crashHelpVisible,
   describeExit,
   gameLogTail,
   installChannel,
   onGameExit,
   onGameLine,
+  offlineNote,
   onInstallProgress,
+  openReport,
   percent,
   packNote,
   playButton,
   selectedProfile,
   startGame,
   versionsState,
+  type GameExit,
   type InstallProgress,
   type PackInfo,
   type Profiles,
@@ -52,6 +56,10 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
   const [running, setRunning] = useState(false);
   const [lines, setLines] = useState<string[]>([]);
   const [stopped, setStopped] = useState<string | null>(null);
+  const [exit, setExit] = useState<GameExit | null>(null);
+  const [offline, setOffline] = useState<string | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+  const logBox = useRef<HTMLPreElement>(null);
   const [logTail, setLogTail] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   // A late answer for another channel must not replace the one on screen.
@@ -89,9 +97,10 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
       onGameLine(({ stream, line }) =>
         setLines((old) => [...old, stream === "stderr" ? `! ${line}` : line].slice(-KEEP_LINES)),
       ),
-      onGameExit((exit) => {
+      onGameExit((x) => {
         setRunning(false);
-        const message = describeExit(exit);
+        setExit(x);
+        const message = describeExit(x);
         setStopped(message);
         if (message) void showLog();
       }),
@@ -122,15 +131,46 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
     } else if (button.action === "play") {
       setLines([]);
       setStopped(null);
+      setExit(null);
+      setOffline(null);
+      setCopied(null);
       setLogTail(null);
       // Set before the call: the game can exit (and send game-exit) before the call returns.
       setRunning(true);
       try {
-        await startGame();
+        setOffline(offlineNote(await startGame()));
       } catch (e) {
         setRunning(false);
         setError(String(e));
       }
+    }
+  }
+
+  // The log text is copied with the page's clipboard; if that is refused, the text is selected
+  // so the player can copy it by hand.
+  async function copyLog() {
+    const text = logTail ?? "";
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied("Copied the log.");
+    } catch {
+      const box = logBox.current;
+      if (box) {
+        const range = document.createRange();
+        range.selectNodeContents(box);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      }
+      setCopied("Could not copy. The log is selected: press Ctrl+C.");
+    }
+  }
+
+  async function report() {
+    try {
+      await openReport();
+    } catch (e) {
+      setError(String(e));
     }
   }
 
@@ -168,6 +208,7 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
         )}
         {state?.error && state.version && <Text size="sm" c="ember">{state.error}</Text>}
         {error && <Alert color="ember" title="Something went wrong">{error}</Alert>}
+        {offline && <Alert color="ember" title={offline} />}
         {stopped && <Alert color="ember" title={stopped} />}
 
         <Group>
@@ -177,8 +218,19 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
           <Button variant="default" onClick={showLog}>
             Show vox.log
           </Button>
+          {crashHelpVisible(exit, running) && (
+            <>
+              <Button variant="default" onClick={copyLog} disabled={logTail === null}>
+                Copy log
+              </Button>
+              <Button variant="default" onClick={report}>
+                Report this
+              </Button>
+            </>
+          )}
           {running && <Text size="sm">The game is running.</Text>}
         </Group>
+        {copied && <Text size="sm">{copied}</Text>}
 
         {installing && (
           <Progress value={percent(installing.done_bytes, installing.total_bytes)} aria-label="Install progress" />
@@ -191,7 +243,9 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
         )}
         {logTail !== null && (
           <ScrollArea h={200} type="auto">
-            <Code block>{logTail || "vox.log is empty or not there yet."}</Code>
+            <Code block ref={logBox}>
+              {logTail || "vox.log is empty or not there yet."}
+            </Code>
           </ScrollArea>
         )}
       </Stack>
@@ -203,6 +257,7 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
 function summary(state: VersionsState | null): string {
   if (!state) return "Checking for the latest version…";
   if (!state.version) return "No version to show.";
+  if (state.offline) return `Offline. ${state.version.id} is installed and was played last.`;
   const here = state.current_installed ? "installed" : "not installed";
   const worlds =
     state.compatible === null

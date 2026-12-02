@@ -11,6 +11,7 @@ fn main() {
             "install_channel",
             "start_game",
             "game_log_tail",
+            "open_report",
             "list_profiles",
             "save_profile",
             "delete_profile",

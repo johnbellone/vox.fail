@@ -43,7 +43,8 @@ export function describeUpdate(update: UpdateInfo | null): string {
 /** What versions_state returns: what a channel offers and what is on disk. */
 export interface VersionsState {
   channel: string;
-  version: { id: string; protocol: number } | null;
+  /** protocol is null for an offline start's version: the index that says it could not be read. */
+  version: { id: string; protocol: number | null } | null;
   installed: string[];
   current_installed: boolean;
   /** The protocol vox.fail's worlds speak; null when it could not be read (play is not blocked). */
@@ -51,6 +52,8 @@ export interface VersionsState {
   /** null when either protocol is unknown. */
   compatible: boolean | null;
   error: string | null;
+  /** vox.fail could not be reached, and `version` is the one last started on this channel. */
+  offline: boolean;
 }
 
 /** The `install-progress` event: bytes of the files checked or fetched so far. */
@@ -83,10 +86,26 @@ export function installChannel(channel: string): Promise<void> {
 
 /**
  * Starts the installed version of the selected profile's channel, with that profile's options.
- * Output arrives as `game-line` and `game-exit`.
+ * Output arrives as `game-line` and `game-exit`. Resolves to the version's id when the download
+ * index could not be reached and the version played last was started instead, else null.
  */
-export function startGame(): Promise<void> {
-  return invoke<void>("start_game");
+export function startGame(): Promise<string | null> {
+  return invoke<string | null>("start_game");
+}
+
+/** Opens the site's report form in the system browser. The address is built in Rust. */
+export function openReport(): Promise<void> {
+  return invoke<void>("open_report");
+}
+
+/** The line shown when a start went ahead without the download index, or null for a normal start. */
+export function offlineNote(id: string | null): string | null {
+  return id ? `Offline: starting ${id}, the version you played last.` : null;
+}
+
+/** Whether to offer "Copy log" and "Report this": after the game stopped with anything but code 0. */
+export function crashHelpVisible(exit: GameExit | null, running: boolean): boolean {
+  return exit !== null && !running && exit.code !== 0;
 }
 
 /** The last 200 lines of vox.log, in the folder the selected profile uses. */
@@ -167,6 +186,13 @@ export function playButton(state: VersionsState | null, running: boolean): PlayB
   if (!state) return { label: "Checking", action: "none", note: null };
   if (!state.version) {
     return { label: "Not available", action: "none", note: state.error ?? "No version on this channel." };
+  }
+  if (state.offline) {
+    return {
+      label: "Play",
+      action: "play",
+      note: `vox.fail can't be reached. Play starts ${state.version.id}, the version you played last.`,
+    };
   }
   if (state.compatible === false) {
     return {

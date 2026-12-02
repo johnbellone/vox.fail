@@ -87,6 +87,8 @@ packs/<blake3>/         unpacked packs
 profiles.json, launcher.log
 ```
 
+- Objects are read-only (0o444 on unix, the read-only flag on Windows), so a file linked from one can't be changed in place; an object in another mode, from an older store, is copied instead of linked. On Windows a hard link shares the flag with its object, and deleting any link clears it for all, so an install locks again the objects it links, and clearing unused objects locks again those it keeps.
+
 - A version is staged in `versions/.<id>.tmp`, checked, then renamed into place: all or nothing.
   Reinstalling an id moves the old folder to `versions/.<id>.old` first and puts it back if the
   swap fails.
@@ -159,16 +161,29 @@ prefix. The launcher's own updates are under `launcher/` (`launcher/latest.json`
   blocking HTTP client has no per-read timeout, so a document gets 30 s in all and a file gets
   30 s plus one second for each 256 KiB.
 - **Folders:** `manifests/<id>.json` keeps each installed version's verified manifest (a start
-  reads its entry from it, and checks it against the index again) and `manifests/last.txt` the id
-  last started. After an install the launcher keeps that id and the new one, removes other
+  reads its entry from it, and checks it against the index again), `manifests/<id>.pin` what the
+  index pinned for it (the manifest's sha256 and size), `manifests/last.txt` the id last started
+  and `manifests/last-<channel>.txt` the id last started from each channel. After an install the launcher keeps the new
+  version, the one last started and the one last started from each channel, removes other
   versions and their manifests, and removes store objects no kept manifest lists.
 - **One at a time:** a second install is refused while one runs, and an install is refused while
   the game runs (it replaces files in use). A second game is refused while one runs.
-- **Start:** reads the signed index (so it needs the network), refuses a version whose protocol
+- **Start:** reads the signed index, refuses a version whose protocol
   differs from the worlds' (an unknown protocol does not block), and runs
   `versions/<id>/<entry>` there with `VOX_HOME` set to the player's folder and
   `VOX_TOKEN_NOSAVE=1`. `VOX_TOKEN` is the launch token when a player is signed in (see
   "Sign-in"); a guest start has none.
+- **Offline start:** if reading the index fails for the network's reason (no connection, a
+  timeout, a 5xx answer), the launcher starts the version the profile's channel last started,
+  but only if it is still installed and its kept manifest still matches the pin saved at install
+  (`Manifest::parse`). A refused signature, an index older than one seen, a 404 or a manifest
+  that does not match its pin never starts anything. No other version can be chosen. The
+  protocol is unknown then, so it is not checked. `versions_state` takes the same path, so the
+  page offers Play for that version with an `offline` flag and says so before the press; after the
+  start it says "Offline: starting <id>, the version you played last." Neither start checks the
+  installed files again, only the kept manifest against its pin. An online start writes the pin
+  (right after the manifest matched the fresh index), so a version installed before pins were kept
+  gains one the first time it starts online; until then it cannot start offline.
 - **Output:** the last 500 lines of stdout and stderr, each scrubbed, are kept and sent to the page
   as `game-line`; the exit is `game-exit` (no code when a signal ended the game). "Show vox.log"
   reads the last 200 lines of `vox.log` in the player's folder.
@@ -259,11 +274,14 @@ could (it reads only its command line; `deploy/steam/README.md`, "The vox:// lin
 
 - The launcher captures the client's stdout and stderr, reads the tail of `vox.log` in the
   player's folder (`bins/vox-client/src/applog.rs`), and shows the exit code.
-- After a crash it shows "The game stopped (code N)" and the end of `vox.log` (**Show vox.log**).
-  A copy-the-log button and a Report button leading to the site's Report form are not built yet.
-- A start needs the signed index: what runs is what the index pins, so an installed version can't
-  be started while `/dl/` can't be reached (offline, or the servers asleep and failing). A start
-  from the last started version's kept manifest when the network is down is a follow-up.
+- After a crash it shows "The game stopped (code N)" and the end of `vox.log` (**Show vox.log**),
+  with **Copy log** (the page's clipboard; if that is refused, the text is selected) and
+  **Report this**. The command `open_report` opens `/?report=bug` on the download base address
+  (vox.fail; debug builds may change it) in the system browser through `tauri-plugin-opener`,
+  called from Rust. The site's pages open the Report form when the address has `?report=<kind>`
+  (`bug`, `enhancement`, `avatar` or `prop`). The page gets no plugin permission.
+- A start normally needs the signed index: what runs is what the index pins. See "Offline start"
+  under "Install and start" for the one case that goes on without it.
 
 ## Profiles and settings
 

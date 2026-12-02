@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   accountName,
   changedSections,
+  crashHelpVisible,
   accountView,
   describeExit,
   describeUpdate,
@@ -11,6 +12,7 @@ import {
   inputLabel,
   INPUTS_MAX,
   moveItem,
+  offlineNote,
   newProfile,
   packNote,
   percent,
@@ -47,6 +49,7 @@ const offer = (over: Partial<VersionsState> = {}): VersionsState => ({
   server_protocol: 14,
   compatible: true,
   error: null,
+  offline: false,
   ...over,
 });
 
@@ -91,6 +94,23 @@ describe("playButton", () => {
     });
   });
 
+  test("offers Play for the last started version when vox.fail cannot be reached", () => {
+    const state = offer({
+      version: { id: "v0.2.0", protocol: null },
+      installed: ["v0.2.0"],
+      current_installed: true,
+      server_protocol: null,
+      compatible: null,
+      offline: true,
+    });
+    const button = playButton(state, false);
+    expect(button.action).toBe("play");
+    expect(button.label).toBe("Play");
+    expect(button.note).toContain("v0.2.0");
+    expect(button.note).toContain("can't be reached");
+    expect(playButton(state, true).action).toBe("none");
+  });
+
   test("does nothing while the game runs", () => {
     const state = offer({ installed: ["v0.3.0"], current_installed: true });
     expect(playButton(state, true).action).toBe("none");
@@ -108,6 +128,28 @@ describe("describeExit", () => {
 
   test("says so when a signal ended the game", () => {
     expect(describeExit({ code: null })).toBe("The game stopped (no exit code).");
+  });
+});
+
+describe("offlineNote", () => {
+  test("names the version started without the index", () => {
+    expect(offlineNote("v0.3.0")).toBe("Offline: starting v0.3.0, the version you played last.");
+  });
+  test("is nothing for a normal start", () => {
+    expect(offlineNote(null)).toBeNull();
+    expect(offlineNote("")).toBeNull();
+  });
+});
+
+describe("crashHelpVisible", () => {
+  test("shows after a code other than 0, or a signal", () => {
+    expect(crashHelpVisible({ code: 1 }, false)).toBe(true);
+    expect(crashHelpVisible({ code: null }, false)).toBe(true);
+  });
+  test("stays hidden after a clean exit, before any exit and while the game runs", () => {
+    expect(crashHelpVisible({ code: 0 }, false)).toBe(false);
+    expect(crashHelpVisible(null, false)).toBe(false);
+    expect(crashHelpVisible({ code: 1 }, true)).toBe(false);
   });
 });
 

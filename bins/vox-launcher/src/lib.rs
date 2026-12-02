@@ -271,12 +271,12 @@ async fn install_channel(app: AppHandle, channel: String) -> Result<(), String> 
 /// unless its protocol is known not to match the worlds'. The index is read and checked again
 /// first, so what runs is what the signed index pins.
 #[tauri::command]
-async fn start_game(app: AppHandle) -> Result<(), String> {
+async fn start_game(app: AppHandle) -> Result<Option<String>, String> {
     let platform = this_platform()?;
     let dirs = dl::Dirs::new(data_dir(&app)?);
     let handle = app.clone();
     let root = dirs.root().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
         let launcher = handle.state::<Launcher>();
         let events = handle.clone();
         let sink: Arc<dyn Fn(game::Event) + Send + Sync> = Arc::new(move |event| match event {
@@ -321,7 +321,8 @@ async fn start_game(app: AppHandle) -> Result<(), String> {
 }
 
 /// The part of `start_game` that can be tested without the app: the install lock, the checks,
-/// the start. The install lock is held until the start is recorded, so an install cannot replace
+/// the start. It answers the id started without the index (offline), if that is how it went. The
+/// install lock is held until the start is recorded, so an install cannot replace
 /// the version in between. `token` gives the launch token for the player who is signed in (none
 /// for a guest start, an error to refuse the start); it is asked once the checks pass, and while
 /// the install lock is held, so an install asked for meanwhile is refused until the start is
@@ -335,7 +336,7 @@ fn start_channel(
     sink: Arc<dyn Fn(game::Event) + Send + Sync>,
     token: &dyn Fn() -> Result<Option<String>, String>,
     log: &dyn Fn(&str),
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let _one_at_a_time = match launcher.install.try_lock() {
         Ok(guard) => guard,
         Err(TryLockError::Poisoned(p)) => p.into_inner(),
@@ -354,21 +355,40 @@ fn start_channel(
             .ok_or_else(|| "no profile is selected".to_string())?
     };
     let config = dl::config()?;
-    let index = config.fetch_index(dirs)?;
-    let version = dl::channel_version(&index, &profile.channel, platform)?;
-    // An unknown protocol (offline, or the directory is down) does not stop play.
-    if let Ok(worlds) = config.fetch_protocol()
-        && worlds != version.protocol
-    {
-        return Err(format!(
-            "{} speaks protocol {}, the worlds speak {worlds}; install the update first",
-            version.id, version.protocol
-        ));
-    }
-    let manifest = dl::load_installed(dirs, &index, &version.id, platform)?;
+    // Offline: when only the network failed, the version this channel last started may start
+    // again if its kept manifest still matches the pin recorded at install. The protocol is
+    // unknown then, so it is not checked.
+    let mut offline_id = None;
+    let (id, manifest) = match config.fetch_index_or_offline(dirs) {
+        Ok(index) => {
+            let version = dl::channel_version(&index, &profile.channel, platform)?;
+            // An unknown protocol (the directory is down) does not stop play.
+            if let Ok(worlds) = config.fetch_protocol()
+                && worlds != version.protocol
+            {
+                return Err(format!(
+                    "{} speaks protocol {}, the worlds speak {worlds}; install the update first",
+                    version.id, version.protocol
+                ));
+            }
+            let manifest = dl::load_installed(dirs, &index, &version.id, platform)?;
+            // The manifest has just matched the fresh index, so its pin is recorded now: an
+            // install from before pins were kept can then start offline too.
+            if let Err(e) = dl::keep_pin(dirs, &index, &version.id, platform) {
+                log(&format!("could not keep the manifest's pin: {e}"));
+            }
+            (version.id.clone(), manifest)
+        }
+        Err(failure) => {
+            let (id, manifest) = dl::offline_start(failure, dirs, &profile.channel, platform)?;
+            log(&format!("offline: starting {id}, the version played last"));
+            offline_id = Some(id.clone());
+            (id, manifest)
+        }
+    };
     let program = install::entry_path(&dirs.versions(), &manifest)
         .map_err(|e| format!("the entry is refused: {e}"))?;
-    let cwd = dirs.versions().join(&version.id);
+    let cwd = dirs.versions().join(&id);
     let home = profiles::home_for(&profile, &game::player_dir()?);
     // A game folder the player named may not be there yet.
     std::fs::create_dir_all(&home).map_err(|e| format!("could not make the game folder: {e}"))?;
@@ -377,12 +397,12 @@ fn start_channel(
     let command = game::command(&program, &cwd, &home, token.as_deref(), &args);
     // Recorded before the start, so the next install keeps this version for rollback. A failure
     // here does not stop the game: the record only decides what an install keeps.
-    if let Err(e) = dl::record_started(dirs, &version.id) {
+    if let Err(e) = dl::record_started(dirs, &profile.channel, &id) {
         log(&format!("could not record the started version: {e}"));
     }
     launcher.game.start(command, sink)?;
-    log(&format!("started {}", version.id));
-    Ok(())
+    log(&format!("started {id}"));
+    Ok(offline_id)
 }
 
 /// Whether a credential is kept, and the account's name.
@@ -467,6 +487,21 @@ fn handle_link(app: &AppHandle, link: &str) {
         "ignored"
     };
     log_line(app, &format!("link {} {what}", account::link_label(link)));
+}
+
+/// The site's address that opens the report form for a bug (`/?report=bug`, apps/site). Built
+/// here, not taken from the page, so the page cannot make the launcher open any address.
+fn report_url(base: &str) -> String {
+    format!("{}/?report=bug", base.trim_end_matches('/'))
+}
+
+/// Opens the site's report form in the system browser, for after a crash.
+#[tauri::command]
+fn open_report(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(report_url(&dl::base_url()), None::<&str>)
+        .map_err(|e| fail(&app, "report", e))
 }
 
 /// The last lines of the game's own log, `vox.log` in the folder the selected profile uses.
@@ -693,6 +728,7 @@ pub fn run() {
             install_channel,
             start_game,
             game_log_tail,
+            open_report,
             list_profiles,
             save_profile,
             delete_profile,
@@ -779,6 +815,7 @@ mod tests {
             "allow-install-channel",
             "allow-start-game",
             "allow-game-log-tail",
+            "allow-open-report",
             "allow-list-profiles",
             "allow-save-profile",
             "allow-delete-profile",
@@ -804,6 +841,12 @@ mod tests {
         assert!(!pubkey_usable(Some("  ")));
         assert!(!pubkey_usable(Some(PLACEHOLDER_PUBKEY)));
         assert!(pubkey_usable(Some("dW50cnVzdGVkIGNvbW1lbnQ6")));
+    }
+
+    #[test]
+    fn the_report_address_is_the_sites_form() {
+        assert_eq!(report_url("https://vox.fail"), "https://vox.fail/?report=bug");
+        assert_eq!(report_url("http://127.0.0.1:7700/"), "http://127.0.0.1:7700/?report=bug");
     }
 
     #[test]

@@ -17,7 +17,7 @@ use reqwest::blocking::{Client, Response};
 use serde::Serialize;
 use vox_dist::store::Store;
 use vox_dist::{
-    INDEX_MAX, Index, MANIFEST_MAX, Manifest, Platform, VerifyingKey, Version, install,
+    INDEX_MAX, Index, MANIFEST_MAX, Manifest, Platform, PlatformRef, VerifyingKey, Version, install,
     valid_version_id, verifying_key_from_hex,
 };
 
@@ -82,6 +82,18 @@ impl Dirs {
         self.manifests().join("last.txt")
     }
 
+    /// The version last started from one channel, for an offline start. `channel` is checked by
+    /// the callers (`valid_channel`), so it cannot name another folder.
+    fn last_channel_file(&self, channel: &str) -> PathBuf {
+        self.manifests().join(format!("last-{channel}.txt"))
+    }
+
+    /// What the index pinned for a kept manifest when it was installed, so a start without the
+    /// index can still check the manifest's bytes.
+    fn pin_file(&self, id: &str) -> PathBuf {
+        self.manifests().join(format!("{id}.pin"))
+    }
+
     /// The `generated` of the newest index accepted so far.
     fn generation_file(&self) -> PathBuf {
         self.manifests().join("index-generated.txt")
@@ -106,12 +118,16 @@ pub struct VersionsState {
     pub server_protocol: Option<u32>,
     pub compatible: Option<bool>,
     pub error: Option<String>,
+    /// The index could not be read because of the network, and `version` is the one last started
+    /// from this channel, which can start without it (`load_offline`). Its protocol is unknown.
+    pub offline: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
 pub struct VersionInfo {
     pub id: String,
-    pub protocol: u32,
+    /// None for the version of an offline start, where the index is not there to say.
+    pub protocol: Option<u32>,
 }
 
 /// Channel names are 1 to 32 of `a-z`, `0-9` and `-`, as in the index.
@@ -179,8 +195,38 @@ pub fn base_url() -> String {
 
 /// Why a read of the index failed: the network (no retry) or its signature check (one retry).
 enum IndexError {
-    Net(String),
+    Net(Failure),
     Bad(vox_dist::Error),
+}
+
+/// A failed read and whether the network is to blame (no connection, a timeout, a 5xx answer).
+/// Only that kind may let the last started version start without the index; a 404, a refused
+/// redirect or a bad document must not.
+pub struct Failure {
+    pub message: String,
+    pub offline: bool,
+}
+
+impl Failure {
+    fn net(message: String) -> Failure {
+        Failure {
+            message,
+            offline: true,
+        }
+    }
+
+    fn other(message: String) -> Failure {
+        Failure {
+            message,
+            offline: false,
+        }
+    }
+}
+
+impl From<Failure> for String {
+    fn from(f: Failure) -> String {
+        f.message
+    }
 }
 
 impl Dl {
@@ -221,21 +267,33 @@ impl Dl {
         builder.build().map_err(|e| format!("http client: {e}"))
     }
 
-    fn get(&self, client: &Client, path: &str, timeout: Duration) -> Result<Response, String> {
+    fn get(&self, client: &Client, path: &str, timeout: Duration) -> Result<Response, Failure> {
         let response = client
             .get(format!("{}{path}", self.base))
             .timeout(timeout)
             .send()
-            .map_err(|e| format!("could not fetch {path}: {e}"))?;
-        if !response.status().is_success() {
-            return Err(format!("{path}: the server answered {}", response.status()));
+            .map_err(|e| Failure {
+                message: format!("could not fetch {path}: {e}"),
+                // `is_connect` also covers a failed TLS handshake or certificate, which is not
+                // only the network's doing. That is safe: an offline start runs nothing but the
+                // version already checked here and pinned, the same as with the network cut.
+                // A reset after the connection was made is not counted, so that misses
+                // conservatively.
+                offline: e.is_connect() || e.is_timeout(),
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Failure {
+                message: format!("{path}: the server answered {status}"),
+                offline: status.is_server_error(),
+            });
         }
         Ok(response)
     }
 
     /// A small document, read up to `max` bytes. One byte more is read to tell "exactly `max`"
     /// from "too long", so a server cannot make the launcher hold an unbounded body.
-    fn get_capped(&self, client: &Client, path: &str, max: usize) -> Result<Vec<u8>, String> {
+    fn get_capped(&self, client: &Client, path: &str, max: usize) -> Result<Vec<u8>, Failure> {
         self.get_capped_within(client, path, max, TIMEOUT)
     }
 
@@ -245,15 +303,15 @@ impl Dl {
         path: &str,
         max: usize,
         timeout: Duration,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, Failure> {
         let response = self.get(client, path, timeout)?;
         let mut bytes = Vec::new();
         response
             .take(max as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| format!("could not read {path}: {e}"))?;
+            .map_err(|e| Failure::net(format!("could not read {path}: {e}")))?;
         if bytes.len() > max {
-            return Err(format!("{path} is longer than {max} bytes"));
+            return Err(Failure::other(format!("{path} is longer than {max} bytes")));
         }
         Ok(bytes)
     }
@@ -277,17 +335,24 @@ impl Dl {
     /// `accept_generation`). On a signature failure it waits and reads both files once more (they
     /// are uploaded one after the other), then gives up.
     pub fn fetch_index(&self, dirs: &Dirs) -> Result<Index, String> {
-        let client = self.client()?;
+        self.fetch_index_or_offline(dirs).map_err(String::from)
+    }
+
+    /// Like `fetch_index`, but says whether a failure was the network's, so a start may go on
+    /// without the index (`load_offline`). A signature failure, an index older than one seen and
+    /// a client that cannot be built are never the network's.
+    pub fn fetch_index_or_offline(&self, dirs: &Dirs) -> Result<Index, Failure> {
+        let client = self.client().map_err(Failure::other)?;
         let mut result = self.fetch_index_once(&client);
         if matches!(result, Err(IndexError::Bad(vox_dist::Error::Signature(_)))) {
             std::thread::sleep(self.retry_wait);
             result = self.fetch_index_once(&client);
         }
         let index = result.map_err(|e| match e {
-            IndexError::Net(msg) => msg,
-            IndexError::Bad(e) => format!("the version index was refused: {e}"),
+            IndexError::Net(failure) => failure,
+            IndexError::Bad(e) => Failure::other(format!("the version index was refused: {e}")),
         })?;
-        accept_generation(dirs, index.generated)?;
+        accept_generation(dirs, index.generated).map_err(Failure::other)?;
         Ok(index)
     }
 
@@ -379,6 +444,7 @@ pub fn state(
         server_protocol: None,
         compatible: None,
         error: None,
+        offline: false,
     };
     let dl = match dl {
         Ok(dl) => dl,
@@ -389,7 +455,24 @@ pub fn state(
     };
     // The index first: `/api/version` may wake a sleeping container, and the page should not wait
     // for that before it knows the channel.
-    let found = dl.fetch_index(dirs).and_then(|index| {
+    let index = dl.fetch_index_or_offline(dirs);
+    if let Err(failure) = &index
+        && failure.offline
+    {
+        // The network is down: Play is offered for the version last started here if it can
+        // start without the index, so the player sees that before pressing it. The worlds'
+        // protocol is not asked: that call would fail too, and slowly.
+        match load_offline(dirs, channel, platform) {
+            Ok((id, _)) => {
+                state.current_installed = true;
+                state.version = Some(VersionInfo { id, protocol: None });
+                state.offline = true;
+            }
+            Err(why) => state.error = Some(format!("{} (no offline start: {why})", failure.message)),
+        }
+        return state;
+    }
+    let found = index.map_err(String::from).and_then(|index| {
         channel_version(&index, channel, platform).map(|v| (v.id.clone(), v.protocol))
     });
     state.server_protocol = dl.fetch_protocol().ok();
@@ -400,7 +483,10 @@ pub fn state(
             state.current_installed =
                 install::is_installed(&dirs.versions(), &id) && dirs.manifest_file(&id).is_file();
             state.compatible = state.server_protocol.map(|p| p == protocol);
-            state.version = Some(VersionInfo { id, protocol });
+            state.version = Some(VersionInfo {
+                id,
+                protocol: Some(protocol),
+            });
         }
         Err(e) => state.error = Some(e),
     }
@@ -445,7 +531,31 @@ pub fn install_version(
     fs::create_dir_all(dirs.manifests()).map_err(|e| format!("the manifest folder: {e}"))?;
     write_replacing(&dirs.manifest_file(id), &manifest_bytes)
         .map_err(|e| format!("could not keep the manifest: {e}"))?;
+    let pin = version
+        .platform(platform)
+        .ok_or_else(|| no_build(platform))?;
+    write_pin(dirs, id, pin)?;
     Ok(tidy(dirs, &store, id).err())
+}
+
+/// Keeps what the index pinned for `id`'s manifest, so a start without the index can check the
+/// manifest's bytes.
+fn write_pin(dirs: &Dirs, id: &str, pin: &PlatformRef) -> Result<(), String> {
+    let json = serde_json::to_vec(pin).map_err(|e| format!("the manifest's pin: {e}"))?;
+    write_replacing(&dirs.pin_file(id), &json)
+        .map_err(|e| format!("could not keep the manifest's pin: {e}"))
+}
+
+/// Keeps the pin of an installed version from a fresh index, after `load_installed` has checked
+/// the kept manifest against it. An install made before pins were kept gains one the first time
+/// it starts online.
+pub fn keep_pin(dirs: &Dirs, index: &Index, id: &str, platform: Platform) -> Result<(), String> {
+    let pin = index
+        .version(id)
+        .and_then(|v| v.platform(platform))
+        .ok_or_else(|| format!("{id} is not in the index"))?;
+    fs::create_dir_all(dirs.manifests()).map_err(|e| format!("the manifest folder: {e}"))?;
+    write_pin(dirs, id, pin)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over, so a reader sees the
@@ -497,13 +607,65 @@ pub fn last_started(dirs: &Dirs) -> Option<String> {
     valid_version_id(id).then(|| id.to_string())
 }
 
-/// Records the version just started, so the next install keeps it for rollback.
-pub fn record_started(dirs: &Dirs, id: &str) -> Result<(), String> {
+/// Records the version just started from `channel`, so the next install keeps it for rollback
+/// and an offline start knows what that channel last ran.
+pub fn record_started(dirs: &Dirs, channel: &str, id: &str) -> Result<(), String> {
     if !valid_version_id(id) {
         return Err("not a version id".to_string());
     }
+    valid_channel(channel)?;
     fs::create_dir_all(dirs.manifests()).map_err(|e| e.to_string())?;
+    write_replacing(&dirs.last_channel_file(channel), id.as_bytes())
+        .map_err(|e| e.to_string())?;
     write_replacing(&dirs.last_file(), id.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// The version last started from `channel`, if one was and it is a valid id.
+fn last_started_in(dirs: &Dirs, channel: &str) -> Option<String> {
+    valid_channel(channel).ok()?;
+    let text = fs::read_to_string(dirs.last_channel_file(channel)).ok()?;
+    let id = text.trim();
+    valid_version_id(id).then(|| id.to_string())
+}
+
+/// What to do when the index could not be read: the last version started from `channel` and its
+/// manifest if the failure was the network's and that version still checks out, else the
+/// failure's own message (with the reason an offline start was refused, if the network was to
+/// blame).
+pub fn offline_start(
+    failure: Failure,
+    dirs: &Dirs,
+    channel: &str,
+    platform: Platform,
+) -> Result<(String, Manifest), String> {
+    if !failure.offline {
+        return Err(failure.message);
+    }
+    load_offline(dirs, channel, platform)
+        .map_err(|why| format!("{} (no offline start: {why})", failure.message))
+}
+
+/// What an offline start needs: the id of the version `channel` last started and its manifest,
+/// read again and checked against the pin kept at install time. Only that one version qualifies,
+/// and only if it is still installed; there is no way to pick another. Fails with the reason.
+pub fn load_offline(
+    dirs: &Dirs,
+    channel: &str,
+    platform: Platform,
+) -> Result<(String, Manifest), String> {
+    let id = last_started_in(dirs, channel)
+        .ok_or_else(|| format!("no version was started from the {channel} channel yet"))?;
+    if !install::is_installed(&dirs.versions(), &id) {
+        return Err(format!("{id} is not installed"));
+    }
+    let pin: PlatformRef = fs::read(dirs.pin_file(&id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| format!("{id} has no kept pin; start once online to record it"))?;
+    let bytes = fs::read(dirs.manifest_file(&id)).map_err(|_| format!("{id} is not installed"))?;
+    let manifest = Manifest::parse(&bytes, &pin, &id, platform)
+        .map_err(|e| format!("the kept manifest: {e}"))?;
+    Ok((id, manifest))
 }
 
 /// Removes every version but `new_id` and the last started one, the manifests of the removed
@@ -515,13 +677,30 @@ fn tidy(dirs: &Dirs, store: &Store, new_id: &str) -> Result<(), String> {
     {
         keep.push(last);
     }
+    // Each channel's last started version too, so an install on one channel does not remove
+    // the version another could start offline.
+    if let Ok(entries) = fs::read_dir(dirs.manifests()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let channel = name
+                .strip_prefix("last-")
+                .and_then(|n| n.strip_suffix(".txt"));
+            if let Some(id) = channel.and_then(|c| last_started_in(dirs, c))
+                && !keep.contains(&id)
+            {
+                keep.push(id);
+            }
+        }
+    }
     let keep_refs: Vec<&str> = keep.iter().map(String::as_str).collect();
     install::prune(&dirs.versions(), &keep_refs)
         .map_err(|e| format!("removing old versions: {e}"))?;
     if let Ok(entries) = fs::read_dir(dirs.manifests()) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(id) = name.strip_suffix(".json")
+            if let Some(id) = name
+                .strip_suffix(".json")
+                .or_else(|| name.strip_suffix(".pin"))
                 && valid_version_id(id)
                 && !keep.iter().any(|k| k == id)
             {
@@ -854,6 +1033,65 @@ mod tests {
         let dirs = Dirs::new(tmp.0.clone());
         let err = dl_for(&server).fetch_index(&dirs).unwrap_err();
         assert!(err.contains("longer than"), "{err}");
+        let failure = dl_for(&server).fetch_index_or_offline(&dirs).err().unwrap();
+        assert!(!failure.offline, "an oversize body is the server's doing, not the network's");
+    }
+
+    /// A server that sends `response` to every request and closes the connection.
+    fn raw_server(response: &'static [u8]) -> Dl {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(&stream);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if line == "\r\n" => break,
+                        Ok(_) => {}
+                    }
+                }
+                let _ = stream.write_all(response);
+            }
+        });
+        let mut dl = Dl::new(&base, signing_key().verifying_key(), true).unwrap();
+        dl.retry_wait = Duration::ZERO;
+        dl
+    }
+
+    #[test]
+    fn a_server_error_is_the_network_and_a_cut_body_too() {
+        let tmp = TempDir::new();
+        let dirs = Dirs::new(tmp.0.clone());
+        let failure = raw_server(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .fetch_index_or_offline(&dirs)
+        .err()
+        .unwrap();
+        assert!(failure.offline, "{}", failure.message);
+        // 100 bytes promised, 5 sent
+        let failure = raw_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello",
+        )
+        .fetch_index_or_offline(&dirs)
+        .err()
+        .unwrap();
+        assert!(failure.offline, "{}", failure.message);
+    }
+
+    #[test]
+    fn a_redirect_off_https_is_not_the_network() {
+        let tmp = TempDir::new();
+        let dirs = Dirs::new(tmp.0.clone());
+        let failure = raw_server(
+            b"HTTP/1.1 302 Found\r\nLocation: http://evil.example/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .fetch_index_or_offline(&dirs)
+        .err()
+        .unwrap();
+        assert!(!failure.offline, "{}", failure.message);
     }
 
     #[test]
@@ -907,11 +1145,184 @@ mod tests {
         let tmp = TempDir::new();
         let dirs = Dirs::new(tmp.0.clone());
         assert_eq!(last_started(&dirs), None);
-        record_started(&dirs, ID).unwrap();
+        record_started(&dirs, "stable", ID).unwrap();
         assert_eq!(last_started(&dirs).as_deref(), Some(ID));
-        assert!(record_started(&dirs, "../x").is_err());
+        assert_eq!(last_started_in(&dirs, "stable").as_deref(), Some(ID));
+        assert_eq!(last_started_in(&dirs, "beta"), None);
+        assert!(record_started(&dirs, "stable", "../x").is_err());
+        assert!(record_started(&dirs, "../x", ID).is_err());
         fs::write(dirs.last_file(), b"not an id").unwrap();
         assert_eq!(last_started(&dirs), None);
+    }
+
+    fn installed_from_stable() -> (Server, TempDir, Dirs) {
+        let server = Server::start(tree());
+        let tmp = TempDir::new();
+        let dirs = Dirs::new(tmp.0.clone());
+        install_stable(&dl_for(&server), &dirs).unwrap();
+        record_started(&dirs, "stable", ID).unwrap();
+        (server, tmp, dirs)
+    }
+
+    /// A server that is gone: the port was bound, then released.
+    fn dead_dl() -> Dl {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut dl =
+            Dl::new(&format!("http://127.0.0.1:{port}"), signing_key().verifying_key(), true)
+                .unwrap();
+        dl.retry_wait = Duration::ZERO;
+        dl
+    }
+
+    #[test]
+    fn an_offline_start_is_allowed_after_a_network_failure() {
+        let (_server, _tmp, dirs) = installed_from_stable();
+        let failure = dead_dl().fetch_index_or_offline(&dirs).err().unwrap();
+        assert!(failure.offline, "{}", failure.message);
+        let (id, manifest) = offline_start(failure, &dirs, "stable", Platform::LinuxX64).unwrap();
+        assert_eq!(id, ID);
+        assert_eq!(manifest.version, ID);
+    }
+
+    #[test]
+    fn state_offers_the_last_started_version_when_the_network_is_down() {
+        let (_server, _tmp, dirs) = installed_from_stable();
+        let offline = state(Ok(&dead_dl()), &dirs, "stable", Platform::LinuxX64);
+        assert!(offline.offline);
+        assert!(offline.current_installed);
+        assert_eq!(
+            offline.version,
+            Some(VersionInfo {
+                id: ID.into(),
+                protocol: None
+            })
+        );
+        assert_eq!((offline.server_protocol, offline.compatible), (None, None));
+        assert_eq!(offline.error, None);
+        // A channel that started nothing has nothing to offer, and says why.
+        let beta = state(Ok(&dead_dl()), &dirs, "beta", Platform::LinuxX64);
+        assert!(!beta.offline);
+        assert_eq!(beta.version, None);
+        assert!(beta.error.unwrap().contains("no offline start"));
+        // A refused index is not the network's: no offline version then.
+        let (server, _tmp2, dirs2) = installed_from_stable();
+        let other = hex(&signing_key().sign(b"something else").to_bytes());
+        server.set("/dl/index.json.sig", other.into_bytes());
+        let refused = state(Ok(&dl_for(&server)), &dirs2, "stable", Platform::LinuxX64);
+        assert!(!refused.offline);
+        assert_eq!(refused.version, None);
+    }
+
+    #[test]
+    fn an_online_start_keeps_a_pin_an_older_install_lacked() {
+        let (server, _tmp, dirs) = installed_from_stable();
+        fs::remove_file(dirs.pin_file(ID)).unwrap();
+        assert!(load_offline(&dirs, "stable", Platform::LinuxX64).is_err());
+        let index = dl_for(&server).fetch_index(&dirs).unwrap();
+        load_installed(&dirs, &index, ID, Platform::LinuxX64).unwrap();
+        keep_pin(&dirs, &index, ID, Platform::LinuxX64).unwrap();
+        assert!(load_offline(&dirs, "stable", Platform::LinuxX64).is_ok());
+    }
+
+    #[test]
+    fn a_missing_index_is_not_the_network() {
+        let server = Server::start(HashMap::new());
+        let tmp = TempDir::new();
+        let dirs = Dirs::new(tmp.0.clone());
+        // the table has no index: the test server answers 404
+        let failure = dl_for(&server).fetch_index_or_offline(&dirs).err().unwrap();
+        assert!(!failure.offline, "{}", failure.message);
+    }
+
+    #[test]
+    fn an_offline_start_is_refused_after_a_signature_failure() {
+        let (server, _tmp, dirs) = installed_from_stable();
+        let other = hex(&signing_key().sign(b"something else").to_bytes());
+        server.set("/dl/index.json.sig", other.into_bytes());
+        let failure = dl_for(&server).fetch_index_or_offline(&dirs).err().unwrap();
+        assert!(!failure.offline);
+        let err = offline_start(failure, &dirs, "stable", Platform::LinuxX64).unwrap_err();
+        assert!(err.contains("signature"), "{err}");
+        assert!(!err.contains("offline start"), "{err}");
+    }
+
+    #[test]
+    fn an_offline_start_is_refused_after_a_refused_rollback() {
+        let (server, _tmp, dirs) = installed_from_stable();
+        let manifest = manifest_bytes();
+        let serve = |generated: u64| {
+            let index = index_doc(generated, &manifest);
+            let sig = hex(&signing_key().sign(&index).to_bytes());
+            server.set("/dl/index.json", index);
+            server.set("/dl/index.json.sig", sig.into_bytes());
+        };
+        serve(1795700100);
+        dl_for(&server).fetch_index(&dirs).unwrap();
+        serve(1795700000);
+        let failure = dl_for(&server).fetch_index_or_offline(&dirs).err().unwrap();
+        assert!(!failure.offline);
+        assert!(offline_start(failure, &dirs, "stable", Platform::LinuxX64).is_err());
+    }
+
+    #[test]
+    fn an_offline_start_is_refused_when_the_kept_manifest_no_longer_matches_its_pin() {
+        let (_server, _tmp, dirs) = installed_from_stable();
+        let mut bytes = fs::read(dirs.manifest_file(ID)).unwrap();
+        // same length, other bytes: only the hash can catch it
+        let last = bytes.len() - 2;
+        bytes[last] ^= 1;
+        fs::write(dirs.manifest_file(ID), bytes).unwrap();
+        let failure = dead_dl().fetch_index_or_offline(&dirs).err().unwrap();
+        let err = offline_start(failure, &dirs, "stable", Platform::LinuxX64).unwrap_err();
+        assert!(err.contains("the kept manifest"), "{err}");
+    }
+
+    #[test]
+    fn an_offline_start_is_refused_without_a_pin() {
+        let (_server, _tmp, dirs) = installed_from_stable();
+        fs::remove_file(dirs.pin_file(ID)).unwrap();
+        let err = load_offline(&dirs, "stable", Platform::LinuxX64).unwrap_err();
+        assert!(err.contains("no kept pin"), "{err}");
+    }
+
+    #[test]
+    fn an_offline_start_is_refused_for_a_version_another_channel_started() {
+        let (_server, _tmp, dirs) = installed_from_stable();
+        // beta never started anything, and stable's last version is not beta's to start
+        let err = load_offline(&dirs, "beta", Platform::LinuxX64).unwrap_err();
+        assert!(err.contains("beta"), "{err}");
+        // a different last id on stable: that id is the one asked for, and it is not installed
+        record_started(&dirs, "stable", "v0.2.0").unwrap();
+        let err = load_offline(&dirs, "stable", Platform::LinuxX64).unwrap_err();
+        assert!(err.contains("v0.2.0 is not installed"), "{err}");
+    }
+
+    #[test]
+    fn tidying_keeps_the_last_version_of_every_channel() {
+        let (_server, _tmp, dirs) = installed_from_stable();
+        // beta last started v0.2.0, which is installed by hand here
+        fs::create_dir_all(dirs.versions().join("v0.2.0")).unwrap();
+        fs::write(dirs.versions().join("v0.2.0.ok"), b"").unwrap();
+        record_started(&dirs, "beta", "v0.2.0").unwrap();
+        record_started(&dirs, "stable", ID).unwrap();
+        let store = Store::open(dirs.root()).unwrap();
+        tidy(&dirs, &store, ID).unwrap();
+        assert!(install::is_installed(&dirs.versions(), "v0.2.0"));
+        assert!(install::is_installed(&dirs.versions(), ID));
+    }
+
+    #[test]
+    fn tidying_keeps_the_pin_of_a_kept_version_and_drops_other_pins() {
+        let (_server, _tmp, dirs) = installed_from_stable();
+        fs::write(dirs.pin_file("v0.0.9"), b"{}").unwrap();
+        let store = Store::open(dirs.root()).unwrap();
+        tidy(&dirs, &store, ID).unwrap();
+        assert!(dirs.pin_file(ID).exists());
+        assert!(!dirs.pin_file("v0.0.9").exists());
     }
 
     #[test]
@@ -925,13 +1336,14 @@ mod tests {
             before.version,
             Some(VersionInfo {
                 id: ID.into(),
-                protocol: 14
+                protocol: Some(14)
             })
         );
         assert_eq!(before.server_protocol, Some(14));
         assert_eq!(before.compatible, Some(true));
         assert!(!before.current_installed);
         assert_eq!(before.error, None);
+        assert!(!before.offline);
         install_stable(&dl, &dirs).unwrap();
         let after = state(Ok(&dl), &dirs, "stable", Platform::LinuxX64);
         assert!(after.current_installed);

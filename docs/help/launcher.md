@@ -48,6 +48,11 @@ The main button in the Play panel says what it will do:
 
 - **Install** or **Update** downloads the version on your profile's channel.
 - **Play** starts the game. **Playing** shows while it runs.
+- If vox.fail can't be reached, Play stays on and says so before you press it. It starts the
+  version you played last on that channel, as long as it is still installed and the record the
+  launcher kept for it is unchanged. The panel then says "Offline: starting <id>, the version you
+  played last." Nothing else starts offline. A version installed before this was added needs one
+  Play while vox.fail can be reached first.
 - **Not ready** means the channel's version does not match the worlds yet, so it won't start.
 - **Not available** means the channel has no version.
 
@@ -97,6 +102,7 @@ leaves such a pack out and writes a note to `vox.log`.
 ## When something breaks
 
 1. Find `launcher.log` in the launcher's folder, and `vox.log` in the game's folder. **Show vox.log**
-   in the Play panel shows the end of `vox.log`.
+   in the Play panel shows the end of `vox.log`. After the game stops with an error, **Copy log**
+   copies what is shown, and **Report this** opens the Report form on vox.fail in your browser.
 2. Send `launcher.log` and `vox.log` with **Report / Suggest**, in the bottom right corner of any
    page. If the problem happened before you started the game again, send `vox.prev.log` too.
