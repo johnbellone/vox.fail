@@ -145,6 +145,8 @@ async fn main() {
             Err(e) => eprintln!("vox-directory: --pack-moderator {name}: {e}"),
         }
     }
+    // expired launcher codes and long-idle launcher devices are pruned on a timer, not per request
+    dir.start_pruning();
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| panic!("can't listen on {listen}: {e}"));
     eprintln!("vox-directory on http://{listen}/ (public key {public}, in {})", pub_path.display());
     eprintln!("sign in with a password{}", offered.iter().map(|s| format!(", {s}")).collect::<String>());

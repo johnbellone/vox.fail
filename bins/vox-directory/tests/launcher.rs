@@ -297,6 +297,53 @@ async fn asking_for_codes_too_often_is_limited() {
     assert_eq!(st, 429, "{v}");
 }
 
+/// The rows a table holds, read from the file by a second connection (not over HTTP).
+fn rows(path: &std::path::Path, table: &str) -> i64 {
+    rusqlite::Connection::open(path).unwrap().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn the_31st_exchange_from_one_address_is_refused_without_a_write() {
+    let path = temp_db("session-limit");
+    let (_d, base) = serve_at(path.clone()).await;
+    let c = client();
+    signed_up_with_character(&base, &c, "alice").await;
+    // 30 attempts with a code that isn't there: each is answered, none is limited
+    for _ in 0..30 {
+        assert_eq!(exchange(&base, "no-such-code", VERIFIER).await.0, 400);
+    }
+    // a live code for the 31st attempt to spend, if it got as far as the database
+    let code = code(&base, &c, VERIFIER).await;
+    let before = (rows(&path, "launcher_codes"), rows(&path, "launcher_devices"));
+    let (st, v) = exchange(&base, &code, VERIFIER).await;
+    assert_eq!(st, 429, "{v}");
+    assert_eq!((rows(&path, "launcher_codes"), rows(&path, "launcher_devices")), before);
+    // and the code is still good: the refused attempt didn't spend it
+    assert_eq!(rows(&path, "launcher_codes"), 1);
+    remove_db(&path);
+}
+
+#[tokio::test]
+async fn the_31st_token_trade_from_one_address_is_refused_without_a_write() {
+    let path = temp_db("token-limit");
+    let (_d, base) = serve_at(path.clone()).await;
+    let c = client();
+    signed_up_with_character(&base, &c, "alice").await;
+    let cred = signed_in_launcher(&base, &c, VERIFIER).await;
+    for _ in 0..30 {
+        assert_eq!(trade(&base, &cred).await.0, 200);
+    }
+    // a trade writes the device's last use; set it to a value only a write would change
+    rusqlite::Connection::open(&path).unwrap().execute("UPDATE launcher_devices SET used = 1", []).unwrap();
+    let before = rows(&path, "launcher_devices");
+    let (st, v) = trade(&base, &cred).await;
+    assert_eq!(st, 429, "{v}");
+    assert_eq!(rows(&path, "launcher_devices"), before);
+    let used: i64 = rusqlite::Connection::open(&path).unwrap().query_row("SELECT used FROM launcher_devices", [], |r| r.get(0)).unwrap();
+    assert_eq!(used, 1);
+    remove_db(&path);
+}
+
 #[tokio::test]
 async fn an_account_with_no_character_gets_no_launch_token() {
     let (_d, base) = serve().await;

@@ -24,9 +24,18 @@ const DEVICES_PER_ACCOUNT: i64 = 20;
 const DEVICE_IDLE: u64 = 180 * 24 * 3600;
 /// Starts every device credential, so one is easy to spot.
 const PREFIX: &str = "vl1_";
+/// Requests to exchange a code or trade a credential that one address may make in `WINDOW`
+/// (the window sign-in tries use). Counted before the database is touched.
+const REQUESTS_PER_ADDRESS: u32 = 30;
+/// How often expired codes and long-idle devices are pruned, s.
+const PRUNE_EVERY: u64 = 600;
 
 fn signed_out() -> ApiError {
     ApiError(StatusCode::UNAUTHORIZED, "this launcher is signed out".into())
+}
+
+fn address_refused() -> ApiError {
+    ApiError(StatusCode::TOO_MANY_REQUESTS, "too many launcher requests from this address: wait a few minutes".into())
 }
 
 fn couldnt_save() -> ApiError {
@@ -52,9 +61,34 @@ fn account_name(db: &Connection, account: i64) -> Option<String> {
     db.query_row("SELECT name FROM accounts WHERE id = ?1", params![account], |r| r.get(0)).optional().ok().flatten()
 }
 
-/// Forget devices unused for `DEVICE_IDLE`.
+/// Forget expired codes and devices unused for `DEVICE_IDLE`. Run by the timer `start_pruning`
+/// starts, not by the requests: a flood of requests writes no more than the requests themselves.
 fn prune(db: &Connection) {
-    let _ = db.execute("DELETE FROM launcher_devices WHERE used < ?1", params![now().saturating_sub(DEVICE_IDLE) as i64]);
+    let _ = db.execute("DELETE FROM launcher_codes WHERE expires < ?1", params![now() as i64]);
+    let _ = db.execute("DELETE FROM launcher_devices WHERE used < ?1", params![idle_since()]);
+}
+
+/// The oldest `used` a device may have and still count. Requests check it, so a device that
+/// has gone idle is refused at once, before the timer's next prune.
+fn idle_since() -> i64 {
+    now().saturating_sub(DEVICE_IDLE) as i64
+}
+
+impl Directory {
+    /// Starts the prune timer: once at once, then every `PRUNE_EVERY`. `main` calls it once after
+    /// opening the database; the tests don't, so nothing runs behind their backs.
+    pub fn start_pruning(&self) {
+        let d = self.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_secs(PRUNE_EVERY));
+            loop {
+                // the first tick is at once: that is the prune at start
+                every.tick().await;
+                let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
+                prune(&db);
+            }
+        });
+    }
 }
 
 #[derive(Deserialize)]
@@ -80,7 +114,6 @@ pub(super) async fn issue_code(State(d): State<Directory>, h: HeaderMap, Json(r)
     let code = random_hex(32);
     let expires = now() + CODE_LIFETIME;
     let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = db.execute("DELETE FROM launcher_codes WHERE expires < ?1", params![now() as i64]);
     // keep the newest pending codes, one fewer than the most, so the one made now makes the most
     db.execute(
         "DELETE FROM launcher_codes WHERE account = ?1 AND hash IN (
@@ -104,12 +137,18 @@ pub(super) struct Exchange {
 
 /// `POST /api/launcher/session`: the code and its verifier, for a device credential. Needs no
 /// session cookie: the launcher isn't a browser.
-pub(super) async fn exchange(State(d): State<Directory>, h: HeaderMap, Json(x): Json<Exchange>) -> Res<Json<Value>> {
+pub(super) async fn exchange(
+    State(d): State<Directory>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Json(x): Json<Exchange>,
+) -> Res<Json<Value>> {
+    if d.tried_up_to(&format!("lsession:{}", d.visitor(addr, &h)), REQUESTS_PER_ADDRESS) {
+        return Err(address_refused());
+    }
     json_only(&h)?;
     let v = &x.verifier;
     let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
-    // stale devices don't count towards the cap below
-    prune(&db);
     let row: Option<(i64, String, String, i64)> = db
         .query_row(
             "SELECT account, challenge, device, expires FROM launcher_codes WHERE hash = ?1",
@@ -133,7 +172,7 @@ pub(super) async fn exchange(State(d): State<Directory>, h: HeaderMap, Json(x): 
         return Err(bad("that sign-in doesn't match; try again from the launcher"));
     }
     let n: i64 = db
-        .query_row("SELECT COUNT(*) FROM launcher_devices WHERE account = ?1", params![account], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM launcher_devices WHERE account = ?1 AND used >= ?2", params![account, idle_since()], |r| r.get(0))
         .unwrap_or(DEVICES_PER_ACCOUNT);
     if n >= DEVICES_PER_ACCOUNT {
         return Err(ApiError(StatusCode::CONFLICT, "too many devices; remove one on your account page".into()));
@@ -150,14 +189,16 @@ pub(super) async fn exchange(State(d): State<Directory>, h: HeaderMap, Json(x): 
 }
 
 /// `POST /api/launcher/token`: the device credential, for a launch token a day long.
-pub(super) async fn credential_token(State(d): State<Directory>, h: HeaderMap) -> Res<Json<Value>> {
+pub(super) async fn credential_token(State(d): State<Directory>, ConnectInfo(addr): ConnectInfo<SocketAddr>, h: HeaderMap) -> Res<Json<Value>> {
+    if d.tried_up_to(&format!("ltoken-ip:{}", d.visitor(addr, &h)), REQUESTS_PER_ADDRESS) {
+        return Err(address_refused());
+    }
     let hash = credential(&h).ok_or_else(signed_out)?;
     let found = {
         let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
-        prune(&db);
         db.query_row(
-            "SELECT id, account FROM launcher_devices WHERE hash = ?1",
-            params![hash],
+            "SELECT id, account FROM launcher_devices WHERE hash = ?1 AND used >= ?2",
+            params![hash, idle_since()],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )
         .optional()
@@ -182,10 +223,10 @@ pub(super) async fn devices(State(d): State<Directory>, h: HeaderMap) -> Res<Jso
     let (account, _) = d.account(&h).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "sign in first".into()))?;
     let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
     let mut q = db
-        .prepare("SELECT id, name, created, used FROM launcher_devices WHERE account = ?1 ORDER BY created DESC, id DESC")
+        .prepare("SELECT id, name, created, used FROM launcher_devices WHERE account = ?1 AND used >= ?2 ORDER BY created DESC, id DESC")
         .map_err(|_| couldnt_save())?;
     let rows = q
-        .query_map(params![account as i64], |r| {
+        .query_map(params![account as i64, idle_since()], |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
