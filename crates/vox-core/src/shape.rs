@@ -4,8 +4,9 @@
 //! cover, so the mesher can leave out a face that a neighbour hides. Collision is the drawn
 //! boxes: a body meets a block where it is drawn. No built-in shape needs a separate or taller
 //! collision box (block-catalogue.md, "Scale"), so `Shape` keeps no separate list for one.
-//! The built-in shapes (slabs, stairs, posts, doors, trapdoors, gates, paths) are pure functions here. The
-//! connected shapes (fence, wall, pane, stair corners) are [`connect`]'s, from the four neighbours.
+//! The built-in shapes (slabs, stairs, posts, doors, trapdoors, gates, paths, and the working blocks'
+//! levers, buttons, plates, torches and lanterns) are pure functions here. The connected shapes (fence,
+//! wall, pane, wire, stair corners) are [`connect`]'s, from the four neighbours.
 //! `data/shapes.json` names the families and the base blocks that take them; [`Families`] reads
 //! it, and [`expand`] makes the palette's variant names from it (block-catalogue.md, section 7).
 //!
@@ -167,6 +168,49 @@ fn plate(axis: usize, low: bool, thick: u8) -> Box16 {
     Box16::new(min, max)
 }
 
+/// The side across from `s`: the face of a cell that touches the block on `s`'s far side.
+const fn opposite_side(s: Side) -> Side {
+    match s {
+        Side::PosX => Side::NegX,
+        Side::NegX => Side::PosX,
+        Side::PosY => Side::NegY,
+        Side::NegY => Side::PosY,
+        Side::PosZ => Side::NegZ,
+        Side::NegZ => Side::PosZ,
+    }
+}
+
+/// The two axes across a face whose normal is `normal`: the long one (y on a side wall, x on a floor
+/// or a ceiling) and the short one.
+const fn across(normal: usize) -> (usize, usize) {
+    match normal {
+        1 => (0, 2),
+        0 => (1, 2),
+        _ => (1, 0),
+    }
+}
+
+/// A box on a cell's face `face`: from `near` to `far` sixteenths in from that face, and the spans
+/// `long` and `short` on the two axes across it (in the order of [`across`]).
+fn on_face(face: Side, near: u8, far: u8, long: Span, short: Span) -> Box16 {
+    let normal = face.axis();
+    let (l, s) = across(normal);
+    let mut min = [0u8; 3];
+    let mut max = [0u8; 3];
+    min[l] = long.0;
+    max[l] = long.1;
+    min[s] = short.0;
+    max[s] = short.1;
+    if face.positive() {
+        min[normal] = UNITS - far;
+        max[normal] = UNITS - near;
+    } else {
+        min[normal] = near;
+        max[normal] = far;
+    }
+    Box16::new(min, max)
+}
+
 /// Thickness of a door or trapdoor leaf, in sixteenths (3/16 of a block).
 const LEAF: u8 = 3;
 
@@ -316,6 +360,50 @@ impl Shape {
     pub fn path() -> Shape {
         Shape::new(vec![Box16::new([0, 0, 0], [UNITS, UNITS - 1, UNITS])])
     }
+
+    /// A lever on the face of its support: a plate 6 by 4 sixteenths and 2 thick on the cell's face
+    /// toward the block it is on, and a handle 2 by 2 and 6 long rising out of it. The handle leans
+    /// toward the high end of the plate when on and the low end when off; a box stands in for a
+    /// tilted handle. `support` is the side of the block that was hit (see [`attach_of`]).
+    pub fn lever(support: Side, on: bool) -> Shape {
+        let face = opposite_side(support);
+        let along = if on { (9, 11) } else { (5, 7) };
+        Shape::new(vec![on_face(face, 0, 2, (5, 11), (6, 10)), on_face(face, 2, 8, along, (7, 9))])
+    }
+
+    /// A push button on the face of its support: 6 by 2 sixteenths, standing out 4 from the face
+    /// when released and 1 when pressed.
+    pub fn button(support: Side, pressed: bool) -> Shape {
+        let out = if pressed { 1 } else { 4 };
+        Shape::new(vec![on_face(opposite_side(support), 0, out, (5, 11), (7, 9))])
+    }
+
+    /// A pressure plate on the floor: 14 by 1 by 14 sixteenths, centred. Pressed and released are
+    /// drawn alike: a pressed plate would be half a sixteenth, which the grid does not hold.
+    pub fn pressure_plate() -> Shape {
+        Shape::new(vec![Box16::new([1, 0, 1], [15, 1, 15])])
+    }
+
+    /// A torch on the floor: a 2 by 10 by 2 stick, upright and centred.
+    pub fn torch_floor() -> Shape {
+        Shape::new(vec![Box16::new([7, 0, 7], [9, 10, 9])])
+    }
+
+    /// A torch on a wall: the same stick, upright, against the cell's face toward the block it is on.
+    pub fn torch_wall(support: Side) -> Shape {
+        Shape::new(vec![on_face(opposite_side(support), 0, 2, (0, 10), (7, 9))])
+    }
+
+    /// A lantern of 6 by 8 by 6 sixteenths: hung from the top of the cell, or standing on its floor.
+    pub fn lantern(hang: bool) -> Shape {
+        let (low, high) = if hang { (8, UNITS) } else { (0, 8) };
+        Shape::new(vec![Box16::new([5, low, 5], [11, high, 11])])
+    }
+
+    /// A wire's dot on the floor: 2 by 1 by 2 sixteenths. [`connect`] adds the arms.
+    pub fn wire_dot() -> Shape {
+        Shape::new(vec![Box16::new([7, 0, 7], [9, 1, 9])])
+    }
 }
 
 /// The sides that one of the boxes' union covers entirely: every unit cell in the layer next
@@ -356,6 +444,10 @@ pub const MAX_FAMILIES: usize = 32;
 pub const MAX_BASES: usize = 64;
 
 const FACINGS: [&str; 4] = ["n", "e", "s", "w"];
+/// The six sides a lever, button or torch can be on, as key letters (see [`attach_of`]).
+const SIDES: [&str; 6] = ["u", "d", "n", "e", "s", "w"];
+/// A relay's delays in sim ticks, as key text.
+const DELAYS: [&str; 4] = ["1", "2", "4", "8"];
 
 /// The variant keys of a family, in the order section 7 of block-catalogue.md gives them. A
 /// family with one variant has the key "" (no suffix on its name). The keys are fixed here, so
@@ -368,6 +460,14 @@ fn variant_keys(family: &str) -> Option<Vec<String>> {
         "gate" => vec![FACINGS.to_vec(), vec!["open", "shut"]],
         "door" => vec![FACINGS.to_vec(), vec!["open", "shut"], vec!["low", "high"]],
         "trapdoor" => vec![FACINGS.to_vec(), vec!["bottom", "top"], vec!["open", "shut"]],
+        "lever" => vec![SIDES.to_vec(), vec!["on", "off"]],
+        "button" => vec![SIDES.to_vec(), vec!["pressed", "released"]],
+        "plate" => vec![vec!["pressed", "released"]],
+        "torch" => vec![vec!["u", "n", "e", "s", "w"]],
+        "lantern" => vec![vec!["floor", "hang"]],
+        "wire" => vec![vec![""]],
+        "relay" => vec![FACINGS.to_vec(), DELAYS.to_vec()],
+        "logic" => vec![FACINGS.to_vec()],
         _ => return None,
     };
     let mut keys = vec![String::new()];
@@ -517,7 +617,7 @@ pub struct Variant<'a> {
 }
 
 /// The families this build knows, in the order of [`variant_keys`].
-const FAMILY_NAMES: [&str; 10] = ["slab", "stairs", "fence", "wall", "pane", "carpet", "gate", "door", "trapdoor", "path"];
+const FAMILY_NAMES: [&str; 18] = ["slab", "stairs", "fence", "wall", "pane", "carpet", "gate", "door", "trapdoor", "path", "lever", "button", "plate", "torch", "lantern", "wire", "relay", "logic"];
 
 /// Splits `name` into a base in `base_names` and one of the known families' variants, where
 /// `takes(family, base)` says the family takes that base. A base block's own name is not a
@@ -581,6 +681,19 @@ pub fn shape_of_variant(family: &str, key: &str) -> Option<Shape> {
         ("trapdoor", [f, t, o]) => Some(Shape::trapdoor(facing_of(f)?, top_of(t)?, open_of(o)?)),
         ("gate", [f, o]) => Some(Shape::gate(facing_of(f)?, open_of(o)?)),
         ("path", [""]) => Some(Shape::path()),
+        ("lever", [s, o]) => Some(Shape::lever(attach_of(s)?, on_of(o)?)),
+        ("button", [s, p]) => Some(Shape::button(attach_of(s)?, pressed_of(p)?)),
+        ("plate", [p]) => pressed_of(p).map(|_| Shape::pressure_plate()),
+        ("torch", ["u"]) => Some(Shape::torch_floor()),
+        ("torch", [s]) if matches!(*s, "n" | "e" | "s" | "w") => Some(Shape::torch_wall(attach_of(s)?)),
+        ("lantern", ["floor"]) => Some(Shape::lantern(false)),
+        ("lantern", ["hang"]) => Some(Shape::lantern(true)),
+        ("wire", [""]) => Some(Shape::wire_dot()),
+        ("relay", [f, d]) => {
+            facing_of(f)?;
+            DELAYS.contains(d).then(Shape::full)
+        }
+        ("logic", [f]) => facing_of(f).map(|_| Shape::full()),
         _ => None,
     }
 }
@@ -596,6 +709,12 @@ pub fn shape_of_variant(family: &str, key: &str) -> Option<Shape> {
 /// A slab or a trapdoor goes low when the hit is in the lower half, or when it came through the top of the
 /// block below (`PosY`); it goes high through the underside of the block above (`NegY`). A door's
 /// hinge is the end of its wall the hit is nearer. `None` for a family this build does not know.
+///
+/// A lever, button or torch takes its key from the side of the block it is on that was hit (`u` for
+/// the top of the block below, `d` for the underside of the block above, `n`, `e`, `s`, `w` for the
+/// sides): the part stands on the cell's face toward that block. A lantern hangs (`hang`) when its
+/// hit is an underside, and stands otherwise. A relay or a logic part faces away from the player, so
+/// its key's letter is the opposite of `facing`; a relay takes delay 1.
 pub fn choose_variant(family: &str, facing: Facing, hit: [f32; 3], side: Option<Side>) -> Option<String> {
     let f = facing_key(facing);
     let bottom = match side {
@@ -610,10 +729,22 @@ pub fn choose_variant(family: &str, facing: Facing, hit: [f32; 3], side: Option<
     Some(match family {
         "slab" => half.to_string(),
         "stairs" => format!("{f}_{half}"),
-        "fence" | "wall" | "pane" | "carpet" | "path" => String::new(),
+        "fence" | "wall" | "pane" | "carpet" | "path" | "wire" => String::new(),
         "gate" => format!("{f}_shut"),
         "door" => format!("{f}_shut_{hinge}"),
         "trapdoor" => format!("{f}_{half}_shut"),
+        "lever" => format!("{}_off", attach_key(side)),
+        "button" => format!("{}_released", attach_key(side)),
+        "plate" => "released".to_string(),
+        // a torch has no key for a ceiling, so one on an underside takes the floor's
+        "torch" => String::from(match attach_key(side) {
+            "d" => "u",
+            k => k,
+        }),
+        "lantern" => String::from(if side == Some(Side::NegY) { "hang" } else { "floor" }),
+        // the output points where the player looks, away from them: the opposite of `facing`
+        "relay" => format!("{}_1", facing_key(opposite(facing))),
+        "logic" => facing_key(opposite(facing)).to_string(),
         _ => return None,
     })
 }
@@ -659,14 +790,62 @@ fn hinge_of(s: &str) -> Option<Hinge> {
     }
 }
 
+/// The side a lever, button or torch key names: `u` is the top of the block below (`PosY`), `d` the
+/// underside of the block above (`NegY`), and `n`, `e`, `s`, `w` the sides (north is -z, east +x). The
+/// key names the side of the block that was hit, so the part sits on the cell's face opposite it.
+/// `None` for any other text.
+fn attach_of(s: &str) -> Option<Side> {
+    match s {
+        "u" => Some(Side::PosY),
+        "d" => Some(Side::NegY),
+        "n" => Some(Side::NegZ),
+        "s" => Some(Side::PosZ),
+        "e" => Some(Side::PosX),
+        "w" => Some(Side::NegX),
+        _ => None,
+    }
+}
+
+/// The key letter of a side: the inverse of [`attach_of`]. A ray that started inside a block has no
+/// side, and takes the floor (`u`).
+fn attach_key(side: Option<Side>) -> &'static str {
+    match side {
+        Some(Side::NegY) => "d",
+        Some(Side::NegZ) => "n",
+        Some(Side::PosZ) => "s",
+        Some(Side::PosX) => "e",
+        Some(Side::NegX) => "w",
+        Some(Side::PosY) | None => "u",
+    }
+}
+
+/// `on` is true, `off` false.
+fn on_of(s: &str) -> Option<bool> {
+    match s {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// `pressed` is true, `released` false.
+fn pressed_of(s: &str) -> Option<bool> {
+    match s {
+        "pressed" => Some(true),
+        "released" => Some(false),
+        _ => None,
+    }
+}
+
 /// How a family's shape reads its four horizontal neighbours (block-catalogue.md, section 7).
-/// Fences, walls and panes grow arms toward the neighbours they join; a stair turns a corner
+/// Fences, walls, panes and wires grow arms toward the neighbours they join; a stair turns a corner
 /// beside a perpendicular stair of the same half. The other families do not connect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Connect {
     Fence,
     Wall,
     Pane,
+    Wire,
     Stairs { facing: Facing, top: bool },
 }
 
@@ -686,6 +865,7 @@ impl Connect {
             "fence" => Some(Connect::Fence),
             "wall" => Some(Connect::Wall),
             "pane" => Some(Connect::Pane),
+            "wire" => Some(Connect::Wire),
             "stairs" => {
                 let (f, t) = key.split_once('_')?;
                 Some(Connect::Stairs { facing: facing_of(f)?, top: top_of(t)? })
@@ -701,13 +881,14 @@ type Span = (u8, u8);
 /// The shape of a connecting block with these four horizontal neighbours, in `Facing::ALL` order:
 /// north, east, south, west. Each neighbour is what [`Neighbour`] says, or `None` for air and for a
 /// block that does not join. The shapes are built once (see [`connected_table`]), so callers get a
-/// borrow that lives for the whole program: a fence, wall or pane has 16 shapes and a stair 40.
+/// borrow that lives for the whole program: a fence, wall, pane or wire has 16 shapes and a stair 40.
 pub fn connect(kind: Connect, nb: [Option<Neighbour>; 4]) -> &'static Shape {
     let code = match kind {
-        Connect::Fence | Connect::Wall | Connect::Pane => {
+        Connect::Fence | Connect::Wall | Connect::Pane | Connect::Wire => {
             let kind_index = match kind {
                 Connect::Fence => 0,
                 Connect::Wall => 1,
+                Connect::Wire => WIRE_KIND,
                 _ => 2,
             };
             let mask = (0..4).filter(|&i| nb[i].is_some_and(|n| joins(kind, n))).fold(0, |m, i| m | 1 << i);
@@ -718,9 +899,12 @@ pub fn connect(kind: Connect, nb: [Option<Neighbour>; 4]) -> &'static Shape {
     &connected_table()[code]
 }
 
-/// Where a stair's codes start in [`connected_table`]: after the 16 arm masks of each of the three
-/// arm kinds.
-const STAIR_CODE: usize = 48;
+/// Where a stair's codes start in [`connected_table`]: after the 16 arm masks of each of the four
+/// arm kinds (fence, wall, pane, wire).
+const STAIR_CODE: usize = 64;
+
+/// The arm kind of a wire in [`connected_table`] (fence 0, wall 1, pane 2).
+const WIRE_KIND: usize = 3;
 
 /// Every connected shape: the arm masks, then the stairs by facing, half and corner.
 const CONNECTED: usize = STAIR_CODE + 4 * 2 * 5;
@@ -738,7 +922,8 @@ fn connected_table() -> &'static [Shape] {
         (0..CONNECTED)
             .map(|code| {
                 if code < STAIR_CODE {
-                    Shape::new(connected_boxes(code / 16, code % 16))
+                    let (kind, mask) = (code / 16, code % 16);
+                    Shape::new(if kind == WIRE_KIND { wire_boxes(mask) } else { connected_boxes(kind, mask) })
                 } else {
                     let s = code - STAIR_CODE;
                     stair_corner_shape(Facing::ALL[s / 10], (s / 5) % 2 == 1, s % 5)
@@ -792,7 +977,7 @@ const fn opposite(f: Facing) -> Facing {
 fn joins(kind: Connect, nb: Neighbour) -> bool {
     match nb {
         Neighbour::Cube => true,
-        Neighbour::Block(other) => matches!((kind, other), (Connect::Fence, Connect::Fence) | (Connect::Wall, Connect::Wall) | (Connect::Pane, Connect::Pane)),
+        Neighbour::Block(other) => matches!((kind, other), (Connect::Fence, Connect::Fence) | (Connect::Wall, Connect::Wall) | (Connect::Pane, Connect::Pane) | (Connect::Wire, Connect::Wire)),
     }
 }
 
@@ -825,6 +1010,29 @@ fn connected_boxes(kind: usize, mask: usize) -> Vec<Box16> {
             max[2 - axis] = across.1;
             out.push(Box16::new(min, max));
         }
+    }
+    out
+}
+
+/// A wire's boxes for the arms in `mask` (bit `i` for `Facing::ALL[i]`): the dot, and for each arm a
+/// strip 2 wide and 1 high from the dot to the cell's edge. It lies on the floor, so it is no taller
+/// than one sixteenth.
+fn wire_boxes(mask: usize) -> Vec<Box16> {
+    let mut out = vec![Box16::new([7, 0, 7], [9, 1, 9])];
+    for i in 0..4 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        // north and south run along z, east and west along x, as in connected_boxes
+        let axis = if i % 2 == 1 { 0 } else { 2 };
+        let along = if i == 1 || i == 2 { (9, UNITS) } else { (0, 7) };
+        let mut min = [0, 0, 0];
+        let mut max = [0, 1, 0];
+        min[axis] = along.0;
+        max[axis] = along.1;
+        min[2 - axis] = 7;
+        max[2 - axis] = 9;
+        out.push(Box16::new(min, max));
     }
     out
 }
@@ -1300,7 +1508,7 @@ mod tests {
         let b = bases();
         let f = families_of(SHAPES).unwrap();
         let order: Vec<&str> = f.list().iter().map(|x| x.family.as_str()).collect();
-        assert_eq!(order, ["slab", "stairs", "fence", "wall", "pane", "carpet", "gate", "door", "trapdoor", "path"]);
+        assert_eq!(order, ["slab", "stairs", "fence", "wall", "pane", "carpet", "gate", "door", "trapdoor", "path", "lever", "button", "plate", "torch", "lantern", "wire", "relay", "logic"]);
         for fam in f.list() {
             for base in &fam.bases {
                 assert!(b.contains(base), "{} names {base}, which is not in blocks.json", fam.family);
@@ -1398,6 +1606,137 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The working-block families (block-catalogue.md, sections 3.9 and 3.10), added with no bases yet.
+    const WORKING: [&str; 8] = ["lever", "button", "plate", "torch", "lantern", "wire", "relay", "logic"];
+
+    #[test]
+    fn shape_working_families_are_listed_with_no_bases_yet() {
+        let f = families_of(SHAPES).unwrap();
+        for family in WORKING {
+            let def = f.list().iter().find(|x| x.family == family).unwrap_or_else(|| panic!("{family} is not listed"));
+            assert!(def.bases.is_empty(), "{family} takes no base until the next bead");
+        }
+    }
+
+    #[test]
+    fn shape_working_families_have_their_keys() {
+        let counts = [("lever", 12), ("button", 12), ("plate", 2), ("torch", 5), ("lantern", 2), ("wire", 1), ("relay", 16), ("logic", 4)];
+        for (family, n) in counts {
+            assert_eq!(variant_keys(family).unwrap().len(), n, "{family}");
+        }
+    }
+
+    #[test]
+    fn shape_working_block_keys_have_shapes_inside_the_cell() {
+        for family in WORKING {
+            for key in variant_keys(family).unwrap() {
+                let shape = shape_of_variant(family, &key).unwrap_or_else(|| panic!("{family} {key:?} has no shape"));
+                assert!(!shape.boxes().is_empty(), "{family} {key:?}");
+                for b in shape.boxes() {
+                    assert!(Box16::checked(b.min(), b.max()).is_some(), "{family} {key:?}: {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shape_lever_plate_sits_on_the_face_it_is_on() {
+        // hit on the top of the block below: the plate lies on the cell's floor, the handle rises from it
+        let on = shape_of_variant("lever", "u_on").unwrap();
+        assert!(on.boxes().contains(&Box16::new([5, 0, 6], [11, 2, 10])), "the plate, 6 by 2 by 4, centred");
+        assert!(on.boxes().contains(&Box16::new([9, 2, 7], [11, 8, 9])), "the handle leans to the high end when on");
+        let off = shape_of_variant("lever", "u_off").unwrap();
+        assert!(off.boxes().contains(&Box16::new([5, 2, 7], [7, 8, 9])), "and to the low end when off");
+        // hit on the east face of the block: the plate is on the cell's west face
+        let wall = shape_of_variant("lever", "e_on").unwrap();
+        assert!(wall.boxes().contains(&Box16::new([0, 5, 6], [2, 11, 10])), "the plate on the west face");
+        assert!(wall.boxes().contains(&Box16::new([2, 9, 7], [8, 11, 9])), "the handle out from the wall");
+    }
+
+    #[test]
+    fn shape_button_and_plate_are_small_and_low() {
+        // a released button stands 4 out from the face, a pressed one 1
+        let up = shape_of_variant("button", "d_released").unwrap();
+        assert_eq!(up.boxes(), &[Box16::new([5, 12, 7], [11, 16, 9])], "hit on the underside: on the cell's top");
+        let down = shape_of_variant("button", "u_pressed").unwrap();
+        assert_eq!(down.boxes(), &[Box16::new([5, 0, 7], [11, 1, 9])]);
+        assert_eq!(shape_of_variant("plate", "pressed"), shape_of_variant("plate", "released"));
+        assert_eq!(shape_of_variant("plate", "released").unwrap().boxes(), &[Box16::new([1, 0, 1], [15, 1, 15])]);
+    }
+
+    #[test]
+    fn shape_torch_stands_upright_or_against_its_wall() {
+        assert_eq!(shape_of_variant("torch", "u").unwrap().boxes(), &[Box16::new([7, 0, 7], [9, 10, 9])]);
+        // the north face of the block was hit: the block is south of the cell, so the torch is on the cell's south side
+        assert_eq!(shape_of_variant("torch", "n").unwrap().boxes(), &[Box16::new([7, 0, 14], [9, 10, 16])]);
+        assert_eq!(shape_of_variant("torch", "d"), None, "a torch has no underside key");
+    }
+
+    #[test]
+    fn shape_lantern_hangs_at_the_top_or_stands_low() {
+        assert_eq!(shape_of_variant("lantern", "floor").unwrap().boxes(), &[Box16::new([5, 0, 5], [11, 8, 11])]);
+        assert_eq!(shape_of_variant("lantern", "hang").unwrap().boxes(), &[Box16::new([5, 8, 5], [11, 16, 11])]);
+    }
+
+    #[test]
+    fn shape_relay_and_logic_are_full_cubes() {
+        assert!(shape_of_variant("relay", "w_8").unwrap().is_full());
+        assert!(shape_of_variant("logic", "s").unwrap().is_full());
+        assert_eq!(shape_of_variant("relay", "n_3"), None, "no delay 3");
+        assert_eq!(shape_of_variant("logic", "x"), None);
+    }
+
+    #[test]
+    fn shape_choose_lever_button_and_torch_take_the_side_that_was_hit() {
+        let hit = [0.5, 0.5, 0.5];
+        assert_eq!(choose_variant("lever", Facing::North, hit, Some(Side::PosY)).as_deref(), Some("u_off"));
+        assert_eq!(choose_variant("lever", Facing::North, hit, Some(Side::NegY)).as_deref(), Some("d_off"));
+        assert_eq!(choose_variant("lever", Facing::North, hit, Some(Side::NegZ)).as_deref(), Some("n_off"));
+        assert_eq!(choose_variant("lever", Facing::North, hit, Some(Side::PosZ)).as_deref(), Some("s_off"));
+        assert_eq!(choose_variant("lever", Facing::North, hit, Some(Side::PosX)).as_deref(), Some("e_off"));
+        assert_eq!(choose_variant("lever", Facing::North, hit, Some(Side::NegX)).as_deref(), Some("w_off"));
+        assert_eq!(choose_variant("lever", Facing::North, hit, None).as_deref(), Some("u_off"));
+        assert_eq!(choose_variant("button", Facing::East, hit, Some(Side::PosX)).as_deref(), Some("e_released"));
+        assert_eq!(choose_variant("torch", Facing::East, hit, Some(Side::NegZ)).as_deref(), Some("n"));
+        assert_eq!(choose_variant("torch", Facing::East, hit, Some(Side::PosY)).as_deref(), Some("u"));
+        // a ceiling has no torch key, so an underside takes the floor's
+        assert_eq!(choose_variant("torch", Facing::East, hit, Some(Side::NegY)).as_deref(), Some("u"));
+    }
+
+    #[test]
+    fn shape_choose_plate_lantern_relay_logic_and_wire() {
+        let hit = [0.5, 0.5, 0.5];
+        assert_eq!(choose_variant("plate", Facing::North, hit, Some(Side::PosY)).as_deref(), Some("released"));
+        assert_eq!(choose_variant("lantern", Facing::North, hit, Some(Side::NegY)).as_deref(), Some("hang"));
+        assert_eq!(choose_variant("lantern", Facing::North, hit, Some(Side::PosY)).as_deref(), Some("floor"));
+        assert_eq!(choose_variant("lantern", Facing::North, hit, None).as_deref(), Some("floor"));
+        // the facing is the way back toward the player, so a relay facing north points its output south
+        assert_eq!(choose_variant("relay", Facing::North, hit, None).as_deref(), Some("s_1"));
+        assert_eq!(choose_variant("logic", Facing::East, hit, None).as_deref(), Some("w"));
+        assert_eq!(choose_variant("wire", Facing::East, hit, None).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn shape_working_families_parse_with_no_bases() {
+        let f = families_of(SHAPES).expect("shapes.json parses against blocks.json");
+        assert_eq!(expand(&bases(), &f).len(), bases().len() + 270 + 47 + 48 + 224 + 1, "no working block is in the palette yet");
+    }
+
+    #[test]
+    fn shape_working_variant_names_read_back_to_their_base() {
+        let b = bases();
+        let text = r#"{"version":1,"families":[{"family":"lever","bases":["stone"]},{"family":"relay","bases":["stone"]},{"family":"wire","bases":["stone"]}]}"#;
+        let f = families_of(text).unwrap();
+        let names = expand(&b, &f);
+        assert_eq!(names.len(), b.len() + 12 + 16 + 1);
+        for name in names.iter().skip(b.len()) {
+            assert_eq!(base_of(name, &f, &b), Some("stone"), "{name}");
+        }
+        let v = variant_of("stone_relay_n_1", &f, &b).expect("a relay");
+        assert_eq!((v.family, v.key.as_str()), ("relay", "n_1"));
+        assert!(names.contains(&"stone_wire".to_string()));
     }
 }
 
@@ -1509,5 +1848,25 @@ mod connect_tests {
         assert_eq!(Connect::of_variant("stairs", "e_top"), Some(Connect::Stairs { facing: Facing::East, top: true }));
         assert_eq!(Connect::of_variant("carpet", ""), None, "carpet does not connect");
         assert_eq!(Connect::of_variant("slab", "top"), None);
+        assert_eq!(Connect::of_variant("wire", ""), Some(Connect::Wire));
+    }
+
+    #[test]
+    fn shape_wire_alone_is_its_dot_and_covers_nothing() {
+        let s = connect(Connect::Wire, [None; 4]);
+        assert_eq!(s.boxes(), Shape::wire_dot().boxes());
+        assert_eq!(s.covered(), 0, "a wire is a sixteenth high and covers no side");
+    }
+
+    #[test]
+    fn shape_wire_arms_reach_wires_and_cubes_but_not_panes() {
+        let wire = Some(Neighbour::Block(Connect::Wire));
+        let east = connect(Connect::Wire, [None, wire, None, None]);
+        assert_eq!(east.boxes().len(), 2);
+        assert!(east.boxes().contains(&Box16::new([9, 0, 7], [16, 1, 9])), "the arm to the east");
+        let north = connect(Connect::Wire, [Some(Neighbour::Cube), None, None, None]);
+        assert!(north.boxes().contains(&Box16::new([7, 0, 0], [9, 1, 7])), "a full cube to the north is joined");
+        let pane = Some(Neighbour::Block(Connect::Pane));
+        assert_eq!(connect(Connect::Wire, [None, pane, None, None]).boxes(), Shape::wire_dot().boxes());
     }
 }

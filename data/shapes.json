@@ -40,6 +40,38 @@
     {
       "family": "path",
       "bases": ["dirt"]
+    },
+    {
+      "family": "lever",
+      "bases": []
+    },
+    {
+      "family": "button",
+      "bases": []
+    },
+    {
+      "family": "plate",
+      "bases": []
+    },
+    {
+      "family": "torch",
+      "bases": []
+    },
+    {
+      "family": "lantern",
+      "bases": []
+    },
+    {
+      "family": "wire",
+      "bases": []
+    },
+    {
+      "family": "relay",
+      "bases": []
+    },
+    {
+      "family": "logic",
+      "bases": []
     }
   ]
 }
