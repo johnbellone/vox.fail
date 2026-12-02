@@ -6,10 +6,14 @@
 //! the manifest's types, the checks on them and their encoding: no engine, no I/O, no clock.
 //!
 //! The encoding is postcard, and [`decode`] takes only the bytes [`encode`] would write, so
-//! trailing bytes, unsorted entries and padded numbers are refused. Signing and verifying the
-//! signed file come in a later step; the signature covers exactly these bytes, so the encoding
-//! is settled here. See docs/design/resource-packs.md, sections 2 and 3.
+//! trailing bytes, unsorted entries and padded numbers are refused.
+//!
+//! The signed file is the body, then a 64-byte Ed25519 signature over [`PACK_DOMAIN`] and the
+//! body ([`sign`], [`verify`]). Its [`PackId`] is BLAKE3 over those bytes. A file the pack names
+//! is checked by length, then BLAKE3, whole or in pieces ([`check_file`], [`FileCheck`]). See
+//! docs/design/resource-packs.md, sections 2 and 3.
 
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 /// The manifest's layout version (its first field). A changed layout is version 2 and a new
@@ -44,6 +48,11 @@ pub const MAX_MIRRORS: usize = 4;
 pub const MAX_MIRROR_BYTES: usize = 256;
 /// The most `depends` a manifest names (proposed).
 pub const MAX_DEPENDS: usize = 8;
+/// The signing domain: the publisher's signature covers this, then the body. It keeps a signature
+/// made for another purpose (a ticket, a token) from passing as a pack's.
+pub const PACK_DOMAIN: &[u8] = b"vox-pack-v1\0";
+/// The length of the Ed25519 signature at the end of a signed file.
+const SIG_BYTES: usize = 64;
 
 /// The largest single file this build accepts. `len` is checked against it before anything is
 /// decoded.
@@ -235,6 +244,138 @@ fn is_device_name(part: &str) -> bool {
     }
 }
 
+/// A pack's id: BLAKE3 over its whole signed file (body, then signature). It names one exact
+/// signed manifest, so it is the value a world pins to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PackId(pub [u8; 32]);
+
+impl PackId {
+    /// 64 lower-case hex digits.
+    pub fn to_hex(self) -> String {
+        key_hex(&self.0)
+    }
+
+    /// Reads 64 lower-case hex digits; upper case and anything else is refused.
+    pub fn from_hex(s: &str) -> Result<PackId, String> {
+        key_from_hex(s).map(PackId).map_err(|_| "a pack id is 64 lower-case hex digits".into())
+    }
+}
+
+/// A key or an id as 64 lower-case hex digits. Lower case only, so one key is one string in
+/// every place it is written (levels, `Welcome`, lists).
+pub fn key_hex(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reads 64 lower-case hex digits back into 32 bytes. Anything else (upper case, spaces, another
+/// length) is refused.
+pub fn key_from_hex(s: &str) -> Result<[u8; 32], String> {
+    let raw = s.as_bytes();
+    if raw.len() != 64 || !raw.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
+        return Err("a key is 64 lower-case hex digits".into());
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        // the text is ASCII hex by the check above, so the slice is on character boundaries
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| "not hex")?;
+    }
+    Ok(out)
+}
+
+/// The id of a signed file: BLAKE3 over all of its bytes, body and signature.
+pub fn pack_id(signed: &[u8]) -> PackId {
+    PackId(*blake3::hash(signed).as_bytes())
+}
+
+/// The signed file for `m`: its body, then the publisher's signature over [`PACK_DOMAIN`] and the
+/// body. `key` must be the key whose public half is `m.publisher`; [`verify`] refuses the file
+/// otherwise.
+pub fn sign(m: &Manifest, key: &SigningKey) -> Vec<u8> {
+    let body = encode(m);
+    let sig = key.sign(&[PACK_DOMAIN, &body].concat());
+    [body, sig.to_bytes().to_vec()].concat()
+}
+
+/// A signed pack that checked out: its manifest and the id of its exact signed file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub manifest: Manifest,
+    pub id: PackId,
+}
+
+/// Check a signed file and read its manifest. The steps run in this order, each before anything
+/// that depends on it: the whole file's size against the body cap plus the signature; the body
+/// parsed only far enough to read the publisher key; `trusted` on that key; the signature, with
+/// `verify_strict` (so small-order keys and non-canonical signatures fail); and only then
+/// [`decode`], which also refuses a body that is not in its canonical form.
+pub fn verify(bytes: &[u8], trusted: impl Fn(&[u8; 32]) -> bool) -> Result<Verified, String> {
+    let cap = MAX_BODY_BYTES + SIG_BYTES;
+    if bytes.len() > cap {
+        return Err(format!("the pack file is {} bytes; at most {cap} are allowed", bytes.len()));
+    }
+    if bytes.len() < SIG_BYTES {
+        return Err("the pack file is too short to hold a signature".into());
+    }
+    let (body, sig) = bytes.split_at(bytes.len() - SIG_BYTES);
+    // only the publisher key is read from this parse; nothing else is used before the signature passes
+    let (m, _): (Manifest, &[u8]) = postcard::take_from_bytes(body).map_err(|_| "bad manifest")?;
+    let key = VerifyingKey::from_bytes(&m.publisher).map_err(|_| "not a public key")?;
+    if !trusted(&m.publisher) {
+        return Err("this pack's publisher is not trusted".into());
+    }
+    let sig = Signature::from_slice(sig).map_err(|_| "bad signature")?;
+    key.verify_strict(&[PACK_DOMAIN, body].concat(), &sig)
+        .map_err(|_| "this pack wasn't signed by its publisher")?;
+    let manifest = decode(body)?;
+    Ok(Verified { manifest, id: pack_id(bytes) })
+}
+
+/// Streams one file into its length and BLAKE3 check: feed the bytes in pieces with
+/// [`FileCheck::update`], then [`FileCheck::finish`]. More bytes than the entry's `len` are
+/// refused as they arrive, so a host cannot stream past the length the pack names.
+pub struct FileCheck {
+    hasher: blake3::Hasher,
+    len: u64,
+    seen: u64,
+    hash: [u8; 32],
+}
+
+impl FileCheck {
+    pub fn new(e: &Entry) -> FileCheck {
+        FileCheck { hasher: blake3::Hasher::new(), len: e.len, seen: 0, hash: e.hash }
+    }
+
+    /// Counts and hashes one piece. Refused (and nothing taken) if it would pass the entry's length.
+    pub fn update(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let n = bytes.len() as u64;
+        // `seen` never passes `len`, so this subtraction cannot wrap
+        if n > self.len - self.seen {
+            return Err(format!("the file is longer than its entry's {} bytes", self.len));
+        }
+        self.hasher.update(bytes);
+        self.seen += n;
+        Ok(())
+    }
+
+    /// Checks the length, then the hash.
+    pub fn finish(self) -> Result<(), String> {
+        if self.seen != self.len {
+            return Err(format!("the file is {} bytes; its entry says {}", self.seen, self.len));
+        }
+        if *self.hasher.finalize().as_bytes() != self.hash {
+            return Err("the file's hash does not match its entry".into());
+        }
+        Ok(())
+    }
+}
+
+/// Checks one whole file against its entry: the length first, then BLAKE3.
+pub fn check_file(e: &Entry, bytes: &[u8]) -> Result<(), String> {
+    let mut check = FileCheck::new(e);
+    check.update(bytes)?;
+    check.finish()
+}
+
 #[cfg(test)]
 mod manifest {
     use super::*;
@@ -334,5 +475,158 @@ mod manifest {
         }
         // only the device name itself, not a longer word that starts with it
         assert!(decode(&encode(&manifest(vec![entry("models/console.glb", 1)]))).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod sign {
+    use super::*;
+    use crate::auth::key_from_seed;
+    use std::cell::Cell;
+
+    fn publisher() -> SigningKey {
+        key_from_seed([21; 32])
+    }
+
+    fn entry(path: &str, data: &[u8]) -> Entry {
+        Entry {
+            path: path.into(),
+            kind: Kind::Data,
+            format: "json".into(),
+            px: 0,
+            len: data.len() as u64,
+            hash: *blake3::hash(data).as_bytes(),
+        }
+    }
+
+    /// A manifest with one entry for `data`, and its signed file.
+    fn signed(data: &[u8]) -> (Manifest, Vec<u8>) {
+        let m = Manifest {
+            format: FORMAT,
+            name: "acme-castle".into(),
+            version: 3,
+            publisher: publisher().verifying_key().to_bytes(),
+            depends: vec![],
+            entries: vec![entry("data/castle.json", data)],
+            mirrors: vec!["https://mirror.test/packs".into()],
+        };
+        let bytes = sign(&m, &publisher());
+        (m, bytes)
+    }
+
+    fn trust_only_publisher(key: &[u8; 32]) -> bool {
+        *key == publisher().verifying_key().to_bytes()
+    }
+
+    /// A body signed over `prefix` and the body (not over [`PACK_DOMAIN`]).
+    fn sign_with_prefix(m: &Manifest, prefix: &[u8]) -> Vec<u8> {
+        let body = encode(m);
+        let sig = publisher().sign(&[prefix, &body].concat());
+        [body, sig.to_bytes().to_vec()].concat()
+    }
+
+    #[test]
+    fn a_good_file_verifies() {
+        let (m, bytes) = signed(b"{}");
+        let v = verify(&bytes, trust_only_publisher).unwrap();
+        assert_eq!(v.manifest, m);
+        assert_eq!(v.id, pack_id(&bytes));
+        assert_eq!(v.id.0, *blake3::hash(&bytes).as_bytes());
+        assert_eq!(decode(&bytes[..bytes.len() - SIG_BYTES]).unwrap(), m);
+    }
+
+    #[test]
+    fn a_changed_manifest_byte_fails() {
+        let (_, mut bytes) = signed(b"{}");
+        let at = bytes.windows(4).position(|w| w == b"acme").unwrap();
+        bytes[at] = b'b';
+        assert!(verify(&bytes, trust_only_publisher).unwrap_err().contains("signed"));
+    }
+
+    #[test]
+    fn a_changed_entry_hash_fails() {
+        let (_, mut bytes) = signed(b"{}");
+        let hash = *blake3::hash(b"{}").as_bytes();
+        let at = bytes.windows(32).position(|w| w == hash).unwrap();
+        bytes[at + 5] ^= 1;
+        assert!(verify(&bytes, trust_only_publisher).is_err());
+    }
+
+    #[test]
+    fn a_signature_for_another_domain_fails() {
+        let (m, _) = signed(b"{}");
+        // a ticket's domain (auth.rs TICKET_DOMAIN), and no domain at all
+        assert!(verify(&sign_with_prefix(&m, b"vox ticket\0"), trust_only_publisher).is_err());
+        assert!(verify(&sign_with_prefix(&m, b""), trust_only_publisher).is_err());
+    }
+
+    #[test]
+    fn an_untrusted_key_is_refused_before_the_signature_is_read() {
+        let (_, bytes) = signed(b"{}");
+        // a zeroed signature would fail if it were ever checked; the trust error shows it was not
+        let mut bad = bytes.clone();
+        let n = bad.len();
+        bad[n - SIG_BYTES..].fill(0);
+        let asked = Cell::new(false);
+        let err = verify(&bad, |_| {
+            asked.set(true);
+            false
+        })
+        .unwrap_err();
+        assert!(asked.get());
+        assert!(err.contains("not trusted"), "{err}");
+    }
+
+    #[test]
+    fn a_file_over_the_cap_is_refused_before_anything_else() {
+        let big = vec![0u8; MAX_BODY_BYTES + SIG_BYTES + 1];
+        assert!(verify(&big, |_| false).unwrap_err().contains("bytes"));
+    }
+
+    #[test]
+    fn upper_case_hex_is_refused() {
+        let key = [0xab; 32];
+        assert_eq!(key_from_hex(&key_hex(&key)).unwrap(), key);
+        assert!(key_from_hex(&key_hex(&key).to_uppercase()).is_err());
+        let id = PackId([0xab; 32]).to_hex();
+        assert_eq!(PackId::from_hex(&id).unwrap(), PackId([0xab; 32]));
+        assert!(PackId::from_hex(&id.to_uppercase()).is_err());
+        assert!(PackId::from_hex(&id[..63]).is_err());
+    }
+
+    #[test]
+    fn a_changed_file_fails_check_file_and_the_streamed_check() {
+        let data = b"castle data".to_vec();
+        let e = entry("data/castle.json", &data);
+        assert!(check_file(&e, &data).is_ok());
+        let mut bad = data.clone();
+        bad[0] ^= 1;
+        assert!(check_file(&e, &bad).unwrap_err().contains("hash"));
+        assert!(check_file(&e, &data[..5]).unwrap_err().contains("bytes"));
+
+        let streamed = |bytes: &[u8]| -> Result<(), String> {
+            let mut check = FileCheck::new(&e);
+            for piece in bytes.chunks(3) {
+                check.update(piece)?;
+            }
+            check.finish()
+        };
+        assert!(streamed(&data).is_ok());
+        assert!(streamed(&bad).is_err());
+        assert!(streamed(&data[..5]).is_err());
+        let mut long = data.clone();
+        long.push(0);
+        assert!(streamed(&long).unwrap_err().contains("longer"));
+    }
+
+    #[test]
+    fn the_id_changes_with_any_byte() {
+        let (_, bytes) = signed(b"{}");
+        let id = pack_id(&bytes);
+        for i in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[i] ^= 1;
+            assert_ne!(pack_id(&changed), id, "byte {i}");
+        }
     }
 }
