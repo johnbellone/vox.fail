@@ -104,6 +104,11 @@ pub struct BlockDef {
     /// change. Not in the file: `with_variants` sets it
     #[serde(skip)]
     pub gate: bool,
+    /// a block a player can use (`ToServer::Use`): a door, trapdoor or gate variant, or a name
+    /// `data/works.json` lists as a toggle. Not in the file: `with_variants` and `Palette::load`
+    /// set it.
+    #[serde(skip)]
+    pub usable: bool,
 }
 
 /// Appends the shape variants to the bases, in the order `vox_core::palette_names_with` gives
@@ -123,9 +128,27 @@ fn with_variants(bases: Vec<BlockDef>, shapes: &str) -> Result<Vec<BlockDef>, St
         def.shape = vox_core::shape::shape_of_variant(v.family, &v.key);
         def.connect = vox_core::shape::Connect::of_variant(v.family, &v.key);
         def.gate = v.family == "gate";
+        // reset from the base, which is never usable itself
+        def.usable = v.family == "door" || v.family == "trapdoor" || v.family == "gate";
         defs.push(def);
     }
     Ok(defs)
+}
+
+/// Marks the blocks `data/works.json` lists as toggles usable. The file is
+/// `{"version":1,"toggles":[["a","b"]]}`: each pair is the two states of one block. A name the
+/// palette lacks is an error, so the two files cannot drift apart without saying so.
+fn mark_toggles(defs: &mut [BlockDef], text: &str) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Works {
+        toggles: Vec<[String; 2]>,
+    }
+    let w: Works = serde_json::from_str(text).map_err(|e| format!("works.json: {e}"))?;
+    for name in w.toggles.iter().flatten() {
+        let d = defs.iter_mut().find(|d| &d.name == name).ok_or_else(|| format!("works.json: {name} is not a block"))?;
+        d.usable = true;
+    }
+    Ok(())
 }
 
 fn rough() -> f32 {
@@ -167,6 +190,10 @@ impl Palette {
         let mut defs = f.blocks;
         if let Some(shapes) = crate::files::read_string(&path.with_file_name("shapes.json")) {
             defs = with_variants(defs, &shapes).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        // data/works.json beside blocks.json, when it is there, lists the toggles a player uses
+        if let Some(works) = crate::files::read_string(&path.with_file_name("works.json")) {
+            mark_toggles(&mut defs, &works).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         Ok(Palette { size, defs })
     }
@@ -1648,6 +1675,28 @@ mod tests {
 
     fn palette() -> Palette {
         Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json")
+    }
+
+    /// A door and a trapdoor are usable, stone is not.
+    #[test]
+    fn use_block_doors_are_usable_and_stone_is_not() {
+        let pal = palette();
+        let door = pal.defs.iter().find(|d| d.name.starts_with("planks_door_")).expect("a planks door");
+        assert!(door.usable);
+        let trap = pal.defs.iter().find(|d| d.name.starts_with("planks_trapdoor_")).expect("a planks trapdoor");
+        assert!(trap.usable);
+        assert!(!pal.def(pal.id("stone").unwrap()).unwrap().usable);
+    }
+
+    /// The toggles in works.json are usable; a name the palette lacks is an error.
+    #[test]
+    fn use_block_toggles_come_from_works_json() {
+        let def = |name: &str| -> BlockDef { serde_json::from_str(&format!(r#"{{"name":"{name}","top":"stone"}}"#)).expect("block def") };
+        let mut defs = vec![def("lever_off"), def("lever_on"), def("stone")];
+        mark_toggles(&mut defs, r#"{"version":1,"toggles":[["lever_off","lever_on"]]}"#).expect("two names");
+        assert!(defs[0].usable && defs[1].usable);
+        assert!(!defs[2].usable, "a block not listed stays as it was");
+        assert!(mark_toggles(&mut defs, r#"{"version":1,"toggles":[["lever_off","nope"]]}"#).is_err());
     }
 
     /// A fence beside a gate reaches out to it, as to another fence.

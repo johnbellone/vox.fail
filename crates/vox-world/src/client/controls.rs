@@ -343,7 +343,8 @@ pub fn controls(
     // (holding the button and looking round must not sweep blocks away)
     let turned = actions.mouse_delta.length() * settings.mouse_look * w.captured as i32 as f32
         + actions.look_stick.length() * settings.stick_look * dt;
-    let (mut place, mut remove) = (false, false);
+    // `place_press`: the place click is a press (or a discrete click), not a held button's repeat
+    let (mut place, mut remove, mut place_press) = (false, false, false);
     if wheel_open {
         // a wheel's choosing is not building; a button held as it closes doesn't count
         repeat.held = None;
@@ -354,6 +355,7 @@ pub fn controls(
         // and not when the press moved
         let click = if view_on { mouse.just_released(MouseButton::Right) && !view_dragged } else { clicked.1 };
         place = click && !shift;
+        place_press = place;
         remove = click && shift;
     } else if !swallowed {
         let mut held = (actions.pressed(A::Break), actions.pressed(A::Place));
@@ -365,6 +367,7 @@ pub fn controls(
             just.0 = false;
         }
         (remove, place) = repeat.step(held, just, now, turned);
+        place_press = place && just.1;
     }
     // in the editor's view a middle press that became a pan is not a pick: the pick counts on the release
     let pick = if view_on { actions.just_released(A::Pick) && !view_dragged } else { actions.just_pressed(A::Pick) };
@@ -551,6 +554,12 @@ pub fn controls(
             // edit mode's brush breaks by a fill; otherwise the block is edited as it always was
             if !crate::editor::fill::brush_click(&w, editor.as_deref_mut(), outbox.as_deref_mut(), h.cell, h.normal, false, 0) {
                 w.edit(h.cell, 0);
+            }
+        } else if place && !edit && !down && pal.and_then(|p| p.def(w.local(w.view.get(h.cell)))).is_some_and(|d| d.usable) {
+            // a usable block (a door, a lever) is used by a press, never built against; holding
+            // the button does not toggle it again. Sneak to build against it instead.
+            if place_press {
+                w.use_block(h.cell);
             }
         } else if place && !edit && w.hand_prop.is_some() {
             // a prop in your hand: put it down on the face you point at, facing you

@@ -1264,15 +1264,24 @@ impl WorldClient {
         self.body.blocked(&|c| (0..3).all(|i| c[i] >= min[i] && c[i] <= max[i]), self.body.pos)
     }
 
+    /// Whether `cell` is within reach of your eye. If not, says so and returns false.
+    fn reach_ok(&mut self, cell: [i32; 3]) -> bool {
+        let eye = [self.body.pos[0], self.body.pos[1] + EYES, self.body.pos[2]];
+        let d2: f32 = (0..3).map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2)).sum();
+        if d2 > (REACH + vox_core::in_blocks(0.25)).powi(2) {
+            self.notice(Why::TooFar.to_string());
+            return false;
+        }
+        true
+    }
+
     /// Make an edit: shown now, sent to the server.
     fn edit(&mut self, cell: [i32; 3], block: u16) {
         if block != 0 && self.body.blocked(&|c| c == cell, self.body.pos) {
             return self.notice("You're standing there");
         }
-        let eye = [self.body.pos[0], self.body.pos[1] + EYES, self.body.pos[2]];
-        let d2: f32 = (0..3).map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2)).sum();
-        if d2 > (REACH + vox_core::in_blocks(0.25)).powi(2) {
-            return self.notice(Why::TooFar.to_string());
+        if !self.reach_ok(cell) {
+            return;
         }
         match self.view.edit(cell, block) {
             Ok(id) => {
@@ -1281,6 +1290,24 @@ impl WorldClient {
                 self.edits += 1;
             }
             Err(why) => self.notice(why.to_string()),
+        }
+    }
+
+    /// The message that uses the block at `cell`: the server's id for the block there. None when
+    /// it is out of reach (said, as an edit is) or there is no block.
+    fn use_message(&mut self, cell: [i32; 3]) -> Option<ToServer> {
+        if !self.reach_ok(cell) {
+            return None;
+        }
+        let id = self.view.get(cell);
+        (id != 0).then_some(ToServer::Use { id, cell })
+    }
+
+    /// Use the block at `cell` (a door, a lever): sent to the server, which checks the rest.
+    /// Nothing is shown here; the server's edits and states say what changed.
+    pub fn use_block(&mut self, cell: [i32; 3]) {
+        if let Some(m) = self.use_message(cell) {
+            self.send(&m);
         }
     }
 
@@ -1513,6 +1540,19 @@ mod tests {
         assert!(facing(0.0, -0.5).y < 0.0);
         // a quarter turn left
         assert!((facing(std::f32::consts::FRAC_PI_2, 0.0) - Vec3::NEG_X).length() < 1e-6);
+    }
+
+    #[test]
+    fn use_block_sends_the_server_id_in_reach_only() {
+        let mut w = WorldClient::new(Some("ws://x".into()), "me".into());
+        w.names = vec!["planks_door_n_shut_l".into(), "stone".into()];
+        w.remap = vec![0, 1, 2];
+        w.view = View::new(vox_core::World::new(vox_core::Bounds::default(), 2));
+        w.view.confirmed.set([2, 0, 0], 2);
+        w.view.confirmed.set([60, 0, 0], 1);
+        assert_eq!(w.use_message([60, 0, 0]), None, "too far sends nothing");
+        assert_eq!(w.use_message([2, 0, 0]), Some(ToServer::Use { id: 2, cell: [2, 0, 0] }), "the server's id");
+        assert_eq!(w.use_message([0, 5, 0]), None, "air is not used");
     }
 
     #[test]
