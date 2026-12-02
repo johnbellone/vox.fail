@@ -335,6 +335,13 @@ Proposals live in `docs/design/`. Read the relevant one before large changes:
   [render-hot-path.md](docs/design/render-hot-path.md) (measured meshing costs).
 - [vehicles.md](docs/design/vehicles.md) (proposed, ADR 0006): vehicles simulated by their driver.
 - [name-change.md](docs/design/name-change.md) (built): changing your name, with names held.
+- [block-catalogue.md](docs/design/block-catalogue.md) (proposed): blocks matching the reference
+  block game by function under our own names; CC0 photo textures (1 m across 4 x 4 blocks)
+  pre-compressed per GPU format and size into texture arrays; shapes, working blocks, circuits,
+  the `Charged` state and a reaction table (protocol 15); phases P1-P9.
+- [resource-packs.md](docs/design/resource-packs.md) (proposed): every asset set as a signed,
+  data-only pack (Ed25519, `vox-pack-v1`, BLAKE3-addressed files) that worlds name and any host
+  serves; directory-listed publishers, the official key offline; the `vox-pack` tool; phases R1-R8.
 
 Decisions that are hard to undo are in [docs/decisions](docs/decisions/README.md) (ADRs 0001-0006:
 simulation in the octree, BSN scenes, Lua triggers, seamless transitions, traversing servers,

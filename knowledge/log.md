@@ -1,3 +1,6 @@
+## 2026-12-02
+* **Creation** [2026-12-02T01:18:32Z]: Documented concept `decisions/block-catalogue-and-resource-packs.md` (Decision: Photo-Textured Block Catalogue and Signed Resource Packs). — Owner decisions and design for goal mx5e3fxa-93k535
+
 ## 2026-12-01
 * **Relate** [2026-12-01T22:58:24Z]: Linked `project/characters-and-content.md` to `decisions/cat-family.md` (Why the cats are a family with shared emotes and props).
 * **Creation** [2026-12-01T22:58:21Z]: Documented concept `decisions/cat-family.md` (Decision: The Cat Family (25 Cats, Shared Cat Props and Emotes)).
