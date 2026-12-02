@@ -185,7 +185,7 @@ The fall from the station onto home was played locally on 2026-12-02, from Limbo
 station's Hub, down orbit's descent, across `edge:down` onto `atlas-home-39-154` and onto the
 yard's path: [fall-playtest-2026-12-02.md](../design/fall-playtest-2026-12-02.md), with the
 pictures and the numbers as tuned (8 km of descent for 250 km to 2 km, 120 m/s in orbit's
-descent, Prepare about 3 s ahead, arrival 2 km above the yard, about 33 s for the last 2 km).
+descent, Prepare about 3 s ahead, arrival 2 km above the yard, about 33 s for the last 2 km). Decisions not met, or met another way, are listed there too.
 
 ## Options considered
 
@@ -212,7 +212,8 @@ descent, Prepare about 3 s ahead, arrival 2 km above the yard, about 33 s for th
   - The fall is only as seamless as streaming makes it, so this depends on vox-cti.7 and .8 for
     the sea's chunks and .12 and .13 for its far tiles.
 - **Open:**
-  - The descent's numbers (8 km, the log curve, 2 km): tune by feel.
+  - ~~The descent's numbers (8 km, the log curve, 2 km): tune by feel.~~ Settled by the playtest
+    (see *Playtest and tuned numbers*).
   - Whether you steer while falling, and how much.
   - Fall damage (with health).
   - Several stations or seas on one planet: the frame allows it, and the atlas could hang under

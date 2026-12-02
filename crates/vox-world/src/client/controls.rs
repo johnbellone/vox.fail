@@ -5,6 +5,13 @@ use vox_core::body::{Body, Occupancy, PLAYER_HALF, push_apart, with_props};
 use vox_core::moves::Falling;
 use vox_core::world::Cell;
 
+/// How a body falls in water: no faster than [`WATER_FALL`] (a sinking pace), so a fall from
+/// the sky into the sea ends in the sea, not on its floor at full speed.
+const WATER_FALL: f32 = 4.0;
+fn water_falling(f: Falling) -> Falling {
+    Falling { terminal: f.terminal.min(WATER_FALL), ..f }
+}
+
 /// Vertical speed after one step of gravity, in blocks a second, never falling faster than the
 /// world's terminal speed. The world's `falling` is the same one the server's move check uses
 /// (its `max_fall` is above the terminal speed, so a fall here is always accepted there).
@@ -407,6 +414,10 @@ pub fn controls(
         let others: Vec<(u32, [f32; 3])> = w.others_at().into_iter().map(|(id, p)| (id, p.to_array())).collect();
         push_from_others(w.body.pos, w.you.unwrap_or(u32::MAX), &others)
     };
+    // water slows a fall (ADR 0004 decision 9): in a liquid the fall is held to a sinking pace
+    let feet = w.body.pos.map(|v| v.floor() as i32);
+    let in_water = w.is_liquid(w.view.get([feet[0], feet[1] + 1, feet[2]])) || w.is_liquid(w.view.get(feet));
+    let falling = if in_water { water_falling(w.falling) } else { w.falling };
     for _ in 0..steps {
         let mut vel = dir * speed * slow + Vec3::new(push[0], 0.0, push[1]);
         if w.fly {
@@ -416,7 +427,7 @@ pub fn controls(
                 w.vy = (2.0 * w.falling.gravity * JUMP_HEIGHT).sqrt() / size;
             }
             // a jump leaves the ground as fast anywhere, so where gravity is light it goes higher
-            w.vy = fall_step(w.vy, w.falling, rules.gravity, dt, size);
+            w.vy = fall_step(w.vy, falling, rules.gravity, dt, size);
             vel.y = w.vy;
         }
         let step = if w.grounded && !w.fly { vox_core::body::STEP_UP } else { 0.0 };
@@ -629,6 +640,16 @@ impl BuildRepeat {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn water_holds_a_fall_to_a_sinking_pace() {
+        let f = super::water_falling(Falling::default());
+        let mut vy = -60.0 / 0.25;
+        for _ in 0..10 {
+            vy = super::fall_step(vy, f, 1.0, 0.05, 0.25);
+        }
+        assert!(vy >= -super::WATER_FALL / 0.25 - 1e-3, "{vy}");
+    }
+
     use super::*;
     use crate::editor::bridge::Tool;
     use vox_core::moves::Moves;

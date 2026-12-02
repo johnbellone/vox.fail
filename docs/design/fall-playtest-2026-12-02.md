@@ -25,7 +25,7 @@ yard's local time was night during the run). Not run in a browser.
 - **Limbo:** Respawn after 5 s, automatic after 60 s (`data/levels/limbo.json`).
 - **Orbit's descent:** 32,000 blocks (8 km) below the station stand for 250 km down to 2 km, on a
   log curve (`vox_core::travel::descent_altitude_km`); falling at 9.81 m/s² up to 120 m/s, about
-  67 s from the station to the bottom (`orbit` settings `falling`).
+  73 s from rest at the station to the bottom (12 s to reach 120 m/s) (`orbit` settings `falling`).
 - **The crossing:** Prepare about 3 s ahead (about 1,440 blocks above the bottom at 120 m/s), the
   bottom accepted within 40 m of it; arrival 8,000 blocks (2 km) above the yard on the landing
   tile, whose bounds reach 8,192.
@@ -33,6 +33,20 @@ yard's local time was night during the run). Not run in a browser.
   120 m/s at 70 on arrival), about 33 s to the ground.
 - **The sky:** orbit look above 100 km, earth look below 20 km, the globe map above 100 km and
   true scale below 40 km, the re-entry glow from 120 to 40 km peaking at 70.
+
+## ADR 0004 decisions not met, or met another way
+
+- **2 (stream before crossing):** the prepared world's chunks serve the doorway's echo and are laid
+  in at the crossing, but are not drawn in the current scene before it; on the way down the
+  planet's map stands in for them (vox-81l.5). The one-socket switch on one host is ADR 0005 step 3.
+- **4 (fail safe):** a faller asking for the way down is held a block above the bottom until the
+  answer; nothing slows the fall earlier when the destination isn't ready.
+- **5 (the planet frame):** built as the orbit's `planet_below` and `down {url, y}` settings, not a
+  `frame {planet, surface, altitude_m}` key.
+- **9 (falling numbers):** the planet tiles keep the default fall (22 m/s², 60 m/s), not 9.81 and
+  55; water now holds a fall to a sinking 4 m/s (client body; `controls.rs` `WATER_FALL`).
+- **10 (what you see on the way down):** the planet's map, not far tiles coloured by simulation
+  summaries; the far field near the ground needs work (vox-g6d).
 
 ## Not checked
 
