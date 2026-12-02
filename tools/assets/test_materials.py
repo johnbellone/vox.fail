@@ -1148,6 +1148,129 @@ def test_index_refuses_two_blocks_naming_one_material():
             raise AssertionError("two blocks naming one material were accepted")
 
 
+def _pack_fixture(d):
+    """Two materials at 128 px: pack_stone (no glow) and pack_glow (glowing), and their index."""
+    maps_dir = Path(d) / "maps"
+    _write_material_maps(maps_dir, "pack_stone")
+    _write_material_maps(maps_dir, "pack_glow", glow=True)
+    blocks = {"blocks": [{"name": "a", "material": "pack_stone"}, {"name": "b", "material": "pack_glow"}]}
+    index_path = Path(d) / "materials.json"
+    build_materials.index(manifest(_own_entry("pack_stone"), _own_entry("pack_glow")), blocks, maps_dir, index_path)
+    return maps_dir, index_path
+
+
+def _pack_tools():
+    """The paths of ctt, b3sum and ktx, or None after printing which one is missing (the pack tests
+    need all three and are skipped without them)."""
+    for env, name in build_materials.TOOLS:
+        try:
+            build_materials.find_tool(env, name)
+        except ValueError:
+            print(f"skip: {name} not found")
+            return None
+    return build_materials._tools()
+
+
+def test_missing_tool_is_a_clear_error():
+    try:
+        build_materials.find_tool("VOX_TEST_NO_SUCH_TOOL", "no-such-tool-xyz")
+    except ValueError as e:
+        assert "no-such-tool-xyz not found" in str(e) and "VOX_TEST_NO_SUCH_TOOL" in str(e), str(e)
+    else:
+        raise AssertionError("a missing tool was found")
+
+
+def test_pack_refuses_more_than_256_layers_before_encoding():
+    # Needs no tools: the layer check comes before ctt is looked up or run.
+    with tempfile.TemporaryDirectory() as d:
+        index_path = Path(d) / "materials.json"
+        rows = [{"name": f"m{i}", "layer": i, "glow_layer": None} for i in range(257)]
+        index_path.write_text(json.dumps({"version": 1, "materials": rows}), encoding="utf-8")
+        calls = []
+        real = build_materials.encode_array
+        build_materials.encode_array = lambda *a, **k: calls.append(a)
+        try:
+            build_materials.pack(index_path, Path(d) / "maps", Path(d) / "out", sizes=(128,), formats=("raw",))
+        except ValueError as e:
+            assert "257" in str(e) and "256" in str(e), str(e)
+        else:
+            raise AssertionError("257 layers were accepted")
+        finally:
+            build_materials.encode_array = real
+        assert not calls, "ctt was called for a 257-layer pack"
+
+
+def test_pack_names_are_blake3_of_the_bytes_and_manifest_lists_them():
+    tools = _pack_tools()
+    if tools is None:
+        return
+    with tempfile.TemporaryDirectory() as d:
+        maps_dir, index_path = _pack_fixture(d)
+        out = Path(d) / "packs"
+        man = build_materials.pack(index_path, maps_dir, out, sizes=(128,), formats=("raw", "bc"))
+        assert man["version"] == 1 and man["materials"] == 2, man
+        # Four data maps and colour in raw and bc, plus glow (one layer) in each: ten packs.
+        assert len(man["packs"]) == 10, man["packs"]
+        keys = [(p["size"], p["format"], p["map"]) for p in man["packs"]]
+        assert keys == sorted(keys), keys
+        listed = json.loads((out / "packs.json").read_text(encoding="utf-8"))
+        assert listed == man, "packs.json is not the manifest pack() returned"
+        assert (out / "packs.json").read_text(encoding="utf-8").endswith("}\n")
+        files = sorted(p.name for p in out.iterdir())
+        assert files == sorted([f"{p['blake3']}.ktx2" for p in man["packs"]] + ["packs.json"]), files
+        for p in man["packs"]:
+            path = out / f"{p['blake3']}.ktx2"
+            assert path.stat().st_size == p["bytes"], p
+            assert build_materials.blake3_hex(tools, path) == p["blake3"], p
+            want = 1 if p["map"] == "glow" else 2
+            assert p["layers"] == want, p
+
+
+def test_pack_hashes_are_stable_across_runs():
+    # ctt was byte-identical across runs when this was written; if that ever changes, this test
+    # fails and the pack names change with it.
+    tools = _pack_tools()
+    if tools is None:
+        return
+    with tempfile.TemporaryDirectory() as d:
+        maps_dir, index_path = _pack_fixture(d)
+        a = build_materials.pack(index_path, maps_dir, Path(d) / "a", sizes=(128,), formats=("raw", "bc"))
+        b = build_materials.pack(index_path, maps_dir, Path(d) / "b", sizes=(128,), formats=("raw", "bc"))
+        assert a == b, "two runs gave different packs"
+        assert sorted(p.name for p in (Path(d) / "a").iterdir()) == sorted(p.name for p in (Path(d) / "b").iterdir())
+
+
+def test_pack_refuses_a_file_over_25_mib_unless_allowed():
+    tools = _pack_tools()
+    if tools is None:
+        return
+    real = build_materials.encode_array
+
+    def big(tools, encoding, inputs, out_path, label):
+        # A sparse file of one byte over the limit: the size check reads the size, not the bytes.
+        with open(out_path, "wb") as f:
+            f.truncate(build_materials.PACK_MAX_BYTES + 1)
+
+    build_materials.encode_array = big
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            maps_dir, index_path = _pack_fixture(d)
+            try:
+                build_materials.pack(index_path, maps_dir, Path(d) / "out", sizes=(128,), formats=("raw",))
+            except ValueError as e:
+                assert "128 px raw colour" in str(e) and "25 MiB" in str(e), str(e)
+            else:
+                raise AssertionError("a pack over 25 MiB was accepted")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                man = build_materials.pack(index_path, maps_dir, Path(d) / "big", sizes=(128,), formats=("raw",),
+                                           allow_big=True)
+            assert "warning" in err.getvalue() and "128 px raw colour" in err.getvalue(), err.getvalue()
+            assert man["packs"][0]["bytes"] == build_materials.PACK_MAX_BYTES + 1, man["packs"][0]
+    finally:
+        build_materials.encode_array = real
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
 
 

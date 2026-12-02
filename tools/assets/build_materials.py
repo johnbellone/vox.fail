@@ -24,13 +24,24 @@ in manifest order, from the manifest and blocks.json).
 
     python3 tools/assets/build_materials.py fallback --name granite
     python3 tools/assets/build_materials.py index
+
+pack builds the engine's packs: per size and format, one KTX2 array texture per map (one layer per
+material, in the index's order; glow has a layer only for the glowing materials), each named by the
+BLAKE3 hash of its bytes, and packs.json listing them. It needs ctt, b3sum and ktx on the PATH, or
+in $CTT, $B3SUM and $KTX (docs/design/block-catalogue-spike-encoder.md has the commands).
+
+    python3 tools/assets/build_materials.py pack [--sizes 1024,512,256,128] [--formats bc,astc,raw]
 """
 import argparse
 import io
 import json
 import math
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -553,6 +564,172 @@ def index(manifest, blocks_json=BLOCKS, maps_dir=MAPS, out_path=INDEX_OUT):
     return table
 
 
+# Packs. A pack is one KTX2 array texture per (size, format, map). Glow is colour, so it is encoded
+# with the colour arguments. The data maps (normal, height, rough) are linear, except in raw, where
+# ctt gets no colour space (the spike's commands, which were checked with Bevy).
+PACK_SIZES = (1024, 512, 256, 128)
+PACK_FORMATS = ("bc", "astc", "raw")
+PACK_MAPS = ("colour", "normal", "height", "rough")
+PACK_GLOW = "glow"
+ENCODINGS = {
+    "bc": {
+        "colour": ["-f", "bc7", "--output-color-space", "srgb"],
+        "normal": ["-f", "bc5", "--input-color-space", "linear"],
+        "height": ["-f", "bc4", "--input-color-space", "linear"],
+        "rough": ["-f", "bc4", "--input-color-space", "linear"],
+    },
+    "astc": {
+        "colour": ["-f", "astc_4x4", "--output-color-space", "srgb"],
+        "normal": ["-f", "astc_4x4", "--input-color-space", "linear"],
+        "height": ["-f", "astc_4x4", "--input-color-space", "linear"],
+        "rough": ["-f", "astc_4x4", "--input-color-space", "linear"],
+    },
+    "raw": {
+        "colour": ["-f", "r8g8b8a8_unorm", "--output-color-space", "srgb"],
+        "normal": ["-f", "r8g8_unorm"],
+        "height": ["-f", "r8_unorm"],
+        "rough": ["-f", "r8_unorm"],
+    },
+}
+# wgpu's default max_texture_array_layers: an array holds at most this many materials.
+PACK_MAX_LAYERS = 256
+# Workers assets are capped at 25 MiB per file; R2 is not (allow_big keeps a bigger file anyway).
+PACK_MAX_BYTES = 25 << 20
+PACK_VERSION = 1
+PACKS_OUT = ROOT / "build" / "materials" / "packs"
+TOOLS = (("CTT", "ctt"), ("B3SUM", "b3sum"), ("KTX", "ktx"))
+
+
+def find_tool(env, name):
+    """The path of a tool: $ENV if it is set (a path or a name on the PATH), else `name` on the PATH.
+    Raises ValueError with a pointer to the install note if it is not found."""
+    given = os.environ.get(env, "").strip()
+    found = shutil.which(given or name)
+    if not found:
+        where = f"${env}={given!r}" if given else "the PATH"
+        raise ValueError(
+            f"{name} not found on {where}; install it (docs/design/block-catalogue-spike-encoder.md) "
+            f"or set {env}"
+        )
+    return found
+
+
+def _tools():
+    return {name: find_tool(env, name) for env, name in TOOLS}
+
+
+def _pack_rows(index_path):
+    """The rows of a material table (data/materials.json), checked: names are valid and unique, each
+    row's layer is its position, and the glow layers run 0, 1, ... in row order."""
+    table = json.loads(Path(index_path).read_text(encoding="utf-8"))
+    if not isinstance(table, dict) or table.get("version") != 1 or not isinstance(table.get("materials"), list):
+        raise ValueError(f"{index_path}: not a version 1 material table")
+    rows = table["materials"]
+    seen = set()
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+            raise ValueError(f"{index_path}: row {i} has no name")
+        name = row["name"]
+        _check_name(name)
+        if name in seen:
+            raise ValueError(f"{index_path}: {name} is listed twice")
+        seen.add(name)
+        if row.get("layer") != i:
+            raise ValueError(f"{index_path}: {name} is at row {i} but says layer {row.get('layer')!r}")
+    glowing = [r for r in rows if r.get("glow_layer") is not None]
+    for k, row in enumerate(glowing):
+        if row["glow_layer"] != k:
+            raise ValueError(f"{index_path}: {row['name']} has glow_layer {row['glow_layer']!r}, not {k}")
+    return rows
+
+
+def encode_array(tools, encoding, inputs, out_path, label):
+    """Encode the input PNGs, in order, as the layers of one KTX2 array with mips and Zstandard, then
+    check the file with `ktx validate`. ctt's progress lines are dropped; a failure is raised with
+    the tool's own message."""
+    cmd = [tools["ctt"], *encoding, "--mipmap", "--zstd", "-o", str(out_path), *map(str, inputs)]
+    run = subprocess.run(cmd, capture_output=True, text=True)
+    if run.returncode != 0:
+        raise ValueError(f"ctt failed on {label} ({run.returncode}): {(run.stderr or run.stdout).strip()}")
+    check = subprocess.run([tools["ktx"], "validate", str(out_path)], capture_output=True, text=True)
+    if check.returncode != 0:
+        raise ValueError(f"ktx validate rejects {label}: {(check.stdout + check.stderr).strip()}")
+
+
+def blake3_hex(tools, path):
+    """The full 64-digit BLAKE3 hash of a file, from b3sum."""
+    run = subprocess.run([tools["b3sum"], "--no-names", str(path)], capture_output=True, text=True)
+    if run.returncode != 0:
+        raise ValueError(f"b3sum failed on {path}: {run.stderr.strip()}")
+    words = run.stdout.split()
+    if not words or not re.fullmatch(r"[0-9a-f]{64}", words[0]):
+        raise ValueError(f"b3sum printed {run.stdout!r} for {path}")
+    return words[0]
+
+
+def pack(index_path=INDEX_OUT, maps_dir=MAPS, out_dir=PACKS_OUT, sizes=PACK_SIZES,
+         formats=PACK_FORMATS, allow_big=False):
+    """Build every pack: for each size and format, one array per map, named <blake3>.ktx2 in out_dir,
+    then packs.json (sorted by size, format, map). The layer limit is checked before any encoding.
+    A pack over 25 MiB is an error unless allow_big, when it is a warning. Returns the manifest."""
+    sizes = tuple(sizes)
+    formats = tuple(formats)
+    for s in sizes:
+        if s not in SIZES:
+            raise ValueError(f"size {s} is not one of {', '.join(map(str, SIZES))}")
+    if len(set(sizes)) != len(sizes) or len(set(formats)) != len(formats):
+        raise ValueError("sizes and formats must not repeat")
+    for f in formats:
+        if f not in ENCODINGS:
+            raise ValueError(f"format must be one of {', '.join(PACK_FORMATS)}, not {f!r}")
+
+    rows = _pack_rows(index_path)
+    if len(rows) > PACK_MAX_LAYERS:
+        raise ValueError(
+            f"{len(rows)} materials; an array holds at most {PACK_MAX_LAYERS} layers (wgpu's default)"
+        )
+    names = [r["name"] for r in rows]
+    glowing = [r["name"] for r in sorted(
+        (r for r in rows if r.get("glow_layer") is not None), key=lambda r: r["glow_layer"])]
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    packs = []
+    if names:
+        tools = _tools()
+        with tempfile.TemporaryDirectory(dir=out) as tmp:
+            for size in sizes:
+                for fmt in formats:
+                    for kind in PACK_MAPS + (PACK_GLOW,):
+                        layers = glowing if kind == PACK_GLOW else names
+                        if not layers:
+                            continue
+                        file_name = f"{kind}.png"
+                        inputs = [Path(maps_dir) / n / str(size) / file_name for n in layers]
+                        for path in inputs:
+                            if not path.is_file():
+                                raise ValueError(f"no {path.name} at {size} px for a {fmt} pack: {path}")
+                        label = f"{size} px {fmt} {kind}"
+                        tmp_path = Path(tmp) / f"{size}-{fmt}-{kind}.ktx2"
+                        encode_array(tools, ENCODINGS[fmt]["colour" if kind == PACK_GLOW else kind],
+                                     inputs, tmp_path, label)
+                        nbytes = tmp_path.stat().st_size
+                        if nbytes > PACK_MAX_BYTES:
+                            msg = (f"{label} pack is {nbytes} bytes, over {PACK_MAX_BYTES} (25 MiB), "
+                                   "the Workers asset limit")
+                            if not allow_big:
+                                raise ValueError(msg + "; allow_big keeps it")
+                            _say(f"warning: {msg}")
+                        digest = blake3_hex(tools, tmp_path)
+                        os.replace(tmp_path, out / f"{digest}.ktx2")
+                        packs.append({"size": size, "format": fmt, "map": kind, "layers": len(layers),
+                                      "bytes": nbytes, "blake3": digest})
+    packs.sort(key=lambda p: (p["size"], p["format"], p["map"]))
+    manifest = {"version": PACK_VERSION, "materials": len(rows), "packs": packs}
+    (out / "packs.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Make block material maps (see the module docstring).")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -579,6 +756,14 @@ def main(argv=None):
     i.add_argument("--maps", type=Path, default=MAPS)
     i.add_argument("--out", type=Path, default=INDEX_OUT)
 
+    k = sub.add_parser("pack", help="KTX2 array packs per size and format, named by BLAKE3 hash")
+    k.add_argument("--index", type=Path, default=INDEX_OUT)
+    k.add_argument("--maps", type=Path, default=MAPS)
+    k.add_argument("--out", type=Path, default=PACKS_OUT)
+    k.add_argument("--sizes", type=lambda s: tuple(int(x) for x in s.split(",")), default=PACK_SIZES)
+    k.add_argument("--formats", type=lambda s: tuple(s.split(",")), default=PACK_FORMATS)
+    k.add_argument("--allow-big", action="store_true", help="warn, not fail, on a pack over 25 MiB")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "maps":
@@ -590,6 +775,9 @@ def main(argv=None):
         elif args.cmd == "fallback":
             written = fallback(args.name, args.maps, args.out)
             print(f"{args.name}: {len(written)} files in {args.out}")
+        elif args.cmd == "pack":
+            manifest = pack(args.index, args.maps, args.out, args.sizes, args.formats, args.allow_big)
+            print(f"{args.out}: {len(manifest['packs'])} packs for {manifest['materials']} materials")
         else:
             table = index(args.manifest, args.blocks, args.maps, args.out)
             print(f"{args.out}: {len(table['materials'])} materials")

@@ -71,3 +71,16 @@ bevy-reads: yes
 
 Not yet shown (P2.1 does it on the GPU): binding such an array to `BlockExt` and sampling it in
 WebGPU.
+
+## Notes for P2 (checked after P1.7's review)
+
+- A pack with **one** input (a single glowing material, or a one-material fixture) is written as a
+  plain 2D texture: `ktx info` shows `layerCount: 0`. Two or more inputs give an array
+  (`layerCount: 2`). The engine treats 0 as one layer and always binds a `D2Array` view (a 2D
+  texture with one layer can be viewed as an array).
+- ASTC for data maps works: command: ctt -f astc_4x4 --input-color-space linear --mipmap --zstd
+  -o n_astc.ktx2 512/normal.png gives `VK_FORMAT_ASTC_4x4_UNORM_BLOCK` and passes `ktx validate`.
+  But Bevy's `Image::from_buffer(.., is_srgb, ..)` picks the ASTC channel from its `is_srgb`
+  argument (it read this file as `UnormSrgb` when passed `true`; BC4/BC5 ignore it). The engine
+  must load normal, height and roughness packs with `is_srgb = false` and only colour and glow with
+  `true`.
