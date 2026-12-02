@@ -67,6 +67,16 @@ async fn main() {
             None
         }
     };
+    // data/reactions.json beside blocks.json: the rows the sim runs after the circuits. A missing
+    // file is noted: the world runs with no reactions.
+    let reactions_path = blocks_path.with_file_name("reactions.json");
+    cfg.reactions_json = match std::fs::read_to_string(&reactions_path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            eprintln!("vox-server: no {}: the world has no reactions", reactions_path.display());
+            None
+        }
+    };
     let works_path = blocks_path.with_file_name("works.json");
     cfg.works = match std::fs::read_to_string(&works_path) {
         Ok(text) => vox_server::Works::parse(&text).unwrap_or_else(|e| {

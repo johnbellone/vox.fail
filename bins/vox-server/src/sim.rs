@@ -146,9 +146,7 @@ pub struct Rules {
     snow: Vec<u8>,
     /// index = block id: how wet the block's top gets, in 1/16 of a block (`soak` times 16; 0: none)
     soak: Vec<u8>,
-    /// index = block id: its tags from `data/blocks.json` (see `tags`)
-    // read by the reactions engine (P8.3), not yet built; until then only the tests read it
-    #[allow(dead_code)]
+    /// index = block id: its tags from `data/blocks.json` (see `tags`); read by the reactions engine
     tags: Vec<Vec<String>>,
 }
 
@@ -248,8 +246,6 @@ impl Rules {
     /// The tags of block `block`: the file's `tags`, read by the base name, so a variant has its
     /// base's. `burnable` is added for any block with a burn. Empty for air and for a block the
     /// file does not name.
-    // see the field: no caller outside the tests until the reactions engine is built
-    #[allow(dead_code)]
     pub fn tags(&self, block: u16) -> &[String] {
         match self.tags.get(usize::from(block)) {
             Some(t) => t.as_slice(),

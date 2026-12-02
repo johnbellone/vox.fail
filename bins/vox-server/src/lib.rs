@@ -33,6 +33,7 @@ mod neighbours;
 // opens its packs with it (`packs::open_world`) and sends the resolved list in `Welcome`
 mod packs;
 mod props;
+mod reactions;
 mod rescale;
 // the fire rules and the scheduler's core (docs/design/block-state.md §3 and §4), run by the world
 // thread (`world::sim_step`)
@@ -214,6 +215,13 @@ pub struct Config {
     pub circuit_cap: usize,
     /// the text of `data/circuits.json`; None reads as a file with no parts
     pub circuits_json: Option<String>,
+    /// reactions (docs/design/block-catalogue.md §9): the rows of `data/reactions.json` run after the
+    /// circuits on the awake cells. Off: no reaction runs. A world with no awake cell does no work.
+    pub reactions: bool,
+    /// most awake cells one tick examines (`--reaction-cap`); the rest wait their turn, in a rotating window
+    pub reaction_cap: usize,
+    /// the text of `data/reactions.json`; None reads as a table with no rows
+    pub reactions_json: Option<String>,
     /// `data/blocks.json`'s text, for the burn rules (`sim::Rules`). None: the built-in defaults.
     pub blocks_json: Option<String>,
     /// the toggle pairs and free bases a `Use` acts on (`data/works.json`, see `works.rs`)
@@ -265,6 +273,9 @@ impl Config {
             circuits: true,
             circuit_cap: 4096,
             circuits_json: None,
+            reactions: true,
+            reaction_cap: 4096,
+            reactions_json: None,
             blocks_json: None,
             works: works::Works::builtin(),
         }
@@ -836,6 +847,10 @@ struct WorldState {
     circuit_rules: vox_core::circuit::Rules,
     /// the palette ids the circuit tick scans for; empty: the palette has no circuit part, so no tick runs
     circuit_scan: Vec<u16>,
+    /// the reaction rows (block-catalogue.md §9), checked at open against the palette and its tags
+    reaction_table: vox_core::reaction::Table,
+    /// the awake cells the reactions examine (`reactions.rs`)
+    reactions: reactions::Reactions,
     /// the solver's memory between ticks: the pending logic outputs and the last solve's charge
     circuit_timers: vox_core::circuit::Timers,
     /// the charges refused in all (a full chunk), for the tests

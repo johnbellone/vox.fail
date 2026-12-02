@@ -6,6 +6,7 @@ use super::*;
 use crate::entities::{self, Entities};
 use crate::flora;
 use crate::neighbours;
+use crate::reactions;
 use crate::props;
 use crate::sim;
 use crate::snow;
@@ -220,6 +221,8 @@ impl WorldState {
         let build_palette = vox_graph::entity::build_palette(&cfg.palette);
         let rules = sim::Rules::from_palette(&cfg.palette, cfg.blocks_json.as_deref());
         let (circuit_rules, circuit_scan) = circuit_rules_for(&cfg);
+        let reaction_table = reaction_table_for(&cfg, &rules);
+        let mut reactions = reactions::Reactions::default();
         let presses = works::Presses::from_palette(&cfg.palette);
         let sim_seed = name_seed(&cfg.name);
         // a fire that was burning when the world closed goes on: its states are woken here (the
@@ -247,6 +250,8 @@ impl WorldState {
             // (a block scope: the closure borrows `rules`, which moves into the state below)
             let skips = rules.root_skips();
             for cell in burning {
+                // a woken fire's neighbours may now react (snow under it melts, ice beside it melts)
+                reactions.wake(cell);
                 // a block that burns wakes as a block; a Burning state on a plant's anchor (the ground
                 // under its root, which has no burn rule) wakes as a plant. Anything else is stale.
                 if cfg.fire && rules.burn(world.get(cell)).is_some() {
@@ -338,6 +343,8 @@ impl WorldState {
             wet_refused: 0,
             circuit_rules,
             circuit_scan,
+            reaction_table,
+            reactions,
             circuit_timers: circuit::Timers::default(),
             circuit_refused: 0,
             circuit_noted: false,
@@ -1238,6 +1245,7 @@ impl WorldState {
             self.flora.invalidate_column(c[0], c[2]);
             self.seq += 1;
             self.log.push((self.seq, now_unix(), "circuit".into(), None, c, old, block));
+            self.reactions.wake(c);
             self.dirty.insert(ChunkKey::of(c));
             let now_secs = self.started.elapsed().as_secs_f64();
             self.far.edit(c, |k| self.world.get(k), &self.cfg.far_classes, now_secs);
@@ -1297,6 +1305,8 @@ impl WorldState {
         self.state_dirty.insert(ChunkKey::of(c));
         // a key queued twice stays one key: the tick sends the value the state has then
         self.pending_states.insert((c, kind as u8));
+        // a state change can start a reaction here or next to it (block-catalogue.md §9)
+        self.reactions.wake(c);
         true
     }
 
@@ -1310,7 +1320,7 @@ impl WorldState {
     /// is that the rules give the same changes for the same Env sequence (`sim::tests`), and two
     /// servers agree while they see the same weather.
     pub(super) fn sim_step(&mut self) {
-        if !self.cfg.fire && !self.cfg.snow && !self.cfg.wet && !self.cfg.circuits {
+        if !self.cfg.fire && !self.cfg.snow && !self.cfg.wet && !self.cfg.circuits && !self.cfg.reactions {
             return;
         }
         let tick = Duration::from_millis(sim::TICK_MS);
@@ -1340,6 +1350,77 @@ impl WorldState {
             if self.cfg.circuits {
                 self.circuit_one(tick);
             }
+            // after the circuits, so a charge set this tick can light a cell in the same tick
+            if self.cfg.reactions {
+                self.reaction_one(tick);
+            }
+        }
+    }
+
+    /// The reactions' tick (docs/design/block-catalogue.md §9), after the circuits. `Reactions::step`
+    /// decides the awake cells from the world as it is now; the changes are applied here. A block
+    /// change is an ordinary edit under `REACTION_PLAYER` (logged as "reaction"), as fire's and the
+    /// circuit's are; a state is set as a state. A reaction lights a cell only when `--fire` is on
+    /// (fire is off, nothing burns) and the plot rule allows it, with no igniter. A world with no
+    /// awake cell does no work.
+    fn reaction_one(&mut self, tick: u64) {
+        if self.reactions.is_empty() {
+            return;
+        }
+        let fire_on = self.cfg.fire;
+        let changes = {
+            let view = reactions::View { world: &self.world, palette: &self.cfg.palette, rules: &self.rules, table: &self.reaction_table };
+            let plots = &self.plots;
+            let may = |c: [i32; 3], account: Option<u64>| fire_on && may_burn(plots, c, account);
+            self.reactions.step(&view, &mut self.fire, tick, self.sim_seed, self.cfg.reaction_cap, &may)
+        };
+        let mut applied = Vec::new();
+        let mut burnt = Vec::new();
+        // block changes per chunk: a chunk changed by more than BULK_CHUNK goes out whole, below
+        let mut per_chunk: HashMap<ChunkKey, usize> = HashMap::new();
+        for change in changes {
+            match change {
+                reactions::Change::Block { cell, block } => {
+                    let key = ChunkKey::of(cell);
+                    let Ok(old) = self.world.edit(cell, block) else { continue };
+                    self.flora.invalidate_column(cell[0], cell[2]);
+                    self.seq += 1;
+                    self.log.push((self.seq, now_unix(), "reaction".into(), None, cell, old, block));
+                    self.dirty.insert(key);
+                    let now_secs = self.started.elapsed().as_secs_f64();
+                    self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
+                    self.snap_changed.insert(vox_format::zone_of(key));
+                    self.reactions.wake(cell);
+                    *per_chunk.entry(key).or_default() += 1;
+                    // a block that became air may have been holding a prop up, as a burnt one may
+                    if block == 0 && old != 0 {
+                        burnt.push(cell);
+                    }
+                    applied.push(Applied { seq: self.seq, player: wire::REACTION_PLAYER, id: 0, cell, block });
+                }
+                // a refused state (a full chunk) is not lost: its cell stays awake while its condition holds
+                reactions::Change::State { cell, kind, value } => {
+                    self.set_cell_state(cell, kind, value);
+                }
+                reactions::Change::Ignite { cell, value } => {
+                    if !self.kindle(cell, value) {
+                        self.fire.forget(cell);
+                    }
+                }
+            }
+        }
+        let bulk: HashSet<ChunkKey> = per_chunk.iter().filter(|(_, n)| **n > BULK_CHUNK).map(|(k, _)| *k).collect();
+        let applied: Vec<Applied> = applied.into_iter().filter(|a| !bulk.contains(&ChunkKey::of(a.cell))).collect();
+        for part in applied.chunks(FIRE_EDITS_PER_MESSAGE) {
+            self.broadcast_edits(part.to_vec());
+        }
+        let mut whole: Vec<ChunkKey> = bulk.into_iter().collect();
+        whole.sort();
+        for key in whole {
+            self.broadcast_chunk(key);
+        }
+        if !burnt.is_empty() {
+            self.drop_unsupported("reaction", None, burnt);
         }
     }
 
@@ -1431,6 +1512,7 @@ impl WorldState {
                     self.flora.invalidate_column(cell[0], cell[2]);
                     self.seq += 1;
                     self.log.push((self.seq, now_unix(), "fire".into(), None, cell, old, block));
+                    self.reactions.wake(cell);
                     self.dirty.insert(key);
                     let now_secs = self.started.elapsed().as_secs_f64();
                     self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
@@ -1621,6 +1703,7 @@ impl WorldState {
         self.flora.invalidate_column(c[0], c[2]);
         self.seq += 1;
         self.log.push((self.seq, now_unix(), "circuit".into(), None, c, old, block));
+        self.reactions.wake(c);
         self.dirty.insert(ChunkKey::of(c));
         let now_secs = self.started.elapsed().as_secs_f64();
         self.far.edit(c, |k| self.world.get(k), &self.cfg.far_classes, now_secs);
@@ -2945,6 +3028,7 @@ impl WorldState {
             }
             self.seq += 1;
             self.log.push((self.seq, now_unix(), job.name.clone(), job.account, cell, old, block));
+            self.reactions.wake(cell);
             let key = ChunkKey::of(cell);
             self.dirty.insert(key);
             let now_secs = self.started.elapsed().as_secs_f64();
@@ -3402,6 +3486,7 @@ impl WorldState {
                         self.seq += 1;
                         let a = Applied { seq: self.seq, player: p.id, id, cell, block };
                         self.log.push((self.seq, now_unix(), p.name.clone(), p.account, cell, old, block));
+                        self.reactions.wake(cell);
                         self.dirty.insert(ChunkKey::of(cell));
                         let now_secs = self.started.elapsed().as_secs_f64();
                         self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
@@ -4667,6 +4752,32 @@ fn env_at(weather: Option<&Weather>, over: Option<sim::Env>, k: ChunkKey, block_
     let at = [0usize, 1, 2].map(|i| (o[i] as f32 + mid) * block_size);
     let a = w.air(at);
     sim::Env::from_air(a.temperature, a.humidity, a.wind, a.rain)
+}
+
+/// The reaction rows the config's `reactions_json` gives, checked against the palette (with `air`)
+/// and the tags its blocks have. A file that does not check leaves the world with no reactions, and
+/// the reason is noted once at open, as the circuits do.
+fn reaction_table_for(cfg: &Config, rules: &sim::Rules) -> vox_core::reaction::Table {
+    let empty = vox_core::reaction::Table { rows: Vec::new() };
+    let Some(text) = cfg.reactions_json.as_deref() else { return empty };
+    let mut names = cfg.palette.clone();
+    names.push("air".to_string());
+    let mut tags: Vec<String> = Vec::new();
+    for i in 0..cfg.palette.len() {
+        let Ok(id) = u16::try_from(i + 1) else { break };
+        for t in rules.tags(id) {
+            if !tags.contains(t) {
+                tags.push(t.clone());
+            }
+        }
+    }
+    match vox_core::reaction::Table::parse(text, &names, &tags) {
+        Ok(table) => table,
+        Err(e) => {
+            eprintln!("{}: reactions: {e}; the world runs with no reactions", cfg.name);
+            empty
+        }
+    }
 }
 
 /// The plot rule for fire (docs/design/block-state.md §4): fire never enters a cell in a plot its

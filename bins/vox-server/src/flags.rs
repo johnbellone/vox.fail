@@ -13,7 +13,8 @@
 //!
 //! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3), `--snow off|on`
 //! (snow, §2), `--wet off|on` (wetness, §4), `--circuits off|on` and `--circuit-cap <1 to 16384>` (circuits,
-//! block-catalogue.md §8) are here too, so `vox-host` takes them for every world it runs.
+//! block-catalogue.md §8), `--reactions off|on` and `--reaction-cap <1 to 65536>` (reactions, §9) are here too,
+//! so `vox-host` takes them for every world it runs.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -25,6 +26,9 @@ const FIRE_CAP_MAX: usize = 4096;
 
 /// Most `Charged` states one circuit tick may set (`--circuit-cap`), as the design's range says.
 const CIRCUIT_CAP_MAX: usize = 16_384;
+
+/// Most awake cells one tick may examine (`--reaction-cap`); the range the flag accepts is 1 to this.
+const REACTION_CAP_MAX: usize = 65_536;
 
 /// Apply the shared flags in `args` to `cfg`. Call after `cfg.db` is set: the snapshots folder
 /// is named after it.
@@ -145,6 +149,18 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
             .ok()
             .filter(|n| (1..=CIRCUIT_CAP_MAX).contains(n))
             .ok_or_else(|| format!("--circuit-cap takes a number of cells from 1 to {CIRCUIT_CAP_MAX}, not {n}"))?;
+    }
+    match arg("--reactions").as_deref() {
+        None | Some("on") => cfg.reactions = true,
+        Some("off") => cfg.reactions = false,
+        Some(other) => return Err(format!("--reactions takes off or on, not {other}")),
+    }
+    if let Some(n) = arg("--reaction-cap") {
+        cfg.reaction_cap = n
+            .parse()
+            .ok()
+            .filter(|n| (1..=REACTION_CAP_MAX).contains(n))
+            .ok_or_else(|| format!("--reaction-cap takes a number of cells from 1 to {REACTION_CAP_MAX}, not {n}"))?;
     }
     Ok(())
 }

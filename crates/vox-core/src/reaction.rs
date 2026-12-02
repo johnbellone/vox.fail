@@ -98,6 +98,8 @@ pub struct Near {
 pub enum On {
     Cell,
     Near,
+    /// the cell one below the cell the row was decided on (a snow block's ground)
+    Below,
 }
 
 /// What an action does. Its own type, not the server's change: the server maps each outcome to
@@ -269,7 +271,8 @@ fn action_from(a: ActionFile, block_names: &[String]) -> Result<Action, String> 
     let on = match on.as_deref() {
         None | Some("cell") => On::Cell,
         Some("near") => On::Near,
-        Some(o) => return Err(format!("on must be \"cell\" or \"near\", not \"{o}\"")),
+        Some("below") => On::Below,
+        Some(o) => return Err(format!("on must be \"cell\", \"near\" or \"below\", not \"{o}\"")),
     };
     let chosen = [set_block.is_some(), set_state.is_some(), clear.is_some(), ignite.is_some()]
         .iter()
@@ -421,9 +424,12 @@ mod tests {
     fn reaction_empty_table_loads() {
         let t = parse(r#"{"version":1,"reactions":[]}"#).unwrap();
         assert!(t.rows.is_empty());
-        // the shipped file loads with no names, since it has no rows yet
-        let shipped = Table::parse(include_str!("../../../data/reactions.json"), &[], &[]).unwrap();
-        assert!(shipped.rows.is_empty());
+        // the shipped file loads against the real palette (plus air) and its seven starting rows
+        let mut names = crate::palette_names(include_str!("../../../data/blocks.json")).unwrap();
+        names.push("air".to_string());
+        let tags: Vec<String> = ["heat", "burnable", "cold", "liquid"].iter().map(|s| s.to_string()).collect();
+        let shipped = Table::parse(include_str!("../../../data/reactions.json"), &names, &tags).unwrap();
+        assert_eq!(shipped.rows.len(), 7);
     }
 
     #[test]
@@ -506,5 +512,14 @@ mod tests {
             "when":{"block":"magma"},"near":{"where":"faces","state":"wet","min":9,"max":8},
             "then":[{"ignite":true}]}]}"#;
         assert!(parse(bad_range).is_err());
+    }
+
+    #[test]
+    fn reaction_on_below_parses() {
+        let text = MAGMA.replace("\"then\":[{\"set_block\":\"basalt\"}]", "\"then\":[{\"set_state\":\"wet\",\"value\":8,\"on\":\"below\"}]");
+        let t = parse(&text).unwrap();
+        assert_eq!(t.rows[1].then, vec![Action { on: On::Below, outcome: Outcome::SetState(Kind::Wet, 8) }]);
+        let bad = MAGMA.replace("\"then\":[{\"set_block\":\"basalt\"}]", "\"then\":[{\"set_state\":\"wet\",\"value\":8,\"on\":\"up\"}]");
+        assert!(parse(&bad).unwrap_err().contains("below"));
     }
 }

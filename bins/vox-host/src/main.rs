@@ -67,6 +67,15 @@ async fn main() {
             None
         }
     };
+    // data/reactions.json beside blocks.json, as vox-server reads it: the same rows for every world
+    let reactions_path = blocks_path.with_file_name("reactions.json");
+    let reactions: Option<String> = match std::fs::read_to_string(&reactions_path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            eprintln!("vox-host: no {}: the worlds have no reactions", reactions_path.display());
+            None
+        }
+    };
     let works_path = blocks_path.with_file_name("works.json");
     let works = match std::fs::read_to_string(&works_path) {
         Ok(text) => vox_server::Works::parse(&text).unwrap_or_else(|e| {
@@ -81,6 +90,7 @@ async fn main() {
     let configure = |db: PathBuf, pal: Vec<String>| {
         let mut cfg = hosted_config(db, pal, &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
         cfg.circuits_json = circuits.clone();
+        cfg.reactions_json = reactions.clone();
         cfg.works = works.clone();
         cfg
     };

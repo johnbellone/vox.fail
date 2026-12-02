@@ -1,1 +1,35 @@
-{"version": 1, "reactions": []}
+{
+  "version": 1,
+  "reactions": [
+    { "id": "magma_meets_water_above", "salt": 100, "chance": 255,
+      "when": { "block": "magma" },
+      "near": { "where": "above", "block": "water" },
+      "then": [ { "set_block": "obsidian" } ] },
+    { "id": "magma_meets_water_beside", "salt": 101, "chance": 255,
+      "when": { "block": "magma" },
+      "near": { "where": "faces", "block": "water", "count": 1 },
+      "then": [ { "set_block": "basalt" } ] },
+    { "id": "snow_melts_by_heat", "salt": 102, "chance": 64,
+      "when": { "block": "snow" },
+      "near": { "where": "faces", "block": "tag:heat", "count": 1 },
+      "then": [ { "set_block": "air" },
+                { "set_state": "wet", "value": 8, "on": "below" } ] },
+    { "id": "snow_melts_by_flame", "salt": 103, "chance": 64,
+      "when": { "block": "snow" },
+      "near": { "where": "faces", "state": "burning", "count": 1 },
+      "then": [ { "set_block": "air" },
+                { "set_state": "wet", "value": 8, "on": "below" } ] },
+    { "id": "ice_melts", "salt": 104, "chance": 64,
+      "when": { "block": "ice" },
+      "near": { "where": "faces", "block": "tag:heat", "count": 1 },
+      "then": [ { "set_block": "water" } ] },
+    { "id": "dense_ice_melts", "salt": 105, "chance": 64,
+      "when": { "block": "dense_ice" },
+      "near": { "where": "faces", "block": "tag:heat", "count": 1 },
+      "then": [ { "set_block": "water" } ] },
+    { "id": "charge_ignites", "salt": 106, "chance": 32,
+      "when": { "state": "charged", "min": 1 },
+      "near": { "where": "faces", "block": "tag:burnable", "count": 1 },
+      "then": [ { "ignite": true, "on": "near" } ] }
+  ]
+}

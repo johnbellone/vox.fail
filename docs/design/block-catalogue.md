@@ -733,7 +733,7 @@ server maps an outcome to its own `Change`. A row looks like:
 - `near`: where a predicate must hold, `where` being `self` (the cell itself; no `count`),
   `faces` (6), `above`, `below` or `ten` (fire's ten cells, `REACH` in `sim.rs`), and `count` the
   least number of matching neighbours (0 means any; not used with `self`).
-- `then`: actions on the cell or, with `on: "near"`, on the neighbours that matched: `set_block`,
+- `then`: actions on the cell or, with `on: "near"`, on the neighbours that matched, or with `on: "below"`, on the cell below the cell (a snow block's ground; P8.6): `set_block`,
   `set_state`, `clear`, `ignite` (calls fire's `ignite`). No action sets `Charged`: reactions read
   it and never write it (section 8).
 - `chance` is out of 255 and is compared with `sim::roll(seed, tick, cell, salt)`; `salt` is
