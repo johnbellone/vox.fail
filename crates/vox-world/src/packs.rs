@@ -24,11 +24,13 @@ use crate::detail::Detail;
 use crate::files;
 use crate::materials::{PackFormat, effective_px, pick_format};
 
-/// The kinds this client reads from a pack. `shapes`, `reactions` and `materials` are not built
-/// yet (resource-packs.md, section 2), so no decoder for them exists and no entry of those kinds
-/// is fetched.
-pub const USED_KINDS: [Kind; 8] = [
+/// The kinds this client reads from a pack. `shapes` and `reactions` are not built yet
+/// (resource-packs.md, section 2), so no decoder for them exists and no entry of those kinds is
+/// fetched. `materials` is the texture pack's index: it is fetched so that `materials::network_set`
+/// can check its slots against `data/materials.json`.
+pub const USED_KINDS: [Kind; 9] = [
     Kind::Blocks,
+    Kind::Materials,
     Kind::Texture,
     Kind::Prop,
     Kind::Model,
@@ -179,6 +181,8 @@ struct Pack {
     next: usize,
     /// bytes of the world's budget this pack takes (set when its manifest is accepted)
     need: u64,
+    /// the verified manifest, kept once accepted, so the client can read a ready pack's entries
+    manifest: Option<Manifest>,
 }
 
 impl Pack {
@@ -193,6 +197,7 @@ impl Pack {
             wanted: Vec::new(),
             next: 0,
             need: 0,
+            manifest: None,
         })
     }
 }
@@ -274,6 +279,13 @@ impl PackFetch {
     /// Each pack of the list with its state, in list order.
     pub fn states(&self) -> impl Iterator<Item = (&PackUse, &PackState)> {
         self.packs.iter().map(|p| (&p.usage, &p.state))
+    }
+
+    /// The manifest of the first pack named `name` that is Ready, and its folder under
+    /// [`crate::files`] (`packs/<id>/`, the files it holds are checked and kept there).
+    pub fn ready_pack(&self, name: &str) -> Option<(String, &Manifest)> {
+        let p = self.packs.iter().find(|p| p.usage.name == name && p.state == PackState::Ready)?;
+        Some((pack_dir(p.id), p.manifest.as_ref()?))
     }
 
     /// Moves the fetch on as far as the fetcher's answers and the cache allow, then says where it
@@ -478,7 +490,9 @@ impl PackFetch {
         } else {
             PackState::Files { done: 0, total: p.wanted.len() }
         };
-        crate::note!("{} version {}: {} files to get", p.usage.name, v.manifest.version, p.wanted.len());
+        let version = v.manifest.version;
+        crate::note!("{} version {}: {} files to get", p.usage.name, version, p.wanted.len());
+        p.manifest = Some(v.manifest);
     }
 
     /// A verified file of pack `i` (the bytes are checked): it goes into [`crate::files`] under the
@@ -623,6 +637,12 @@ impl PackDriver {
             Ok(f) => self.fetch = Some(f),
             Err(e) => crate::note!("packs: {e}"),
         }
+    }
+
+    /// The folder and manifest of a ready pack named `name` in the world's list (see
+    /// [`PackFetch::ready_pack`]); none while no list is fetched.
+    pub fn ready_pack(&self, name: &str) -> Option<(String, &Manifest)> {
+        self.fetch.as_ref()?.ready_pack(name)
     }
 
     /// One step of the fetch (it never waits). A moved high-water mark is written, and the list's
@@ -896,7 +916,8 @@ mod select {
         let m = manifest();
         assert!(select(&m, Kind::Shapes, None, None).is_empty());
         assert!(select(&m, Kind::Reactions, None, None).is_empty());
-        assert!(select(&m, Kind::Materials, None, None).is_empty());
+        // materials is used now (the texture pack's index), so it is selected
+        assert_eq!(select(&m, Kind::Materials, None, None).len(), 1);
     }
 
     #[test]

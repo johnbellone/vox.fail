@@ -6,7 +6,8 @@
 //! `PackList` reads a pack list (`packs.json`), and `load_packs` reads one size and format's three
 //! packs from it, checked by hash before anything is decoded. `PackSwap` (run each frame by
 //! `swap_packs`) reads the list and this device's packs and swaps them in for the fallback arrays,
-//! then drops the fallback, so one size stays in memory.
+//! then drops the fallback, so one size stays in memory. `network_set` reads the same three arrays from
+//! the world's `vox-textures` pack, and `swap_packs` swaps in whichever set is read first.
 //!
 //! `build_fallback_arrays` builds the same three arrays on the CPU from the 128 px fallback PNGs
 //! (the ones in git), and the table texture (`table_texels`) from the index. `BlockExt` binds them.
@@ -15,7 +16,7 @@ use std::{collections::HashSet, path::Path};
 
 use bevy::{
     asset::{Assets, RenderAssetUsages},
-    ecs::system::{Local, Res, ResMut},
+    ecs::system::{Local, NonSendMut, Res, ResMut},
     image::{
         CompressedImageFormatSupport, CompressedImageFormats, Image, ImageAddressMode, ImageSampler, ImageSamplerDescriptor,
         ImageType,
@@ -24,6 +25,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension},
 };
 use serde::Deserialize;
+use vox_core::pack::{Kind as PackKind, Manifest, key_hex};
 
 /// The most material slots one array holds: wgpu's default `max_texture_array_layers`.
 pub const MAX_ROWS: usize = 256;
@@ -393,6 +395,52 @@ pub fn load_packs(
     decode_set(list, &set, [bytes[0].as_slice(), bytes[1].as_slice(), bytes[2].as_slice()], size, supported, materials)
 }
 
+/// The pack the world's network packs carry the block textures in (`resource-packs.md`, section 8;
+/// built by `tools/assets/pack_materials.sh`).
+pub const NETWORK_PACK: &str = "vox-textures";
+
+/// The colour, normal and data arrays of a network pack's set at this device's size and format, read
+/// from the pack's folder `dir` (`packs/<id>/`, whose files the fetch has checked). The pack's
+/// `materials.json` must read the same rows as the local index: its layers are the slots the blocks
+/// use, so a pack built from another index would put each texture on the wrong material. Any failure
+/// returns why; the caller keeps the fallback arrays.
+pub fn network_set(
+    m: &Manifest,
+    dir: &str,
+    px: u32,
+    fmt: PackFormat,
+    local: &MaterialIndex,
+    supported: CompressedImageFormats,
+    read: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Result<[Image; 3], String> {
+    let size = effective_px(px, fmt);
+    let found = crate::packs::texture_entries(m, px, fmt);
+    let materials = local.rows().len();
+    let mut set = Vec::with_capacity(3);
+    for (name, map) in [("colour", PackMap::Colour), ("normal", PackMap::Normal), ("data", PackMap::Data)] {
+        let path = format!("textures/{name}.{size}.{}.ktx2", fmt.as_str());
+        let e = found.iter().find(|e| e.path == path).ok_or_else(|| format!("{NETWORK_PACK} has no {path}"))?;
+        let entry = PackEntry { blake3: key_hex(&e.hash), bytes: e.len, format: fmt, layers: materials as u32, map, size };
+        set.push((path, entry));
+    }
+    if !m.entries.iter().any(|e| e.kind == PackKind::Materials && e.path == "materials.json") {
+        return Err(format!("{NETWORK_PACK} has no materials.json"));
+    }
+    let index = read(&format!("{dir}materials.json")).ok_or_else(|| format!("packs: can't read {dir}materials.json"))?;
+    let text = std::str::from_utf8(&index).map_err(|e| format!("packs: {NETWORK_PACK}'s materials.json: {e}"))?;
+    let theirs = MaterialIndex::parse(text)?;
+    if theirs.rows() != local.rows() {
+        return Err(format!("{NETWORK_PACK}'s materials.json differs from data/materials.json, so its layers would not match the blocks' slots"));
+    }
+    let bytes: Vec<Vec<u8>> = set
+        .iter()
+        .map(|(path, _)| read(&format!("{dir}{path}")).ok_or_else(|| format!("packs: can't read {dir}{path}")))
+        .collect::<Result<_, _>>()?;
+    let list = PackList { materials, packs: set.iter().map(|(_, e)| e.clone()).collect() };
+    let entries = [set[0].1.clone(), set[1].1.clone(), set[2].1.clone()];
+    decode_set(&list, &entries, [bytes[0].as_slice(), bytes[1].as_slice(), bytes[2].as_slice()], size, supported, materials)
+}
+
 /// Where the swap to the packs stands (`PackSwap`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SwapState {
@@ -533,21 +581,36 @@ impl PackSwap {
 }
 
 /// Swaps the world's block material from the fallback arrays to this device's packs, once they are
-/// read (`PackSwap::step`). The size is `Detail::texture_px` (512 when no `Detail` is inserted, the
-/// desktop's) and the format `pick_format` of the GPU's compressed formats (raw when the render
-/// plugin has not set them). The images are kept in the render world only, and the fallback images
-/// are removed from `Assets<Image>`, so one size stays in memory. Added next to `blocks::setup`; runs
-/// each frame until the swap is done. On the desktop a missing list or pack is final (the fallback
-/// arrays stay); in the browser it is fetched, and the swap gives up after `WAIT_FRAMES`.
+/// read. The size is `Detail::texture_px` (512 when no `Detail` is inserted, the desktop's) and the
+/// format `pick_format` of the GPU's compressed formats (raw when the render plugin has not set
+/// them). The images are kept in the render world only, and the fallback images are removed from
+/// `Assets<Image>`, so one size stays in memory. Added next to `blocks::setup`; runs each frame until
+/// the swap is done.
+///
+/// Two sources, one swap per session: the folder's packs (`PackSwap`, the list at [`PACK_LIST`]) are
+/// tried first in each frame, then the world's `vox-textures` pack once the driver has it ready
+/// ([`network_set`]). Whichever set is read first is swapped in, and nothing is swapped again. The
+/// larger set does not win: the folder's set is decided on the desktop's first frame, before a world's
+/// list can arrive, so a size comparison would need a second swap. A network set that fails keeps the
+/// fallback and is not tried again. On the desktop a missing folder list or pack is final (the
+/// fallback arrays stay); in the browser it is fetched, and the swap gives up after `WAIT_FRAMES`.
+#[allow(clippy::too_many_arguments)] // the system's parameters: one per resource it reads
 pub fn swap_packs(
     mut swap: Local<PackSwap>,
+    mut network_over: Local<bool>,
     blocks: Option<Res<crate::blocks::Blocks>>,
     detail: Option<Res<crate::detail::Detail>>,
     support: Option<Res<CompressedImageFormatSupport>>,
+    driver: Option<NonSendMut<crate::packs::PackDriver>>,
     mut images: ResMut<Assets<Image>>,
     mut block_mats: ResMut<Assets<crate::blocks::BlockMaterial>>,
 ) {
-    if swap.done() {
+    // one swap per session: a set that is loaded, from either source, is not replaced
+    if matches!(swap.state, SwapState::Loaded { .. }) {
+        return;
+    }
+    let folder_done = swap.done();
+    if folder_done && *network_over {
         return;
     }
     let Some(blocks) = blocks else { return };
@@ -556,23 +619,45 @@ pub fn swap_packs(
         return;
     }
     let base = crate::files::base();
-    let list = crate::files::read_string(&base.join(PACK_LIST));
     let supported = support.map_or(CompressedImageFormats::NONE, |s| s.0);
     let px = crate::detail::Detail::of(detail.as_deref()).texture_px;
-    let have = |p: &str| crate::files::exists(&base.join(p));
-    let read = |p: &str| crate::files::read(&base.join(p));
-    let want = |p: &str| crate::files::want(&base.join(p));
-    let Some(arrays) = swap.step(
-        list.as_deref(),
-        have,
-        read,
-        want,
-        cfg!(target_arch = "wasm32"),
-        px,
-        pick_format(supported),
-        supported,
-        blocks.materials.rows().len(),
-    ) else {
+    let fmt = pick_format(supported);
+    let mut arrays = None;
+    if !folder_done {
+        let list = crate::files::read_string(&base.join(PACK_LIST));
+        let have = |p: &str| crate::files::exists(&base.join(p));
+        let read = |p: &str| crate::files::read(&base.join(p));
+        let want = |p: &str| crate::files::want(&base.join(p));
+        arrays = swap.step(
+            list.as_deref(),
+            have,
+            read,
+            want,
+            cfg!(target_arch = "wasm32"),
+            px,
+            fmt,
+            supported,
+            blocks.materials.rows().len(),
+        );
+    }
+    if arrays.is_none()
+        && !*network_over
+        && let Some(driver) = driver.as_ref()
+        && let Some((dir, manifest)) = driver.ready_pack(NETWORK_PACK)
+    {
+        let read = |p: &str| crate::files::read(&base.join(p));
+        match network_set(manifest, &dir, px, fmt, &blocks.materials, supported, read) {
+            Ok(set) => {
+                swap.state = SwapState::Loaded { size: effective_px(px, fmt), format: fmt };
+                arrays = Some(set);
+            }
+            Err(e) => {
+                crate::note!("[blocks] {e}; the fallback arrays stay");
+                *network_over = true;
+            }
+        }
+    }
+    let Some(arrays) = arrays else {
         return;
     };
     let [colour, normal, data] = arrays.map(|mut img| {
@@ -1435,5 +1520,123 @@ mod tests {
         let (out, _) = step_once(&mut s, Some("{"), &std::collections::HashMap::new(), 128, PackFormat::Raw);
         assert!(out.is_none());
         assert!(matches!(s.state, SwapState::Failed(_)));
+    }
+
+    /// A network pack holding the fixture's raw 128 set and its `materials.json`, as the fetch would
+    /// have it: the manifest, and the file bytes keyed by `dir` and the entry's path.
+    fn network_pack(dir: &str) -> (Manifest, std::collections::HashMap<String, Vec<u8>>) {
+        let list = PackList::parse(PACKS).expect("fixture list");
+        let [c, n, d] = list.pack_names(128, PackFormat::Raw).expect("raw 128");
+        let mut files = std::collections::HashMap::new();
+        let mut entries = Vec::new();
+        let mut add = |path: String, kind: PackKind, format: &str, px: u16, bytes: Vec<u8>| {
+            entries.push(vox_core::pack::Entry {
+                path: path.clone(),
+                kind,
+                format: format.into(),
+                px,
+                len: bytes.len() as u64,
+                hash: *blake3::hash(&bytes).as_bytes(),
+            });
+            files.insert(format!("{dir}{path}"), bytes);
+        };
+        for (name, e) in [("colour", c), ("normal", n), ("data", d)] {
+            let bytes = std::fs::read(packs_dir().join(format!("{}.ktx2", e.blake3))).expect("fixture pack");
+            add(format!("textures/{name}.128.raw.ktx2"), PackKind::Texture, "ktx2-raw", 128, bytes);
+        }
+        add("materials.json".into(), PackKind::Materials, "json", 0, FIXTURE.as_bytes().to_vec());
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let m = Manifest {
+            format: vox_core::pack::FORMAT,
+            name: NETWORK_PACK.into(),
+            version: 1,
+            publisher: [7; 32],
+            depends: Vec::new(),
+            entries,
+            mirrors: Vec::new(),
+        };
+        (m, files)
+    }
+
+    #[test]
+    fn network_set_takes_the_three_entries_for_this_size_and_format() {
+        let dir = "packs/0a0a0a/";
+        let (m, files) = network_pack(dir);
+        let local = MaterialIndex::parse(FIXTURE).expect("fixture index");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let read = |p: &str| {
+            asked.borrow_mut().push(p.to_string());
+            files.get(p).cloned()
+        };
+        let [c, n, d] = network_set(&m, dir, 128, PackFormat::Raw, &local, CompressedImageFormats::NONE, read)
+            .expect("the network set");
+        let mut got = asked.into_inner();
+        got.sort();
+        let mut want: Vec<String> = ["colour", "normal", "data"].iter().map(|map| format!("{dir}textures/{map}.128.raw.ktx2")).collect();
+        want.push(format!("{dir}materials.json"));
+        want.sort();
+        assert_eq!(got, want, "the three maps at 128 raw, and the index");
+        for (img, format) in [
+            (&c, TextureFormat::Rgba8UnormSrgb),
+            (&n, TextureFormat::Rg8Unorm),
+            (&d, TextureFormat::Rgba8Unorm),
+        ] {
+            let s = img.texture_descriptor.size;
+            assert_eq!((s.width, s.height, s.depth_or_array_layers), (128, 128, 3));
+            assert_eq!(img.texture_descriptor.format, format);
+        }
+    }
+
+    #[test]
+    fn network_set_keeps_the_fallback_on_a_corrupt_file() {
+        let dir = "packs/0b0b0b/";
+        let (m, mut files) = network_pack(dir);
+        let local = MaterialIndex::parse(FIXTURE).expect("fixture index");
+        let key = format!("{dir}textures/colour.128.raw.ktx2");
+        let mid = files[&key].len() / 2;
+        files.get_mut(&key).expect("colour file")[mid] ^= 0x01;
+        let Err(err) = network_set(&m, dir, 128, PackFormat::Raw, &local, CompressedImageFormats::NONE, |p: &str| files.get(p).cloned()) else {
+            panic!("a corrupt file is refused");
+        };
+        assert!(err.contains("hashes to"), "{err}");
+    }
+
+    #[test]
+    fn network_set_refuses_a_materials_json_that_differs() {
+        let dir = "packs/0c0c0c/";
+        let (m, files) = network_pack(dir);
+        // the local index has one metallic value changed, so its rows are not the pack's rows
+        let local = MaterialIndex::parse(&FIXTURE.replacen("\"metallic\": 0.1", "\"metallic\": 0.2", 1)).expect("index");
+        let Err(err) = network_set(&m, dir, 128, PackFormat::Raw, &local, CompressedImageFormats::NONE, |p: &str| files.get(p).cloned()) else {
+            panic!("a different index is refused");
+        };
+        assert!(err.contains("differs"), "{err}");
+    }
+
+    #[test]
+    fn network_set_has_no_set_at_a_size_it_does_not_hold() {
+        let dir = "packs/0d0d0d/";
+        let (m, files) = network_pack(dir);
+        let local = MaterialIndex::parse(FIXTURE).expect("fixture index");
+        let Err(err) = network_set(&m, dir, 256, PackFormat::Bc, &local, CompressedImageFormats::NONE, |p: &str| files.get(p).cloned()) else {
+            panic!("there is no 256 bc set");
+        };
+        assert!(err.contains("has no textures/colour.256.bc.ktx2"), "{err}");
+    }
+
+    #[test]
+    fn network_set_reads_the_pack_folder() {
+        // the fetch keeps a ready pack's files under packs/<id>/ in crate::files
+        let dir = format!("packs/{}/", "7e".repeat(32));
+        let (m, files) = network_pack(&dir);
+        for (path, bytes) in &files {
+            crate::files::put(path, bytes.clone());
+        }
+        let local = MaterialIndex::parse(FIXTURE).expect("fixture index");
+        let read = |p: &str| crate::files::read(&crate::files::base().join(p));
+        let out = network_set(&m, &dir, 128, PackFormat::Raw, &local, CompressedImageFormats::NONE, read);
+        crate::files::forget(&dir);
+        let [c, ..] = out.expect("the set from the folder");
+        assert_eq!(c.texture_descriptor.format, TextureFormat::Rgba8UnormSrgb);
     }
 }
