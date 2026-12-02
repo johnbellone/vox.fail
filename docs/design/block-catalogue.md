@@ -315,10 +315,10 @@ light_blue, blue, purple, magenta, pink.
 | --- | --- | --- | --- | --- |
 | generator | a block that is always charged | cube | Metal | C G |
 | wire | carries charge, weaker with each block | one sixteenth high on the floor, connects | Metal (copper) | C |
-| relay | passes charge on after a delay of some sim ticks (which delays exist is decided in P7.8) | cube, 4 facings x its delays | Metal | C |
+| relay | passes charge on after a delay of some sim ticks (delays of 1, 2, 4 or 8 sim ticks) | cube, 4 facings x its delays | Metal | C |
 | inverter | charged when its input is not | cube, 4 facings | Metal | C |
 | gate_and, gate_or, gate_xor | logic: two inputs, one output | cube, 4 facings | Metal | C |
-| sensor | charged when a player is within a few blocks (range to decide) | cube | Metal | C |
+| sensor | charged when a player is within 8 blocks (`circuit::SENSOR_RANGE`) | cube | Metal | C |
 
 Also conducting, from the data tags and not as blocks of their own: any block with the `conducts`
 tag (metals, `water`), and any block whose top is `Wet` (section 9).
@@ -609,9 +609,9 @@ lower or upper half.
 
 **What a player does.** A new message `ToServer::Use { id, cell }` (protocol 15). The server
 checks reach (as an edit does, `Why::TooFar`), that the cell holds a usable block, and rights
-(a plot check; **to decide**: the recommendation is the same plot rule as an edit for levers and
-buttons, and open to everyone for doors and plates in a plot's public path; the lead decides,
-using `vox-core::entitle`). It then acts: flips a door or gate open or shut, flips a lever,
+(decided 2026-12-02: doors, gates, trapdoors, buttons and plates may be used by anyone who can
+reach them; levers need the same build rights as an edit, since they change a circuit lastingly;
+`bins/vox-server/src/works.rs`). It then acts: flips a door or gate open or shut, flips a lever,
 presses a button. The result comes back as ordinary `Edits` (the id changed) and `State` (power).
 `Use` is a new variant at the end of `ToServer` (older messages keep their numbers).
 
@@ -642,12 +642,12 @@ sensors) and are pure rules in `vox-core::circuit`:
   charged while another reaches it.
 - A source gives `Charged` its strength. A conductor passes strength minus one to its neighbours
   (the largest wins), so a wire's reach is bounded and a loop cannot run forever. The strength
-  range (a `CHARGE_MAX` constant) is **to decide in step P7.4**; it fits in the state's `u16`.
+  range is 1 to `CHARGE_MAX` = 15 (`vox-core::circuit`); it fits in the state's `u16`.
 - **Conductors are tags the solver reads.** A block with the data tag `conducts` (metals,
   `water`) is a conductor. So is a cell with `Wet` at 4 or more (`WET_NO_CATCH`'s number in
   `sim.rs`; the same threshold, so one fact about wetness). The solver reads `Wet` through a small
   trait of its own (section 10, step P7.4).
-- A relay passes its input on after a number of ticks set by which relay id it is (the choices are decided in step P7.8); an inverter and
+- A relay passes its input on after a number of ticks set by which relay id it is (1, 2, 4 or 8 ticks); an inverter and
   the gates are pure functions of their inputs one tick later. Delays are what makes clocks
   possible; they count sim ticks (500 ms).
 - **Order.** Each tick: fire, snow, wet (as now), then circuits, then reactions (section 9). Fixed
@@ -659,9 +659,10 @@ sensors) and are pure rules in `vox-core::circuit`:
 - **Deterministic.** The solve is double-buffered like fire: it reads the world as it is at the
   start of the tick and writes after, in cell order. No wall clock, no random numbers without
   `sim::roll`, no floats.
-- **Caps, like fire's.** `MAX_CHARGED` cells charged at once in a world (a number to decide in
-  step P7.4, as `MAX_BURNING` is 16384); `--circuit-cap N` bounds the cells a tick solves (a
-  rotating window, as `--fire-cap`); `--circuits off|on` (default on). A network that would
+- **Caps, like fire's.** `MAX_CHARGED` = 16384 cells charged at once in a world (as `MAX_BURNING`), and at most
+  `MAX_SOURCES` = 4096 sources a solve (cut in cell order); `--circuit-cap N` (1 to 16384,
+  default 4096) bounds the `Charged` states set a tick, and clears are never capped, so no charge
+  outlives its source; `--circuits off|on` (default on). A network that would
   exceed a cap is solved in a later tick, in a fixed rotation.
 - **Responsiveness. Recommendation:** a `Use` solves the network it touches at once, inside the
   message handler (bounded by the same cap), and the sim tick only advances timed parts (relays,
