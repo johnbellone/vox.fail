@@ -1,17 +1,25 @@
 import { describe, expect, test } from "bun:test";
 import {
   accountName,
+  changedSections,
   accountView,
   describeExit,
   describeUpdate,
   farFromRows,
   farValueOk,
+  inputForKeyCode,
+  inputLabel,
+  INPUTS_MAX,
   moveItem,
   newProfile,
   packNote,
   percent,
   playButton,
   selectedProfile,
+  settingsFarValueOk,
+  withInput,
+  withoutInput,
+  type GameSettings,
   type PackInfo,
   type Profiles,
   type VersionsState,
@@ -179,5 +187,77 @@ describe("profile helpers", () => {
     expect(selectedProfile(null)).toBeNull();
     expect(selectedProfile({ ...book, selected: "zz" })).toBeNull();
     expect(newProfile().id).toBe("");
+  });
+});
+
+describe("the game's input names", () => {
+  test("letters, digits and function keys are named as controls.json names them", () => {
+    expect(inputForKeyCode("KeyW")).toBe("key:W");
+    expect(inputForKeyCode("KeyZ")).toBe("key:Z");
+    expect(inputForKeyCode("Digit0")).toBe("key:0");
+    expect(inputForKeyCode("F1")).toBe("key:F1");
+    expect(inputForKeyCode("F10")).toBe("key:F10");
+  });
+
+  test("other keys use the game's names, not the DOM's", () => {
+    expect(inputForKeyCode("Escape")).toBe("key:Esc");
+    expect(inputForKeyCode("ShiftLeft")).toBe("key:Shift");
+    expect(inputForKeyCode("ShiftRight")).toBe("key:Right Shift");
+    expect(inputForKeyCode("ControlLeft")).toBe("key:Ctrl");
+    expect(inputForKeyCode("ArrowUp")).toBe("key:Up");
+    expect(inputForKeyCode("PageDown")).toBe("key:Page Down");
+    expect(inputForKeyCode("Backquote")).toBe("key:`");
+    expect(inputForKeyCode("Backslash")).toBe("key:\\");
+    expect(inputForKeyCode("Space")).toBe("key:Space");
+  });
+
+  test("keys the game cannot name are refused", () => {
+    for (const code of ["Digit1", "Numpad1", "AltRight", "MetaLeft", "F11", "F0", "KeyWW", "Key1", "ContextMenu", "", "toString", "__proto__"]) {
+      expect(inputForKeyCode(code)).toBeNull();
+    }
+  });
+
+  test("a label drops the kind", () => {
+    expect(inputLabel("key:Space")).toBe("Space");
+    expect(inputLabel("mouse:Left click")).toBe("Left click");
+    expect(inputLabel("key:`")).toBe("`");
+  });
+
+  test("an input is added once, up to the limit, and removed by name", () => {
+    expect(withInput(undefined, "key:A")).toEqual(["key:A"]);
+    expect(withInput(["key:A"], "key:A")).toEqual(["key:A"]);
+    expect(withInput(["key:A"], "key:B")).toEqual(["key:A", "key:B"]);
+    const full = Array.from({ length: INPUTS_MAX }, (_, i) => `key:F${i + 1}`);
+    expect(withInput(full, "key:Z")).toEqual(full);
+    expect(withoutInput(["key:A", "key:B"], "key:A")).toEqual(["key:B"]);
+    expect(withoutInput(undefined, "key:A")).toEqual([]);
+  });
+
+  test("a graphics far value may hold letters", () => {
+    expect(settingsFarValueOk("false")).toBe(true);
+    expect(settingsFarValueOk("0.5")).toBe(true);
+    expect(settingsFarValueOk("")).toBe(false);
+    expect(settingsFarValueOk("1 2")).toBe(false);
+    expect(settingsFarValueOk("x".repeat(17))).toBe(false);
+  });
+});
+
+describe("changedSections", () => {
+  const base: GameSettings = {
+    graphics: { detail: null, intro: null, far: {} },
+    controls: { version: 1, keyboard: {}, gamepad: {}, settings: { mouse_look: 0.005, stick_look: 2.6, invert_y: false, dead_zone: 0.2, nintendo_confirm: false } },
+    voice: { enabled: true, device_in: null, device_out: null, in_gain: 1, out_gain: 1, ptt: false, channel: 0 },
+  };
+
+  test("nothing edited is nothing to send", () => {
+    expect(changedSections(structuredClone(base), base)).toEqual({});
+  });
+
+  test("only the edited sections are sent", () => {
+    const now = structuredClone(base);
+    now.graphics.detail = "mobile";
+    expect(changedSections(now, base)).toEqual({ graphics: now.graphics });
+    now.voice.ptt = true;
+    expect(Object.keys(changedSections(now, base))).toEqual(["graphics", "voice"]);
   });
 });

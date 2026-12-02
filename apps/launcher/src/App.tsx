@@ -1,5 +1,6 @@
-// The launcher's one window: the version and platform, the launcher's own update, and three tabs:
-// Play (Play.tsx: installs and starts the game), Profiles (Profiles.tsx) and Packs (Packs.tsx).
+// The launcher's one window: the version and platform, the launcher's own update, and four tabs:
+// Play (Play.tsx: installs and starts the game), Profiles (Profiles.tsx), Settings (Settings.tsx: the
+// game's own files) and Packs (Packs.tsx).
 
 import { Alert, Button, Container, Group, Paper, Stack, Tabs, Text, Title } from "@mantine/core";
 import { useCallback, useEffect, useState } from "react";
@@ -20,6 +21,7 @@ import { Account, type AccountStatus } from "./Account";
 import { Packs } from "./Packs";
 import { Play } from "./Play";
 import { Profiles } from "./Profiles";
+import { Settings } from "./Settings";
 
 export function App() {
   const [info, setInfo] = useState<LauncherInfo | null>(null);
@@ -33,6 +35,7 @@ export function App() {
   const [packs, setPacks] = useState<PackInfo[]>([]);
   const [protocol, setProtocol] = useState<number | null>(null);
   const [running, setRunning] = useState(false);
+  const [tab, setTab] = useState<string | null>("play");
 
   useEffect(() => {
     launcherInfo().then(setInfo).catch((e: unknown) => setError(String(e)));
@@ -116,10 +119,11 @@ export function App() {
           </Stack>
         </Paper>
 
-        <Tabs defaultValue="play" keepMounted>
+        <Tabs value={tab} onChange={setTab} keepMounted>
           <Tabs.List mb="md">
             <Tabs.Tab value="play">Play</Tabs.Tab>
             <Tabs.Tab value="profiles">Profiles</Tabs.Tab>
+            <Tabs.Tab value="settings">Settings</Tabs.Tab>
             <Tabs.Tab value="packs">Packs</Tabs.Tab>
           </Tabs.List>
           {/* Kept mounted: the Play panel holds the game's output and the install's progress. */}
@@ -136,6 +140,9 @@ export function App() {
           </Tabs.Panel>
           <Tabs.Panel value="profiles">
             {book && <Profiles book={book} packs={packs} protocol={protocol} running={running} onBook={setBook} onError={setError} />}
+          </Tabs.Panel>
+          <Tabs.Panel value="settings">
+            {book && <Settings book={book} active={tab === "settings"} running={running} onError={setError} />}
           </Tabs.Panel>
           <Tabs.Panel value="packs">
             <Packs packs={packs} protocol={protocol} running={running} onPacks={setPacks} onBook={setBook} onError={setError} />

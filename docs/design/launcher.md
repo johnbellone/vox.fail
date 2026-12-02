@@ -326,8 +326,46 @@ variable that is given wins.
 wins over it, so a profile can have its own folder and pack sets don't mix. The launcher does not
 pass it yet.
 
+### The launcher's settings tab (as built, 7c)
+
+The Settings tab edits the three files in the folder a profile uses: its `game_dir`, else the
+player's folder (the rule Play uses for `VOX_HOME`). The page calls `get_game_settings(profile_id)` and
+`save_game_settings(profile_id, changes)` (`bins/vox-launcher/src/settings.rs`, through
+`vox-settings`); neither needs a plugin permission.
+
+- **Graphics:** the detail select, the intro switch and a table of the far keys. A profile's own
+  `detail`, far settings (key by key) and `intro: false` still win at start, because they become
+  flags and the client lets a flag win over `settings.toml`; the page says so beside the section.
+- **Controls:** a table of the actions (`vox_world::input::Action::ALL`) with their keyboard and mouse
+  inputs and their gamepad inputs. An input can be cleared. Add key waits for the next key press and
+  names it from the DOM's `KeyboardEvent.code` (`KeyW` is `key:W`, `Escape` is `key:Esc`); a key the
+  game has no name for (`bindings.rs`'s `KEYS`) is refused. Mouse buttons and gamepad buttons come
+  from a list. An action with no entry keeps the game's own inputs; adding one to it replaces the
+  game's own for that device. Use the game's own deletes an action's entry; clearing every input
+  leaves the action with none. How the controls feel (look speeds, dead zone) is kept as it was read.
+- **Voice:** voice on, push to talk, channel (nearby or raid party), the microphone gain (0 to 4), the
+  volume (0 to 1) and the device names as text.
+- **Checks, in Rust:** a save is refused whole, and nothing is written, if any field fails: the detail
+  and far keys and values (`Graphics::sanitized`), an action the game does not know, an input that is
+  not `key:`, `mouse:` or `pad:` followed by a name the game has (at most eight per action and device),
+  a gain that is not finite or out of range, a channel the game does not know. Device names lose
+  control characters and outer spaces. A file is written only when its content changed. On load, an
+  action or input the launcher does not know (from a newer game) is left out and reported; saving
+  the controls then removes it from the file. Controls are always saved with `version` 1 (the game's
+  `LAYOUT`; a test reads it), because the game runs its migration on older files and that puts back
+  wheel and voice bindings a player cleared.
+- **Staying current:** the game saves these files too. The page reads them when the tab is shown and
+  when the game stops, and keeps a section the player has edited while it takes the others as the files
+  now are. A read whose profile or folder was changed meanwhile is ignored. A save sends only the
+  sections the player edited (`changes`: `graphics`, `controls`, `voice`, each optional), so an older
+  copy of another section is never written back.
+- **While the game runs:** a save is refused (the game saves these files itself), under the same lock
+  that keeps a start from beginning during the write.
+- The launcher's lists of action, key, mouse, gamepad, detail and far names are copies; a test reads
+  `vox-world`'s source and `apps/launcher/src/api.ts` and fails if they drift.
+
 ### Later
-- The launcher's form for these files (7c), and audio settings beyond voice.
+- Audio settings beyond voice, and passing `--data-dir` from the launcher.
 
 ## Packs
 
@@ -456,4 +494,4 @@ not run on a real tag yet):
    the scheme moves off the client's Info.plist.
 5. **Resource packs:** (built: `--pack`, the pack format, local install and per-profile use; not built: the registry)
 6. **Content packs:** the palette design, `required_packs`, the registry and review.
-7. **Settings:** `settings.toml`, `--data-dir`, bindings in the launcher.
+7. **Settings:** (built: `settings.toml`, `--data-dir`, bindings, voice and graphics in the launcher) the launcher does not pass `--data-dir` yet.

@@ -24,6 +24,10 @@ The page calls only the commands in `bins/vox-launcher/src/lib.rs` (`src/api.ts`
 - `versions_state`, `install_channel`, `start_game`, `game_log_tail`: the game (`src/Play.tsx`).
 - `list_profiles`, `save_profile`, `delete_profile`, `select_profile`: profiles, which decide the
   channel and the flags the game starts with (`src/Profiles.tsx`; the picker is in `src/Play.tsx`).
+- `get_game_settings`, `save_game_settings`: the settings files the game keeps in a profile's game folder
+  (or the player's folder), through the `vox-settings` crate (`src/Settings.tsx`): graphics in
+  `settings.toml`, key and button bindings in `controls.json`, `voice.json`. A save is checked in
+  Rust and refused while the game runs.
 - `list_packs`, `add_pack`, `remove_pack`: resource packs (`src/Packs.tsx`). `add_pack` opens the
   file dialog from Rust, so the page needs no dialog permission.
 - `account_state`, `sign_in`, `cancel_sign_in`, `sign_out`: the account (`src/Account.tsx`). Sign-in

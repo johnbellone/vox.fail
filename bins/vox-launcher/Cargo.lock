@@ -5323,7 +5323,17 @@ dependencies = [
  "url",
  "vox-dist",
  "vox-format",
+ "vox-settings",
  "zip 2.6.1",
+]
+
+[[package]]
+name = "vox-settings"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

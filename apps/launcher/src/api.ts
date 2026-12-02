@@ -323,3 +323,205 @@ export function packNote(pack: PackInfo, protocol: number | null): string | null
   if (protocol >= pack.protocol_min && protocol <= pack.protocol_max) return null;
   return "may not work with this version";
 }
+
+// ---- the game's settings files (bins/vox-launcher/src/settings.rs)
+
+/** The graphics part of settings.toml. null is "the game decides". */
+export interface GraphicsSettings {
+  detail: string | null;
+  intro: boolean | null;
+  far: Record<string, string>;
+}
+
+/** controls.json: inputs by action name, as `key:Space`, `mouse:Left click` or `pad:South`. */
+export interface ControlsFile {
+  version: number;
+  keyboard: Record<string, string[]>;
+  gamepad: Record<string, string[]>;
+  /** How the controls feel; the page keeps it as it was read. */
+  settings: {
+    mouse_look: number;
+    stick_look: number;
+    invert_y: boolean;
+    dead_zone: number;
+    nintendo_confirm: boolean;
+  };
+}
+
+/** voice.json. Channel 0 is people nearby, 1 is your raid party. */
+export interface VoiceSettings {
+  enabled: boolean;
+  device_in: string | null;
+  device_out: string | null;
+  in_gain: number;
+  out_gain: number;
+  ptt: boolean;
+  channel: number;
+}
+
+export interface GameSettings {
+  graphics: GraphicsSettings;
+  controls: ControlsFile;
+  voice: VoiceSettings;
+}
+
+/** What get_game_settings and save_game_settings return. */
+export interface LoadedSettings {
+  /** The game folder that was read. */
+  folder: string;
+  settings: GameSettings;
+  /** What was wrong with the files; the wrong parts were left out. */
+  problems: string[];
+}
+
+/** Reads the settings the game keeps in a profile's game folder. */
+export function getGameSettings(profileId: string): Promise<LoadedSettings> {
+  return invoke<LoadedSettings>("get_game_settings", { profileId });
+}
+
+/** The sections of the settings that were edited; the others are left as the files have them. */
+export type SettingsChanges = Partial<GameSettings>;
+
+/** The sections of `now` that differ from `before`. Sending only these keeps an older copy of a section (the game may have saved it since) from being written back. */
+export function changedSections(now: GameSettings, before: GameSettings): SettingsChanges {
+  const changes: SettingsChanges = {};
+  if (JSON.stringify(now.graphics) !== JSON.stringify(before.graphics)) changes.graphics = now.graphics;
+  if (JSON.stringify(now.controls) !== JSON.stringify(before.controls)) changes.controls = now.controls;
+  if (JSON.stringify(now.voice) !== JSON.stringify(before.voice)) changes.voice = now.voice;
+  return changes;
+}
+
+/** Checks and saves the edited sections. Rejects with the reason, also while the game runs. */
+export function saveGameSettings(profileId: string, changes: SettingsChanges): Promise<LoadedSettings> {
+  return invoke<LoadedSettings>("save_game_settings", { profileId, changes });
+}
+
+/** The actions controls.json names (vox-world's Action::ALL), in the order the game lists them. */
+export const ACTIONS = [
+  "Forward",
+  "Backward",
+  "Left",
+  "Right",
+  "Jump",
+  "Down",
+  "Sprint",
+  "Break",
+  "Place",
+  "Pick",
+  "HotbarNext",
+  "HotbarPrev",
+  "Inventory",
+  "Menu",
+  "Chat",
+  "View",
+  "Fly",
+  "Confirm",
+  "Back",
+  "TabNext",
+  "TabPrev",
+  "Alternate",
+  "QuickWheel",
+  "EmoteWheel",
+  "LockOn",
+  "PushToTalk",
+  "VoiceChannel",
+];
+
+/** The mouse buttons the game can bind, by name. */
+export const MOUSE_NAMES = ["Left click", "Right click", "Middle click", "Mouse back", "Mouse forward"];
+
+/** The gamepad buttons the game can bind, by name. */
+export const PAD_NAMES = [
+  "South",
+  "East",
+  "West",
+  "North",
+  "LeftBumper",
+  "RightBumper",
+  "LeftTrigger",
+  "RightTrigger",
+  "LeftStick",
+  "RightStick",
+  "Select",
+  "Start",
+  "DPadUp",
+  "DPadDown",
+  "DPadLeft",
+  "DPadRight",
+];
+
+/** The keys the game can bind that are not a letter or F1 to F10, by DOM KeyboardEvent.code. */
+const KEY_NAMES: Record<string, string> = {
+  Digit0: "0",
+  Space: "Space",
+  Enter: "Enter",
+  Escape: "Esc",
+  Backspace: "Backspace",
+  Tab: "Tab",
+  ShiftLeft: "Shift",
+  ShiftRight: "Right Shift",
+  ControlLeft: "Ctrl",
+  ControlRight: "Right Ctrl",
+  AltLeft: "Alt",
+  CapsLock: "Caps Lock",
+  PageUp: "Page Up",
+  PageDown: "Page Down",
+  Home: "Home",
+  End: "End",
+  Insert: "Insert",
+  Delete: "Delete",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Backquote: "`",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Semicolon: ";",
+  Quote: "'",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+  Backslash: "\\",
+};
+
+/**
+ * The controls.json input for a DOM KeyboardEvent.code (`KeyW` is `key:W`), or null for a key the
+ * game has no name for (the number row but 0, the numpad, the right Alt and so on).
+ */
+export function inputForKeyCode(code: string): string | null {
+  const letter = /^Key([A-Z])$/.exec(code);
+  if (letter) return `key:${letter[1]}`;
+  const fn = /^F(10|[1-9])$/.exec(code);
+  if (fn) return `key:F${fn[1]}`;
+  const name = Object.hasOwn(KEY_NAMES, code) ? KEY_NAMES[code] : undefined;
+  return name === undefined ? null : `key:${name}`;
+}
+
+/** An input as a player reads it: `key:Space` is `Space`. */
+export function inputLabel(input: string): string {
+  const colon = input.indexOf(":");
+  return colon < 0 ? input : input.slice(colon + 1);
+}
+
+/** The most inputs one action may have on one device (Rust checks again). */
+export const INPUTS_MAX = 8;
+
+/** `inputs` with `input` added once, unless the list is full. */
+export function withInput(inputs: string[] | undefined, input: string): string[] {
+  const list = inputs ?? [];
+  if (list.includes(input) || list.length >= INPUTS_MAX) return list;
+  return [...list, input];
+}
+
+/** `inputs` without `input`. */
+export function withoutInput(inputs: string[] | undefined, input: string): string[] {
+  return (inputs ?? []).filter((i) => i !== input);
+}
+
+/** Whether a far setting's value in settings.toml is acceptable: 1 to 16 letters, digits or dots. */
+export function settingsFarValueOk(value: string): boolean {
+  return /^[0-9A-Za-z.]{1,16}$/.test(value);
+}

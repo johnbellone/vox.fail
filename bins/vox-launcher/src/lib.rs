@@ -4,14 +4,16 @@
 //! capabilities/default.json); the updater, opener and deep-link plugins and every download are
 //! Rust only, so the page never reaches the network itself. The downloads are in `dl`, the game
 //! process in `game`, the sign-in, the keychain and `vox://` links in `account`, the profiles
-//! that decide how the game starts in `profiles`, and the resource packs in `packs` (the file
-//! dialog that adds one is opened from Rust here, so the page needs no dialog permission).
+//! that decide how the game starts in `profiles`, the game's own settings files in `settings`, and
+//! the resource packs in `packs` (the file dialog that adds one is opened from Rust here, so the
+//! page needs no dialog permission).
 
 pub mod account;
 pub mod dl;
 pub mod game;
 pub mod packs;
 pub mod profiles;
+pub mod settings;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -527,6 +529,61 @@ fn select_profile(
     profiles::select(&root, &id, &|m| log_line(&app, m))
 }
 
+/// The folder the game keeps its settings in for a profile: its game folder, else the player's
+/// folder (the rule `start_channel` uses for `VOX_HOME`).
+fn settings_folder(app: &AppHandle, launcher: &Launcher, profile_id: &str) -> Result<PathBuf, String> {
+    let book = {
+        let _store = store_lock(launcher);
+        profiles::load(&data_dir(app)?, &|m| log_line(app, m))
+    };
+    settings::folder_for(&book, profile_id, &game::player_dir()?)
+}
+
+/// The settings the game keeps in a profile's folder: graphics, controls and voice.
+#[tauri::command]
+fn get_game_settings(
+    app: AppHandle,
+    launcher: tauri::State<Launcher>,
+    profile_id: String,
+) -> Result<settings::Loaded, String> {
+    let dir = settings_folder(&app, &launcher, &profile_id)?;
+    Ok(settings::load(&dir))
+}
+
+/// Checks and saves the sections of a profile's game settings the page edited. Answers with the files read back.
+#[tauri::command]
+fn save_game_settings(
+    app: AppHandle,
+    launcher: tauri::State<Launcher>,
+    profile_id: String,
+    changes: settings::Changes,
+) -> Result<settings::Loaded, String> {
+    let dir = settings_folder(&app, &launcher, &profile_id)?;
+    save_settings_in(&launcher, &dir, changes).map_err(|e| fail(&app, "save settings", e))
+}
+
+/// The part of `save_game_settings` that can be tested without the app. Not while the game runs:
+/// it saves these files itself and would overwrite the change, or be read half-written. The
+/// install lock is the one `start_channel` holds until the start is recorded, so a start cannot
+/// begin during the write.
+fn save_settings_in(
+    launcher: &Launcher,
+    dir: &std::path::Path,
+    changed: settings::Changes,
+) -> Result<settings::Loaded, String> {
+    let _one_at_a_time = match launcher.install.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            return Err("the game is starting or an install is running; try again".into());
+        }
+    };
+    if launcher.game.is_running() {
+        return Err("close the game before changing its settings".to_string());
+    }
+    settings::save(dir, changed)
+}
+
 /// The installed resource packs.
 #[tauri::command]
 fn list_packs(app: AppHandle, launcher: tauri::State<Launcher>) -> Result<Vec<packs::PackInfo>, String> {
@@ -640,6 +697,8 @@ pub fn run() {
             save_profile,
             delete_profile,
             select_profile,
+            get_game_settings,
+            save_game_settings,
             list_packs,
             add_pack,
             remove_pack,
@@ -724,6 +783,8 @@ mod tests {
             "allow-save-profile",
             "allow-delete-profile",
             "allow-select-profile",
+            "allow-get-game-settings",
+            "allow-save-game-settings",
             "allow-list-packs",
             "allow-add-pack",
             "allow-remove-pack",
@@ -785,6 +846,37 @@ mod tests {
                 "the page may use {plugin}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_not_saved_while_the_game_runs() {
+        let dir = std::env::temp_dir().join(format!("vox-launcher-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let changed = settings::Changes {
+            graphics: Some(settings::GraphicsForm { detail: Some("mobile".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let launcher = Launcher::default();
+        // idle: saved
+        assert!(save_settings_in(&launcher, &dir, changed.clone()).is_ok());
+        assert!(dir.join("settings.toml").exists());
+        std::fs::remove_file(dir.join("settings.toml")).unwrap();
+        // an install or a start holds the lock: refused
+        {
+            let _install = launcher.install.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(save_settings_in(&launcher, &dir, changed.clone()).is_err());
+        }
+        // running: refused
+        let sink: Arc<dyn Fn(game::Event) + Send + Sync> = Arc::new(|_| {});
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 1"]);
+        launcher.game.start(cmd, sink).unwrap();
+        let err = save_settings_in(&launcher, &dir, changed).unwrap_err();
+        assert!(err.contains("close the game"), "{err}");
+        assert!(!dir.join("settings.toml").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

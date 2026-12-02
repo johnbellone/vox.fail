@@ -18,6 +18,8 @@
     "allow-save-profile",
     "allow-delete-profile",
     "allow-select-profile",
+    "allow-get-game-settings",
+    "allow-save-game-settings",
     "allow-list-packs",
     "allow-add-pack",
     "allow-remove-pack",

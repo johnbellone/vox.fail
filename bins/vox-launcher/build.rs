@@ -15,6 +15,8 @@ fn main() {
             "save_profile",
             "delete_profile",
             "select_profile",
+            "get_game_settings",
+            "save_game_settings",
             "list_packs",
             "add_pack",
             "remove_pack",
