@@ -3,10 +3,14 @@
 //! person reads the list and picks the tile for the place's `tile` in `world.ron`.
 //!
 //! Run it with `cargo run --release -p vox-core --example planet_landing -- --seed 7 --size 200x200`.
-//! Flags, both optional:
+//! Flags, all optional:
 //!
 //! - `--seed N` (default 7);
-//! - `--size WxH` in tiles (default 200x200, as `Planet::new` takes it).
+//! - `--size WxH` in tiles (default 200x200, as `Planet::new` takes it);
+//! - `--height I,J X,Z` prints the natural ground at block (X, Z) of tile (I, J) instead of the
+//!   list: the height, the water, the biome, and whether it is ice or river. Use it to set a
+//!   place's `y` in `world.ron` (`y` = height minus the place's `floor`), as the planet's own
+//!   rule does when `y` is left out.
 //!
 //! A tile's centre is its block (0, 0), which is map block `(i * TILE, j * TILE)`. A candidate
 //! has a meadow or forest centre, is not ice and not in a river, and lies between 25 and 50
@@ -20,6 +24,13 @@ use vox_core::BLOCK_M;
 use vox_core::biome;
 use vox_core::planet::{Params, Planet};
 use vox_core::terrain::TILE;
+
+/// What the command line asks for: the list, or one column's ground.
+enum Mode {
+    List,
+    /// The tile and the offset in it, as `(i, j)` and `(x, z)`.
+    Height { tile: [i32; 2], at: [i32; 2] },
+}
 
 /// How many tiles are printed.
 const SHOW: usize = 20;
@@ -40,7 +51,11 @@ struct Candidate {
 }
 
 fn main() -> ExitCode {
-    match parse(std::env::args().skip(1)).and_then(|(seed, size)| run(seed, size)) {
+    let result = parse(std::env::args().skip(1)).and_then(|(seed, size, mode)| match mode {
+        Mode::List => run(seed, size),
+        Mode::Height { tile, at } => height(seed, size, tile, at),
+    });
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("planet_landing: {e}");
@@ -49,10 +64,19 @@ fn main() -> ExitCode {
     }
 }
 
-/// The seed and size from the command line; the defaults are 7 and 200x200.
-fn parse(args: impl IntoIterator<Item = String>) -> Result<(u64, [i32; 2]), String> {
+/// Two whole numbers joined by a comma, as `I,J`.
+fn pair(v: &str, flag: &str) -> Result<[i32; 2], String> {
+    let (a, b) = v.split_once(',').ok_or(format!("{flag} {v}: expected I,J"))?;
+    let a = a.parse().map_err(|_| format!("{flag} {v}: not a whole number"))?;
+    let b = b.parse().map_err(|_| format!("{flag} {v}: not a whole number"))?;
+    Ok([a, b])
+}
+
+/// The seed, size and mode from the command line; the defaults are 7, 200x200 and the list.
+fn parse(args: impl IntoIterator<Item = String>) -> Result<(u64, [i32; 2], Mode), String> {
     let mut seed = 7u64;
     let mut size = [200, 200];
+    let mut mode = Mode::List;
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -68,10 +92,38 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<(u64, [i32; 2]), Stri
                     h.parse().map_err(|_| format!("--size {v}: height isn't a whole number"))?,
                 ];
             }
+            "--height" => {
+                let tile = args.next().ok_or("--height needs a tile, I,J, and an offset, X,Z")?;
+                let at = args.next().ok_or("--height needs an offset, X,Z, after the tile")?;
+                mode = Mode::Height { tile: pair(&tile, "--height")?, at: pair(&at, "--height")? };
+            }
             other => return Err(format!("unknown flag {other}")),
         }
     }
-    Ok((seed, size))
+    Ok((seed, size, mode))
+}
+
+/// Prints the natural ground of one column: the planet's own ground with no place set in it,
+/// which is what a place's `y` is measured from.
+fn height(seed: u64, size: [i32; 2], tile: [i32; 2], at: [i32; 2]) -> Result<(), String> {
+    if tile[0] < 0 || tile[1] < 0 || tile[0] >= size[0] || tile[1] >= size[1] {
+        return Err(format!("tile {},{} is off the {}x{} map", tile[0], tile[1], size[0], size[1]));
+    }
+    let planet = Planet::new(seed, size, Params::default())?;
+    let x = tile[0] * TILE + at[0];
+    let z = tile[1] * TILE + at[1];
+    let c = planet.natural_column(x, z);
+    let name = biome::table().get(c.biome).id.clone();
+    println!("planet seed {seed}, tile ({},{}) at ({},{}) is map block ({x},{z})", tile[0], tile[1], at[0], at[1]);
+    println!(
+        "height {} blocks ({:.2} m), water {}, biome {name}, ice {}, river {}",
+        c.height,
+        c.height as f32 * BLOCK_M,
+        c.water,
+        c.ice,
+        c.river
+    );
+    Ok(())
 }
 
 fn run(seed: u64, size: [i32; 2]) -> Result<(), String> {

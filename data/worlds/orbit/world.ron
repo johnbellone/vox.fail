@@ -1,6 +1,6 @@
 (
     name: "Orbit",
-    about: "A station 250 km above the planet, which turns slowly beneath it: the Hub under its glass dome (the Down Gate back to the dark sea, the Ember Gate to the islands; you arrive here from Limbo), a truss east and west with solar wings and radiators, a habitat at each end, and a lander docked to the north. Black sky, hard sunlight, stars. Made by tools/assets/build_orbit.py.",
+    about: "A station 250 km above the planet, which turns slowly beneath it: the Hub under its glass dome (the Down Gate back to the dark sea, the Ember Gate to the islands, the Planet Gate down to the planet\'s yard; you arrive here from Limbo), a truss east and west with solar wings and radiators, a habitat at each end, and a lander docked to the north. Black sky, hard sunlight, stars. Made by tools/assets/build_orbit.py.",
     bounds: None,
     palette: [
         "grass",
@@ -57,6 +57,19 @@
             to: Url(
                 url: ":7783",
                 arrive: (17.0, 0.0, 0.0),
+            ),
+            key: None,
+        )),
+        Portal((
+            name: "home",
+            at: (0.0, 0.0, -27.0),
+            axis: Z,
+            size: (16.0, 28.0),
+            yaw: 0.0,
+            level: "yard",
+            to: Url(
+                url: ":7781",
+                arrive: (0.0, 21.0, 19.0),
             ),
             key: None,
         )),

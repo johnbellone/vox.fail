@@ -3,7 +3,8 @@
 
     the Hub          where you arrive from Limbo: a deck under a glass dome open at its crown,
                      its outer ring glass underfoot (the planet below), the Down Gate (back to
-                     the dark sea) on its west side and the Ember Gate (to the islands) on its east
+                     the dark sea) on its west side, the Ember Gate (to the islands) on its east, and
+                     the Planet Gate (down to the planet's yard) to the north
     the Mast         an antenna mast and dish standing on the truss east of the Hub
     the Truss        a lattice spine running east and west, with a walkway along it
     the Arrays       four pairs of solar wings off the truss, dark cells in metal frames
@@ -158,6 +159,15 @@ def main():
         for y in (0, 5, 10):
             put(x, y, -5, "lumen")
             put(x, y, 4, "lumen")
+    # the Planet Gate, north of the middle and clear of the Lander's tunnel: a metal frame like the
+    # others, walked through along z, down to the planet's yard. Its posts stand at x -5 and 4, so
+    # the opening (x -4 to 3) is centred on x 0 as the portal is
+    pz = -14
+    for x in (-5, 4):
+        box("metal", (x, 0, pz), (x, 14, pz))
+        for y in (0, 5, 10):
+            put(x, y, pz, "lumen")
+    box("metal", (-5, 14, pz), (4, 15, pz))
     # benches and a console facing the view south
     for x in (-6, 6):
         box("concrete", (x - 2, 0, 9), (x + 2, 0, 10))
@@ -231,8 +241,8 @@ def main():
     level = {
         "name": "Orbit",
         "about": "A station 250 km above the planet, which turns slowly beneath it: the Hub under its "
-                 "glass dome (the Down Gate back to the dark sea, the Ember Gate to the islands; you arrive "
-                 "here from Limbo), a truss east and west with solar wings and radiators, a habitat at each "
+                 "glass dome (the Down Gate back to the dark sea, the Ember Gate to the islands, the Planet Gate "
+                 "down to the planet's yard; you arrive here from Limbo), a truss east and west with solar wings and radiators, a habitat at each "
                  "end, and a lander docked to the north. Black sky, hard sunlight, stars. "
                  "Made by tools/assets/build_orbit.py.",
         "world": {
@@ -244,6 +254,10 @@ def main():
             "portals": [
                 {"name": "sea", "at": [gx + 0.5, 0, 0], "axis": "x", "size": [8, 14], "level": "sea",
                  "url": ":7783", "arrive": [8.5, 0, 0], "yaw": 270},
+                # down to the planet: the yard's doorway at z 23 (tile blocks), arriving just inside it,
+                # at [0, 21, 19] where the yard's floor is (written in half-metres: rescale doubles them)
+                {"name": "home", "at": [0, 0, pz + 0.5], "axis": "z", "size": [8, 14], "level": "yard",
+                 "url": ":7781", "arrive": [0, 10.5, 9.5], "yaw": 0},
                 # arrive at the islands' Pale Door (x -13.5, its matching point), facing east into the plaza
                 {"name": "islands", "at": [ex + 0.5, 0, 0], "axis": "x", "size": [8, 14], "level": "islands",
                  "url": ":7782", "arrive": [-13.5, 0, 0], "yaw": 270},

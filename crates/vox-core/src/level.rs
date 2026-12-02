@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn the_yard_has_one_doorway_to_the_void() {
+    fn the_yard_has_one_doorway_up_to_the_station() {
         let all = entities_of("data/levels/yard.json");
         let portals: Vec<&Portal> = all
             .iter()
@@ -461,7 +461,7 @@ mod tests {
             })
             .collect();
         assert_eq!(portals.len(), 1);
-        assert!(matches!(&portals[0].to, Dest::Url { url, .. } if url == ":7780"));
+        assert!(matches!(&portals[0].to, Dest::Url { url, .. } if url == ":7784"));
     }
 
     #[test]

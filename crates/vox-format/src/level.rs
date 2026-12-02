@@ -855,10 +855,13 @@ mod tests {
         assert_eq!(home.params, Some(Params::default()));
         assert_eq!(home.file.palette, palette());
         assert!(home.zones.is_empty(), "the planet makes the ground; home has no blocks of its own");
-        assert_eq!(home.file.places.len(), 1);
+        // the yard, then the Crypt's gate; both name their height, so doorways elsewhere can name
+        // arrival points in the landing tile's blocks (it is the natural ground there, below)
+        assert_eq!(home.file.places.len(), 2);
         let yard = &home.file.places[0];
         assert_eq!((yard.name.as_str(), yard.world.as_str()), ("yard", "yard"));
-        assert_eq!((yard.at, yard.y, yard.floor), ([0, 0], None, -1));
+        assert_eq!((yard.at, yard.y, yard.floor), ([0, 0], Some(21), -1));
+        assert_eq!(home.file.places[1].name, "crypt-gate");
     }
 
     #[test]
@@ -867,7 +870,7 @@ mod tests {
         let home = Level::read_dir(&worlds.join("home")).unwrap();
         let (planet, places) = home.planet(&worlds).unwrap();
         assert_eq!(planet.size, [200, 200]);
-        assert_eq!(planet.places().len(), 1);
+        assert_eq!(planet.places().len(), 2);
         let shape = &planet.places()[0];
         let (_, yard) = &places[0];
         assert_eq!(shape.name, "yard");

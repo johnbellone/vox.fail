@@ -95,9 +95,9 @@ The latest version is 0.3.0 (see its [release notes](docs/releases/0.3.0.md)). E
 [0.2.1](docs/releases/0.2.1.md) and [0.2.0](docs/releases/0.2.0.md); each lists what changes for
 players, server runners and developers. Tagging a version builds the desktop game for Windows and Linux and deploys vox.fail.
 
-**What you can do today.** Visit five worlds: Limbo, where you wait before you spawn; the yard;
+**What you can do today.** Visit five worlds: Limbo, where you wait before you spawn; the yard, the first place on the planet Home;
 the floating islands; the Dark Sea; and the station in orbit, the Hub. The Crypt, a dungeon for
-raid parties, has no doorway yet: its entrance moves to the planet. If you host worlds yourself you can also
+raid parties, is entered from its gate on the planet near the yard. If you host worlds yourself you can also
 run large generated maps. Build with others, claim a
 plot, open doorways to other worlds, add friends, form groups and raid parties, and talk by
 voice. Sign in with Steam, Discord, or a name and password. Playing earns Authority, which pays

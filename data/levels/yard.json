@@ -1,6 +1,6 @@
 {
  "name": "Yard",
- "about": "A back yard: a brick house with a stepped plank roof, a cobblestone path between lamp posts, trees, a snowy hill, crates, a sand pit. Blocks are half a metre; (0, 0, 0) is where the character stands, -z is away from the camera.",
+ "about": "A back yard, the first place on the planet home: a brick house with a stepped plank roof, a cobblestone path between lamp posts, trees, a snowy hill, crates, a sand pit. Blocks are a quarter of a metre; (0, 0, 0) is where the character stands, -z is away from the camera. The doorway at z 23 goes up to the station, orbit, to its Planet Gate.",
  "world": {
   "biome": "meadow",
   "sky": "earth",
@@ -11,7 +11,7 @@
   "clouds": 0.45,
   "portals": [
    {
-    "name": "void",
+    "name": "station",
     "at": [
      0,
      0,
@@ -22,14 +22,14 @@
      16,
      32
     ],
-    "level": "limbo",
-    "url": ":7780",
+    "level": "orbit",
+    "url": ":7784",
     "arrive": [
      0,
      0,
-     -79.0
+     -23.0
     ],
-    "yaw": 0
+    "yaw": 180
    }
   ]
  },

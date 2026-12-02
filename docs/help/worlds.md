@@ -12,10 +12,17 @@ You come here when you join the game, when you fall out of a world, and when you
 in the pause menu. After 5 seconds you may respawn: press Jump, which the screen
 shows. After 60 seconds you go on by yourself. From here you go to the station in orbit, the Hub.
 
-## The yard
+## Home, the planet
 
-The yard is the world on port 7781. Its sky is the earth sky: sun, clouds and stars. On earth
-the time of day can change. For now the yard is still its own world.
+Home is a planet of 200 by 200 tiles, each 256 m across. It wraps east to west, and it has ice at
+its north and south ends. You come down to it from the station.
+
+The yard is its first place, on port 7781. Its sky is the earth sky: sun, clouds and stars. On
+earth the time of day can change. The yard's doorway goes up to the station, to the
+Hub's Planet Gate. The Planet Gate leads back down to the yard, to just inside that doorway.
+
+The Crypt's gate is on the planet too, about 50 m from the yard, on the same ground. It is a small
+stone doorway on a cobblestone pad.
 
 ## The islands
 
@@ -33,12 +40,12 @@ lighthouse, and stacks of basalt, an arch and a wreck stand out of the sea.
 
 A station 250 km above the planet, on port 7784, with a black sky, hard sunlight and light
 gravity. You arrive in the Hub under its glass dome, from Limbo. The **Down Gate** leads to the
-Dark Sea, and the **Ember Gate** to the islands. A truss runs east and west with solar wings, and a lander is docked to the north.
+Dark Sea, and the **Ember Gate** to the islands. The **Planet Gate**, on the Hub's north side, leads down to
+the yard on the planet. A truss runs east and west with solar wings, and a lander is docked to the north.
 
 ## The Crypt
 
-The Crypt is a dungeon for raid parties. Its entrance moves to the planet; until then it has no
-doorway. Your raid party's leader starts a raid on it, and each party gets its own copy, which
+The Crypt is a dungeon for raid parties. Its entrance is the Crypt's gate on the planet, near the yard (see Home above). Your raid party's leader starts a raid on it, and each party gets its own copy, which
 nobody else can enter. The
 raid is won when one of you reaches the altar. A copy is gone an hour later, or once it has been
 empty for five minutes.
