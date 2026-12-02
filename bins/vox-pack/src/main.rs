@@ -2,7 +2,8 @@
 //!
 //! `build` turns a folder into an unsigned manifest (the body only). `list` and `verify` read a
 //! manifest and, given the folder, check every file's length and hash. The rules are in
-//! `vox_core::pack`; this tool reads files and prints. Signing and keygen come in a later step.
+//! `vox_core::pack`; this tool reads files and prints. `sign` signs a manifest with a key file, and `keygen` makes
+//! one; a key file never belongs in the repository.
 //!
 //! How `build` picks a file's kind (resource-packs.md section 2). The first matching row wins;
 //! a file that matches no row is refused, so the list of kinds stays closed.
@@ -26,17 +27,22 @@
 
 use std::{
     fs,
-    io::Read,
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     process::ExitCode,
 };
 
-use vox_core::pack::{self, Entry, FileCheck, Kind, Manifest, PackId};
+use vox_core::{
+    auth,
+    pack::{self, Entry, FileCheck, Kind, Manifest, PackId},
+};
 
 const USAGE: &str = "usage:
   vox-pack build <dir> --name <n> --version <v> --publisher <hex> [--out <file>]
   vox-pack list [--unsigned] <file>
-  vox-pack verify [--unsigned] [--official --official-key <hex>] <file> [<dir>]";
+  vox-pack verify [--unsigned] [--official --official-key <hex>] <file> [<dir>]
+  vox-pack sign <manifest> --key <file>
+  vox-pack keygen --out <file>";
 
 /// How much of a file is read at a time when hashing it.
 const BUF: usize = 1 << 16;
@@ -44,6 +50,10 @@ const BUF: usize = 1 << 16;
 /// The most bytes read from a manifest file: the body's cap plus the 64-byte Ed25519 signature
 /// (the cap `pack::verify` uses). A longer file is refused before it is read.
 const MANIFEST_READ_CAP: u64 = pack::MAX_BODY_BYTES as u64 + 64;
+
+/// The most bytes read from a key file: 64 hex digits and one newline. A longer file is refused
+/// before its text is kept.
+const KEY_FILE_CAP: u64 = 65;
 
 /// Why a command stopped: a bad command line (exit 2) or a check that failed (exit 1).
 enum Stop {
@@ -71,6 +81,8 @@ fn main() -> ExitCode {
         "build" => build_cmd(args),
         "list" => list_cmd(args),
         "verify" => verify_cmd(args),
+        "sign" => sign_cmd(args),
+        "keygen" => keygen_cmd(args),
         _ => Err(Stop::Usage(format!("unknown command {command}"))),
     };
     match result {
@@ -96,6 +108,7 @@ struct Opts {
     unsigned: bool,
     official: bool,
     official_key: Option<String>,
+    key: Option<PathBuf>,
     files: Vec<PathBuf>,
 }
 
@@ -109,6 +122,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, Stop> {
             "--publisher" => o.publisher = Some(value(&mut args, &arg)?),
             "--out" => o.out = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--official-key" => o.official_key = Some(value(&mut args, &arg)?),
+            "--key" => o.key = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--unsigned" => o.unsigned = true,
             "--official" => o.official = true,
             flag if flag.starts_with("--") => return Err(Stop::Usage(format!("unknown flag {flag}"))),
@@ -132,6 +146,7 @@ fn reject_unless(o: &Opts, cmd: &str, allowed: &[&str]) -> Result<(), Stop> {
         ("--unsigned", o.unsigned),
         ("--official", o.official),
         ("--official-key", o.official_key.is_some()),
+        ("--key", o.key.is_some()),
     ];
     for (flag, on) in present {
         if on && !allowed.contains(&flag) {
@@ -498,6 +513,280 @@ fn verify_folder(m: &Manifest, dir: &Path) -> Result<(), String> {
         check.finish().map_err(&problem)?;
     }
     Ok(())
+}
+
+/// `sign <manifest> --key <file>`: signs the unsigned manifest with the seed in the key file and
+/// prints the pack id.
+fn sign_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
+    let o = parse(args)?;
+    reject_unless(&o, "sign", &["--key"])?;
+    let [manifest] = o.files.as_slice() else {
+        return Err(usage("sign needs one manifest"));
+    };
+    let key = o.key.ok_or_else(|| usage("sign needs --key <file>"))?;
+    let (written, id) = sign_file(manifest, &key)?;
+    println!("wrote {} (signed)\nid {}", written.display(), id.to_hex());
+    Ok(())
+}
+
+/// `keygen --out <file>`: makes a key file and prints its public key.
+fn keygen_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
+    let o = parse(args)?;
+    reject_unless(&o, "keygen", &["--out"])?;
+    if !o.files.is_empty() {
+        return Err(usage("keygen takes no files"));
+    }
+    let out = o.out.ok_or_else(|| usage("keygen needs --out <file>"))?;
+    let public = keygen_file(&out)?;
+    println!("wrote {} (keep it out of the repository)\npublic {public}", out.display());
+    Ok(())
+}
+
+/// Signs the unsigned manifest at `manifest` with the seed in `key_path`, and writes the signed
+/// file to `<manifest>.signed`. The key must be the manifest's publisher. The signed file is
+/// checked with `pack::verify` before it is written.
+fn sign_file(manifest: &Path, key_path: &Path) -> Result<(PathBuf, PackId), String> {
+    refuse_in_work_tree(key_path)?;
+    let mut seed = read_key(key_path)?;
+    let key = auth::key_from_seed(seed);
+    seed.fill(0);
+    let bytes = read(manifest)?;
+    let m = pack::decode(&bytes).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    // the signature covers the body as `encode` writes it, so anything else would not verify
+    if pack::encode(&m) != bytes {
+        return Err(format!("{}: not in canonical form; `build` writes it", manifest.display()));
+    }
+    let public = key.verifying_key().to_bytes();
+    if public != m.publisher {
+        return Err(format!(
+            "this key is for publisher {}, but the manifest's publisher is {}",
+            pack::key_hex(&public),
+            pack::key_hex(&m.publisher)
+        ));
+    }
+    let signed = pack::sign(&m, &key);
+    let verified = pack::verify(&signed, |k| *k == m.publisher)?;
+    let mut out = manifest.as_os_str().to_os_string();
+    out.push(".signed");
+    let out = PathBuf::from(out);
+    fs::write(&out, &signed).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok((out, verified.id))
+}
+
+/// Reads a key file: 64 lower-case hex digits (the seed), then at most one newline. Nothing else
+/// is accepted. The text is wiped once it is parsed.
+fn read_key(path: &Path) -> Result<[u8; 32], String> {
+    let at = path.display();
+    let file = fs::File::open(path).map_err(|e| format!("{at}: {e}"))?;
+    if !file.metadata().map_err(|e| format!("{at}: {e}"))?.is_file() {
+        return Err(format!("{at}: not a plain file"));
+    }
+    let mut text = Vec::new();
+    file.take(KEY_FILE_CAP + 1).read_to_end(&mut text).map_err(|e| format!("{at}: {e}"))?;
+    let seed = if text.len() as u64 > KEY_FILE_CAP {
+        None
+    } else {
+        let body = text.strip_suffix(b"\n").unwrap_or(text.as_slice());
+        std::str::from_utf8(body).ok().and_then(|s| pack::key_from_hex(s).ok())
+    };
+    text.fill(0);
+    seed.ok_or_else(|| format!("{at}: a key file is 64 lower-case hex digits and an optional newline, nothing else"))
+}
+
+/// Refuses a path inside a git work tree, where a key could be committed. Looks for `.git` in each
+/// parent folder of the path's real location, so a link into a work tree is caught too.
+fn refuse_in_work_tree(path: &Path) -> Result<(), String> {
+    let full = real_location(path)?;
+    for dir in full.ancestors().skip(1) {
+        if dir.join(".git").exists() {
+            return Err(format!("{}: refused; it is inside a git work tree ({})", path.display(), dir.display()));
+        }
+    }
+    Ok(())
+}
+
+/// The real path of `path` with links resolved. A file that does not exist yet (keygen's `--out`)
+/// is placed in its real parent folder, which must exist.
+fn real_location(path: &Path) -> Result<PathBuf, String> {
+    if let Ok(full) = fs::canonicalize(path) {
+        return Ok(full);
+    }
+    let name = path.file_name().ok_or_else(|| format!("{}: not a file name", path.display()))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let folder = fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    Ok(folder.join(name))
+}
+
+/// Makes a key file at `out` from 32 random bytes and returns the public key as hex. An existing
+/// file is never overwritten.
+fn keygen_file(out: &Path) -> Result<String, String> {
+    refuse_in_work_tree(out)?;
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| format!("no system randomness: {e}"))?;
+    let public = write_key(out, &seed);
+    seed.fill(0);
+    public
+}
+
+/// Creates `out` new (mode 0600 on Unix) holding the seed as hex and a newline.
+fn write_key(out: &Path, seed: &[u8; 32]) -> Result<String, String> {
+    let key = auth::key_from_seed(*seed);
+    let mut text = pack::key_hex(seed).into_bytes();
+    text.push(b'\n');
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    owner_only(&mut options);
+    let mut file = match options.open(out) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(format!("{}: already exists; keygen does not overwrite a key", out.display()));
+        }
+        Err(e) => return Err(format!("{}: {e}", out.display())),
+    };
+    let result = file.write_all(&text);
+    text.fill(0);
+    if let Err(e) = result {
+        drop(file);
+        let _ = fs::remove_file(out);
+        return Err(format!("{}: {e}", out.display()));
+    }
+    Ok(pack::key_hex(&key.verifying_key().to_bytes()))
+}
+
+/// Mode 0600 on Unix: only the owner may read the seed. The umask can only remove bits, so this
+/// is the most a new file gets.
+#[cfg(unix)]
+fn owner_only(options: &mut fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
+}
+
+#[cfg(not(unix))]
+fn owner_only(_options: &mut fs::OpenOptions) {}
+
+/// `sign` and `keygen`: the key file rules, the git refusal, the publisher check and the signed
+/// file's own check. Each test works in its own folder under the system temp dir.
+#[cfg(test)]
+mod sign {
+    use super::*;
+
+    /// A fresh folder for one test. `root/pack` holds the files to pack; the key and the manifest
+    /// sit in `root`, outside the folder that is packed.
+    fn setup(tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("vox-pack-sign-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let pack_dir = root.join("pack");
+        fs::create_dir_all(&pack_dir).expect("temp folder");
+        fs::write(pack_dir.join("blocks.json"), b"[]").expect("file");
+        (root, pack_dir)
+    }
+
+    /// Makes a key at `path` with `keygen` and returns its public key.
+    fn key_at(path: &Path) -> [u8; 32] {
+        let public = keygen_file(path).expect("keygen");
+        pack::key_from_hex(&public).expect("public key hex")
+    }
+
+    #[test]
+    fn sign_then_verify_passes() {
+        let (root, pack_dir) = setup("roundtrip");
+        let key = root.join("key.txt");
+        let publisher = key_at(&key);
+        let (manifest, _) = build(&pack_dir, "vox-test", 1, publisher, None).expect("build");
+        let (signed, id) = sign_file(&manifest, &key).expect("sign");
+        assert_eq!(signed, root.join("pack.manifest.signed"));
+        let bytes = fs::read(&signed).expect("signed file");
+        assert_eq!(id, pack::pack_id(&bytes));
+        let verified = pack::verify(&bytes, |k| *k == publisher).expect("the signed file verifies");
+        assert_eq!(verified.id, id);
+        verify_folder(&verified.manifest, &pack_dir).expect("the files match the signed manifest");
+        // Ed25519 signing is deterministic: signing again writes the same bytes
+        let again = sign_file(&manifest, &key).expect("signing again").0;
+        assert_eq!(fs::read(again).expect("again"), bytes);
+    }
+
+    #[test]
+    fn sign_refuses_a_key_in_a_git_work_tree() {
+        let (root, pack_dir) = setup("git-key");
+        let elsewhere = root.join("elsewhere.txt");
+        let publisher = key_at(&elsewhere);
+        let (manifest, _) = build(&pack_dir, "vox-test", 1, publisher, None).expect("build");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).expect("a work tree");
+        let key = repo.join("key.txt");
+        fs::copy(&elsewhere, &key).expect("copy the key in");
+        let err = sign_file(&manifest, &key).expect_err("a key in a work tree is refused");
+        assert!(err.contains("git work tree"), "{err}");
+        assert!(!root.join("pack.manifest.signed").exists(), "nothing is written");
+    }
+
+    #[test]
+    fn keygen_refuses_a_path_in_a_git_work_tree() {
+        let (root, _) = setup("git-out");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).expect("a work tree");
+        let err = keygen_file(&repo.join("key.txt")).expect_err("refused");
+        assert!(err.contains("git work tree"), "{err}");
+        assert!(!repo.join("key.txt").exists(), "no file is made");
+    }
+
+    #[test]
+    fn keygen_refuses_to_overwrite() {
+        let (root, _) = setup("overwrite");
+        let key = root.join("key.txt");
+        fs::write(&key, b"keep me\n").expect("an existing file");
+        let err = keygen_file(&key).expect_err("an existing file is kept");
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(fs::read(&key).expect("still there"), b"keep me\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keygen_file_is_not_group_or_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _) = setup("mode");
+        let key = root.join("key.txt");
+        keygen_file(&key).expect("keygen");
+        let mode = fs::metadata(&key).expect("key").permissions().mode();
+        assert_eq!(mode & 0o077, 0, "mode is {:o}", mode & 0o777);
+        let text = fs::read_to_string(&key).expect("text");
+        assert_eq!(text.len(), 65, "64 hex digits and a newline");
+        assert!(text.ends_with('\n'));
+        pack::key_from_hex(text.trim_end_matches('\n')).expect("64 lower-case hex digits");
+    }
+
+    #[test]
+    fn sign_refuses_a_key_for_another_publisher() {
+        let (root, pack_dir) = setup("other");
+        let key = root.join("key.txt");
+        key_at(&key);
+        let (manifest, _) = build(&pack_dir, "vox-test", 1, [7; 32], None).expect("build");
+        let err = sign_file(&manifest, &key).expect_err("another publisher's key is refused");
+        assert!(err.contains("publisher"), "{err}");
+        assert!(!root.join("pack.manifest.signed").exists(), "nothing is written");
+    }
+
+    #[test]
+    fn key_file_is_exactly_hex_and_an_optional_newline() {
+        let (root, _) = setup("format");
+        let key = root.join("key.txt");
+        let hex = "ab".repeat(32);
+        for (text, ok) in [
+            (hex.clone(), true),
+            (format!("{hex}\n"), true),
+            (format!("{hex}\n\n"), false),
+            (format!("{hex} "), false),
+            (format!("{hex}\r\n"), false),
+            (hex.to_uppercase(), false),
+            (hex[..62].to_string(), false),
+        ] {
+            fs::write(&key, text.as_bytes()).expect("key file");
+            assert_eq!(read_key(&key).is_ok(), ok, "{text:?}");
+        }
+    }
 }
 
 #[cfg(test)]

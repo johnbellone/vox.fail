@@ -7,3 +7,4 @@ description = "Builds, lists and verifies resource packs (docs/design/resource-p
 [dependencies]
 vox-core.workspace = true
 blake3.workspace = true
+getrandom.workspace = true
