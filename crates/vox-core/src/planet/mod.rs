@@ -4,7 +4,8 @@
 //!
 //! - [`Params`] and [`Planet::new`] (this file): the numbers, the map's size, and its coarse grid
 //!   of cells;
-//! - the continents (this file): low-frequency periodic noise, thresholded to the land share
+//! - the continents (this file): low-frequency periodic noise, domain-warped, thresholded to the
+//!   land share
 //!   (the ice caps are laid over the end rows, land or sea, by the ground layer);
 //! - `map` adds plates and mountains, erosion and rivers; `climate` adds the base climate
 //!   (temperature, moisture, coast distance); later files add the ground.
@@ -33,7 +34,7 @@ mod map;
 pub use ground::Column;
 
 /// Pins what a seed and parameters make (see the module doc). Raise it when the output changes.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The planet's numbers, from `planet.ron` later on. Every field is a whole number;
 /// [`Params::sane`] clamps each one to the range given here, so a file can't ask for anything
@@ -74,7 +75,7 @@ impl Default for Params {
             continent_m: 60,
             ocean_m: 100,
             erosion_passes: 12,
-            river_cells: 30,
+            river_cells: 60,
             tilt_deg: 23,
             lat_span_deg: 140,
             ice_rows: 3,
@@ -276,15 +277,15 @@ impl Planet {
         (half - v * 2 * half / last) as i32
     }
 
-    /// The continent height of every cell: periodic fractal noise (the ice caps are laid over
+    /// The continent height of every cell: periodic fractal noise, domain-warped (the ice caps are laid over
     /// whatever is there, land or sea, by the ground layer),
     /// the sea line set so the land share is `land_permille`, then each side mapped linearly to
     /// its heights.
     fn build_continents(&self) -> Vec<i32> {
         let p = &self.params;
-        let (w, cell) = (self.width(), i64::from(self.cell));
-        // four octaves, from half the map across down to a sixteenth, weighted 8, 4, 2, 1; no
-        // octave's step is finer than one cell
+        let (w, h, cell) = (self.width(), self.height(), i64::from(self.cell));
+        // four octaves, from a quarter of the map across down to a thirty-second, weighted 8, 4,
+        // 2, 1; no octave's step is finer than one cell
         const WEIGHTS: [i64; 4] = [8, 4, 2, 1];
 
         let mut raw: Vec<i64> = Vec::with_capacity(self.grid[0] * self.grid[1]);
@@ -293,10 +294,16 @@ impl Planet {
                 // the cell's centre
                 let u = cx as i64 * cell + cell / 2;
                 let v = cy as i64 * cell + cell / 2;
+                // Domain warp: the octaves are sampled at a point pushed by up to a sixteenth of
+                // the map, so the continents get bays and necks, not round blobs. Only u wraps,
+                // so v is clamped to the map rather than wrapped.
+                let du = (wnoise(self.seed, 10, u, v, w / 8, w) - 32768) * (w / 16) / 32768;
+                let dv = (wnoise(self.seed, 11, u, v, w / 8, w) - 32768) * (w / 16) / 32768;
+                let (wu, wv) = (u + du, (v + dv).clamp(0, h - 1));
                 let mut value: i64 = 0;
                 for (j, weight) in WEIGHTS.iter().enumerate() {
-                    let step = (w >> (j + 1)).max(cell);
-                    value += *weight * wnoise(self.seed, j as u32, u, v, step, w);
+                    let step = (w >> (j + 2)).max(cell);
+                    value += *weight * wnoise(self.seed, j as u32, wu, wv, step, w);
                 }
                 raw.push(value);
             }
@@ -448,9 +455,9 @@ mod tests {
         assert_eq!(planet, again);
         let got = fold(&planet.continent);
         println!("golden continent hash (seed 7, 64x32 tiles): {got:#x}");
-        // Pins today's output (VERSION 1). Changing the generator means raising VERSION and
+        // Pins today's output (VERSION 2). Changing the generator means raising VERSION and
         // this value together.
-        const GOLDEN: u64 = 0xdde1_3427_e002_f400;
+        const GOLDEN: u64 = 0x4f58_7a5b_2e2c_3d47;
         assert_eq!(got, GOLDEN);
     }
 
@@ -461,10 +468,10 @@ mod tests {
         assert_eq!(
             golden(7, [64, 32]),
             [
-                0xdde1_3427_e002_f400,
-                0x55bb_5ef8_9f22_460a,
-                0x7a20_8e0b_513c_8337,
-                0xdb0e_6b9f_374f_48f4,
+                0x4f58_7a5b_2e2c_3d47,
+                0x9914_af72_f74c_80db,
+                0x756d_bc82_a3e3_442f,
+                0x154f_6492_601d_9618,
             ]
         );
     }

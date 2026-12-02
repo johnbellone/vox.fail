@@ -9,7 +9,9 @@
 //!
 //! Erosion. Each pass fills the pits in the heights (priority flood, Barnes et al. 2014), then
 //! sends each land cell's water to its lowest neighbour on the filled heights, counts the cells
-//! that drain through each cell (its flow), and cuts the land where the flow is large. Filling
+//! that drain through each cell (its flow), and cuts the land where the flow is large. Flat land
+//! would drain in parallel straight lines, so each pass routes on heights with 0 to 2 blocks of
+//! hash added to every land cell (see `routing_heights`). Filling
 //! first is why rivers never end in a pit: every land cell has a route down to a sea cell or to
 //! an edge row. The last pass's filled heights are the planet's heights, so every land cell has a
 //! strictly lower downstream.
@@ -20,7 +22,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use super::Planet;
+use super::{Planet, wnoise};
 use crate::terrain::{SEA, mix};
 
 /// Marks a cell with no downstream: a sea cell, or an edge row.
@@ -31,6 +33,9 @@ const PLATE_SALT: u64 = 0x5f01_a7eb_0007_0001;
 
 /// Most blocks a cell is cut by in one erosion pass.
 const MAX_CUT: i64 = 24;
+
+/// Salt for the routing jitter, so it doesn't follow the plates' or the continents' hash.
+const ROUTE_SALT: u64 = 0x5eed;
 
 /// Integer square root: the largest `x` with `x * x <= n` (0 for `n <= 0`).
 fn isqrt(n: i64) -> i64 {
@@ -66,6 +71,17 @@ pub(crate) fn for_neighbours(grid: [usize; 2], c: usize, mut visit: impl FnMut(u
             }
         }
     }
+}
+
+/// The heights routing uses: each land cell's height plus its jitter (0 to 2 blocks), so a flat
+/// lowland has no single lowest neighbour pattern that drains in parallel lines. Sea cells keep
+/// their height, so the sea stays the sea.
+fn routing_heights(height: &[i32], jitter: &[i32]) -> Vec<i32> {
+    height
+        .iter()
+        .zip(jitter)
+        .map(|(&h, &j)| if h > SEA { h + j } else { h })
+        .collect()
 }
 
 /// One pass of routing on `height`: fills the pits into `filled` (priority flood), gives each
@@ -153,15 +169,28 @@ impl Planet {
                 } else {
                     0
                 };
-                (i64::from(base) + uplift).clamp(low, high) as i32
+                // plateaus: land gains a lump of up to half its continent height, so the
+                // lowlands are not flat tables
+                let plateau = if base > SEA { self.plateau(c) } else { 0 };
+                (i64::from(base) + plateau + uplift).clamp(low, high) as i32
             })
             .collect();
 
+        // the routing jitter of each cell, fixed for the whole build
+        let jitter: Vec<i32> = (0..n)
+            .map(|c| (mix(self.seed ^ ROUTE_SALT ^ c as u64) % 3) as i32)
+            .collect();
         let mut filled = vec![0i32; n];
         let mut down = vec![NONE; n];
         let mut acc = vec![0u32; n];
         for _ in 0..self.params.erosion_passes {
-            route(grid, &height, &mut filled, &mut down, &mut acc);
+            route(
+                grid,
+                &routing_heights(&height, &jitter),
+                &mut filled,
+                &mut down,
+                &mut acc,
+            );
             let before = height.clone();
             for c in 0..n {
                 if before[c] <= SEA {
@@ -181,10 +210,31 @@ impl Planet {
 
         // the last route, on the eroded heights; its filled surface is at least the eroded
         // heights everywhere, so it is the height to store
-        route(grid, &height, &mut filled, &mut down, &mut acc);
+        route(
+            grid,
+            &routing_heights(&height, &jitter),
+            &mut filled,
+            &mut down,
+            &mut acc,
+        );
         self.height = filled;
         self.down = down;
         self.acc = acc;
+    }
+
+    /// The centre of cell `c` in map blocks `(u, v)`, as `Planet::column` measures them.
+    fn centre_blocks(&self, c: usize) -> (i64, i64) {
+        let (cx, cy) = ((c % self.grid[0]) as i64, (c / self.grid[0]) as i64);
+        let cell = i64::from(self.cell);
+        (cx * cell + cell / 2, cy * cell + cell / 2)
+    }
+
+    /// The plateau lift of land cell `c`, in blocks: 0 up to half the continent height, from
+    /// noise on a lattice an eighth of the map across.
+    fn plateau(&self, c: usize) -> i64 {
+        let (u, v) = self.centre_blocks(c);
+        let w = self.width();
+        wnoise(self.seed, 14, u, v, w / 8, w) * i64::from(self.params.continent_m) * 4 / 2 / 65536
     }
 
     /// Plate centres and motions: `[x, y, mx, my]`, the centre in cells and the motion in -16..=16,
@@ -215,7 +265,11 @@ impl Planet {
         if plates.len() < 2 {
             return ridge;
         }
-        let (w, reach) = (gx as i64, ((gx / 50) as i64).max(2));
+        // how far from a border a range still stands, in cells: a thirtieth of the grid across,
+        // at least 3
+        let (w, reach) = (gx as i64, ((gx / 30) as i64).max(3));
+        let (block_w, cell) = (self.width(), i64::from(self.cell));
+        let seed = self.seed;
         // the closing speed (motion units, along the line between the centres) that makes a
         // full-strength ridge: motions are -16..=16 each way, so a head-on pair closes at up to 45
         let full: i64 = 24;
@@ -236,7 +290,12 @@ impl Planet {
                     second = key;
                 }
             }
-            let border = isqrt(second.0) - isqrt(first.0);
+            // Wiggle: the border moves by up to half the reach, in whole cells, sampled on a
+            // lattice of four cells, so a range bends and its foot wanders instead of running
+            // straight.
+            let (u, v) = self.centre_blocks(c);
+            let wiggle = (wnoise(seed, 12, u, v, 4 * cell, block_w) - 32768) * reach / (2 * 32768);
+            let border = (isqrt(second.0) - isqrt(first.0) + wiggle).max(0);
             if border >= reach {
                 continue;
             }
@@ -254,7 +313,10 @@ impl Planet {
             let dist = isqrt(dx * dx + dy * dy).max(1);
             let closing = (((a[2] - b[2]) * dx + (a[3] - b[3]) * dy) / dist).clamp(0, full);
             let strength = closing * 1024 * (reach - border) / (full * reach);
-            *out = strength as u16;
+            // peaks and passes: the ridge is scaled from half to full strength by noise on a
+            // lattice of eight cells
+            let peaks = 512 + wnoise(seed, 13, u, v, 8 * cell, block_w) / 128;
+            *out = (strength * peaks / 1024).min(1024) as u16;
         }
         ridge
     }
@@ -419,7 +481,7 @@ mod tests {
         println!("golden map hash (seed 7, 64x32 tiles): {got:#x}");
         // Pins today's output. Changing the map's layers means raising VERSION and this value
         // together.
-        const GOLDEN: u64 = 0x55bb_5ef8_9f22_460a;
+        const GOLDEN: u64 = 0x9914_af72_f74c_80db;
         assert_eq!(got, GOLDEN);
     }
 

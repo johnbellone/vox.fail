@@ -11,7 +11,8 @@
 //!
 //! Moisture, 0..=1000. The prevailing wind of each row depends on its latitude: easterlies in
 //! the tropics (|lat| under 30°), westerlies in the middle latitudes (30° to 60°), and polar
-//! easterlies beyond. Air picks up moisture over the sea and loses it as rain over land. Rain
+//! easterlies beyond. Air picks up moisture over the sea and loses it as rain over land; land gives
+//! back a third of the rain it gets, as it evaporates, so the interiors are not dry. Rain
 //! falls more where the land rises into the air's path, so air that crosses a mountain reaches
 //! the land behind it dry: a rain shadow. Each row is swept twice round, because the row wraps
 //! east to west: the first lap only sets the air's state, and the second records each cell's
@@ -33,8 +34,9 @@ const SEA_PICKUP: i64 = 150;
 ///
 /// The air starts dry at cell 0 and goes round the row twice (see the module doc). A sea cell
 /// adds [`SEA_PICKUP`] to the air and has moisture 1000. A land cell rises above its upwind
-/// neighbour by `rise` blocks, and drops `m * (30 + min(rise, 400) * 2) / 1000` of the air's
-/// moisture `m` as rain there. Its moisture is what passes it plus what falls on it.
+/// neighbour by `rise` blocks, and drops `m * (15 + min(rise, 400) * 2) / 1000` of the air's
+/// moisture `m` as rain there, then gets back a third of that rain by evaporation. Its moisture
+/// is what passes it plus what falls on it.
 pub(crate) fn sweep_row(heights: &[i32], dir: i8) -> Vec<u16> {
     let n = heights.len();
     let mut out = vec![0u16; n];
@@ -57,11 +59,12 @@ pub(crate) fn sweep_row(heights: &[i32], dir: i8) -> Vec<u16> {
             }
         } else {
             let rise = (i64::from(heights[i]) - i64::from(heights[upwind])).max(0);
-            let rain = m * (30 + rise.min(400) * 2) / 1000;
+            let rain = m * (15 + rise.min(400) * 2) / 1000;
             m -= rain;
             if second_lap {
                 out[i] = (m + rain).min(1000) as u16;
             }
+            m = (m + rain / 3).min(1000);
         }
         upwind = i;
     }
@@ -270,9 +273,9 @@ mod tests {
         assert_eq!(planet, again);
         let got = fold(&planet);
         println!("golden climate hash (seed 7, 64x32 tiles): {got:#x}");
-        // Pins today's output (VERSION 1, climate layer). Changing the climate means changing
+        // Pins today's output (VERSION 2, climate layer). Changing the climate means changing
         // this value with it.
-        const GOLDEN: u64 = 0x7a20_8e0b_513c_8337;
+        const GOLDEN: u64 = 0x756d_bc82_a3e3_442f;
         assert_eq!(got, GOLDEN);
     }
 }

@@ -150,8 +150,15 @@ impl Planet {
         let lat = i64::from(self.latitude_mdeg(z));
         let above = top - sea;
         let metres = above / 4;
-        let t = 280 - 560 * lat * lat / (90_000 * 90_000) - 65 * metres / 1000;
-        let m = self.blend(|k| i64::from(self.moist[k]), u, v);
+        let base = 280 - 560 * lat * lat / (90_000 * 90_000) - 65 * metres / 1000;
+        // Regional weather on top of the base climate: up to 4 C warmer or colder, and 20 per
+        // cent wetter or drier. Without it a biome is a stripe of latitude; with it, the bands
+        // break up into patches.
+        let w = self.width();
+        let t = base + (wnoise(self.seed, 50, u, v, 4096, w) - 32768) * 40 / 32768;
+        let m = (self.blend(|k| i64::from(self.moist[k]), u, v)
+            + (wnoise(self.seed, 51, u, v, 2048, w) - 32768) * 200 / 32768)
+            .clamp(0, 1000);
         let (cx, cy) = self.cell_at(u, v);
         let coast = self.coast_cells(cx, cy);
 
@@ -567,9 +574,9 @@ mod tests {
         });
         let got = fold(samples, &p);
         println!("golden column hash (seed 7, 64x32 tiles, 256x256 samples): {got:#x}");
-        // Pins today's output (planet VERSION 1). Changing the ground means raising VERSION and
+        // Pins today's output (planet VERSION 2). Changing the ground means raising VERSION and
         // this value together.
-        const GOLDEN: u64 = 0xdb0e_6b9f_374f_48f4;
+        const GOLDEN: u64 = 0x154f_6492_601d_9618;
         assert_eq!(got, GOLDEN);
     }
 }
