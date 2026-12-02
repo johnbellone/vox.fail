@@ -20,4 +20,4 @@ zstd = "0.14"
 ron.workspace = true
 # the content-pack reader (`pack`): unpacks a zip the directory and the launcher check
 vox-dist = { path = "../vox-dist" }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
