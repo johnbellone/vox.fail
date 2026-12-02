@@ -145,7 +145,7 @@ river, ice), `chunk.rs` (`Planet::chunk`, `Planet::fill`). What settled:
   six biomes appended to `data/biomes.json` (existing ids unchanged, version 1).
 - **Cost** (release, the developer's machine; the ignored tests `column_cost` and
   `timing_surface_chunks` print them): `column` about 70 ns; `chunk` about 0.28 ms.
-- **Determinism:** integers only; `planet::golden` gives four hashes that the tests pin, and
+- **Determinism:** integers only; `planet::golden` gives five hashes (the sky too) that the tests pin, and
   `tools/dev/wasm_golden.sh` checks wasm32 gives the same. `cargo run --release -p vox-core
   --example planet_map -- --seed 7 --out /tmp/planet` draws height, biomes, climate and
   moisture for review.

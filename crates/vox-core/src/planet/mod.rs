@@ -31,8 +31,10 @@ mod chunk;
 mod climate;
 mod ground;
 mod map;
+mod sky;
 
 pub use ground::Column;
+pub use sky::{Formula, PlanetWeather, Sky, atan2_deg, declination_deg, planet_time, sun_height, tri, wave};
 
 /// Most places a planet can hold (see [`Planet::set_places`]).
 const MAX_PLACES: usize = 64;
@@ -72,6 +74,20 @@ pub struct Params {
     pub lat_span_deg: u16,
     /// Tile rows of ice cap at each end of the map. Range 0..=1000.
     pub ice_rows: u16,
+    /// Seconds in a planet day (the sky's clock, `sky`). The default is a day of 24 minutes, as
+    /// `world:time:auto`. Range 10..=86400.
+    pub day_s: u32,
+    /// Days in a planet year (the seasons). Range 1..=3650.
+    pub year_days: u32,
+    /// Unix seconds when planet time is 0 (the default is 2027-01-01). Range 0..=32503680000.
+    pub epoch: u64,
+    /// Weather systems (highs and lows) across the map's width, per slot of their life. Range
+    /// 3..=256.
+    pub systems: u16,
+    /// A weather system's life, in planet days. Range 1..=365.
+    pub system_days: u16,
+    /// Share of the lows that are storms, in thousandths. Range 0..=1000.
+    pub storm_permille: u16,
 }
 
 impl Default for Params {
@@ -87,6 +103,12 @@ impl Default for Params {
             tilt_deg: 23,
             lat_span_deg: 140,
             ice_rows: 3,
+            day_s: 1440,
+            year_days: 30,
+            epoch: 1_798_761_600,
+            systems: 6,
+            system_days: 3,
+            storm_permille: 150,
         }
     }
 }
@@ -105,6 +127,12 @@ impl Params {
             tilt_deg: self.tilt_deg.min(90),
             lat_span_deg: self.lat_span_deg.clamp(1, 180),
             ice_rows: self.ice_rows.min(1000),
+            day_s: self.day_s.clamp(10, 86_400),
+            year_days: self.year_days.clamp(1, 3650),
+            epoch: self.epoch.min(32_503_680_000),
+            systems: self.systems.clamp(3, 256),
+            system_days: self.system_days.clamp(1, 365),
+            storm_permille: self.storm_permille.min(1000),
         }
     }
 }
@@ -437,13 +465,13 @@ impl Planet {
     }
 }
 
-/// The determinism check (see the module doc): four hashes of the planet made from `seed` and
+/// The determinism check (see the module doc): five hashes of the planet made from `seed` and
 /// `size` with the default numbers, in this order: the continent heights; the map (heights after
-/// erosion, downstream cells, flow); the climate (temperature, moisture, coast distance); and the
-/// ground of 256 × 256 sampled columns. They are the same folds the module tests pin, so
+/// erosion, downstream cells, flow); the climate (temperature, moisture, coast distance); the
+/// ground of 256 × 256 sampled columns; and the sky (`sky`) over 16 × 16 columns at three times. They are the same folds the module tests pin, so
 /// `tools/dev/wasm_golden.sh` can compare native with WebAssembly. Panics if `size` is not a
 /// valid planet size (see [`Planet::new`]).
-pub fn golden(seed: u64, size: [i32; 2]) -> [u64; 4] {
+pub fn golden(seed: u64, size: [i32; 2]) -> [u64; 5] {
     let p = Planet::new(seed, size, Params::default()).expect("golden: a valid planet size");
     let continent = p
         .continent
@@ -485,7 +513,7 @@ pub fn golden(seed: u64, size: [i32; 2]) -> [u64; 4] {
             }
         }
     }
-    [continent, map, climate, column]
+    [continent, map, climate, column, sky::golden_hash(p)]
 }
 
 #[cfg(test)]
@@ -562,7 +590,7 @@ mod tests {
     #[test]
     fn golden_is_the_pinned_values() {
         // the same pins as the module tests: continent here, map in `map`, climate in
-        // `climate`, column in `ground`
+        // `climate`, column in `ground`, sky in `sky`
         assert_eq!(
             golden(7, [64, 32]),
             [
@@ -570,6 +598,7 @@ mod tests {
                 0x9914_af72_f74c_80db,
                 0x756d_bc82_a3e3_442f,
                 0x154f_6492_601d_9618,
+                sky::GOLDEN,
             ]
         );
     }
@@ -608,6 +637,12 @@ mod tests {
             tilt_deg: u16::MAX,
             lat_span_deg: u16::MAX,
             ice_rows: u16::MAX,
+            day_s: u32::MAX,
+            year_days: u32::MAX,
+            epoch: u64::MAX,
+            systems: u16::MAX,
+            system_days: u16::MAX,
+            storm_permille: u16::MAX,
         };
         let s = huge.sane();
         assert_eq!(s.land_permille, 1000);
@@ -620,6 +655,14 @@ mod tests {
         assert_eq!(s.tilt_deg, 90);
         assert_eq!(s.lat_span_deg, 180);
         assert_eq!(s.ice_rows, 1000);
+        assert_eq!(s.day_s, 86_400);
+        assert_eq!(s.year_days, 3650);
+        assert_eq!(s.epoch, 32_503_680_000);
+        assert_eq!(s.systems, 256);
+        assert_eq!(s.system_days, 365);
+        assert_eq!(s.storm_permille, 1000);
+        let tiny = Params { day_s: 0, year_days: 0, systems: 0, system_days: 0, ..Params::default() }.sane();
+        assert_eq!((tiny.day_s, tiny.year_days, tiny.systems, tiny.system_days), (10, 1, 3, 1));
         assert_eq!(Params::default().clone().sane(), Params::default());
     }
 }
