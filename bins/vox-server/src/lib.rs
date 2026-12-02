@@ -30,6 +30,7 @@ mod far;
 mod interest;
 mod neighbours;
 mod packs;
+pub mod required;
 mod props;
 mod rescale;
 // the fire rules and the scheduler's core (docs/design/block-state.md §3 and §4), run by the world
