@@ -12,12 +12,15 @@
 //! - [`oxen`]: the Oxen store, with history older than the week squashed away.
 //! - [`prop`]: a prop (its `vox-art` definition and voxels) as a `VOXP` blob named by its
 //!   version, and the catalogue of accepted props.
+//! - [`level`]: a world as a folder: `world.ron` for what people read, and the blocks as zone
+//!   blobs in `zones/`. A JSON level converts to a folder and back.
 //!
-//! Zones carry their entities (format 2; format 1 blobs still read). Structures and levels as
-//! files come next.
+//! Zones carry their entities (format 2; format 1 blobs still read). Structures as files come
+//! next.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod oxen;
+pub mod level;
 pub mod prop;
 pub mod region;
 pub mod store;
