@@ -9,7 +9,7 @@ This repository also holds **Block Avatar**, an app that turns your voice into a
 character for live streams. It uses the same characters and blocks, so a stream's audience can
 follow the streamer into a world.
 
-![Through a doorway, the yard on the other side](docs/screenshots/void.png)
+![Through the station's Planet Gate, the yard on the planet below](docs/screenshots/gate.png)
 
 ## Why Vox
 
@@ -30,20 +30,26 @@ opens the real game.
 
 **Worlds joined by doorways.** A doorway shows the world on the other side. Walking through
 hands you to that world's server with a ticket that works once. Raid parties get their own copy
-of a dungeon, and big maps are made of generated tiles whose edges lead on to the next tile.
+of a dungeon, and big maps are made of generated tiles whose edges lead on to the next tile. You
+can also step off the orbital station and fall all the way down onto the planet Home, with no
+loading screen: the next world is prepared before you reach it.
 
 ![The pier's fires over the Dark Sea's swell](docs/screenshots/sea.png)
 
 **Worlds that feel alive.** The server runs the weather (fog, rain, wind) and sends it to
 every player. The sea rolls in swells under a gale, and natural ground dips a few centimetres
-here and there. Generated land comes in nine kinds, from meadow and forest to desert, tundra and
-open sea, each with its own ground, plants, air and sounds. The stormy sea holds a steady 60
+here and there. Home is a whole generated planet: continents, mountain ranges and rivers, with
+fifteen kinds of land from meadow and jungle to desert, alpine snow, ice caps and deep ocean, each
+with its own ground, plants, air and sounds. Its weather has seasons, storms, blizzards and
+lightning, and you can see the next stretch of land before you cross onto it. The stormy sea holds a steady 60
 frames a second on a laptop's built-in graphics in the desktop game.
 
 Trees have solid trunks, and their crowns and ground cover slow you. A fire block lights the wood
 beside it, fire spreads through leaves and logs and burns trees down to charred trunks, and rain
 puts it out. Snow settles on the ground, the leaves and the roofs, and icicles hang under snowy
 roof edges.
+
+![Home's generated land round the yard: meadow, oak and birch](docs/screenshots/home.png)
 
 ![A doorway among the floating islands](docs/screenshots/islands.png)
 
@@ -76,7 +82,9 @@ own a plot or the whole world.
 where the speaker is) or to your raid party anywhere. The world's server passes voices on, at
 about 76 kbit/s each. Only real voices: no made-up voices and no voice changers.
 
-![The planet from the orbital station's truss, 250 km up](docs/screenshots/orbit.png)
+![The planet Home from just below the orbital station, 250 km up](docs/screenshots/orbit.png)
+
+![Falling from the station, 2 km above Home's coast](docs/screenshots/fall.png)
 
 **Block Avatar, for streams.** A desktop app that moves a block character from your microphone
 (lip sync, laughter and singing, reactions), takes Twitch chat and recorded questions from
@@ -84,8 +92,9 @@ viewers, and shows in OBS. The characters are the same ones that walk in Vox wor
 
 <img src="testdata/visual/ref/studio_dog.png" alt="A Block Avatar character in the studio" width="320">
 
-The pictures are made by the game itself: `tools/dev/screenshots.sh` starts each world from its
-level file and has the real game draw it from a set view into `docs/screenshots/`. Run it when
+The pictures are made by the game itself: `tools/dev/screenshots.sh` starts each world (the
+planet, Limbo and the station together on one `vox-host`, the way vox.fail runs them) and has the
+real game draw it from a set view into `docs/screenshots/`. Run it when
 the look of the game changes and commit the pictures with that change. (The Block Avatar picture
 is a visual-test reference, refreshed with `tools/test/visual_test.py --update`.)
 
@@ -94,6 +103,8 @@ is a visual-test reference, refreshed with `tools/test/visual_test.py --update`.
 The latest version is 0.3.0 (see its [release notes](docs/releases/0.3.0.md)). Earlier:
 [0.2.1](docs/releases/0.2.1.md) and [0.2.0](docs/releases/0.2.0.md); each lists what changes for
 players, server runners and developers. Tagging a version builds the desktop game for Windows and Linux and deploys vox.fail.
+
+![Limbo, the white place where you wait before you spawn](docs/screenshots/limbo.png)
 
 **What you can do today.** Visit five worlds: Limbo, where you wait before you spawn; the yard, the first place on the planet Home;
 the floating islands; the Dark Sea; and the station in orbit, the Hub. The Crypt, a dungeon for
