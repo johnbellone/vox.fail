@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use vox_core::octree::{Classes, MAX_DEPTH, Tile, TILE_BLOCKS, TileKey, tile_of};
@@ -31,9 +32,52 @@ pub const MAX_WANTED_TILES: usize = 16_384;
 /// A build (see [`FarField::note_build`]) that takes longer than this skips the next tick's build,
 /// so the world thread's other work is not held up for more than one such build in two ticks.
 pub const SLOW_BUILD: Duration = Duration::from_millis(8);
-/// Tiles built off the world thread at once (`world.rs`, `start_far_build`). A planet tile's far
-/// tiles past its own bounds are built that way, and at most this many run together.
+/// Builds running off the world thread at once, in the whole process (see [`BuildSlot`]). A planet
+/// tile's far tiles past its own bounds are built that way. The cap is process-wide because
+/// `vox-host` runs many worlds in one process, and each build is seconds of CPU.
 pub const BUILDS_AT_ONCE: usize = 2;
+/// Tree-held tiles at most on a planet world (`world.rs`, `far_held_cap`): the tiles that overlap the
+/// world's own bounds, built from its chunks and edited in place. The tiles past the bounds are held as
+/// their encodings instead (see [`MAX_REMOTE_BYTES`]). This one is hard: the farthest tree-held tile is
+/// dropped to make room (`FarField::make_room_under`).
+pub const MAX_HELD_PLANET_TILES: usize = 64;
+/// Bytes of encodings held at most for the remote tiles of a planet world (`FarField::insert_remote`).
+/// A remote tile is held as its encodings at every depth, and its tree is dropped once they are made.
+/// Where the terrain is busy a tile's encodings are about 1 to 2.5 MB (`measure_planet_column` in
+/// `world.rs` prints them), so this holds about 100 such tiles. This one is hard: the farthest remote
+/// tiles are dropped to make room (`FarField::make_room_remote`).
+pub const MAX_REMOTE_BYTES: usize = 256 << 20;
+/// Seconds a tile whose build failed waits before it is asked for again (`FarField::build_failed`).
+pub const FAILED_RETRY_SECS: f64 = 60.0;
+
+/// Builds running in the process now (see [`BuildSlot`]).
+static BUILDS_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// A place among the process's builds (at most [`BUILDS_AT_ONCE`]). It is given back when dropped,
+/// so a build holds it until its thread ends, a panic included.
+pub struct BuildSlot(());
+
+impl BuildSlot {
+    /// A slot, or None when [`BUILDS_AT_ONCE`] builds are already running.
+    pub fn take() -> Option<BuildSlot> {
+        let mut running = BUILDS_RUNNING.load(Ordering::Acquire);
+        loop {
+            if running >= BUILDS_AT_ONCE {
+                return None;
+            }
+            match BUILDS_RUNNING.compare_exchange_weak(running, running + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(BuildSlot(())),
+                Err(now) => running = now,
+            }
+        }
+    }
+}
+
+impl Drop for BuildSlot {
+    fn drop(&mut self) {
+        BUILDS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 /// The floor of the far tiles' budget, kilobits a second.
 const MIN_FAR_KBPS: u32 = 16;
 /// The far tiles get this fraction of the view's budget; the chunks get the rest.
@@ -98,9 +142,40 @@ fn tile_distance(key: TileKey, x: i64, z: i64) -> i64 {
     isqrt((gap(key[0], x) as i128).pow(2) + (gap(key[2], z) as i128).pow(2))
 }
 
+/// The encodings of a far tile made off the world thread for a tile wholly outside the world's
+/// bounds (`encode_tile`). Such a tile is held as these alone (`FarField::insert_remote`).
+#[derive(Clone, Debug)]
+pub struct Encodings {
+    /// whether the tile holds no block (air is never sent)
+    pub empty: bool,
+    /// the wire form at each depth from 1 to [`MAX_DEPTH`]: index `depth - 1`
+    pub depths: Vec<Vec<u8>>,
+}
+
+impl Encodings {
+    /// The bytes all the depths take: what holding the tile costs.
+    pub fn total_bytes(&self) -> usize {
+        self.depths.iter().map(Vec::len).sum()
+    }
+}
+
+/// The encodings of `tile` at every depth, so the tile can be held without its tree.
+pub fn encode_tile(tile: &Tile) -> Encodings {
+    Encodings {
+        empty: tile.is_empty(),
+        depths: (1..=MAX_DEPTH).map(|d| tile.encode(d)).collect(),
+    }
+}
+
 /// One tile held by the field.
 struct Held {
+    /// the tree, for a tile the world may edit. A remote tile (see [`FarField::insert_remote`]) holds an
+    /// empty placeholder here, and its encodings in `wire`.
     tile: Tile,
+    /// held as its encodings only: nothing edits it, so its tree is not kept
+    remote: bool,
+    /// for a remote tile, whether it holds no block (a tree tile says so in `tile`)
+    remote_empty: bool,
     /// bumped by every edit; a player who was sent an older version is sent this one
     version: u32,
     /// when the tile first changed since anyone was last sent it; cleared by [`FarField::wire`]
@@ -129,6 +204,14 @@ pub struct FarField {
     /// pending tiles that an edit or a restore landed in while they were built: their result is
     /// dropped when it comes back, so the tile is built again from the chunks as they are then
     stale: HashSet<TileKey>,
+    /// tiles whose build failed, with the time (seconds, the world's clock) they may be asked for
+    /// again. Not picked before then, so a build that panics every time is not run every tick.
+    failed: HashMap<TileKey, f64>,
+    /// bytes of the encodings of the remote tiles held (`insert_remote`), counted against
+    /// [`MAX_REMOTE_BYTES`]
+    remote_bytes: usize,
+    /// the largest remote tile's encodings, in bytes: the size a build is expected to take
+    largest_remote: usize,
 }
 
 impl FarField {
@@ -197,14 +280,17 @@ impl FarField {
             if let Some((k, used)) = oldest
                 && used.saturating_add(1) < now_tick
             {
-                self.tiles.remove(&k);
+                self.drop_held(&k);
             }
         }
     }
 
     fn insert(&mut self, key: TileKey, tile: Tile, now_tick: u64) {
         let version = self.next_version();
-        self.tiles.insert(key, Held { tile, version, changed_at: None, last_used: now_tick, wire: HashMap::new() });
+        self.tiles.insert(
+            key,
+            Held { tile, remote: false, remote_empty: false, version, changed_at: None, last_used: now_tick, wire: HashMap::new() },
+        );
     }
 
     /// The tick the last [`FarField::next_tick`] started.
@@ -218,11 +304,6 @@ impl FarField {
         self.pending.insert(key);
     }
 
-    /// How many tiles are being built off the world thread.
-    pub fn building(&self) -> usize {
-        self.pending.len()
-    }
-
     /// Whether tile `key` is being built off the world thread.
     pub fn is_pending(&self, key: TileKey) -> bool {
         self.pending.contains(&key)
@@ -234,6 +315,7 @@ impl FarField {
     /// are now. A tile already held is kept as it is.
     pub fn insert_built(&mut self, key: TileKey, tile: Tile, now_tick: u64) {
         self.pending.remove(&key);
+        self.failed.remove(&key);
         if self.stale.remove(&key) || self.tiles.contains_key(&key) {
             return;
         }
@@ -242,11 +324,153 @@ impl FarField {
         self.insert(key, tile, now_tick);
     }
 
-    /// A build that failed (its thread panicked) is no longer in flight. The tile is wanted and not
-    /// held, so it is asked for again.
-    pub fn build_failed(&mut self, key: TileKey) {
+    /// A build that failed (its thread panicked, or could not be started) is no longer in flight.
+    /// The tile is wanted and not held, but it is not asked for again until [`FAILED_RETRY_SECS`]
+    /// after `now_secs`.
+    pub fn build_failed(&mut self, key: TileKey, now_secs: f64) {
         self.pending.remove(&key);
         self.stale.remove(&key);
+        self.failed.retain(|_, until| *until > now_secs);
+        self.failed.insert(key, now_secs + FAILED_RETRY_SECS);
+    }
+
+    /// Makes room for building tree tile `key` (one not held as its encodings) under a hard cap of
+    /// `cap` tree-held tiles: the tree-held tiles farthest from every player (`dists`; a tile no one
+    /// wants is farthest of all) are dropped while they are farther than `key`. Remote tiles do not
+    /// count (see [`FarField::make_room_remote`]). Mates that still do not fit are taken off the end
+    /// of `mates`. False when every tree tile is nearer than `key`: the build then waits, rather than
+    /// being built and dropped again each tick.
+    pub fn make_room_under(
+        &mut self,
+        cap: usize,
+        key: TileKey,
+        mates: &mut Vec<TileKey>,
+        dists: &HashMap<TileKey, i64>,
+    ) -> bool {
+        let dist = |k: &TileKey| dists.get(k).copied().unwrap_or(i64::MAX);
+        let pick = dist(&key);
+        while self.tiles.values().filter(|h| !h.remote).count() + 1 > cap {
+            let far = self
+                .tiles
+                .iter()
+                .filter(|(_, h)| !h.remote)
+                .map(|(k, _)| (*k, dist(k)))
+                .max_by_key(|(k, d)| (*d, *k));
+            let Some((far, far_dist)) = far else {
+                return false;
+            };
+            if far_dist <= pick {
+                return false;
+            }
+            self.drop_held(&far);
+        }
+        let trees = self.tiles.values().filter(|h| !h.remote).count();
+        while trees + 1 + mates.len() > cap {
+            mates.pop();
+        }
+        true
+    }
+
+    /// Makes room for building remote tile `key` and `mates` (the rest of its column, see
+    /// `column_mates`) within `budget` bytes of encodings. A build's size is not known until it is made,
+    /// so the largest remote tile so far stands for each one, the builds in flight included. The remote
+    /// tiles farthest from every player are dropped while they are farther than `key`; mates that still
+    /// do not fit are taken off the end of `mates`. False when no room can be made: the build waits.
+    pub fn make_room_remote(
+        &mut self,
+        budget: usize,
+        key: TileKey,
+        mates: &mut Vec<TileKey>,
+        dists: &HashMap<TileKey, i64>,
+    ) -> bool {
+        let pick = dists.get(&key).copied().unwrap_or(i64::MAX);
+        let each = self.largest_remote;
+        let busy = self.pending.len() + 1;
+        while self.remote_bytes.saturating_add(busy.saturating_mul(each)) > budget {
+            let Some((far, far_dist)) = self.farthest_remote(dists) else {
+                return false;
+            };
+            if far_dist <= pick {
+                return false;
+            }
+            self.drop_held(&far);
+        }
+        while self.remote_bytes.saturating_add((busy + mates.len()).saturating_mul(each)) > budget {
+            mates.pop();
+        }
+        true
+    }
+
+    /// Holds remote tile `key`, made off the world thread as its encodings (`encode_tile`). Nothing
+    /// edits such a tile, so its tree is not kept: `bytes` and `is_empty_tile` serve from the encodings.
+    /// Its bytes count against `budget` (`MAX_REMOTE_BYTES`): while they do not fit, the remote tiles
+    /// farthest from every player (`dists`) are dropped, if they are farther than this one. The result
+    /// is dropped when it is stale or the tile is already held, as in `insert_built`. The tile may stand
+    /// over the budget by one build when every held remote tile is nearer than it; `make_room_remote`
+    /// keeps the next build waiting until there is room.
+    pub fn insert_remote(
+        &mut self,
+        key: TileKey,
+        enc: Encodings,
+        now_tick: u64,
+        budget: usize,
+        dists: &HashMap<TileKey, i64>,
+    ) {
+        self.pending.remove(&key);
+        self.failed.remove(&key);
+        if self.stale.remove(&key) || self.tiles.contains_key(&key) {
+            return;
+        }
+        self.make_room(now_tick);
+        let size = enc.total_bytes();
+        let pick = dists.get(&key).copied().unwrap_or(i64::MAX);
+        while self.remote_bytes.saturating_add(size) > budget {
+            let Some((far, far_dist)) = self.farthest_remote(dists) else {
+                break;
+            };
+            if far_dist <= pick {
+                break;
+            }
+            self.drop_held(&far);
+        }
+        self.builds += 1;
+        self.largest_remote = self.largest_remote.max(size);
+        self.remote_bytes += size;
+        let version = self.next_version();
+        let wire = enc.depths.into_iter().enumerate().map(|(i, b)| ((i + 1) as u8, (version, b))).collect();
+        let held = Held {
+            tile: Tile::new(key),
+            remote: true,
+            remote_empty: enc.empty,
+            version,
+            changed_at: None,
+            last_used: now_tick,
+            wire,
+        };
+        self.tiles.insert(key, held);
+    }
+
+    /// The remote tile farthest from every player (a tile no one wants is farthest), with its distance.
+    fn farthest_remote(&self, dists: &HashMap<TileKey, i64>) -> Option<(TileKey, i64)> {
+        self.tiles
+            .iter()
+            .filter(|(_, h)| h.remote)
+            .map(|(k, _)| (*k, dists.get(k).copied().unwrap_or(i64::MAX)))
+            .max_by_key(|(k, d)| (*d, *k))
+    }
+
+    /// Drops held tile `key`, and its encodings from the bytes held.
+    fn drop_held(&mut self, key: &TileKey) {
+        if let Some(h) = self.tiles.remove(key)
+            && h.remote
+        {
+            self.remote_bytes -= h.wire.values().map(|(_, b)| b.len()).sum::<usize>();
+        }
+    }
+
+    /// Whether tile `key`'s last build failed and it is still backing off at `now_secs`.
+    pub fn backed_off(&self, key: TileKey, now_secs: f64) -> bool {
+        self.failed.get(&key).is_some_and(|until| now_secs < *until)
     }
 
     /// An edit at `cell`, whose block is now what `get` says. Only a held tile changes: one not
@@ -258,7 +482,8 @@ impl FarField {
         if self.pending.contains(&key) {
             self.stale.insert(key);
         }
-        if !self.tiles.contains_key(&key) {
+        // a remote tile lies wholly outside the world's bounds, where no edit lands: it is kept as it is
+        if self.tiles.get(&key).is_none_or(|h| h.remote) {
             return;
         }
         let version = self.next_version();
@@ -273,6 +498,7 @@ impl FarField {
     /// Forget every tile (after a snapshot restore): they are rebuilt from the chunks when wanted.
     pub fn clear(&mut self) {
         self.tiles.clear();
+        self.remote_bytes = 0;
         // a build in flight was cloned from the chunks before the restore: its result is dropped
         self.stale.extend(self.pending.iter().copied());
     }
@@ -284,10 +510,13 @@ impl FarField {
         let depth = depth.min(MAX_DEPTH);
         let h = self.tiles.get_mut(&key)?;
         h.changed_at = None;
-        let fresh = matches!(h.wire.get(&depth), Some((v, _)) if *v == h.version);
-        if !fresh {
-            let bytes = h.tile.encode(depth);
-            h.wire.insert(depth, (h.version, bytes));
+        // a remote tile's encodings are all made when it is held, and its tree is empty: never encode it here
+        if !h.remote {
+            let fresh = matches!(h.wire.get(&depth), Some((v, _)) if *v == h.version);
+            if !fresh {
+                let bytes = h.tile.encode(depth);
+                h.wire.insert(depth, (h.version, bytes));
+            }
         }
         h.wire.get(&depth).map(|(_, b)| b.as_slice())
     }
@@ -305,7 +534,7 @@ impl FarField {
 
     /// Whether tile `key` is held and holds no blocks (air is never sent).
     pub fn is_empty_tile(&self, key: TileKey) -> bool {
-        self.tiles.get(&key).is_some_and(|h| h.tile.is_empty())
+        self.tiles.get(&key).is_some_and(|h| if h.remote { h.remote_empty } else { h.tile.is_empty() })
     }
 
     /// The version of tile `key`, or None if it is not held.
@@ -473,8 +702,11 @@ impl FarInterest {
     }
 
     /// The nearest tile wanted and not held, with its distance (`wanted` is nearest first).
-    fn nearest_missing(&self, held: &FarField) -> Option<(i64, TileKey)> {
-        self.wanted.iter().find(|w| !held.holds(w.key) && !held.is_pending(w.key)).map(|w| (w.dist, w.key))
+    fn nearest_missing(&self, held: &FarField, now_secs: f64) -> Option<(i64, TileKey)> {
+        self.wanted
+            .iter()
+            .find(|w| !held.holds(w.key) && !held.is_pending(w.key) && !held.backed_off(w.key, now_secs))
+            .map(|w| (w.dist, w.key))
     }
 
     /// Bytes a second for far tiles: a quarter of the view's budget, at least 16 kbps.
@@ -527,10 +759,10 @@ impl FarInterest {
     }
 }
 
-/// The tile to build this tick: the nearest wanted tile not held and not being built, across the
-/// interests. A tie goes
-/// round the interests from `start`, so no player is always first.
-pub fn pick_build(interests: &[&FarInterest], held: &FarField, start: usize) -> Option<TileKey> {
+/// The tile to build this tick: the nearest wanted tile not held, not being built and not backing
+/// off after a failed build, across the interests. A tie goes round the interests from `start`, so
+/// no player is always first.
+pub fn pick_build(interests: &[&FarInterest], held: &FarField, start: usize, now_secs: f64) -> Option<TileKey> {
     let n = interests.len();
     if n == 0 {
         return None;
@@ -538,13 +770,39 @@ pub fn pick_build(interests: &[&FarInterest], held: &FarField, start: usize) -> 
     let mut best: Option<(i64, TileKey)> = None;
     for step in 0..n {
         let i = interests[(start % n + step) % n];
-        if let Some((dist, key)) = i.nearest_missing(held)
+        if let Some((dist, key)) = i.nearest_missing(held, now_secs)
             && best.is_none_or(|(d, _)| dist < d)
         {
             best = Some((dist, key));
         }
     }
     best.map(|(_, key)| key)
+}
+
+/// The other tiles in `key`'s (x, z) column that some player wants and nobody holds, builds or has
+/// given up on: they are made in the same job as `key` (`world.rs`, `start_far_build`), so the
+/// planet is filled once for the column. Sorted and without duplicates.
+pub fn column_mates(interests: &[&FarInterest], held: &FarField, key: TileKey, now_secs: f64) -> Vec<TileKey> {
+    let mut out: Vec<TileKey> = interests
+        .iter()
+        .flat_map(|i| i.wanted.iter())
+        .map(|w| w.key)
+        .filter(|k| k[0] == key[0] && k[2] == key[2] && *k != key)
+        .filter(|k| !held.holds(*k) && !held.is_pending(*k) && !held.backed_off(*k, now_secs))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The distance of each wanted tile to its nearest player (over the interests): a tile no one wants
+/// is not in the map.
+pub fn wanted_dists(interests: &[&FarInterest]) -> HashMap<TileKey, i64> {
+    let mut out: HashMap<TileKey, i64> = HashMap::new();
+    for w in interests.iter().flat_map(|i| i.wanted.iter()) {
+        out.entry(w.key).and_modify(|d| *d = (*d).min(w.dist)).or_insert(w.dist);
+    }
+    out
 }
 
 /// The deepest depth at or below `depth` whose bytes fit one frame, with those bytes. None when
@@ -631,10 +889,9 @@ mod tests {
 
         // a tile being built is not picked again, and is not held until it comes back
         field.begin_build([0, 0, 0]);
-        assert_ne!(pick_build(&[&i], &field, 0), Some([0, 0, 0]));
+        assert_ne!(pick_build(&[&i], &field, 0, 0.0), Some([0, 0, 0]));
         field.insert_built([0, 0, 0], built([0, 0, 0]), 1);
         assert!(field.holds([0, 0, 0]) && !field.is_pending([0, 0, 0]));
-        assert_eq!(field.building(), 0);
 
         // an edit that lands while tile [2, 0, 0] is built is not in its chunks: the result is dropped,
         // and the tile is wanted again
@@ -642,12 +899,63 @@ mod tests {
         field.edit([2048, 0, 0], |_| 1, &classes, 0.0);
         field.insert_built([2, 0, 0], built([2, 0, 0]), 1);
         assert!(!field.holds([2, 0, 0]));
-        assert!(pick_build(&[&i], &field, 0).is_some());
+        assert!(pick_build(&[&i], &field, 0, 0.0).is_some());
 
         // the build begun after the edit is kept
         field.begin_build([2, 0, 0]);
         field.insert_built([2, 0, 0], built([2, 0, 0]), 1);
         assert!(field.holds([2, 0, 0]));
+    }
+
+    #[test]
+    fn a_remote_tile_is_held_as_its_encodings_and_never_edited() {
+        let w = flat_world();
+        let classes = Classes::all_solid();
+        let tile = Tile::build([0, 0, 0], |c| w.chunk(c), ys(), &classes);
+        let enc = encode_tile(&tile);
+        assert_eq!(enc.depths.len(), usize::from(MAX_DEPTH));
+        assert!(!enc.empty);
+        let mut field = FarField::default();
+        field.insert_remote([0, 0, 0], enc.clone(), 1, usize::MAX, &HashMap::new());
+        assert!(field.holds([0, 0, 0]) && !field.is_empty_tile([0, 0, 0]));
+        assert_eq!(field.remote_bytes, enc.total_bytes());
+        for d in 1..=MAX_DEPTH {
+            assert_eq!(field.bytes([0, 0, 0], d), Some(tile.encode(d)), "depth {d}");
+        }
+        // an edit to the held remote tile changes nothing: its tree is not kept
+        let version = field.version([0, 0, 0]);
+        field.edit([0, 0, 0], |_| 0, &classes, 0.0);
+        assert_eq!(field.version([0, 0, 0]), version);
+        assert_eq!(field.bytes([0, 0, 0], 9), Some(tile.encode(9)));
+        // dropping it gives its bytes back
+        field.clear();
+        assert_eq!(field.remote_bytes, 0);
+    }
+
+    #[test]
+    fn remote_tiles_stay_within_the_byte_budget_and_the_farthest_go_first() {
+        let w = flat_world();
+        let enc = encode_tile(&Tile::build([0, 0, 0], |c| w.chunk(c), ys(), &Classes::all_solid()));
+        let size = enc.total_bytes();
+        let budget = 2 * size;
+        let dists: HashMap<TileKey, i64> = HashMap::from([([0, 0, 0], 0), ([5, 0, 0], 5), ([9, 0, 0], 9)]);
+        let mut field = FarField::default();
+        field.insert_remote([9, 0, 0], enc.clone(), 1, budget, &dists);
+        field.insert_remote([5, 0, 0], enc.clone(), 1, budget, &dists);
+        assert_eq!(field.remote_bytes, budget);
+        // the nearest one fits only if the farthest goes
+        field.insert_remote([0, 0, 0], enc.clone(), 1, budget, &dists);
+        assert!(field.holds([0, 0, 0]) && field.holds([5, 0, 0]) && !field.holds([9, 0, 0]));
+        assert_eq!(field.remote_bytes, budget);
+        // a build with no room, with every held tile nearer than it, waits
+        // (the one at 5 is nearer than 6, so it stays: one build's share does not fit)
+        let wanted: HashMap<TileKey, i64> = HashMap::from([([0, 0, 0], 0), ([5, 0, 0], 5), ([7, 0, 0], 6)]);
+        let mut mates = vec![[8, 0, 0]];
+        assert!(!field.make_room_remote(budget, [7, 0, 0], &mut mates, &wanted));
+        assert!(field.holds([5, 0, 0]) && field.holds([0, 0, 0]));
+        assert_eq!(field.remote_bytes, budget);
+        // the size of a build is the largest made so far
+        assert_eq!(field.largest_remote, size);
     }
 
     #[test]
@@ -858,7 +1166,7 @@ mod tests {
         for f in interests {
             f.touch_held(field, tick);
         }
-        if let Some(key) = pick_build(interests, field, tick as usize) {
+        if let Some(key) = pick_build(interests, field, tick as usize, 0.0) {
             field.ensure(key, |_| None, ys(), &Classes::all_solid(), tick);
         }
     }
@@ -911,19 +1219,68 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_build_is_not_asked_for_again_for_a_minute() {
+        let mut field = FarField::default();
+        let mut i = FarInterest::new(view([0, 0, 0], 8, 4), LIMITS, BOUNDS);
+        i.wanted = vec![
+            Want { key: [0, 0, 0], depth: 9, dist: 0 },
+            Want { key: [0, 1, 0], depth: 9, dist: 1 },
+            Want { key: [5, 0, 0], depth: 9, dist: 5 },
+        ];
+        // the others in the column are made with it, and only those not held or backing off
+        assert_eq!(column_mates(&[&i], &field, [0, 0, 0], 10.0), vec![[0, 1, 0]]);
+        assert_eq!(pick_build(&[&i], &field, 0, 10.0), Some([0, 0, 0]));
+        field.begin_build([0, 0, 0]);
+        field.build_failed([0, 0, 0], 10.0);
+        assert!(!field.is_pending([0, 0, 0]) && field.backed_off([0, 0, 0], 69.0));
+        assert_ne!(pick_build(&[&i], &field, 0, 69.0), Some([0, 0, 0]));
+        assert_eq!(pick_build(&[&i], &field, 0, 70.0), Some([0, 0, 0]));
+    }
+
+    #[test]
+    fn a_planet_world_holds_its_cap_and_drops_the_farthest_first() {
+        let mut field = FarField::default();
+        for k in [[0, 0, 0], [1, 0, 0], [9, 0, 0]] {
+            field.insert_built(k, Tile::new(k), 1);
+        }
+        let dists: HashMap<TileKey, i64> = HashMap::from([([0, 0, 0], 0), ([1, 0, 0], 1), ([9, 0, 0], 9), ([2, 0, 0], 2)]);
+        // a tile at distance 2 with room for two: the one at 9 goes, then the one at 1 is nearer, so the
+        // build waits and nothing else goes
+        let mut mates = Vec::new();
+        assert!(!field.make_room_under(2, [2, 0, 0], &mut mates, &dists));
+        assert!(field.holds([0, 0, 0]) && field.holds([1, 0, 0]) && !field.holds([9, 0, 0]));
+        // a nearer tile (distance 0) may take the place of the one at 1
+        let nearer: HashMap<TileKey, i64> = HashMap::from([([0, 0, 0], 0), ([1, 0, 0], 1), ([3, 0, 0], 0)]);
+        assert!(field.make_room_under(2, [3, 0, 0], &mut mates, &nearer));
+        assert!(field.holds([0, 0, 0]) && !field.holds([1, 0, 0]));
+        // mates that do not fit are taken off the end
+        let mut mates = vec![[4, 0, 0], [5, 0, 0]];
+        assert!(field.make_room_under(2, [3, 0, 0], &mut mates, &nearer));
+        assert!(mates.is_empty());
+    }
+
+    #[test]
+    fn at_most_builds_at_once_run_in_the_process() {
+        let held: Vec<BuildSlot> = (0..BUILDS_AT_ONCE).map(|_| BuildSlot::take().expect("a slot")).collect();
+        assert!(BuildSlot::take().is_none(), "one more than the cap");
+        drop(held);
+        assert!(BuildSlot::take().is_some(), "given back when the builds end");
+    }
+
+    #[test]
     fn the_build_goes_to_the_nearest_missing_tile_and_ties_rotate() {
         let mut a = FarInterest::new(view([0, 0, 0], 8, 1), LIMITS, BOUNDS);
         let mut b = FarInterest::new(view([0, 0, 0], 8, 1), LIMITS, BOUNDS);
         a.wanted = vec![Want { key: [0, 0, 0], depth: 9, dist: 0 }, Want { key: [5, 0, 0], depth: 9, dist: 5 }];
         b.wanted = vec![Want { key: [0, 0, 1], depth: 9, dist: 0 }, Want { key: [3, 0, 0], depth: 9, dist: 3 }];
         let mut field = FarField::default();
-        assert_eq!(pick_build(&[&a, &b], &field, 0), Some([0, 0, 0]), "a tie goes to the first from 0");
-        assert_eq!(pick_build(&[&a, &b], &field, 1), Some([0, 0, 1]), "and to the first from 1");
+        assert_eq!(pick_build(&[&a, &b], &field, 0, 0.0), Some([0, 0, 0]), "a tie goes to the first from 0");
+        assert_eq!(pick_build(&[&a, &b], &field, 1, 0.0), Some([0, 0, 1]), "and to the first from 1");
         field.ensure([0, 0, 0], |_| None, ys(), &Classes::all_solid(), 0);
-        assert_eq!(pick_build(&[&a, &b], &field, 0), Some([0, 0, 1]));
+        assert_eq!(pick_build(&[&a, &b], &field, 0, 0.0), Some([0, 0, 1]));
         field.ensure([0, 0, 1], |_| None, ys(), &Classes::all_solid(), 0);
-        assert_eq!(pick_build(&[&a, &b], &field, 0), Some([3, 0, 0]), "nearest across players");
-        assert_eq!(pick_build(&[], &field, 0), None);
+        assert_eq!(pick_build(&[&a, &b], &field, 0, 0.0), Some([3, 0, 0]), "nearest across players");
+        assert_eq!(pick_build(&[], &field, 0, 0.0), None);
     }
 
     #[test]

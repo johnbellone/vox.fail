@@ -213,16 +213,21 @@ fn borrowed_chunk(cfg: &Config, key: ChunkKey) -> Option<Chunk> {
     (!chunk.is_empty()).then_some(chunk)
 }
 
-/// What a far tile's build needs, cloned from the world before its thread starts (`start_far_build`).
+/// What a far tile column's build needs, cloned from the world before its thread starts
+/// (`start_far_build`). One job makes every tile it is given, all in one (x, z) column, so the
+/// planet is filled once for the column and not once per tile.
 struct FarJob {
-    key: TileKey,
-    /// the planet the tile is made from, and the planet tile it is seen from (`at`), whose frame
-    /// the far tile's box is in
+    /// the tiles to make, none empty, in the order they are handed back
+    keys: Vec<TileKey>,
+    /// the (x, z) of every tile in `keys`
+    column: [i32; 2],
+    /// the planet the tiles are made from, and the planet tile they are seen from (`at`), whose
+    /// frame the far tiles' boxes are in
     planet: std::sync::Arc<vox_core::planet::Planet>,
     at: [i32; 2],
-    /// the far tile's box, cut to the world's height
+    /// the box the scratch world covers (`column_scratch`)
     scratch: Bounds,
-    /// the world's own chunks in the far tile's part of its bounds (an absent one is air)
+    /// the world's own chunks in `scratch` inside its bounds (an absent one is air)
     own: Vec<(ChunkKey, Chunk)>,
     places: Vec<(vox_core::planet::PlaceShape, std::sync::Arc<vox_format::level::Level>)>,
     palette: Vec<String>,
@@ -230,18 +235,68 @@ struct FarJob {
     chunk_y: std::ops::RangeInclusive<i32>,
 }
 
-/// Far tile `job.key`, made as a planet tile's far ground is: the planet's ground over the box (the
-/// planet wraps east to west, so any box is ground), the places that reach the box laid over it as
-/// their own tile has them, then the world's own chunks over the part inside its bounds. The same
-/// as `Tile::build` over a world filled that way, which the tests check.
-fn build_far_tile(job: FarJob) -> vox_core::octree::Tile {
+/// The map's rows in a planet tile's frame, as z from `north` up to `south` (exclusive). The map does
+/// not wrap north and south (`planet::v_of` clamps them to its edge rows), so no far tile past them
+/// is ground: the scratch box is cut to these rows.
+fn planet_rows(size: [i32; 2], at: [i32; 2]) -> (i32, i32) {
+    let tile = vox_core::terrain::TILE;
+    (-tile / 2 - at[1] * tile, size[1] * tile - tile / 2 - at[1] * tile)
+}
+
+/// The highest block the planet's ground or water can reach, in its own frame. The ground's clamp
+/// (`planet::ground`) is the usual top, but a place is laid at its own floor whatever the clamp, so
+/// the top of a place counts too.
+fn planet_top(planet: &vox_core::planet::Planet) -> i64 {
+    let p = &planet.params;
+    let clamp = i64::from(vox_core::terrain::SEA) + (i64::from(p.mountain_m) + i64::from(p.continent_m)) * 4 + 64;
+    planet.places().iter().map(|s| i64::from(s.at[1]) + i64::from(s.floor)).fold(clamp, i64::max)
+}
+
+/// Whether far tile `key` is empty for sure, so it is inserted without being built: it lies wholly
+/// above the planet's highest ground (`planet_top`), wholly below the world's floor or above its top,
+/// or no row of the map reaches its z.
+fn far_tile_is_empty(planet: &vox_core::planet::Planet, at: [i32; 2], bounds: Bounds, key: TileKey) -> bool {
+    let lo = vox_core::octree::tile_origin(key).map(i64::from);
+    let hi = lo.map(|v| v + i64::from(vox_core::octree::TILE_BLOCKS));
+    let (north, south) = planet_rows(planet.size, at);
+    let above_ground = lo[1] > planet_top(planet);
+    let outside_y = hi[1] <= i64::from(bounds.lo[1]) || lo[1] >= i64::from(bounds.hi[1]);
+    let no_rows = hi[2] <= i64::from(north) || lo[2] >= i64::from(south);
+    above_ground || outside_y || no_rows
+}
+
+/// The box of a column's scratch world: the column's x and z (of its first key), cut to the map's
+/// rows, and the y of its tiles together, cut to the world's height.
+fn column_scratch(planet: &vox_core::planet::Planet, at: [i32; 2], keys: &[TileKey], bounds: Bounds) -> Bounds {
+    use vox_core::octree::{TILE_BLOCKS, tile_origin};
+    let origin = tile_origin(keys[0]);
+    let (north, south) = planet_rows(planet.size, at);
+    let y_lo = keys.iter().map(|k| tile_origin(*k)[1]).min().unwrap_or(bounds.lo[1]);
+    let y_hi = keys.iter().map(|k| tile_origin(*k)[1].saturating_add(TILE_BLOCKS)).max().unwrap_or(bounds.hi[1]);
+    Bounds {
+        lo: [origin[0], y_lo.max(bounds.lo[1]), origin[2].max(north)],
+        hi: [
+            origin[0].saturating_add(TILE_BLOCKS),
+            y_hi.min(bounds.hi[1]),
+            origin[2].saturating_add(TILE_BLOCKS).min(south),
+        ],
+    }
+}
+
+/// Makes the far tiles of `job`, one after another, each handed to `done` as it is made. The ground
+/// is made once over the scratch box: the planet's ground (the planet wraps east to west, so any x is
+/// ground), the places that reach the box laid over it as their own tile has them, then the world's
+/// own chunks. The same as `Tile::build` over a world filled that way, which the edge test checks.
+/// Each tile is handed over as its encodings (`far::encode_tile`): its tree is dropped here, since a
+/// tile past the world's bounds is held without one.
+fn build_far_column(job: FarJob, mut done: impl FnMut(TileKey, far::Encodings)) {
     use vox_core::terrain::TILE;
     let mut scratch = World::new(job.scratch, job.palette.len() as u16);
     job.planet.fill(&mut scratch, job.at, &job.palette);
-    // the far tile's box is 1024 blocks in the tile's own frame, which the planet's tiles (1024 wide,
+    // a far tile's box is 1024 blocks in the tile's own frame, which the planet's tiles (1024 wide,
     // 512 blocks off, see `borrowed_chunk`) reach at offsets kx and kx + 1, and likewise in z
     let [w, h] = job.planet.size;
-    let [kx, _, kz] = job.key;
+    let [kx, kz] = job.column;
     for dz in [kz, kz + 1] {
         for dx in [kx, kx + 1] {
             let neighbour = [(job.at[0] + dx).rem_euclid(w), job.at[1] + dz];
@@ -259,7 +314,10 @@ fn build_far_tile(job: FarJob) -> vox_core::octree::Tile {
     for (k, c) in job.own {
         scratch.put_chunk(k, c);
     }
-    vox_core::octree::Tile::build(job.key, |k| scratch.chunk(k), job.chunk_y, &job.classes)
+    for &key in &job.keys {
+        let tile = vox_core::octree::Tile::build(key, |k| scratch.chunk(k), job.chunk_y.clone(), &job.classes);
+        done(key, far::encode_tile(&tile));
+    }
 }
 
 impl WorldState {
@@ -689,13 +747,15 @@ impl WorldState {
                 }
                 Event::Editor { conn, account, editor } => self.editor_answer(conn, account, editor),
                 Event::Portal { conn, account, id, call, status, body } => self.portal_answer(conn, account, id, call, status, body),
-                Event::FarBuilt { key, tile: Some(tile) } => {
+                Event::FarBuilt { key, made: Some(made) } => {
                     let tick = self.far.current_tick();
-                    self.far.insert_built(key, tile, tick);
+                    let dists = self.far_dists();
+                    self.far.insert_remote(key, made, tick, far::MAX_REMOTE_BYTES, &dists);
                 }
-                Event::FarBuilt { key, tile: None } => {
-                    eprintln!("far tile {key:?}: its build panicked; it will be asked for again");
-                    self.far.build_failed(key);
+                Event::FarBuilt { key, made: None } => {
+                    eprintln!("far tile {key:?}: its build panicked; it is not asked for again for a minute");
+                    let now = self.started.elapsed().as_secs_f64();
+                    self.far.build_failed(key, now);
                 }
                 Event::Shutdown => break,
             }
@@ -2062,23 +2122,39 @@ impl WorldState {
             f.touch_held(&mut self.far, tick);
         }
         if self.far.may_build() {
-            let pick = {
+            let picked = {
                 let interests: Vec<&FarInterest> =
                     self.players.values().filter_map(|p| p.far.as_ref()).chain(self.watcher_far.values()).collect();
                 // the tie-break starts at a different player each tick
-                far::pick_build(&interests, &self.far, tick as usize)
+                far::pick_build(&interests, &self.far, tick as usize, now).map(|key| {
+                    let mates = far::column_mates(&interests, &self.far, key, now);
+                    // the distances are only needed for the planet caps (`make_room_under`, `make_room_remote`)
+                    let dists = if self.far_held_cap().is_some() {
+                        far::wanted_dists(&interests)
+                    } else {
+                        std::collections::HashMap::new()
+                    };
+                    (key, mates, dists)
+                })
             };
-            if let Some(key) = pick {
-                if self.far_events.is_some() && self.far_tile_is_remote(key) {
-                    // past the world's own bounds: built on a thread, a couple at once. A tile not
-                    // started now is still not held, so it is picked again next tick
-                    if self.far.building() < far::BUILDS_AT_ONCE {
-                        self.start_far_build(key);
+            if let Some((key, mut mates, dists)) = picked {
+                // on a planet world the held tiles are capped; a build with no room waits until the view moves
+                let via_thread = self.far_events.is_some() && self.far_tile_is_remote(key);
+                let room = match self.far_held_cap() {
+                    None => true,
+                    Some(_) if via_thread => self.far.make_room_remote(far::MAX_REMOTE_BYTES, key, &mut mates, &dists),
+                    Some(cap) => self.far.make_room_under(cap, key, &mut mates, &dists),
+                };
+                if room {
+                    if via_thread {
+                        // past the world's own bounds: built on a thread, a few at once in the process. A
+                        // tile not started now is still not held, so it is picked again next tick
+                        self.start_far_build(key, mates, now);
+                    } else {
+                        let started = Instant::now();
+                        self.far.ensure(key, |k| self.world.chunk(k), chunk_y.clone(), &self.cfg.far_classes, tick);
+                        self.far.note_build(started.elapsed());
                     }
-                } else {
-                    let started = Instant::now();
-                    self.far.ensure(key, |k| self.world.chunk(k), chunk_y.clone(), &self.cfg.far_classes, tick);
-                    self.far.note_build(started.elapsed());
                 }
             }
         }
@@ -2108,10 +2184,21 @@ impl WorldState {
     /// its centre, see `planet_ground`). Other worlds keep their bounds.
     fn far_bounds(&self) -> Bounds {
         let Some(t) = self.cfg.tile.as_ref().filter(|t| t.planet.is_some()) else { return self.cfg.bounds };
-        let tile = vox_core::terrain::TILE;
-        let north = -tile / 2 - t.at[1] * tile;
-        let south = t.size[1] * tile - tile / 2 - t.at[1] * tile;
+        let (north, south) = planet_rows(t.size, t.at);
         Bounds { lo: [-(1 << 20), self.cfg.bounds.lo[1], north], hi: [1 << 20, self.cfg.bounds.hi[1], south] }
+    }
+
+    /// The most tree-held far tiles at once on a planet world (`far::MAX_HELD_PLANET_TILES`); None on
+    /// other worlds. The remote tiles of a planet world are capped by bytes (`far::MAX_REMOTE_BYTES`).
+    fn far_held_cap(&self) -> Option<usize> {
+        self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()).then_some(far::MAX_HELD_PLANET_TILES)
+    }
+
+    /// The distance of each far tile the players and watchers want to their nearest (`far::wanted_dists`).
+    fn far_dists(&self) -> std::collections::HashMap<TileKey, i64> {
+        let interests: Vec<&FarInterest> =
+            self.players.values().filter_map(|p| p.far.as_ref()).chain(self.watcher_far.values()).collect();
+        far::wanted_dists(&interests)
     }
 
     /// Whether far tile `key` reaches past the world's own bounds on a planet tile. Its ground is then
@@ -2126,19 +2213,33 @@ impl WorldState {
         (0..3).any(|i| lo[i] < i64::from(b.lo[i]) || hi[i] > i64::from(b.hi[i]))
     }
 
-    /// Starts far tile `key` (past the world's own bounds, see `far_tile_is_remote`) on a thread. The
-    /// world's chunks inside the tile are cloned here, before the thread starts: where the world holds
-    /// a chunk it is the ground, and where it holds none the chunk is air. The rest of the tile is made
-    /// on the thread from the planet (`build_far_tile`), and the tile comes back as `Event::FarBuilt`.
-    /// An edit made after the clone is caught by `FarField::edit`, which drops this build.
-    fn start_far_build(&mut self, key: TileKey) {
+    /// Starts the far tiles `key` and `mates` (the others in its (x, z) column that are wanted; see
+    /// `far::column_mates`) on one thread, if they are past the world's own bounds (`far_tile_is_remote`).
+    /// Tiles that are empty for sure are inserted here, empty, and not built. The world's chunks inside
+    /// the job's box are cloned before the thread starts: where the world holds a chunk it is the
+    /// ground, and where it holds none the chunk is air. The rest is made on the thread from the planet
+    /// (`build_far_column`), and each tile comes back as `Event::FarBuilt`. An edit made after the clone
+    /// is caught by `FarField::edit`, which drops that tile's build. Takes a process-wide build slot
+    /// (`far::BuildSlot`); with none free nothing is started, and the tile is picked again later.
+    fn start_far_build(&mut self, key: TileKey, mates: Vec<TileKey>, now: f64) {
         let Some(tile) = self.cfg.tile.clone() else { return };
         let Some(planet) = tile.planet.clone() else { return };
         let Some(events) = self.far_events.clone() else { return };
         let bounds = self.cfg.bounds;
-        let lo = vox_core::octree::tile_origin(key);
-        let hi = lo.map(|v| v.saturating_add(vox_core::octree::TILE_BLOCKS));
-        let scratch = Bounds { lo: [lo[0], lo[1].max(bounds.lo[1]), lo[2]], hi: [hi[0], hi[1].min(bounds.hi[1]), hi[2]] };
+        let mut keys = vec![key];
+        keys.extend(mates.into_iter().filter(|k| self.far_tile_is_remote(*k)));
+        let (empty, keys): (Vec<TileKey>, Vec<TileKey>) =
+            keys.into_iter().partition(|k| far_tile_is_empty(&planet, tile.at, bounds, *k));
+        let tick = self.far.current_tick();
+        for k in empty {
+            self.far.insert_built(k, vox_core::octree::Tile::new(k), tick);
+        }
+        if keys.is_empty() {
+            return;
+        }
+        let Some(slot) = far::BuildSlot::take() else { return };
+
+        let scratch = column_scratch(&planet, tile.at, &keys, bounds);
         let size = vox_core::world::CHUNK;
         let inside = |ck: ChunkKey| {
             (0..3).all(|i| {
@@ -2146,7 +2247,7 @@ impl WorldState {
                 v >= bounds.lo[i] && v + size <= bounds.hi[i]
             })
         };
-        let (c0, c1) = (lo.map(|v| v.div_euclid(size)), hi.map(|v| v.div_euclid(size)));
+        let (c0, c1) = (scratch.lo.map(|v| v.div_euclid(size)), scratch.hi.map(|v| v.div_euclid(size)));
         let mut own = Vec::new();
         for x in c0[0]..c1[0] {
             for y in c0[1]..c1[1] {
@@ -2158,8 +2259,12 @@ impl WorldState {
                 }
             }
         }
+        for &k in &keys {
+            self.far.begin_build(k);
+        }
         let job = FarJob {
-            key,
+            column: [key[0], key[2]],
+            keys: keys.clone(),
             planet,
             at: tile.at,
             scratch,
@@ -2170,14 +2275,29 @@ impl WorldState {
             chunk_y: chunk_y(bounds),
         };
         let spawned = std::thread::Builder::new().name(format!("far-{}", self.cfg.name)).spawn(move || {
-            // a panic is caught, so the tile is reported and asked for again rather than left in flight
-            let tile = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_far_tile(job))).ok();
-            // the world has stopped when this fails, and nothing is left to hold the tile
-            let _ = events.blocking_send(Event::FarBuilt { key, tile });
+            // the slot is given back when this closure ends, however it ends
+            let _slot = slot;
+            let keys = job.keys.clone();
+            let mut sent = 0;
+            // a panic is caught, so each tile not made is reported and backs off rather than being left in flight
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_far_column(job, |key, made| {
+                    sent += 1;
+                    // the world has stopped when this fails, and nothing is left to hold the tile
+                    let _ = events.blocking_send(Event::FarBuilt { key, made: Some(made) });
+                })
+            }));
+            if ran.is_err() {
+                for &key in &keys[sent..] {
+                    let _ = events.blocking_send(Event::FarBuilt { key, made: None });
+                }
+            }
         });
-        match spawned {
-            Ok(_) => self.far.begin_build(key),
-            Err(err) => eprintln!("far tile {key:?}: couldn't start its build: {err}"),
+        if let Err(err) = spawned {
+            eprintln!("far tile {key:?}: couldn't start its build: {err}");
+            for k in keys {
+                self.far.build_failed(k, now);
+            }
         }
     }
 
@@ -4987,6 +5107,69 @@ struct VoiceWho {
 fn chunk_y(bounds: Bounds) -> std::ops::RangeInclusive<i32> {
     let c = vox_core::world::CHUNK;
     bounds.lo[1].div_euclid(c)..=(bounds.hi[1] - 1).div_euclid(c)
+}
+
+#[cfg(test)]
+mod far_measure {
+    use super::*;
+
+    /// A measurement, not a check: the far tiles of one planet column (seed 7, a 200 x 200 map, tile
+    /// [39, 154], where the yard stands), for the tile's neighbours to the west, east, north and south.
+    /// The yard's own column is `[0, 0]`. It prints each tile's encoded bytes at each depth 1 to 9
+    /// (what a remote tile is held as, `far::encode_tile`), the total, and the time. A
+    /// column's first time includes its fill, and no places are laid (the yard's level is not read
+    /// here). Run in release:
+    /// `cargo test -p vox-server --release measure_planet_column -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement: cargo test -p vox-server --release measure_planet_column -- --ignored --nocapture"]
+    fn measure_planet_column() {
+        let planet = std::sync::Arc::new(
+            vox_core::planet::Planet::new(7, [200, 200], vox_core::planet::Params::default()).unwrap(),
+        );
+        let at = [39, 154];
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json")).unwrap();
+        let palette = vox_core::palette_names(&text).unwrap();
+        let classes = vox_core::octree::Classes::from_blocks_json(&text).unwrap();
+        // an assumed world height: from below the ocean floor to above the planet's top
+        let bounds = Bounds { lo: [-(1 << 20), -1024, -(1 << 20)], hi: [1 << 20, 3072, 1 << 20] };
+        for kz in [-1, 0, 1] {
+            for kx in [-1, 0, 1, 2] {
+                let keys: Vec<TileKey> = (-1..=2)
+                    .map(|ky| [kx, ky, kz])
+                    .filter(|k| !far_tile_is_empty(&planet, at, bounds, *k))
+                    .collect();
+                if keys.is_empty() {
+                    eprintln!("column {kx},{kz}: every tile empty");
+                    continue;
+                }
+                let job = FarJob {
+                    column: [kx, kz],
+                    keys: keys.clone(),
+                    planet: planet.clone(),
+                    at,
+                    scratch: column_scratch(&planet, at, &keys, bounds),
+                    own: Vec::new(),
+                    places: Vec::new(),
+                    palette: palette.clone(),
+                    classes: classes.clone(),
+                    chunk_y: chunk_y(bounds),
+                };
+                let started = Instant::now();
+                let mut last = started;
+                build_far_column(job, |key, made| {
+                    let now = Instant::now();
+                    let sizes: Vec<usize> = made.depths.iter().map(Vec::len).collect();
+                    eprintln!(
+                        "far tile {key:?}: bytes at depth 1..=9 {sizes:?}, {} in all, in {:?}",
+                        made.total_bytes(),
+                        now - last
+                    );
+                    last = now;
+                });
+                eprintln!("column {kx},{kz}: {} tiles in {:?}", keys.len(), started.elapsed());
+            }
+        }
+    }
 }
 
 /// The ground a settings' `floor` gives, scaled by the block size (as it always was).

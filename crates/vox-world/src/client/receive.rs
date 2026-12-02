@@ -14,15 +14,17 @@ impl WorldClient {
     }
 }
 
-/// Apply the server's state changes to the confirmed world. A change is kept only when its cell is
-/// inside the world and its chunk is held: a state for a chunk this client doesn't hold has nothing
-/// to sit on, and the chunk's own states come with the chunk when it arrives. Returns each kept
-/// change as (cell, kind, value before, value after); a kind this build doesn't know is skipped.
+/// Apply the server's state changes to the confirmed world. A change is kept only when its chunk is
+/// held: a state for a chunk this client doesn't hold has nothing to sit on, and the chunk's own
+/// states come with the chunk when it arrives. A cell past the world's bounds is kept too: on a
+/// planet tile the ground there is the neighbouring tile's, streamed and drawn like the rest (the
+/// server refuses edits there, not the states). Returns each kept change as (cell, kind, value
+/// before, value after); a kind this build doesn't know is skipped.
 fn apply_state_changes(view: &mut View, changes: &[vox_core::state::StateChange]) -> Vec<(vox_core::world::Cell, vox_core::state::Kind, u16, u16)> {
     let mut applied = Vec::new();
     for ch in changes {
         let Some(kind) = vox_core::state::Kind::from_u8(ch.kind) else { continue };
-        if !view.confirmed.bounds.contains(ch.cell) || view.confirmed.chunk(ChunkKey::of(ch.cell)).is_none() {
+        if view.confirmed.chunk(ChunkKey::of(ch.cell)).is_none() {
             continue;
         }
         let old = view.confirmed.state(ch.cell, kind);
@@ -524,8 +526,8 @@ mod tests {
     #[test]
     fn a_state_is_kept_only_in_a_held_chunk_inside_the_world() {
         let mut view = View::new(World::new(Bounds::default(), 4));
-        // a block in a held chunk, a cell in a chunk this client doesn't hold, and a held
-        // chunk's cell outside the world (the bounds are the server's to say, not the chunk's)
+        // a block in a held chunk, a cell in a chunk this client doesn't hold, and a held chunk's
+        // cell past the world's bounds (borrowed ground on a planet tile: its states are kept)
         let held = [1, 1, 1];
         let unheld = [100, 1, 1];
         let outside = [600, 1, 1];
@@ -535,7 +537,7 @@ mod tests {
         apply_state_changes(&mut view, &[change(held, 5), change(unheld, 5), change(outside, 5)]);
         assert_eq!(view.confirmed.state(held, Kind::Char), 5);
         assert!(view.confirmed.states(ChunkKey::of(unheld)).is_none(), "nothing kept for an unheld chunk");
-        assert_eq!(view.confirmed.state(outside, Kind::Char), 0, "nothing kept outside the world");
+        assert_eq!(view.confirmed.state(outside, Kind::Char), 5, "a held chunk's state past the bounds is kept");
     }
 
     #[test]

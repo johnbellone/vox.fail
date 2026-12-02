@@ -290,7 +290,7 @@ enum Event {
     Portal { conn: u64, account: u64, id: u32, call: PortalCall, status: Option<u16>, body: serde_json::Value },
     /// a far tile built off the world thread (`world.rs`, `start_far_build`); None if the build
     /// panicked
-    FarBuilt { key: vox_core::octree::TileKey, tile: Option<vox_core::octree::Tile> },
+    FarBuilt { key: vox_core::octree::TileKey, made: Option<far::Encodings> },
     Shutdown,
 }
 

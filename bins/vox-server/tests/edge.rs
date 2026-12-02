@@ -246,17 +246,19 @@ async fn a_far_tile_past_the_edge_is_the_planets_ground() {
     let east = View { centre: ChunkKey([15, 0, 0]), ..spawn };
     send(&mut ws, &ToServer::View(east)).await;
 
-    // a tile past the edge is made on a background thread, so give it time
-    let until = Instant::now() + Duration::from_secs(30);
+    // the tile [1, 0, 0] (x 1024 to 2048: the place's tile [2, 1] in the planet's frame) is the nearest
+    // past the edge. It is made on a background thread, and a build can take a while on a slow machine,
+    // so the wait is long; the test waits for that one key rather than any tile past the edge
+    let until = Instant::now() + Duration::from_secs(90);
     let (key, depth, bytes) = loop {
         let found = got.iter().find_map(|m| match m {
-            ToClient::FarTile { key, depth, bytes } if key[0] >= 1 => Some((*key, *depth, bytes.clone())),
+            ToClient::FarTile { key, depth, bytes } if *key == [1, 0, 0] => Some((*key, *depth, bytes.clone())),
             _ => None,
         });
         if let Some(f) = found {
             break f;
         }
-        assert!(Instant::now() < until, "no far tile past the edge within 30 s");
+        assert!(Instant::now() < until, "no far tile [1, 0, 0] within 90 s");
         got.extend(gather(&mut ws, 1.0).await);
     };
 
@@ -273,9 +275,12 @@ async fn a_far_tile_past_the_edge_is_the_planets_ground() {
     let began = Instant::now();
     let lo = vox_core::octree::tile_origin(key);
     let hi = lo.map(|v| v + vox_core::octree::TILE_BLOCKS);
+    // and cut to the map's rows in this frame, as the server cuts it (`planet_rows`): north at
+    // -512 - 1024, south at the map's end, size[1] * 1024 - 512 - 1024
+    let (north, south) = (-512 - 1024, planet.size[1] * 1024 - 512 - 1024);
     let scratch = Bounds {
-        lo: [lo[0], lo[1].max(bounds.lo[1]), lo[2]],
-        hi: [hi[0], hi[1].min(bounds.hi[1]), hi[2]],
+        lo: [lo[0], lo[1].max(bounds.lo[1]), lo[2].max(north)],
+        hi: [hi[0], hi[1].min(bounds.hi[1]), hi[2].min(south)],
     };
     let mut w = World::new(scratch, palette().len() as u16);
     planet.fill(&mut w, [1, 1], &palette());

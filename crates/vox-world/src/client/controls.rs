@@ -35,6 +35,18 @@ fn walk_solid<'a, B: Fn(Cell) -> bool + Copy + 'a>(body: &Body, blocks: B, props
     body.escaping(solid, move |c| trunks.contains(c) && !blocks(c))
 }
 
+/// Whether a pointer may target `cell` (and so break it, build against it, or outline it). The server
+/// refuses an edit outside the world's bounds (`Why::Outside`), and on a planet tile the ground past
+/// them is the neighbouring tile's, which you walk on but do not build in: no target there.
+pub(crate) fn may_target(bounds: vox_core::Bounds, cell: Cell) -> bool {
+    bounds.contains(cell)
+}
+
+/// The cell a block goes in when placed on the face `h` shows: the cell past its own, along its normal.
+fn placed_cell(h: Hit) -> Cell {
+    [h.cell[0] + h.normal[0], h.cell[1] + h.normal[1], h.cell[2] + h.normal[2]]
+}
+
 /// The push (blocks a second, horizontal) the other players give `me` (id `my_id`): each one's
 /// `push_apart`, summed and capped at [`PUSH_MAX`]. Positions are in blocks. The lower id breaks
 /// a tie when two stand on the same spot, so they part instead of moving together.
@@ -494,19 +506,22 @@ pub fn controls(
         let start = cam + f * (head - cam).dot(f).max(0.0);
         ray::raycast_with(|c| w.pick_solid_at(c), start.to_array(), f.to_array(), REACH + vox_core::in_blocks(2.0)).filter(in_reach)
     };
+    w.target = w.target.filter(|h| may_target(w.view.confirmed.bounds, h.cell));
     if let Some(h) = w.target {
         if remove {
             // edit mode's brush breaks by a fill; otherwise the block is edited as it always was
             if !crate::editor::fill::brush_click(&w, editor.as_deref_mut(), outbox.as_deref_mut(), h.cell, h.normal, false, 0) {
                 w.edit(h.cell, 0);
             }
+        } else if place && !may_target(w.view.confirmed.bounds, placed_cell(h)) {
+            // a block there would be past the bounds: the server refuses it, so none is offered
         } else if place && !edit && w.hand_prop.is_some() {
             // a prop in your hand: put it down on the face you point at, facing you
-            let c = [h.cell[0] + h.normal[0], h.cell[1] + h.normal[1], h.cell[2] + h.normal[2]];
+            let c = placed_cell(h);
             let yaw = prop_yaw(w.yaw);
             w.put_prop(c, yaw);
         } else if place {
-            let c = [h.cell[0] + h.normal[0], h.cell[1] + h.normal[1], h.cell[2] + h.normal[2]];
+            let c = placed_cell(h);
             let b = placed_block(
                 editor.as_ref().and_then(|e| e.tool),
                 editor.as_ref().and_then(|e| e.block.as_deref()),
@@ -660,6 +675,19 @@ mod tests {
         assert_eq!(placed_block(Some(Tool::Blocks), None, lookup, 1), 1);
         assert_eq!(placed_block(Some(Tool::Blocks), Some("nope"), lookup, 1), 1);
         assert_eq!(placed_block(None, Some("glass"), lookup, 1), 1);
+    }
+
+    #[test]
+    fn no_target_past_the_bounds_so_no_edit_is_offered_there() {
+        let b = vox_core::Bounds { lo: [0, 0, 0], hi: [4, 4, 4] };
+        assert!(may_target(b, [0, 0, 0]) && may_target(b, [3, 3, 3]));
+        // the first cell past each face, and past the bottom: the ground of the next tile
+        assert!(!may_target(b, [4, 0, 0]) && !may_target(b, [0, 4, 0]) && !may_target(b, [0, 0, 4]));
+        assert!(!may_target(b, [-1, 0, 0]) && !may_target(b, [0, -1, 0]) && !may_target(b, [0, 0, -1]));
+        // a block placed against the edge's inside face lands past the bounds, so it is refused too
+        let edge = Hit { cell: [3, 0, 0], normal: [1, 0, 0], distance: 1.0 };
+        assert_eq!(placed_cell(edge), [4, 0, 0]);
+        assert!(!may_target(b, placed_cell(edge)));
     }
 
     #[test]
