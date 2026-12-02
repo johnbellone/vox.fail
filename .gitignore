@@ -23,3 +23,6 @@ apps/site/public/pkg/
 # cf build output (apps/edge)
 .cloudflare/
 apps/edge/.env*
+
+# materials build output (tools/assets/build_materials.py)
+/build/
