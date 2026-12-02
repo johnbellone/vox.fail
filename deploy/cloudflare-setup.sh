@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Sets up vox.fail's Cloudflare side with the cf command line (signed in with `cf auth login`), for
 # the servers in a Cloudflare Container behind the edge Worker (docs/design/cloudflare-hosting.md):
-# the zone settings, the cache and www redirect rules, the DNS records, the R2 bucket the
-# databases are streamed to, and the Worker's secrets. It also takes away the old tunnel "vox".
+# the zone settings, the cache and www redirect rules, the DNS records, the R2 buckets (the one the
+# databases are streamed to, and the two for resource packs), and the Worker's secrets. It also
+# takes away the old tunnel "vox".
 # Safe to run again: each step checks what's there first, a secret already set is left as it is
 # (a new directory key would sign everyone out), and it stops rather than replace a DNS record it
 # doesn't expect.
@@ -20,6 +21,10 @@ ZONE_NAME=vox.fail
 TUNNEL_NAME=vox # retired: deleted if it's still there
 WORKER=vox-edge
 BUCKET=vox-data
+# resource packs (docs/design/resource-packs.md, R7): the packs are served by the edge Worker, whose
+# PACKS binding in apps/edge/wrangler.jsonc names the same bucket; the originals are never served.
+PACKS_BUCKET="${VOX_PACKS_BUCKET:-vox-packs}"
+ORIGINALS_BUCKET="${VOX_ORIGINALS_BUCKET:-vox-originals}"
 CF="${CF:-cf}"
 command -v "$CF" >/dev/null || CF="$HOME/.bun/bin/cf"
 command -v "$CF" >/dev/null || { echo "needs the cf command line"; exit 1; }
@@ -110,13 +115,21 @@ else
   log "www.$ZONE_NAME has a record already ($type $content)"
 fi
 
-# ---- R2: where Litestream streams the databases
-if [ "$("$CF" r2 buckets list | q '[b["name"] for b in (rows.get("buckets", []) if isinstance(rows, dict) else rows)]' | grep -c "'$BUCKET'")" = 0 ]; then
-  "$CF" r2 buckets create --body "{\"name\":\"$BUCKET\"}" >/dev/null
-  log "R2 bucket $BUCKET created"
-else
-  log "R2 bucket $BUCKET exists"
-fi
+# ---- R2: where Litestream streams the databases, and the two pack buckets. The script gives none
+# of them a public URL, so all three stay private to the account (the Worker reaches packs through
+# its binding).
+case "$PACKS_BUCKET$ORIGINALS_BUCKET" in *[!a-z0-9-]*) log "bucket names are lower-case letters, digits and -"; exit 1 ;; esac
+r2_bucket() { # name: created unless it's there
+  if [ "$("$CF" r2 buckets list | q '[b["name"] for b in (rows.get("buckets", []) if isinstance(rows, dict) else rows)]' | grep -c "'$1'")" = 0 ]; then
+    "$CF" r2 buckets create --body "{\"name\":\"$1\"}" >/dev/null
+    log "R2 bucket $1 created"
+  else
+    log "R2 bucket $1 exists"
+  fi
+}
+r2_bucket "$BUCKET"
+r2_bucket "$PACKS_BUCKET"
+r2_bucket "$ORIGINALS_BUCKET"
 
 # ---- the Worker's secrets (read by the container, apps/edge/src/container.ts)
 HAVE="$("$CF" workers secrets list --worker "$WORKER" | q '" ".join(r["name"] for r in rows)')"
