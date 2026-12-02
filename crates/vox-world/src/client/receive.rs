@@ -14,6 +14,21 @@ impl WorldClient {
     }
 }
 
+/// A planet tile's forcing for its weather, as the server attaches it (`vox-server`'s
+/// `planet_forcing`): the planet's sky over the grid, the corner at the tile's origin plus the
+/// grid's origin (metres, as blocks), and the planet's time now less the keyframe's weather time,
+/// so `t0 + time` is now.
+fn planet_forcing(planet: &std::sync::Arc<vox_core::planet::Planet>, origin: [i32; 2], grid_origin: [f32; 2], weather_time: f64) -> vox_core::weather::Forcing {
+    let grid = |m: f32| (m / vox_core::BLOCK_M).round() as i32;
+    let unix_s = crate::outdoors::wall_unix_s();
+    vox_core::weather::Forcing {
+        sky: std::sync::Arc::new(vox_core::planet::Formula { planet: planet.clone() }),
+        corner: [origin[0].saturating_add(grid(grid_origin[0])), origin[1].saturating_add(grid(grid_origin[1]))],
+        t0: vox_core::planet::planet_time(&planet.params, unix_s) - weather_time,
+        every: 10.0,
+    }
+}
+
 /// Apply the server's state changes to the confirmed world. A change is kept only when its chunk is
 /// held: a state for a chunk this client doesn't hold has nothing to sit on, and the chunk's own
 /// states come with the chunk when it arrives. A cell past the world's bounds is kept too: on a
@@ -361,7 +376,13 @@ pub fn receive(
                         }
                     }
                     ToClient::Weather(k) => match Weather::from_keyframe(&k) {
-                        Ok(wx) => {
+                        Ok(mut wx) => {
+                            // a planet's tile steps with the planet's forcing, as the server does. The
+                            // field is set directly: `set_forcing` would put the air back to the
+                            // planet's targets and lose the keyframe's state.
+                            if let Some(vox_core::biome::Source::Planet { planet, origin }) = &w.biomes.source {
+                                wx.forcing = Some(planet_forcing(planet, *origin, k.origin, k.time));
+                            }
                             w.set_weather(Some(wx));
                         }
                         Err(e) => crate::note!("[world] bad weather: {e}"),

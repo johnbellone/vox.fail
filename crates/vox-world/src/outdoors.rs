@@ -53,7 +53,7 @@ use crate::props::{PropCache, light_spots};
 use crate::entities::WorldEntities;
 use vox_core::weather::Weather;
 use vox_core::biome::Source;
-use vox_core::planet::{Params, Planet, declination_deg, planet_time};
+use vox_core::planet::{Formula, Params, Planet, PlanetWeather, Sky, declination_deg, planet_time};
 use vox_core::terrain::TILE;
 
 /// Faces of the sky cube used for lighting, in pixels.
@@ -285,6 +285,9 @@ pub struct Outdoors {
     hand_time: bool,
     /// the sun the planet's clock gave this frame (None: the hour gives the sun)
     sun: Option<Vec3>,
+    /// a planet's tile: the planet's sky over the player, and when it was taken (real seconds);
+    /// None off a planet's tile
+    planet_sky: Option<(f32, PlanetSky)>,
 }
 
 impl Default for Outdoors {
@@ -314,6 +317,7 @@ impl Default for Outdoors {
             relief: None,
             hand_time: false,
             sun: None,
+            planet_sky: None,
         }
     }
 }
@@ -394,13 +398,76 @@ fn smooth(a: f32, b: f32, x: f32) -> f32 {
 /// Unix seconds now, for the planet's clock. The browser's clock on wasm, where
 /// `std::time::SystemTime` does not work.
 #[cfg(target_arch = "wasm32")]
-fn wall_unix_s() -> f64 {
+pub(crate) fn wall_unix_s() -> f64 {
     js_sys::Date::now() / 1000.0
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn wall_unix_s() -> f64 {
+pub(crate) fn wall_unix_s() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// What the planet's sky gives over the player: its sky there, and its cloud cover 2 km upwind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanetSky {
+    pub here: Sky,
+    pub cloud_upwind: f32,
+}
+
+/// How far upwind the cloud layer looks for the weather coming, m.
+pub const UPWIND_M: f32 = 2000.0;
+
+/// The cloud cover the local grid gives from its air's humidity (0-1), more as the air nears
+/// saturation. The same rule off a planet, so the two agree.
+pub fn humidity_cover(humidity: f32) -> f32 {
+    ((humidity - 0.4) * 1.6).clamp(0.05, 1.0)
+}
+
+/// A planet tile's cloud cover (0-1): the local grid's cover over the player and the planet's cloud
+/// there, half each; then the mean of that and the planet's cloud `UPWIND_M` upwind, since the sky
+/// shader has one cover value for the whole cloud layer. The weather coming shows before it reaches
+/// the grid.
+pub fn planet_cover(local: f32, sky_here: f32, sky_upwind: f32) -> f32 {
+    let here = 0.5 * (local + sky_here);
+    (0.5 * (here + sky_upwind)).clamp(0.0, 1.0)
+}
+
+/// The map column `UPWIND_M` back along the wind from column (x, z), in blocks (`wind` is where it
+/// blows to, m/s, as `Climate::wind` gives it). A still wind samples the column itself.
+pub fn upwind_column(x: i32, z: i32, wind: [f32; 2]) -> [i32; 2] {
+    let speed = wind[0].hypot(wind[1]);
+    // a NaN wind also counts as still
+    if speed.is_nan() || speed <= 0.01 {
+        return [x, z];
+    }
+    // the metres back, as blocks, along the wind: the wind's direction times that distance
+    let back = UPWIND_M / vox_core::BLOCK_M / speed;
+    [x.saturating_sub((wind[0] * back).round() as i32), z.saturating_sub((wind[1] * back).round() as i32)]
+}
+
+/// The share of the air's sight left under a storm and a blizzard (0-1): a blizzard at full
+/// strength leaves 15%, a storm 60%, and both multiply.
+pub fn visibility_factor(storm: f32, blizzard: f32) -> f32 {
+    (1.0 - 0.85 * blizzard.clamp(0.0, 1.0)) * (1.0 - 0.4 * storm.clamp(0.0, 1.0))
+}
+
+/// The planet's sky over the player (`Outdoors::planet_sky`), sampled again once the last sample
+/// is half a second old. `Formula::sky` is a few microseconds, and the frame needs it for the
+/// cover, the haze and the rain. `now` is real seconds.
+fn sample_planet_sky(cache: &mut Option<(f32, PlanetSky)>, planet: &std::sync::Arc<Planet>, origin: [i32; 2], pos: [f32; 3], now: f32) -> PlanetSky {
+    if let Some((_, s)) = cache.as_ref().filter(|(at, _)| now - *at < 0.5) {
+        return *s;
+    }
+    let formula = Formula { planet: planet.clone() };
+    let t = planet_time(&planet.params, wall_unix_s());
+    // the same map column the clock reads for the sun
+    let x = origin[0].saturating_add(pos[0].floor() as i32);
+    let z = origin[1].saturating_add(pos[2].floor() as i32);
+    let here = formula.sky(x, z, t);
+    let [ux, uz] = upwind_column(x, z, here.climate.wind());
+    let s = PlanetSky { here, cloud_upwind: formula.sky(ux, uz, t).cloud };
+    *cache = Some((now, s));
+    s
 }
 
 /// The local solar hour (0..24, noon 12) at map column `x` at planet time `t`. The planet's day
@@ -1042,6 +1109,7 @@ pub fn update(
         out.last_bake = f32::NEG_INFINITY;
         // a half-made fog texture is for the old world's air
         out.fog_bake = None;
+        out.planet_sky = None;
     }
     // a planet's tile: its clock sets the hour and the sun, from wall time, the place's longitude
     // and latitude and the season (ADR 0007; docs/design/planet.md "The clock"). It overwrites
@@ -1056,6 +1124,17 @@ pub fn update(
             Some((hour, planet_sun(&planet.params, lat, hour, t)))
         }
         _ => None,
+    };
+    // a planet's tile: the planet's sky over the player (its cloud, storms and blizzards), sampled
+    // at most twice a second; off a planet's tile there is none
+    let planet_sky = match &w.biomes.source {
+        Some(Source::Planet { planet, origin }) => {
+            Some(sample_planet_sky(&mut out.planet_sky, planet, *origin, w.body.pos, real.elapsed_secs()))
+        }
+        _ => {
+            out.planet_sky = None;
+            None
+        }
     };
     match clock {
         Some((hour, sun)) => {
@@ -1160,7 +1239,19 @@ pub fn update(
         let (cover, wind) = match w.weather.as_ref() {
             Some(wx) => {
                 let c = wx.climate;
-                let cover = if out.clouds_set { out.clouds } else { ((c.humidity - 0.4) * 1.6).clamp(0.05, 1.0) };
+                let cover = if out.clouds_set {
+                    out.clouds
+                } else {
+                    match planet_sky {
+                        // a planet's tile: the local grid's cover over the player (from the air there,
+                        // not the base climate) blended with the planet's sky
+                        Some(s) => {
+                            let rh = w.air().map_or(c.humidity, |a| a.humidity);
+                            planet_cover(humidity_cover(rh), s.here.cloud, s.cloud_upwind)
+                        }
+                        None => humidity_cover(c.humidity),
+                    }
+                };
                 let wv = c.wind();
                 let grey = smooth(0.95, 1.15, c.humidity);
                 (cover, Vec4::new(wv[0], wv[1], 0.0, grey))
@@ -1211,6 +1302,11 @@ pub fn update(
     };
     let air_vis = w.air().map_or(f32::INFINITY, |a| a.visibility);
     let mut vis = if volumetric { look.visibility.max(220.0) } else { look.visibility.min(air_vis.max(25.0)) };
+    // a storm or a blizzard overhead cuts how far you see, before the detail's cap (which only ever
+    // makes the haze thicker)
+    if let Some(s) = planet_sky {
+        vis *= visibility_factor(s.here.storm, s.here.blizzard);
+    }
     // the app's own Detail (the avatar app has none: no cap there)
     if let Some(d) = extras.detail.as_deref() {
         vis = fog_visibility(vis, d.view_m, d.lod_rings, d.far);
@@ -1370,7 +1466,8 @@ pub fn weather_look(
         _ => {}
     }
     // ---- rain or snow round the camera
-    let rain = air.map_or(0.0, |a| a.rain);
+    // a planet's storm shows as rain before the local grid has it
+    let rain = air.map_or(0.0, |a| a.rain).max(out.planet_sky.map_or(0.0, |(_, s)| s.here.rain));
     let snow = air.is_some_and(|a| a.temperature < 0.5);
     if rain > 0.15 && out.rain.is_none() {
         let mat = rains.add(RainMaterial { params: Vec4::ZERO });
@@ -1850,5 +1947,41 @@ mod tests {
         // straight up is blue; looking down is dark ground
         assert!(px(2, 4, 4, 2) > px(2, 4, 4, 0));
         assert!(px(3, 4, 4, 1) < px(2, 4, 4, 1));
+    }
+
+    #[test]
+    fn planet_cover_blends_here_and_upwind() {
+        // the grid and the planet agree: that cover
+        assert!((planet_cover(0.5, 0.5, 0.5) - 0.5).abs() < 1e-6);
+        // the grid's cover and the planet's here halve, then the upwind half: 0.25 with no cloud upwind
+        assert!((planet_cover(1.0, 0.0, 0.0) - 0.25).abs() < 1e-6);
+        // no cloud here, a full sky upwind: half
+        assert!((planet_cover(0.0, 0.0, 1.0) - 0.5).abs() < 1e-6);
+        assert_eq!(planet_cover(2.0, 2.0, 2.0), 1.0);
+        assert_eq!(planet_cover(0.0, 0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn upwind_is_back_along_the_wind() {
+        // still air: the column itself, and a NaN wind is still too
+        assert_eq!(upwind_column(100, 100, [0.0, 0.0]), [100, 100]);
+        assert_eq!(upwind_column(100, 100, [f32::NAN, 0.0]), [100, 100]);
+        // blowing to +x at 10 m/s: 2000 m back is 8000 blocks to -x
+        assert_eq!(upwind_column(100, 100, [10.0, 0.0]), [100 - 8000, 100]);
+        // blowing to +z (south) at 5 m/s: 8000 blocks to -z
+        assert_eq!(upwind_column(0, 0, [0.0, 5.0]), [0, -8000]);
+    }
+
+    #[test]
+    fn storms_and_blizzards_cut_the_sight() {
+        assert_eq!(visibility_factor(0.0, 0.0), 1.0);
+        assert!((visibility_factor(0.0, 1.0) - 0.15).abs() < 1e-6);
+        assert!((visibility_factor(1.0, 0.0) - 0.6).abs() < 1e-6);
+        assert!((visibility_factor(1.0, 1.0) - 0.09).abs() < 1e-6);
+        // a blizzard cuts more than a storm of the same strength
+        assert!(visibility_factor(0.0, 0.5) < visibility_factor(0.5, 0.0));
+        // out-of-range inputs are held to 0..1
+        let f = visibility_factor(9.0, -3.0);
+        assert!((f - 0.6).abs() < 1e-6);
     }
 }
