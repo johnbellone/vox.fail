@@ -153,6 +153,8 @@ pub struct PackFetch {
     /// the most bytes the world's packs may take together
     budget: u64,
     inflight: bool,
+    /// set when an accepted manifest moved a high-water mark; [`PackFetch::high_water_changed`] reads it
+    changed: bool,
 }
 
 impl PackFetch {
@@ -166,7 +168,7 @@ impl PackFetch {
         wanted: fn(&Manifest) -> Vec<Entry>,
         budget_bytes: u64,
     ) -> Result<PackFetch, String> {
-        Ok(PackFetch { packs: packs_of(uses)?, trust, high, wanted, budget: budget_bytes, inflight: false })
+        Ok(PackFetch { packs: packs_of(uses)?, trust, high, wanted, budget: budget_bytes, inflight: false, changed: false })
     }
 
     /// A new list (a `Travel` to another world). Ready packs that the new list holds again keep
@@ -188,7 +190,9 @@ impl PackFetch {
             }
         }
         self.packs = kept;
-        // the request in hand (if any) was for a pack that may now be gone; its answer is ignored
+        // the request in hand (if any) was for a pack that may now be gone, so its answer is not
+        // waited for. The fetcher may still hold that answer; a driver should drop it too. Every
+        // answer is checked before use, so a stale one can only cost a retry.
         self.inflight = false;
         Ok(())
     }
@@ -196,6 +200,13 @@ impl PackFetch {
     /// The high-water marks, with the ones this fetch accepted.
     pub fn high_water(&self) -> &HighWater {
         &self.high
+    }
+
+    /// Whether an accepted manifest has moved a high-water mark since the last call. Reading it
+    /// clears the flag, so a driver writes [`PackFetch::high_water`] to its file only when this is
+    /// true (and keeps the marks in memory if that write fails).
+    pub fn high_water_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 
     /// Each pack of the list with its state, in list order.
@@ -304,7 +315,7 @@ impl PackFetch {
         if !self.inflight && base == 0 && let Some(bytes) = cache.get(&entry.hash) {
             match check_file(&entry, &bytes) {
                 Ok(()) => {
-                    self.file_done(i, &bytes);
+                    self.file_done(i, bytes);
                     return false;
                 }
                 Err(e) => crate::note!("a cached copy of {} is damaged ({e}); fetching it again", entry.path),
@@ -328,7 +339,7 @@ impl PackFetch {
                 match answer.and_then(|bytes| check_file(&entry, &bytes).map(|()| bytes)) {
                     Ok(bytes) => {
                         cache.put(&entry.hash, &bytes);
-                        self.file_done(i, &bytes);
+                        self.file_done(i, bytes);
                     }
                     Err(e) => {
                         crate::note!("{}: {e} from {root}; trying the next address", entry.path);
@@ -367,7 +378,9 @@ impl PackFetch {
             return self.refuse(i, format!("its files need {need} bytes; the world's byte budget has {left} left"));
         }
         // the mark moves only now: the manifest has verified and been accepted
+        let before = self.high.clone();
         self.high.note(&v);
+        self.changed |= self.high != before;
         let official = self.packs[i].key == self.trust.official;
         let bases = addresses(&self.packs[i].usage, official, &v.manifest.mirrors);
         let p = &mut self.packs[i];
@@ -386,10 +399,10 @@ impl PackFetch {
 
     /// A verified file of pack `i` (the bytes are checked): it goes into [`crate::files`] under the
     /// pack's id, so two packs of one name never share an entry.
-    fn file_done(&mut self, i: usize, bytes: &[u8]) {
+    fn file_done(&mut self, i: usize, bytes: Vec<u8>) {
         let p = &mut self.packs[i];
         let path = format!("{}{}", pack_dir(p.id), p.wanted[p.next].path);
-        files::put(&path, bytes.to_vec());
+        files::put(&path, bytes);
         p.next += 1;
         p.base = 0;
         p.state = if p.next == p.wanted.len() {
@@ -530,7 +543,7 @@ mod state {
 
     /// Answers from a table of addresses. `late` takes are pending first. `asked` is every
     /// request, with its byte limit.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct Fake {
         host: HashMap<String, Vec<u8>>,
         asked: Vec<(String, u64)>,
@@ -833,5 +846,138 @@ mod state {
         assert!(!first.done);
         assert_eq!(f.states().next().unwrap().1, &PackState::Manifest);
         assert_eq!(run(&mut f, &mut fake, &mut cache).ready, 1);
+    }
+
+    /// Runs one fetch of `p` (served at A and B) under `trust`, and gives the pack's state.
+    fn fetch_with(p: &Published, trust: Trust, fake: &mut Fake) -> PackState {
+        let mut cache = Mem::default();
+        let mut f = PackFetch::new(vec![p.usage.clone()], trust, HighWater::default(), all, 1 << 20).unwrap();
+        run(&mut f, fake, &mut cache);
+        f.states().next().unwrap().1.clone()
+    }
+
+    #[test]
+    fn an_official_pack_asks_the_official_host_first() {
+        let one: &[u8] = b"one";
+        let p = publish(40, 1, &[("data/x.json", one)]);
+        // the pack's publisher is the official key, so its pack comes from the official host first
+        let trust = Trust { official: key_from_seed([40; 32]).verifying_key().to_bytes(), list: None };
+        let mut fake = Fake::default();
+        serve(&mut fake, OFFICIAL_HOST, &p, &[("data/x.json", one)]);
+        serve(&mut fake, A, &p, &[("data/x.json", one)]);
+        let mut cache = Mem::default();
+        let mut f = PackFetch::new(vec![p.usage.clone()], trust, HighWater::default(), all, 1 << 20).unwrap();
+        assert_eq!(run(&mut f, &mut fake, &mut cache).ready, 1);
+        assert_eq!(fake.asked[0].0, format!("{OFFICIAL_HOST}/{}", p.id.to_hex()));
+        assert!(fake.was_asked(&file_url(OFFICIAL_HOST, one)).is_some());
+        // the first address answered, so the use's own url was never asked
+        assert!(fake.was_asked(&format!("{A}/{}", p.id.to_hex())).is_none());
+        assert_eq!(read_back(&p, "data/x.json"), Some(one.to_vec()));
+    }
+
+    #[test]
+    fn a_pack_not_signed_by_the_official_key_never_asks_the_official_host() {
+        let one: &[u8] = b"one";
+        let p = publish(41, 1, &[("data/x.json", one)]);
+        let mut fake = Fake::default();
+        serve(&mut fake, A, &p, &[("data/x.json", one)]);
+        serve(&mut fake, OFFICIAL_HOST, &p, &[("data/x.json", one)]);
+        let mut cache = Mem::default();
+        let mut f = start(vec![p.usage.clone()], 41, HighWater::default(), 1 << 20);
+        assert_eq!(run(&mut f, &mut fake, &mut cache).ready, 1);
+        assert!(fake.asked.iter().all(|(u, _)| !u.starts_with(OFFICIAL_HOST)));
+    }
+
+    #[test]
+    fn a_manifest_for_another_id_moves_on_to_the_next_base() {
+        let one: &[u8] = b"one";
+        let p = publish(42, 1, &[("data/x.json", one)]);
+        let other = publish(42, 2, &[("data/x.json", one)]);
+        let mut fake = Fake::default();
+        // at A, the address of this id holds another, validly signed, manifest
+        fake.serve(format!("{A}/{}", p.id.to_hex()), other.signed.clone());
+        serve(&mut fake, B, &p, &[("data/x.json", one)]);
+        let mut cache = Mem::default();
+        let mut f = start(vec![p.usage.clone()], 42, HighWater::default(), 1 << 20);
+        assert_eq!(run(&mut f, &mut fake, &mut cache).ready, 1);
+        assert!(fake.was_asked(&format!("{B}/{}", p.id.to_hex())).is_some());
+        assert_eq!(read_back(&p, "data/x.json"), Some(one.to_vec()));
+    }
+
+    #[test]
+    fn an_untrusted_revoked_or_badly_signed_manifest_is_dropped() {
+        let one: &[u8] = b"one";
+        let p = publish(43, 1, &[("data/x.json", one)]);
+        let mut good = Fake::default();
+        serve(&mut good, A, &p, &[("data/x.json", one)]);
+        serve(&mut good, B, &p, &[("data/x.json", one)]);
+
+        // untrusted: the list approves another publisher only
+        let mut fake = good.clone();
+        assert!(matches!(fetch_with(&p, trust_for(44), &mut fake), PackState::Missing(_)));
+
+        // revoked: approved, but listed as revoked
+        let mut revoked = trust_for(43);
+        let key = key_from_seed([43; 32]).verifying_key().to_bytes();
+        revoked.list.as_mut().unwrap().revoked.push(key);
+        let mut fake = good.clone();
+        assert!(matches!(fetch_with(&p, revoked, &mut fake), PackState::Missing(_)));
+
+        // a bad signature: the last byte of the signed file is flipped at both addresses
+        let mut bad = p.signed.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        let mut fake = Fake::default();
+        fake.serve(format!("{A}/{}", p.id.to_hex()), bad.clone());
+        fake.serve(format!("{B}/{}", p.id.to_hex()), bad);
+        assert!(matches!(fetch_with(&p, trust_for(43), &mut fake), PackState::Missing(_)));
+        assert_eq!(read_back(&p, "data/x.json"), None);
+    }
+
+    #[test]
+    fn a_pack_with_no_address_is_missing() {
+        let one: &[u8] = b"one";
+        let mut p = publish(45, 1, &[("data/x.json", one)]);
+        p.usage.urls.clear();
+        let mut fake = Fake::default();
+        let state = fetch_with(&p, trust_for(45), &mut fake);
+        assert!(matches!(&state, PackState::Missing(why) if why.contains("no address")), "{state:?}");
+        assert!(fake.asked.is_empty());
+    }
+
+    #[test]
+    fn a_ready_pack_the_new_list_still_holds_keeps_its_state() {
+        let one: &[u8] = b"one";
+        let p = publish(46, 1, &[("data/x.json", one)]);
+        let mut fake = Fake::default();
+        serve(&mut fake, A, &p, &[("data/x.json", one)]);
+        let mut cache = Mem::default();
+        let mut f = start(vec![p.usage.clone()], 46, HighWater::default(), 1 << 20);
+        assert_eq!(run(&mut f, &mut fake, &mut cache).ready, 1);
+        let asked = fake.asked.len();
+        f.set_uses(vec![p.usage.clone()]).unwrap();
+        let done = f.poll(&mut fake, &mut cache);
+        assert_eq!((done.ready, done.done), (1, true));
+        assert_eq!(f.states().next().unwrap().1, &PackState::Ready);
+        assert_eq!(fake.asked.len(), asked);
+        assert_eq!(read_back(&p, "data/x.json"), Some(one.to_vec()));
+    }
+
+    #[test]
+    fn the_high_water_flag_is_set_once_per_move() {
+        let one: &[u8] = b"one";
+        let p = publish(47, 3, &[("data/x.json", one)]);
+        let mut fake = Fake::default();
+        serve(&mut fake, A, &p, &[("data/x.json", one)]);
+        let mut cache = Mem::default();
+        let mut f = start(vec![p.usage.clone()], 47, HighWater::default(), 1 << 20);
+        assert!(!f.high_water_changed());
+        run(&mut f, &mut fake, &mut cache);
+        assert!(f.high_water_changed());
+        assert!(!f.high_water_changed());
+        // the same version again moves no mark
+        let mut again = start(vec![p.usage.clone()], 47, f.high_water().clone(), 1 << 20);
+        run(&mut again, &mut fake, &mut cache);
+        assert!(!again.high_water_changed());
     }
 }

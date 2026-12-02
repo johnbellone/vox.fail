@@ -67,6 +67,7 @@ pub fn put(path: &str, bytes: Vec<u8>) {
 
 /// Forget the fetched files under a path prefix (a pack's `packs/<id hex>/` when a world's list no
 /// longer holds that pack). Files on disk are not touched.
+/// `prefix` should end in `/` so `packs/ab` does not also forget `packs/abc...`.
 pub fn forget(prefix: &str) {
     let prefix = prefix.trim_start_matches('/');
     if let Some(m) = FETCHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
