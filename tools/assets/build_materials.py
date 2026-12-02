@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Maps for one block material: colour, normal, height and roughness at 1024, 512, 256 and 128 px,
+made from one original (a CC0 download or loose files), or made from our own noise.
+
+An original is a folder build/materials/originals/<name>/ holding either ambientCG zips (members
+ending _Color, _NormalGL or _NormalDX, _Displacement, _Roughness, and optionally _Emission) or
+Poly Haven files (_diff_, _nor_gl_ or _nor_dx_, _disp_, _rough_ or _arm_, where the arm map's
+green is the roughness). Zips are read in memory. A missing height map is derived from the colour
+and a missing roughness map is a constant; both are reported. A dx normal map is flipped to gl. When a material has both normal maps, the gl
+one is used and the dx one is reported as not used. A zip's other files (the usdc, blend, mtlx, tres,
+a preview and an occlusion map) are skipped.
+
+Each size goes to out/<name>/<size>/{colour,normal,height,rough}.png, plus glow.png when the
+material has an emission map.
+
+    python3 tools/assets/build_materials.py maps --name granite
+    python3 tools/assets/build_materials.py own --name glass_tint --seed 7 --kind tint
+
+The own kinds are noise from build_blocks.py (its fbm, voronoi and ramp), not from any game or photo.
+"""
+import argparse
+import io
+import re
+import sys
+import zipfile
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import build_blocks as bb  # noqa: E402
+import materials  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+ORIGINALS = ROOT / "build" / "materials" / "originals"
+MAPS = ROOT / "build" / "materials" / "maps"
+SIZES = (1024, 512, 256, 128)
+# A tile whose opposite edges differ by more than this (on a 0 to 1 scale) may not repeat cleanly.
+EDGE_WARN = 0.08
+# Roughness used when the original has no roughness map, and for the own kinds.
+DEFAULT_ROUGHNESS = 0.8
+# Slope scale for normals made from a height map. Not tuned against the engine yet.
+DERIVED_DEPTH = 1.5
+# The largest zip member we read (512 MiB uncompressed), so a bad zip cannot exhaust memory.
+MAX_MEMBER = 512 << 20
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
+LUMA = np.array([0.299, 0.587, 0.114])
+# The own ore's speckle colour: a rusty brown we chose by eye, not taken from any source.
+ORE_RGB = (150, 120, 70)
+OWN_KINDS = ("stone_noise", "ore_overlay", "tint")
+
+# File-name patterns on the lower-cased stem. The alternatives end before "_" or the end of the
+# name, so "_disp" does not match "_displacement" half way. Order matters: first match wins.
+PATTERNS = (
+    ("normal", "gl", r"_normalgl|_nor_gl"),
+    ("normal", "dx", r"_normaldx|_nor_dx"),
+    ("height", None, r"_displacement|_disp"),
+    ("rough", None, r"_roughness|_rough"),
+    ("arm", None, r"_arm"),
+    ("emission", None, r"_emission|_emissive"),
+    ("colour", None, r"_color|_colour|_diff"),
+)
+
+
+def _say(msg):
+    print(msg, file=sys.stderr)
+
+
+def _check_name(name):
+    # The name becomes a folder name, so it must not carry a path.
+    if not materials.NAME_RE.fullmatch(name):
+        raise ValueError(f"name must match ^[a-z0-9_]+$, not {name!r}")
+
+
+def classify(stem):
+    """The map kind and normal convention for a file stem, or (None, None) if it is no map we use."""
+    s = stem.lower()
+    for kind, conv, alt in PATTERNS:
+        if re.search(rf"(?:{alt})(?:_|$)", s):
+            return kind, conv
+    return None, None
+
+
+def _check_member(zip_name, info):
+    member = info.filename
+    if "/" in member or "\\" in member or ".." in member:
+        raise ValueError(f"{zip_name}: refusing member {member!r}, which is not a plain file name")
+    if info.file_size > MAX_MEMBER:
+        raise ValueError(f"{zip_name}: member {member!r} is {info.file_size} bytes, over {MAX_MEMBER}")
+
+
+def _from_zip(path, add):
+    with zipfile.ZipFile(path) as zf:
+        files = [i for i in zf.infolist() if not i.is_dir()]
+        # Check every member before reading any, so one bad name refuses the whole zip.
+        for info in files:
+            _check_member(path.name, info)
+        for info in files:
+            stem = Path(info.filename)
+            if stem.suffix.lower() not in IMAGE_EXT:
+                continue
+            kind, conv = classify(stem.stem)
+            if kind:
+                add(kind, conv, f"{path.name}:{info.filename}", zf.read(info))
+
+
+def _find_inputs(name, originals_dir):
+    """Map kind -> (label, bytes, convention) for one material's originals, and notes on what was
+    set aside. A material may hold both normal conventions (ambientCG zips do); the gl map is used."""
+    folder = Path(originals_dir) / name
+    if not folder.is_dir():
+        raise FileNotFoundError(f"no originals folder for {name}: {folder}")
+    found = {}
+    normals = {}
+
+    def add(kind, conv, label, data):
+        if kind == "normal":
+            if conv in normals:
+                raise ValueError(f"{name}: two {conv} normal files, {normals[conv][0]} and {label}")
+            normals[conv] = (label, data)
+            return
+        if kind in found:
+            raise ValueError(f"{name}: two {kind} files, {found[kind][0]} and {label}")
+        found[kind] = (label, data, None)
+
+    for path in sorted(folder.iterdir()):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() == ".zip":
+            _from_zip(path, add)
+        elif path.suffix.lower() in IMAGE_EXT:
+            kind, conv = classify(path.stem)
+            if kind:
+                add(kind, conv, path.name, path.read_bytes())
+
+    notes = []
+    if normals:
+        conv = "gl" if "gl" in normals else "dx"
+        label, data = normals[conv]
+        found["normal"] = (label, data, conv)
+        for other, (other_label, _) in normals.items():
+            if other != conv:
+                notes.append(f"normal from {label}; {other_label} is not used")
+    return found, notes
+
+
+def _open(data):
+    im = Image.open(io.BytesIO(data))
+    im.load()
+    return im
+
+
+def _rgb(data):
+    return _open(data).convert("RGB")
+
+
+def _size(data):
+    # The header only: Pillow reads the size without decoding the pixels.
+    return Image.open(io.BytesIO(data)).size
+
+
+def _grey(data):
+    """One grey plane as float32. 8-bit files come out 0 to 1; 16-bit files are divided by 65535, not
+    by their own largest value, so a map keeps its absolute values. convert("L") would clip a 16-bit
+    file to 255, so 16-bit files are not converted."""
+    im = _open(data)
+    if im.mode in ("I", "I;16", "I;16B", "I;16L"):
+        return np.asarray(im, dtype=np.float32) / 65535
+    if im.mode == "F":
+        return np.asarray(im, dtype=np.float32)
+    return np.asarray(im.convert("L"), dtype=np.float32) / 255
+
+
+def _height(data):
+    """A height map as floats, scaled to the full range 0 to 1 (16-bit sources keep their steps)."""
+    return bb.norm(_grey(data))
+
+
+def _normal(data, conv):
+    """A normal map as unit-scale vectors in gl convention (green up the image)."""
+    arr = np.asarray(_rgb(data), dtype=np.float32) / 255 * 2 - 1
+    if conv == "dx":
+        # DirectX normal maps point green down; flip it so every map here is gl.
+        arr[..., 1] *= -1
+    return arr
+
+
+def _unit(v):
+    """Scale vectors to unit length. A zero vector becomes straight up (z), not NaN."""
+    length = np.sqrt((v * v).sum(axis=-1, keepdims=True))
+    short = length[..., 0] < 1e-6
+    out = v / np.maximum(length, 1e-6)
+    out[short] = (0.0, 0.0, 1.0)
+    return out
+
+
+def _encode(n):
+    return np.clip(np.round((n * 0.5 + 0.5) * 255), 0, 255).astype(np.uint8)
+
+
+def _resize(arr, size):
+    """Lanczos resize of one float plane (float32 inside PIL, so no 8-bit rounding of heights)."""
+    im = Image.fromarray(np.asarray(arr, dtype=np.float32))
+    return np.asarray(im.resize((size, size), Image.LANCZOS), dtype=np.float64)
+
+
+def _resize_rgb(arr, size):
+    return np.stack([_resize(arr[..., c], size) for c in range(3)], axis=-1)
+
+
+def _depth(size):
+    """The slope scale for one size. A height plane changes less per pixel as the size grows, so the
+    depth grows with it; one surface then gets the same normals at every size, not flatter ones at 1024."""
+    return DERIVED_DEPTH * size / 128
+
+
+def _sobel_normal(h, depth):
+    """A gl normal map from a height plane (0 to 1), with a wrapping 3 x 3 Sobel filter so that
+    the normals of a tile agree at its edges. x points right, y down the rows."""
+
+    def at(dy, dx):
+        return np.roll(np.roll(h, -dy, axis=0), -dx, axis=1)
+
+    gx = (at(-1, 1) + 2 * at(0, 1) + at(1, 1)) - (at(-1, -1) + 2 * at(0, -1) + at(1, -1))
+    gy = (at(1, -1) + 2 * at(1, 0) + at(1, 1)) - (at(-1, -1) + 2 * at(-1, 0) + at(-1, 1))
+    # The Sobel sum weighs 8 pixels' differences; divide by 8 for a plain slope.
+    n = np.stack([-gx * depth / 8, gy * depth / 8, np.ones_like(h)], axis=-1)
+    return _unit(n)
+
+
+def edge_difference(rgb):
+    """Mean absolute difference across a tile's seams, 0 to 1: the left column against the right,
+    and the top row against the bottom, averaged. A tile that repeats cleanly scores near 0."""
+    a = np.asarray(rgb, dtype=np.float64)
+    return float((np.abs(a[:, 0] - a[:, -1]).mean() + np.abs(a[0] - a[-1]).mean()) / 2)
+
+
+def _write(folder, file_name, arr):
+    path = folder / file_name
+    Image.fromarray(arr).save(path, format="PNG")
+    return str(path)
+
+
+def _warn_edges(name, edge):
+    if edge > EDGE_WARN:
+        _say(f"warning: {name}: colour edges differ by {edge:.3f} (over {EDGE_WARN}); it may not tile")
+
+
+def maps(name, originals_dir=ORIGINALS, out_dir=MAPS, sizes=SIZES):
+    """Build one material's maps from its originals. Returns a report: name, sources (map kind ->
+    file), notes (what was derived or constant), edge_diff (the seams' difference, measured on the
+    largest size) and written (the PNG paths)."""
+    _check_name(name)
+    sizes = tuple(sizes)
+    found, notes = _find_inputs(name, originals_dir)
+    if "colour" not in found:
+        raise ValueError(f"{name}: no colour map in {Path(originals_dir) / name}")
+
+    colour = _rgb(found["colour"][1])
+    if colour.size[0] != colour.size[1]:
+        raise ValueError(f"{name}: colour map is {colour.size[0]} by {colour.size[1]}, not square")
+    # Every other map must be the colour map's size: a map of another shape would be squashed to fit.
+    for kind in ("height", "rough", "arm", "normal", "emission"):
+        if kind in found:
+            label, data = found[kind][0], found[kind][1]
+            sw, sh = _size(data)
+            if (sw, sh) != colour.size:
+                raise ValueError(
+                    f"{name}: {label} is {sw} by {sh}, not the colour map's "
+                    f"{colour.size[0]} by {colour.size[1]}"
+                )
+
+    height = _height(found["height"][1]) if "height" in found else None
+    if height is None:
+        notes.append("height derived from the colour's luminance")
+
+    rough = None
+    if "rough" in found:
+        rough = _grey(found["rough"][1])
+    elif "arm" in found:
+        # Poly Haven's arm map packs occlusion, roughness and metal in R, G and B.
+        rough = np.asarray(_rgb(found["arm"][1]), dtype=np.float32)[..., 1] / 255
+        notes.append("roughness from the arm map's green")
+    else:
+        notes.append(f"roughness {DEFAULT_ROUGHNESS} constant")
+
+    normal = None
+    if "normal" in found:
+        _, data, conv = found["normal"]
+        normal = _normal(data, conv)
+    else:
+        notes.append("normal derived from height")
+
+    glow = _rgb(found["emission"][1]) if "emission" in found else None
+
+    edge = 0.0
+    written = []
+    for size in sizes:
+        folder = Path(out_dir) / name / str(size)
+        folder.mkdir(parents=True, exist_ok=True)
+
+        # Colour is resized as the sRGB values the file stores. Averaging in linear light would be
+        # more exact; it is not done.
+        col_img = colour.resize((size, size), Image.LANCZOS)
+        col = np.asarray(col_img, dtype=np.uint8)
+        if size == max(sizes):
+            edge = edge_difference(col / 255.0)
+
+        if height is not None:
+            h = bb.norm(np.clip(_resize(height, size), 0, 1))
+        else:
+            # Blurred luminance: the blur radius grows with the size so the bumps keep their scale.
+            lum = (col / 255.0) @ LUMA
+            h = bb.norm(bb.blur(lum, 2 * max(1, size // 128)))
+
+        if rough is not None:
+            r = np.clip(_resize(rough, size), 0, 1)
+        else:
+            r = np.full((size, size), DEFAULT_ROUGHNESS)
+
+        if normal is not None:
+            n = _unit(_resize_rgb(normal, size))
+        else:
+            n = _sobel_normal(h, _depth(size))
+
+        written.append(_write(folder, "colour.png", col))
+        written.append(_write(folder, "normal.png", _encode(n)))
+        written.append(_write(folder, "height.png", np.round(h * 255).astype(np.uint8)))
+        written.append(_write(folder, "rough.png", np.round(r * 255).astype(np.uint8)))
+        if glow is not None:
+            written.append(_write(folder, "glow.png", np.asarray(glow.resize((size, size), Image.LANCZOS), dtype=np.uint8)))
+
+    for note in notes:
+        _say(f"{name}: {note}")
+    _warn_edges(name, edge)
+    return {
+        "name": name,
+        "sources": {kind: label for kind, (label, _, _) in found.items()},
+        "notes": notes,
+        "edge_diff": edge,
+        "written": written,
+    }
+
+
+# ---------------------------------------------------------------- own maps (from noise)
+
+
+def _own_stone(seed):
+    base = bb.fbm(seed, 1.8)
+    fine = bb.fbm(seed + 1, 0.9)
+    f1, f2, _ = bb.voronoi(seed + 2, 40)
+    # Near a cell's edge (f2 close to f1) the stone has a joint: darker in colour, lower in height.
+    seam = np.clip(1 - (f2 - f1) / 2.5, 0, 1)
+    t = base * 0.6 + fine * 0.4
+    rgb = bb.ramp(t, [(0, (70, 70, 68)), (0.5, (120, 118, 112)), (1, (165, 160, 150))])
+    rgb = rgb * (1 - 0.5 * seam[..., None])
+    h = bb.norm(t - 0.5 * seam)
+    return rgb, h
+
+
+def _own_ore(seed):
+    rgb, h = _own_stone(seed)
+    f1, _, cell = bb.voronoi(seed + 3, 24)
+    chosen = bb.rng(seed + 4).random(24) < 0.35
+    # Soft spots, only in the chosen cells; zero everywhere else.
+    spot = np.clip(1 - f1 / 3.0, 0, 1) * chosen[cell]
+    rgb = rgb * (1 - spot[..., None]) + np.array(ORE_RGB) / 255 * spot[..., None]
+    return rgb, bb.norm(h + 0.5 * spot)
+
+
+def _own_tint(seed):
+    t = bb.fbm(seed, 2.2)
+    # Near white with a faint variation: a tint multiplies what is behind it.
+    rgb = (0.92 + 0.08 * t)[..., None] * np.ones(3)
+    return rgb, t
+
+
+OWN_MAKERS = {"stone_noise": _own_stone, "ore_overlay": _own_ore, "tint": _own_tint}
+
+
+def own_maps(name, seed, kind, out_dir=MAPS, sizes=SIZES):
+    """Make one material from our own noise, the same layout as maps(). The noise is made at
+    build_blocks' tile size (128 px) and resized up for the larger sizes, so the larger colour and
+    height maps are smooth, not sharp. The same seed and kind give the same bytes."""
+    _check_name(name)
+    if kind not in OWN_MAKERS:
+        raise ValueError(f"kind must be one of {', '.join(OWN_KINDS)}, not {kind!r}")
+    rgb, h0 = OWN_MAKERS[kind](int(seed))
+    rgb8 = np.round(np.clip(rgb, 0, 1) * 255).astype(np.uint8)
+    written = []
+    for size in sizes:
+        folder = Path(out_dir) / name / str(size)
+        folder.mkdir(parents=True, exist_ok=True)
+        col = np.asarray(Image.fromarray(rgb8).resize((size, size), Image.LANCZOS), dtype=np.uint8)
+        h = bb.norm(np.clip(_resize(h0, size), 0, 1))
+        n = _sobel_normal(h, _depth(size))
+        rough = np.full((size, size), round(DEFAULT_ROUGHNESS * 255), dtype=np.uint8)
+        written.append(_write(folder, "colour.png", col))
+        written.append(_write(folder, "normal.png", _encode(n)))
+        written.append(_write(folder, "height.png", np.round(h * 255).astype(np.uint8)))
+        written.append(_write(folder, "rough.png", rough))
+    return {"name": name, "kind": kind, "seed": int(seed), "written": written}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Make block material maps (see the module docstring).")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    m = sub.add_parser("maps", help="maps from an original")
+    m.add_argument("--name", required=True)
+    m.add_argument("--originals", type=Path, default=ORIGINALS)
+    m.add_argument("--out", type=Path, default=MAPS)
+
+    o = sub.add_parser("own", help="maps made from our own noise")
+    o.add_argument("--name", required=True)
+    o.add_argument("--seed", type=int, required=True)
+    o.add_argument("--kind", choices=OWN_KINDS, required=True)
+    o.add_argument("--out", type=Path, default=MAPS)
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "maps":
+            report = maps(args.name, args.originals, args.out)
+            print(f"{args.name}: {len(report['written'])} files, edge difference {report['edge_diff']:.3f}")
+        else:
+            report = own_maps(args.name, args.seed, args.kind, args.out)
+            print(f"{args.name}: {len(report['written'])} files ({args.kind}, seed {args.seed})")
+    except (ValueError, OSError, zipfile.BadZipFile, Image.DecompressionBombError) as e:
+        _say(f"error: {e}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

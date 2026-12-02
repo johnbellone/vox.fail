@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for materials.py: the manifest validator, the writer and the repo's own manifest.
+"""Tests for materials.py (the manifest validator, the writer and the repo's own manifest),
+fetch_materials.py and build_materials.py (maps from originals and from our own noise).
 
     python3 tools/assets/test_materials.py      # prints OK, or the failing test and exits 1
 """
@@ -12,10 +13,15 @@ import sys
 import tempfile
 import traceback
 import urllib.request
+import zipfile
 from pathlib import Path
+
+import numpy as np
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import build_materials  # noqa: E402
 import fetch_materials  # noqa: E402
 import materials  # noqa: E402
 
@@ -667,6 +673,320 @@ def test_fetch_one_keeps_file_already_present():
                "dest": dest, "md5": HELLO_MD5, "bytes": 5}
         assert fetch_materials.fetch_one(job) == "have"
         assert fake.urls == [], "a file already present must not be downloaded again"
+
+
+# ---------------------------------------------------------------- build_materials.py
+
+
+def _png_bytes(arr):
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _gl_normal(size):
+    """A gently domed normal map (gl, as bytes), unit length before quantising."""
+    yy, xx = np.mgrid[0:size, 0:size].astype(float)
+    nx = 0.3 * np.sin(xx / size * 2 * np.pi * 2)
+    ny = 0.3 * np.cos(yy / size * 2 * np.pi * 3)
+    nz = np.sqrt(1 - nx * nx - ny * ny)
+    return np.round((np.stack([nx, ny, nz], axis=-1) * 0.5 + 0.5) * 255).astype(np.uint8)
+
+
+def _decode_normal(path):
+    return np.asarray(Image.open(path).convert("RGB"), dtype=np.float64) / 255 * 2 - 1
+
+
+def _noise_rgb(size, seed=3):
+    return (np.random.default_rng(seed).random((size, size, 3)) * 255).astype(np.uint8)
+
+
+def _tileable_rgb(size):
+    """A colour tile that repeats: one full sine period across each axis."""
+    xx = np.arange(size) / size
+    yy = np.arange(size) / size
+    r = 0.5 + 0.25 * np.sin(2 * np.pi * xx)[None, :] + 0.25 * np.cos(2 * np.pi * yy)[:, None]
+    rgb = np.stack([r, r * 0.8, r * 0.6], axis=-1)
+    return np.round(rgb * 255).astype(np.uint8)
+
+
+def _ramp_rgb(size):
+    """A colour tile that does not repeat: dark on the left, bright on the right."""
+    ramp = np.tile(np.linspace(0, 255, size), (size, 1))
+    return np.stack([ramp, ramp, ramp], axis=-1).astype(np.uint8)
+
+
+def test_maps_from_zip_writes_all_sizes():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "src" / "granite"
+        src.mkdir(parents=True)
+        with zipfile.ZipFile(src / "Granite001_1K-JPG.zip", "w") as z:
+            z.writestr("Granite001_1K-JPG_Color.png", _png_bytes(_noise_rgb(256)))
+            z.writestr("Granite001_1K-JPG_NormalGL.png", _png_bytes(_gl_normal(256)))
+            z.writestr("Granite001_1K-JPG_Displacement.png", _png_bytes(_noise_rgb(256, 4)[..., 0]))
+            z.writestr("Granite001_1K-JPG_Roughness.png", _png_bytes(_noise_rgb(256, 5)[..., 0]))
+            z.writestr("Granite001_1K-JPG_Emission.png", _png_bytes(_noise_rgb(256, 6)))
+        out = Path(d) / "out"
+        with contextlib.redirect_stderr(io.StringIO()):
+            report = build_materials.maps("granite", Path(d) / "src", out)
+        assert report["notes"] == [], report["notes"]
+        for size in build_materials.SIZES:
+            folder = out / "granite" / str(size)
+            for f in ("colour", "normal", "height", "rough", "glow"):
+                path = folder / f"{f}.png"
+                assert path.exists(), path
+                assert Image.open(path).size == (size, size), (path, Image.open(path).size)
+
+
+def test_normals_are_unit_length():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "src" / "rock"
+        src.mkdir(parents=True)
+        (src / "rock_diff_1k.png").write_bytes(_png_bytes(_noise_rgb(256)))
+        (src / "rock_nor_gl_1k.png").write_bytes(_png_bytes(_gl_normal(256)))
+        out = Path(d) / "out"
+        with contextlib.redirect_stderr(io.StringIO()):
+            build_materials.maps("rock", Path(d) / "src", out, sizes=(1024, 128))
+        for size in (1024, 128):
+            n = _decode_normal(out / "rock" / str(size) / "normal.png")
+            length = np.sqrt((n * n).sum(axis=-1))
+            assert np.abs(length - 1).max() <= 0.02, (size, np.abs(length - 1).max())
+
+
+def test_dx_normal_green_is_flipped_to_gl():
+    with tempfile.TemporaryDirectory() as d:
+        gl = _gl_normal(256)
+        dx = gl.copy()
+        dx[..., 1] = 255 - dx[..., 1]  # the same surface, with green pointing down
+        for label, arr, file_name in (("gl", gl, "mat_nor_gl_1k.png"), ("dx", dx, "mat_nor_dx_1k.png")):
+            src = Path(d) / label / "mat"
+            src.mkdir(parents=True)
+            (src / "mat_diff_1k.png").write_bytes(_png_bytes(_noise_rgb(256)))
+            (src / file_name).write_bytes(_png_bytes(arr))
+        with contextlib.redirect_stderr(io.StringIO()):
+            build_materials.maps("mat", Path(d) / "gl", Path(d) / "out_gl", sizes=(128,))
+            build_materials.maps("mat", Path(d) / "dx", Path(d) / "out_dx", sizes=(128,))
+        g_gl = _decode_normal(Path(d) / "out_gl" / "mat" / "128" / "normal.png")[..., 1]
+        g_dx = _decode_normal(Path(d) / "out_dx" / "mat" / "128" / "normal.png")[..., 1]
+        # Without the flip the dx output would be the mirror image of the gl one (differences near 2).
+        assert np.abs(g_gl - g_dx).max() <= 0.02, np.abs(g_gl - g_dx).max()
+
+
+def test_missing_height_and_roughness_are_derived_and_reported():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "src" / "moss"
+        src.mkdir(parents=True)
+        (src / "moss_diff_1k.png").write_bytes(_png_bytes(_noise_rgb(256)))
+        out = Path(d) / "out"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            report = build_materials.maps("moss", Path(d) / "src", out, sizes=(128,))
+        assert any("height derived" in n for n in report["notes"]), report["notes"]
+        assert any("roughness 0.8 constant" in n for n in report["notes"]), report["notes"]
+        rough = np.asarray(Image.open(out / "moss" / "128" / "rough.png"))
+        assert (rough == round(0.8 * 255)).all()
+        height = np.asarray(Image.open(out / "moss" / "128" / "height.png"))
+        assert height.min() == 0 and height.max() == 255, (height.min(), height.max())
+
+
+def test_tile_report_tells_a_tile_from_a_seam():
+    with tempfile.TemporaryDirectory() as d:
+        for name, rgb in (("tile", _tileable_rgb(256)), ("seam", _ramp_rgb(256))):
+            src = Path(d) / "src" / name
+            src.mkdir(parents=True)
+            (src / f"{name}_diff_1k.png").write_bytes(_png_bytes(rgb))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            good = build_materials.maps("tile", Path(d) / "src", Path(d) / "out", sizes=(256, 128))
+            bad = build_materials.maps("seam", Path(d) / "src", Path(d) / "out", sizes=(256, 128))
+        assert good["edge_diff"] < 0.02, good["edge_diff"]
+        assert bad["edge_diff"] > 0.4, bad["edge_diff"]
+        assert "warning: seam" in err.getvalue(), err.getvalue()
+        assert "warning: tile" not in err.getvalue(), err.getvalue()
+
+
+def _own_bytes(kind, seed):
+    """Every PNG that own_maps writes for one kind and seed, keyed by its path under the out dir."""
+    with tempfile.TemporaryDirectory() as d:
+        build_materials.own_maps("stone", seed, kind, Path(d), sizes=(256, 128))
+        return {p.relative_to(d).as_posix(): p.read_bytes() for p in sorted(Path(d).rglob("*.png"))}
+
+
+def test_own_maps_are_byte_identical_for_a_seed():
+    for kind in build_materials.OWN_KINDS:
+        first = _own_bytes(kind, 7)
+        assert first and first == _own_bytes(kind, 7), kind
+        assert len(first) == 8, (kind, sorted(first))
+
+
+def test_own_maps_seed_changes_the_result():
+    with tempfile.TemporaryDirectory() as d:
+        build_materials.own_maps("a", 1, "stone_noise", Path(d), sizes=(128,))
+        build_materials.own_maps("b", 2, "stone_noise", Path(d), sizes=(128,))
+        a = (Path(d) / "a" / "128" / "colour.png").read_bytes()
+        b = (Path(d) / "b" / "128" / "colour.png").read_bytes()
+        assert a != b
+
+
+def test_own_normals_are_unit_length():
+    with tempfile.TemporaryDirectory() as d:
+        build_materials.own_maps("ore", 9, "ore_overlay", Path(d), sizes=(128,))
+        n = _decode_normal(Path(d) / "ore" / "128" / "normal.png")
+        length = np.sqrt((n * n).sum(axis=-1))
+        assert np.abs(length - 1).max() <= 0.02, np.abs(length - 1).max()
+
+
+def test_zip_member_with_a_path_is_refused():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "src" / "evil"
+        src.mkdir(parents=True)
+        with zipfile.ZipFile(src / "evil.zip", "w") as z:
+            z.writestr("../x_Color.png", _png_bytes(_noise_rgb(64)))
+        out = Path(d) / "out"
+        try:
+            build_materials.maps("evil", Path(d) / "src", out, sizes=(128,))
+        except ValueError as e:
+            assert "refusing" in str(e), str(e)
+        else:
+            raise AssertionError("a zip member named '../x_Color.png' must be refused")
+        assert not (out / "evil").exists(), "nothing may be written for a refused zip"
+
+
+def test_bad_material_name_is_refused():
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            build_materials.own_maps("../escape", 1, "tint", Path(d), sizes=(128,))
+        except ValueError as e:
+            assert "name" in str(e), str(e)
+        else:
+            raise AssertionError("a name with a path must be refused")
+        assert not (Path(d).parent / "escape").exists()
+
+
+def test_ambientcg_zip_with_both_normals_builds_from_gl():
+    # The member list of a real ambientCG 1K-PNG zip (Rock030), with tiny synthetic images for the maps.
+    base = "Rock030_1K-PNG"
+    gl = _gl_normal(256)
+    dx = gl.copy()
+    dx[..., 1] = 255 - dx[..., 1]  # the same surface with green pointing down
+    members = {
+        f"{base}.usdc": b"not an image",
+        f"{base}.blend": b"not an image",
+        f"{base}.mtlx": b"<materialx/>",
+        f"{base}.tres": b"[gd_resource]",
+        "Rock030.png": _png_bytes(_noise_rgb(64, 8)),
+        f"{base}_AmbientOcclusion.png": _png_bytes(_noise_rgb(256, 7)[..., 0]),
+        f"{base}_Color.png": _png_bytes(_noise_rgb(256)),
+        f"{base}_Displacement.png": _png_bytes(_noise_rgb(256, 4)[..., 0]),
+        f"{base}_NormalDX.png": _png_bytes(dx),
+        f"{base}_NormalGL.png": _png_bytes(gl),
+        f"{base}_Roughness.png": _png_bytes(_noise_rgb(256, 5)[..., 0]),
+    }
+    gl_only = {k: v for k, v in members.items() if not k.endswith("_NormalDX.png")}
+    with tempfile.TemporaryDirectory() as d:
+        def write_zip(folder, contents):
+            origin = Path(d) / folder
+            (origin / "rock030").mkdir(parents=True)
+            with zipfile.ZipFile(origin / "rock030" / f"{base}.zip", "w") as z:
+                for member, data in contents.items():
+                    z.writestr(member, data)
+            return origin
+
+        both = write_zip("both", members)
+        only = write_zip("gl_only", gl_only)
+        with contextlib.redirect_stderr(io.StringIO()):
+            r_both = build_materials.maps("rock030", both, Path(d) / "out_both", sizes=(128,))
+            r_gl = build_materials.maps("rock030", only, Path(d) / "out_gl", sizes=(128,))
+        assert set(r_both["sources"]) == {"colour", "height", "rough", "normal"}, r_both["sources"]
+        assert r_both["sources"]["normal"] == f"{base}.zip:{base}_NormalGL.png", r_both["sources"]
+        assert len(r_both["notes"]) == 1 and "NormalDX" in r_both["notes"][0] and "not used" in r_both["notes"][0], r_both["notes"]
+        assert r_gl["notes"] == [], r_gl["notes"]
+        a = (Path(d) / "out_both" / "rock030" / "128" / "normal.png").read_bytes()
+        b = (Path(d) / "out_gl" / "rock030" / "128" / "normal.png").read_bytes()
+        assert a == b, "with both normals the GL map must be used, so the output matches a GL-only zip"
+
+
+def test_16_bit_roughness_keeps_its_values():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "src" / "sixteen"
+        src.mkdir(parents=True)
+        (src / "sixteen_diff_1k.png").write_bytes(_png_bytes(_noise_rgb(256)))
+        buf = io.BytesIO()
+        Image.fromarray(np.full((256, 256), 32768, dtype=np.uint16)).save(buf, format="PNG")
+        assert Image.open(io.BytesIO(buf.getvalue())).mode.startswith("I"), "the input must be a 16-bit file"
+        (src / "sixteen_rough_1k.png").write_bytes(buf.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            build_materials.maps("sixteen", Path(d) / "src", Path(d) / "out", sizes=(128,))
+        r = np.asarray(Image.open(Path(d) / "out" / "sixteen" / "128" / "rough.png"), dtype=np.float64)
+        # Half of 65535 is half of full scale: about 128 of 255, not clipped to 255.
+        assert np.abs(r - 0.5 * 255).max() <= 1, (r.min(), r.max())
+
+
+def test_map_of_another_size_is_refused():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "src" / "odd"
+        src.mkdir(parents=True)
+        (src / "odd_diff_1k.png").write_bytes(_png_bytes(_noise_rgb(256)))
+        (src / "odd_nor_gl_1k.png").write_bytes(_png_bytes(_gl_normal(128)))
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                build_materials.maps("odd", Path(d) / "src", Path(d) / "out", sizes=(128,))
+        except ValueError as e:
+            assert "odd_nor_gl_1k.png" in str(e) and "128 by 128" in str(e), str(e)
+        else:
+            raise AssertionError("a normal map of another size than the colour map must be refused")
+        assert not (Path(d) / "out" / "odd").exists(), "nothing may be written for a refused map"
+
+
+def test_main_reports_a_bad_zip_and_exits_1():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "src" / "broken"
+        src.mkdir(parents=True)
+        (src / "broken.zip").write_bytes(b"this is not a zip file")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = build_materials.main(["maps", "--name", "broken", "--originals", str(Path(d) / "src"),
+                                         "--out", str(Path(d) / "out")])
+        assert code == 1 and "error:" in err.getvalue(), (code, err.getvalue())
+
+
+def test_main_refuses_a_decompression_bomb_with_exit_1():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "src" / "bomb"
+        src.mkdir(parents=True)
+        (src / "bomb_diff_1k.png").write_bytes(_png_bytes(_noise_rgb(64)))
+        saved = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = 1000  # 64 by 64 is over twice this, which Pillow refuses
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = build_materials.main(["maps", "--name", "bomb", "--originals", str(Path(d) / "src"),
+                                             "--out", str(Path(d) / "out")])
+        finally:
+            Image.MAX_IMAGE_PIXELS = saved
+        assert code == 1 and "error:" in err.getvalue(), (code, err.getvalue())
+
+
+def _steepness(path):
+    n = _decode_normal(path)
+    return float(np.sqrt(n[..., 0] ** 2 + n[..., 1] ** 2).mean())
+
+
+def test_derived_normals_have_the_same_slope_at_each_size():
+    sizes = (1024, 512, 128)
+    with tempfile.TemporaryDirectory() as d:
+        build_materials.own_maps("stone", 7, "stone_noise", Path(d), sizes=sizes)
+        own = {s: _steepness(Path(d) / "stone" / str(s) / "normal.png") for s in sizes}
+        src = Path(d) / "src" / "smooth"
+        src.mkdir(parents=True)
+        (src / "smooth_diff_1k.png").write_bytes(_png_bytes(_tileable_rgb(256)))
+        with contextlib.redirect_stderr(io.StringIO()):
+            build_materials.maps("smooth", Path(d) / "src", Path(d) / "out", sizes=sizes)
+        derived = {s: _steepness(Path(d) / "out" / "smooth" / str(s) / "normal.png") for s in sizes}
+    # The own noise is real detail only at 128 px, so 1024 keeps about 1.5 times the 128 slope (measured
+    # 1.54); without the depth scaling it was about 8 times flatter. The smooth tile is nearly exact.
+    for label, slopes in (("own", own), ("derived", derived)):
+        assert max(slopes.values()) / min(slopes.values()) < 2.0, (label, slopes)
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
