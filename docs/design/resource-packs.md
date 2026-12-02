@@ -282,6 +282,15 @@ opening, with a `crate::problem!` line. It does not re-resolve while running; a 
 change it (the server refuses an edit that does): an editor could otherwise make the server
 fetch from an address of their choosing. The list changes in the level file, at the next open.
 
+**The transition (until R2.4).** This build has no built-in official key, so the server takes one
+from `--packs-official-key <hex>` (`Config::official_key`), and without it the official packs are
+skipped. A world with no `packs` key gets its defaults `vox` and `vox-textures` when the pack folder
+holds them, and any it lacks are skipped with a note, so the world runs on its built-in data. A
+world with a `packs` key must get each listed pack: one that cannot be fetched or verified stops the
+world opening, with the name in the error, and so does a world that lists packs when there is no
+official key (its list always includes `vox`). Fetching happens in the open, before the world runs,
+never in the tick loop. R2.4 replaces the flag with the built-in key and keeps these rules.
+
 **On the wire.** `ToClient::Welcome` gets a `packs` field: the **resolved** list, one
 `{ name, publisher, version, id, urls }` for each pack, so every player in a world uses exactly
 the versions the server uses, however fast the publisher moves. The client checks that the

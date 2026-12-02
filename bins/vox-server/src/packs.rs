@@ -741,6 +741,107 @@ fn sync_dir(_dir: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
+/// A pack a world opened with, as the world keeps it (resource-packs.md section 6; `Welcome` sends
+/// this list in R4.2). Hex strings, as the wire carries them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    pub name: String,
+    /// the publisher's key, hex
+    pub publisher: String,
+    pub version: u32,
+    /// the pack id (the signed manifest's hash), hex
+    pub id: String,
+    /// the reference's `urls` (none for an official default)
+    pub urls: Vec<String>,
+}
+
+/// Whether a world's Settings JSON has a `packs` key.
+fn names_packs(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v.get("packs").is_some())
+}
+
+/// Whether a Settings change would change the world's packs: its `packs` key (or its absence)
+/// differs from the one the world holds. The editor cannot change packs live: changing them is a
+/// level edit and a restart, because a live change would let an editor pick the addresses the
+/// server fetches from (resource-packs.md section 6).
+pub fn packs_changed(stored: &serde_json::Value, new: &serde_json::Value) -> bool {
+    stored.get("packs") != new.get("packs")
+}
+
+/// Opens a world's packs when the world opens (resource-packs.md section 6). `folder` is the pack
+/// folder (`Config::packs`), `official` the official key (`Config::official_key`), `settings` the
+/// world's Settings JSON, and `world` its name for the log.
+///
+/// A world whose settings have a `packs` key gets every pack it lists. A pack that cannot be
+/// fetched or verified, or a missing dependency, is an error, and the world does not open. A world
+/// with no `packs` key gets the defaults `vox` and `vox-textures`, each loaded when the folder
+/// holds it; one it lacks is skipped with a note, and the world uses its built-in data for it.
+/// Without an official key the defaults are skipped, and a world that lists packs does not open,
+/// since its list always includes `vox`. The official key is None until step R2.4 builds the
+/// official key in; then this takes the built-in key.
+///
+/// Fetching may block for seconds, so this runs in `WorldState::open`, before the world starts,
+/// and never in the tick loop.
+pub fn open_world(
+    folder: Option<&Path>,
+    official: Option<&[u8; 32]>,
+    settings: &str,
+    world: &str,
+    net: &dyn Fetcher,
+) -> Result<Vec<Resolved>, String> {
+    let explicit = names_packs(settings);
+    let Some(official) = official else {
+        if explicit {
+            return Err(format!("{world}: the world names packs, but this build has no official key to check them with"));
+        }
+        eprintln!("{world}: this build has no official key; the default packs vox and vox-textures are not loaded");
+        return Ok(Vec::new());
+    };
+    let refs = pack::refs_from_settings(settings, official)?;
+    let Some(dir) = folder else {
+        if explicit {
+            return Err(format!("{world}: the world names packs, but it has no pack folder"));
+        }
+        eprintln!("{world}: no pack folder; the default packs vox and vox-textures are not loaded");
+        return Ok(Vec::new());
+    };
+    let mut store = PackStore::open(dir)?;
+    let trust = Trust {
+        official: *official,
+        list: None,
+    };
+    let mut resolved = Vec::new();
+    let mut verified = Vec::new();
+    for r in &refs {
+        let got = if explicit {
+            store
+                .fetch(r, &trust, net)
+                .map_err(|e| format!("{world}: pack {} does not open: {e}", r.name))?
+        } else {
+            match store.load(r, &trust) {
+                Ok(got) => got,
+                Err(e) => {
+                    eprintln!("{world}: default pack {} is not loaded ({e}); the world uses its built-in data", r.name);
+                    continue;
+                }
+            }
+        };
+        let v = got.verified;
+        resolved.push(Resolved {
+            name: v.manifest.name.clone(),
+            publisher: key_hex(&v.manifest.publisher),
+            version: v.manifest.version,
+            id: v.id.to_hex(),
+            urls: r.urls.clone(),
+        });
+        verified.push(v);
+    }
+    pack::check_deps(&verified).map_err(|e| format!("{world}: {e}"))?;
+    let names: Vec<String> = resolved.iter().map(|p| format!("{} {}", p.name, p.version)).collect();
+    eprintln!("{world}: packs {}", if names.is_empty() { "none".into() } else { names.join(", ") });
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,7 +920,7 @@ mod tests {
     }
 
     /// Puts a pack's files (by hash) and its signed manifest (by id) into `dir`.
-    fn put(dir: &Path, files: &[(&str, Vec<u8>)], signed: &[u8], id: PackId) {
+    pub(super) fn put(dir: &Path, files: &[(&str, Vec<u8>)], signed: &[u8], id: PackId) {
         fs::create_dir_all(dir).unwrap();
         for (_, bytes) in files {
             fs::write(dir.join(pack_id(bytes).to_hex()), bytes).unwrap();
@@ -828,7 +929,7 @@ mod tests {
     }
 
     /// Points the head of `name` by `key` at `signed`.
-    fn set_head(dir: &Path, key: &SigningKey, name: &str, signed: &[u8]) {
+    pub(super) fn set_head(dir: &Path, key: &SigningKey, name: &str, signed: &[u8]) {
         let p = dir
             .join("heads")
             .join(key_hex(&key.verifying_key().to_bytes()));
@@ -1611,5 +1712,118 @@ mod fetch {
         ] {
             assert!(!forbidden(s.parse().unwrap()), "{s} should be allowed");
         }
+    }
+}
+
+/// The world-opening rules (`open_world`, `packs_changed`) and a Settings Put that would change the
+/// packs. Named `packs::world` so `cargo test -p vox-server packs::world` runs them.
+#[cfg(test)]
+mod world {
+    use super::tests::{build, files, official, put, scratch, set_head};
+    use super::*;
+    use crate::{Config, Edit, WorldState};
+    use vox_core::auth::key_from_seed;
+    use vox_core::edit::Role;
+    use vox_core::entity::{Component, EntityWhy, Settings};
+
+    /// A fetcher that reaches nothing: the tests here must not touch the network.
+    struct Offline;
+
+    impl Fetcher for Offline {
+        fn get(&self, _url: &str, _max_bytes: u64) -> Result<Vec<u8>, String> {
+            Err("no network in tests".into())
+        }
+    }
+
+    /// The folder holds the official `vox` and `vox-textures` (signed, headed), as a host would.
+    fn with_defaults(tag: &str) -> PathBuf {
+        let dir = scratch(tag);
+        let key = official();
+        for name in ["vox", "vox-textures"] {
+            let (signed, id) = build(&key, name, 1, &files(1));
+            put(&dir, &files(1), &signed, id);
+            set_head(&dir, &key, name, &signed);
+        }
+        dir
+    }
+
+    fn official_bytes() -> [u8; 32] {
+        official().verifying_key().to_bytes()
+    }
+
+    #[test]
+    fn a_world_naming_a_missing_pack_does_not_open() {
+        let dir = with_defaults("world-missing");
+        let other = key_from_seed([9; 32]);
+        let settings = format!(
+            r#"{{"packs":[{{"name":"acme-castle","publisher":"{}"}}]}}"#,
+            key_hex(&other.verifying_key().to_bytes())
+        );
+        let err = open_world(Some(&dir), Some(&official_bytes()), &settings, "test", &Offline).unwrap_err();
+        assert!(err.contains("acme-castle") && err.contains("does not open"), "{err}");
+    }
+
+    #[test]
+    fn a_world_naming_its_packs_opens_with_them_and_vox_first() {
+        let dir = with_defaults("world-named");
+        let key = key_hex(&official_bytes());
+        let settings = format!(r#"{{"packs":[{{"name":"vox-textures","publisher":"{key}"}}]}}"#);
+        let got = open_world(Some(&dir), Some(&official_bytes()), &settings, "test", &Offline).unwrap();
+        let names: Vec<&str> = got.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["vox", "vox-textures"]);
+        assert_eq!(got[0].publisher, key);
+        assert_eq!(got[0].version, 1);
+        assert_eq!(got[0].id.len(), 64);
+        assert!(got.iter().all(|p| p.urls.is_empty()));
+    }
+
+    #[test]
+    fn a_world_with_no_packs_key_opens_with_the_defaults_present() {
+        let dir = with_defaults("world-defaults");
+        let got = open_world(Some(&dir), Some(&official_bytes()), "{}", "test", &Offline).unwrap();
+        let names: Vec<&str> = got.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["vox", "vox-textures"]);
+    }
+
+    #[test]
+    fn a_world_with_no_packs_key_opens_without_the_defaults_when_absent() {
+        let dir = scratch("world-no-defaults");
+        let got = open_world(Some(&dir), Some(&official_bytes()), "{}", "test", &Offline).unwrap();
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn without_an_official_key_the_defaults_are_skipped_and_a_list_is_refused() {
+        assert!(open_world(None, None, "{}", "test", &Offline).unwrap().is_empty());
+        assert!(open_world(None, None, r#"{"packs":[]}"#, "test", &Offline).is_err());
+    }
+
+    #[test]
+    fn a_settings_change_to_packs_is_detected_and_one_that_keeps_them_is_not() {
+        let none: serde_json::Value = serde_json::json!({"sky": "earth"});
+        let listed: serde_json::Value = serde_json::json!({"packs": []});
+        assert!(packs_changed(&none, &listed));
+        assert!(packs_changed(&listed, &none));
+        assert!(!packs_changed(&none, &serde_json::json!({"sky": "none"})));
+        assert!(!packs_changed(&listed, &serde_json::json!({"packs": [], "sky": "none"})));
+    }
+
+    #[test]
+    fn a_put_that_changes_packs_is_refused() {
+        let dir = scratch("world-put");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("put.db");
+        let _ = std::fs::remove_file(&db);
+        let mut c = Config::new(db.to_str().unwrap(), vec!["grass".into()]);
+        c.name = "unit".into();
+        let s = WorldState::open(c).unwrap();
+        let put_settings = |json: &str| Edit::Put {
+            entity: None,
+            expect: None,
+            component: Component::Settings(Settings { json: json.into() }),
+        };
+        let judged = |json: &str| s.judge(&put_settings(json), Role::Editor, None, None, None);
+        assert_eq!(judged(r#"{"packs":[]}"#), Err(EntityWhy::NotYours));
+        assert_eq!(judged(r#"{"packs":[{"name":"x","publisher":"00"}]}"#), Err(EntityWhy::NotYours));
     }
 }

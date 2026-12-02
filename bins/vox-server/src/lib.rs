@@ -29,8 +29,9 @@ mod flora;
 mod far;
 mod interest;
 mod neighbours;
-// the folder of signed packs and verified loading (resource-packs.md sections 4 and 6). Nothing
-// calls it yet: R3.3 opens a world's packs with it, so until then its items are unused
+// the folder of signed packs and verified loading (resource-packs.md sections 4 and 6). A world
+// opens its packs with it (`packs::open_world`); the resolved list is read by R4.2 (`Welcome`),
+// so the items it has for that are unused until then
 #[allow(dead_code)]
 mod packs;
 mod props;
@@ -161,6 +162,10 @@ pub struct Config {
     /// the folder of signed packs a world's references load from (packs.rs). None: no folder (an
     /// in-memory world). Set by `flags::apply`: `--packs <dir>`, else `<db>.packs` beside the database.
     pub packs: Option<PathBuf>,
+    /// the official key that signs the official packs (`vox`, `vox-textures`). None until step R2.4
+    /// builds the built-in key in: then the defaults are skipped, and a world that lists packs
+    /// does not open. Set by `flags::apply`: `--packs-official-key <hex>`.
+    pub official_key: Option<[u8; 32]>,
     /// every signed-in player is an editor (advanced edits), with no question to the directory,
     /// and so is every guest (judged as a local account, see `world::guest_account`). For local
     /// play and tests only: a live world asks the directory who may edit, and a world with a
@@ -229,6 +234,7 @@ impl Config {
             editors_all: false,
             props: PathBuf::from("data/props"),
             packs: None,
+            official_key: None,
             ways: None,
             view_radius_m: 128.0,
             view_rings: 3,
@@ -661,6 +667,10 @@ struct Held {
 type BlockEdit = (u64, u64, String, Option<u64>, [i32; 3], u16, u16);
 
 struct WorldState {
+    /// the packs this world opened with, in load order (`vox` first). Kept for R4.2, which sends
+    /// them in `Welcome`; read nowhere yet.
+    #[allow(dead_code)]
+    packs: Vec<packs::Resolved>,
     cfg: Config,
     db: Connection,
     world: World,

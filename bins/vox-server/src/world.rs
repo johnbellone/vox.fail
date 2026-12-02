@@ -189,6 +189,15 @@ impl WorldState {
             seed.push(Component::Spawn(Spawn { at: spawn, yaw: 0.0 }));
             ents.seed(seed);
         }
+        // the packs the settings name are opened here, before the world runs: a fetch may take
+        // seconds, and a pack that cannot be loaded stops the world (resource-packs.md section 6)
+        let packs = crate::packs::open_world(
+            cfg.packs.as_deref(),
+            cfg.official_key.as_ref(),
+            &settings_of(&ents).to_string(),
+            &cfg.name,
+            &crate::packs::HttpsFetcher { allow_loopback: false },
+        )?;
         let mut props = props::PropLibrary::load(&cfg.props);
         props.index_all(ents.map.iter().map(|(id, (_, c))| (*id, c)));
         let climate = match meta("climate").and_then(|c| serde_json::from_str::<Climate>(&c).ok()) {
@@ -302,6 +311,7 @@ impl WorldState {
             wet: wet::WetSweep::new(),
             wet_logged_at: 0,
             wet_refused: 0,
+            packs,
         };
         // the entities are the source of truth: where the stored settings differ from them, the
         // world takes the entities' (a change made while it was closed)
@@ -2716,7 +2726,7 @@ impl WorldState {
     /// destinations, place, caps), then the world's own: the old place is in reach too (so a
     /// far entity cannot be dragged), and at most one Objective and one Settings. Reach is the
     /// player's streamed view when they have one, else 8 m from their eyes.
-    fn judge(&self, edit: &Edit, role: Role, account: Option<u64>, at: Option<[f32; 3]>, view: Option<&Interest>) -> Result<(), EntityWhy> {
+    pub(super) fn judge(&self, edit: &Edit, role: Role, account: Option<u64>, at: Option<[f32; 3]>, view: Option<&Interest>) -> Result<(), EntityWhy> {
         let plots: Vec<PlotArea> = self.plots.iter().map(Plot::area).collect();
         let ground = |c: [i32; 3]| self.world.get(c) != 0;
         let spawns = self.entities.map.values().filter(|(_, c)| matches!(c, Component::Spawn(_))).count();
@@ -2731,6 +2741,15 @@ impl WorldState {
             Edit::Put { entity, expect, component } => {
                 // the values first: the zone and plot helpers below read the component's position
                 component.validate()?;
+                // the packs are fixed until the world's next open (resource-packs.md section 6): a
+                // Settings Put that names other packs is refused, whoever sends it. Refused as the
+                // level's own settings are ("that's not yours"): packs are changed in the level file.
+                if let Component::Settings(s) = component {
+                    let new: serde_json::Value = serde_json::from_str(&s.json).unwrap_or_default();
+                    if crate::packs::packs_changed(&settings_of(&self.entities), &new) {
+                        return Err(EntityWhy::NotYours);
+                    }
+                }
                 let old = match entity {
                     None => None,
                     Some(id) => Some(self.held(*id, *expect)?),

@@ -3,7 +3,7 @@
 //!
 //! `--directory-url` (with `VOX_WORLD_SECRET`), `--max-players`, `--max-watchers`,
 //! `--trust-moves`, `--voice-radius <blocks>`, `--directory-key <hex or file>` with `--guests`, `--no-snapshots`,
-//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, `--packs <folder>` (the packs' folder, by default `<db>.packs`), and `--editors-all` (local play and tests
+//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, `--packs <folder>` (the packs' folder, by default `<db>.packs`), `--packs-official-key <hex>` (the official packs' key), and `--editors-all` (local play and tests
 //! only, refused with a directory: every signed-in player may make advanced edits, with no question to the
 //! directory), `--link-base <ws url>` (where this host answers, for links to neighbouring worlds; by default
 //! its `--listen`, see [`listening`]). Snapshots go next to the world's database (`<db>.snapshots/`) unless turned off or the world is in
@@ -83,6 +83,12 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
             Some(PathBuf::from(d))
         }
     };
+    // the official key that signs the official packs (packs.rs). Until step R2.4 builds the key in,
+    // this flag is the only way to give a world one.
+    if has("--packs-official-key") {
+        let hex = arg("--packs-official-key").ok_or("--packs-official-key takes a key in hex")?;
+        cfg.official_key = Some(vox_core::pack::key_from_hex(&hex).map_err(|e| format!("--packs-official-key: {e}"))?);
+    }
     // Oxen: `--oxen` alone finds `oxen` on the PATH; `--oxen /path/to/oxen` names it
     let oxen_flag = args.iter().position(|a| a == "--oxen").map(|i| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned());
     cfg.snapshot_oxen = match (oxen_flag, std::env::var("VOX_OXEN").ok().filter(|v| !v.trim().is_empty())) {
