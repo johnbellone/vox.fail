@@ -23,9 +23,13 @@ export interface Env {
   CACHE?: WorldsCache;
 }
 
-/** The part of an R2 bucket that /packs/ uses: a get by key, with the body streamed (never buffered). */
+/**
+ * The part of an R2 bucket that /packs/ uses: a get by key, with the body streamed (never buffered).
+ * With `onlyIf` (R2's conditional read), a condition that fails gives the object's details with no
+ * body, as R2 does for a matching If-None-Match.
+ */
 export interface PackBucket {
-  get(key: string): Promise<{ body: ReadableStream; size: number; httpEtag: string } | null>;
+  get(key: string, opts?: { onlyIf: Headers }): Promise<{ body?: ReadableStream; size: number; httpEtag: string } | null>;
 }
 
 /** The part of the Cache API the world list uses (`caches.default` in production). */
@@ -290,10 +294,12 @@ function worldsAnswer(body: string, type: string | null, cacheControl: string): 
  * by their hash, so they never change and are kept a year; a head (the latest version under
  * heads/<publisher>/<name>) moves, so it is kept a minute. Only those two name forms are read; any
  * other name under /packs/ is a 404, and nothing lists. The path is matched as the URL gives it,
- * never decoded: a %2e%2e or a %2F stays in the name, which then fails to match.
+ * never decoded: an escape such as %2F stays in the name and fails to match. (The URL parser
+ * resolves a segment that is only %2e%2e before the Worker sees it, so no such name arrives here.)
  */
 const PACK_FILE = /^\/packs\/[0-9a-f]{64}$/;
-const PACK_HEAD = /^\/packs\/heads\/[0-9a-f]{64}\/[a-z0-9][a-z0-9-]{0,31}$/;
+// the same name rule as vox-core's pack::check_name: 1 to 32 of a-z, 0-9 and -, not at either end a -
+const PACK_HEAD = /^\/packs\/heads\/[0-9a-f]{64}\/[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/;
 const PACK_HEADERS = { ...SECURITY, "access-control-allow-origin": "*" };
 
 async function pack(req: Request, env: Env, path: string): Promise<Response> {
@@ -305,9 +311,25 @@ async function pack(req: Request, env: Env, path: string): Promise<Response> {
     return new Response("method not allowed", { status: 405, headers: { ...PACK_HEADERS, allow: "GET, HEAD" } });
   }
   // the key is the name without /packs/: a file's hash, or heads/<publisher>/<name>
-  const obj = await env.PACKS.get(path.slice("/packs/".length));
+  // only If-None-Match goes to R2: a client that revalidates gets a 304 without the body being read
+  const inm = req.headers.get("if-none-match");
+  const onlyIf = inm ? new Headers({ "if-none-match": inm }) : undefined;
+  let obj;
+  try {
+    obj = await env.PACKS.get(path.slice("/packs/".length), onlyIf ? { onlyIf } : undefined);
+  } catch {
+    // the bucket can't be read now: say so, and keep the answer from being cached
+    return new Response("the pack store is down; try again later", {
+      status: 503,
+      headers: { ...PACK_HEADERS, "cache-control": "no-store" },
+    });
+  }
   // no-store: a file uploaded later must not be hidden behind a cached miss
   if (!obj) return new Response("not found", { status: 404, headers: { ...PACK_HEADERS, "cache-control": "no-store" } });
+  const cacheControl = head ? "public, max-age=60" : "public, max-age=31536000, immutable";
+  if (!obj.body) {
+    return new Response(null, { status: 304, headers: { ...PACK_HEADERS, etag: obj.httpEtag, "cache-control": cacheControl } });
+  }
   // a HEAD gets the headers only; the body is dropped, not read
   if (req.method === "HEAD") obj.body.cancel().catch(() => {});
   return new Response(req.method === "HEAD" ? null : obj.body, {
@@ -317,7 +339,7 @@ async function pack(req: Request, env: Env, path: string): Promise<Response> {
       "content-type": "application/octet-stream",
       "content-length": String(obj.size),
       etag: obj.httpEtag,
-      "cache-control": head ? "public, max-age=60" : "public, max-age=31536000, immutable",
+      "cache-control": cacheControl,
     },
   });
 }

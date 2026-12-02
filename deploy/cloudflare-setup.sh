@@ -31,6 +31,8 @@ command -v "$CF" >/dev/null || { echo "needs the cf command line"; exit 1; }
 cd /tmp # cf reads the nearest cloudflare.config.ts; this script needs none
 
 log() { echo "cloudflare-setup: $*"; }
+# checked here, before the first change (the zone and DNS below): a bad name stops the run at once
+case "$PACKS_BUCKET$ORIGINALS_BUCKET" in *[!a-z0-9-]*) log "bucket names are lower-case letters, digits and -"; exit 1 ;; esac
 
 # cf prints an optional "result_info: ..." line, then JSON. Evaluate a Python expression on it
 # (always a fixed expression written in this script, never text from the API).
@@ -117,8 +119,7 @@ fi
 
 # ---- R2: where Litestream streams the databases, and the two pack buckets. The script gives none
 # of them a public URL, so all three stay private to the account (the Worker reaches packs through
-# its binding).
-case "$PACKS_BUCKET$ORIGINALS_BUCKET" in *[!a-z0-9-]*) log "bucket names are lower-case letters, digits and -"; exit 1 ;; esac
+# its binding). The bucket names were checked before any change (see above).
 r2_bucket() { # name: created unless it's there
   if [ "$("$CF" r2 buckets list | q '[b["name"] for b in (rows.get("buckets", []) if isinstance(rows, dict) else rows)]' | grep -c "'$1'")" = 0 ]; then
     "$CF" r2 buckets create --body "{\"name\":\"$1\"}" >/dev/null

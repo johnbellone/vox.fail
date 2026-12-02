@@ -136,19 +136,32 @@ describe("the site's files", () => {
   });
 });
 
-/** The vox-packs bucket with `objects` by key; `gets` lists the keys asked for, in order. */
+/**
+ * The vox-packs bucket with `objects` by key; `gets` lists the keys asked for, in order. As R2 does,
+ * a get whose If-None-Match matches the ETag gives the object's details with no body.
+ */
 function packBucket(objects: Record<string, string>) {
   const gets: string[] = [];
   const bucket: Env["PACKS"] = {
-    async get(key) {
+    async get(key, opts) {
       gets.push(key);
       const text = objects[key];
       if (text === undefined) return null;
-      return { body: new Response(text).body!, size: new TextEncoder().encode(text).byteLength, httpEtag: `"${key.slice(0, 16)}"` };
+      const httpEtag = `"${key.slice(0, 16)}"`;
+      const size = new TextEncoder().encode(text).byteLength;
+      if (opts?.onlyIf.get("if-none-match") === httpEtag) return { size, httpEtag };
+      return { body: new Response(text).body!, size, httpEtag };
     },
   };
   return { bucket, gets };
 }
+
+/** A bucket that can't be read at all. */
+const downBucket: Env["PACKS"] = {
+  async get() {
+    throw new Error("r2 is down");
+  },
+};
 
 describe("/packs/: the resource packs", () => {
   const HASH = "ab".repeat(32); // a file or a signed manifest: 64 lower-case hex
@@ -179,8 +192,8 @@ describe("/packs/: the resource packs", () => {
     expect(gets).toEqual([`heads/${PUB}/vox-test`]);
   });
 
-  test("a head name may be 32 characters and start with a digit", async () => {
-    for (const name of ["a".repeat(32), "0-x"]) {
+  test("a head name may be 32 characters and start or end with a digit", async () => {
+    for (const name of ["a".repeat(32), "0-x", "vox-1", "x"]) {
       const { bucket } = packBucket({ [`heads/${PUB}/${name}`]: "h" });
       const r = await worker.fetch(get(`/packs/heads/${PUB}/${name}`), { ...env, PACKS: bucket });
       expect(r.status).toBe(200);
@@ -195,6 +208,43 @@ describe("/packs/: the resource packs", () => {
     expect(r.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
     expect(r.headers.get("content-length")).toBe("10");
     expect(gets).toEqual([HASH]);
+  });
+
+  test("a GET whose If-None-Match matches the ETag is a 304 with no body; a file that differs is sent", async () => {
+    const { bucket, gets } = packBucket({ [HASH]: "file bytes" });
+    const e: Env = { ...env, PACKS: bucket };
+    const same = await worker.fetch(get(`/packs/${HASH}`, { "if-none-match": `"${HASH.slice(0, 16)}"` }), e);
+    expect(same.status).toBe(304);
+    expect(await same.text()).toBe("");
+    expect(same.headers.get("etag")).toBe(`"${HASH.slice(0, 16)}"`);
+    expect(same.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(same.headers.get("access-control-allow-origin")).toBe("*");
+    const other = await worker.fetch(get(`/packs/${HASH}`, { "if-none-match": '"0000000000000000"' }), e);
+    expect(other.status).toBe(200);
+    expect(await other.text()).toBe("file bytes");
+    expect(gets).toEqual([HASH, HASH]);
+  });
+
+  test("a head revalidates to a 304 the same way, kept a minute", async () => {
+    const key = `heads/${PUB}/vox-test`;
+    const { bucket } = packBucket({ [key]: "signed head" });
+    const etag = `"${key.slice(0, 16)}"`;
+    const again = await worker.fetch(get(`/packs/${key}`, { "if-none-match": etag }), { ...env, PACKS: bucket });
+    expect(again.status).toBe(304);
+    expect(again.headers.get("etag")).toBe(etag);
+    expect(again.headers.get("cache-control")).toBe("public, max-age=60");
+  });
+
+  test("when the bucket can't be read, a pack is a 503 with the pack headers, not kept", async () => {
+    const e: Env = { ...env, PACKS: downBucket };
+    const r = await worker.fetch(get(`/packs/${HASH}`), e);
+    expect(r.status).toBe(503);
+    expect(r.headers.get("cache-control")).toBe("no-store");
+    expect(r.headers.get("access-control-allow-origin")).toBe("*");
+    expect(r.headers.get("x-content-type-options")).toBe("nosniff");
+    const head = await worker.fetch(new Request(`https://vox.fail/packs/heads/${PUB}/vox-test`, { method: "HEAD" }), e);
+    expect(head.status).toBe(503);
+    expect(head.headers.get("cache-control")).toBe("no-store");
   });
 
   test("a missing object is a 404 that is not kept", async () => {
@@ -223,6 +273,7 @@ describe("/packs/: the resource packs", () => {
       `/packs/heads/${PUB}/`,
       `/packs/heads/${PUB}/Bad_Name`,
       `/packs/heads/${PUB}/-lead`,
+      `/packs/heads/${PUB}/trail-`,
       `/packs/heads/${PUB}/${"a".repeat(33)}`,
       `/packs/heads/${PUB.slice(2)}/vox-test`,
       "/packs/..%2F..%2Fsecret",

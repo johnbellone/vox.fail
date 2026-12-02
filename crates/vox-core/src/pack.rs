@@ -200,12 +200,20 @@ fn check(m: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
-/// A pack name: 1 to [`MAX_NAME_BYTES`] of lowercase letters, digits and `-`.
+/// A pack name: 1 to [`MAX_NAME_BYTES`] of lowercase letters, digits and `-`, not starting or ending
+/// with `-`. The Worker's `/packs/heads/` pattern (apps/edge/src/worker.ts) uses the same rule, so a
+/// head this refuses is never one it has to serve.
 pub fn check_name(name: &str) -> Result<(), String> {
     let ok = !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if ok { Ok(()) } else { Err("a pack name is 1 to 32 characters of a-z, 0-9 and -".into()) }
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err("a pack name is 1 to 32 characters of a-z, 0-9 and -, not starting or ending with -".into())
+    }
 }
 
 /// A format tag: 1 to [`MAX_FORMAT_BYTES`] of lowercase letters, digits and `-`.
@@ -521,10 +529,8 @@ fn check_list(l: &PublisherList, official: &[u8; 32]) -> Result<(), String> {
         if p.name.is_empty() || p.name.len() > MAX_PUBLISHER_NAME_BYTES || p.name.chars().any(char::is_control) {
             return Err(format!("a publisher name is 1 to {MAX_PUBLISHER_NAME_BYTES} bytes with no control characters"));
         }
-        check_name(&p.prefix).map_err(|_| "a publisher's prefix is 1 to 32 characters of a-z, 0-9 and -".to_string())?;
-        if p.prefix.starts_with('-') || p.prefix.ends_with('-') {
-            return Err("a publisher's prefix does not start or end with -".into());
-        }
+        check_name(&p.prefix)
+            .map_err(|_| "a publisher's prefix is 1 to 32 characters of a-z, 0-9 and -, not starting or ending with -".to_string())?;
         if prefixes.iter().any(|q| clash(q, &p.prefix)) {
             return Err(format!("the prefix {} clashes with another prefix in the list", p.prefix));
         }
@@ -1103,6 +1109,17 @@ mod manifest {
         bad[kind_at] = 11; // one past Kind::Data, the last kind
         assert!(decode(&bad).is_err());
         assert!(decode(&bytes).is_ok());
+    }
+
+    #[test]
+    fn a_name_may_not_start_or_end_with_a_dash() {
+        for name in ["-x", "x-", "-", "a-", "-a"] {
+            assert!(check_name(name).is_err(), "{name} was accepted");
+        }
+        for name in ["x", "0", "a-b", "vox-1", "a".repeat(32).as_str()] {
+            assert!(check_name(name).is_ok(), "{name} was refused");
+        }
+        assert!(check_name(&"a".repeat(33)).is_err());
     }
 
     #[test]
