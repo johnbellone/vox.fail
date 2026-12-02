@@ -2,12 +2,15 @@
 
 use super::*;
 use vox_core::body::{Body, Occupancy, PLAYER_HALF, push_apart, with_props};
+use vox_core::moves::Falling;
 use vox_core::world::Cell;
 
-/// Vertical speed after one step of gravity, in blocks a second, never falling faster than
-/// `vox_core::moves::TERMINAL_FALL` (the server refuses falls faster than MAX_FALL).
-fn fall_step(vy: f32, gravity: f32, dt: f32, size: f32) -> f32 {
-    (vy - GRAVITY * gravity / size * dt).max(-vox_core::moves::TERMINAL_FALL / size)
+/// Vertical speed after one step of gravity, in blocks a second, never falling faster than the
+/// world's terminal speed. The world's `falling` is the same one the server's move check uses
+/// (its `max_fall` is above the terminal speed, so a fall here is always accepted there).
+/// `biome_gravity` is the biome's factor on gravity (`vox_core::biome::Rules::gravity`).
+fn fall_step(vy: f32, falling: Falling, biome_gravity: f32, dt: f32, size: f32) -> f32 {
+    (vy - falling.gravity * biome_gravity / size * dt).max(-falling.terminal / size)
 }
 
 /// The optional resources the walk reads: the wheels, the prop cells, the plant cells, the
@@ -410,10 +413,10 @@ pub fn controls(
             vel.y = (up as i32 - down as i32) as f32 * fly_speed / size;
         } else {
             if w.grounded && std::mem::take(&mut jump) {
-                w.vy = (2.0 * GRAVITY * JUMP_HEIGHT).sqrt() / size;
+                w.vy = (2.0 * w.falling.gravity * JUMP_HEIGHT).sqrt() / size;
             }
             // a jump leaves the ground as fast anywhere, so where gravity is light it goes higher
-            w.vy = fall_step(w.vy, rules.gravity, dt, size);
+            w.vy = fall_step(w.vy, w.falling, rules.gravity, dt, size);
             vel.y = w.vy;
         }
         let step = if w.grounded && !w.fly { vox_core::body::STEP_UP } else { 0.0 };
@@ -626,6 +629,7 @@ impl BuildRepeat {
 mod tests {
     use super::*;
     use crate::editor::bridge::Tool;
+    use vox_core::moves::Moves;
     use vox_core::body::PLAYER_HEIGHT;
 
     #[test]
@@ -696,10 +700,31 @@ mod tests {
         let mut vy = 0.0;
         // 20 s of free fall in 50 ms steps: the speed levels off at the terminal fall
         for _ in 0..400 {
-            vy = fall_step(vy, 1.0, 0.05, size);
+            vy = fall_step(vy, Falling::default(), 1.0, 0.05, size);
         }
         let terminal = -vox_core::moves::TERMINAL_FALL / size;
         assert!((vy - terminal).abs() < 1e-3, "vy {vy} vs {terminal}");
+    }
+
+    #[test]
+    fn a_body_and_the_check_agree_at_a_fast_terminal_fall() {
+        let falling = Falling { gravity: 9.81, terminal: 120.0, max_fall: 130.0 };
+        let size = vox_core::BLOCK_M;
+        let spawn = [0.5, 0.0, 0.5];
+        let mut m = Moves::default();
+        m.set_falling(falling);
+        let (mut vy, mut y, mut t) = (0.0f32, 0.0f32, 100.0f64);
+        m.start([10.0, y, 0.0], t);
+        // 30 s of free fall in 50 ms body steps, with a pose every 0.1 s (10 Hz), each checked
+        for step in 1..=600 {
+            vy = fall_step(vy, falling, 1.0, 0.05, size);
+            y += vy * 0.05;
+            if step % 2 == 0 {
+                t += 0.1;
+                assert_eq!(m.check([10.0, y, 0.0], t, size, spawn), Ok(()), "pose at {t}");
+            }
+        }
+        assert!((vy * size + 120.0).abs() < 1e-3, "vy {} m/s", vy * size);
     }
 
     #[test]
@@ -708,7 +733,7 @@ mod tests {
         let mut vy = 0.0;
         // 0.5 s of free fall: well under the terminal speed, so gravity alone sets it
         for _ in 0..10 {
-            vy = fall_step(vy, 1.0, 0.05, size);
+            vy = fall_step(vy, Falling::default(), 1.0, 0.05, size);
         }
         assert!((vy - (-22.0 * 0.5 / size)).abs() < 1e-3, "vy {vy}");
     }

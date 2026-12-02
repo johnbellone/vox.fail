@@ -4067,6 +4067,9 @@ impl WorldState {
                 } else if self.cfg.trust_moves {
                     Ok(())
                 } else {
+                    // the world's falling, from the settings it runs on (the same numbers the client's
+                    // body falls with), so a world that lets people fall faster is checked the same way
+                    p.moves.set_falling(vox_core::moves::Falling::from_settings(&self.applied));
                     p.moves.check(at, now, self.cfg.block_size, self.spawn)
                 };
                 match checked {

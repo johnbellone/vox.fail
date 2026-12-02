@@ -68,6 +68,8 @@ use vox_core::{
     wire::{self, PROTOCOL, ToClient, ToServer, VoicePacket},
 };
 
+use vox_core::moves::Falling;
+
 use crate::pose::{self as net, Remote, Rig, Stream};
 use crate::voice;
 use crate::proto::{self, Pose};
@@ -80,11 +82,10 @@ const EYES: f32 = vox_core::body::EYES;
 /// The player's box, in blocks.
 const HALF_WIDTH: f32 = vox_core::body::PLAYER_HALF;
 const HEIGHT: f32 = vox_core::body::PLAYER_HEIGHT;
-/// Speeds in metres per second; gravity in m/s².
+/// Speeds in metres per second.
 const WALK: f32 = 3.2;
 const RUN: f32 = 6.0;
 pub(crate) const FLY: f32 = 7.0;
-const GRAVITY: f32 = 22.0;
 /// A jump clears a block and a bit.
 const JUMP_HEIGHT: f32 = 0.7;
 /// Camera distance behind the head, metres.
@@ -311,6 +312,9 @@ pub struct WorldClient {
     names: Vec<String>,
     remap: Vec<u16>,
     block_size: f32,
+    /// how this world falls (gravity, the terminal speed, the check's limit), from its settings
+    /// (set in `apply_settings`); the server's move check reads the same settings
+    pub falling: Falling,
     pub ready: bool,
     dirty: HashSet<ChunkKey>,
     /// the order `remesh` meshes `dirty` in (kept here, not in a system's `Local`, so a reset
@@ -498,6 +502,7 @@ impl Default for WorldClient {
     fn default() -> Self {
         WorldClient {
             url: None,
+            falling: Falling::default(),
             name: String::new(),
             token: None,
             token_host: None,
@@ -738,6 +743,7 @@ impl WorldClient {
     /// voice range. On joining (`join`) it also sets the camera's starting angle and zoom. A
     /// live change leaves the camera where you have it, and keeps the hotbar slot in range.
     pub fn apply_settings(&mut self, set: &serde_json::Value, join: bool) {
+        self.falling = Falling::from_settings(set);
         // a live change that keeps the same respawn timing keeps the time you arrived
         let kept = self.limbo.filter(|_| !join);
         self.limbo = LimboWait::from_settings(set, self.now()).map(|fresh| match kept {
@@ -1608,6 +1614,15 @@ mod tests {
         let mut w = WorldClient::new(None, "me".into());
         w.names = vec!["grass".into(), "dirt".into(), "stone".into()];
         w
+    }
+
+    #[test]
+    fn falling_comes_from_the_settings_on_join_and_live() {
+        let mut w = settings_world();
+        w.apply_settings(&serde_json::json!({}), true);
+        assert_eq!(w.falling, Falling::default());
+        assert!(w.apply_live_settings(serde_json::json!({"falling": {"terminal": 120.0}})));
+        assert_eq!(w.falling, Falling { gravity: 22.0, terminal: 120.0, max_fall: 130.0 });
     }
 
     #[test]
