@@ -195,6 +195,7 @@ impl WorldState {
         let packs = crate::packs::open_world(
             cfg.packs.as_deref(),
             cfg.official_key.as_ref(),
+            cfg.directory_url.as_deref(),
             &opened_settings.to_string(),
             &cfg.name,
             &crate::packs::HttpsFetcher { allow_loopback: cfg.packs_allow_loopback },

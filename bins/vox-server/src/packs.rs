@@ -17,14 +17,14 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::{Url, header::LOCATION, redirect::Policy};
 
 use vox_core::pack::{
-    self, FileCheck, HighWater, MAX_BODY_BYTES, MAX_MARK_BYTES, PackRef, PackUse, Trust, Verified,
-    check_name, key_hex,
+    self, FileCheck, HighWater, MAX_BODY_BYTES, MAX_LIST_BYTES, MAX_MARK_BYTES, PackRef, PackUse, Trust,
+    Verified, check_name, key_hex, verify_list,
 };
 
 /// The Ed25519 signature at the end of a signed manifest. `vox_core::pack` keeps its own copy
@@ -33,6 +33,13 @@ const SIG_BYTES: u64 = 64;
 
 /// The high-water file, beside the pack files.
 const HIGHWATER: &str = "highwater";
+
+/// The publisher list's cached file, beside the pack files: the signed bytes last verified.
+const PUBLISHERS: &str = "publishers";
+
+/// A publisher list more than this many seconds past its `issued` is not trusted for anyone but the
+/// official key (resource-packs.md section 5: 30 days, proposed there).
+const LIST_MAX_AGE: u64 = 30 * 24 * 60 * 60;
 
 /// The built-in official host (resource-packs.md section 4 names it). Official packs' head pointers
 /// come only from here, and their files are tried here first.
@@ -784,7 +791,8 @@ pub fn packs_changed(stored: &serde_json::Value, new: &serde_json::Value) -> boo
 }
 
 /// Opens a world's packs when the world opens (resource-packs.md section 6). `folder` is the pack
-/// folder (`Config::packs`), `official` the official key (`Config::official_key`), `settings` the
+/// folder (`Config::packs`), `official` the official key (`Config::official_key`), `directory` the
+/// directory's address (`Config::directory_url`) for the publisher list, `settings` the
 /// world's Settings JSON, and `world` its name for the log.
 ///
 /// A world whose settings have a `packs` key gets every pack it lists. A pack that cannot be
@@ -802,6 +810,7 @@ pub fn packs_changed(stored: &serde_json::Value, new: &serde_json::Value) -> boo
 pub fn open_world(
     folder: Option<&Path>,
     official: Option<&[u8; 32]>,
+    directory: Option<&str>,
     settings: &str,
     world: &str,
     net: &dyn Fetcher,
@@ -811,16 +820,73 @@ pub fn open_world(
     // runs on a plain thread here and the caller waits for it. The thread is scoped because `net`
     // is borrowed.
     std::thread::scope(|s| {
-        s.spawn(|| open_here(folder, official, settings, world, net))
+        s.spawn(|| open_here(folder, official, directory, settings, world, net))
             .join()
             .unwrap_or_else(|_| Err(format!("{world}: opening the packs failed")))
     })
+}
+
+/// The publisher list (resource-packs.md section 5) and the trust it gives. The list is fetched from
+/// `<dir_url>/api/packs/publishers` (none when `dir_url` is None), checked with the official key, and
+/// taken when its serial is not lower than the cached one's; then it is written to `cache`. When the
+/// fetch or the check fails, the cached list is used, and with no list only the official key is
+/// trusted. A list more than [`LIST_MAX_AGE`] past its `issued` is dropped as well. The list is read
+/// each time a world opens; a running world keeps the trust it opened with. Blocks in `fetcher`.
+pub fn publisher_list(
+    dir_url: Option<&str>,
+    fetcher: &dyn Fetcher,
+    cache: &Path,
+    official: &[u8; 32],
+    now: u64,
+) -> Trust {
+    let mut trust = Trust {
+        official: *official,
+        list: None,
+    };
+    if let Ok(bytes) = read_capped(cache, MAX_LIST_BYTES as u64) {
+        match verify_list(&bytes, official) {
+            // a Trust with no list yet takes any verified list
+            Ok(l) => {
+                let _ = trust.accept_newer(l);
+            }
+            Err(e) => eprintln!("the cached publisher list is refused ({e})"),
+        }
+    }
+    if let Some(base) = dir_url {
+        let url = join_url(base, "api/packs/publishers");
+        match fetcher.get(&url, MAX_LIST_BYTES as u64) {
+            Err(e) => eprintln!("the publisher list can't be fetched ({e}); using the cached one"),
+            Ok(bytes) => match verify_list(&bytes, official) {
+                Err(e) => eprintln!("the publisher list from {url} is refused ({e}); using the cached one"),
+                Ok(l) => match trust.accept_newer(l) {
+                    Ok(()) => {
+                        if let Err(e) = write_atomic(cache, &bytes) {
+                            eprintln!("the publisher list can't be cached ({e})");
+                        }
+                    }
+                    Err(e) => eprintln!("{e}; using the cached one"),
+                },
+            },
+        }
+    }
+    if trust.list.is_some() && !trust.fresh(now, LIST_MAX_AGE) {
+        eprintln!("the publisher list is more than 30 days old; only the official key is trusted");
+        trust.list = None;
+    }
+    trust
+}
+
+/// The current Unix time in seconds, for the list's age. A clock that reads before 1970 gives 0,
+/// which makes the list fresh rather than refusing every list.
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// [`open_world`]'s work, on the thread it runs on.
 fn open_here(
     folder: Option<&Path>,
     official: Option<&[u8; 32]>,
+    directory: Option<&str>,
     settings: &str,
     world: &str,
     net: &dyn Fetcher,
@@ -842,12 +908,9 @@ fn open_here(
         return Ok(Vec::new());
     };
     let mut store = PackStore::open(dir)?;
-    // why only the official key: a publisher list is read only from step R5.3, so until then a pack
-    // by any other publisher does not open, whatever the world names
-    let trust = Trust {
-        official: *official,
-        list: None,
-    };
+    // the trust the packs are checked with: the official key and the directory's publisher list. The
+    // fetch may block, which is why this runs on the plain thread the packs are fetched on.
+    let trust = publisher_list(directory, net, &dir.join(PUBLISHERS), official, unix_now());
     let mut resolved = Vec::new();
     let mut verified = Vec::new();
     for r in &refs {
@@ -1809,7 +1872,7 @@ mod world {
             r#"{{"packs":[{{"name":"acme-castle","publisher":"{}"}}]}}"#,
             key_hex(&other.verifying_key().to_bytes())
         );
-        let err = open_world(Some(&dir), Some(&official_bytes()), &settings, "test", &Offline).unwrap_err();
+        let err = open_world(Some(&dir), Some(&official_bytes()), None, &settings, "test", &Offline).unwrap_err();
         assert!(err.contains("acme-castle") && err.contains("does not open"), "{err}");
     }
 
@@ -1818,7 +1881,7 @@ mod world {
         let dir = with_defaults("world-named");
         let key = key_hex(&official_bytes());
         let settings = format!(r#"{{"packs":[{{"name":"vox-textures","publisher":"{key}"}}]}}"#);
-        let got = open_world(Some(&dir), Some(&official_bytes()), &settings, "test", &Offline).unwrap();
+        let got = open_world(Some(&dir), Some(&official_bytes()), None, &settings, "test", &Offline).unwrap();
         let names: Vec<&str> = got.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["vox", "vox-textures"]);
         assert_eq!(got[0].publisher, key);
@@ -1830,7 +1893,7 @@ mod world {
     #[test]
     fn a_world_with_no_packs_key_opens_with_the_defaults_present() {
         let dir = with_defaults("world-defaults");
-        let got = open_world(Some(&dir), Some(&official_bytes()), "{}", "test", &Offline).unwrap();
+        let got = open_world(Some(&dir), Some(&official_bytes()), None, "{}", "test", &Offline).unwrap();
         let names: Vec<&str> = got.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["vox", "vox-textures"]);
     }
@@ -1838,14 +1901,14 @@ mod world {
     #[test]
     fn a_world_with_no_packs_key_opens_without_the_defaults_when_absent() {
         let dir = scratch("world-no-defaults");
-        let got = open_world(Some(&dir), Some(&official_bytes()), "{}", "test", &Offline).unwrap();
+        let got = open_world(Some(&dir), Some(&official_bytes()), None, "{}", "test", &Offline).unwrap();
         assert!(got.is_empty());
     }
 
     #[test]
     fn without_an_official_key_the_defaults_are_skipped_and_a_list_is_refused() {
-        assert!(open_world(None, None, "{}", "test", &Offline).unwrap().is_empty());
-        assert!(open_world(None, None, r#"{"packs":[]}"#, "test", &Offline).is_err());
+        assert!(open_world(None, None, None, "{}", "test", &Offline).unwrap().is_empty());
+        assert!(open_world(None, None, None, r#"{"packs":[]}"#, "test", &Offline).is_err());
     }
 
     #[test]
@@ -1889,7 +1952,7 @@ mod world {
             key_hex(&other.verifying_key().to_bytes())
         );
         let net = OnRuntime::default();
-        let err = open_world(Some(&dir), Some(&official_bytes()), &settings, "test", &net).unwrap_err();
+        let err = open_world(Some(&dir), Some(&official_bytes()), None, &settings, "test", &net).unwrap_err();
         assert!(err.contains("does not open"), "{err}");
         let calls = net.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(calls, vec![false]);
@@ -1931,7 +1994,7 @@ mod world {
         let id = pack_id(&signed);
         put(&dir, &f, &signed, id);
         set_head(&dir, &key, "vox-textures", &signed);
-        let got = open_world(Some(&dir), Some(&official_bytes()), "{}", "test", &Offline).unwrap();
+        let got = open_world(Some(&dir), Some(&official_bytes()), None, "{}", "test", &Offline).unwrap();
         assert!(got.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2007,5 +2070,126 @@ mod welcome {
         }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(dir.with_extension("db"));
+    }
+}
+
+/// The publisher list a world opens with (`publisher_list`, resource-packs.md section 5): a list the
+/// directory serves is checked and cached, a lower serial is refused, and a list that fails or is
+/// stale leaves the cache, or the official key alone. Named `packs::list` so that
+/// `cargo test -p vox-server packs::list` runs them.
+#[cfg(test)]
+mod list {
+    use super::tests::{official, scratch};
+    use super::*;
+    use vox_core::auth::{SigningKey, key_from_seed};
+    use vox_core::pack::{Publisher, PublisherList, sign_list};
+
+    const BASE: &str = "https://dir.test";
+    const NOW: u64 = 1_800_000_000;
+    const DAY: u64 = 24 * 60 * 60;
+
+    /// Serves `bytes` at the list's address, and refuses every other address.
+    struct Serves(Option<Vec<u8>>);
+
+    impl Fetcher for Serves {
+        fn get(&self, url: &str, _max_bytes: u64) -> Result<Vec<u8>, String> {
+            match &self.0 {
+                Some(b) if url == "https://dir.test/api/packs/publishers" => Ok(b.clone()),
+                _ => Err(format!("{url}: not served")),
+            }
+        }
+    }
+
+    fn official_bytes() -> [u8; 32] {
+        official().verifying_key().to_bytes()
+    }
+
+    fn acme() -> [u8; 32] {
+        key_from_seed([64; 32]).verifying_key().to_bytes()
+    }
+
+    /// A list of one publisher (`acme`, prefix `acme`), signed by `key`, with `serial` and `issued`.
+    fn signed(key: &SigningKey, serial: u32, issued: u64) -> Vec<u8> {
+        let l = PublisherList {
+            serial,
+            issued,
+            publishers: vec![Publisher {
+                name: "acme".into(),
+                key: acme(),
+                prefix: "acme".into(),
+            }],
+            revoked: Vec::new(),
+            successions: Vec::new(),
+        };
+        sign_list(&l, key).unwrap()
+    }
+
+    /// A folder for one test (made), and the path of its cached list.
+    fn cache_in(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = scratch(tag);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join(PUBLISHERS);
+        (dir, cache)
+    }
+
+    fn serial(t: &Trust) -> Option<u32> {
+        t.list.as_ref().map(|l| l.serial)
+    }
+
+    #[test]
+    fn a_good_list_is_used_and_cached() {
+        let (dir, cache) = cache_in("list-good");
+        let bytes = signed(&official(), 2, NOW);
+        let t = publisher_list(Some(BASE), &Serves(Some(bytes.clone())), &cache, &official_bytes(), NOW);
+        assert_eq!(serial(&t), Some(2));
+        assert!(t.trusts(&acme()));
+        assert_eq!(fs::read(&cache).unwrap(), bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lower_serial_than_the_cache_is_refused_and_the_cache_kept() {
+        let (dir, cache) = cache_in("list-lower");
+        let newer = signed(&official(), 2, NOW);
+        fs::write(&cache, &newer).unwrap();
+        let t = publisher_list(Some(BASE), &Serves(Some(signed(&official(), 1, NOW))), &cache, &official_bytes(), NOW);
+        assert_eq!(serial(&t), Some(2));
+        assert_eq!(fs::read(&cache).unwrap(), newer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bad_signature_falls_back_to_the_cache() {
+        let (dir, cache) = cache_in("list-bad");
+        fs::write(&cache, signed(&official(), 1, NOW)).unwrap();
+        let forged = signed(&key_from_seed([65; 32]), 9, NOW);
+        let t = publisher_list(Some(BASE), &Serves(Some(forged)), &cache, &official_bytes(), NOW);
+        assert_eq!(serial(&t), Some(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_list_is_official_only() {
+        let (dir, cache) = cache_in("list-none");
+        let t = publisher_list(None, &Serves(None), &cache, &official_bytes(), NOW);
+        assert!(t.list.is_none());
+        assert!(t.trusts(&official_bytes()));
+        assert!(!t.trusts(&acme()));
+        // a failed fetch with no cache is the same, and writes no file
+        let t = publisher_list(Some(BASE), &Serves(None), &cache, &official_bytes(), NOW);
+        assert!(t.list.is_none());
+        assert!(!cache.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_list_more_than_thirty_days_old_is_official_only() {
+        let (dir, cache) = cache_in("list-stale");
+        let old = signed(&official(), 1, NOW - LIST_MAX_AGE - DAY);
+        let t = publisher_list(Some(BASE), &Serves(Some(old)), &cache, &official_bytes(), NOW);
+        assert!(t.list.is_none());
+        assert!(!t.trusts(&acme()));
+        assert!(t.trusts(&official_bytes()));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

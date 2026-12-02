@@ -17,7 +17,7 @@ use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats};
 use bevy::prelude::{DetectChanges, NonSendMut, Res, Resource};
 use vox_core::pack::{
     Entry, HighWater, Kind, Manifest, PackId, PackRef, PackUse, Trust, Verified, accepts, check_file, check_uses,
-    key_from_hex, key_hex, verify, MAX_BODY_BYTES, MAX_MARK_BYTES,
+    key_from_hex, key_hex, verify, verify_list, MAX_BODY_BYTES, MAX_LIST_BYTES, MAX_MARK_BYTES,
 };
 
 use crate::detail::Detail;
@@ -577,6 +577,13 @@ pub struct PackDriver {
     fetch: Option<PackFetch>,
     /// the list in use has finished and been reported
     reported: bool,
+    /// the directory's address (no trailing slash), where the publisher list is asked for; None: no
+    /// list is asked for, and the cached list (if any) is all there is
+    directory: Option<String>,
+    /// the signed publisher list as last verified, kept on disk (native only; none in the browser)
+    list_cache: Option<PathBuf>,
+    /// a world's list waiting for its publisher list (see [`PackDriver::take_list`])
+    pending: Option<Pending>,
 }
 
 impl PackDriver {
@@ -586,7 +593,14 @@ impl PackDriver {
         cache: Box<dyn Cache>,
         high_path: Option<PathBuf>,
     ) -> PackDriver {
-        PackDriver { official, fetcher, cache, high_path, fetch: None, reported: false }
+        PackDriver { official, fetcher, cache, high_path, fetch: None, reported: false, directory: None, list_cache: None, pending: None }
+    }
+
+    /// Asks the directory at `base` (`https://vox.fail`) for the publisher list (resource-packs.md,
+    /// section 5) before a world's packs are fetched. Without it only the cached list is used.
+    pub fn with_directory(mut self, base: &str) -> PackDriver {
+        self.directory = Some(base.to_string());
+        self
     }
 
     /// The driver for the desktop: a disk cache and the high-water file under the player's own
@@ -595,7 +609,9 @@ impl PackDriver {
     pub fn desktop(fetcher: Box<dyn Fetcher>) -> PackDriver {
         let root = files::user_dir().join("cache");
         let cache = DiskCache::new(root.join("packs"));
-        PackDriver::new(OFFICIAL_KEY, fetcher, Box::new(cache), Some(root.join("high-water.txt")))
+        let mut d = PackDriver::new(OFFICIAL_KEY, fetcher, Box::new(cache), Some(root.join("high-water.txt")));
+        d.list_cache = Some(root.join("packs").join("publishers"));
+        d
     }
 
     /// The driver for the browser: nothing is kept across visits, and no mark is written.
@@ -618,24 +634,24 @@ impl PackDriver {
             return;
         }
         if uses.is_empty() {
+            // a list emptied while the publisher list is still asked for is not wanted any more
+            if self.pending.take().is_some() {
+                self.fetcher.forget();
+            }
             return;
         }
-        let Some(official) = self.official else {
+        if self.official.is_none() {
             crate::note!("packs: the world names {} packs, but no official key is built in yet, so none are fetched", uses.len());
             return;
-        };
-        let high = match load_high(self.high_path.as_deref()) {
-            Ok(h) => h,
-            Err(e) => {
-                // fail closed: nothing is fetched until the file is mended or removed by hand. Each
-                // new list tries again, so a fixed file takes effect at the next Welcome or Travel.
-                crate::note!("packs: {e}; no pack is fetched until it is fixed or removed");
-                return;
+        }
+        match self.pending.as_mut() {
+            // still waiting for the publisher list: the newest list and device settings are kept
+            Some(p) => {
+                p.uses = uses.to_vec();
+                p.px = px;
+                p.fmt = fmt;
             }
-        };
-        match PackFetch::new(uses.to_vec(), Trust { official, list: None }, high, wanted_for(px, fmt), BUDGET) {
-            Ok(f) => self.fetch = Some(f),
-            Err(e) => crate::note!("packs: {e}"),
+            None => self.pending = Some(Pending { uses: uses.to_vec(), px, fmt, asked: false }),
         }
     }
 
@@ -648,6 +664,7 @@ impl PackDriver {
     /// One step of the fetch (it never waits). A moved high-water mark is written, and the list's
     /// end is said once.
     pub fn poll(&mut self) {
+        self.take_list();
         let PackDriver { fetcher, cache, high_path, fetch, reported, .. } = self;
         let Some(f) = fetch.as_mut() else { return };
         let p = f.poll(&mut **fetcher, &mut **cache);
@@ -662,6 +679,116 @@ impl PackDriver {
             crate::note!("packs: {} ready, {} missing", p.ready, p.missing);
         }
     }
+
+    /// Moves a waiting list on; it never waits. The directory is asked for the publisher list once,
+    /// and when the answer is in (or at once, with no directory) the pack fetch starts with the trust
+    /// [`publisher_trust`] gives. The list is read once per session, as the first pack fetch is.
+    fn take_list(&mut self) {
+        let Some(official) = self.official else { return };
+        let Some(p) = self.pending.as_mut() else { return };
+        let got = match self.directory.as_deref().map(list_url) {
+            // no directory to ask: the cached list, if any, is all there is
+            None => None,
+            Some(url) => {
+                if !p.asked {
+                    p.asked = true;
+                    self.fetcher.request(&url, MAX_LIST_BYTES as u64);
+                    return;
+                }
+                match self.fetcher.take(&url) {
+                    None => return,
+                    answer => answer,
+                }
+            }
+        };
+        let Some(p) = self.pending.take() else { return };
+        let trust = publisher_trust(official, self.list_cache.as_deref(), got);
+        self.start(p, trust);
+    }
+
+    /// Starts the pack fetch for a list, with the trust it is checked against. The high-water marks
+    /// are read first; if they cannot be read nothing is fetched, and the next list tries again.
+    fn start(&mut self, p: Pending, trust: Trust) {
+        let high = match load_high(self.high_path.as_deref()) {
+            Ok(h) => h,
+            Err(e) => {
+                // fail closed: nothing is fetched until the file is mended or removed by hand. Each
+                // new list tries again, so a fixed file takes effect at the next Welcome or Travel.
+                crate::note!("packs: {e}; no pack is fetched until it is fixed or removed");
+                return;
+            }
+        };
+        match PackFetch::new(p.uses, trust, high, wanted_for(p.px, p.fmt), BUDGET) {
+            Ok(f) => self.fetch = Some(f),
+            Err(e) => crate::note!("packs: {e}"),
+        }
+    }
+}
+
+/// A world's list, waiting for its publisher list (see [`PackDriver::take_list`]).
+struct Pending {
+    uses: Vec<PackUse>,
+    px: u32,
+    fmt: PackFormat,
+    /// the publisher list has been asked for (once per list)
+    asked: bool,
+}
+
+/// The trust a pack fetch is checked against (resource-packs.md, section 5): the official key, and
+/// the publisher list if one is held. `fetched` is the directory's answer (None: none was asked for).
+/// An answer that verifies with the official key and is not lower in serial than the cached list is
+/// taken, and written to `cache`. Otherwise the cached list is used; with none, only the official key
+/// is trusted. The age rule is the server's, so it is not applied here.
+fn publisher_trust(official: [u8; 32], cache: Option<&Path>, fetched: Option<Result<Vec<u8>, String>>) -> Trust {
+    let mut trust = Trust { official, list: None };
+    if let Some(bytes) = cache.and_then(read_list_cache) {
+        match verify_list(&bytes, &official) {
+            // a Trust with no list yet takes any verified list
+            Ok(l) => {
+                let _ = trust.accept_newer(l);
+            }
+            Err(e) => crate::note!("packs: the cached publisher list is refused ({e})"),
+        }
+    }
+    match fetched {
+        None => {}
+        Some(Err(e)) => crate::note!("packs: the publisher list can't be fetched ({e}); using the cached one"),
+        Some(Ok(bytes)) => match verify_list(&bytes, &official) {
+            Err(e) => crate::note!("packs: the publisher list from the directory is refused ({e}); using the cached one"),
+            Ok(l) => match trust.accept_newer(l) {
+                Ok(()) => {
+                    if let Some(path) = cache
+                        && let Err(e) = write_now(path, &bytes)
+                    {
+                        crate::note!("packs: the publisher list can't be cached ({e})");
+                    }
+                }
+                Err(e) => crate::note!("packs: {e}; using the cached one"),
+            },
+        },
+    }
+    trust
+}
+
+/// The publisher list's address on the directory (resource-packs.md, section 5).
+fn list_url(base: &str) -> String {
+    format!("{}/api/packs/publishers", base.trim_end_matches('/'))
+}
+
+/// The cached publisher list's bytes, at most the list's cap (one byte more is read, so a longer file
+/// is refused by `verify_list`, not cut short). None when there is no file.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_list_cache(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LIST_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The browser keeps no list between visits.
+#[cfg(target_arch = "wasm32")]
+fn read_list_cache(_path: &Path) -> Option<Vec<u8>> {
+    None
 }
 
 /// Hands the world's list to the driver when it changes, then polls the fetch. Runs each frame and
@@ -1529,5 +1656,153 @@ mod addresses {
         for ip in ["8.8.8.8", "1.1.1.1", "100.63.0.1", "172.32.0.1", "2606:4700::1111", "::ffff:8.8.8.8"] {
             assert!(!forbidden(ip.parse().unwrap()), "{ip} should be allowed");
         }
+    }
+}
+
+/// The publisher list a client holds (`publisher_trust`, resource-packs.md section 5): a list the
+/// directory gives is checked with the official key and cached, a lower serial is refused, and a list
+/// that fails leaves the cached one or the official key alone. Named `packs::list` so that
+/// `cargo test -p vox-world packs::list` runs them.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod list {
+    use super::*;
+    use vox_core::auth::{SigningKey, key_from_seed};
+    use vox_core::pack::{Publisher, PublisherList, sign_list};
+
+    const BASE: &str = "https://dir.test/";
+    const URL: &str = "https://dir.test/api/packs/publishers";
+
+    fn official() -> SigningKey {
+        key_from_seed([60; 32])
+    }
+
+    fn official_bytes() -> [u8; 32] {
+        official().verifying_key().to_bytes()
+    }
+
+    fn acme() -> [u8; 32] {
+        key_from_seed([61; 32]).verifying_key().to_bytes()
+    }
+
+    /// A list of one publisher (`acme`, prefix `acme`), signed by `key`.
+    fn signed(key: &SigningKey, serial: u32) -> Vec<u8> {
+        let l = PublisherList {
+            serial,
+            issued: 1_800_000_000,
+            publishers: vec![Publisher { name: "acme".into(), key: acme(), prefix: "acme".into() }],
+            revoked: Vec::new(),
+            successions: Vec::new(),
+        };
+        sign_list(&l, key).unwrap()
+    }
+
+    /// A folder for one test, made empty, and the path of its cached list.
+    fn folder(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vox-packs-list-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("publishers");
+        (dir, cache)
+    }
+
+    /// The serial of the list a trust holds.
+    fn serial(t: &Trust) -> Option<u32> {
+        t.list.as_ref().map(|l| l.serial)
+    }
+
+    #[test]
+    fn the_list_is_asked_for_at_the_directorys_address() {
+        assert_eq!(list_url(BASE), URL);
+        assert_eq!(list_url("https://dir.test"), URL);
+    }
+
+    #[test]
+    fn a_good_list_is_used_and_cached() {
+        let (dir, cache) = folder("good");
+        let bytes = signed(&official(), 2);
+        let t = publisher_trust(official_bytes(), Some(&cache), Some(Ok(bytes.clone())));
+        assert_eq!(serial(&t), Some(2));
+        assert!(t.trusts(&acme()));
+        assert_eq!(std::fs::read(&cache).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lower_serial_than_the_cache_is_refused_and_the_cache_kept() {
+        let (dir, cache) = folder("lower");
+        let newer = signed(&official(), 2);
+        std::fs::write(&cache, &newer).unwrap();
+        let t = publisher_trust(official_bytes(), Some(&cache), Some(Ok(signed(&official(), 1))));
+        assert_eq!(serial(&t), Some(2));
+        assert_eq!(std::fs::read(&cache).unwrap(), newer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bad_signature_falls_back_to_the_cache() {
+        let (dir, cache) = folder("bad");
+        std::fs::write(&cache, signed(&official(), 1)).unwrap();
+        let forged = signed(&key_from_seed([62; 32]), 9);
+        let t = publisher_trust(official_bytes(), Some(&cache), Some(Ok(forged)));
+        assert_eq!(serial(&t), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_fetch_uses_the_cache_and_no_list_is_official_only() {
+        let (dir, cache) = folder("none");
+        std::fs::write(&cache, signed(&official(), 1)).unwrap();
+        let t = publisher_trust(official_bytes(), Some(&cache), Some(Err("offline".into())));
+        assert_eq!(serial(&t), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, cache) = folder("none-2");
+        let t = publisher_trust(official_bytes(), Some(&cache), None);
+        assert!(t.list.is_none());
+        assert!(t.trusts(&official_bytes()));
+        assert!(!t.trusts(&acme()));
+        let t = publisher_trust(official_bytes(), Some(&cache), Some(Err("offline".into())));
+        assert!(t.list.is_none());
+        assert!(!cache.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Serves `bytes` for any address (none: every address fails).
+    #[derive(Default)]
+    struct Directory {
+        bytes: Option<Vec<u8>>,
+    }
+
+    impl Fetcher for Directory {
+        fn request(&mut self, _url: &str, _max_bytes: u64) {}
+
+        fn take(&mut self, url: &str) -> Option<Result<Vec<u8>, String>> {
+            Some(self.bytes.clone().ok_or_else(|| format!("{url}: not served")))
+        }
+
+        fn forget(&mut self) {}
+    }
+
+    #[test]
+    fn the_driver_asks_the_directory_once_and_caches_the_list() {
+        let (dir, cache) = folder("driver");
+        let fake = Directory { bytes: Some(signed(&official(), 3)) };
+        let one = PackUse {
+            name: "acme-castle".into(),
+            publisher: key_hex(&acme()),
+            version: 1,
+            id: PackId([1; 32]).to_hex(),
+            urls: Vec::new(),
+        };
+        let mut d = PackDriver::new(Some(official_bytes()), Box::new(fake), Box::new(NoCache), None).with_directory(BASE);
+        d.list_cache = Some(cache.clone());
+        d.set_list(&[one], 256, PackFormat::Bc);
+        for _ in 0..4 {
+            d.poll();
+        }
+        assert!(d.fetch.is_some());
+        assert_eq!(serial(&d.fetch.as_ref().unwrap().trust), Some(3));
+        assert!(cache.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
