@@ -1,7 +1,8 @@
 //! `vox-pack`: builds, lists and verifies resource packs (docs/design/resource-packs.md, section 8).
 //!
 //! `build` turns a folder into an unsigned manifest (the body only). `list` and `verify` read a
-//! manifest and, given the folder, check every file's length and hash. The rules are in
+//! manifest and, given the folder, check every file's length and hash. `upload --dry-run` checks a
+//! signed manifest and its folder, then prints the commands that put them in R2; it runs none. The rules are in
 //! `vox_core::pack`; this tool reads files and prints. `sign` signs a manifest with a key file, and `keygen` makes
 //! one; a key file never belongs in the repository.
 //!
@@ -42,7 +43,8 @@ const USAGE: &str = "usage:
   vox-pack list [--unsigned] <file>
   vox-pack verify [--unsigned] [--official --official-key <hex>] <file> [<dir>]
   vox-pack sign <manifest> --key <file>
-  vox-pack keygen --out <file>";
+  vox-pack keygen --out <file>
+  vox-pack upload <signed> <dir> --dry-run [--bucket <name>]";
 
 /// How much of a file is read at a time when hashing it.
 const BUF: usize = 1 << 16;
@@ -83,6 +85,7 @@ fn main() -> ExitCode {
         "verify" => verify_cmd(args),
         "sign" => sign_cmd(args),
         "keygen" => keygen_cmd(args),
+        "upload" => upload_cmd(args),
         _ => Err(Stop::Usage(format!("unknown command {command}"))),
     };
     match result {
@@ -109,6 +112,8 @@ struct Opts {
     official: bool,
     official_key: Option<String>,
     key: Option<PathBuf>,
+    dry_run: bool,
+    bucket: Option<String>,
     files: Vec<PathBuf>,
 }
 
@@ -123,6 +128,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, Stop> {
             "--out" => o.out = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--official-key" => o.official_key = Some(value(&mut args, &arg)?),
             "--key" => o.key = Some(PathBuf::from(value(&mut args, &arg)?)),
+            "--bucket" => o.bucket = Some(value(&mut args, &arg)?),
+            "--dry-run" => o.dry_run = true,
             "--unsigned" => o.unsigned = true,
             "--official" => o.official = true,
             flag if flag.starts_with("--") => return Err(Stop::Usage(format!("unknown flag {flag}"))),
@@ -147,6 +154,8 @@ fn reject_unless(o: &Opts, cmd: &str, allowed: &[&str]) -> Result<(), Stop> {
         ("--official", o.official),
         ("--official-key", o.official_key.is_some()),
         ("--key", o.key.is_some()),
+        ("--bucket", o.bucket.is_some()),
+        ("--dry-run", o.dry_run),
     ];
     for (flag, on) in present {
         if on && !allowed.contains(&flag) {
@@ -515,6 +524,89 @@ fn verify_folder(m: &Manifest, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The bucket the packs go to unless `--bucket` names another. The owner picks the real name for
+/// the packs bucket (resource-packs.md R7.1); until then uploads go to this one.
+const DEFAULT_PACK_BUCKET: &str = "vox-packs";
+
+/// Cache-Control for a file or a manifest: its name is its hash, so it never changes (section 4).
+const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
+
+/// Cache-Control for a head pointer, which moves to a newer version. Section 4 says only "short";
+/// this value is a placeholder to check against R7.2.
+const HEAD_CACHE: &str = "public, max-age=60";
+
+/// `upload <signed> <dir> --dry-run`: checks the signed manifest and every file in `dir`, then prints
+/// the commands that put them in R2. Without `--dry-run` it refuses: the owner runs the printed
+/// lines, so this tool never reads a credential or sends a file.
+fn upload_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
+    let o = parse(args)?;
+    reject_unless(&o, "upload", &["--dry-run", "--bucket"])?;
+    if !o.dry_run {
+        return Err(usage("vox-pack does not upload; run the printed commands (--dry-run)"));
+    }
+    let [signed, dir] = o.files.as_slice() else {
+        return Err(usage("upload needs a signed manifest and a folder"));
+    };
+    let bucket = o.bucket.unwrap_or_else(|| DEFAULT_PACK_BUCKET.to_string());
+    check_bucket(&bucket)?;
+    print!("{}", upload_plan(signed, dir, &bucket)?);
+    Ok(())
+}
+
+/// An R2 bucket name, as far as the command line needs it: non-empty lower-case letters, digits and
+/// hyphens. R2 itself refuses any other name; this keeps a stray character out of the printed line.
+fn check_bucket(name: &str) -> Result<(), Stop> {
+    let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if ok { Ok(()) } else { Err(usage("--bucket is lower-case letters, digits and -")) }
+}
+
+/// The lines `upload` prints: one command per file under its hash name (`<bucket>/<blake3 hex>`),
+/// then the signed manifest under its pack id, then the head pointer `heads/<publisher hex>/<name>`
+/// with the same bytes. The manifest follows the files and the head follows the manifest, so no
+/// reader is pointed at something not yet there. Everything is checked first: the signed manifest
+/// with `verify` (any publisher; who is trusted is the reader's decision) and every file in `dir`.
+fn upload_plan(signed: &Path, dir: &Path, bucket: &str) -> Result<String, String> {
+    let loaded = load(&read(signed)?, false, None)?;
+    let Some(id) = loaded.id else {
+        return Err(format!("{}: the signed manifest did not verify", signed.display()));
+    };
+    let m = &loaded.manifest;
+    verify_folder(m, dir)?;
+    let signed_text = path_text(signed)?;
+    let mut out = String::new();
+    for e in &m.entries {
+        let local = dir.join(&e.path);
+        out += &put_line(bucket, &pack::key_hex(&e.hash), path_text(&local)?, IMMUTABLE_CACHE);
+    }
+    out += &put_line(bucket, &id.to_hex(), signed_text, IMMUTABLE_CACHE);
+    let head = format!("heads/{}/{}", pack::key_hex(&m.publisher), m.name);
+    out += &put_line(bucket, &head, signed_text, HEAD_CACHE);
+    Ok(out)
+}
+
+/// One printed command: `wrangler r2 object put` of `file` to `<bucket>/<key>`, on the remote bucket.
+/// Wrangler is the edge's own tool (apps/edge/wrangler.jsonc). `--remote` matters: without it,
+/// wrangler writes to a local copy. The setup script's `$CF` helper is not used for objects; this
+/// line runs under the owner's own wrangler login, which this tool never reads.
+fn put_line(bucket: &str, key: &str, file: &str, cache: &str) -> String {
+    format!(
+        "npx wrangler r2 object put {} --file {} --remote --content-type application/octet-stream --cache-control {}\n",
+        sh_quote(&format!("{bucket}/{key}")),
+        sh_quote(file),
+        sh_quote(cache),
+    )
+}
+
+/// One word for a POSIX shell: single quotes, with each `'` written as `'\''`. Every word is
+/// quoted, so a path with a space, a `$` or a quote stays one argument when the line is run.
+fn sh_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+fn path_text(path: &Path) -> Result<&str, String> {
+    path.to_str().ok_or_else(|| format!("{}: names must be UTF-8", path.display()))
+}
+
 /// `sign <manifest> --key <file>`: signs the unsigned manifest with the seed in the key file and
 /// prints the pack id.
 fn sign_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
@@ -574,7 +666,7 @@ fn sign_file(manifest: &Path, key_path: &Path) -> Result<(PathBuf, PackId), Stri
 }
 
 /// Reads a key file: 64 lower-case hex digits (the seed), then at most one newline. Nothing else
-/// is accepted. The text is wiped once it is parsed.
+/// is accepted. The text is overwritten once it is parsed (best effort: without `zeroize` the compiler may drop the store, and intermediate strings are not cleared).
 fn read_key(path: &Path) -> Result<[u8; 32], String> {
     let at = path.display();
     let file = fs::File::open(path).map_err(|e| format!("{at}: {e}"))?;
@@ -656,7 +748,8 @@ fn write_key(out: &Path, seed: &[u8; 32]) -> Result<String, String> {
     Ok(pack::key_hex(&key.verifying_key().to_bytes()))
 }
 
-/// Mode 0600 on Unix: only the owner may read the seed. The umask can only remove bits, so this
+/// Mode 0600 on Unix: only the owner may read the seed. On Windows the file takes its folder's
+/// permissions, so put `--out` in a user-private folder. The umask can only remove bits, so this
 /// is the most a new file gets.
 #[cfg(unix)]
 fn owner_only(options: &mut fs::OpenOptions) {
@@ -1014,5 +1107,98 @@ mod tests {
         assert!(matches!(verify_cmd(words(&["--official-key", "00", "a.manifest"])), Err(Stop::Usage(_))));
         assert!(matches!(verify_cmd(words(&["--bogus", "a.manifest"])), Err(Stop::Usage(_))));
         assert!(matches!(verify_cmd(words(&[])), Err(Stop::Usage(_))), "no file");
+    }
+}
+
+/// `upload --dry-run`: the plan's lines, the refusal without `--dry-run`, the quoting and the
+/// checks. Each test works in its own folder under the system temp dir.
+#[cfg(test)]
+mod upload {
+    use super::*;
+
+    /// A folder of two files, and a signed manifest of it. The root holds the key, the unsigned
+    /// manifest and the signed one; the folder is `root/pack`. Returns (folder, signed path).
+    fn signed_pack(root: &Path) -> (PathBuf, PathBuf) {
+        let _ = fs::remove_dir_all(root);
+        let dir = root.join("pack");
+        fs::create_dir_all(dir.join("textures")).expect("folder");
+        fs::write(dir.join("blocks.json"), b"[]").expect("file");
+        fs::write(dir.join("textures/colour.256.bc.ktx2"), b"ktx2 bytes").expect("file");
+        let key = root.join("key.txt");
+        let publisher = pack::key_from_hex(&keygen_file(&key).expect("keygen")).expect("public key hex");
+        let out = root.join("pack.manifest");
+        build(&dir, "vox-test", 1, publisher, Some(out.as_path())).expect("build");
+        let (signed, _) = sign_file(&out, &key).expect("sign");
+        (dir, signed)
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("vox-pack-upload-{}-{tag}", std::process::id()))
+    }
+
+    #[test]
+    fn plan_has_a_line_per_entry_then_the_manifest_and_head_last() {
+        let (dir, signed) = signed_pack(&temp_root("plan"));
+        let text = upload_plan(&signed, &dir, "vox-packs").expect("plan");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "two files, the manifest and the head: {text}");
+        let loaded = load(&read(&signed).expect("signed"), false, None).expect("verifies");
+        let m = &loaded.manifest;
+        for (line, e) in lines.iter().zip(&m.entries) {
+            assert!(line.contains(&format!("'vox-packs/{}'", pack::key_hex(&e.hash))), "{line}");
+            assert!(line.contains("--cache-control 'public, max-age=31536000, immutable'"), "{line}");
+        }
+        let id = loaded.id.expect("signed file has an id").to_hex();
+        assert!(lines[2].contains(&format!("'vox-packs/{id}'")), "manifest by pack id: {}", lines[2]);
+        let head = format!("'vox-packs/heads/{}/vox-test'", pack::key_hex(&m.publisher));
+        assert!(lines[3].contains(&head), "head pointer last: {}", lines[3]);
+        assert!(lines.iter().all(|l| l.starts_with("npx wrangler r2 object put ") && l.contains(" --remote ")));
+    }
+
+    #[test]
+    fn plan_holds_no_credential_text() {
+        let (dir, signed) = signed_pack(&temp_root("creds"));
+        let text = upload_plan(&signed, &dir, "vox-packs").expect("plan").to_ascii_lowercase();
+        for word in ["token", "secret", "key="] {
+            assert!(!text.contains(word), "{word} must not be printed");
+        }
+    }
+
+    #[test]
+    fn a_quote_in_the_path_is_shell_quoted() {
+        let root = std::env::temp_dir().join(format!("vox-pack-upload-{}-it's", std::process::id()));
+        let (dir, signed) = signed_pack(&root);
+        let text = upload_plan(&signed, &dir, "vox-packs").expect("plan");
+        let first = text.lines().next().expect("a line");
+        let local = dir.join("blocks.json");
+        let quoted = format!("'{}'", local.display().to_string().replace('\'', "'\\''"));
+        assert!(first.contains(&format!("--file {quoted} ")), "{first}");
+        assert_eq!(sh_quote("a'b c$d"), "'a'\\''b c$d'");
+    }
+
+    #[test]
+    fn a_changed_file_is_refused() {
+        let (dir, signed) = signed_pack(&temp_root("changed"));
+        upload_plan(&signed, &dir, "vox-packs").expect("the folder matches before the change");
+        // same length, other bytes: the hash fails
+        fs::write(dir.join("blocks.json"), b"{}").expect("changed");
+        assert!(upload_plan(&signed, &dir, "vox-packs").is_err(), "a changed file must refuse");
+    }
+
+    #[test]
+    fn without_dry_run_it_refuses() {
+        let (dir, signed) = signed_pack(&temp_root("refuse"));
+        let args = vec![signed.display().to_string(), dir.display().to_string()];
+        match upload_cmd(args.into_iter()) {
+            Err(Stop::Usage(msg)) => assert_eq!(msg, "vox-pack does not upload; run the printed commands (--dry-run)"),
+            _ => panic!("upload without --dry-run must refuse"),
+        }
+    }
+
+    #[test]
+    fn bucket_names_are_checked() {
+        assert!(check_bucket("vox-packs").is_ok());
+        assert!(check_bucket("Vox Packs").is_err());
+        assert!(check_bucket("").is_err());
     }
 }
