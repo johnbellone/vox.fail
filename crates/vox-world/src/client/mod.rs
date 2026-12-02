@@ -338,6 +338,8 @@ pub struct WorldClient {
     /// the settings as last applied (Welcome, or a live change), through `settings_key`: a
     /// Settings entity that matches this is not applied again
     settings_seen: Option<serde_json::Value>,
+    /// a Limbo's respawn timing, from its settings (set in `apply_settings`); None outside a Limbo
+    pub limbo: Option<LimboWait>,
     /// `world:time:` and `world:clouds:` for the sky
     pub sky_cmds: Vec<(String, String)>,
     /// the time of day (kept here for the state page)
@@ -523,6 +525,7 @@ impl Default for WorldClient {
             fire_id: 0,
             settings: None,
             settings_seen: None,
+            limbo: None,
             liquid: Vec::new(),
             sky_cmds: Vec::new(),
             hours: 0.0,
@@ -638,6 +641,12 @@ impl WorldClient {
         self.started.elapsed().as_secs_f64()
     }
 
+    /// Asks the world to respawn you (ADR 0007): from Limbo once its wait has passed, or from any
+    /// other world to Limbo. The world refuses one that comes too soon.
+    pub fn respawn(&mut self) {
+        self.send(&ToServer::Respawn);
+    }
+
     fn send(&self, m: &ToServer) {
         if let Some(l) = &self.link {
             l.send(wire::encode(m));
@@ -729,6 +738,12 @@ impl WorldClient {
     /// voice range. On joining (`join`) it also sets the camera's starting angle and zoom. A
     /// live change leaves the camera where you have it, and keeps the hotbar slot in range.
     pub fn apply_settings(&mut self, set: &serde_json::Value, join: bool) {
+        // a live change that keeps the same respawn timing keeps the time you arrived
+        let kept = self.limbo.filter(|_| !join);
+        self.limbo = LimboWait::from_settings(set, self.now()).map(|fresh| match kept {
+            Some(old) if old.wait_s == fresh.wait_s && old.auto_s == fresh.auto_s => old,
+            _ => fresh,
+        });
         self.floor = set.get("floor").and_then(|v| v.as_i64()).map(|f| f as i32);
         self.shots = set
             .get("cameras")
@@ -1359,6 +1374,50 @@ impl WorldClient {
     }
 }
 
+/// A Limbo's respawn timing (ADR 0007 decisions 14 and 15): when you arrived, and the seconds from
+/// then until a respawn may be asked for (`wait_s`) and until it is automatic (`auto_s`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LimboWait {
+    pub since: f64,
+    pub wait_s: f64,
+    pub auto_s: f64,
+}
+
+impl LimboWait {
+    /// From a world's settings, as you arrive at `now` (in [`WorldClient::now`]'s seconds). None
+    /// unless the settings say `"limbo": true`, as the server reads them. `wait_s` and `auto_s`
+    /// come from `respawn` (5 and 60 when missing); a value that is not a finite, non-negative
+    /// number counts as missing, as it does on the server.
+    pub fn from_settings(set: &serde_json::Value, now: f64) -> Option<LimboWait> {
+        if !matches!(set.get("limbo"), Some(serde_json::Value::Bool(true))) {
+            return None;
+        }
+        let r = set.get("respawn");
+        let time = |k: &str, default: f64| {
+            r.and_then(|r| r.get(k))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(default)
+        };
+        Some(LimboWait { since: now, wait_s: time("wait_s", 5.0), auto_s: time("auto_s", 60.0) })
+    }
+
+    /// Seconds still to wait before a respawn may be asked for, at `now`.
+    pub fn wait_left(&self, now: f64) -> f64 {
+        (self.wait_s - (now - self.since)).max(0.0)
+    }
+
+    /// Seconds until the respawn is automatic, at `now`.
+    pub fn auto_left(&self, now: f64) -> f64 {
+        (self.auto_s - (now - self.since)).max(0.0)
+    }
+
+    /// Whether a respawn may be asked for at `now`.
+    pub fn may_respawn(&self, now: f64) -> bool {
+        self.wait_left(now) <= 0.0
+    }
+}
+
 /// A world's settings as the Settings entity holds them: without the keys the server merges
 /// into a Welcome's copy (`voice_radius`, `portals`), so the two compare equal when nothing
 /// changed.
@@ -1394,6 +1453,29 @@ fn away_from_doorway(portals: &[crate::portals::PortalDef], pos: Vec3, facing: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn respawn_limbo_wait_reads_its_settings_with_defaults() {
+        let limbo = serde_json::json!({ "limbo": true, "respawn": { "wait_s": 3, "auto_s": 30 } });
+        let w = LimboWait::from_settings(&limbo, 10.0).unwrap();
+        assert_eq!((w.since, w.wait_s, w.auto_s), (10.0, 3.0, 30.0));
+        let bare = LimboWait::from_settings(&serde_json::json!({ "limbo": true }), 0.0).unwrap();
+        assert_eq!((bare.wait_s, bare.auto_s), (5.0, 60.0), "missing: the defaults");
+        let bad = serde_json::json!({ "limbo": true, "respawn": { "wait_s": -1, "auto_s": "soon" } });
+        let bad = LimboWait::from_settings(&bad, 0.0).unwrap();
+        assert_eq!((bad.wait_s, bad.auto_s), (5.0, 60.0), "negative or not a number: the defaults");
+        assert!(LimboWait::from_settings(&serde_json::json!({ "limbo": "yes" }), 0.0).is_none(), "only true is a Limbo");
+        assert!(LimboWait::from_settings(&serde_json::json!({}), 0.0).is_none());
+    }
+
+    #[test]
+    fn respawn_is_asked_after_the_wait_and_automatic_after_auto() {
+        let w = LimboWait { since: 10.0, wait_s: 5.0, auto_s: 60.0 };
+        assert!(!w.may_respawn(14.9), "too soon");
+        assert!(w.may_respawn(15.0));
+        assert_eq!(w.auto_left(20.0), 50.0);
+        assert_eq!(w.auto_left(100.0), 0.0, "never negative");
+    }
 
     #[test]
     fn coming_out_of_a_doorway_faces_away_from_it() {
