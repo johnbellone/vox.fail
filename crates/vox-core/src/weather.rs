@@ -256,6 +256,11 @@ pub struct Air {
     pub pressure: f32,
 }
 
+/// The most columns a side a forced grid may have (64 × 64 in all). Each column's planet sky is
+/// worked out every `Forcing::every` seconds, so a grid from a bad server's keyframe must not make
+/// the client compute a million columns. A server's own tile grid is 32 × 32, well under this.
+pub const MAX_FORCED_SIDE: usize = 64;
+
 /// A planet tile's forcing (ADR 0007 decision 8, `docs/design/planet.md` "Local weather"): the
 /// planet's sky over the grid, so each column is pulled to the planet's weather there instead of
 /// one climate, and the grid's edges take in the planet's air instead of wrapping. Attached with
@@ -429,10 +434,20 @@ impl Weather {
         }
     }
 
+    /// Whether this grid is small enough to be forced: at most [`MAX_FORCED_SIDE`] columns a side.
+    pub fn forcing_fits(&self) -> bool {
+        self.nx <= MAX_FORCED_SIDE && self.nz <= MAX_FORCED_SIDE
+    }
+
     /// Attaches a planet's forcing, or takes it off (`None`, which leaves the air as it is). With
     /// forcing the column targets are worked out now and the air starts at them, as a new weather
-    /// starts at its climate's air: call it on a new weather, before it steps.
-    pub fn set_forcing(&mut self, forcing: Option<Forcing>) {
+    /// starts at its climate's air: call it on a new weather, before it steps. A grid over
+    /// [`MAX_FORCED_SIDE`] (see [`Weather::forcing_fits`]) is refused: nothing is attached, and this
+    /// returns false so the caller can log it. Otherwise it returns true.
+    pub fn set_forcing(&mut self, forcing: Option<Forcing>) -> bool {
+        if forcing.is_some() && !self.forcing_fits() {
+            return false;
+        }
         self.forcing = forcing;
         if self.forcing.is_some() {
             self.refresh_columns();
@@ -442,6 +457,7 @@ impl Weather {
             }
             self.reset_air();
         }
+        true
     }
 
     /// The map block a grid column is centred on, for a forcing whose corner is `corner`.
@@ -1271,6 +1287,20 @@ mod tests {
         let mut w = Weather::with_grid(Climate::default(), 7, [8, 4, 8], [8.0, 5.0, 8.0], [-32.0, -32.0]);
         w.set_forcing(Some(Forcing { sky: Arc::new(sky), corner: [-128, -128], t0: 0.0, every: 10.0 }));
         w
+    }
+
+    #[test]
+    fn a_grid_over_the_cap_is_not_forced() {
+        // a grid one column over the cap: nothing is attached, and the weather is left as it was
+        let mut big = Weather::with_grid(Climate::default(), 7, [MAX_FORCED_SIDE + 1, 4, 8], [8.0, 5.0, 8.0], [-32.0, -32.0]);
+        assert!(!big.forcing_fits());
+        assert!(!big.set_forcing(Some(Forcing { sky: Arc::new(Flat(0.0)), corner: [-128, -128], t0: 0.0, every: 10.0 })));
+        assert!(big.forcing.is_none());
+        // the cap itself is allowed
+        let mut edge = Weather::with_grid(Climate::default(), 7, [MAX_FORCED_SIDE, 4, MAX_FORCED_SIDE], [8.0, 5.0, 8.0], [-32.0, -32.0]);
+        assert!(edge.forcing_fits());
+        assert!(edge.set_forcing(Some(Forcing { sky: Arc::new(Flat(0.0)), corner: [-128, -128], t0: 0.0, every: 10.0 })));
+        assert!(edge.forcing.is_some());
     }
 
     #[test]

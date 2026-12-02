@@ -534,7 +534,9 @@ mod tests {
             biome: "meadow".into(),
         };
         p.set_places(vec![place]).unwrap();
-        let src = biome::Lookup { source: Some(biome::Source::Planet { planet: std::sync::Arc::new(p), origin: [0, 0] }), paint: Vec::new() };
+        let planet = std::sync::Arc::new(p);
+        let sky: std::sync::Arc<dyn crate::planet::PlanetWeather> = std::sync::Arc::new(crate::planet::Formula { planet: planet.clone() });
+        let src = biome::Lookup { source: Some(biome::Source::Planet { planet, origin: [0, 0], sky }), paint: Vec::new() };
         assert_eq!(placement_seed(&src, "yard"), Some(7));
         // cell (64, 64) is blocks 1024..1040, inside the place; meadow grows a tree there for some seeds
         let meadow = biome::table().id("meadow").unwrap();

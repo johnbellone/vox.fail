@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 
-use crate::planet::{Params, Planet};
+use crate::planet::{Formula, Params, Planet, PlanetWeather};
 use crate::terrain::{SEA, TILE, noise};
 
 /// The biome map this build makes. A world whose settings ask for another version still gets
@@ -276,18 +276,21 @@ pub fn at(seed: u64, x: i32, z: i32, h: i32) -> BiomeId {
 pub enum Source {
     Map { seed: u64, origin: [i32; 2] },
     /// The planet's own ground and biomes; `origin` is the tile's corner in the planet's blocks.
-    Planet { planet: Arc<Planet>, origin: [i32; 2] },
+    /// `sky` is the planet's weather, made once with the planet in [`planet_for`]: the one place
+    /// that makes it, so a global simulation can replace it there (ADR 0007 decision 11).
+    Planet { planet: Arc<Planet>, origin: [i32; 2], sky: Arc<dyn PlanetWeather> },
     One(BiomeId),
 }
 
 // Two sources are equal when they name the same map. A planet is made from its seed, size and
-// parameters alone (`planet_for` sets nothing else on it), so those decide it: comparing whole
-// maps every frame, as the plants do, would cost far more than this.
+// parameters alone (`planet_for` sets nothing else on it, and its `sky` is made from the planet),
+// so those decide it: comparing whole maps every frame, as the plants do, would cost far more than
+// this.
 impl PartialEq for Source {
     fn eq(&self, other: &Source) -> bool {
         match (self, other) {
             (Source::Map { seed: a, origin: o }, Source::Map { seed: b, origin: p }) => a == b && o == p,
-            (Source::Planet { planet: a, origin: o }, Source::Planet { planet: b, origin: p }) => {
+            (Source::Planet { planet: a, origin: o, .. }, Source::Planet { planet: b, origin: p, .. }) => {
                 o == p && (Arc::ptr_eq(a, b) || (a.seed == b.seed && a.size == b.size && a.params == b.params && a.places() == b.places()))
             }
             (Source::One(a), Source::One(b)) => a == b,
@@ -301,7 +304,7 @@ impl fmt::Debug for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Source::Map { seed, origin } => f.debug_struct("Map").field("seed", seed).field("origin", origin).finish(),
-            Source::Planet { planet, origin } => {
+            Source::Planet { planet, origin, .. } => {
                 f.debug_struct("Planet").field("seed", &planet.seed).field("size", &planet.size).field("origin", origin).finish()
             }
             Source::One(b) => f.debug_tuple("One").field(b).finish(),
@@ -330,7 +333,7 @@ impl Source {
             Source::One(b) => *b,
             Source::Map { seed, origin } => at(*seed, origin[0].saturating_add(x), origin[1].saturating_add(z), h),
             // the planet knows its own ground, so the height it was given is not needed
-            Source::Planet { planet, origin } => planet.column(origin[0].saturating_add(x), origin[1].saturating_add(z)).biome,
+            Source::Planet { planet, origin, .. } => planet.column(origin[0].saturating_add(x), origin[1].saturating_add(z)).biome,
         }
     }
 
@@ -338,7 +341,7 @@ impl Source {
     /// place's floor, not the biome's, so no plant grows there (`plants::place_cell`). The footprint
     /// is taken across the east-west wrap, as the planet's own ground takes it.
     pub fn in_place(&self, x: i32, z: i32) -> bool {
-        let Source::Planet { planet, origin } = self else { return false };
+        let Source::Planet { planet, origin, .. } = self else { return false };
         let (x, z) = (i64::from(origin[0].saturating_add(x)), i64::from(origin[1].saturating_add(z)));
         let (tile, width) = (i64::from(TILE), i64::from(planet.size[0]) * i64::from(TILE));
         planet.places().iter().any(|p| {
@@ -358,7 +361,7 @@ impl Source {
         match self {
             Source::One(_) => None,
             Source::Map { seed, origin } => Some(crate::terrain::height(*seed, origin[0].saturating_add(x), origin[1].saturating_add(z))),
-            Source::Planet { planet, origin } => Some(planet.column(origin[0].saturating_add(x), origin[1].saturating_add(z)).height),
+            Source::Planet { planet, origin, .. } => Some(planet.column(origin[0].saturating_add(x), origin[1].saturating_add(z)).height),
         }
     }
 }
@@ -390,10 +393,10 @@ fn planet_source(p: &serde_json::Value, v: &serde_json::Value) -> Option<Source>
     }
     // places are optional (older settings had none); a list that doesn't read or set gives none
     let places: Vec<crate::planet::PlaceShape> = p.get("places").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-    let planet = planet_for(seed, size, params, places)?;
+    let (planet, sky) = planet_for(seed, size, params, places)?;
     let tile = pair(v.get("atlas")?.get("tile")?)?;
     let origin = [tile[0].checked_mul(TILE)?, tile[1].checked_mul(TILE)?];
-    Some(Source::Planet { planet, origin })
+    Some(Source::Planet { planet, origin, sky })
 }
 
 /// `[a, b]` as two whole numbers.
@@ -402,16 +405,20 @@ fn pair(v: &serde_json::Value) -> Option<[i32; 2]> {
     Some([i32::try_from(a.first()?.as_i64()?).ok()?, i32::try_from(a.get(1)?.as_i64()?).ok()?])
 }
 
-/// The planet made last, with its key (seed, size, parameters as JSON). Settings come again on
-/// every world change, and building a planet takes tens of milliseconds, so the last one is kept.
+/// The planet made last, with its key (seed, size, parameters as JSON), and its sky. Settings come
+/// again on every world change, and building a planet takes tens of milliseconds, so the last one
+/// is kept.
 type PlanetKey = (u64, [i32; 2], String, String);
-static PLANET: Mutex<Option<(PlanetKey, Arc<Planet>)>> = Mutex::new(None);
+type Made = (Arc<Planet>, Arc<dyn PlanetWeather>);
+static PLANET: Mutex<Option<(PlanetKey, Made)>> = Mutex::new(None);
 
-fn planet_for(seed: u64, size: [i32; 2], params: Params, places: Vec<crate::planet::PlaceShape>) -> Option<Arc<Planet>> {
+/// The planet and its weather ([`Formula`], the planet's own sky) for these numbers. The sky is
+/// made here, once with the planet, and every [`Source::Planet`] carries it.
+fn planet_for(seed: u64, size: [i32; 2], params: Params, places: Vec<crate::planet::PlaceShape>) -> Option<Made> {
     let key = (seed, size, serde_json::to_string(&params).ok()?, serde_json::to_string(&places).ok()?);
     let mut last = PLANET.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, p)) = last.as_ref().filter(|(k, _)| *k == key) {
-        return Some(p.clone());
+    if let Some((_, made)) = last.as_ref().filter(|(k, _)| *k == key) {
+        return Some(made.clone());
     }
     let mut planet = Planet::new(seed, size, params).ok()?;
     if planet.set_places(places).is_err() {
@@ -419,8 +426,10 @@ fn planet_for(seed: u64, size: [i32; 2], params: Params, places: Vec<crate::plan
         planet.set_places(Vec::new()).ok()?;
     }
     let planet = Arc::new(planet);
-    *last = Some((key, planet.clone()));
-    Some(planet)
+    let sky: Arc<dyn PlanetWeather> = Arc::new(Formula { planet: planet.clone() });
+    let made = (planet, sky);
+    *last = Some((key, made.clone()));
+    Some(made)
 }
 
 /// A world's biomes as everyone sees them: where they come from ([`Source`]), with the painted
@@ -702,7 +711,9 @@ mod tests {
             biome: "meadow".into(),
         };
         p.set_places(vec![place]).unwrap();
-        let src = Source::Planet { planet: Arc::new(p), origin: [0, 0] };
+        let planet = Arc::new(p);
+        let sky: Arc<dyn crate::planet::PlanetWeather> = Arc::new(crate::planet::Formula { planet: planet.clone() });
+        let src = Source::Planet { planet, origin: [0, 0], sky };
         // the footprint is blocks 924..1124 east and 924..1124 south of the map's origin
         assert!(src.in_place(TILE, TILE));
         assert!(src.in_place(TILE - 100, TILE + 99));

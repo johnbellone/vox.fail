@@ -53,7 +53,7 @@ use crate::props::{PropCache, light_spots};
 use crate::entities::WorldEntities;
 use vox_core::weather::Weather;
 use vox_core::biome::Source;
-use vox_core::planet::{Formula, Params, Planet, PlanetWeather, Sky, declination_deg, planet_time};
+use vox_core::planet::{Params, Planet, PlanetWeather, Sky, declination_deg, planet_time};
 use vox_core::terrain::TILE;
 
 /// Faces of the sky cube used for lighting, in pixels.
@@ -452,20 +452,26 @@ pub fn visibility_factor(storm: f32, blizzard: f32) -> f32 {
 }
 
 /// The planet's sky over the player (`Outdoors::planet_sky`), sampled again once the last sample
-/// is half a second old. `Formula::sky` is a few microseconds, and the frame needs it for the
-/// cover, the haze and the rain. `now` is real seconds.
-fn sample_planet_sky(cache: &mut Option<(f32, PlanetSky)>, planet: &std::sync::Arc<Planet>, origin: [i32; 2], pos: [f32; 3], now: f32) -> PlanetSky {
+/// is half a second old. `PlanetWeather::sky` is a few microseconds, and the frame needs it for the
+/// cover, the haze and the rain. `sky` is the source's (made with the planet). `now` is real seconds.
+fn sample_planet_sky(
+    cache: &mut Option<(f32, PlanetSky)>,
+    planet: &std::sync::Arc<Planet>,
+    sky: &std::sync::Arc<dyn PlanetWeather>,
+    origin: [i32; 2],
+    pos: [f32; 3],
+    now: f32,
+) -> PlanetSky {
     if let Some((_, s)) = cache.as_ref().filter(|(at, _)| now - *at < 0.5) {
         return *s;
     }
-    let formula = Formula { planet: planet.clone() };
     let t = planet_time(&planet.params, wall_unix_s());
     // the same map column the clock reads for the sun
     let x = origin[0].saturating_add(pos[0].floor() as i32);
     let z = origin[1].saturating_add(pos[2].floor() as i32);
-    let here = formula.sky(x, z, t);
+    let here = sky.sky(x, z, t);
     let [ux, uz] = upwind_column(x, z, here.climate.wind());
-    let s = PlanetSky { here, cloud_upwind: formula.sky(ux, uz, t).cloud };
+    let s = PlanetSky { here, cloud_upwind: sky.sky(ux, uz, t).cloud };
     *cache = Some((now, s));
     s
 }
@@ -1115,7 +1121,7 @@ pub fn update(
     // and latitude and the season (ADR 0007; docs/design/planet.md "The clock"). It overwrites
     // the settings' time above, so that is ignored there. `world:time` by hand overrides it.
     let clock = match &w.biomes.source {
-        Some(Source::Planet { planet, origin }) if !out.hand_time => {
+        Some(Source::Planet { planet, origin, .. }) if !out.hand_time => {
             let t = planet_time(&planet.params, wall_unix_s());
             let x = origin[0].saturating_add(w.body.pos[0].floor() as i32);
             let z = origin[1].saturating_add(w.body.pos[2].floor() as i32);
@@ -1128,8 +1134,8 @@ pub fn update(
     // a planet's tile: the planet's sky over the player (its cloud, storms and blizzards), sampled
     // at most twice a second; off a planet's tile there is none
     let planet_sky = match &w.biomes.source {
-        Some(Source::Planet { planet, origin }) => {
-            Some(sample_planet_sky(&mut out.planet_sky, planet, *origin, w.body.pos, real.elapsed_secs()))
+        Some(Source::Planet { planet, origin, sky }) => {
+            Some(sample_planet_sky(&mut out.planet_sky, planet, sky, *origin, w.body.pos, real.elapsed_secs()))
         }
         _ => {
             out.planet_sky = None;

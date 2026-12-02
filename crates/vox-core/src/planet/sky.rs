@@ -373,7 +373,8 @@ impl PlanetWeather for Formula {
             snow: temperature < 0.5,
             storm,
             blizzard,
-            lightning: storm * storm * 0.2,
+            // a full storm strikes about 2 per km² a minute: a 256 m tile (0.0655 km²) about every 8 minutes
+            lightning: storm * storm * 2.0,
             sun,
         }
     }
@@ -423,7 +424,7 @@ pub(super) fn golden_hash(planet: Planet) -> u64 {
 /// weather means changing this with it (and raising [`super::VERSION`] if the planet's own
 /// output moves).
 #[cfg(test)]
-pub(super) const GOLDEN: u64 = 0x711e_9b37_92d2_4ff8;
+pub(super) const GOLDEN: u64 = 0x4a35_dcc9_f354_632e;
 
 #[cfg(test)]
 mod tests {

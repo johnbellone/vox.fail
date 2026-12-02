@@ -248,15 +248,22 @@ pub struct Sky { climate: Climate, cloud, rain, snow: bool, storm, blizzard, lig
 
 - **Climate:** the planet map's base, shifted by **season** (axial tilt; the year length from
   `world.ron`) and time of day (sun height from latitude and local time).
-- **Winds:** prevailing by latitude band (easterlies near the equator, westerlies in the middle
-  latitudes, polar easterlies), turned by systems.
-- **Systems:** highs and lows placed by a seeded hash on a coarse space-time lattice, each with
-  a strength and life, carried by the band's wind; fronts along the boundaries between warm and
-  cold air masses; rain where air rises (lows, fronts, windward slopes), dry in rain shadows.
-- **Severe:** storms (strong lows with lightning), blizzards (cold lows), high winds; their
-  frequency and strength from `planet.ron`, by season.
+- **Winds:** the prevailing wind by latitude band: easterlies from the equator to 30 degrees
+  (-8 m/s), westerlies from 30 to 60 degrees (12 m/s), polar easterlies beyond (-6 m/s), each
+  edge eased over 4 degrees. The systems add a geostrophic wind from the slope of their pressure
+  (at most 25 m/s), and the sum is capped at 30 m/s. There is no separate high-wind field.
+- **Systems:** highs and lows placed by a seeded hash on a moving lattice. Each system has a
+  strength and a life of `system_days` days (`planet.ron`), is carried along its row by that row's
+  band wind, and is a low 60% of the time, a high 40%. Cloud is thick under lows, over wet ground,
+  and where the ground rises into the wind. Rain falls where the cloud is thick (lows, moist air,
+  windward rises). Rain shadows come from the planet map's moisture: dry columns get little rain.
+- **Severe:** storms are lows over air warmer than 12 °C, and a `storm_permille` share of the lows
+  (`planet.ron`) are storms. Blizzards are lows below 0 °C with wind over 10 m/s. Both follow the
+  seasons through the temperature.
 - Deterministic and cheap: a tile's forcing evaluates its 32 × 32 columns every 10 s of weather
-  time (below), and it serves the far field's clouds and the orbit shader.
+  time (below). The player's cloud cover, haze and rain read the sky over the player's column,
+  sampled at most twice a second (`vox-world`'s `outdoors.rs`). The far field's clouds and the
+  orbit shader do not read the sky yet.
 
 ### Local weather (the simulation)
 
@@ -282,7 +289,10 @@ pub struct Sky { climate: Climate, cloud, rain, snow: bool, storm, blizzard, lig
 - **Client (built):** on a planet tile the client attaches the forcing to each weather keyframe it
   receives (`ToClient::Weather`, `vox-world`'s `client/receive.rs`), with `t0` set from the
   keyframe's weather time. It sets the field directly, so the keyframe's air is kept. Keyframes do
-  not carry the forcing (`Weather::keyframe`).
+  not carry the forcing (`Weather::keyframe`). A grid over 64 × 64 columns is not forced
+  (`weather::MAX_FORCED_SIDE`): the client logs it and keeps the keyframe's air unforced, so a bad
+  keyframe cannot make it work out a million columns. The sky is the one the tile's `Source` carries
+  (below, "Later").
 - **Hand-built worlds** keep the periodic grid and one climate. There is no setting for this yet.
 - **Measured:** a release test (`timing_plain_and_forced_weather`, ignored by default) takes
   about 820 ms for 100 steps of 2 s on a plain 32 × 10 × 32 grid and about 530 ms on the same grid
@@ -290,15 +300,17 @@ pub struct Sky { climate: Climate, cloud, rain, snow: bool, storm, blizzard, lig
 
 ### Severe weather in the game
 
-- **Lightning (built, with fire on):** once a second of sim time, a planet tile's strikes are the
-  sky's `lightning` (strikes per km² a minute) times the tile's area (256 m across), at most two a
-  second (`MAX_STRIKES`). Each strike is a seeded roll (32 bits, so a weak storm can strike) on a
+- **Lightning (built, with fire on):** once a second of sim time, read at the tile's centre, a
+  planet tile's strikes are the sky's `lightning` (strikes per km² a minute) times the tile's area
+  (256 m across), at most two a second (`MAX_STRIKES`). The sky gives storm² × 2 strikes per km² a
+  minute, so a full storm strikes a 256 m tile (0.0655 km²) about every 8 minutes. Each strike is a seeded roll (32 bits, so a weak storm can strike) on a
   column in the tile's bounds, on its top block. A strike that lands on something that burns lights
   it through the fire rules (`sim.rs`), but never in a plot: a strike has no starter, so `may_burn`
   keeps it out of every plot. Players within 64 m are told "Lightning struck nearby", at most once
   every 10 s each.
 - **Blizzards** lower visibility through the existing fog (`weather::visibility`).
-- **High winds** push the flames, water and plants that already follow the wind.
+- **Wind:** gusts (a storm raises them), flames and water already follow the local wind, which is
+  pulled towards the planet's wind.
 - No damage to players until health exists.
 
 ### The clock
@@ -310,8 +322,9 @@ pub struct Sky { climate: Climate, cloud, rain, snow: bool, storm, blizzard, lig
 
 ### Catching up
 
-A tile that wakes works out its snow cover, puddles and ground wetness from the planet layer
-over the time it was stopped (integrated on a coarse time step), instead of resuming as left.
+A tile that wakes works out its snow cover and puddles from the planet layer over the time it was
+stopped (integrated on a coarse time step), instead of resuming as left. Not caught up: the `Wet`
+state (wet ground, `state.rs`), which resumes from the last save as it was.
 
 As built: a tile's save records `saved_at` (unix seconds, in its `meta` table, at each save), and
 on open `Weather::catch_up` walks from the planet time then to the planet time now. The walk is at
@@ -327,6 +340,11 @@ default).
 A coarse simulation (2D, cells of the planet map) owned by `vox-host`, stepped continuously,
 saved, sent to its worlds, implementing `PlanetWeather`; chosen with `weather: Simulation` in
 `world.ron`. Not in this build.
+
+Where it plugs in (ADR 0007 decision 11, built on the client): `biome::Source::Planet` carries
+`sky: Arc<dyn PlanetWeather>`, made once with the planet in `planet_for`'s cache (a `Formula`).
+The client's forcing and its sample of the player's sky read that field. A global simulation
+replaces it in that one place.
 
 ## Worlds as files
 
@@ -405,7 +423,7 @@ clouds for the true altitude. Its beads stay in `vox-81l`, retargeted.
 | One generated chunk | under 0.2 ms native |
 | One generated far tile at depth 9 | under 20 ms, off the world thread |
 | Planet weather for 32 × 32 columns | under 0.5 ms a step |
-| Waking a tile (catch-up) | under 50 ms |
+| Waking a tile (catch-up) | under 50 ms. Measured: a week's catch-up takes 27 ms (release, 32 × 32 grid, `week_catch_up_timing`). The wake also runs the 120 s prestep (`VOX_WEATHER_PRESTEP`); that is not in the 27 ms, and it is not measured. |
 
 ## Phases
 

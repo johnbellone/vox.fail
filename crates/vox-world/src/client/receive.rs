@@ -15,14 +15,20 @@ impl WorldClient {
 }
 
 /// A planet tile's forcing for its weather, as the server attaches it (`vox-server`'s
-/// `planet_forcing`): the planet's sky over the grid, the corner at the tile's origin plus the
-/// grid's origin (metres, as blocks), and the planet's time now less the keyframe's weather time,
-/// so `t0 + time` is now.
-fn planet_forcing(planet: &std::sync::Arc<vox_core::planet::Planet>, origin: [i32; 2], grid_origin: [f32; 2], weather_time: f64) -> vox_core::weather::Forcing {
+/// `planet_forcing`): the planet's sky (the source's, made with the planet) over the grid, the
+/// corner at the tile's origin plus the grid's origin (metres, as blocks), and the planet's time now
+/// less the keyframe's weather time, so `t0 + time` is now.
+fn planet_forcing(
+    planet: &std::sync::Arc<vox_core::planet::Planet>,
+    sky: &std::sync::Arc<dyn vox_core::planet::PlanetWeather>,
+    origin: [i32; 2],
+    grid_origin: [f32; 2],
+    weather_time: f64,
+) -> vox_core::weather::Forcing {
     let grid = |m: f32| (m / vox_core::BLOCK_M).round() as i32;
     let unix_s = crate::outdoors::wall_unix_s();
     vox_core::weather::Forcing {
-        sky: std::sync::Arc::new(vox_core::planet::Formula { planet: planet.clone() }),
+        sky: sky.clone(),
         corner: [origin[0].saturating_add(grid(grid_origin[0])), origin[1].saturating_add(grid(grid_origin[1]))],
         t0: vox_core::planet::planet_time(&planet.params, unix_s) - weather_time,
         every: 10.0,
@@ -380,8 +386,20 @@ pub fn receive(
                             // a planet's tile steps with the planet's forcing, as the server does. The
                             // field is set directly: `set_forcing` would put the air back to the
                             // planet's targets and lose the keyframe's state.
-                            if let Some(vox_core::biome::Source::Planet { planet, origin }) = &w.biomes.source {
-                                wx.forcing = Some(planet_forcing(planet, *origin, k.origin, k.time));
+                            // A grid over the forcing's cap is kept without forcing: a keyframe from a bad
+                            // server must not make this client work out a million columns.
+                            if let Some(vox_core::biome::Source::Planet { planet, origin, sky }) = &w.biomes.source {
+                                if wx.forcing_fits() {
+                                    wx.forcing = Some(planet_forcing(planet, sky, *origin, k.origin, k.time));
+                                } else {
+                                    crate::note!(
+                                        "[world] weather grid {}x{} is over {}x{} columns: not forced by the planet's air",
+                                        wx.nx,
+                                        wx.nz,
+                                        vox_core::weather::MAX_FORCED_SIDE,
+                                        vox_core::weather::MAX_FORCED_SIDE
+                                    );
+                                }
                             }
                             w.set_weather(Some(wx));
                         }
