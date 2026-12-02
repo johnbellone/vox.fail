@@ -137,6 +137,69 @@ pub fn decode_array(bytes: &[u8], supported: CompressedImageFormats, srgb: bool)
     Ok(image)
 }
 
+/// The format a pack's files are built in, as the name in their file names (`colour.256.bc.ktx2`).
+/// `Raw` is the uncompressed fallback that every GPU reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackFormat {
+    /// BCn: BC7 for colour and data, BC5 for normals
+    Bc,
+    /// ASTC 4x4
+    Astc,
+    /// uncompressed RGBA8 (RG8 for normals)
+    Raw,
+}
+
+impl PackFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PackFormat::Bc => "bc",
+            PackFormat::Astc => "astc",
+            PackFormat::Raw => "raw",
+        }
+    }
+}
+
+/// The best format the GPU reads: `bc`, then `astc`, else `raw`. The design also lists `etc2`
+/// (`block-catalogue.md`, section 5), but no ETC2 pack is built, so a GPU that reads only ETC2
+/// takes `raw`. Only the flags for BC and ASTC are checked; the rest of the support set is not
+/// used here.
+pub fn pick_format(s: CompressedImageFormats) -> PackFormat {
+    if s.contains(CompressedImageFormats::BC) {
+        PackFormat::Bc
+    } else if s.contains(CompressedImageFormats::ASTC_LDR) {
+        PackFormat::Astc
+    } else {
+        PackFormat::Raw
+    }
+}
+
+/// The texture sizes a pack comes in, in pixels. 128 is the fallback that is always in git.
+pub const SIZES: [u32; 4] = [128, 256, 512, 1024];
+
+/// The nearest size in [`SIZES`] not above `px`, and never below 128.
+pub fn clamp_px(px: u32) -> u32 {
+    SIZES.iter().rev().copied().find(|&s| s <= px).unwrap_or(SIZES[0])
+}
+
+/// The size a pack is drawn at in `fmt`. Raw (a GPU without BC or ASTC, such as Firefox's WebGPU)
+/// stores three to four bytes a texel where BC and ASTC store about one, so raw packs are built only
+/// at 128 and 256 (block-catalogue.md section 4; the raw set is about 131 MB at 256 and 33 MB at
+/// 128, section 2): the browser draws raw at 128 ("Firefox and mobile 128", section 5), and a
+/// native GPU without BC, which is rare, at most 256.
+pub fn effective_px(px: u32, fmt: PackFormat) -> u32 {
+    effective_px_on(px, fmt, cfg!(target_arch = "wasm32"))
+}
+
+/// [`effective_px`] with the platform given, so both cases are tested on any target.
+fn effective_px_on(px: u32, fmt: PackFormat, browser: bool) -> u32 {
+    let px = clamp_px(px);
+    match fmt {
+        PackFormat::Raw if browser => SIZES[0],
+        PackFormat::Raw => px.min(SIZES[1]),
+        PackFormat::Bc | PackFormat::Astc => px,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +290,53 @@ mod tests {
         assert_eq!(image.texture_descriptor.mip_level_count, 4);
         let view = image.texture_view_descriptor.as_ref().and_then(|v| v.dimension);
         assert_eq!(view, Some(TextureViewDimension::D2Array));
+    }
+
+    #[test]
+    fn format_order_is_bc_then_astc_then_raw() {
+        let bc = CompressedImageFormats::BC;
+        let astc = CompressedImageFormats::ASTC_LDR;
+        let etc2 = CompressedImageFormats::ETC2;
+        assert_eq!(pick_format(bc | astc | etc2), PackFormat::Bc);
+        assert_eq!(pick_format(bc), PackFormat::Bc);
+        assert_eq!(pick_format(astc | etc2), PackFormat::Astc);
+        assert_eq!(pick_format(astc), PackFormat::Astc);
+        // no ETC2 pack is built, so an ETC2-only GPU reads the raw set
+        assert_eq!(pick_format(etc2), PackFormat::Raw);
+        assert_eq!(pick_format(CompressedImageFormats::NONE), PackFormat::Raw);
+    }
+
+    #[test]
+    fn format_names_are_the_file_name_tags() {
+        assert_eq!(PackFormat::Bc.as_str(), "bc");
+        assert_eq!(PackFormat::Astc.as_str(), "astc");
+        assert_eq!(PackFormat::Raw.as_str(), "raw");
+    }
+
+    #[test]
+    fn size_clamps_to_the_nearest_size_not_above() {
+        assert_eq!(SIZES, [128, 256, 512, 1024]);
+        assert_eq!(clamp_px(700), 512);
+        assert_eq!(clamp_px(512), 512);
+        assert_eq!(clamp_px(511), 256);
+        assert_eq!(clamp_px(256), 256);
+        assert_eq!(clamp_px(255), 128);
+        assert_eq!(clamp_px(5000), 1024);
+        assert_eq!(clamp_px(1024), 1024);
+        assert_eq!(clamp_px(50), 128, "never below 128");
+        assert_eq!(clamp_px(0), 128);
+    }
+
+    #[test]
+    fn raw_is_128_in_the_browser_and_at_most_256_natively() {
+        assert_eq!(effective_px_on(1024, PackFormat::Raw, true), 128);
+        assert_eq!(effective_px_on(256, PackFormat::Raw, true), 128);
+        assert_eq!(effective_px_on(512, PackFormat::Raw, false), 256);
+        assert_eq!(effective_px_on(256, PackFormat::Raw, false), 256);
+        assert_eq!(effective_px_on(50, PackFormat::Raw, false), 128);
+        assert_eq!(effective_px_on(512, PackFormat::Bc, true), 512);
+        assert_eq!(effective_px_on(1024, PackFormat::Astc, false), 1024);
+        assert_eq!(effective_px_on(700, PackFormat::Astc, true), 512);
     }
 
     #[test]

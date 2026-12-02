@@ -2,13 +2,16 @@
 //! computer, and a phone or tablet (docs/design/chunk-streaming.md, *Budgets*).
 //!
 //! The desktop picks its own; in the browser the page says which (`Start::detail`), since only
-//! the page can tell a phone from a laptop. Any of the far-field numbers can be overridden
+//! the page can tell a phone from a laptop. Any of the far-field numbers, and the block texture
+//! size (`tex`), can be overridden
 //! (`Start::far`: the desktop's `--far-<key>` flags and `VOX_FAR_<KEY>` variables, or the page),
 //! and [`Detail::with_overrides`] clamps the result to what the renderer can hold. Systems read
 //! the [`Detail`] resource, or the platform's default when an app doesn't insert one (the avatar
 //! app).
 
 use bevy::prelude::*;
+
+use crate::materials::clamp_px;
 
 /// Which kind of device this is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +25,7 @@ pub enum Profile {
 }
 
 /// The setting names [`Detail::with_overrides`] accepts (`--far-<key>`, `VOX_FAR_<KEY>`).
-pub const OVERRIDE_KEYS: [&str; 11] = ["far", "view_m", "march", "march_m", "march_steps", "footprint_px", "tree_mb", "far_depth", "far_kbps", "far_mb", "far_ambient"];
+pub const OVERRIDE_KEYS: [&str; 12] = ["far", "view_m", "march", "march_m", "march_steps", "footprint_px", "tree_mb", "far_depth", "far_kbps", "far_mb", "far_ambient", "tex"];
 
 impl Profile {
     /// A profile by name (`desktop`, `browser`, `mobile`), as the page sends it.
@@ -60,6 +63,7 @@ impl Profile {
                 far_kbps: 2000,
                 far_mb: 64,
                 far_ambient: 0.5,
+                texture_px: 512,
             },
             Profile::Browser => Detail {
                 profile: self,
@@ -77,6 +81,7 @@ impl Profile {
                 far_kbps: 768,
                 far_mb: 16,
                 far_ambient: 0.5,
+                texture_px: 256,
             },
             Profile::Mobile => Detail {
                 profile: self,
@@ -94,6 +99,7 @@ impl Profile {
                 far_kbps: 384,
                 far_mb: 8,
                 far_ambient: 0.5,
+                texture_px: 128,
             },
         }
     }
@@ -135,6 +141,11 @@ pub struct Detail {
     /// scales the march's ambient light; 0.5 by default (set against the sea at noon with the flat
     /// ambient, before the sky/ground split: re-check it with `tools/dev/far_bench.sh` screenshots)
     pub far_ambient: f32,
+    /// the texture size the block packs are read at, in pixels (128, 256, 512 or 1024). Desktop
+    /// 512, browser 256, phone 128. Section 5 of block-catalogue.md says a browser without a
+    /// compressed format takes 128; the profile cannot see the format (`materials::pick_format`
+    /// does), so that step is not made here.
+    pub texture_px: u32,
 }
 
 impl Default for Detail {
@@ -180,6 +191,8 @@ impl Detail {
                 "far_kbps" => whole(value).map(|v| d.far_kbps = v),
                 "far_mb" => whole(value).map(|v| d.far_mb = v),
                 "far_ambient" => float(value).map(|v| d.far_ambient = v),
+                // clamped to a size a pack comes in, so a bad value never reaches the loader
+                "tex" => whole(value).map(|v| d.texture_px = clamp_px(v)),
                 _ => {
                     problems.push(format!("detail override {pair:?}: no setting called {key:?}; ignored"));
                     continue;
@@ -449,5 +462,29 @@ mod tests {
         let (d, problems) = Profile::Desktop.detail().with_overrides(&ov(&["far"]));
         assert_eq!(problems.len(), 1);
         assert_eq!(d, Profile::Desktop.detail().with_overrides(&[]).0);
+    }
+
+    #[test]
+    fn texture_size_default_per_profile() {
+        assert_eq!(Profile::Desktop.detail().texture_px, 512);
+        assert_eq!(Profile::Browser.detail().texture_px, 256);
+        assert_eq!(Profile::Mobile.detail().texture_px, 128);
+    }
+
+    #[test]
+    fn tex_override_clamps_to_a_pack_size() {
+        assert!(OVERRIDE_KEYS.contains(&"tex"));
+        let (d, problems) = Profile::Desktop.detail().with_overrides(&ov(&["tex=1024"]));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(d.texture_px, 1024);
+        let (d, _) = Profile::Desktop.detail().with_overrides(&ov(&["tex=700"]));
+        assert_eq!(d.texture_px, 512);
+        let (d, _) = Profile::Browser.detail().with_overrides(&ov(&["tex=50"]));
+        assert_eq!(d.texture_px, 128);
+        let (d, _) = Profile::Mobile.detail().with_overrides(&ov(&["tex=9999"]));
+        assert_eq!(d.texture_px, 1024);
+        let (d, problems) = Profile::Mobile.detail().with_overrides(&ov(&["tex=big"]));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(d.texture_px, 128, "a value that does not parse is ignored");
     }
 }
