@@ -93,3 +93,28 @@ pub fn block_size(blocks_json: &str) -> Result<f32, String> {
     }
     Ok(size)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::palette_names;
+    use std::collections::HashSet;
+
+    /// Block ids are append-only: a block's id is its position in `data/blocks.json`, and saved
+    /// worlds that have no stored palette rely on those positions. New blocks go at the end;
+    /// renaming or reordering the first 25 changes what saved worlds mean (block-catalogue.md 3.1).
+    #[test]
+    fn palette_first_25_names_are_fixed_and_unique() {
+        let names = palette_names(include_str!("../../../data/blocks.json")).expect("blocks.json parses");
+        let fixed = [
+            "grass", "dirt", "stone", "cobblestone", "bricks", "planks", "log", "sand", "gravel",
+            "snow", "leaves", "glass", "concrete", "metal", "tile", "lamp", "water", "obsidian",
+            "basalt", "magma", "ash", "crystal", "fire", "pearl", "lumen",
+        ];
+        assert!(names.len() >= fixed.len(), "palette has {} blocks, expected at least 25", names.len());
+        assert_eq!(&names[..fixed.len()], &fixed[..]);
+        let mut seen = HashSet::new();
+        for name in &names {
+            assert!(seen.insert(name.as_str()), "duplicate block name {name:?}");
+        }
+    }
+}
