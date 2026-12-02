@@ -1252,8 +1252,10 @@ impl WorldState {
         }
         // no player has this number: the watcher's own poses never come back to it
         let from = self.spawn;
-        // a watcher sees round the spawn (it can't send another view to move it)
-        let centre = ChunkKey::of(from.map(|v| v.floor() as i32));
+        // a watcher sees round the centre its view gives (a crossing being prepared watches round
+        // its arrival; ADR 0004 decision 2), else round the spawn; it can't send another view to
+        // move it. Interest holds the centre to the world's chunks and a radius round them.
+        let centre = view.map_or_else(|| ChunkKey::of(from.map(|v| v.floor() as i32)), |v| v.centre);
         let mut interest = view.map(|v| Interest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
         let far = view.map(|v| FarInterest::new(View { centre, ..v }, self.limits(), self.far_bounds()));
         if self.send_world(&tx, u32::MAX, "", false, from, interest.as_mut()) {

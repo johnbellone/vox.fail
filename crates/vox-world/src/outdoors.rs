@@ -1367,6 +1367,13 @@ pub fn update(
         if let Some(h) = s.get("time").and_then(|v| v.as_f64()) {
             out.hours = (h as f32).rem_euclid(24.0);
         }
+        // a recording (VOX_TIME=<hours>, native only) keeps its hour through every world it
+        // crosses, so a fall can be filmed by day whatever the wall clock says
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = std::env::var("VOX_TIME").ok().and_then(|v| v.parse::<f32>().ok()).filter(|h| h.is_finite()) {
+            out.hours = h.rem_euclid(24.0);
+            out.hand_time = true;
+        }
         if let Some(c) = s.get("clouds").and_then(|v| v.as_f64()) {
             out.clouds = (c as f32).clamp(0.0, 1.0);
         }
