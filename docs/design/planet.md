@@ -85,12 +85,16 @@ is what was made (grid size, local octaves, the generator's place in `planet`, n
 
 ### Places
 
-A place is a hand-made piece set into the ground: `places/<name>.ron` names its map position,
-its size, its blocks (zone blobs), how it meets the ground (`flatten` within its footprint,
-`blend` radius to the generated ground outside), and its entities (portals, spawn, props). The
-generator applies places after the local layer, so the yard stands on flattened ground that
-eases into the hills round it. Places are listed in `world.ron`; a tile asks the list which
-places touch it. A place's air is not carved: a place lays its blocks over the ground and cannot dig
+A place is a hand-made piece set into the ground. *As built (vox-pln.4):* `world.ron` lists its
+places as `(name, world, tile, at, y, floor, blend, biome)`: `world` names another world folder
+(`data/worlds/yard`) whose blocks and doorways are laid over tile `tile` with their own origin
+at `at` (x, z in the tile's blocks) and `y`; `floor` is the top of the place's own ground in its
+coordinates (the yard's grass, -1), and the generated ground inside the footprint (the place's
+chunk extent) is flattened to `y + floor`, easing back to the hills over `blend` blocks (a
+square margin). Without `y` the floor is set on the natural ground at the origin; home names
+`y` for both its places so doorways elsewhere can give arrival points in the tile's blocks. The
+tile that holds a place lays its blocks (`Level::overlay`) and its doorways and objective
+(moved by `at`) when it is first made, and spawns players on the first place's floor. A place's air is not carved: a place lays its blocks over the ground and cannot dig
 into it (a cellar would need a carve box later).
 
 ### Versions and tuning
@@ -254,26 +258,24 @@ saved, sent to its worlds, implementing `PlanetWeather`; chosen with `weather: S
 
 ## Worlds as files
 
+As built (vox-pln.2, vox-pln.4; the clock, falling and weather fields come with their phases):
+
 ```
 data/worlds/
   home/
-    world.ron          name, about, generator: Planet { version, seed, size, wrap },
-                       clock { day_s, year_days, epoch, tilt }, sky, falling { gravity,
-                       terminal, max_fall }, weather: Formula { version } | Simulation,
-                       hotbar, places: ["yard", "crypt-gate"]
-    planet.ron         the generator's numbers
-    places/yard.ron    { at: (tile, offset), size, flatten, blend, entities }
-    places/yard.blocks zone blobs (vox-format)
-  limbo/  islands/  sea/  orbit/
-    world.ron          settings and entities
-    zones/<x>_<z>.ron  entities by zone
+    world.ron          name, about, palette, generator: Planet(seed, size, version),
+                       places: [(name, world, tile, at, y, floor, blend, biome), ...]
+    planet.ron         the generator's numbers (Params)
+  yard/  crypt_gate/   places' contents: ordinary world folders
+  limbo/  islands/  sea/  orbit/  dungeons/crypt/
+    world.ron          name, about, bounds, palette, settings, entities (portals, objective)
     zones/<x>_<z>.blocks
 ```
 
 - **Reader:** `vox-format::level` (world-format.md's crate plan), used by `vox-server` and
   `vox-host` instead of `vox-core::level` for converted worlds; `--seed` takes a world folder.
-- **Converter:** `cargo run -p vox-format --bin vox-convert -- data/levels/islands.json
-  data/worlds/islands/` reads the JSON level through `vox-core::level::apply` and writes the
+- **Converter:** `cargo run -p vox-convert -- data/levels/islands.json data/worlds/islands/`
+  (or `--all`) reads the JSON level through `vox-core::level::apply` and writes the
   folder; round-trip test: the same blocks and entities.
 - The Python builders stay until each world has a Rust or hand-edited source; their output is
   converted.
@@ -307,12 +309,21 @@ clouds for the true altitude. Its beads stay in `vox-81l`, retargeted.
 
 ## Deployment
 
-- `deploy/docker/start.sh` restores only `<name>.db`; planet tiles live in
-  `<data>/atlas-home/<i>-<j>.db`. Restore those folders too (Litestream replicates each
-  database), and measure the cost of many small databases in R2 before raising the planet size.
-- `host.args`: `--atlas home=200x200@<seed>` (or the world file), `--world limbo@7780`; the
-  directory gets the same.
-- The front page's live view (`LiveWorld.tsx`) and `play-local.sh` follow the new names.
+*As built (vox-pln.4):*
+
+- `host.args` names the planet like any world, `--world home@7781`: its folder has a generator,
+  so vox-host makes it a map of tiles `atlas-home-<i>-<j>`, each made on its first visit and
+  kept in `<data>/atlas-home/<i>-<j>.db`; `home` and port 7781 lead to the landing tile (the
+  yard's, `atlas-home-39-154`), and the tiles made are listed in `<data>/atlas-home.db`
+  (`vox-host --list-tiles`). The yard no longer has its own `yard.db` (its copy stays in R2).
+- `directory.args` lists the planet by its landing tile's id (`atlas-home-39-154=Home=/w/7781/ws`,
+  so the ticket it signs names the world that checks it) and `--atlas home=200x200`.
+- `deploy/docker/start.sh` restores each world's database, then for each world `atlas-<id>.db`
+  and every tile it lists. Litestream replicates every database, tiles included; measure the
+  cost of many small databases in R2 before raising the planet's size.
+- `tools/dev/play-local.sh` runs one vox-host on port 7790 (worlds in `local-worlds/`) and the
+  client at `/w/7780/ws`. The front page's live view watches the first world that isn't Limbo.
+- Not yet: the directory keys a planet's owner, editors and plots by tile (vox-pln.4.9).
 
 ## Budgets (to measure)
 

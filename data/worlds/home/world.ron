@@ -45,7 +45,7 @@
             // the natural ground at the origin is 20 blocks: `cargo run -p vox-core --example planet_landing -- --height 39,154 0,0`
             y: Some(21),
             floor: -1,
-            blend: 96,
+            blend: 64,
             biome: "meadow",
         ),
         (
