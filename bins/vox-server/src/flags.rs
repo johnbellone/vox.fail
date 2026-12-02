@@ -83,8 +83,8 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
             Some(PathBuf::from(d))
         }
     };
-    // the official key that signs the official packs (packs.rs). Until step R2.4 builds the key in,
-    // this flag is the only way to give a world one.
+    // the official key that signs the official packs (packs.rs). The built-in key is the default
+    // (`Config::new`); this flag replaces it, for tests and local play with another key.
     if has("--packs-official-key") {
         let hex = arg("--packs-official-key").ok_or("--packs-official-key takes a key in hex")?;
         cfg.official_key = Some(vox_core::pack::key_from_hex(&hex).map_err(|e| format!("--packs-official-key: {e}"))?);

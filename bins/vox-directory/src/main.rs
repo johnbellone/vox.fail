@@ -3,8 +3,9 @@
 //! [--world "The Void=:7780"]... [--download "Windows=https://…"]... [--secure] [--behind-proxy]
 //! [--public-url https://vox.fail] [--steam] [--instances-at http://127.0.0.1:7790]`. With
 //! `--instances-at`, portals to `dungeon:<name>` lead to raid parties' instances, made by that
-//! `vox-host --instances`. `--publishers <file> --packs-official-key <hex>` serves the signed
-//! publisher list at `/api/packs/publishers` (checked with the official key before it starts).
+//! `vox-host --instances`. `--publishers <file>` serves the signed publisher list at
+//! `/api/packs/publishers`, checked with the built-in official key before it starts;
+//! `--packs-official-key <hex>` replaces that key (tests and local play).
 //!
 //! On vox.fail (see deploy/): `--secure --behind-proxy --public-url https://vox.fail --steam
 //! --world "The Void=/w/7780/ws"`.
@@ -127,7 +128,8 @@ async fn main() {
         let official = arg("--packs-official-key")
             .map(|hex| vox_core::pack::key_from_hex(&hex).map_err(|e| format!("--packs-official-key: {e}")))
             .transpose()
-            .unwrap_or_else(|e| refuse(&e));
+            .unwrap_or_else(|e| refuse(&e))
+            .unwrap_or_else(vox_core::pack::official_key);
         let file = std::fs::File::open(&path).unwrap_or_else(|e| refuse(&format!("--publishers {path}: {e}")));
         // a little over the largest list, so a bigger file is said to be too big rather than read on
         let cap = vox_core::pack::MAX_LIST_BYTES as u64 + 64;
@@ -136,7 +138,7 @@ async fn main() {
         if bytes.len() as u64 > cap {
             refuse(&format!("--publishers {path} is bigger than {} bytes", vox_core::pack::MAX_LIST_BYTES));
         }
-        dir.load_publishers(bytes, official).unwrap_or_else(|e| refuse(&e));
+        dir.load_publishers(bytes, Some(official)).unwrap_or_else(|e| refuse(&e));
     }
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| panic!("can't listen on {listen}: {e}"));
     eprintln!("vox-directory on http://{listen}/ (public key {public}, in {})", pub_path.display());

@@ -841,8 +841,7 @@ pub fn packs_changed(stored: &serde_json::Value, new: &serde_json::Value) -> boo
 /// data for it. The defaults that load are used together: if one needs another that did not load,
 /// the world uses its built-in data for both.
 /// Without an official key the defaults are skipped, and a world that lists packs does not open,
-/// since its list always includes `vox`. The official key is None until step R2.4 builds the
-/// official key in; then this takes the built-in key.
+/// since its list always includes `vox`. The server passes the built-in key (`Config::official_key`).
 ///
 /// Fetching may block for seconds, so this runs in `WorldState::open`, before the world starts,
 /// and never in the tick loop.

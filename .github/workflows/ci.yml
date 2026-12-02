@@ -57,28 +57,13 @@ jobs:
       - name: Check the browser client (wasm32)
         run: cargo check -p vox-client --target wasm32-unknown-unknown --locked
       - name: Verify signed pack manifests
-        # The official public key is a repository variable, not a secret: it is public, and
-        # vox-pack takes it until the key is built into the client (resource-packs.md step R2.4).
-        # No private key belongs in CI. With no .signed file the loop does nothing and passes.
-        if: vars.VOX_PACKS_OFFICIAL_KEY != ''
-        env:
-          VOX_PACKS_OFFICIAL_KEY: ${{ vars.VOX_PACKS_OFFICIAL_KEY }}
+        # The official public key is built into vox-core (resource-packs.md step R2.4). CI only
+        # verifies; no private key belongs in CI. With no .signed file the loop does nothing and passes.
         run: |
           shopt -s nullglob
           for f in data/packs/*.signed; do
-            cargo run -q --locked -p vox-pack -- verify --official --official-key "$VOX_PACKS_OFFICIAL_KEY" "$f"
+            cargo run -q --locked -p vox-pack -- verify --official "$f"
           done
-      - name: Signed pack manifests not verified (no official key variable)
-        if: vars.VOX_PACKS_OFFICIAL_KEY == ''
-        # a signed manifest that nobody can check fails the job, so one never goes in unverified
-        run: |
-          shopt -s nullglob
-          files=(data/packs/*.signed)
-          if (( ${#files[@]} )); then
-            echo "::error::data/packs holds signed manifests but VOX_PACKS_OFFICIAL_KEY is not set, so they cannot be verified."
-            exit 1
-          fi
-          echo "::notice::Signed pack manifests are not verified. Set the repository variable VOX_PACKS_OFFICIAL_KEY to the official public key (hex)."
       - name: Clippy script self-test
         run: bash tools/ci/clippy_new.sh --self-test
       - name: Clippy warnings on added lines

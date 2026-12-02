@@ -17,7 +17,7 @@ use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats};
 use bevy::prelude::{DetectChanges, NonSendMut, Res, Resource};
 use vox_core::pack::{
     Entry, HighWater, Kind, Manifest, PackId, PackRef, PackUse, Trust, Verified, accepts, check_file, check_uses,
-    key_from_hex, key_hex, verify, verify_list, MAX_BODY_BYTES, MAX_LIST_BYTES, MAX_MARK_BYTES,
+    key_from_hex, key_hex, official_key, verify, verify_list, MAX_BODY_BYTES, MAX_LIST_BYTES, MAX_MARK_BYTES,
 };
 
 use crate::detail::Detail;
@@ -520,10 +520,6 @@ impl PackFetch {
     }
 }
 
-/// The built-in official key (resource-packs.md, sections 4 and 6). It is not built in yet (step
-/// R2.4), so no pack is fetched: a world that names packs gets a note that says so.
-pub const OFFICIAL_KEY: Option<[u8; 32]> = None;
-
 /// The most bytes one world's packs may take together. A first guess to measure (resource-packs.md,
 /// section 9). The browser holds every byte in memory, so it gets less.
 #[cfg(target_arch = "wasm32")]
@@ -568,7 +564,7 @@ fn load_high(path: Option<&Path>) -> Result<HighWater, String> {
 /// in use. It is a non-send resource, since the browser's fetcher holds `Rc`s. [`drive_packs`] feeds
 /// it the list and polls it each frame.
 pub struct PackDriver {
-    /// the built-in official key, if any (see [`OFFICIAL_KEY`])
+    /// the built-in official key (`vox_core::pack::official_key`), or None in a test with no official key
     official: Option<[u8; 32]>,
     fetcher: Box<dyn Fetcher>,
     cache: Box<dyn Cache>,
@@ -609,19 +605,19 @@ impl PackDriver {
     pub fn desktop(fetcher: Box<dyn Fetcher>) -> PackDriver {
         let root = files::user_dir().join("cache");
         let cache = DiskCache::new(root.join("packs"));
-        let mut d = PackDriver::new(OFFICIAL_KEY, fetcher, Box::new(cache), Some(root.join("high-water.txt")));
+        let mut d = PackDriver::new(Some(official_key()), fetcher, Box::new(cache), Some(root.join("high-water.txt")));
         d.list_cache = Some(root.join("packs").join("publishers"));
         d
     }
 
     /// The driver for the browser: nothing is kept across visits, and no mark is written.
     pub fn browser(fetcher: Box<dyn Fetcher>) -> PackDriver {
-        PackDriver::new(OFFICIAL_KEY, fetcher, Box::new(NoCache), None)
+        PackDriver::new(Some(official_key()), fetcher, Box::new(NoCache), None)
     }
 
     /// A world's list, or the empty one after a `Travel`. The first non-empty list starts the fetch;
     /// later ones are handed to it ([`PackFetch::set_uses`] forgets what the new list drops). With
-    /// no official key built in, nothing starts.
+    /// no official key (only a test driver has none), nothing starts.
     pub fn set_list(&mut self, uses: &[PackUse], px: u32, fmt: PackFormat) {
         self.reported = false;
         if let Some(f) = self.fetch.as_mut() {

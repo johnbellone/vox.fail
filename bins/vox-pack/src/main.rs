@@ -44,7 +44,7 @@ use vox_core::{
 const USAGE: &str = "usage:
   vox-pack build <dir> --name <n> --version <v> --publisher <hex> [--out <file>]
   vox-pack list [--unsigned] <file>
-  vox-pack verify [--unsigned] [--official --official-key <hex>] <file> [<dir>]
+  vox-pack verify [--unsigned] [--official [--official-key <hex>]] <file> [<dir>]
   vox-pack sign <manifest> --key <file>
   vox-pack keygen --out <file>
   vox-pack publishers sign --key <file> <list.txt> [--previous <signed list>] [--out <file>]
@@ -206,10 +206,10 @@ fn list_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
 fn verify_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
     let o = parse(args)?;
     reject_unless(&o, "verify", &["--unsigned", "--official", "--official-key"])?;
-    // The official key is not built in yet (step R2.4), so --official takes it by hand.
+    // --official checks against the built-in official key; --official-key replaces it (a test key)
     let official = match (o.official, &o.official_key) {
         (true, Some(hex)) => Some(pack::key_from_hex(hex).map_err(|e| usage(&e))?),
-        (true, None) => return Err(usage("--official needs --official-key <hex> until the official key is built in")),
+        (true, None) => Some(pack::official_key()),
         (false, Some(_)) => return Err(usage("--official-key needs --official")),
         (false, None) => None,
     };
@@ -1257,7 +1257,7 @@ mod tests {
         assert!(matches!(list_cmd(words(&["--name", "x", "a.manifest"])), Err(Stop::Usage(_))));
         assert!(matches!(build_cmd(words(&["dir", "--name", "x"])), Err(Stop::Usage(_))), "no --version");
         assert!(matches!(build_cmd(words(&["dir", "--unsigned"])), Err(Stop::Usage(_))));
-        assert!(matches!(verify_cmd(words(&["--official", "a.manifest"])), Err(Stop::Usage(_))), "no key");
+        assert!(matches!(verify_cmd(words(&["--official", "--official-key", "zz", "a.manifest"])), Err(Stop::Usage(_))), "a bad key");
         assert!(matches!(verify_cmd(words(&["--official-key", "00", "a.manifest"])), Err(Stop::Usage(_))));
         assert!(matches!(verify_cmd(words(&["--bogus", "a.manifest"])), Err(Stop::Usage(_))));
         assert!(matches!(verify_cmd(words(&[])), Err(Stop::Usage(_))), "no file");

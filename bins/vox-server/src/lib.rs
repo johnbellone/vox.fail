@@ -160,9 +160,10 @@ pub struct Config {
     /// the folder of signed packs a world's references load from (packs.rs). None: no folder (an
     /// in-memory world). Set by `flags::apply`: `--packs <dir>`, else `<db>.packs` beside the database.
     pub packs: Option<PathBuf>,
-    /// the official key that signs the official packs (`vox`, `vox-textures`). None until step R2.4
-    /// builds the built-in key in: then the defaults are skipped, and a world that lists packs
-    /// does not open. Set by `flags::apply`: `--packs-official-key <hex>`.
+    /// the official key that signs the official packs (`vox`, `vox-textures`): the built-in key
+    /// (`vox_core::pack::official_key`) by default. None skips the defaults, and a world that lists
+    /// packs does not open. `flags::apply` overrides it with `--packs-official-key <hex>` (tests and
+    /// local play with another key).
     pub official_key: Option<[u8; 32]>,
     /// `--packs-allow-loopback`: the packs' fetching may reach loopback addresses, over http too
     /// (local play; packs.rs, resource-packs.md section 10). Set by `flags::apply`.
@@ -235,7 +236,7 @@ impl Config {
             editors_all: false,
             props: PathBuf::from("data/props"),
             packs: None,
-            official_key: None,
+            official_key: Some(vox_core::pack::official_key()),
             packs_allow_loopback: false,
             ways: None,
             view_radius_m: 128.0,

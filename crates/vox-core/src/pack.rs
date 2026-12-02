@@ -403,6 +403,17 @@ pub const SUCCESSION_DOMAIN: &[u8] = b"vox-succession-v1\0";
 /// The built-in official prefix (section 7): `vox` and `vox-*` are official packs only.
 pub const OFFICIAL_PREFIX: &str = "vox";
 
+/// The official publisher's public key, 64 lower-case hex digits (section 5, step R2.4). Its private
+/// half is a key file on the owner's machine, offline: it is never in the repository, never in CI and
+/// never read by any program here. CI only verifies signed files against this public half.
+pub const OFFICIAL_KEY_HEX: &str = "7e035f8bfce50439d8fd82879a3cc8a3f9c74697c81834d7cf99fa750ceca870";
+
+/// The built-in official key as bytes. [`OFFICIAL_KEY_HEX`] is checked by the test `official` to be
+/// 64 lower-case hex digits, so the parse cannot fail at run time.
+pub fn official_key() -> [u8; 32] {
+    key_from_hex(OFFICIAL_KEY_HEX).expect("OFFICIAL_KEY_HEX is 64 lower-case hex digits")
+}
+
 // The caps on the list are chosen here (section 5 gives none); the document follows the code.
 
 /// The most bytes a publisher list file may take, signature included.
@@ -1933,5 +1944,19 @@ mod refs {
         assert!(HighWater::from_text("not a mark\n").is_err());
         assert!(HighWater::from_text(&text.replace(" 3\n", " 03\n")).is_err());
         assert!(HighWater::from_text(&format!("{text}{text}")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod official {
+    use super::*;
+
+    /// The built-in key is 64 lower-case hex digits and a valid Ed25519 point, so the parse in
+    /// [`official_key`] cannot fail and a signature check against it is not refused for its bytes.
+    #[test]
+    fn official() {
+        let key = official_key();
+        assert_eq!(key_hex(&key), OFFICIAL_KEY_HEX);
+        assert!(VerifyingKey::from_bytes(&key).is_ok(), "the built-in key is not an Ed25519 point");
     }
 }

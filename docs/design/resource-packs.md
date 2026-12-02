@@ -514,6 +514,7 @@ of 0.
    Change: `crates/vox-core/src/pack.rs` (`OFFICIAL_KEY_HEX` and `official_key()`; a test that
    it parses; a doc comment saying the private half is offline).
    Acceptance: `cargo test -p vox-core pack::official` -> ok.
+   Done: the built-in key is `OFFICIAL_KEY_HEX` in `vox-core`; the server, the directory, `vox-pack` and CI use it by default (the flags remain as overrides).
 
 ### R3: the server loads the packs a level names
 
