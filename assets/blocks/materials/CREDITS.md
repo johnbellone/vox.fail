@@ -70,12 +70,29 @@ All the block materials here are CC0 1.0 (no rights reserved). Each row names wh
 | emerald_block | variant | marble_white | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | emerald_ore | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | fire_hearth | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_black_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_blue_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_brown_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | glass_clear | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_cyan_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_green_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_grey_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_light_blue_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_light_grey_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_lime_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_magenta_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_orange_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_pink_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_purple_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_red_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_white_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_yellow_tint | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | gold_ore | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | gold_plate | ambientcg | Metal034 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | granite_pink | ambientcg | Granite001A | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | grass_meadow | ambientcg | Grass004 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | gravel_pebbles | ambientcg | Gravel023 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
+| ice_clear | variant | glass_clear | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | ice_dense | ambientcg | Ice003 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | iron_ore | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | iron_plate | ambientcg | Metal041A | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |

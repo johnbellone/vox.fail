@@ -10,6 +10,7 @@ start, so a tile can be repainted in any paint program; keep it tiling (wrap-aro
 same size. data/blocks.json says which tiles each block uses on top, sides and bottom.
 
     python3 tools/assets/build_blocks.py                    # (re)make every tile
+    python3 tools/assets/build_blocks.py --tinted           # only the 16 glass_<colour> tiles and ice
     python3 tools/assets/build_blocks.py --sheet out.png    # and a contact sheet to look at
 """
 import json
@@ -557,6 +558,72 @@ def lumen(seed=281):
     return rgb, norm(swirl) * 0.2 + 0.7, None, glow
 
 
+# The 16 colour sets of tinted glass (block-catalogue 3.6 and 3.7), sRGB.
+GLASS_COLOURS = {
+    "white": (240, 240, 240), "light_grey": (170, 170, 170), "grey": (100, 100, 100),
+    "black": (35, 35, 38), "brown": (120, 80, 50), "red": (170, 45, 40), "orange": (225, 120, 40),
+    "yellow": (230, 200, 60), "lime": (130, 190, 50), "green": (70, 110, 40), "cyan": (40, 140, 150),
+    "light_blue": (100, 160, 220), "blue": (50, 70, 170), "purple": (120, 55, 160),
+    "magenta": (180, 70, 170), "pink": (225, 140, 170),
+}
+# The glass that the tints are made from: the same seed as the own glass material (build_materials
+# --kind glass --seed 141), so a tinted tile and its variant agree.
+GLASS_SEED = 141
+# How much more opaque a dark tinted glass is (its alpha gains this times how dark the colour is).
+GLASS_DARK_ALPHA = 0.25
+# Ice's pale blue-white, sRGB. A choice made by eye, not taken from any source.
+ICE_SRGB = (206, 232, 250)
+
+
+def srgb_to_linear(c):
+    c = np.asarray(c, dtype=float)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def linear_to_srgb(lin):
+    lin = np.clip(lin, 0, 1)
+    return np.where(lin <= 0.0031308, lin * 12.92, 1.055 * lin ** (1 / 2.4) - 0.055)
+
+
+def glass_tint(target):
+    """The variant tint for one colour: linear(target) over the glass's linear average, clamped to 0..2.
+    The average is taken the way build_materials reads it (8-bit values, through the sRGB curve, then
+    the mean), so the tile and the material's variant agree."""
+    rgb, _, _ = glass(GLASS_SEED)
+    avg = srgb_to_linear(np.round(rgb * 255) / 255).reshape(-1, 3).mean(axis=0)
+    return np.clip(srgb_to_linear(np.array(target) / 255) / avg, 0, 2)
+
+
+def glass_tinted(target, seed=GLASS_SEED):
+    """The clear glass tinted to one colour. The tint multiplies the glass in linear light, as the
+    shader multiplies a variant's colour; the alpha is kept, and a dark colour is a little more opaque."""
+    rgb, h, alpha = glass(seed)
+    tint = glass_tint(target)
+    out = linear_to_srgb(srgb_to_linear(rgb) * tint)
+    lum = float(srgb_to_linear(np.array(target) / 255) @ np.array([0.2126, 0.7152, 0.0722]))
+    alpha = np.clip(alpha + GLASS_DARK_ALPHA * (1 - lum), 0, 1)
+    return out, h, alpha
+
+
+def ice(seed=301):
+    # Clear ice: pale blue-white, about 60 per cent opaque, with faint cracks along some cell edges.
+    # The cracks are lighter and more opaque, and sit lower in the height map.
+    base = fbm(seed, 1.8)
+    fine = fbm(seed + 1, 0.8)
+    f1, f2, _ = voronoi(seed + 2, 9)
+    edge = np.clip(1 - (f2 - f1) / 1.2, 0, 1)
+    crack = edge * np.clip((fbm(seed + 3, 1.0) - 0.5) * 4, 0, 1)
+    rgb = ramp(base * 0.6 + fine * 0.4, [(0, (190, 218, 240)), (0.5, ICE_SRGB), (1, (236, 246, 255))])
+    rgb = np.clip(rgb + crack[..., None] * 0.1, 0, 1)
+    alpha = np.clip(0.6 + 0.04 * (fine - 0.5) + 0.2 * crack, 0, 1)
+    h = norm(base * 0.5 + fine * 0.5 - crack * 0.5)
+    return rgb, h, alpha
+
+
+# The tiles that are made from the glass and the ice above (only with --tinted, or with everything).
+TINTED = {f"glass_{name}": (lambda target=target: glass_tinted(target)) for name, target in GLASS_COLOURS.items()}
+TINTED["ice"] = ice
+
 TILES = {
     "dirt": dirt,
     "grass_top": grass_top,
@@ -602,12 +669,13 @@ def save(name, out):
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    for name, fn in TILES.items():
+    makers = TINTED if "--tinted" in sys.argv else {**TILES, **TINTED}
+    for name, fn in makers.items():
         save(name, fn())
         print("tile", name)
     if "--sheet" in sys.argv:
         path = sys.argv[sys.argv.index("--sheet") + 1]
-        names = list(TILES)
+        names = list(makers)
         cols = 5
         rows = (len(names) + cols - 1) // cols
         S = N * 2

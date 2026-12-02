@@ -126,6 +126,23 @@
     { "name": "clay_purple", "material": "clay_purple", "top": "clay_purple", "roughness": 0.25, "bump": 0.3, "group": "colour" },
     { "name": "clay_magenta", "material": "clay_magenta", "top": "clay_magenta", "roughness": 0.25, "bump": 0.3, "group": "colour" },
     { "name": "clay_pink", "material": "clay_pink", "top": "clay_pink", "roughness": 0.25, "bump": 0.3, "group": "colour" },
-    { "name": "plain_clay", "material": "plain_clay", "top": "plain_clay", "roughness": 0.85, "bump": 0.8, "group": "colour" }
+    { "name": "plain_clay", "material": "plain_clay", "top": "plain_clay", "roughness": 0.85, "bump": 0.8, "group": "colour" },
+    { "name": "glass_white", "material": "glass_white_tint", "top": "glass_white", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_light_grey", "material": "glass_light_grey_tint", "top": "glass_light_grey", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_grey", "material": "glass_grey_tint", "top": "glass_grey", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_black", "material": "glass_black_tint", "top": "glass_black", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_brown", "material": "glass_brown_tint", "top": "glass_brown", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_red", "material": "glass_red_tint", "top": "glass_red", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_orange", "material": "glass_orange_tint", "top": "glass_orange", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_yellow", "material": "glass_yellow_tint", "top": "glass_yellow", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_lime", "material": "glass_lime_tint", "top": "glass_lime", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_green", "material": "glass_green_tint", "top": "glass_green", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_cyan", "material": "glass_cyan_tint", "top": "glass_cyan", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_light_blue", "material": "glass_light_blue_tint", "top": "glass_light_blue", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_blue", "material": "glass_blue_tint", "top": "glass_blue", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_purple", "material": "glass_purple_tint", "top": "glass_purple", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_magenta", "material": "glass_magenta_tint", "top": "glass_magenta", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "glass_pink", "material": "glass_pink_tint", "top": "glass_pink", "roughness": 0.05, "bump": 0.3, "glass": true, "group": "glass" },
+    { "name": "ice", "material": "ice_clear", "top": "ice", "roughness": 0.05, "bump": 0.4, "glass": true, "group": "natural" }
   ]
 }

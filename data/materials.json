@@ -2650,6 +2650,363 @@
         0.415,
         0.636
       ]
+    },
+    {
+      "average": [
+        0.871216,
+        0.871097,
+        0.871315
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_white_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 130,
+      "soak": 0.0,
+      "tint": [
+        1.289,
+        1.1,
+        1.028
+      ]
+    },
+    {
+      "average": [
+        0.402152,
+        0.402288,
+        0.401754
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_light_grey_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 131,
+      "soak": 0.0,
+      "tint": [
+        0.595,
+        0.508,
+        0.474
+      ]
+    },
+    {
+      "average": [
+        0.127742,
+        0.127497,
+        0.127137
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_grey_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 132,
+      "soak": 0.0,
+      "tint": [
+        0.189,
+        0.161,
+        0.15
+      ]
+    },
+    {
+      "average": [
+        0.016897,
+        0.01663,
+        0.019494
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_black_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 133,
+      "soak": 0.0,
+      "tint": [
+        0.025,
+        0.021,
+        0.023
+      ]
+    },
+    {
+      "average": [
+        0.187896,
+        0.079983,
+        0.032208
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_brown_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 134,
+      "soak": 0.0,
+      "tint": [
+        0.278,
+        0.101,
+        0.038
+      ]
+    },
+    {
+      "average": [
+        0.402152,
+        0.026133,
+        0.02119
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_red_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 135,
+      "soak": 0.0,
+      "tint": [
+        0.595,
+        0.033,
+        0.025
+      ]
+    },
+    {
+      "average": [
+        0.752936,
+        0.187682,
+        0.02119
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_orange_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 136,
+      "soak": 0.0,
+      "tint": [
+        1.114,
+        0.237,
+        0.025
+      ]
+    },
+    {
+      "average": [
+        0.791461,
+        0.577299,
+        0.044922
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_yellow_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 137,
+      "soak": 0.0,
+      "tint": [
+        1.171,
+        0.729,
+        0.053
+      ]
+    },
+    {
+      "average": [
+        0.223042,
+        0.514739,
+        0.032208
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_lime_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 138,
+      "soak": 0.0,
+      "tint": [
+        0.33,
+        0.65,
+        0.038
+      ]
+    },
+    {
+      "average": [
+        0.061506,
+        0.156005,
+        0.02119
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_green_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 139,
+      "soak": 0.0,
+      "tint": [
+        0.091,
+        0.197,
+        0.025
+      ]
+    },
+    {
+      "average": [
+        0.020952,
+        0.262121,
+        0.30513
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_cyan_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 140,
+      "soak": 0.0,
+      "tint": [
+        0.031,
+        0.331,
+        0.36
+      ]
+    },
+    {
+      "average": [
+        0.127742,
+        0.351606,
+        0.71536
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_light_blue_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 141,
+      "soak": 0.0,
+      "tint": [
+        0.189,
+        0.444,
+        0.844
+      ]
+    },
+    {
+      "average": [
+        0.031767,
+        0.060977,
+        0.401754
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_blue_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 142,
+      "soak": 0.0,
+      "tint": [
+        0.047,
+        0.077,
+        0.474
+      ]
+    },
+    {
+      "average": [
+        0.187896,
+        0.038011,
+        0.351747
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_purple_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 143,
+      "soak": 0.0,
+      "tint": [
+        0.278,
+        0.048,
+        0.415
+      ]
+    },
+    {
+      "average": [
+        0.456222,
+        0.060977,
+        0.401754
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_magenta_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 144,
+      "soak": 0.0,
+      "tint": [
+        0.675,
+        0.077,
+        0.474
+      ]
+    },
+    {
+      "average": [
+        0.752936,
+        0.262121,
+        0.401754
+      ],
+      "bump": 0.3,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "glass_pink_tint",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 145,
+      "soak": 0.0,
+      "tint": [
+        1.114,
+        0.331,
+        0.474
+      ]
+    },
+    {
+      "average": [
+        0.617083,
+        0.806952,
+        0.956074
+      ],
+      "bump": 0.4,
+      "glow": 0.0,
+      "layer": 23,
+      "metallic": 0.0,
+      "name": "ice_clear",
+      "of": "glass_clear",
+      "relief": 0.0,
+      "slot": 146,
+      "soak": 0.0,
+      "tint": [
+        0.913,
+        1.019,
+        1.128
+      ]
     }
   ],
   "version": 1
