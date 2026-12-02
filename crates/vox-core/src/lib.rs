@@ -4,6 +4,7 @@
 //! - [`ray`]: which block the crosshair is on (a voxel walk).
 //! - [`body`]: moving a box through the blocks (walking, falling, bumping into walls).
 //! - [`circuit`]: how charge moves through blocks in a tick (the solver, its rules and timers).
+//! - [`reaction`]: the data-driven table of reactions (`data/reactions.json`): its checks and predicates.
 //! - [`level`]: reading a level file (boxes of blocks) into a world.
 //! - [`wire`]: the messages between a world server and its players.
 //! - [`auth`]: sign-in tokens from the directory, checked by world servers.
@@ -39,6 +40,7 @@ pub mod pack;
 pub mod plants;
 pub mod portal;
 pub mod predict;
+pub mod reaction;
 pub mod ray;
 pub mod relief;
 pub mod rescale;
