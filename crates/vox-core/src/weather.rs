@@ -191,6 +191,23 @@ const SNOW_FILL_SECS: f32 = 1200.0;
 /// Snow melts (a share of full, a second) per degree above 0.5 °C: a full cover goes in about
 /// fifteen minutes at +5 °C, which is 4.5 degrees above the line.
 const MELT_PER_DEG: f32 = 1.0 / (900.0 * 4.5);
+/// A planet tile's catch-up (`Weather::catch_up`) walks the closed time in steps of this many
+/// planet seconds, and looks back at most a week: a longer closed time keeps only the last week's.
+const CATCH_UP_STEP: f64 = 600.0;
+const CATCH_UP_MAX: f64 = 7.0 * 86_400.0;
+/// A catch-up reads the planet's sky on a coarse grid of this many columns a side, 16 reads a step
+/// on any grid: a week on a full 32 × 32 grid would be about a million reads otherwise, on every open.
+const CATCH_UP_SAMPLES: usize = 4;
+
+/// The column a catch-up reads for coarse block `a` of `m` blocks over `n` columns: the block's middle.
+fn coarse_column(n: usize, m: usize, a: usize) -> usize {
+    ((2 * a + 1) * n / (2 * m)).min(n - 1)
+}
+
+/// The coarse block (of `m`) that column `i` of `n` is in.
+fn coarse_block(n: usize, m: usize, i: usize) -> usize {
+    (i * m / n).min(m - 1)
+}
 
 /// How fast puddles dry (a share of full, a second) in air this warm (°C), this damp (0-1) and
 /// this windy (m/s). Frozen ones barely do.
@@ -427,6 +444,14 @@ impl Weather {
         }
     }
 
+    /// The map block a grid column is centred on, for a forcing whose corner is `corner`.
+    fn column_block(&self, corner: [i32; 2], i: usize, k: usize) -> (i32, i32) {
+        // map blocks: the cell's size in metres over a block's length
+        let x = corner[0] + ((i as f32 + 0.5) * self.cell[0] / BLOCK_M).round() as i32;
+        let z = corner[1] + ((k as f32 + 0.5) * self.cell[2] / BLOCK_M).round() as i32;
+        (x, z)
+    }
+
     /// Works the column targets out again once they are `every` seconds old, or when missing.
     fn refresh_columns_if_due(&mut self) {
         let Some(f) = &self.forcing else { return };
@@ -449,9 +474,7 @@ impl Weather {
         let mut col_ground = Vec::with_capacity(self.nx * self.nz);
         for k in 0..self.nz {
             for i in 0..self.nx {
-                // map blocks: the cell's size in metres over a block's length
-                let x = f.corner[0] + ((i as f32 + 0.5) * self.cell[0] / BLOCK_M).round() as i32;
-                let z = f.corner[1] + ((k as f32 + 0.5) * self.cell[2] / BLOCK_M).round() as i32;
+                let (x, z) = self.column_block(f.corner, i, k);
                 let raw = f.sky.sky(x, z, t).climate;
                 let ground = (if raw.ground.is_finite() { raw.ground } else { 0.0 }) + sea;
                 col.push(Climate { ground, ..raw.sane() });
@@ -589,6 +612,67 @@ impl Weather {
         self.puddles(dt);
         self.snowpack(dt);
         self.time += dt as f64;
+    }
+
+    /// Brings the snow and puddles up to planet time `to_t`, as if a forced weather had run on from
+    /// planet time `from_t`: a planet's tile that was closed snowed and rained while nobody was
+    /// there. Walks at most a week back (`CATCH_UP_MAX`) in steps of `CATCH_UP_STEP`. The planet's
+    /// sky is read on a coarse grid of `CATCH_UP_SAMPLES` by `CATCH_UP_SAMPLES` columns (the middle
+    /// of each block of columns), and each column takes the reading of the block it is in: its rain
+    /// (mm/h) and whether it falls as snow, and the air just above the ground, under the same rules
+    /// and constants as `snowpack` and `puddles`, so a short catch-up and a long run agree in kind.
+    /// The air itself is not moved on. Pure: no clock.
+    /// Without forcing, or with `to_t` not after `from_t`, it does nothing.
+    pub fn catch_up(&mut self, from_t: f64, to_t: f64) {
+        let Some(f) = &self.forcing else { return };
+        if !from_t.is_finite() || !to_t.is_finite() || to_t <= from_t {
+            return;
+        }
+        let (sky, corner) = (f.sky.clone(), f.corner);
+        let start = from_t.max(to_t - CATCH_UP_MAX);
+        let steps = ((to_t - start) / CATCH_UP_STEP).ceil() as u64;
+        // the lowest layer, as `substep` reads it
+        let air_height = self.height(0);
+        let wind_scale = self.profile(0);
+        let (sx, sz) = (CATCH_UP_SAMPLES.min(self.nx), CATCH_UP_SAMPLES.min(self.nz));
+        // one reading a coarse block a step, rows of x within rows of z: climate, rain, snow
+        let mut samples: Vec<(Climate, f32, bool)> = Vec::with_capacity(sx * sz);
+        for n in 0..steps {
+            let t = start + n as f64 * CATCH_UP_STEP;
+            let dt = (to_t - t).min(CATCH_UP_STEP) as f32;
+            samples.clear();
+            for b in 0..sz {
+                for a in 0..sx {
+                    let (x, z) = self.column_block(corner, coarse_column(self.nx, sx, a), coarse_column(self.nz, sz, b));
+                    let s = sky.sky(x, z, t);
+                    let rain = if s.rain.is_finite() { s.rain.max(0.0) } else { 0.0 };
+                    samples.push((s.climate.sane(), rain, s.snow));
+                }
+            }
+            for k in 0..self.nz {
+                for i in 0..self.nx {
+                    let (c, rain, falls_snow) = samples[coarse_block(self.nz, sz, k) * sx + coarse_block(self.nx, sx, i)];
+                    let air = c.temperature - 0.0065 * air_height;
+                    let col = k * self.nx + i;
+                    // snow builds in falling snow and melts in air above the line (`snowpack`)
+                    let change = if falls_snow && rain > 0.05 {
+                        rain / SNOW_RAIN / SNOW_FILL_SECS * dt
+                    } else if air > 0.5 {
+                        -(air - 0.5) * MELT_PER_DEG * dt
+                    } else {
+                        0.0
+                    };
+                    let snow = self.snow[col] + change;
+                    self.snow[col] = if snow.is_finite() { snow.clamp(0.0, 1.0) } else { 0.0 };
+                    // rain fills the dips and the air dries them (`puddles`)
+                    let w = c.wind();
+                    let wind = w[0].hypot(w[1]) * wind_scale;
+                    let fill = rain / FILL_RAIN / FILL_SECS;
+                    let g = self.ground[col] + (fill - drying(air, c.humidity.clamp(0.0, 1.0), wind)) * dt;
+                    self.ground[col] = if g.is_finite() { g.clamp(0.0, 1.0) } else { 0.0 };
+                }
+            }
+        }
     }
 
     /// Rain fills the ground's dips; warm, dry, windy air empties them (step 6).
@@ -1272,6 +1356,19 @@ mod tests {
         println!("100 steps of 2 s, 32x10x32: plain {:.1} ms, forced by a 200x200 planet {:.1} ms", plain_s * 1e3, forced_s * 1e3);
     }
 
+    /// A week's catch-up on a server's 32 × 32 grid, under the real Formula on a 200 × 200 planet.
+    #[test]
+    #[ignore = "timing: cargo test --release -p vox-core week_catch_up -- --ignored --nocapture"]
+    fn week_catch_up_timing() {
+        let planet = Arc::new(Planet::new(7, [200, 200], Params::default()).unwrap());
+        let mut w = Weather::new(Climate::default(), 7);
+        w.set_forcing(Some(Forcing { sky: Arc::new(Formula { planet }), corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        let started = std::time::Instant::now();
+        w.catch_up(0.0, 7.0 * 86_400.0);
+        let took = started.elapsed();
+        println!("a week's catch-up on 32x32 columns (16 sky reads a step): {took:?}");
+    }
+
     #[test]
     fn air_comes_in_at_an_open_edge_as_the_edge_columns_target() {
         // 10 m/s to the east: the air at the west edge comes from beyond it
@@ -1570,3 +1667,115 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod catch_up_tests {
+    //! `Weather::catch_up`: a planet tile that was closed gets the snow and puddles its planet's
+    //! weather would have left. The sky is a fake (one sky everywhere, counting its calls).
+
+    use super::*;
+    use crate::planet::{PlanetWeather, Sky};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// One sky everywhere: `temperature` °C, `rain` mm/h, and that rain as snow when `snow`.
+    struct Fixed {
+        temperature: f32,
+        rain: f32,
+        snow: bool,
+        calls: AtomicUsize,
+    }
+
+    impl Fixed {
+        fn new(temperature: f32, rain: f32, snow: bool) -> Arc<Fixed> {
+            Arc::new(Fixed { temperature, rain, snow, calls: AtomicUsize::new(0) })
+        }
+    }
+
+    impl PlanetWeather for Fixed {
+        fn sky(&self, _x: i32, _z: i32, _t: f64) -> Sky {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let climate = Climate { temperature: self.temperature, ..Default::default() };
+            Sky { climate, cloud: 0.0, rain: self.rain, snow: self.snow, storm: 0.0, blizzard: 0.0, lightning: 0.0, sun: 0.0 }
+        }
+    }
+
+    /// A small forced weather (4 × 4 columns) under `sky`, dry at the start.
+    fn forced(sky: Arc<dyn PlanetWeather>) -> Weather {
+        let mut w = Weather::with_grid(Climate::default(), 7, [4, 4, 4], [8.0, 5.0, 8.0], [-16.0, -16.0]);
+        w.set_forcing(Some(Forcing { sky, corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        w.snow.iter_mut().for_each(|s| *s = 0.0);
+        w
+    }
+
+    #[test]
+    fn six_hours_of_snow_at_minus_five_cover_every_column() {
+        let sky = Fixed::new(-5.0, 1.0, true);
+        let mut w = forced(sky.clone());
+        w.catch_up(0.0, 6.0 * 3600.0);
+        assert!(w.snow.iter().all(|&s| s > 0.0), "{:?}", w.snow);
+        assert!(w.snow.iter().all(|&s| s <= 1.0));
+        assert!(w.ground.iter().all(|&g| g > 0.0), "rain should fill the dips too: {:?}", w.ground);
+    }
+
+    #[test]
+    fn two_days_of_thaw_clear_the_snow_and_dry_the_ground() {
+        let mut w = forced(Fixed::new(-5.0, 1.0, true));
+        w.catch_up(0.0, 6.0 * 3600.0);
+        // the same columns, now at +10 °C with no rain: the sky is swapped in the forcing
+        if let Some(f) = w.forcing.as_mut() {
+            f.sky = Fixed::new(10.0, 0.0, false);
+        }
+        w.catch_up(6.0 * 3600.0, 6.0 * 3600.0 + 2.0 * 86_400.0);
+        assert!(w.snow.iter().all(|&s| s == 0.0), "{:?}", w.snow);
+        assert!(w.ground.iter().all(|&g| g == 0.0), "{:?}", w.ground);
+    }
+
+    #[test]
+    fn a_year_costs_no_more_sky_than_a_week() {
+        // `forced` samples each column once at setup: the counts start after that
+        let week = Fixed::new(-5.0, 1.0, true);
+        let mut a = forced(week.clone());
+        week.calls.store(0, Ordering::Relaxed);
+        a.catch_up(0.0, 7.0 * 86_400.0);
+        let year = Fixed::new(-5.0, 1.0, true);
+        let mut b = forced(year.clone());
+        year.calls.store(0, Ordering::Relaxed);
+        b.catch_up(0.0, 365.0 * 86_400.0);
+        let (w, y) = (week.calls.load(Ordering::Relaxed), year.calls.load(Ordering::Relaxed));
+        // 16 coarse samples, one sky each, 10-minute steps over a week: 1008 steps
+        assert_eq!(w, 16 * 1008);
+        assert_eq!(y, w, "a year's catch-up must look back a week at most");
+    }
+
+    #[test]
+    fn a_full_grid_reads_the_sky_on_the_coarse_grid_only() {
+        // 16 × 16 columns: 16 reads a step, not one per column (256 a step)
+        let sky = Fixed::new(-5.0, 1.0, true);
+        let mut w = Weather::with_grid(Climate::default(), 7, [16, 4, 16], [8.0, 5.0, 8.0], [-64.0, -64.0]);
+        w.set_forcing(Some(Forcing { sky: sky.clone(), corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        w.snow.iter_mut().for_each(|s| *s = 0.0);
+        sky.calls.store(0, Ordering::Relaxed);
+        w.catch_up(0.0, 7.0 * 86_400.0);
+        assert_eq!(sky.calls.load(Ordering::Relaxed), 16 * 1008);
+        assert!(w.snow.iter().all(|&s| s > 0.0), "every column is in the snowing block: {:?}", w.snow);
+    }
+
+    #[test]
+    fn without_forcing_nothing_changes() {
+        let mut w = Weather::with_grid(Climate::default(), 7, [4, 4, 4], [8.0, 5.0, 8.0], [-16.0, -16.0]);
+        w.snow.iter_mut().for_each(|s| *s = 0.5);
+        w.ground.iter_mut().for_each(|g| *g = 0.25);
+        let before = (w.snow.clone(), w.ground.clone());
+        w.catch_up(0.0, 86_400.0);
+        assert_eq!((w.snow, w.ground), before);
+    }
+
+    #[test]
+    fn a_time_not_after_the_start_changes_nothing() {
+        let mut w = forced(Fixed::new(-5.0, 1.0, true));
+        w.catch_up(100.0, 100.0);
+        w.catch_up(100.0, 50.0);
+        assert!(w.snow.iter().all(|&s| s == 0.0));
+    }
+}

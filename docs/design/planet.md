@@ -268,8 +268,9 @@ pub struct Sky { climate: Climate, cloud, rain, snow: bool, storm, blizzard, lig
   -512 blocks on the 256 m grid). The target goes through `Climate::sane`, with its ground kept as
   the planet gives it (a planet's ground runs past `sane`'s ±100 m). Targets are worked out again
   every `every` (10 s) of weather time, at planet time `t0 + time`. The server attaches it in
-  `weather_from` (`bins/vox-server/src/world.rs`) before the first step, and again when the
-  weather restarts from its settings; `t0` is the planet time of that moment.
+  `weather_from` (`bins/vox-server/src/world.rs`) and again when the weather restarts from its
+  settings. It sets `t0` after the prestep (`VOX_WEATHER_PRESTEP`, 120 s by default), so
+  `t0 + time` is the planet's time now and the sky is not read a prestep ahead of the clock.
 - **Open edges (built):** with forcing the grid does not wrap. Air that would come in from beyond
   an edge column is the planet's air at that column, and the pressure solve treats the edges as
   walls, so the planet's warm east edge and cold west edge are not joined. Air going out leaves
@@ -278,8 +279,10 @@ pub struct Sky { climate: Climate, cloud, rain, snow: bool, storm, blizzard, lig
   in m), and the air's pressure and height are measured from it, so the 50 m of air follows hills.
 - **Not built:** over the link, neighbours swapping edge columns (`vox-7jh.2`'s weather part).
   A link carries only a heartbeat today.
-- **Client (next bead):** the client does not attach a forcing yet, and keyframes do not carry
-  one (`Weather::keyframe`).
+- **Client (built):** on a planet tile the client attaches the forcing to each weather keyframe it
+  receives (`ToClient::Weather`, `vox-world`'s `client/receive.rs`), with `t0` set from the
+  keyframe's weather time. It sets the field directly, so the keyframe's air is kept. Keyframes do
+  not carry the forcing (`Weather::keyframe`).
 - **Hand-built worlds** keep the periodic grid and one climate. There is no setting for this yet.
 - **Measured:** a release test (`timing_plain_and_forced_weather`, ignored by default) takes
   about 820 ms for 100 steps of 2 s on a plain 32 × 10 × 32 grid and about 530 ms on the same grid
@@ -287,10 +290,13 @@ pub struct Sky { climate: Climate, cloud, rain, snow: bool, storm, blizzard, lig
 
 ### Severe weather in the game
 
-- **Lightning:** the local simulation turns `lightning` into strikes at seeded points on the top
-  block; a strike on something that burns lights it through the fire rules (`sim.rs`, `may_burn`
-  keeps fire out of plots its starter couldn't build in; a strike has no starter, so it never
-  starts fire in a plot).
+- **Lightning (built, with fire on):** once a second of sim time, a planet tile's strikes are the
+  sky's `lightning` (strikes per km² a minute) times the tile's area (256 m across), at most two a
+  second (`MAX_STRIKES`). Each strike is a seeded roll (32 bits, so a weak storm can strike) on a
+  column in the tile's bounds, on its top block. A strike that lands on something that burns lights
+  it through the fire rules (`sim.rs`), but never in a plot: a strike has no starter, so `may_burn`
+  keeps it out of every plot. Players within 64 m are told "Lightning struck nearby", at most once
+  every 10 s each.
 - **Blizzards** lower visibility through the existing fog (`weather::visibility`).
 - **High winds** push the flames, water and plants that already follow the wind.
 - No damage to players until health exists.
@@ -306,6 +312,15 @@ pub struct Sky { climate: Climate, cloud, rain, snow: bool, storm, blizzard, lig
 
 A tile that wakes works out its snow cover, puddles and ground wetness from the planet layer
 over the time it was stopped (integrated on a coarse time step), instead of resuming as left.
+
+As built: a tile's save records `saved_at` (unix seconds, in its `meta` table, at each save), and
+on open `Weather::catch_up` walks from the planet time then to the planet time now. The walk is at
+most a week of planet time (a longer closed time keeps only its last week), in steps of 600 planet
+seconds. The planet's sky is read on a coarse 4 × 4 grid of the columns each step (16 reads, whatever
+the grid's size), and each column takes the reading of its block. A world saved before `saved_at`
+was kept catches up nothing. Measured once, in release: a week's catch-up on a 32 × 32 grid under
+the planet's `Formula` (200 × 200 planet) takes about 27 ms (`week_catch_up_timing`, ignored by
+default).
 
 ### Later: the global simulation
 

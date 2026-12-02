@@ -1466,9 +1466,19 @@ pub fn weather_look(
         _ => {}
     }
     // ---- rain or snow round the camera
-    // a planet's storm shows as rain before the local grid has it
-    let rain = air.map_or(0.0, |a| a.rain).max(out.planet_sky.map_or(0.0, |(_, s)| s.here.rain));
-    let snow = air.is_some_and(|a| a.temperature < 0.5);
+    // a planet's storm shows as rain before the local grid has it, and falls as the planet's kind
+    // (its snow flag) where the planet's rain is the heavier; the local air's temperature decides
+    // the rest, and the planet's flag decides when there is no local air
+    let planet_here = out.planet_sky.map(|(_, s)| s.here);
+    let local_rain = air.map_or(0.0, |a| a.rain);
+    let planet_rain = planet_here.map_or(0.0, |s| s.rain);
+    let rain = local_rain.max(planet_rain);
+    let snow = match (air, planet_here) {
+        (_, Some(s)) if planet_rain > local_rain => s.snow,
+        (Some(a), _) => a.temperature < 0.5,
+        (None, Some(s)) => s.snow,
+        (None, None) => false,
+    };
     if rain > 0.15 && out.rain.is_none() {
         let mat = rains.add(RainMaterial { params: Vec4::ZERO });
         let e = commands

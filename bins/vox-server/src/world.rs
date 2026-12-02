@@ -589,7 +589,8 @@ impl WorldState {
             Some(c) if !fresh => c.sane(),
             _ => Climate::from_settings(set.get("weather"), ground),
         };
-        let weather = weather_from(climate, &set, name_seed(&cfg.name), cfg.tile.as_ref());
+        let mut weather = weather_from(climate, &set, name_seed(&cfg.name), cfg.tile.as_ref());
+        catch_up_planet(&mut weather, cfg.tile.as_ref(), meta("saved_at").and_then(|s| s.parse::<u64>().ok()), now);
         let build_palette = vox_graph::entity::build_palette(&cfg.palette);
         let rules = sim::Rules::from_palette(&cfg.palette, cfg.blocks_json.as_deref());
         let sim_seed = name_seed(&cfg.name);
@@ -941,6 +942,9 @@ impl WorldState {
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('palette', ?1)", [palette]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('seq', ?1)", [self.seq.to_string()]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sim_tick', ?1)", [self.sim_tick.to_string()]).map_err(e)?;
+        // the wall time of this save: a planet's tile catches up its weather over the time closed (`catch_up_planet`)
+        let saved_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('saved_at', ?1)", [saved_at.to_string()]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('settings', ?1)", [self.settings.clone()]).map_err(e)?;
         self.entities.write(&t)?;
         t.commit().map_err(e)?;
@@ -2179,7 +2183,8 @@ impl WorldState {
         for strike in 0..MAX_STRIKES {
             // strike k happens with the part of a whole strike that is left over after k strikes
             let chance = (per_second - f64::from(strike)).clamp(0.0, 1.0);
-            if lightning_roll(seed, tick, strike, SALT_STRIKE) >= (chance * 65_536.0) as u32 {
+            // compared with a 32-bit roll, so a chance far below one in 65,536 a second can still strike
+            if u64::from(lightning_roll(seed, tick, strike, SALT_STRIKE)) >= (chance * 4_294_967_296.0) as u64 {
                 continue;
             }
             let x = lo[0].saturating_add((lightning_roll(seed, tick, strike, SALT_COL_X) % wx) as i32);
@@ -5791,6 +5796,12 @@ fn weather_from(climate: Climate, set: &serde_json::Value, seed: u32, tile: Opti
         // one step: Weather::step cuts it into pieces of 2 s itself (exact in time, unlike
         // a loop of odd-sized steps, which leaves the clock a rounding short of its total)
         weather.step(prestep_secs());
+        // the forcing's zero was set before the prestep moved the weather's clock on: put it back, so
+        // the sky is read at the planet's time now (t0 + time), not a prestep ahead of the wall clock
+        if let (Some(planet), Some(f)) = (tile.and_then(|t| t.planet.as_ref()), weather.forcing.as_mut()) {
+            let unix_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+            f.t0 = vox_core::planet::planet_time(&planet.params, unix_s) - weather.time;
+        }
         weather
     })
 }
@@ -5803,7 +5814,7 @@ fn planet_forcing(tile: &vox_core::terrain::Tile, origin: [f32; 2]) -> Option<vo
     let unix_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let grid = |m: f32| (m / vox_core::BLOCK_M).round() as i32;
     Some(vox_core::weather::Forcing {
-        sky: std::sync::Arc::new(vox_core::planet::Formula { planet: planet.clone() }),
+        sky: planet_sky(planet),
         // saturating, as `terrain.rs` does: the tile's index comes from its world id, and the sum must not wrap
         corner: [
             tile.at[0].saturating_mul(vox_core::terrain::TILE).saturating_add(grid(origin[0])),
@@ -5812,6 +5823,34 @@ fn planet_forcing(tile: &vox_core::terrain::Tile, origin: [f32; 2]) -> Option<vo
         t0: vox_core::planet::planet_time(&planet.params, unix_s),
         every: 10.0,
     })
+}
+
+/// A planet tile's catch-up after it was closed (`Weather::catch_up`): the snow and puddles the
+/// planet's weather would have left between `saved_at` (unix seconds, the save's wall time) and
+/// `now`. Nothing for a world that is not a planet's tile, one with no air, or one saved before
+/// `saved_at` was kept.
+fn catch_up_planet(weather: &mut Option<Weather>, tile: Option<&vox_core::terrain::Tile>, saved_at: Option<u64>, now: u64) {
+    let (Some(w), Some(planet), Some(saved)) = (weather.as_mut(), tile.and_then(|t| t.planet.as_ref()), saved_at) else { return };
+    let at = |unix: u64| vox_core::planet::planet_time(&planet.params, unix as f64);
+    w.catch_up(at(saved), at(now));
+}
+
+/// The planet's sky over a tile: the planet's own (`Formula`). A test puts its own sky in place
+/// (`TEST_SKY`), read on the test's thread only.
+fn planet_sky(planet: &std::sync::Arc<vox_core::planet::Planet>) -> std::sync::Arc<dyn vox_core::planet::PlanetWeather> {
+    #[cfg(test)]
+    {
+        if let Some(sky) = TEST_SKY.with(|s| s.borrow().clone()) {
+            return sky;
+        }
+    }
+    std::sync::Arc::new(vox_core::planet::Formula { planet: planet.clone() })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's sky for the planet tiles it opens (see `planet_sky`).
+    static TEST_SKY: std::cell::RefCell<Option<std::sync::Arc<dyn vox_core::planet::PlanetWeather>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The seconds `weather_from` settles the air for: `VOX_WEATHER_PRESTEP`, 120 when unset or not
@@ -5865,6 +5904,100 @@ mod planet_weather_tests {
     }
 }
 
+#[cfg(test)]
+mod catch_up_tests {
+    //! A planet tile that was closed catches up its snow on its next open (`catch_up_planet`): a
+    //! day closed under a snowy sky leaves snow cover on every column. The sky is the test's own
+    //! (`TEST_SKY`), one sky everywhere.
+
+    use super::*;
+    use std::sync::Arc;
+    use vox_core::planet::{Params, Planet, PlanetWeather, Sky};
+    use vox_core::terrain::{Tile, tile_id};
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A sky the same everywhere: `temperature` °C, `rain` mm/h, as snow when `snow`.
+    struct Uniform {
+        temperature: f32,
+        rain: f32,
+        snow: bool,
+    }
+
+    impl PlanetWeather for Uniform {
+        fn sky(&self, _x: i32, _z: i32, _t: f64) -> Sky {
+            let climate = Climate { temperature: self.temperature, ..Default::default() };
+            Sky { climate, cloud: 0.0, rain: self.rain, snow: self.snow, storm: 0.0, blizzard: 0.0, lightning: 0.0, sun: 0.0 }
+        }
+    }
+
+    /// A database file of its own for one test.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-catch-up-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    /// The planet tile at the origin, opened from `path` with the sky `sky` (`None`: the planet's own).
+    fn open_tile(path: &str, sky: Option<Arc<dyn PlanetWeather>>) -> WorldState {
+        TEST_SKY.with(|s| *s.borrow_mut() = sky);
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let mut c = Config::new(path, palette);
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        c.tile = Tile::of_planet(&tile_id("earth", [0, 0]), "earth", planet);
+        let s = WorldState::open(c).unwrap();
+        TEST_SKY.with(|s| *s.borrow_mut() = None);
+        s
+    }
+
+    #[test]
+    fn catch_up_brings_a_reopened_planet_tile_its_snow() {
+        let path = db("catch-up");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        {
+            let mut s = open_tile(&path, Some(Arc::new(Uniform { temperature: 10.0, rain: 0.0, snow: false })));
+            s.flush().unwrap();
+        }
+        // the save's wall time, a day back: the tile was closed a day ago
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let saved = now - 86_400;
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('saved_at', ?1)", [saved.to_string()]).unwrap();
+        }
+        let s = open_tile(&path, Some(Arc::new(Uniform { temperature: -5.0, rain: 1.0, snow: true })));
+        let w = s.weather.as_ref().expect("a planet's tile has air");
+        assert!(w.snow.iter().all(|&v| v > 0.0), "no snow cover after a snowy day: {:?}", w.snow);
+    }
+
+    #[test]
+    fn the_forcing_clock_is_the_wall_clock_after_open() {
+        // the prestep runs after the forcing is made: its zero must be put back by the prestep's length
+        let path = db("clock");
+        let s = open_tile(&path, Some(Arc::new(Uniform { temperature: 10.0, rain: 0.0, snow: false })));
+        let w = s.weather.as_ref().expect("a planet's tile has air");
+        let f = w.forcing.as_ref().expect("a planet's tile has forcing");
+        let planet = Planet::new(7, [4, 3], Params::default()).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let want = vox_core::planet::planet_time(&planet.params, now);
+        assert!((f.t0 + w.time - want).abs() < 2.0, "the sky reads {} against the clock's {want}", f.t0 + w.time);
+    }
+}
+
+#[cfg(test)]
+mod lightning_dice_tests {
+    use super::*;
+
+    #[test]
+    fn lightning_rolls_use_more_than_sixteen_bits() {
+        // a 16-bit roll is below 65,536 always; a weak storm's chance needs the high bits too
+        assert!((0..2000).any(|tick| lightning_roll(7, tick, 0, SALT_STRIKE) >= 65_536));
+    }
+}
+
 /// The seed of a world's weather: a hash of its name, so the same world always starts alike.
 fn name_seed(name: &str) -> u32 {
     name.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
@@ -5898,11 +6031,12 @@ const SALT_STRIKE: u8 = 160;
 const SALT_COL_X: u8 = 161;
 const SALT_COL_Z: u8 = 162;
 
-/// A 16-bit seeded roll for lightning: strike `strike` (0 or 1 in a second) and `which` (its chance,
-/// or its column x or z). Two of the sim's byte rolls, one for each byte, so it is as deterministic
-/// as the fire's rolls.
+/// A 32-bit seeded roll for lightning: strike `strike` (0 or 1 in a second) and `which` (its chance,
+/// or its column x or z). Four of the sim's byte rolls, one for each byte, so it is as deterministic
+/// as the fire's rolls. Four bytes, not two: a 16-bit roll could never strike at a chance below one
+/// in 65,536 a second, and a weak storm's chance can be far below that.
 fn lightning_roll(seed: u32, tick: u64, strike: i32, which: u8) -> u32 {
-    (u32::from(sim::roll(seed, tick, [strike, 0, 0], which)) << 8) | u32::from(sim::roll(seed, tick, [strike, 1, 0], which))
+    (0..4).fold(0u32, |v, b| (v << 8) | u32::from(sim::roll(seed, tick, [strike, b, 0], which)))
 }
 
 /// The plot rule for fire (docs/design/block-state.md §4): fire never enters a cell in a plot its
