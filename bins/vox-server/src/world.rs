@@ -67,6 +67,12 @@ fn sim_ticks_due(behind: Duration) -> (u32, Duration) {
     (due, tick * due)
 }
 
+/// Drop a removed content pack's range from a world (closed): its cells become air for good
+/// (`--drop-pack`, docs/design/content-packs.md, d). The work is `WorldState::drop_pack`.
+pub fn drop_pack(cfg: Config, id: &str) -> Result<String, String> {
+    WorldState::open(cfg)?.drop_pack(id)
+}
+
 impl WorldState {
     pub(super) fn open(mut cfg: Config) -> Result<WorldState, String> {
         let e = |e: rusqlite::Error| e.to_string();
@@ -5822,6 +5828,9 @@ mod pack_tests {
         let v1 = make_pack(&packs, "cave-stone", &["slate"]);
         made(&d, &[("cave-stone", &v1)]);
         set_required(&d, &[]);
+        // the editor changed the settings while the world ran, so the settings row already says so
+        // and the start has nothing else to flush: only the open-time write can save the packs row
+        set_meta(&d, "settings", &serde_json::json!({ "packs": [] }).to_string());
         // opened and closed with no flush in between
         drop(WorldState::open(config(&d, &[])).unwrap());
         let s = WorldState::open(config(&d, &[])).unwrap();
@@ -5866,6 +5875,99 @@ mod pack_tests {
         set_required(&d, &[]);
         let mut s = WorldState::open(config(&d, &[])).unwrap();
         assert!(!drain(&mut join(&mut s)).iter().any(|m| matches!(m, ToClient::Packs { .. })));
+    }
+
+    /// A world holding `cave-stone` (ids 256, 257) with snapshots, a stone floor, pack blocks at
+    /// two cells and a char state on one of them; saved and closed. Returns the pack's hash.
+    fn with_pack_cells(d: &Path) -> String {
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
+        let mut c = config(d, &[("cave-stone", &hash)]);
+        c.snapshots = Some(d.join("snaps"));
+        let mut s = WorldState::open(c).unwrap();
+        let _rx = join(&mut s);
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 256 });
+        s.message(1, ToServer::Edit { id: 2, cell: [2, 2, 1], block: 257 });
+        s.world.set_state([1, 2, 1], vox_core::state::Kind::Char, 3).unwrap();
+        s.state_dirty.insert(ChunkKey::of([1, 2, 1]));
+        s.flush().unwrap();
+        hash
+    }
+
+    fn with_snaps(d: &Path, required: &[(&str, &str)]) -> Config {
+        let mut c = config(d, required);
+        c.snapshots = Some(d.join("snaps"));
+        c
+    }
+
+    #[test]
+    fn dropping_a_pack_is_refused_without_snapshots_or_while_required() {
+        let d = dir("drop-refused");
+        let hash = with_pack_cells(&d);
+        // still required
+        let err = drop_pack(with_snaps(&d, &[("cave-stone", &hash)]), "cave-stone").unwrap_err();
+        assert!(err.contains("still required"), "{err}");
+        set_required(&d, &[]);
+        // no snapshot store
+        let mut c = config(&d, &[]);
+        c.snapshots = None;
+        let err = drop_pack(c, "cave-stone").unwrap_err();
+        assert!(err.contains("snapshots"), "{err}");
+        // a pack the world never held
+        let err = drop_pack(with_snaps(&d, &[]), "lunar-dust").unwrap_err();
+        assert!(err.contains("never held"), "{err}");
+        // nothing changed
+        let s = WorldState::open(with_snaps(&d, &[])).unwrap();
+        assert_eq!(s.world.get([1, 2, 1]), 256);
+        assert_eq!(saved_row(&s)[0].state, packs::State::Removed);
+    }
+
+    #[test]
+    fn a_dropped_pack_is_air_with_its_range_kept() {
+        let d = dir("drop");
+        let hash = with_pack_cells(&d);
+        set_required(&d, &[]);
+        let what = drop_pack(with_snaps(&d, &[]), "cave-stone").unwrap();
+        assert!(what.contains("2 cells in 1 chunks"), "{what}");
+
+        let s = WorldState::open(with_snaps(&d, &[])).unwrap();
+        // the pack's cells are air, the base's floor is not, and the state went with the block
+        assert_eq!(s.world.get([1, 2, 1]), 0);
+        assert_eq!(s.world.get([2, 2, 1]), 0);
+        assert_ne!(s.world.get([0, -1, 0]), 0);
+        assert_eq!(s.world.state([1, 2, 1], vox_core::state::Kind::Char), 0);
+        let rows: i64 = s.db.query_row("SELECT COUNT(*) FROM chunk_state", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+        // the row says dropped and keeps the range and the names
+        let row = saved_row(&s);
+        assert_eq!((row[0].id.as_str(), row[0].offset, row[0].state), ("cave-stone", 256, packs::State::Dropped));
+        assert_eq!(row[0].names, ["slate", "chalk"]);
+        // dropping again changes nothing
+        drop(s);
+        let again = drop_pack(with_snaps(&d, &[]), "cave-stone").unwrap();
+        assert!(again.contains("already dropped"), "{again}");
+
+        // a snapshot was taken before the drop: the oldest still holds the pack's block
+        let snaps = vox_format::Snapshots::new(SnapStore::open(&d.join("snaps"), None).unwrap());
+        let list = snaps.list().unwrap();
+        assert!(list.len() >= 2, "{} snapshots", list.len());
+        let ids_in = |m: &vox_format::Manifest| -> Vec<u16> {
+            let mut ids = Vec::new();
+            for z in snaps.zones(m).unwrap() {
+                for (_, c) in z.decode_chunks().unwrap() {
+                    ids.push(c.get([1, 2, 1]));
+                }
+            }
+            ids
+        };
+        assert!(ids_in(&list[0]).contains(&256));
+        assert!(!ids_in(list.last().unwrap()).contains(&256));
+
+        // the pack required again takes its old range back
+        set_required(&d, &[("cave-stone", &hash)]);
+        let s = WorldState::open(with_snaps(&d, &[("cave-stone", &hash)])).unwrap();
+        let row = saved_row(&s);
+        assert_eq!((row[0].offset, row[0].state), (256, packs::State::Required));
+        assert_eq!(s.world.get([1, 2, 1]), 0);
     }
 
     #[test]

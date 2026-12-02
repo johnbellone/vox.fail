@@ -9,6 +9,9 @@
 //! its `--listen`, see [`listening`]). Snapshots go next to the world's database (`<db>.snapshots/`) unless turned off or the world is in
 //! memory.
 //!
+//! `--drop-pack <id>` is not a world setting: `vox-server` reads it with [`drop_pack`] and runs it with the
+//! world closed (docs/design/content-packs.md, d).
+//!
 //! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3), `--snow off|on`
 //! (snow, §2) and `--wet off|on` (wetness, §4) are here too, so `vox-host` takes them for every world it runs.
 
@@ -126,9 +129,29 @@ pub fn listening(cfg: &mut Config, listen: &str, hosted: bool) {
     }
 }
 
+/// The pack named by `--drop-pack <id>`, if the flag is given. A missing or malformed id is an
+/// error, so a typo never reaches the world.
+pub fn drop_pack(args: &[String]) -> Result<Option<String>, String> {
+    let Some(i) = args.iter().position(|a| a == "--drop-pack") else { return Ok(None) };
+    let id = args.get(i + 1).filter(|v| !v.starts_with("--")).ok_or("--drop-pack takes a pack id")?;
+    if !vox_core::pack::valid_pack_id(id) {
+        return Err(format!("--drop-pack: `{id}` is not a pack id"));
+    }
+    Ok(Some(id.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_pack_takes_a_pack_id() {
+        assert_eq!(drop_pack(&args("x --db a.db")), Ok(None));
+        assert_eq!(drop_pack(&args("x --drop-pack cave-stone")), Ok(Some("cave-stone".into())));
+        assert!(drop_pack(&args("x --drop-pack")).is_err());
+        assert!(drop_pack(&args("x --drop-pack --db a.db")).is_err());
+        assert!(drop_pack(&args("x --drop-pack Cave_Stone")).is_err());
+    }
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
