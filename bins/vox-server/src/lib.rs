@@ -134,7 +134,8 @@ pub struct Config {
     pub snapshot_oxen: Option<PathBuf>,
     pub snapshot_every: Duration,
     pub keep_snapshots: u64,
-    /// how many may watch at once without playing (the front page's live view)
+    /// how many may watch at once without playing (the front page's live view); a prepared
+    /// crossing's link is a watcher too, so the cap in force is this plus `max_players` (`watch`)
     pub max_watchers: usize,
     /// edits per second per player (and the burst allowed)
     pub edit_rate: f32,

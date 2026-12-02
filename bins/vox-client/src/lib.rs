@@ -259,6 +259,8 @@ pub fn app(start: Start, assets: String) -> App {
 /// (the control page's, without `world:`), `VOX_SCREENSHOT_SIZE=960x540` sets the window's
 /// size, and `VOX_SCREENSHOT_CLEAN=1` leaves the HUD out: the
 /// README's pictures are made this way (`tools/dev/screenshots.sh`).
+/// `VOX_TIME=<hours>` (native only) holds that hour of day through every world a recording
+/// crosses (`vox-world`'s `outdoors`), whatever the wall clock says.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Resource)]
 struct ShotAt {

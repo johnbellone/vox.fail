@@ -227,7 +227,8 @@ how to repeat them (`tools/dev/far_bench.sh`) and what is not yet measured are i
 These exist and are not covered above (`bins/vox-server/src/flags.rs`, `main.rs`;
 `bins/vox-host/src/main.rs`):
 
-- **Caps:** `--max-players <n>` (default 100) and `--max-watchers <n>` (default 200) a world.
+- **Caps:** `--max-players <n>` (default 100) and `--max-watchers <n>` (default 200) a world; a world takes up to `max_watchers + max_players`
+  watchers, since a crossing being prepared watches its destination first (ADR 0004).
   Every pose goes to every player in the world today, so a world is unlikely to serve 100;
   see `knowledge/status/player-capacity-estimate.md`.
 - **Snapshots:** every 300 s and on shutdown, into `<db>.snapshots/`, kept a week.

@@ -1224,7 +1224,7 @@ impl WorldClient {
                 }
                 self.dirty.insert(k);
                 for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
-                    self.dirty.insert(ChunkKey([0, 1, 2].map(|i| k.0[i] + d[i])));
+                    self.dirty.insert(ChunkKey([0, 1, 2].map(|i| k.0[i].saturating_add(d[i]))));
                 }
             }
             self.far = p.far;
@@ -2284,6 +2284,39 @@ mod tests {
         let held = w.take_crossing();
         w.welcome(7, "b".into(), vec!["dirt".into(), "grass".into()], vox_core::BLOCK_M, vox_core::Bounds::default(), [0.5, 8.0, 0.5], &pal, held);
         assert_eq!(w.view.get([1, 2, 3]), 2, "grass is the second block there");
+    }
+
+    #[test]
+    fn a_prepared_world_is_laid_in_over_the_carried_ground_with_its_palette() {
+        use vox_core::travel::{Frame, Motion};
+        let pal = palette();
+        // an atlas edge: the tile you stand on is carried a tile west; the next tile is the prepared one
+        let mut w = crossing_client(ChunkKey([30, 0, 0]));
+        let mut next = vox_core::World::new(vox_core::Bounds::default(), 2);
+        let mut c = Chunk::default();
+        c.set([1, 2, 3], 1);
+        next.put_chunk(ChunkKey([5, 0, 0]), c);
+        w.prepared = Some(Prepared {
+            url: "ws://h:7780/w/b/ws".into(),
+            frame: Frame::moved([-1024.0, 0.0, 0.0]),
+            link: open_link("ws://127.0.0.1:9/w/b/ws".into()),
+            world: next,
+            // in the prepared world's names, dirt is 1 and grass 2: the carried grass (1 here) must become 2
+            names: vec!["dirt".into(), "grass".into()],
+            settings: serde_json::Value::Null,
+            far: FarStore::default(),
+            chunks: 1,
+            since: 0.0,
+            welcomed: true,
+        });
+        w.travelled(&pal, "/w/b/ws", None, [-50.0, 5.0, 2.0], Motion::default(), Frame::moved([-1024.0, 0.0, 0.0]));
+        assert!(w.prepared.is_none(), "the prepared world is taken by the crossing");
+        assert_eq!(w.names, vec!["dirt".to_string(), "grass".to_string()]);
+        assert!(w.view.confirmed.chunk(ChunkKey([30, 0, 0])).is_none());
+        // the carried chunk, re-keyed from 30 to -2, with its grass translated
+        assert_eq!(w.view.confirmed.get([-2 * 32 + 1, 2, 3]), 2);
+        // the prepared chunk, laid in at 5 with its own dirt
+        assert_eq!(w.view.confirmed.get([5 * 32 + 1, 2, 3]), 1);
     }
 
     #[test]

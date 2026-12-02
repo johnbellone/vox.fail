@@ -96,7 +96,9 @@ impl WorldClient {
                                 p.chunks += 1;
                             }
                         }
-                        ToClient::ChunkState { key, data } if p.welcomed => {
+                        // only for a chunk the prepared world holds: states for ground it does not have
+                        // would wait in the store for a chunk that never comes
+                        ToClient::ChunkState { key, data } if p.welcomed && p.world.chunk(key).is_some() => {
                             if let Ok(st) = vox_core::state::ChunkStates::decode(&data) {
                                 p.world.put_states(key, st);
                             }

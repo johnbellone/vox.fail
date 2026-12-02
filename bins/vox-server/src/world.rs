@@ -52,8 +52,16 @@ const STILL_BELOW: f32 = vox_core::in_blocks(0.5);
 /// How far beside a doorway's opening (blocks) a player may be and still be heading through it: 2 m.
 const PREPARE_SIDE: f32 = vox_core::in_blocks(2.0);
 /// A crossing stays prepared for a player this long, so someone pacing by it is not sent the same
-/// one again and again.
-const PREPARE_EVERY: Duration = Duration::from_secs(30);
+/// one again and again. Below the client's `PREPARED_FOR` (20 s, client/mod.rs): a player still
+/// near the crossing is told again before the client drops the prepared world it holds.
+const PREPARE_EVERY: Duration = Duration::from_secs(15);
+/// The shortest span (seconds) a velocity is taken over. Poses closer together than this would read
+/// as a speed of thousands of blocks a second, so the baseline pose stays until this has passed.
+const VELOCITY_MIN_DT: f64 = 0.05;
+/// The fastest a player moves on foot, in blocks a second (30 m/s). A world's fall can be faster (its
+/// `max_fall`); the faster of the two is the most a pose may move in [`PREPARE_SECS`] and still count
+/// as a move rather than a teleport.
+const FOOT_SPEED: f32 = vox_core::in_blocks(30.0);
 /// A velocity from a pose older than this (seconds) says nothing about now: the player is taken as
 /// standing still.
 const POSE_STALE: f64 = 1.0;
@@ -1247,7 +1255,10 @@ impl WorldState {
         if protocol != PROTOCOL {
             return bye(&format!("this world speaks version {PROTOCOL}; please update"));
         }
-        if self.watchers.len() >= self.cfg.max_watchers {
+        // a prepared crossing (ADR 0004 decision 1) opens a watcher link too, and the client cannot
+        // mark it (no wire change): each player here may hold one on top of the viewers, so the cap
+        // is max_watchers + max_players
+        if self.watchers.len() >= self.cfg.max_watchers + self.cfg.max_players {
             return bye("too many watching; try again soon");
         }
         // no player has this number: the watcher's own poses never come back to it
@@ -4317,15 +4328,24 @@ impl WorldState {
                 };
                 match checked {
                     Ok(()) => {
-                        // the velocity from this pose and the last accepted one (`check_prepare` reads it)
-                        p.velocity = match p.last_pose {
-                            Some((from, t)) if now > t => {
+                        // the velocity from a baseline pose at least VELOCITY_MIN_DT old (`check_prepare` reads
+                        // it); the baseline stays until then. A pose that jumps farther than the fastest plausible
+                        // speed over PREPARE_SECS is a teleport (a correction, a doorway), not a velocity: the
+                        // baseline moves to it and the velocity is zero.
+                        let fastest = vox_core::in_blocks(vox_core::moves::Falling::from_settings(&self.applied).max_fall).max(FOOT_SPEED);
+                        match p.last_pose {
+                            Some((_, t)) if now - t < VELOCITY_MIN_DT => {}
+                            Some((from, t)) => {
                                 let dt = (now - t) as f32;
-                                std::array::from_fn(|i| (at[i] - from[i]) / dt)
+                                let jump = (0..3).map(|i| (at[i] - from[i]).powi(2)).sum::<f32>().sqrt();
+                                p.velocity = if jump > fastest * PREPARE_SECS { [0.0; 3] } else { std::array::from_fn(|i| (at[i] - from[i]) / dt) };
+                                p.last_pose = Some((at, now));
                             }
-                            _ => [0.0; 3],
-                        };
-                        p.last_pose = Some((at, now));
+                            None => {
+                                p.velocity = [0.0; 3];
+                                p.last_pose = Some((at, now));
+                            }
+                        }
                         p.at = Some(at);
                         p.fell = false;
                         let m = ToClient::Pose { player: p.id, blob };

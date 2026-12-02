@@ -1,7 +1,7 @@
 //! Preparing a crossing by time (ADR 0004 decision 1): a player who would reach a doorway, an open
 //! atlas edge or the way down within the time a crossing takes to set up is told to prepare it
 //! (`ToClient::Prepare`, with no ticket), and a stopped destination on this host is woken then.
-//! Once per crossing per 30 s; a player standing still is told nothing.
+//! Once per crossing per 15 s (`PREPARE_EVERY`); a player standing still is told nothing.
 
 use std::{
     f32::consts::PI,
@@ -15,7 +15,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 use vox_core::{
     terrain::{self, Tile},
     travel::Frame,
-    wire::{self, PROTOCOL, ToClient, ToServer},
+    wire::{self, PROTOCOL, ToClient, ToServer, View},
+    world::ChunkKey,
 };
 use vox_server::{
     Config, Server,
@@ -39,6 +40,11 @@ const ORBIT: &str = r#"{ "bounds": {"lo": [-512, -32064, -512], "hi": [512, 192,
   "world": { "sky": "void", "falling": {"gravity": 9.81, "terminal": 120},
     "down": {"url": ":7781", "level": "yard", "y": 8000} },
   "boxes": [ { "block": "grass", "from": [-16, -1, -16], "to": [16, -1, 16] } ] }"#;
+
+/// The spawn's grass, and a stone patch 200 blocks east (chunks 5 to 7), for a view that is not at the spawn.
+const FAR_LEVEL: &str = r#"{ "world": { "sky": "void" }, "boxes": [
+  { "block": "grass", "from": [-16, -1, -16], "to": [16, -1, 16] },
+  { "block": "stone", "from": [190, -1, -16], "to": [230, -1, 16] } ] }"#;
 
 /// A host for the test: worlds by name, and which were woken.
 #[derive(Default)]
@@ -129,7 +135,7 @@ async fn a_walker_is_told_to_prepare_a_doorway_about_three_seconds_out_once() {
     c.ways = Some(host.clone());
     let (_s, url) = serve(c).await;
     let mut ws = join(&url).await;
-    // from 60 blocks out, to 6 out and back, and out to 6 again: 12 seconds, all within 30
+    // from 60 blocks out, to 6 out and back, and out to 6 again: about 12 seconds, all within 15
     let (a, b) = ([0.5, 0.0, -58.0], [0.5, 0.0, -8.0]);
     let mut poses = vec![a];
     walk(&mut poses, a, b);
@@ -149,6 +155,58 @@ async fn a_walker_is_told_to_prepare_a_doorway_about_three_seconds_out_once() {
     assert!((frame.offset[0] - 0.5).abs() < 1e-2 && frame.offset[1].abs() < 1e-2 && (frame.offset[2] - 13.5).abs() < 1e-2, "offset {:?}", frame.offset);
     // the stopped destination is woken (here by the doorway check, which looks from 24 m, or by the prepare)
     assert_eq!(host.woken.lock().unwrap().as_slice(), ["sea".to_string()]);
+}
+
+/// The chunk keys a watcher is sent before its `Ready`.
+async fn watched_chunks(ws: &mut Ws) -> Vec<ChunkKey> {
+    let mut keys = Vec::new();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("no ready").unwrap().unwrap();
+        if let Message::Binary(b) = m {
+            match wire::decode(&b).unwrap() {
+                ToClient::Chunk { key, .. } => keys.push(key),
+                ToClient::Ready => return keys,
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_of_poses_a_millisecond_apart_is_no_velocity_and_no_prepare() {
+    let mut c = config("void", PORTAL_LEVEL);
+    c.ways = Some(Arc::new(Host::default()));
+    let (_s, url) = serve(c).await;
+    let mut ws = join(&url).await;
+    // 58 blocks from the doorway's plane. Taken over 1 ms, these two poses would read as 100 blocks a
+    // second, and be told to prepare; the baseline stays for 50 ms, so they must not.
+    let (a, b) = ([0.5, 0.0, -58.0], [0.5, 0.0, -57.9]);
+    send(&mut ws, &ToServer::Pose { at: a, blob: vec![] }).await;
+    send(&mut ws, &ToServer::Pose { at: b, blob: vec![] }).await;
+    // the check runs once a second: listen past one run
+    let until = tokio::time::Instant::now() + Duration::from_millis(1500);
+    let mut prepared = 0;
+    while let Ok(Some(Ok(m))) = tokio::time::timeout_at(until, ws.next()).await {
+        if let Message::Binary(bytes) = m
+            && matches!(wire::decode(&bytes).unwrap(), ToClient::Prepare { .. })
+        {
+            prepared += 1;
+        }
+    }
+    assert_eq!(prepared, 0, "prepared from two poses 1 ms apart");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watcher_gets_the_chunks_round_its_view_not_round_the_spawn() {
+    let (_s, url) = serve(config("void", FAR_LEVEL)).await;
+    // a view 200 blocks east of the spawn (chunk 6), one chunk out
+    let centre = ChunkKey::of([200, -1, 0]);
+    let (mut ws, _) = connect_async(&url).await.unwrap();
+    send(&mut ws, &ToServer::View(View { centre, radius: 1, rings: 0, budget_kbps: 0 })).await;
+    send(&mut ws, &ToServer::Watch { protocol: PROTOCOL }).await;
+    let keys = watched_chunks(&mut ws).await;
+    assert!(keys.contains(&centre), "no chunk at the view's centre: {keys:?}");
+    assert!(keys.iter().all(|k| k.0[0] >= 5), "a chunk from the spawn's side: {keys:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

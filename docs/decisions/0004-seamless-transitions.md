@@ -82,6 +82,30 @@ Tickets, `Travel` and the directory's travel API gain velocity and the frame, wh
 protocol bump. The new connection proves itself with the ticket exactly as now: one world, once,
 for a minute.
 
+*As built (vox-81l.7, vox-81l.3):* the four parts above are built as follows.
+
+- **Prepare (1).** `Prepare` carries no ticket. The prepared link is a watcher without a ticket,
+  centred where you will be in 3 s (`prepared_view`). The server sends `Prepare` about 3 s ahead
+  of a crossing (`PREPARE_SECS`), at most once every 15 s per player per crossing (`PREPARE_EVERY`,
+  below the client's 20 s hold, so a player still near is told again in time). A stopped
+  destination on this host is woken at the same time. Velocity is taken over at least 50 ms, and a
+  pose that jumps farther than the fastest plausible speed over 3 s (the world's `max_fall`, or 30
+  m/s on foot) is a teleport, not a velocity. The way down is prepared the same way, with the
+  straight-down frame (`down_way`). On the way down the ground below is drawn from the planet's
+  own map (vox-81l.5) in the orbit's descent and on the landing tile until its far field and
+  chunks take over, so the crossing doesn't change the look.
+- **Connect (2).** The client keeps a prepared world for 20 s (`PREPARED_FOR`). Its chunks serve
+  the doorway's echo (`prepared_echo`) and, at the crossing, are laid in over the carried scene
+  (`carry_scene`). A prepared link is a watcher on the destination, so the destination's watcher
+  cap is `max_watchers + max_players`.
+- **Cross (3).** A frame that moves the world by whole chunks (an atlas edge) carries the old
+  chunks and meshes through it, re-keyed and with their block names translated, until the new
+  world's own chunks arrive. Any other frame (the way down) drops the old scene; the prepared
+  world's chunks are what is on screen. With no prepared world, nothing is kept.
+- **Fail safe (4).** After a crossing that keeps ground under the arrival point, you walk on
+  borrowed ground for up to 6 s (`HELD_FOR`) while the new world's welcome is awaited; after that
+  you wait as before.
+
 ### Orbit to sea: two worlds, one fall
 
 5. **A shared planet frame.** A world may say where it is on its planet: `"frame": { "planet":
