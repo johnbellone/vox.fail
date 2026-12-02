@@ -1,0 +1,575 @@
+//! The ground of one map column: its height, its water, its biome, and whether it is in a river or
+//! an ice cap (ADR 0007 decision 2, `docs/design/planet.md`, Layers 2 to 4).
+//!
+//! The layers, at block scale, in the order they are added:
+//!
+//! - the map gives the big shapes: continents, mountains and each cell's height after erosion.
+//!   A cell is a tile or more square, so the height is blended between the four cell centres
+//!   around a column, with smoothstep weights; the cells' edges never show in the ground;
+//! - regional noise adds hills on land, rougher where the map's plate ridges are (`ridge`), and
+//!   faded in over the first 32 blocks above the sea, so a shore stays where the map put it;
+//! - local noise adds a few blocks of bumps everywhere;
+//! - channels cut the rivers. A river is a straight line from each river cell's centre to the
+//!   centre of the cell it drains into. The cell you stand in and its eight neighbours give the
+//!   lines, and the map is the same on every tile, so a river lines up across a tile edge
+//!   without the tiles talking to each other;
+//! - the sea fills every column below sea level up to sea level, and the ice caps lie over the
+//!   two ends of the map (rows of tiles at north and south), as a flag: the ground layer above
+//!   them is snow.
+//!
+//! Everything here is whole numbers. Heights and biomes are decided by integer arithmetic only:
+//! the same seed gives the same ground on every machine and in wasm. The biome table's `f32`
+//! fields are read by the client, not here.
+
+use std::sync::OnceLock;
+
+use super::map::for_neighbours;
+use super::{Planet, wnoise};
+use crate::biome::{self, BiomeId};
+use crate::terrain::{SEA, TILE};
+
+/// The ground of one map column (see [`Planet::column`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Column {
+    /// The top solid block's height, in blocks.
+    pub height: i32,
+    /// The top water block's height, in blocks. It equals `height` when there is no water.
+    /// The chunk fill is to write snow, not water, at `water` when `ice` and `water > height`.
+    pub water: i32,
+    pub biome: BiomeId,
+    /// Whether the column is in a river's channel.
+    pub river: bool,
+    /// Whether the column is in an ice cap (the two end rows of tiles). Water there freezes.
+    pub ice: bool,
+}
+
+/// Blends `a` towards `b` by `w` in 0..=1024.
+fn lerp(a: i64, b: i64, w: i64) -> i64 {
+    a + (b - a) * w / 1024
+}
+
+/// Smoothstep: `t` in 0..1024 to 0..1024, flat at both ends.
+fn ease(t: i64) -> i64 {
+    t * t * (3 * 1024 - 2 * t) / (1024 * 1024)
+}
+
+/// `x` moved by whole maps of `width` to the copy nearest `near_to`.
+fn nearest(x: i64, near_to: i64, width: i64) -> i64 {
+    let d = (x - near_to).rem_euclid(width);
+    near_to + if d > width / 2 { d - width } else { d }
+}
+
+/// The biomes this module chooses, looked up once by name. A missing one is a data error.
+struct Ids {
+    ice_cap: BiomeId,
+    deep_ocean: BiomeId,
+    sea: BiomeId,
+    beach: BiomeId,
+    tundra: BiomeId,
+    alpine: BiomeId,
+    mountain: BiomeId,
+    jungle: BiomeId,
+    desert: BiomeId,
+    savanna: BiomeId,
+    swamp: BiomeId,
+    forest: BiomeId,
+    meadow: BiomeId,
+}
+
+fn ids() -> &'static Ids {
+    static IDS: OnceLock<Ids> = OnceLock::new();
+    IDS.get_or_init(|| {
+        let t = biome::table();
+        let id = |n: &str| {
+            t.id(n)
+                .unwrap_or_else(|| panic!("data/biomes.json has no {n}"))
+        };
+        Ids {
+            ice_cap: id("ice_cap"),
+            deep_ocean: id("deep_ocean"),
+            sea: id("sea"),
+            beach: id("beach"),
+            tundra: id("tundra"),
+            alpine: id("alpine"),
+            mountain: id("mountain"),
+            jungle: id("jungle"),
+            desert: id("desert"),
+            savanna: id("savanna"),
+            swamp: id("swamp"),
+            forest: id("forest"),
+            meadow: id("meadow"),
+        }
+    })
+}
+
+impl Planet {
+    /// The cell `(cx, cy)` that holds map position `(u, v)`, already wrapped and clamped.
+    fn cell_at(&self, u: i64, v: i64) -> (usize, usize) {
+        let c = i64::from(self.cell);
+        let cx = ((u / c) as usize).min(self.grid[0] - 1);
+        let cy = ((v / c) as usize).min(self.grid[1] - 1);
+        (cx, cy)
+    }
+
+    /// `value` at `(u, v)`, blended from the four cell centres around it. `value` reads one cell
+    /// by its index (`cy * grid[0] + cx`). Columns wrap east to west; rows clamp at the ends.
+    fn blend(&self, value: impl Fn(usize) -> i64, u: i64, v: i64) -> i64 {
+        let c = i64::from(self.cell);
+        let (gx, gy) = (self.grid[0] as i64, self.grid[1] as i64);
+        // measured from the first cell centre: the cell `(x0, y0)` and the place inside it
+        let (px, py) = (u - c / 2, v - c / 2);
+        let (x0, y0) = (px.div_euclid(c), py.div_euclid(c));
+        let fx = ease(px.rem_euclid(c) * 1024 / c);
+        let fy = ease(py.rem_euclid(c) * 1024 / c);
+        let at = |i: i64, j: i64| {
+            let cx = i.rem_euclid(gx) as usize;
+            let cy = j.clamp(0, gy - 1) as usize;
+            value(cy * self.grid[0] + cx)
+        };
+        let top = lerp(at(x0, y0), at(x0 + 1, y0), fx);
+        let bottom = lerp(at(x0, y0 + 1), at(x0 + 1, y0 + 1), fx);
+        lerp(top, bottom, fy)
+    }
+
+    /// The biome of a column, from its height and its climate (`docs/design/biomes.md`).
+    /// Rules in order: ice; under the sea, the deep ocean or the sea; a river (never beach or
+    /// desert: rivers run green); the beach just above the sea; then the land by temperature and
+    /// moisture, with the mountains above a height.
+    fn biome_at(&self, z: i32, u: i64, v: i64, top: i64, river: bool, ice: bool) -> BiomeId {
+        let i = ids();
+        if ice {
+            return i.ice_cap;
+        }
+        let sea = i64::from(SEA);
+        if top < sea {
+            return if sea - top > 40 { i.deep_ocean } else { i.sea };
+        }
+        // Air temperature in tenths of a degree C: 28 C at the equator, falling with the square
+        // of the latitude to -28 C at a pole (90° is 90000 millidegrees); then 6.5 C less per km
+        // above the sea (65 tenths per 1000 m, and the ground is in quarter-metre blocks).
+        let lat = i64::from(self.latitude_mdeg(z));
+        let above = top - sea;
+        let metres = above / 4;
+        let t = 280 - 560 * lat * lat / (90_000 * 90_000) - 65 * metres / 1000;
+        let m = self.blend(|k| i64::from(self.moist[k]), u, v);
+        let (cx, cy) = self.cell_at(u, v);
+        let coast = self.coast_cells(cx, cy);
+
+        if !river && above <= 2 && coast <= 1 {
+            return i.beach;
+        }
+        // below freezing on average: tundra (the band just short of the ice caps), ice up high
+        if t < 0 {
+            return if above < 600 { i.tundra } else { i.ice_cap };
+        }
+        // high and cool: snow above the trees; high and warm stays rock
+        if above > 800 {
+            return if t < 150 { i.alpine } else { i.mountain };
+        }
+        if above > 700 {
+            return i.mountain;
+        }
+        if t > 220 && m > 650 {
+            return i.jungle;
+        }
+        if !river && t > 200 && m < 300 {
+            return i.desert;
+        }
+        if t > 180 && m < 550 {
+            return i.savanna;
+        }
+        if m > 700 && top < sea + 24 {
+            return i.swamp;
+        }
+        if m > 520 {
+            return i.forest;
+        }
+        i.meadow
+    }
+
+    /// The ground of map column `(x, z)`: its height, water, biome, and whether it is in a river
+    /// or an ice cap (the module doc has the layers). Columns wrap east to west and clamp north
+    /// to south, so the ground of a column is the same from whichever tile it is reached.
+    pub fn column(&self, x: i32, z: i32) -> Column {
+        let (u, v) = (self.u_of(x), self.v_of(z));
+        let w = self.width();
+        let seed = self.seed;
+        let sea = i64::from(SEA);
+        let map = self.blend(|i| i64::from(self.height[i]), u, v);
+        let ridge = self.blend(|i| i64::from(self.ridge[i]), u, v);
+
+        // Regional hills on land: about 40 blocks of long swell and 12 of shorter ones, each
+        // scaled up to twice as much on the ridges. None under the sea, and faded in over the
+        // first 32 blocks above it, so a shore stays where the map put it.
+        let mut hills = 0;
+        if map > sea {
+            let swell = wnoise(seed, 40, u, v, 2048, w) - 32768;
+            let short = wnoise(seed, 41, u, v, 512, w) - 32768;
+            let regional = (swell * 40 / 32768 + short * 12 / 32768) * (1024 + ridge) / 1024;
+            hills += regional * (map - sea).min(32) / 32;
+        }
+        // Local bumps, a few blocks, everywhere.
+        hills += (wnoise(seed, 42, u, v, 64, w) - 32768) * 3 / 32768;
+
+        // Channels. The cell this column is in and its eight neighbours; each river cell gives
+        // a line from its centre to its downstream cell's centre. The line whose nearest point is
+        // closest to this column decides it: its distance d, its width, and its surface.
+        let (cx0, cy0) = self.cell_at(u, v);
+        let here = cy0 * self.grid[0] + cx0;
+        let mut cells = [here; 9];
+        let mut n = 1;
+        for_neighbours(self.grid, here, |nb| {
+            cells[n] = nb;
+            n += 1;
+        });
+
+        let c = i64::from(self.cell);
+        let mut best: Option<(i64, i64, i64)> = None; // (d, width, surface)
+        for &cell in &cells[..n] {
+            let (cx, cy) = (cell % self.grid[0], cell / self.grid[0]);
+            if !self.is_river(cx, cy) {
+                continue;
+            }
+            let Some((dx, dy)) = self.downstream(cx, cy) else {
+                continue;
+            };
+            // centres, with the wrap taken to the copy nearest this column
+            let ay = cy as i64 * c + c / 2;
+            let ax = nearest(cx as i64 * c + c / 2, u, w);
+            let by = dy as i64 * c + c / 2;
+            let bx = nearest(dx as i64 * c + c / 2, ax, w);
+
+            // the nearest point on the line, as t in 0..1024 along it, and the distance to it
+            let (ex, ey) = (bx - ax, by - ay);
+            let len2 = ex * ex + ey * ey;
+            let t = (((u - ax) * ex + (v - ay) * ey) * 1024)
+                .checked_div(len2)
+                .unwrap_or(0)
+                .clamp(0, 1024);
+            let (qx, qy) = (ax + ex * t / 1024, ay + ey * t / 1024);
+            let d = ((u - qx) * (u - qx) + (v - qy) * (v - qy)).isqrt();
+            if best.is_some_and(|(best_d, _, _)| d >= best_d) {
+                continue;
+            }
+
+            // a wider river where more water drains through its source cell
+            let flow = i64::from(self.flow(cx, cy)).isqrt();
+            let width = (8 + flow * 2).clamp(8, 64);
+            // The map under the nearest point, not a lerp of the two ends: the water lies on the
+            // ground it runs over. Never under the sea, so a river mouth meets the sea at its level.
+            let surface = (self.blend(|i| i64::from(self.height[i]), qx, qy) - 2).max(sea);
+            best = Some((d, width, surface));
+        }
+
+        // The hills fade in away from a river's bank, so none stand in or next to a channel.
+        let fade = match best {
+            Some((d, width, _)) => ((d - width / 2) * 1024 / (3 * width)).clamp(0, 1024),
+            None => 1024,
+        };
+        let height = map + hills * fade / 1024;
+
+        // In the channel the bed sits under the water. Out to four widths the ground is pulled
+        // to the bank's level along a smooth curve: high ground is lowered and low ground is
+        // raised, so there is no wall and no water above the ground.
+        let mut top = height;
+        let mut surface = None;
+        if let Some((d, width, s)) = best {
+            let half = width / 2;
+            if d < half {
+                top = s - (4 + width / 8);
+                surface = Some(s);
+            } else if d < 4 * width {
+                let t = (2 * 1024 * (d - half) / (7 * width)).clamp(0, 1024);
+                top = lerp(s + 1, height, ease(t));
+            }
+        }
+
+        let p = &self.params;
+        // the clamp keeps the ground in the range the map's numbers allow, with room for the
+        // channels and the swell
+        let low = sea - i64::from(p.ocean_m) * 4 - 16;
+        let high = sea + (i64::from(p.mountain_m) + i64::from(p.continent_m)) * 4 + 64;
+        let top = top.clamp(low, high);
+
+        // Water: the sea up to sea level, and a river's surface where the channel is.
+        let mut water = top;
+        if top < sea {
+            water = sea;
+        }
+        if let Some(s) = surface {
+            water = s;
+        }
+        let river = surface.is_some();
+
+        // Ice caps: the end rows of tiles, where the map has them.
+        let band = i64::from(p.ice_rows) * i64::from(TILE);
+        let ice = v < band || v >= self.height() - band;
+
+        let biome = self.biome_at(z, u, v, top, river, ice);
+        Column {
+            height: top as i32,
+            water: water as i32,
+            biome,
+            river,
+            ice,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planet::Params;
+    use crate::terrain::mix;
+
+    fn planet() -> Planet {
+        Planet::new(7, [200, 200], Params::default()).unwrap()
+    }
+
+    /// A hash of every field of every column in `columns`, in order.
+    fn fold(columns: impl Iterator<Item = (i32, i32)>, p: &Planet) -> u64 {
+        columns.fold(0u64, |h, (x, z)| {
+            let c = p.column(x, z);
+            [
+                i64::from(c.height),
+                i64::from(c.water),
+                i64::from(c.biome),
+                i64::from(c.river),
+                i64::from(c.ice),
+            ]
+            .iter()
+            .fold(h, |h, &f| mix(h.rotate_left(7) ^ f as u64))
+        })
+    }
+
+    #[test]
+    fn wrap_is_exact() {
+        let p = planet();
+        let w = p.width() as i32;
+        for x in (-600..w - 600).step_by(3001) {
+            for z in (-600..p.height() as i32).step_by(2003) {
+                let here = p.column(x, z);
+                assert_eq!(p.column(x + w, z), here, "x {x} z {z}");
+                assert_eq!(p.column(x - w, z), here, "x {x} z {z}");
+            }
+        }
+    }
+
+    #[test]
+    fn tile_edges_wrap_by_a_whole_map_and_step_gently() {
+        let p = planet();
+        let w = p.width() as i32;
+        for i in [0, 1, 99, 198, 199] {
+            for j in [0, 50, 199] {
+                for lx in (-512..512).step_by(61) {
+                    for lz in (-512..512).step_by(127) {
+                        let (x, z) = (i * TILE + lx, j * TILE + lz);
+                        let here = p.column(x, z);
+                        // the same map column reached through the tile one map away
+                        assert_eq!(p.column(x + w, z), here, "tile {i},{j} lx {lx} lz {lz}");
+                    }
+                }
+            }
+        }
+        // the two columns either side of a tile edge are map neighbours, and differ little
+        for i in [0, 100, 199] {
+            for z in [-512, 0, 300] {
+                let mut prev = p.column(i * TILE - 512, z).height;
+                for lx in -511..512 {
+                    let next = p.column(i * TILE + lx, z).height;
+                    assert!(
+                        (next - prev).abs() <= 16,
+                        "step {} at tile {i} lx {lx} z {z}",
+                        next - prev
+                    );
+                    prev = next;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heights_stay_in_range() {
+        let p = planet();
+        let (w, h) = (p.width(), p.height());
+        let sea = i64::from(SEA);
+        let lo = sea - i64::from(p.params.ocean_m) * 4 - 16;
+        let hi = sea + (i64::from(p.params.mountain_m) + i64::from(p.params.continent_m)) * 4 + 64;
+        for a in 0..64 {
+            for b in 0..64 {
+                let x = (a * w / 64 - 512) as i32;
+                let z = (b * h / 64 - 512) as i32;
+                let c = p.column(x, z);
+                assert!(
+                    i64::from(c.height) >= lo && i64::from(c.height) <= hi,
+                    "{c:?} at {x},{z}"
+                );
+                assert!(c.water >= c.height, "{c:?} at {x},{z}");
+            }
+        }
+    }
+
+    #[test]
+    fn rivers_have_water_above_their_bed() {
+        let p = planet();
+        let c = p.cell as i64;
+        let mut rivers = 0;
+        for cy in 0..p.grid[1] {
+            for cx in 0..p.grid[0] {
+                // edge rows have no downstream, so no line of their own
+                if !p.is_river(cx, cy) || p.downstream(cx, cy).is_none() {
+                    continue;
+                }
+                // a cell's centre lies on its own line, so it is always in the channel
+                let x = (cx as i64 * c + c / 2 - 512) as i32;
+                let z = (cy as i64 * c + c / 2 - 512) as i32;
+                let col = p.column(x, z);
+                assert!(col.river, "river cell {cx},{cy}: {col:?}");
+                assert!(col.water > col.height, "river cell {cx},{cy}: {col:?}");
+                rivers += 1;
+            }
+        }
+        assert!(rivers > 0, "no river cell on the 200x200 test planet");
+        println!("river cells on the test planet: {rivers}");
+    }
+
+    #[test]
+    fn river_banks_sit_in_the_ground() {
+        let p = planet();
+        let c = i64::from(p.cell);
+        // the first river cell well above the sea, so its window holds no shore
+        let (cx, cy) = (0..p.grid[1])
+            .flat_map(|cy| (0..p.grid[0]).map(move |cx| (cx, cy)))
+            .find(|&(cx, cy)| {
+                p.is_river(cx, cy)
+                    && p.downstream(cx, cy).is_some()
+                    && p.height_at_cell(cx, cy) > SEA + 100
+            })
+            .expect("a river cell away from the sea on the test planet");
+        // a 400 by 400 block window centred on that cell's centre, with a ring of one column
+        // around it so every column in the window has its four neighbours
+        let mx = (cx as i64 * c + c / 2 - 512) as i32;
+        let mz = (cy as i64 * c + c / 2 - 512) as i32;
+        const N: i32 = 402;
+        let (x0, z0) = (mx - 201, mz - 201);
+        let cols: Vec<Column> = (0..N * N)
+            .map(|k| p.column(x0 + k % N, z0 + k / N))
+            .collect();
+        let at = |i: i32, j: i32| cols[(j * N + i) as usize];
+
+        // a river column's water stays on the ground: each neighbour is a river, a sea column,
+        // or ground at most a block under the water
+        let mut rivers = 0;
+        for j in 1..N - 1 {
+            for i in 1..N - 1 {
+                let col = at(i, j);
+                if !(col.river && col.water > col.height) {
+                    continue;
+                }
+                rivers += 1;
+                for (di, dj) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nb = at(i + di, j + dj);
+                    assert!(
+                        nb.river || nb.height < SEA || nb.height >= col.water - 1,
+                        "river column at {},{} with water {} next to {nb:?}",
+                        x0 + i,
+                        z0 + j,
+                        col.water
+                    );
+                }
+            }
+        }
+        assert!(rivers > 0, "no river column in the window at {mx},{mz}");
+
+        // no cliffs: the largest height step between neighbours in the window
+        let mut worst = 0;
+        for j in 0..N {
+            for i in 0..N {
+                if i + 1 < N {
+                    worst = worst.max((at(i + 1, j).height - at(i, j).height).abs());
+                }
+                if j + 1 < N {
+                    worst = worst.max((at(i, j + 1).height - at(i, j).height).abs());
+                }
+            }
+        }
+        println!("river window at {mx},{mz}: {rivers} river columns, largest step {worst} blocks");
+        assert!(worst <= 12, "a step of {worst} blocks (3 m) at {mx},{mz}");
+    }
+
+    #[test]
+    fn ice_caps_sit_at_the_ends() {
+        let p = planet();
+        let band = i64::from(p.params.ice_rows) * i64::from(TILE);
+        assert!(p.column(0, -512).ice);
+        assert!(p.column(0, p.height() as i32 - 513).ice);
+        assert!(!p.column(0, (p.height() / 2) as i32).ice);
+        let row = band as i32 - 512;
+        assert!(p.column(0, row - 1).ice);
+        assert!(!p.column(0, row).ice);
+    }
+
+    /// Counts the biomes of columns sampled every `stride` blocks over the whole map.
+    fn biome_counts(p: &Planet, stride: usize) -> Vec<u32> {
+        let mut counts = vec![0u32; biome::table().biomes.len()];
+        for z in (-512..p.height() as i32 - 512).step_by(stride) {
+            for x in (-512..p.width() as i32 - 512).step_by(stride) {
+                counts[usize::from(p.column(x, z).biome)] += 1;
+            }
+        }
+        counts
+    }
+
+    #[test]
+    #[ignore = "about 30 million columns: cargo test --release -p vox-core every_biome -- --ignored --nocapture"]
+    fn every_biome_v2_can_choose_appears() {
+        let p = planet();
+        let counts = biome_counts(&p, 37);
+        let t = biome::table();
+        for (i, b) in t.biomes.iter().enumerate() {
+            println!("{:>12} {}", b.id, counts[i]);
+        }
+        // space and ash wastes come from the atlas's own rules, not from v2
+        for b in &t.biomes {
+            if b.id == "space" || b.id == "ash_wastes" {
+                continue;
+            }
+            let id = t.id(&b.id).unwrap();
+            assert!(counts[usize::from(id)] > 0, "biome {} never chosen", b.id);
+        }
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --release -p vox-core column_cost -- --ignored --nocapture"]
+    fn column_cost() {
+        let p = planet();
+        let started = std::time::Instant::now();
+        let mut sum = 0i64;
+        for k in 0..1_000_000i32 {
+            let c = p.column(
+                k.wrapping_mul(7919) % 200_000 - 512,
+                k.wrapping_mul(104_729) % 200_000 - 512,
+            );
+            sum = sum.wrapping_add(i64::from(c.height));
+        }
+        println!(
+            "1M column() calls took {:?} (checksum {sum})",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn column_golden_is_pinned() {
+        let p = Planet::new(7, [64, 32], Params::default()).unwrap();
+        let (w, h) = (p.width(), p.height());
+        let samples = (0..256).flat_map(|b| {
+            (0..256).map(move |a| ((a * w / 256 - 512) as i32, (b * h / 256 - 512) as i32))
+        });
+        let got = fold(samples, &p);
+        println!("golden column hash (seed 7, 64x32 tiles, 256x256 samples): {got:#x}");
+        // Pins today's output (planet VERSION 1). Changing the ground means raising VERSION and
+        // this value together.
+        const GOLDEN: u64 = 0xdb0e_6b9f_374f_48f4;
+        assert_eq!(got, GOLDEN);
+    }
+}
