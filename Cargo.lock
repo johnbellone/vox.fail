@@ -7189,6 +7189,7 @@ version = "0.3.0"
 dependencies = [
  "avatar-voice",
  "bevy",
+ "blake3",
  "cpal",
  "getrandom 0.3.4",
  "js-sys",

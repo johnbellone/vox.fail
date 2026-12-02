@@ -3,7 +3,8 @@
 //! `ctt` writes (`docs/design/block-catalogue.md` section 5, `block-catalogue-spike-encoder.md`).
 //! `decode_array` decodes one such file. `MaterialIndex` reads `data/materials.json`: one row per
 //! material slot, with its array layer and how it looks. The pack names, the format choice and
-//! the rendering follow in P2.
+//! `PackList` reads a pack list (`packs.json`), and `load_packs` reads one size and format's three
+//! packs from it, checked by hash before anything is decoded. The rendering follows in P2.
 //!
 //! `build_fallback_arrays` builds the same three arrays on the CPU from the 128 px fallback PNGs
 //! (the ones in git), and the table texture (`table_texels`) from the index. `BlockExt` binds them.
@@ -161,7 +162,8 @@ pub fn decode_array(bytes: &[u8], supported: CompressedImageFormats, srgb: bool)
 
 /// The format a pack's files are built in, as the name in their file names (`colour.256.bc.ktx2`).
 /// `Raw` is the uncompressed fallback that every GPU reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PackFormat {
     /// BCn: BC7 for colour and data, BC5 for normals
     Bc,
@@ -220,6 +222,144 @@ fn effective_px_on(px: u32, fmt: PackFormat, browser: bool) -> u32 {
         PackFormat::Raw => px.min(SIZES[1]),
         PackFormat::Bc | PackFormat::Astc => px,
     }
+}
+
+/// The most packs one list holds: three maps for each of the sizes and formats that exist.
+const MAX_PACKS: usize = 3 * SIZES.len() * 3;
+
+/// The largest pack file. Packs are fetched whole, so a list that names a bigger one is refused.
+const MAX_PACK_BYTES: u64 = 64 << 20;
+
+/// The map a pack holds, as `packs.json` names it. Colour is read as sRGB; the other two are data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PackMap {
+    Colour,
+    Normal,
+    Data,
+}
+
+/// One pack in a list: a KTX2 file named by the BLAKE3 hash of its bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PackEntry {
+    pub blake3: String,
+    pub bytes: u64,
+    pub format: PackFormat,
+    pub layers: u32,
+    pub map: PackMap,
+    pub size: u32,
+}
+
+#[derive(Deserialize)]
+struct PackListFile {
+    version: u32,
+    materials: usize,
+    packs: Vec<PackEntry>,
+}
+
+/// The packs a build wrote (`packs.json`): which file holds which map at which size and format.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackList {
+    materials: usize,
+    packs: Vec<PackEntry>,
+}
+
+/// A name is 64 lowercase hex digits: the BLAKE3 hash, as `blake3::Hash::to_hex` writes it.
+fn valid_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl PackList {
+    /// Reads a list. The file comes from a pack, which is untrusted, so it refuses: another version,
+    /// a count of materials outside 1 to `MAX_ROWS`, more than `MAX_PACKS` packs, a name that is not
+    /// 64 lowercase hex digits, a size of 0 or over `MAX_PACK_BYTES`, a size that is not in `SIZES`,
+    /// a layer count that is not the list's materials, or a second pack for the same map, size and
+    /// format. Unknown maps and formats fail in the decode.
+    pub fn parse(text: &str) -> Result<PackList, String> {
+        let f: PackListFile = serde_json::from_str(text).map_err(|e| format!("packs: {e}"))?;
+        if f.version != 1 {
+            return Err(format!("packs: version {} (this reader reads 1)", f.version));
+        }
+        if f.materials == 0 || f.materials > MAX_ROWS {
+            return Err(format!("packs: {} materials, between 1 and {MAX_ROWS}", f.materials));
+        }
+        if f.packs.len() > MAX_PACKS {
+            return Err(format!("packs: {} packs, at most {MAX_PACKS}", f.packs.len()));
+        }
+        for (i, p) in f.packs.iter().enumerate() {
+            if !valid_hash(&p.blake3) {
+                return Err(format!("packs: pack {i} name is not 64 lowercase hex digits"));
+            }
+            if p.bytes == 0 || p.bytes > MAX_PACK_BYTES {
+                return Err(format!("packs: {} is {} bytes, between 1 and {MAX_PACK_BYTES}", p.blake3, p.bytes));
+            }
+            if !SIZES.contains(&p.size) {
+                return Err(format!("packs: {} is size {}, not one of {SIZES:?}", p.blake3, p.size));
+            }
+            if p.layers as usize != f.materials {
+                return Err(format!("packs: {} has {} layers, the list has {} materials", p.blake3, p.layers, f.materials));
+            }
+            if f.packs[..i].iter().any(|o| o.map == p.map && o.size == p.size && o.format == p.format) {
+                return Err(format!("packs: a second {:?} pack at size {} {}", p.map, p.size, p.format.as_str()));
+            }
+        }
+        Ok(PackList { materials: f.materials, packs: f.packs })
+    }
+
+    /// The colour, normal and data packs at one size and format, in that order; `None` when the list
+    /// has no full set for it.
+    pub fn pack_names(&self, size: u32, fmt: PackFormat) -> Option<[PackEntry; 3]> {
+        let pick = |map| self.packs.iter().find(|p| p.map == map && p.size == size && p.format == fmt).cloned();
+        Some([pick(PackMap::Colour)?, pick(PackMap::Normal)?, pick(PackMap::Data)?])
+    }
+}
+
+/// Reads one pack from `dir` (`<blake3>.ktx2`) and decodes it. The length and the hash are checked
+/// before the bytes are decoded; then the size and the layer count. `srgb` is set for colour only
+/// (`decode_array`).
+fn load_one(dir: &Path, e: &PackEntry, size: u32, supported: CompressedImageFormats, materials: usize) -> Result<Image, String> {
+    let file = format!("{}.ktx2", e.blake3);
+    let bytes = crate::files::read(&dir.join(&file)).ok_or_else(|| format!("packs: can't read {file}"))?;
+    if bytes.len() as u64 != e.bytes {
+        return Err(format!("packs: {file} is {} bytes, the list says {}", bytes.len(), e.bytes));
+    }
+    let hash = blake3::hash(&bytes).to_hex();
+    if hash.as_str() != e.blake3.as_str() {
+        return Err(format!("packs: {file} hashes to {}", hash.as_str()));
+    }
+    let image = decode_array(&bytes, supported, e.map == PackMap::Colour).map_err(|e| format!("packs: {file}: {e}"))?;
+    let s = image.texture_descriptor.size;
+    if s.width != size || s.height != size {
+        return Err(format!("packs: {file} is {} x {}, the list says {size} x {size}", s.width, s.height));
+    }
+    if s.depth_or_array_layers as usize != materials {
+        return Err(format!("packs: {file} has {} layers, the index has {materials} materials", s.depth_or_array_layers));
+    }
+    Ok(image)
+}
+
+/// The colour, normal and data arrays of one size and format, read from `dir` as the list names them.
+/// Any failure returns why; the caller keeps its fallback arrays and logs the reason. Nothing is set
+/// up here: the caller decides when to use the result.
+pub fn load_packs(
+    list: &PackList,
+    dir: &Path,
+    size: u32,
+    fmt: PackFormat,
+    supported: CompressedImageFormats,
+    materials: usize,
+) -> Result<[Image; 3], String> {
+    let [colour, normal, data] = list
+        .pack_names(size, fmt)
+        .ok_or_else(|| format!("packs: the list has no {size} {} set", fmt.as_str()))?;
+    if list.materials != materials {
+        return Err(format!("packs: the list is for {} materials, the index has {materials}", list.materials));
+    }
+    Ok([
+        load_one(dir, &colour, size, supported, materials)?,
+        load_one(dir, &normal, size, supported, materials)?,
+        load_one(dir, &data, size, supported, materials)?,
+    ])
 }
 
 /// The texel size of the fallback arrays, in pixels: the 128 px set that is always in git.
@@ -720,5 +860,130 @@ mod tests {
     fn garbage_is_an_error() {
         let junk = b"this is not a KTX2 file, only some bytes";
         assert!(decode_array(junk, CompressedImageFormats::NONE, true).is_err());
+    }
+
+    /// `packs.json` and its three raw 128 px packs, made by the P1.9 build (`ctt`, three layers).
+    const PACKS: &str = include_str!("../testdata/materials/packs/packs.json");
+
+    fn packs_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/materials/packs")
+    }
+
+    /// A fresh copy of the fixture packs in a temp folder, for a test that changes a file.
+    fn packs_copy(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vox-packs-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for e in std::fs::read_dir(packs_dir()).expect("fixture dir") {
+            let p = e.expect("entry").path();
+            std::fs::copy(&p, dir.join(p.file_name().expect("name"))).expect("copy");
+        }
+        dir
+    }
+
+    #[test]
+    fn pack_list_names_the_three_maps_in_order() {
+        let list = PackList::parse(PACKS).expect("fixture list parses");
+        let [c, n, d] = list.pack_names(128, PackFormat::Raw).expect("raw 128 set");
+        assert_eq!((c.map, n.map, d.map), (PackMap::Colour, PackMap::Normal, PackMap::Data));
+        assert_eq!(c.blake3, "433f8f4fb03065b8eb5bf99e3a1cba4f30198c4c1b93afff15575ad033473f76");
+        assert_eq!(c.bytes, 98841);
+        assert!(list.pack_names(256, PackFormat::Raw).is_none(), "no 256 set");
+        assert!(list.pack_names(128, PackFormat::Bc).is_none(), "no bc set");
+    }
+
+    #[test]
+    fn raw_packs_load_with_three_layers_and_their_formats() {
+        let list = PackList::parse(PACKS).expect("fixture list parses");
+        let [c, n, d] = load_packs(&list, &packs_dir(), 128, PackFormat::Raw, CompressedImageFormats::NONE, 3)
+            .expect("raw 128 packs load");
+        for (img, format) in [
+            (&c, TextureFormat::Rgba8UnormSrgb),
+            (&n, TextureFormat::Rg8Unorm),
+            (&d, TextureFormat::Rgba8Unorm),
+        ] {
+            let s = img.texture_descriptor.size;
+            assert_eq!((s.width, s.height, s.depth_or_array_layers), (128, 128, 3));
+            assert_eq!(img.texture_descriptor.format, format);
+            let view = img.texture_view_descriptor.as_ref().and_then(|v| v.dimension);
+            assert_eq!(view, Some(TextureViewDimension::D2Array));
+        }
+    }
+
+    #[test]
+    fn a_flipped_byte_fails_the_hash_check() {
+        let dir = packs_copy("flip");
+        let list = PackList::parse(PACKS).expect("fixture list parses");
+        let [c, ..] = list.pack_names(128, PackFormat::Raw).expect("set");
+        let path = dir.join(format!("{}.ktx2", c.blake3));
+        let mut bytes = std::fs::read(&path).expect("read copy");
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x01;
+        std::fs::write(&path, &bytes).expect("write copy");
+        let err = load_packs(&list, &dir, 128, PackFormat::Raw, CompressedImageFormats::NONE, 3).err().expect("corrupt");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("hashes to"), "{err}");
+    }
+
+    #[test]
+    fn a_wrong_length_fails_before_the_hash() {
+        let dir = packs_copy("short");
+        let list = PackList::parse(PACKS).expect("fixture list parses");
+        let [c, ..] = list.pack_names(128, PackFormat::Raw).expect("set");
+        let path = dir.join(format!("{}.ktx2", c.blake3));
+        let bytes = std::fs::read(&path).expect("read copy");
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).expect("write copy");
+        let err = load_packs(&list, &dir, 128, PackFormat::Raw, CompressedImageFormats::NONE, 3).err().expect("short");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("bytes"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_pack_is_an_error() {
+        let list = PackList::parse(PACKS).expect("fixture list parses");
+        let err = load_packs(&list, Path::new("/nonexistent"), 128, PackFormat::Raw, CompressedImageFormats::NONE, 3)
+            .err()
+            .expect("missing");
+        assert!(err.contains("can't read"), "{err}");
+    }
+
+    #[test]
+    fn a_wrong_layer_count_fails() {
+        let list = PackList::parse(PACKS).expect("fixture list parses");
+        // the index has two materials, the packs three layers
+        let err = load_packs(&list, &packs_dir(), 128, PackFormat::Raw, CompressedImageFormats::NONE, 2)
+            .err()
+            .expect("layers");
+        assert!(err.contains("the index has 2"), "{err}");
+        // a list that says two materials cannot name three-layer packs
+        let two = PACKS.replace("\"materials\": 3", "\"materials\": 2");
+        let err = PackList::parse(&two).err().expect("layers");
+        assert!(err.contains("layers"), "{err}");
+    }
+
+    #[test]
+    fn a_malformed_list_is_refused() {
+        // a name that is not 64 lowercase hex digits
+        let upper = PACKS.replace("433f8f4fb03065b8", "433F8F4FB03065B8");
+        assert!(PackList::parse(&upper).unwrap_err().contains("hex"));
+        let short = PACKS.replace("433f8f4fb03065b8eb5bf99e3a1cba4f30198c4c1b93afff15575ad033473f76", "433f8f4f");
+        assert!(PackList::parse(&short).unwrap_err().contains("hex"));
+        // a file larger than the limit, and an empty one
+        let huge = PACKS.replace("\"bytes\": 98841", "\"bytes\": 67108865");
+        assert!(PackList::parse(&huge).unwrap_err().contains("bytes"));
+        let empty = PACKS.replace("\"bytes\": 98841", "\"bytes\": 0");
+        assert!(PackList::parse(&empty).is_err());
+        // a size and a map and a format outside the known sets
+        let size = PACKS.replacen("\"size\": 128", "\"size\": 100", 1);
+        assert!(PackList::parse(&size).unwrap_err().contains("size 100"));
+        let map = PACKS.replacen("\"map\": \"colour\"", "\"map\": \"height\"", 1);
+        assert!(PackList::parse(&map).is_err());
+        let format = PACKS.replacen("\"format\": \"raw\"", "\"format\": \"etc2\"", 1);
+        assert!(PackList::parse(&format).is_err());
+        // another version, and a second colour pack at the same size and format
+        let version = PACKS.replace("\"version\": 1", "\"version\": 2");
+        assert!(PackList::parse(&version).unwrap_err().contains("version 2"));
+        let dup = PACKS.replacen("\"map\": \"normal\"", "\"map\": \"colour\"", 1);
+        assert!(PackList::parse(&dup).unwrap_err().contains("second"));
     }
 }

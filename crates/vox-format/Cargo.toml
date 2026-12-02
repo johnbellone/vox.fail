@@ -9,7 +9,7 @@ vox-core.workspace = true
 vox-art = { path = "../vox-art" }
 serde.workspace = true
 serde_json.workspace = true
-blake3 = "1"
+blake3.workspace = true
 # decoding everywhere (pure Rust, so also in the browser)
 ruzstd = "0.8"
 

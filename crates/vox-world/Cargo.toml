@@ -14,6 +14,8 @@ serde.workspace = true
 serde_json.workspace = true
 postcard.workspace = true
 png.workspace = true
+# the hash a pack's file is named by (the same version vox-core and vox-format use)
+blake3.workspace = true
 vox-voice.workspace = true
 avatar-voice.workspace = true
 # the editor's random session base for edit numbers (see editor::session_base)
