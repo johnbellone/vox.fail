@@ -588,10 +588,12 @@ pub fn shape_of_variant(family: &str, key: &str) -> Option<Shape> {
 /// The variant key a placement picks for `family` (block-catalogue.md, section 7): the same
 /// `key` [`variant_keys`] gives, from the way the player faces and where the ray hit.
 ///
-/// `facing` is the way the player looks along the ground. `hit` is the hit point in the placed
-/// cell's own coordinates (0 to 1 on each axis). `side` is the face of the block that was hit, the
-/// placed cell lying just beyond it (`None` when the ray started inside a block). A slab or a
-/// trapdoor goes low when the hit is in the lower half, or when it came through the top of the
+/// `facing` is the way a stair's, door's or trapdoor's front points: the way back toward the player
+/// (`controls::facing_of_yaw` gives it), so a stair's step lands on the far side from them. `hit` is
+/// the hit point in the placed cell's own coordinates (0 to 1 on each axis). On the axis of `side`
+/// it may lie outside that range, and the hinge reads it as it is. `side` is the face of the block
+/// that was hit, the placed cell lying just beyond it (`None` when the ray started inside a block).
+/// A slab or a trapdoor goes low when the hit is in the lower half, or when it came through the top of the
 /// block below (`PosY`); it goes high through the underside of the block above (`NegY`). A door's
 /// hinge is the end of its wall the hit is nearer. `None` for a family this build does not know.
 pub fn choose_variant(family: &str, facing: Facing, hit: [f32; 3], side: Option<Side>) -> Option<String> {
@@ -776,6 +778,16 @@ const fn turn_right(f: Facing) -> Facing {
     }
 }
 
+/// The facing the other way.
+const fn opposite(f: Facing) -> Facing {
+    match f {
+        Facing::North => Facing::South,
+        Facing::East => Facing::West,
+        Facing::South => Facing::North,
+        Facing::West => Facing::East,
+    }
+}
+
 /// Does a neighbour join a fence, wall or pane: a full cube, or a block of the same family?
 fn joins(kind: Connect, nb: Neighbour) -> bool {
     match nb {
@@ -817,9 +829,12 @@ fn connected_boxes(kind: usize, mask: usize) -> Vec<Box16> {
     out
 }
 
-/// A stair's corner from its neighbours: a perpendicular stair of the same half in front makes an
-/// outer corner, one behind it an inner corner. The side is left when that stair faces the way
-/// anticlockwise from this one, right otherwise. A stair in front wins over one behind.
+/// A stair's corner from its neighbours. A stair's front is its low side and its step is on the
+/// back half. A perpendicular stair of the same half in front (`nb[i]`) makes an inner corner, and
+/// one behind (`nb[(i + 2) % 4]`) an outer corner. A stair in front wins over one behind.
+/// The neighbour is high on the side opposite its own front, so the quarter this stair keeps or
+/// adds lies on that side: then the two steps meet. A stair with a neighbour in front and one
+/// behind takes the front one.
 fn stair_corner(facing: Facing, top: bool, nb: &[Option<Neighbour>; 4]) -> usize {
     let i = facing_index(facing);
     let perpendicular = |n: Option<Neighbour>| match n {
@@ -827,11 +842,13 @@ fn stair_corner(facing: Facing, top: bool, nb: &[Option<Neighbour>; 4]) -> usize
         _ => None,
     };
     let left = turn_left(facing);
+    // the quarter is on the left when the neighbour's high side (opposite its front) is the left
+    let high_left = |f: Facing| opposite(f) == left;
     if let Some(f) = perpendicular(nb[i]) {
-        return if f == left { OUTER_LEFT } else { OUTER_RIGHT };
+        return if high_left(f) { INNER_LEFT } else { INNER_RIGHT };
     }
     if let Some(f) = perpendicular(nb[(i + 2) % 4]) {
-        return if f == left { INNER_LEFT } else { INNER_RIGHT };
+        return if high_left(f) { OUTER_LEFT } else { OUTER_RIGHT };
     }
     STRAIGHT
 }
@@ -1455,26 +1472,26 @@ mod connect_tests {
     }
 
     #[test]
-    fn shape_stair_beside_a_perpendicular_stair_in_front_gets_an_outer_corner() {
-        // north stairs with a west stair in front (west is anticlockwise of north): the step keeps
-        // only its back-west quarter
+    fn shape_stair_beside_a_perpendicular_stair_in_front_gets_an_inner_corner() {
+        // North stairs (step on the south half) with a west stair in front of them. The west stair
+        // is high on its east half, so this stair keeps its whole back half and adds the front-east
+        // quarter: an L that carries on from the west stair's step.
         let plain = Shape::stairs(Facing::North, false);
         let s = connect(Connect::Stairs { facing: Facing::North, top: false }, [Some(Neighbour::Block(Connect::Stairs { facing: Facing::West, top: false })), None, None, None]);
         assert_ne!(s.boxes(), plain.boxes());
-        assert_eq!(s.boxes().len(), 2, "the slab and the quarter step");
-        assert!(s.boxes().contains(&Box16::new([0, 8, 8], [8, 16, 16])));
-        assert!(!s.boxes().contains(&Box16::new([0, 8, 8], [16, 16, 16])), "the step is no longer the whole back half");
+        assert_eq!(s.boxes().len(), 3, "the slab, the back half and the front-east quarter");
+        assert!(s.boxes().contains(&Box16::new([0, 8, 8], [16, 16, 16])), "the back half stays whole");
+        assert!(s.boxes().contains(&Box16::new([8, 8, 0], [16, 16, 8])), "the front-east quarter");
     }
 
     #[test]
-    fn shape_stair_beside_a_perpendicular_stair_behind_gets_an_inner_corner() {
-        // north stairs with an east stair behind (east is clockwise of north): the front-east quarter
-        // is added to the step
+    fn shape_stair_beside_a_perpendicular_stair_behind_gets_an_outer_corner() {
+        // North stairs with an east stair behind them (south). The east stair is high on its west
+        // half, so this stair keeps only the back-west quarter of its step.
         let s = connect(Connect::Stairs { facing: Facing::North, top: false }, [None, None, Some(Neighbour::Block(Connect::Stairs { facing: Facing::East, top: false })), None]);
-        assert_eq!(s.boxes().len(), 3, "the slab, the back half and the front-east quarter");
-        assert!(s.boxes().contains(&Box16::new([8, 8, 0], [16, 16, 8])));
-        assert!(s.boxes().contains(&Box16::new([0, 8, 8], [16, 16, 16])), "the back half stays");
-        assert!(!s.is_full());
+        assert_eq!(s.boxes().len(), 2, "the slab and the quarter step");
+        assert!(s.boxes().contains(&Box16::new([0, 8, 8], [8, 16, 16])), "the back-west quarter");
+        assert!(!s.boxes().contains(&Box16::new([0, 8, 8], [16, 16, 16])), "the step is no longer the whole back half");
     }
 
     #[test]

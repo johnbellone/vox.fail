@@ -10,6 +10,8 @@
 //! build (`client::controls` reads [`Wheels`]). Each wheel's controller describes what to show
 //! in a [`WheelView`], and one drawing ([`draw_wheel`]) serves both.
 
+use std::collections::{HashMap, HashSet};
+
 use bevy::prelude::*;
 use vox_core::shape::{Families, variant_of};
 
@@ -189,14 +191,17 @@ impl Entry {
 }
 
 /// The shape families the block wheel lists, from `data/shapes.json` read against the palette:
-/// which base blocks take which family, and which palette ids are variants. Read once the palette
+/// which base blocks take which family, and which palette names are variants. Read once the palette
 /// is there (fetched first in the browser, as the props are).
+///
+/// Keyed by name, not by id: the world's block ids are the server's, and its palette can number
+/// the same names differently from this app's (see `WorldClient::local_id`).
 #[derive(Resource, Default, Debug)]
 pub struct ShapeMenu {
-    /// (base id, family) for each family a base takes, in the file's order
-    families: Vec<(u16, String)>,
-    /// the palette ids that are variants
-    variants: Vec<u16>,
+    /// the families each base takes, by the base's name, in the file's order
+    families: HashMap<String, Vec<String>>,
+    /// the names of the variants
+    variants: HashSet<String>,
     /// the family in hand: the base block in the hotbar's slot and the family the wheel picked
     /// for it. A place click builds that family's variant. The slot changing takes it away.
     pub held: Option<(u16, String)>,
@@ -212,19 +217,24 @@ impl ShapeMenu {
         let bases = vox_core::palette_names(blocks_json)?;
         let fams: Families = Families::parse(shapes_json, &bases)?;
         let mut menu = ShapeMenu::default();
-        for (i, def) in pal.defs.iter().enumerate() {
+        for def in &pal.defs {
             if variant_of(&def.name, &fams, &bases).is_some() {
-                menu.variants.push(i as u16 + 1);
+                menu.variants.insert(def.name.clone());
             }
         }
         for fam in fams.list() {
             for base in &fam.bases {
-                if let Some(id) = pal.id(base) {
-                    menu.families.push((id, fam.family.clone()));
+                if pal.id(base).is_some() {
+                    menu.families.entry(base.clone()).or_default().push(fam.family.clone());
                 }
             }
         }
         Ok(menu)
+    }
+
+    /// The families a base of this name takes, in the file's order.
+    fn families_of(&self, base: &str) -> &[String] {
+        self.families.get(base).map_or(&[][..], Vec::as_slice)
     }
 
     /// Read the families if they are here (for the palette `pal`); in the browser, ask for the
@@ -321,13 +331,17 @@ fn steer(pointer: Vec2, actions: &Actions) -> Vec2 {
 /// The pages of the All blocks wheel: every block of this world you can hold (not water and the
 /// like), grouped by the palette's `group` (see [`block_pages`]).
 fn all_pages(w: &WorldClient, blocks: &Blocks, menu: &ShapeMenu) -> Vec<Vec<Entry>> {
-    let pal = blocks.palette.as_ref();
-    let grouped: Vec<(u16, Option<&str>)> = w
+    // the groups by name, read once: the server's ids are its own (see `ShapeMenu`)
+    let groups: HashMap<&str, Option<&str>> = blocks
+        .palette
+        .as_ref()
+        .map_or_else(HashMap::new, |p| p.defs.iter().map(|d| (d.name.as_str(), d.group.as_deref())).collect());
+    let grouped: Vec<(u16, &str, Option<&str>)> = w
         .block_ids()
         .filter(|id| !w.is_liquid(*id))
         .map(|id| {
-            let group = pal.and_then(|p| p.id(w.block_name(id)).and_then(|i| p.def(i))).and_then(|d| d.group.as_deref());
-            (id, group)
+            let name = w.block_name(id);
+            (id, name, groups.get(name).copied().flatten())
         })
         .collect();
     block_pages(&block_entries(&grouped, menu))
@@ -354,17 +368,17 @@ pub fn block_pages<T: Clone>(blocks: &[(T, Option<&str>)]) -> Vec<Vec<T>> {
         .collect()
 }
 
-/// The block wheel's entries from `(id, group)` in id order (liquids already left out): each base
-/// block, then one family entry for each family it takes, in the file's order. A variant is in
+/// The block wheel's entries from `(id, name, group)` in id order (liquids already left out): each
+/// base block, then one family entry for each family it takes, in the file's order. A variant is in
 /// neither. Every entry takes its base's group, so a base and its families share a page.
-pub fn block_entries<'a>(blocks: &[(u16, Option<&'a str>)], menu: &ShapeMenu) -> Vec<(Entry, Option<&'a str>)> {
+pub fn block_entries<'a>(blocks: &[(u16, &str, Option<&'a str>)], menu: &ShapeMenu) -> Vec<(Entry, Option<&'a str>)> {
     let mut out = Vec::new();
-    for &(id, group) in blocks {
-        if menu.variants.contains(&id) {
+    for &(id, name, group) in blocks {
+        if menu.variants.contains(name) {
             continue;
         }
         out.push((Entry::Block(id), group));
-        for (_, fam) in menu.families.iter().filter(|(b, _)| *b == id) {
+        for fam in menu.families_of(name) {
             out.push((Entry::Family(id, fam.clone()), group));
         }
     }
@@ -871,15 +885,20 @@ mod tests {
         assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), vec![16, 1]);
     }
 
+    /// A menu with the given base names and their families, and variant names.
+    fn menu_of(families: &[(&str, &[&str])], variants: &[&str]) -> ShapeMenu {
+        ShapeMenu {
+            families: families.iter().map(|(b, fs)| (b.to_string(), fs.iter().map(|f| f.to_string()).collect())).collect(),
+            variants: variants.iter().map(|v| v.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn block_entries_list_bases_and_families_but_not_variants() {
         // 1 is a plain block; 2 takes stairs and slab; 3 is a variant (not listed); 4 takes none
-        let menu = ShapeMenu {
-            families: vec![(2, "stairs".into()), (2, "slab".into())],
-            variants: vec![3],
-            ..Default::default()
-        };
-        let blocks: Vec<(u16, Option<&str>)> = vec![(1, None), (2, Some("wood")), (3, Some("wood")), (4, Some("wood"))];
+        let menu = menu_of(&[("planks", &["stairs", "slab"])], &["planks_variant"]);
+        let blocks: Vec<(u16, &str, Option<&str>)> = vec![(1, "stone", None), (2, "planks", Some("wood")), (3, "planks_variant", Some("wood")), (4, "oak", Some("wood"))];
         let entries = block_entries(&blocks, &menu);
         let list: Vec<Entry> = entries.iter().map(|(e, _)| e.clone()).collect();
         assert_eq!(
@@ -894,6 +913,15 @@ mod tests {
     }
 
     #[test]
+    fn block_entries_find_variants_and_families_by_name_not_by_id() {
+        // the server numbers the same names in another order: 5 is a variant, 7 takes a slab, 9 is plain
+        let menu = menu_of(&[("planks", &["slab"])], &["stone_slab_bottom"]);
+        let blocks: Vec<(u16, &str, Option<&str>)> = vec![(5, "stone_slab_bottom", Some("stone")), (7, "planks", Some("wood")), (9, "stone", Some("stone"))];
+        let list: Vec<Entry> = block_entries(&blocks, &menu).into_iter().map(|(e, _)| e).collect();
+        assert_eq!(list, vec![Entry::Block(7), Entry::Family(7, "slab".into()), Entry::Block(9)]);
+    }
+
+    #[test]
     fn block_wheel_lists_families_of_the_real_palette_not_its_variants() {
         let base = crate::files::base();
         let pal = Palette::load(&base.join("data/blocks.json")).expect("data/blocks.json");
@@ -901,17 +929,21 @@ mod tests {
         let shapes = std::fs::read_to_string(base.join("data/shapes.json")).expect("data/shapes.json");
         let menu = ShapeMenu::from_palette(&pal, &blocks, &shapes).expect("the families");
         assert!(!menu.variants.is_empty(), "the palette has variants");
-        let ids: Vec<(u16, Option<&str>)> = (1..=pal.defs.len() as u16).map(|id| (id, None)).collect();
+        let ids: Vec<(u16, &str, Option<&str>)> = pal.defs.iter().enumerate().map(|(i, d)| (i as u16 + 1, d.name.as_str(), None)).collect();
         let entries = block_entries(&ids, &menu);
         let bases = pal.defs.len() - menu.variants.len();
         let families = entries.iter().filter(|(e, _)| matches!(e, Entry::Family(..))).count();
-        assert_eq!(families, menu.families.len(), "one entry per family a base takes");
+        let takes: usize = menu.families.values().map(Vec::len).sum();
+        assert_eq!(families, takes, "one entry per family a base takes");
         assert_eq!(entries.len(), bases + families, "bases and families, and no variant");
-        for v in &menu.variants {
-            assert!(!entries.iter().any(|(e, _)| *e == Entry::Block(*v)), "variant {v} is listed alone");
+        for (i, d) in pal.defs.iter().enumerate() {
+            if menu.variants.contains(&d.name) {
+                assert!(!entries.iter().any(|(e, _)| *e == Entry::Block(i as u16 + 1)), "variant {} is listed alone", d.name);
+            }
         }
-        let (base, fam) = menu.families[0].clone();
-        assert!(entries.iter().any(|(e, _)| *e == Entry::Family(base, fam.clone())), "{fam} of {base} is listed");
+        let (base, fams) = menu.families.iter().next().expect("a family");
+        let (id, fam) = (pal.id(base).expect("the base is in the palette"), fams[0].clone());
+        assert!(entries.iter().any(|(e, _)| *e == Entry::Family(id, fam.clone())), "{fam} of {base} is listed");
     }
 
     #[test]

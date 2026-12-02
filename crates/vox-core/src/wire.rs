@@ -607,8 +607,9 @@ mod tests {
 
     #[test]
     fn a_welcome_with_the_full_palette_fits_one_message() {
-        // the palette a world sends is the block names in data/blocks.json, in id order
-        let names = crate::palette_names(include_str!("../../../data/blocks.json")).unwrap();
+        // the palette a world sends is the base names and every shape variant, in id order (the
+        // same list the server and the client build from data/blocks.json and data/shapes.json)
+        let names = crate::palette_names_with(include_str!("../../../data/blocks.json"), include_str!("../../../data/shapes.json")).unwrap();
         let welcome = |palette: Vec<String>| ToClient::Welcome {
             you: 0,
             world: "void".into(),
@@ -624,9 +625,9 @@ mod tests {
         let copies = |n: usize| -> Vec<String> { (0..n).flat_map(|k| names.iter().map(move |name| format!("{name}_{k}"))).collect() };
         let real = encode(&welcome(names.clone())).len();
         assert!(real < MAX_MESSAGE, "the full palette ({} names) is {real} bytes", names.len());
-        // room for shape variants: eight times the names
-        let eight = encode(&welcome(copies(8))).len();
-        assert!(eight < MAX_MESSAGE, "eight times the palette ({} names) is {eight} bytes", names.len() * 8);
+        // room to spare: twice the expanded palette
+        let twice = encode(&welcome(copies(2))).len();
+        assert!(twice < MAX_MESSAGE, "twice the palette ({} names) is {twice} bytes", names.len() * 2);
     }
 
     #[test]

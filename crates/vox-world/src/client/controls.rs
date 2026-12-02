@@ -646,6 +646,10 @@ fn side_of(n: [i32; 3]) -> Option<vox_core::shape::Side> {
 /// `WorldClient::yaw`: the heading is `(sin, cos)` on the ground). It is the way back toward the
 /// player, so a stair's step lands on the far side from them: looking north (yaw pi) gives South,
 /// whose step is on the north half. North is -z, east +x.
+///
+/// `WorldClient::yaw` is the avatar's heading, not the camera's: in first person it follows the
+/// look, otherwise it turns toward the way you walk. A player who stands still keeps the heading of
+/// their last step, so a stair placed that way faces where they last walked, not where they look.
 fn facing_of_yaw(yaw: f32) -> vox_core::shape::Facing {
     use vox_core::shape::Facing;
     let (x, z) = (-yaw.sin(), -yaw.cos());
