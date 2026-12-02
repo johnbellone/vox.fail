@@ -41,6 +41,8 @@ impl Plugin for Setup {
             )
                 .chain(),
         );
+        // the block packs for this device replace the fallback arrays once they are read (P2.9)
+        app.add_systems(Update, vox_world::materials::swap_packs);
     }
 }
 

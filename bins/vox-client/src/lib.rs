@@ -20,7 +20,7 @@ use bevy::{
 };
 use serde::Deserialize;
 use vox_world::{
-    KeyLight, Level, LocalAvatar, WorldCamera, WorldRender, blocks, client as world, outdoors, portals, pose,
+    KeyLight, Level, LocalAvatar, WorldCamera, WorldRender, blocks, client as world, materials, outdoors, portals, pose,
 };
 
 /// The studio intro: the one the desktop game plays at its start (`intro::ink_drop`), and the lab
@@ -211,6 +211,8 @@ pub fn app(start: Start, assets: String) -> App {
     .init_resource::<world::FarDraw>()
     .init_resource::<world::FarStats>()
     .add_systems(Startup, (blocks::setup, setup, spawn_fps.run_if(playing)))
+    // the block packs for this device replace the fallback arrays once they are read (P2.9)
+    .add_systems(Update, materials::swap_packs)
     .add_systems(
         Update,
         (load_me, walk, world::receive, world::attach, world::controls, world::remesh, world::far_rings, world::hide_far_chunks, world::hud).chain(),

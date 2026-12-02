@@ -4,16 +4,22 @@
 //! `decode_array` decodes one such file. `MaterialIndex` reads `data/materials.json`: one row per
 //! material slot, with its array layer and how it looks. The pack names, the format choice and
 //! `PackList` reads a pack list (`packs.json`), and `load_packs` reads one size and format's three
-//! packs from it, checked by hash before anything is decoded. The rendering follows in P2.
+//! packs from it, checked by hash before anything is decoded. `PackSwap` (run each frame by
+//! `swap_packs`) reads the list and this device's packs and swaps them in for the fallback arrays,
+//! then drops the fallback, so one size stays in memory.
 //!
 //! `build_fallback_arrays` builds the same three arrays on the CPU from the 128 px fallback PNGs
 //! (the ones in git), and the table texture (`table_texels`) from the index. `BlockExt` binds them.
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use bevy::{
-    asset::RenderAssetUsages,
-    image::{CompressedImageFormats, Image, ImageAddressMode, ImageSampler, ImageSamplerDescriptor, ImageType},
+    asset::{Assets, RenderAssetUsages},
+    ecs::system::{Local, Res, ResMut},
+    image::{
+        CompressedImageFormatSupport, CompressedImageFormats, Image, ImageAddressMode, ImageSampler, ImageSamplerDescriptor,
+        ImageType,
+    },
     math::Vec3,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension},
 };
@@ -314,20 +320,28 @@ impl PackList {
     }
 }
 
-/// Reads one pack from `dir` (`<blake3>.ktx2`) and decodes it. The length and the hash are checked
-/// before the bytes are decoded; then the size and the layer count. `srgb` is set for colour only
-/// (`decode_array`).
-fn load_one(dir: &Path, e: &PackEntry, size: u32, supported: CompressedImageFormats, materials: usize) -> Result<Image, String> {
-    let file = format!("{}.ktx2", e.blake3);
-    let bytes = crate::files::read(&dir.join(&file)).ok_or_else(|| format!("packs: can't read {file}"))?;
+/// The folder the packs are in, under the base folder (`files::base`), and the list that names them.
+/// A pack is named by the hash of its bytes, so a file never changes under its name.
+pub const PACK_DIR: &str = "assets/blocks/packs";
+pub const PACK_LIST: &str = "assets/blocks/packs/packs.json";
+
+/// The file name of a pack in [`PACK_DIR`].
+fn pack_file(e: &PackEntry) -> String {
+    format!("{}.ktx2", e.blake3)
+}
+
+/// Checks one pack's bytes (their length, then their hash, before anything is decoded), decodes
+/// them, and checks the size and the layer count. `srgb` is set for colour only (`decode_array`).
+fn decode_one(e: &PackEntry, bytes: &[u8], size: u32, supported: CompressedImageFormats, materials: usize) -> Result<Image, String> {
+    let file = pack_file(e);
     if bytes.len() as u64 != e.bytes {
         return Err(format!("packs: {file} is {} bytes, the list says {}", bytes.len(), e.bytes));
     }
-    let hash = blake3::hash(&bytes).to_hex();
+    let hash = blake3::hash(bytes).to_hex();
     if hash.as_str() != e.blake3.as_str() {
         return Err(format!("packs: {file} hashes to {}", hash.as_str()));
     }
-    let image = decode_array(&bytes, supported, e.map == PackMap::Colour).map_err(|e| format!("packs: {file}: {e}"))?;
+    let image = decode_array(bytes, supported, e.map == PackMap::Colour).map_err(|e| format!("packs: {file}: {e}"))?;
     let s = image.texture_descriptor.size;
     if s.width != size || s.height != size {
         return Err(format!("packs: {file} is {} x {}, the list says {size} x {size}", s.width, s.height));
@@ -336,6 +350,25 @@ fn load_one(dir: &Path, e: &PackEntry, size: u32, supported: CompressedImageForm
         return Err(format!("packs: {file} has {} layers, the index has {materials} materials", s.depth_or_array_layers));
     }
     Ok(image)
+}
+
+/// The three packs of one set, decoded from their bytes in colour, normal, data order.
+fn decode_set(
+    list: &PackList,
+    set: &[PackEntry; 3],
+    bytes: [&[u8]; 3],
+    size: u32,
+    supported: CompressedImageFormats,
+    materials: usize,
+) -> Result<[Image; 3], String> {
+    if list.materials != materials {
+        return Err(format!("packs: the list is for {} materials, the index has {materials}", list.materials));
+    }
+    Ok([
+        decode_one(&set[0], bytes[0], size, supported, materials)?,
+        decode_one(&set[1], bytes[1], size, supported, materials)?,
+        decode_one(&set[2], bytes[2], size, supported, materials)?,
+    ])
 }
 
 /// The colour, normal and data arrays of one size and format, read from `dir` as the list names them.
@@ -349,17 +382,218 @@ pub fn load_packs(
     supported: CompressedImageFormats,
     materials: usize,
 ) -> Result<[Image; 3], String> {
-    let [colour, normal, data] = list
-        .pack_names(size, fmt)
-        .ok_or_else(|| format!("packs: the list has no {size} {} set", fmt.as_str()))?;
-    if list.materials != materials {
-        return Err(format!("packs: the list is for {} materials, the index has {materials}", list.materials));
+    let set = list.pack_names(size, fmt).ok_or_else(|| format!("packs: the list has no {size} {} set", fmt.as_str()))?;
+    let bytes = set
+        .iter()
+        .map(|e| {
+            let file = pack_file(e);
+            crate::files::read(&dir.join(&file)).ok_or_else(|| format!("packs: can't read {file}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    decode_set(list, &set, [bytes[0].as_slice(), bytes[1].as_slice(), bytes[2].as_slice()], size, supported, materials)
+}
+
+/// Where the swap to the packs stands (`PackSwap`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SwapState {
+    /// the list or a pack is not here yet: asked for, and tried again next frame
+    #[default]
+    Waiting,
+    /// the arrays are in the world's material, at this size and format
+    Loaded { size: u32, format: PackFormat },
+    /// a list or a pack did not check out (why); the fallback arrays stay, and nothing is retried
+    Failed(String),
+    /// the list has no set this device can use; the fallback arrays stay
+    Fallback,
+}
+
+/// Frames a swap waits for a file before it gives up: a minute at 60 frames a second. A fetch in
+/// the browser that has not come back by then is taken as lost, and the fallback arrays stay.
+const WAIT_FRAMES: u32 = 3600;
+
+/// The swap from the fallback arrays to this device's packs: one [`PackSwap::step`] a frame until
+/// it is done (`swap_packs`). Only the state is kept here, so the steps can be tested with a fake
+/// folder. `asked` and `waited` serve the browser, where a missing file is fetched once and waited for.
+#[derive(Clone, Debug, Default)]
+pub struct PackSwap {
+    pub state: SwapState,
+    /// the paths asked for so far; each is asked for once, so a fetch is not started again
+    asked: HashSet<String>,
+    /// frames spent waiting for a file (at most [`WAIT_FRAMES`])
+    waited: u32,
+}
+
+/// The set a device draws: `px` in `fmt` if the list has it, else the next size down in `fmt`, else
+/// raw 128, the set every list is meant to carry. `None` when the list has none of these.
+fn choose_set(list: &PackList, px: u32, fmt: PackFormat) -> Option<(u32, PackFormat, [PackEntry; 3])> {
+    SIZES
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&s| s <= px)
+        .find_map(|s| list.pack_names(s, fmt).map(|set| (s, fmt, set)))
+        .or_else(|| list.pack_names(SIZES[0], PackFormat::Raw).map(|set| (SIZES[0], PackFormat::Raw, set)))
+}
+
+impl PackSwap {
+    /// True once the state is no longer `Waiting`: no more steps are needed.
+    pub fn done(&self) -> bool {
+        self.state != SwapState::Waiting
     }
-    Ok([
-        load_one(dir, &colour, size, supported, materials)?,
-        load_one(dir, &normal, size, supported, materials)?,
-        load_one(dir, &data, size, supported, materials)?,
-    ])
+
+    /// One step. `list_text` is `packs.json` if it is here yet. `have`, `read` and `want` take a path
+    /// under the base folder (`files::exists`, `files::read`, `files::want`). `arrives_later` is true in
+    /// the browser, where a missing file is fetched and may come later; on the desktop a file that is
+    /// not there is final. `size` is the texture size the device asks for and `fmt` the format it reads
+    /// (`pick_format`); `effective_px` and the fallback chain in [`choose_set`] decide the set.
+    /// `supported` decodes the files, `materials` is the index's row count. Returns the three arrays
+    /// once, when all three are read and checked; then the state is `Loaded`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        list_text: Option<&str>,
+        have: impl Fn(&str) -> bool,
+        read: impl Fn(&str) -> Option<Vec<u8>>,
+        want: impl Fn(&str),
+        arrives_later: bool,
+        size: u32,
+        fmt: PackFormat,
+        supported: CompressedImageFormats,
+        materials: usize,
+    ) -> Option<[Image; 3]> {
+        if self.done() {
+            return None;
+        }
+        let Some(text) = list_text else {
+            if !arrives_later {
+                crate::note!("[blocks] no block packs list ({PACK_LIST}); the fallback arrays stay");
+                self.state = SwapState::Fallback;
+                return None;
+            }
+            self.wait(&[PACK_LIST.to_string()], &want);
+            return None;
+        };
+        let list = match PackList::parse(text) {
+            Ok(list) => list,
+            Err(e) => return self.fail(e),
+        };
+        let Some((px, fmt, set)) = choose_set(&list, effective_px(size, fmt), fmt) else {
+            crate::note!("[blocks] the packs list has no set this device can use; the fallback arrays stay");
+            self.state = SwapState::Fallback;
+            return None;
+        };
+        // all three must be here before any is read: a read copies the bytes out, and the browser
+        // fetches the packs one at a time, so reading the finished ones early would copy them again
+        // every frame
+        let paths: [String; 3] = set.each_ref().map(|e| format!("{PACK_DIR}/{}", pack_file(e)));
+        let missing: Vec<String> = paths.iter().filter(|p| !have(p.as_str())).cloned().collect();
+        if !missing.is_empty() {
+            if !arrives_later {
+                return self.fail(format!("packs: {} is not here", missing[0]));
+            }
+            self.wait(&missing, &want);
+            return None;
+        }
+        let bytes: [Vec<u8>; 3] = paths.each_ref().map(|p| read(p.as_str()).unwrap_or_default());
+        match decode_set(&list, &set, bytes.each_ref().map(Vec::as_slice), px, supported, materials) {
+            Ok(images) => {
+                self.state = SwapState::Loaded { size: px, format: fmt };
+                Some(images)
+            }
+            Err(e) => {
+                self.fail(e);
+                None
+            }
+        }
+    }
+
+    /// Asks for the paths not asked for yet (in the browser `want` starts a fetch, once for each), and
+    /// counts a frame of waiting. After `WAIT_FRAMES` the swap gives up and keeps the fallback arrays:
+    /// a fetch that never comes back must not hold the swap for the whole session.
+    fn wait(&mut self, paths: &[String], want: &impl Fn(&str)) {
+        for p in paths {
+            if !self.asked.contains(p) {
+                want(p.as_str());
+                self.asked.insert(p.clone());
+            }
+        }
+        self.waited += 1;
+        if self.waited >= WAIT_FRAMES {
+            crate::note!("[blocks] the block packs did not arrive in {WAIT_FRAMES} frames; the fallback arrays stay");
+            self.state = SwapState::Fallback;
+        }
+    }
+
+    /// Records a failure: noted, and kept, so the session does not try again.
+    fn fail(&mut self, e: String) -> Option<[Image; 3]> {
+        crate::note!("[blocks] {e}");
+        self.state = SwapState::Failed(e);
+        None
+    }
+}
+
+/// Swaps the world's block material from the fallback arrays to this device's packs, once they are
+/// read (`PackSwap::step`). The size is `Detail::texture_px` (512 when no `Detail` is inserted, the
+/// desktop's) and the format `pick_format` of the GPU's compressed formats (raw when the render
+/// plugin has not set them). The images are kept in the render world only, and the fallback images
+/// are removed from `Assets<Image>`, so one size stays in memory. Added next to `blocks::setup`; runs
+/// each frame until the swap is done. On the desktop a missing list or pack is final (the fallback
+/// arrays stay); in the browser it is fetched, and the swap gives up after `WAIT_FRAMES`.
+pub fn swap_packs(
+    mut swap: Local<PackSwap>,
+    blocks: Option<Res<crate::blocks::Blocks>>,
+    detail: Option<Res<crate::detail::Detail>>,
+    support: Option<Res<CompressedImageFormatSupport>>,
+    mut images: ResMut<Assets<Image>>,
+    mut block_mats: ResMut<Assets<crate::blocks::BlockMaterial>>,
+) {
+    if swap.done() {
+        return;
+    }
+    let Some(blocks) = blocks else { return };
+    // no index means no pack can match; no world material means blocks::setup failed
+    if blocks.materials.rows().is_empty() || block_mats.get(&blocks.world_solid).is_none() {
+        return;
+    }
+    let base = crate::files::base();
+    let list = crate::files::read_string(&base.join(PACK_LIST));
+    let supported = support.map_or(CompressedImageFormats::NONE, |s| s.0);
+    let px = crate::detail::Detail::of(detail.as_deref()).texture_px;
+    let have = |p: &str| crate::files::exists(&base.join(p));
+    let read = |p: &str| crate::files::read(&base.join(p));
+    let want = |p: &str| crate::files::want(&base.join(p));
+    let Some(arrays) = swap.step(
+        list.as_deref(),
+        have,
+        read,
+        want,
+        cfg!(target_arch = "wasm32"),
+        px,
+        pick_format(supported),
+        supported,
+        blocks.materials.rows().len(),
+    ) else {
+        return;
+    };
+    let [colour, normal, data] = arrays.map(|mut img| {
+        img.asset_usage = RenderAssetUsages::RENDER_WORLD;
+        images.add(img)
+    });
+    // the old handles leave the material, then their images leave `Assets<Image>`
+    let Some(mut m) = block_mats.get_mut(&blocks.world_solid) else { return };
+    let ext = &mut m.extension;
+    let old = [
+        std::mem::replace(&mut ext.colour_array, colour),
+        std::mem::replace(&mut ext.normal_array, normal),
+        std::mem::replace(&mut ext.data_array, data),
+    ];
+    drop(m);
+    for h in &old {
+        images.remove(h.id());
+    }
+    if let SwapState::Loaded { size, format } = swap.state {
+        crate::note!("[blocks] block packs in use: {} at {size} px", format.as_str());
+    }
 }
 
 /// The texel size of the fallback arrays, in pixels: the 128 px set that is always in git.
@@ -985,5 +1219,221 @@ mod tests {
         assert!(PackList::parse(&version).unwrap_err().contains("version 2"));
         let dup = PACKS.replacen("\"map\": \"normal\"", "\"map\": \"colour\"", 1);
         assert!(PackList::parse(&dup).unwrap_err().contains("second"));
+    }
+
+    /// The fixture's packs, keyed as `PackSwap::step` asks for them (`PACK_DIR/<file>`).
+    fn fixture_files() -> std::collections::HashMap<String, Vec<u8>> {
+        let mut files = std::collections::HashMap::new();
+        for e in std::fs::read_dir(packs_dir()).expect("fixture dir") {
+            let p = e.expect("entry").path();
+            let name = p.file_name().expect("name").to_string_lossy().into_owned();
+            files.insert(format!("{PACK_DIR}/{name}"), std::fs::read(&p).expect("read"));
+        }
+        files
+    }
+
+    /// One step over a fake folder. Returns what it gave back and what it asked for.
+    fn step_once(
+        s: &mut PackSwap,
+        list: Option<&str>,
+        files: &std::collections::HashMap<String, Vec<u8>>,
+        size: u32,
+        fmt: PackFormat,
+    ) -> (Option<[Image; 3]>, Vec<String>) {
+        let wanted = std::cell::RefCell::new(Vec::new());
+        // the browser's view: a missing file is fetched and comes later
+        let out = s.step(
+            list,
+            |p| files.contains_key(p),
+            |p| files.get(p).cloned(),
+            |p| wanted.borrow_mut().push(p.to_string()),
+            true,
+            size,
+            fmt,
+            CompressedImageFormats::NONE,
+            3,
+        );
+        (out, wanted.into_inner())
+    }
+
+    #[test]
+    fn swap_waits_without_a_list_and_asks_for_it() {
+        let mut s = PackSwap::default();
+        let (out, wanted) = step_once(&mut s, None, &std::collections::HashMap::new(), 128, PackFormat::Raw);
+        assert!(out.is_none());
+        assert_eq!(s.state, SwapState::Waiting);
+        assert_eq!(wanted, vec![PACK_LIST.to_string()]);
+    }
+
+    #[test]
+    fn swap_asks_for_the_three_packs_it_has_not_got() {
+        let list = PackList::parse(PACKS).expect("fixture list");
+        let [c, n, d] = list.pack_names(128, PackFormat::Raw).expect("raw 128");
+        let mut s = PackSwap::default();
+        let (out, wanted) = step_once(&mut s, Some(PACKS), &std::collections::HashMap::new(), 128, PackFormat::Raw);
+        assert!(out.is_none());
+        assert_eq!(s.state, SwapState::Waiting);
+        let asked: Vec<String> = [c, n, d].iter().map(|e| format!("{PACK_DIR}/{}.ktx2", e.blake3)).collect();
+        assert_eq!(wanted, asked, "colour, normal, data, in the list's order");
+    }
+
+    #[test]
+    fn swap_loads_the_packs_once_and_then_does_nothing() {
+        let files = fixture_files();
+        let mut s = PackSwap::default();
+        let (out, wanted) = step_once(&mut s, Some(PACKS), &files, 128, PackFormat::Raw);
+        assert!(wanted.is_empty(), "{wanted:?}");
+        let [c, n, d] = out.expect("all three are here");
+        assert_eq!(s.state, SwapState::Loaded { size: 128, format: PackFormat::Raw });
+        for (img, format) in [
+            (&c, TextureFormat::Rgba8UnormSrgb),
+            (&n, TextureFormat::Rg8Unorm),
+            (&d, TextureFormat::Rgba8Unorm),
+        ] {
+            let sz = img.texture_descriptor.size;
+            assert_eq!((sz.width, sz.height, sz.depth_or_array_layers), (128, 128, 3));
+            assert_eq!(img.texture_descriptor.format, format);
+        }
+        let (again, _) = step_once(&mut s, Some(PACKS), &files, 128, PackFormat::Raw);
+        assert!(again.is_none(), "the arrays come back once");
+    }
+
+    #[test]
+    fn swap_fails_on_a_corrupt_pack_and_never_retries() {
+        let mut files = fixture_files();
+        let list = PackList::parse(PACKS).expect("fixture list");
+        let [c, ..] = list.pack_names(128, PackFormat::Raw).expect("raw 128");
+        let key = format!("{PACK_DIR}/{}.ktx2", c.blake3);
+        let mid = files[&key].len() / 2;
+        files.get_mut(&key).expect("colour pack")[mid] ^= 0x01;
+        let mut s = PackSwap::default();
+        let (out, _) = step_once(&mut s, Some(PACKS), &files, 128, PackFormat::Raw);
+        assert!(out.is_none());
+        match &s.state {
+            SwapState::Failed(e) => assert!(e.contains("hashes to"), "{e}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        // the good files are back, and the failure stays
+        let (out, wanted) = step_once(&mut s, Some(PACKS), &fixture_files(), 128, PackFormat::Raw);
+        assert!(out.is_none() && wanted.is_empty());
+        assert!(matches!(s.state, SwapState::Failed(_)));
+    }
+
+    #[test]
+    fn a_missing_size_falls_back_to_raw_128() {
+        // the list has raw 128 only: a device that asks for bc 256 gets raw 128, and so does one that
+        // asks for raw 512 (raw is at most 256 natively, and 256 is not in the list)
+        let files = fixture_files();
+        let mut s = PackSwap::default();
+        let (out, _) = step_once(&mut s, Some(PACKS), &files, 256, PackFormat::Bc);
+        assert!(out.is_some());
+        assert_eq!(s.state, SwapState::Loaded { size: 128, format: PackFormat::Raw });
+        let mut s = PackSwap::default();
+        let (out, _) = step_once(&mut s, Some(PACKS), &files, 512, PackFormat::Raw);
+        assert!(out.is_some());
+        assert_eq!(s.state, SwapState::Loaded { size: 128, format: PackFormat::Raw });
+    }
+
+    #[test]
+    fn a_list_without_a_usable_set_is_the_fallback() {
+        // every pack is bc: a raw device has no set to draw, so the fallback arrays stay
+        let bc = PACKS.replace("\"format\": \"raw\"", "\"format\": \"bc\"");
+        let mut s = PackSwap::default();
+        let (out, wanted) = step_once(&mut s, Some(&bc), &fixture_files(), 128, PackFormat::Raw);
+        assert!(out.is_none() && wanted.is_empty());
+        assert_eq!(s.state, SwapState::Fallback);
+    }
+
+    #[test]
+    fn swap_asks_for_each_path_once() {
+        let mut s = PackSwap::default();
+        let empty = std::collections::HashMap::new();
+        let (_, first) = step_once(&mut s, Some(PACKS), &empty, 128, PackFormat::Raw);
+        assert_eq!(first.len(), 3, "{first:?}");
+        let (out, second) = step_once(&mut s, Some(PACKS), &empty, 128, PackFormat::Raw);
+        assert!(out.is_none() && second.is_empty(), "{second:?}");
+        assert_eq!(s.state, SwapState::Waiting);
+    }
+
+    #[test]
+    fn swap_reads_nothing_until_all_three_are_here() {
+        let list = PackList::parse(PACKS).expect("fixture list");
+        let [c, ..] = list.pack_names(128, PackFormat::Raw).expect("raw 128");
+        let colour = format!("{PACK_DIR}/{}.ktx2", c.blake3);
+        let mut s = PackSwap::default();
+        let out = s.step(
+            Some(PACKS),
+            |p| p == colour.as_str(),
+            |p: &str| -> Option<Vec<u8>> { panic!("read {p} before the other two are here") },
+            |_| {},
+            true,
+            128,
+            PackFormat::Raw,
+            CompressedImageFormats::NONE,
+            3,
+        );
+        assert!(out.is_none());
+        assert_eq!(s.state, SwapState::Waiting);
+    }
+
+    #[test]
+    fn swap_gives_up_after_the_frame_budget() {
+        let mut s = PackSwap::default();
+        let empty = std::collections::HashMap::new();
+        for _ in 0..WAIT_FRAMES - 1 {
+            step_once(&mut s, None, &empty, 128, PackFormat::Raw);
+        }
+        assert_eq!(s.state, SwapState::Waiting);
+        step_once(&mut s, None, &empty, 128, PackFormat::Raw);
+        assert_eq!(s.state, SwapState::Fallback);
+    }
+
+    #[test]
+    fn native_without_a_list_is_the_fallback() {
+        let mut s = PackSwap::default();
+        let wanted = std::cell::RefCell::new(Vec::new());
+        let out = s.step(
+            None,
+            |_| false,
+            |_| None,
+            |p| wanted.borrow_mut().push(p.to_string()),
+            false,
+            128,
+            PackFormat::Raw,
+            CompressedImageFormats::NONE,
+            3,
+        );
+        assert!(out.is_none() && s.done());
+        assert_eq!(s.state, SwapState::Fallback);
+        assert!(wanted.borrow().is_empty(), "nothing is fetched on the desktop");
+    }
+
+    #[test]
+    fn native_missing_pack_fails() {
+        let mut s = PackSwap::default();
+        let out = s.step(
+            Some(PACKS),
+            |_| false,
+            |_| None,
+            |_| {},
+            false,
+            128,
+            PackFormat::Raw,
+            CompressedImageFormats::NONE,
+            3,
+        );
+        assert!(out.is_none() && s.done());
+        match &s.state {
+            SwapState::Failed(e) => assert!(e.contains("not here"), "{e}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bad_list_fails_and_is_not_retried() {
+        let mut s = PackSwap::default();
+        let (out, _) = step_once(&mut s, Some("{"), &std::collections::HashMap::new(), 128, PackFormat::Raw);
+        assert!(out.is_none());
+        assert!(matches!(s.state, SwapState::Failed(_)));
     }
 }
