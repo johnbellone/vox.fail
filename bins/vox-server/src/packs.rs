@@ -476,7 +476,9 @@ impl Fetcher for DirectoryFetcher {
         if !status.is_success() {
             return Err(format!("{url}: HTTP {status}"));
         }
-        read_body(resp, max_bytes)
+        // the client's timeout covers the headers and each read, not the whole body: the deadline
+        // bounds the body as the pack fetcher's does
+        read_body(DeadlineReader { inner: resp, deadline: Instant::now() + DIRECTORY_CAP }, max_bytes)
     }
 }
 
@@ -2324,9 +2326,12 @@ mod list {
             key_hex(&acme())
         );
         // the first open's list approves acme; the second open's list (serial 2) revokes it
+        // issued now: open_world reads the real clock for the age rule, so a fixed date would make
+        // this test fail once that date is more than LIST_MAX_AGE in the past
+        let now = unix_now().expect("a clock after 1970");
         let base = serve(vec![
-            signed(&official(), 1, NOW),
-            list_with(&official(), 2, NOW, vec![acme()]),
+            signed(&official(), 1, now),
+            list_with(&official(), 2, now, vec![acme()]),
         ]);
         let first = open_world(Some(&dir), Some(&official_bytes()), Some(&base), &settings, "test", &Serves(None));
         assert!(first.is_ok(), "{first:?}");
