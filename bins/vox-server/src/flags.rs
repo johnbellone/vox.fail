@@ -3,7 +3,7 @@
 //!
 //! `--directory-url` (with `VOX_WORLD_SECRET`), `--max-players`, `--max-watchers`,
 //! `--trust-moves`, `--voice-radius <blocks>`, `--directory-key <hex or file>` with `--guests`, `--no-snapshots`,
-//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, and `--editors-all` (local play and tests
+//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, `--packs <folder>` (the packs' folder, by default `<db>.packs`), and `--editors-all` (local play and tests
 //! only, refused with a directory: every signed-in player may make advanced edits, with no question to the
 //! directory), `--link-base <ws url>` (where this host answers, for links to neighbouring worlds; by default
 //! its `--listen`, see [`listening`]). Snapshots go next to the world's database (`<db>.snapshots/`) unless turned off or the world is in
@@ -68,6 +68,20 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
         Some(PathBuf::from(d))
     };
     // Oxen: `--oxen` alone finds `oxen` on the PATH; `--oxen /path/to/oxen` names it
+    // the pack folder (packs.rs): `--packs <dir>`, else `<db>.packs` beside the database; none in memory
+    let packs = arg("--packs");
+    if has("--packs") && packs.is_none() {
+        return Err("--packs takes a folder".into());
+    }
+    cfg.packs = match packs {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None if in_memory => None,
+        None => {
+            let mut d = cfg.db.clone().into_os_string();
+            d.push(".packs");
+            Some(PathBuf::from(d))
+        }
+    };
     let oxen_flag = args.iter().position(|a| a == "--oxen").map(|i| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned());
     cfg.snapshot_oxen = match (oxen_flag, std::env::var("VOX_OXEN").ok().filter(|v| !v.trim().is_empty())) {
         (Some(Some(path)), _) => Some(PathBuf::from(path)),
@@ -147,11 +161,16 @@ mod tests {
         assert!(apply(&mut c, &args("x --voice-radius 0")).is_err());
         assert!(apply(&mut c, &args("x --voice-radius NaN")).is_err());
         assert_eq!(c.snapshots, Some(PathBuf::from("/var/lib/vox/yard.db.snapshots")));
+        assert_eq!(c.packs, Some(PathBuf::from("/var/lib/vox/yard.db.packs")));
         assert!(c.directory.is_none());
 
         let mut c = Config::new(":memory:", vec![]);
         apply(&mut c, &args("x")).unwrap();
         assert_eq!(c.snapshots, None);
+        assert_eq!(c.packs, None);
+        apply(&mut c, &args("x --packs /srv/packs")).unwrap();
+        assert_eq!(c.packs, Some(PathBuf::from("/srv/packs")));
+        assert!(apply(&mut c, &args("x --packs")).is_err());
         let mut c = Config::new("a.db", vec![]);
         apply(&mut c, &args("x --no-snapshots")).unwrap();
         assert_eq!(c.snapshots, None);

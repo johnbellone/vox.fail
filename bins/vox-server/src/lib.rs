@@ -29,6 +29,10 @@ mod flora;
 mod far;
 mod interest;
 mod neighbours;
+// the folder of signed packs and verified loading (resource-packs.md sections 4 and 6). Nothing
+// calls it yet: R3.3 opens a world's packs with it, so until then its items are unused
+#[allow(dead_code)]
+mod packs;
 mod props;
 mod rescale;
 // the fire rules and the scheduler's core (docs/design/block-state.md §3 and §4), run by the world
@@ -154,6 +158,9 @@ pub struct Config {
     pub rules_every: Duration,
     /// the folder of accepted props: `catalogue.json` and each prop's `<hash>.voxp` (see props.rs)
     pub props: PathBuf,
+    /// the folder of signed packs a world's references load from (packs.rs). None: no folder (an
+    /// in-memory world). Set by `flags::apply`: `--packs <dir>`, else `<db>.packs` beside the database.
+    pub packs: Option<PathBuf>,
     /// every signed-in player is an editor (advanced edits), with no question to the directory,
     /// and so is every guest (judged as a local account, see `world::guest_account`). For local
     /// play and tests only: a live world asks the directory who may edit, and a world with a
@@ -221,6 +228,7 @@ impl Config {
             rules_every: Duration::from_secs(30),
             editors_all: false,
             props: PathBuf::from("data/props"),
+            packs: None,
             ways: None,
             view_radius_m: 128.0,
             view_rings: 3,
