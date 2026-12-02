@@ -7076,6 +7076,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "ed25519-dalek",
+ "png",
  "postcard",
  "serde",
  "serde_json",

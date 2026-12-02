@@ -332,6 +332,57 @@ impl Planet {
     }
 }
 
+/// The determinism check (see the module doc): four hashes of the planet made from `seed` and
+/// `size` with the default numbers, in this order: the continent heights; the map (heights after
+/// erosion, downstream cells, flow); the climate (temperature, moisture, coast distance); and the
+/// ground of 256 × 256 sampled columns. They are the same folds the module tests pin, so
+/// `tools/dev/wasm_golden.sh` can compare native with WebAssembly. Panics if `size` is not a
+/// valid planet size (see [`Planet::new`]).
+pub fn golden(seed: u64, size: [i32; 2]) -> [u64; 4] {
+    let p = Planet::new(seed, size, Params::default()).expect("golden: a valid planet size");
+    let continent = p
+        .continent
+        .iter()
+        .fold(0u64, |h, &c| mix(h.rotate_left(13) ^ (c as i64 as u64)));
+    let mut map = 0u64;
+    for &v in &p.height {
+        map = mix(map.rotate_left(13) ^ (v as i64 as u64));
+    }
+    for &d in &p.down {
+        map = mix(map.rotate_left(13) ^ u64::from(d));
+    }
+    for &a in &p.acc {
+        map = mix(map.rotate_left(13) ^ u64::from(a));
+    }
+    let mut climate = 0u64;
+    for &t in &p.temp {
+        climate = mix(climate.rotate_left(13) ^ (i64::from(t) as u64));
+    }
+    for &m in &p.moist {
+        climate = mix(climate.rotate_left(13) ^ u64::from(m));
+    }
+    for &c in &p.coast {
+        climate = mix(climate.rotate_left(13) ^ u64::from(c));
+    }
+    let (w, span) = (p.width(), p.height());
+    let mut column = 0u64;
+    for b in 0..256i64 {
+        for a in 0..256i64 {
+            let c = p.column((a * w / 256 - 512) as i32, (b * span / 256 - 512) as i32);
+            for f in [
+                i64::from(c.height),
+                i64::from(c.water),
+                i64::from(c.biome),
+                i64::from(c.river),
+                i64::from(c.ice),
+            ] {
+                column = mix(column.rotate_left(7) ^ f as u64);
+            }
+        }
+    }
+    [continent, map, climate, column]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +452,21 @@ mod tests {
         // this value together.
         const GOLDEN: u64 = 0xdde1_3427_e002_f400;
         assert_eq!(got, GOLDEN);
+    }
+
+    #[test]
+    fn golden_is_the_pinned_values() {
+        // the same pins as the module tests: continent here, map in `map`, climate in
+        // `climate`, column in `ground`
+        assert_eq!(
+            golden(7, [64, 32]),
+            [
+                0xdde1_3427_e002_f400,
+                0x55bb_5ef8_9f22_460a,
+                0x7a20_8e0b_513c_8337,
+                0xdb0e_6b9f_374f_48f4,
+            ]
+        );
     }
 
     #[test]
