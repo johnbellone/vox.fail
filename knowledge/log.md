@@ -1,3 +1,7 @@
+## 2026-12-02
+* **Creation** [2026-12-02T02:05:23Z]: Documented concept `decisions/content-packs.md` (Content packs: never-reused id ranges, protocol 15, registry in the directory). — Content packs designed (oracle-reviewed) and built
+* **Update** [2026-12-02T02:05:23Z]: Updated concept `decisions/desktop-launcher.md`. — Launcher phases 1-7 built on branch tauri-desktop-launcher-updater
+
 ## 2026-12-01
 * **Creation** [2026-12-01T21:12:16Z]: Documented concept `decisions/desktop-launcher.md` (Desktop launcher: Tauri, own workspace, R2 updates under an Ed25519 release key, owns vox://). — Owner's answers on the launcher plan, 2026-12-01
 * **Update** [2026-12-01T14:06:32Z]: Updated concept `status/roadmap.md`. — Release 0.3.0: editor camera, slice, box fills, protocol 14.
