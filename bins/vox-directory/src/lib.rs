@@ -61,6 +61,7 @@ use vox_core::auth::{self, Character, Claims, SigningKey};
 pub mod game;
 mod editors;
 pub mod people;
+mod rename;
 mod rescale;
 pub mod reports;
 mod structures;

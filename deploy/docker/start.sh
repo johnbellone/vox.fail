@@ -50,6 +50,34 @@ fi
 # have to restore too.
 read -ra extra <<<"${VOX_RESTORE_EXTRA:-}"
 names+=("${extra[@]}")
+
+# The Void became Limbo (ADR 0007, decision 13). A world started as limbo takes the Void's saved
+# data once: when R2 has no limbo copy, the void copy is restored and renamed to limbo.db. After
+# that Litestream replicates limbo.db (the pattern is *.db), so this does not run again.
+if [[ " ${names[*]} " == *" limbo "* ]] && [ ! -e "$VOX_DATA/limbo.db" ]; then
+  "$BIN/litestream" restore -if-replica-exists -o "$VOX_DATA/limbo.db" \
+    "s3://$VOX_R2_BUCKET/$VOX_R2_PREFIX/limbo.db?endpoint=$VOX_R2_ENDPOINT" \
+    || die "restoring limbo.db from R2 failed"
+  if [ -e "$VOX_DATA/limbo.db" ]; then
+    say "restored limbo.db"
+  elif [ -e "$VOX_DATA/void.db" ]; then
+    say "void.db is here already; not moving it to limbo.db"
+  else
+    "$BIN/litestream" restore -if-replica-exists -o "$VOX_DATA/void.db" \
+      "s3://$VOX_R2_BUCKET/$VOX_R2_PREFIX/void.db?endpoint=$VOX_R2_ENDPOINT" \
+      || die "restoring void.db from R2 failed"
+    if [ -e "$VOX_DATA/void.db" ]; then
+      mv "$VOX_DATA/void.db" "$VOX_DATA/limbo.db"
+      for s in -wal -shm; do
+        if [ -e "$VOX_DATA/void.db$s" ]; then mv "$VOX_DATA/void.db$s" "$VOX_DATA/limbo.db$s"; fi
+      done
+      say "moved the Void's saved data (void.db) to limbo.db"
+    else
+      say "no copy of limbo.db or void.db in R2 yet: limbo starts new"
+    fi
+  fi
+fi
+
 for n in "${names[@]}"; do
   [[ "$n" =~ ^[A-Za-z0-9_-]+$ ]] || die "not a database name: $n"
   db="$VOX_DATA/$n.db"
