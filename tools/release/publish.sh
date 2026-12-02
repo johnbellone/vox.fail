@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Puts a release's files on its GitHub release, and publishes it once every product it should
 # hold is there. Run by the release workflows (steam.yml and servers.yml for v* tags, avatar.yml
-# for avatar-v* tags).
+# for avatar-v* tags, launcher.yml for launcher-v* tags).
 #
 #   tools/release/publish.sh <tag> "<product> ..." <file>...
 #   e.g. tools/release/publish.sh v0.4.0 "vox-client vox-server" out/*
 #
 # A release on this repository is immutable once published (new files are refused, HTTP 422), so
 # it is made as a draft, filled, and published only when each named product's
-# <product>-<version>-SHA256SUMS.txt is on it. The version is the tag without its avatar- prefix
-# (avatar-v0.1.0 -> v0.1.0), as every file of a release is named. Two workflows filling one tag both name both
+# <product>-<version>-SHA256SUMS.txt is on it. The version is the tag without its avatar- or launcher-
+# prefix (avatar-v0.1.0 -> v0.1.0), as every file of a release is named. Two workflows filling one tag both name both
 # products: the first leaves the draft, the second publishes. Their release jobs share a
 # concurrency group (release-files-<tag>), so they never run this at the same moment. If one of
 # them fails, the release stays a draft with what arrived: rerun the failed workflow, or publish
@@ -22,7 +22,7 @@ fail() { echo "publish: $*" >&2; exit 1; }
 [[ $# -ge 3 ]] || fail "usage: publish.sh <tag> \"<product> ...\" <file>..."
 tag="$1" need="$2"
 shift 2
-[[ "$tag" =~ ^(avatar-)?v[A-Za-z0-9._-]+$ ]] || fail "odd tag: $tag"
+[[ "$tag" =~ ^((avatar|launcher)-)?v[A-Za-z0-9._-]+$ ]] || fail "odd tag: $tag"
 for f in "$@"; do [[ -f "$f" ]] || fail "no file $f"; done
 
 state="$(gh release view "$tag" --json isDraft --jq 'if .isDraft then "draft" else "published" end' 2>/dev/null || echo none)"
@@ -34,6 +34,7 @@ esac
 gh release upload "$tag" "$@" --clobber
 
 version="${tag#avatar-}"
+version="${version#launcher-}"
 have="$(gh release view "$tag" --json assets --jq '.assets[].name')"
 for p in $need; do
   if ! grep -qxF "$p-$version-SHA256SUMS.txt" <<<"$have"; then

@@ -3,11 +3,14 @@
 //!
 //! `--directory-url` (with `VOX_WORLD_SECRET`), `--max-players`, `--max-watchers`,
 //! `--trust-moves`, `--voice-radius <blocks>`, `--directory-key <hex or file>` with `--guests`, `--no-snapshots`,
-//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, and `--editors-all` (local play and tests
+//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, `--packs <folder>` (unpacked content packs, by BLAKE3), and `--editors-all` (local play and tests
 //! only, refused with a directory: every signed-in player may make advanced edits, with no question to the
 //! directory), `--link-base <ws url>` (where this host answers, for links to neighbouring worlds; by default
 //! its `--listen`, see [`listening`]). Snapshots go next to the world's database (`<db>.snapshots/`) unless turned off or the world is in
 //! memory.
+//!
+//! `--drop-pack <id>` is not a world setting: `vox-server` reads it with [`drop_pack`] and runs it with the
+//! world closed (docs/design/content-packs.md, d).
 //!
 //! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3), `--snow off|on`
 //! (snow, §2) and `--wet off|on` (wetness, §4) are here too, so `vox-host` takes them for every world it runs.
@@ -84,6 +87,8 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
     if let Some(dir) = arg("--props") {
         cfg.props = PathBuf::from(dir);
     }
+    // the content packs a world requires, unpacked by hash (see packs.rs)
+    cfg.packs = arg("--packs").map(PathBuf::from);
     match arg("--fire").as_deref() {
         None | Some("on") => cfg.fire = true,
         Some("off") => cfg.fire = false,
@@ -124,9 +129,29 @@ pub fn listening(cfg: &mut Config, listen: &str, hosted: bool) {
     }
 }
 
+/// The pack named by `--drop-pack <id>`, if the flag is given. A missing or malformed id is an
+/// error, so a typo never reaches the world.
+pub fn drop_pack(args: &[String]) -> Result<Option<String>, String> {
+    let Some(i) = args.iter().position(|a| a == "--drop-pack") else { return Ok(None) };
+    let id = args.get(i + 1).filter(|v| !v.starts_with("--")).ok_or("--drop-pack takes a pack id")?;
+    if !vox_core::pack::valid_pack_id(id) {
+        return Err(format!("--drop-pack: `{id}` is not a pack id"));
+    }
+    Ok(Some(id.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_pack_takes_a_pack_id() {
+        assert_eq!(drop_pack(&args("x --db a.db")), Ok(None));
+        assert_eq!(drop_pack(&args("x --drop-pack cave-stone")), Ok(Some("cave-stone".into())));
+        assert!(drop_pack(&args("x --drop-pack")).is_err());
+        assert!(drop_pack(&args("x --drop-pack --db a.db")).is_err());
+        assert!(drop_pack(&args("x --drop-pack Cave_Stone")).is_err());
+    }
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
@@ -142,6 +167,9 @@ mod tests {
         assert_eq!(c.props, PathBuf::from("data/props"));
         apply(&mut c, &args("x --props /srv/props")).unwrap();
         assert_eq!(c.props, PathBuf::from("/srv/props"));
+        assert_eq!(c.packs, None);
+        apply(&mut c, &args("x --packs /srv/packs")).unwrap();
+        assert_eq!(c.packs, Some(PathBuf::from("/srv/packs")));
         apply(&mut c, &args("x --voice-radius 48")).unwrap();
         assert_eq!(c.voice_radius, 48.0);
         assert!(apply(&mut c, &args("x --voice-radius 0")).is_err());

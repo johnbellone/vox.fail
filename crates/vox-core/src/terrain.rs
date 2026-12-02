@@ -145,7 +145,8 @@ pub fn height(seed: u64, x: i32, z: i32) -> i32 {
 /// what's under it and how deep, then stone; water fills up to `SEA`. Blocks are looked up by
 /// name in `palette`; one that's missing is left out.
 pub fn fill(world: &mut World, t: &Tile, palette: &[String]) {
-    let id = |name: &str| palette.iter().position(|n| n == name).map(|i| i as u16 + 1);
+    // "" is a hole in a palette merged with content packs, never a block
+    let id = |name: &str| (!name.is_empty()).then(|| palette.iter().position(|n| n == name)).flatten().map(|i| i as u16 + 1);
     let water = id("water");
     let table = crate::biome::table();
     // each biome's blocks, looked up once

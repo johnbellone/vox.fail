@@ -63,6 +63,16 @@ export const KINDS: KindInfo[] = [
   },
 ];
 
+/**
+ * The kind a link asks the form to open with: `?report=bug` (also `enhancement`, `avatar`,
+ * `prop`). Null if the address does not ask for the form. The launcher's "Report this" button
+ * opens `/?report=bug` in the browser.
+ */
+export function reportFromSearch(search: string): ReportKind | null {
+  const value = new URLSearchParams(search).get("report");
+  return KINDS.find((k) => k.value === value)?.value ?? null;
+}
+
 export const kindInfo = (k: ReportKind): KindInfo => KINDS.find((i) => i.value === k) ?? KINDS[0]!;
 
 export interface ReportContext {

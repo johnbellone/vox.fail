@@ -1,7 +1,8 @@
 //! Run the directory: `vox-directory [--listen 127.0.0.1:7700] [--db directory.db]
 //! [--key directory.key] [--web web] [--assets assets] [--data data]
 //! [--world "The Void=:7780"]... [--download "Windows=https://…"]... [--secure] [--behind-proxy]
-//! [--public-url https://vox.fail] [--steam] [--instances-at http://127.0.0.1:7790]`. With
+//! [--public-url https://vox.fail] [--steam] [--instances-at http://127.0.0.1:7790]
+//! [--release v0.3.0] [--packs-dir packs] [--pack-moderator "Sam Hill"]...`. With
 //! `--instances-at`, portals to `dungeon:<name>` lead to raid parties' instances, made by that
 //! `vox-host --instances`.
 //!
@@ -15,6 +16,11 @@
 //!
 //! Operators: `vox-directory --db … admin own-world void "Sam Hill"` makes Sam the Void's
 //! owner (who may issue its currency); `admin grant "Sam Hill" 50` gives authority.
+//!
+//! Content packs: `--packs-dir <path>` is where uploaded packs are kept (default `packs` next to
+//! the database; the pack routes answer 503 until it is set, which `main` always does).
+//! `--pack-moderator <name>` (repeat it) makes that account a pack moderator at each start; the
+//! account must exist, or the flag is reported and skipped.
 //!
 //! Signing in with Steam needs only `--steam` (and `--public-url`, where Steam sends people
 //! back); with `VOX_STEAM_KEY` (a Steam Web API key) in the environment, new accounts take
@@ -56,6 +62,16 @@ async fn main() {
             about: "Where everyone arrives: a bright, endless floor in white fog.".into(),
         });
     }
+    // the tag shows on `GET /api/version`; anything that isn't a tag is left out, not shown as is
+    let release = arg("--release").and_then(|tag| {
+        let ok = tag.strip_prefix('v').is_some_and(|rest| {
+            (1..=63).contains(&rest.len()) && rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        });
+        if !ok {
+            eprintln!("vox-directory: --release {tag} isn't a release tag (v then 1 to 63 letters, digits, dots, dashes or underscores); not shown");
+        }
+        ok.then_some(tag)
+    });
     let cfg = Config {
         db: arg("--db").unwrap_or_else(|| "directory.db".into()).into(),
         key,
@@ -99,8 +115,11 @@ async fn main() {
         // the site's Report / Suggest form files GitHub issues with this token (fine-grained,
         // Issues: read and write, on the one repository); VOX_GITHUB_REPO overrides where
         reports: env("VOX_GITHUB_TOKEN").map(|token| Reports::github(token, env("VOX_GITHUB_REPO"))),
+        release,
     };
     let offered = cfg.social.offered();
+    // packs live beside the database unless told otherwise
+    let packs_dir = arg("--packs-dir").map(PathBuf::from).unwrap_or_else(|| cfg.db.parent().unwrap_or(std::path::Path::new("")).join("packs"));
     let dir = Directory::open(cfg).unwrap_or_else(|e| panic!("{e}"));
     // jobs for the operators, on the same database: `vox-directory --db … admin own-world void "Sam"`
     if let Some(i) = args.iter().position(|a| a == "admin") {
@@ -119,6 +138,15 @@ async fn main() {
         }
         return;
     }
+    dir.set_packs_dir(packs_dir);
+    for name in all("--pack-moderator") {
+        match dir.add_pack_moderator(&name) {
+            Ok(s) => eprintln!("vox-directory: {s}"),
+            Err(e) => eprintln!("vox-directory: --pack-moderator {name}: {e}"),
+        }
+    }
+    // expired launcher codes and long-idle launcher devices are pruned on a timer, not per request
+    dir.start_pruning();
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| panic!("can't listen on {listen}: {e}"));
     eprintln!("vox-directory on http://{listen}/ (public key {public}, in {})", pub_path.display());
     eprintln!("sign in with a password{}", offered.iter().map(|s| format!(", {s}")).collect::<String>());

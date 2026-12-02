@@ -32,15 +32,43 @@ pub fn from_entity(id: u32, n: &vox_core::entity::Node) -> Result<Node, BadNode>
     Ok(graph)
 }
 
-/// The palette `vox-art` builds a world's nodes with, and each block name's id in that world
-/// (1 up, in the world's order; 0 is air). Every block is given a placeholder colour: only the
-/// names matter to a build. None when `vox-art` does not take the names.
-pub fn build_palette(names: &[String]) -> Option<(Palette, HashMap<String, u16>)> {
+/// A block a build palette is made from: a name and the id it has in its world.
+pub trait BuildBlock {
+    /// The block's name and id. `index` is its place in the list: a bare name has id `index + 1`.
+    /// None leaves the block out (a hole in a merged palette has no name).
+    fn block(&self, index: usize) -> Option<(&str, u16)>;
+}
+
+/// A bare name takes the next id, in the world's order (0 is air). An empty name is a hole.
+impl BuildBlock for String {
+    fn block(&self, index: usize) -> Option<(&str, u16)> {
+        if self.is_empty() {
+            return None;
+        }
+        Some((self.as_str(), u16::try_from(index + 1).ok()?))
+    }
+}
+
+/// A name with the id the world gave it: what a merged palette's defined blocks are (ids of a
+/// content pack's range are not `index + 1`, docs/design/content-packs.md, c and e).
+impl BuildBlock for (String, u16) {
+    fn block(&self, _index: usize) -> Option<(&str, u16)> {
+        Some((self.0.as_str(), self.1))
+    }
+}
+
+/// The palette `vox-art` builds a world's nodes with, and each block name's id in that world. Give
+/// it the world's defined blocks as `(name, id)` pairs, so a placeholder never reaches `vox-art`
+/// (it refuses empty and duplicate names); a list of bare names takes ids from 1 in order and
+/// skips empty ones (0 is air). Every block is given a placeholder colour: only the names matter
+/// to a build. None when `vox-art` does not take the names.
+pub fn build_palette<B: BuildBlock>(blocks: &[B]) -> Option<(Palette, HashMap<String, u16>)> {
+    let named: Vec<(&str, u16)> = blocks.iter().enumerate().filter_map(|(i, b)| b.block(i)).collect();
     let materials: Vec<serde_json::Value> =
-        names.iter().map(|n| serde_json::json!({ "name": n, "colours": [[128, 128, 128, 255]] })).collect();
+        named.iter().map(|(n, _)| serde_json::json!({ "name": n, "colours": [[128, 128, 128, 255]] })).collect();
     let json = serde_json::json!({ "version": 1, "materials": materials }).to_string();
     let palette = Palette::from_json(&json).ok()?;
-    let ids = names.iter().enumerate().filter_map(|(i, n)| u16::try_from(i + 1).ok().map(|id| (n.clone(), id))).collect();
+    let ids = named.into_iter().map(|(n, id)| (n.to_string(), id)).collect();
     Some((palette, ids))
 }
 
@@ -88,6 +116,20 @@ mod tests {
         let names = vec!["stone".to_string(), "brick".to_string()];
         let (_, ids) = build_palette(&names).expect("palette");
         assert_eq!((ids["stone"], ids["brick"]), (1, 2));
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[test]
+    fn defined_pairs_keep_their_own_ids() {
+        // a pack's blocks start at 256; the base's unused ids are holes and never get a material
+        let pairs = vec![("stone".to_string(), 1), ("cave:slate".to_string(), 256), ("cave:chalk".to_string(), 257)];
+        let (_, ids) = build_palette(&pairs).expect("palette");
+        assert_eq!((ids["stone"], ids["cave:slate"], ids["cave:chalk"]), (1, 256, 257));
+        assert_eq!(ids.len(), 3);
+        // bare names skip empty ones but still count them for the ids
+        let names = vec!["stone".to_string(), String::new(), "brick".to_string()];
+        let (_, ids) = build_palette(&names).expect("palette");
+        assert_eq!((ids["stone"], ids["brick"]), (1, 3));
         assert_eq!(ids.len(), 2);
     }
 }

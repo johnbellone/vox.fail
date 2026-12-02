@@ -9,7 +9,7 @@ import { Button, MantineProvider } from "@mantine/core";
 import { Notifications } from "@mantine/notifications";
 import { StrictMode, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { captureErrors } from "../report/context";
+import { captureErrors, reportFromSearch } from "../report/context";
 import { theme } from "../theme";
 import { AlphaBanner } from "./AlphaBanner";
 import { ReportDialog } from "./ReportDialog";
@@ -35,7 +35,9 @@ export function Shell({
   /** a page that is a full-window game canvas (/play): the banner floats rather than taking a row */
   game?: boolean;
 }) {
-  const [reporting, setReporting] = useState(false);
+  // A link such as /?report=bug opens the form at once (the launcher's "Report this").
+  const [asked] = useState(() => reportFromSearch(window.location.search));
+  const [reporting, setReporting] = useState(asked !== null);
   return (
     <MantineProvider theme={theme} forceColorScheme="light">
       <Notifications position="top-center" />
@@ -51,7 +53,7 @@ export function Shell({
       >
         Report / Suggest
       </Button>
-      <ReportDialog opened={reporting} onClose={() => setReporting(false)} />
+      <ReportDialog opened={reporting} initialKind={asked ?? undefined} onClose={() => setReporting(false)} />
     </MantineProvider>
   );
 }

@@ -1,7 +1,8 @@
 //! Snapshots of the world (vox-format): zones that changed since the last one (and the regions
 //! they are in), as blobs in
 //! the store, every few minutes and on closing; kept a week, with the edit log trimmed to match.
-//! And restoring: to a snapshot, or to any moment (a snapshot plus the edits after it).
+//! And restoring: to a snapshot, or to any moment (a snapshot plus the edits after it). And dropping a
+//! removed content pack's range for good (`--drop-pack`, docs/design/content-packs.md, d).
 
 #[allow(unused_imports)]
 use super::*;
@@ -119,7 +120,8 @@ impl WorldState {
         let zones = self.zones_to_write(self.snap_full);
         let prev = if self.snap_full { None } else { self.snap_prev.as_ref() };
         let now = unix_now();
-        let m = match snaps.take(prev, &zones, now, self.seq, self.cfg.palette.len() as u16) {
+        let identity = self.packs.as_ref().and_then(|p| p.identity());
+        let m = match snaps.take_with_packs(prev, &zones, now, self.seq, self.cfg.palette.len() as u16, identity) {
             Ok(m) => m,
             Err(e) => {
                 // a snapshot builds on the last one's region blobs; if one of those can't be
@@ -163,7 +165,14 @@ impl WorldState {
             Restore::Snapshot(id) => (snaps.get(id).map_err(|e| e.to_string())?, None),
             Restore::At(t) => (snaps.at_or_before(*t).map_err(|e| e.to_string())?.ok_or("no snapshot that early (they're kept a week)")?, Some(*t)),
         };
-        let mut world = World::new(self.cfg.bounds, self.cfg.palette.len() as u16);
+        // the merged ids' count, not the base's: a snapshot holds pack ids, and `World::put_chunk`
+        // refuses an id past `kinds`
+        let kinds = self.world.kinds;
+        let mut world = World::new(self.cfg.bounds, kinds);
+        let now_packs = self.packs.as_ref().and_then(|p| p.identity());
+        if m.packs != now_packs {
+            eprintln!("snapshot {} was taken with other packs than this world requires now: cells of a pack that is not required draw as missing", m.id);
+        }
         // the entities are exactly those the snapshot's zones hold (each entity is in one zone).
         // A snapshot from before entities existed holds none, so the world's entities are kept.
         let has_entities = m.entities;
@@ -189,7 +198,7 @@ impl WorldState {
         if crate::rescale::older(&self.db, m.taken_at) {
             let k = vox_core::rescale::FROM_HALF_METRE;
             let old: Vec<_> = world.keys().into_iter().filter_map(|key| world.chunk(key).map(|c| (key, c.clone()))).collect();
-            world = World::new(self.cfg.bounds, self.cfg.palette.len() as u16);
+            world = World::new(self.cfg.bounds, kinds);
             for (key, c) in vox_core::rescale::chunks(old, k) {
                 world.put_chunk(key, c);
             }
@@ -256,6 +265,75 @@ impl WorldState {
             (None, true) => format!("restored snapshot {}", m.id),
             (None, false) => format!("restored snapshot {} (entities kept)", m.id),
         };
+        eprintln!("{what}");
+        Ok(what)
+    }
+}
+
+impl WorldState {
+    /// Make every cell in a removed pack's range air, for good. Run with the world closed, like
+    /// `restore`. Refused without a snapshot store, and while the pack is still required. A snapshot
+    /// is taken first, so the drop can be undone with `--restore`; the range stays reserved (marked
+    /// `dropped` in the `packs` row), so an older snapshot's ids keep their meaning.
+    pub(super) fn drop_pack(&mut self, id: &str) -> Result<String, String> {
+        if self.snaps.is_none() {
+            return Err("no snapshots for this world (--snapshots): a drop can't be undone without one".into());
+        }
+        let Some(entry) = self.packs.as_ref().and_then(|p| p.entries.iter().find(|e| e.id == id)) else {
+            return Err(format!("this world has never held a pack `{id}`"));
+        };
+        match entry.state {
+            packs::State::Required => return Err(format!("pack `{id}` is still required: take it out of the world's settings first")),
+            packs::State::Dropped => return Ok(format!("pack `{id}` was already dropped")),
+            packs::State::Removed => {}
+        }
+        let range = entry.offset..entry.offset + vox_core::pack::RANGE;
+        // what we're leaving
+        self.snap_full = self.snap_full || self.snap_prev.is_none();
+        self.snapshot()?;
+        let (mut cells, mut chunks) = (0usize, 0usize);
+        for k in self.world.keys() {
+            let o = k.origin();
+            let mut hit = Vec::new();
+            if let Some(c) = self.world.chunk(k).filter(|c| !c.is_empty()) {
+                let n = vox_core::world::CHUNK;
+                for y in 0..n {
+                    for z in 0..n {
+                        for x in 0..n {
+                            let cell = [o[0] + x, o[1] + y, o[2] + z];
+                            if range.contains(&usize::from(c.get(cell))) {
+                                hit.push(cell);
+                            }
+                        }
+                    }
+                }
+            }
+            if hit.is_empty() {
+                continue;
+            }
+            // through `World::set`, so the states at those cells go with the blocks
+            for cell in &hit {
+                self.world.set(*cell, 0);
+            }
+            cells += hit.len();
+            chunks += 1;
+            // the flush writes the chunk, and removes its `chunk_state` row if nothing is left
+            self.dirty.insert(k);
+            self.snap_changed.insert(zone_of(k));
+        }
+        if let Some(p) = &mut self.packs {
+            for e in p.entries.iter_mut().filter(|e| e.id == id) {
+                e.state = packs::State::Dropped;
+            }
+        }
+        // the far tiles were built from the old blocks
+        self.far.clear();
+        // the flush returns early when no chunk changed; this makes it write the `packs` row
+        // anyway, in the same transaction as the chunks
+        self.settings_unsaved = true;
+        self.flush()?;
+        self.snapshot()?;
+        let what = format!("dropped pack `{id}`: {cells} cells in {chunks} chunks are air now");
         eprintln!("{what}");
         Ok(what)
     }

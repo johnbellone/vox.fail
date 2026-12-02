@@ -101,6 +101,7 @@ async fn serve(tag: &str, tickets: Option<Fake>) -> (String, PathBuf) {
         instance_host: None,
         atlases: vec![],
         reports: None,
+        release: None,
     };
     let d = Directory::open(cfg).unwrap();
     let app = d.router().into_make_service_with_connect_info::<std::net::SocketAddr>();

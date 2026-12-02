@@ -1,4 +1,9 @@
+## 2026-12-02
+* **Creation** [2026-12-02T02:05:23Z]: Documented concept `decisions/content-packs.md` (Content packs: never-reused id ranges, protocol 15, registry in the directory). — Content packs designed (oracle-reviewed) and built
+* **Update** [2026-12-02T02:05:23Z]: Updated concept `decisions/desktop-launcher.md`. — Launcher phases 1-7 built on branch tauri-desktop-launcher-updater
+
 ## 2026-12-01
+* **Creation** [2026-12-01T21:12:16Z]: Documented concept `decisions/desktop-launcher.md` (Desktop launcher: Tauri, own workspace, R2 updates under an Ed25519 release key, owns vox://). — Owner's answers on the launcher plan, 2026-12-01
 * **Relate** [2026-12-01T22:58:24Z]: Linked `project/characters-and-content.md` to `decisions/cat-family.md` (Why the cats are a family with shared emotes and props).
 * **Creation** [2026-12-01T22:58:21Z]: Documented concept `decisions/cat-family.md` (Decision: The Cat Family (25 Cats, Shared Cat Props and Emotes)).
 * **Update** [2026-12-01T22:58:03Z]: Updated concept `architecture/asset-pipeline.md`. — Add build_cats.py (the cat family) and its place in the pipeline.

@@ -4,6 +4,11 @@
 //! `--max-watchers`, `--trust-moves`, `--no-snapshots`, `--oxen`, `--snapshot-every`; see
 //! `vox_server::flags`), which apply to every world.
 //!
+//! `--packs <folder>`: where the content packs the worlds require are kept, each in a folder named
+//! by its BLAKE3. A pack that is missing there is fetched from `--directory-url` with
+//! `VOX_WORLD_SECRET` before the world starts (`GET /api/world/pack/<blake3>`); a world whose
+//! packs can't be had stays stopped, with the reason logged, and the others run.
+//!
 //! `--idle-stop <minutes>` (at least 1): worlds start when someone first connects and are saved and stopped
 //! after that long with nobody playing or watching. `--keep <id>` (repeatable) names worlds that
 //! start with the host and never stop, such as the Void. Without `--idle-stop` every world

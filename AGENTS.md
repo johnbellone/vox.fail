@@ -47,14 +47,18 @@ Two products share one Cargo workspace:
 | `crates/vox-art/` | `vox-art` | Voxels in the project's style with no engine: scales, a sparse grid, the palette, a seeded RNG (`rng`), prop definitions and their checks (`prop`, `check`), the MagicaVoxel reader and palette import (`vox`, `import`), recipes (typed building operations, `recipe`), a GPU-free contact-sheet render (`render`), and world-scale builds as named block cells (`export`). Deterministic and wasm-safe. |
 | `crates/vox-graph/` | `vox-graph` | The world graph: nodes (kind, detail, footprint, recipe, seed), links, constraints, and `expand` (a node to blocks through `vox-art`, at most 32,768); `entity` turns a world's node entity and palette into those, for the server's Build and the editor's preview alike. Wasm-safe. |
 | `crates/vox-voice/` | `vox-voice` | The voice codecs for world voice chat and Block Avatar, pure Rust with no engine and no dependencies: IMA ADPCM (`adpcm`), a linear resampler (`resample`), a jitter buffer (`jitter`), and 20 ms packets behind a silence gate (`packet`). Shared by `vox-world`, `vox-server` (tests) and `block_avatar`; wasm-safe. |
+| `crates/vox-dist/` | `vox-dist` | The launcher's downloads, no engine: the signed index and per-platform manifests (`index`, `manifest`), path rules (`path`), the object store and atomic install with rollback (`store`, `install`), pack.json checks (`pack`), and the `vox-dist` CLI CI uses (keygen, sign, verify, index). docs/design/launcher.md. |
+| `crates/vox-settings/` | `vox-settings` | The player's settings files, no engine: `settings.toml` (graphics defaults under the flags), and the `controls.json` and `voice.json` formats, read leniently and written atomically. Used by `vox-world`, `vox-client` and the launcher; wasm-safe. |
 | `bins/vox-client/` | `vox-client` | The player client: a thin Bevy app (`lib.rs`) around `vox-world`. Builds natively and to wasm32. Also the FPS counter, the portal sweep, watch mode (the front page's live view), measurement mode (`measure`, `VOX_FRAME_LOG`), and the studio intro (`intro`: Ink drop over the world at a desktop start, `--no-intro` to leave it out; the intro lab's harness and its shader effects, `intro::fx`; docs/design/studio-intro.md). |
 | `bins/vox-server/` | `vox-server` | One world: a single thread owns the blocks, players and edit order; WebSocket on `/ws` for players and watchers; SQLite persistence, with `vox-format` snapshots beside it (`<db>.snapshots/`) and restore (`snapshot`); relays voice (nearby and raid party, decided by the server). `far.rs` keeps far tiles and sends them with the chunks (`ToClient::FarTile`). Also: connections (`connection`), doorway states (`doors`), world entities (`entities`), streaming by view (`interest`), links to neighbouring worlds on `/link` (`neighbours`), props (`props`), the quarter-metre conversion (`rescale`); fire's rules and the scheduler's tick (`sim`), snow on tops (`snow`), wetness on tops (`wet`), which grown plants stand in a zone (`flora`) |
 | `bins/vox-host/` | `vox-host` | Many worlds in one process on one port, each a `vox-server` world routed by path (`/w/<id>/ws`, plus an alias such as its old port); `GET /` lists them. With `--idle-stop <minutes>` worlds start on their first connection and stop when unused (`--keep <id>` always runs). With `--instances` it makes raid parties' copies of dungeons (`data/levels/dungeons/*.json`) when the directory asks (`POST /api/host/instance`, world secret), thrown away when empty or done. With `--atlas <name>=<w>x<h>[@seed]`, any tile `atlas-<name>-<i>-<j>` of a big map is a world, made (ground generated) on its first visit. Takes the same world flags (`vox_server::flags`). |
 | `bins/vox-directory/` | `vox-directory` | Accounts (Steam, Discord, name and password), characters, authority and world currencies, plots, portals, raids, friends and groups, structures and their entitlements (`structures`), token signing, the site's Report / Suggest form filed as GitHub issues (`reports`, `VOX_GITHUB_TOKEN`); serves the site and the game's files. |
 | `bins/vox-relay/` | `vox-relay` | Lists live shows and relays traffic for the avatar app's network shows. |
 | `bins/vox-props/` | `vox-props` | Builds the accepted props (`data/props`: catalogue, VOXP blobs, palette, thumbnails) from the prop recipes in `source/props/`. Native tool. |
+| `bins/vox-launcher/` | `vox-launcher` | The desktop launcher (Tauri 2), **its own Cargo workspace** (the root excludes it): installs and updates `vox-client` from `/dl/` (`dl`), starts it and keeps its output (`game`); the page is `apps/launcher`. `cd bins/vox-launcher && cargo test` (needs `apps/launcher` built first). |
 | `bins/block-avatar/` | `block_avatar` | The avatar app (and its Windows installer). It re-exports blocks, weather and the world client from `vox-world`; its own `bevel`, `lighting` and `particles` are different systems, not copies. |
 | `apps/site/` | (Bun) | The vox.fail pages: React 19, Mantine 9, built with Bun into `dist/`. `public/pkg/` is the wasm client (generated, ignored). See its README. |
+| `apps/launcher/` | (Bun) | The launcher's page (React 19, Mantine 9), bundled into `vox-launcher`. `bun run build`, `bun test`. |
 | `apps/edge/` | (Bun) | vox.fail's Cloudflare Worker: serves the site, runs the servers' container behind a Durable Object (`src/container.ts`), and shows an offline page when they can't start. Configured in `wrangler.jsonc`; deployed by `.github/workflows/release.yml`. See its README. |
 | `data/` | | Game data: `blocks.json`, `characters.json`, `wardrobe.json`, `levels/*.json` (void, yard, islands, sea, orbit) and `levels/dungeons/` (the Crypt), `biomes.json`, `surfaces.json`, `props/` (the built props), `bare_heads.json`, `head_fit.json`, clip manifests. |
 | `assets/` | | Models, props, sets, sounds, fonts, shaders. |
@@ -71,15 +75,15 @@ Two products share one Cargo workspace:
 | `knowledge/` | | okf project memory. Use the `okf_*` tools, not file tools. |
 | `source/` | | `vox/`: MagicaVoxel sources for the characters and props; `props/`: prop recipes. |
 | `testdata/`, `demo/` | | Real recordings and visual-test references; demo material. |
-| `.github/workflows/` | | CI: `ci.yml` on every pull request and push to `main` (the gate: `cargo test --workspace`, `cargo check` and the wasm32 client check, clippy warnings on the lines a pull request adds, the site and Worker tests and builds, markdown links, `okf validate`, actionlint; branch protection should require its `gate` job), `edge.yml` (site build, Worker tests), `visual.yml`, `avatar-review.yml`, `avatar-request.yml` on pull requests; `release.yml`, `steam.yml` (the desktop game) and `servers.yml` (the self-hosting servers, x64 and arm64) on `v*` tags, `avatar.yml` (vox-avatar, Windows and Linux, and its own Steam app) on `avatar-v*` tags; every release file is packed by `tools/release/pack.py`, listed in a cosign-signed SHA256SUMS and attested (`docs/help/verify-downloads.md`). |
+| `.github/workflows/` | | CI: `ci.yml` on every pull request and push to `main` (the gate: `cargo test --workspace`, `cargo check` and the wasm32 client check, clippy warnings on the lines a pull request adds, the site and Worker tests and builds, markdown links, `okf validate`, actionlint; branch protection should require its `gate` job), `edge.yml` (site build, Worker tests), `visual.yml`, `avatar-review.yml`, `avatar-request.yml` on pull requests; `release.yml`, `steam.yml` (the desktop game) and `servers.yml` (the self-hosting servers, x64 and arm64) on `v*` tags, `avatar.yml` (vox-avatar, Windows and Linux, and its own Steam app) on `avatar-v*` tags, `launcher.yml` (the desktop launcher's installers and its updater files on R2) on `launcher-v*` tags; `steam.yml` also publishes the launcher's game downloads to R2 (`tools/release/dl_publish.py`); every release file is packed by `tools/release/pack.py`, listed in a cosign-signed SHA256SUMS and attested (`docs/help/verify-downloads.md`). |
 | `package.json` | | The Bun workspace (`apps/*`). |
 
-Dependency direction: `vox-art` depends on nothing of ours (not `vox-core`: no cycle); `vox-format` and `vox-graph` use
+Dependency direction: `vox-art`, `vox-dist` and `vox-settings` depend on nothing of ours (not `vox-core`: no cycle); `vox-format` and `vox-graph` use
 `vox-core` and `vox-art`; `vox-core` uses `vox-art` (the shapes of grown plants are part of the rules the server and clients share: `plants`, `sweep`); `vox-core` <- `vox-world` <- `vox-client` and `block_avatar`
 (`vox-world` also uses `vox-format`, `vox-art`, `vox-graph`, `vox-voice`, `avatar-voice` and, native
 only, `vox-link`); `vox-server` uses `vox-core`, `vox-format`, `vox-link` and, for props and Build,
 `vox-art` and `vox-graph`; `vox-directory` depends on
-`vox-core` (and through it `vox-art`). None of the shared crates but `vox-world` depends on Bevy.
+`vox-core` (and through it `vox-art`). For the launcher and packs: `vox-format` (its native pack reader), `vox-world`, `vox-client`, `vox-server` and `vox-host` use `vox-dist`; `vox-world` and `vox-client` use `vox-settings`; `vox-directory` and `vox-host` use `vox-format`; the launcher (its own workspace) uses `vox-dist`, `vox-format` and `vox-settings` by path. None of the shared crates but `vox-world` depends on Bevy.
 Keep it that way: rules go in `vox-core`, rendering in `vox-world`. Rust libraries live in
 `crates/`, Rust programs in `bins/`, Bun web apps in `apps/`.
 
@@ -156,7 +160,7 @@ ignores `*.db`).
 ## Conventions
 
 - Rust 2024 edition, Bevy 0.20 (0.20.1). Shaders are WESL (`assets/shaders/*.wesl`: `import …;`,
-  `@if(…)`, `constants::MATERIAL_BIND_GROUP`), as Bevy 0.20 requires; the far-march pass alone is plain WGSL (`assets/shaders/far_march.wgsl`). The wire protocol is version 14 (`vox_core::wire::PROTOCOL`). Positions in `vox-core` are in **blocks**; a block is
+  `@if(…)`, `constants::MATERIAL_BIND_GROUP`), as Bevy 0.20 requires; the far-march pass alone is plain WGSL (`assets/shaders/far_march.wgsl`). The wire protocol is version 15 (`vox_core::wire::PROTOCOL`). Positions in `vox-core` are in **blocks**; a block is
   `vox_core::BLOCK_M` (0.25 m), and sizes that are really metres are written as
   `in_blocks(metres)` (docs/design/block-scale.md).
 - The client crate also compiles to **wasm32**. Do not use threads, blocking I/O, `std::time`
@@ -335,10 +339,14 @@ Proposals live in `docs/design/`. Read the relevant one before large changes:
   [render-hot-path.md](docs/design/render-hot-path.md) (measured meshing costs).
 - [vehicles.md](docs/design/vehicles.md) (proposed, ADR 0006): vehicles simulated by their driver.
 - [name-change.md](docs/design/name-change.md) (built): changing your name, with names held.
+- [launcher.md](docs/design/launcher.md) (being built, ADR 0007): a Tauri desktop launcher (its own
+  workspace) that installs and updates `vox-client` from R2 (`/dl/`, a signed index of
+  content-addressed files), signs in with device credentials, keeps profiles, and installs
+  resource and world-required content packs; owns `vox://`.
 
-Decisions that are hard to undo are in [docs/decisions](docs/decisions/README.md) (ADRs 0001-0006:
+Decisions that are hard to undo are in [docs/decisions](docs/decisions/README.md) (ADRs 0001-0007:
 simulation in the octree, BSN scenes, Lua triggers, seamless transitions, traversing servers,
-vehicles). 0004 and 0005 step 2 are partly in code (`vox-core::travel`, `vox-server/src/doors.rs`,
+vehicles, the launcher's release key and `vox://`). 0004 and 0005 step 2 are partly in code (`vox-core::travel`, `vox-server/src/doors.rs`,
 `neighbours.rs`).
 
 ## Known gaps (not yet done)

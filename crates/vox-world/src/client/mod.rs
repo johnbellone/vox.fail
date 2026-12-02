@@ -65,7 +65,7 @@ use vox_core::{
     predict::View,
     ray::{self, Hit},
     weather::{Air, Climate, Weather},
-    wire::{self, PROTOCOL, ToClient, ToServer, VoicePacket},
+    wire::{self, PROTOCOL, PackRef, ToClient, ToServer, VoicePacket},
 };
 
 use crate::pose::{self as net, Remote, Rig, Stream};
@@ -96,6 +96,31 @@ const HOTBAR: [&str; 9] = ["grass", "dirt", "stone", "cobblestone", "bricks", "p
 enum Incoming {
     Status(String),
     Data(Vec<u8>),
+}
+
+/// What a load of packs is for (content-packs.md, steps 8 and 10).
+enum Then {
+    /// the world's own `Packs`: build its blocks, then take in the chunks held back
+    Join(Vec<PackRef>),
+    /// leaving a pack world for one with none: build the base blocks again
+    Base,
+    /// a portal's destination: go through once they are all here; stay where you are if not
+    Travel(Box<(String, Option<String>, Arrival)>),
+    /// a `Prepare`: have them ready; nothing waits for it
+    Warm,
+}
+
+/// The one load of packs in progress. `loader` is none for [`Then::Base`], which has nothing to get.
+struct PackJob {
+    loader: Option<crate::packs::Loader>,
+    then: Then,
+}
+
+/// The packs the blocks are built for now, and the merged names that came of them, so a rejoin
+/// of a world with the same list needs no rebuild.
+struct ActivePacks {
+    refs: Vec<PackRef>,
+    names: Vec<String>,
 }
 
 /// The link to the world server: vox-link's thread on the desktop, the page's WebSocket in
@@ -280,6 +305,8 @@ const ASK_WITHIN: f64 = 5.0;
 const HELD_WITHIN: f64 = 95.0;
 /// Most doorway states kept (a world's own doorways; a hostile world can't grow this).
 const DOOR_STATES_MOST: usize = 256;
+/// The most bytes of the link's messages kept while a load of packs runs (`receive::hold`).
+const HELD_MAX: usize = 64 * 1024 * 1024;
 /// Chunks held past the view's radius before they are dropped (the server forgets them there too).
 const STREAM_KEEP_BEYOND: i64 = 2;
 /// A watcher's radius, in chunks: 48 m.
@@ -310,9 +337,21 @@ pub struct WorldClient {
     /// the server's block names, and its ids mapped to this app's palette
     names: Vec<String>,
     remap: Vec<u16>,
+    /// this app's palette id that draws where the server's id is in no required range (1, stone,
+    /// until a world's merged palette has a missing block: `use_merged_names`)
+    missing: u16,
     block_size: f32,
     pub ready: bool,
     dirty: HashSet<ChunkKey>,
+    /// the load of packs in progress, if any
+    pack_job: Option<PackJob>,
+    /// the packs `Blocks` is built for (none: the base set)
+    pack_active: Option<ActivePacks>,
+    /// a Welcome came while `Blocks` holds a pack world's blocks: the base set goes back before
+    /// the first chunk unless a `Packs` says otherwise
+    pack_stale: bool,
+    /// what the link said while a load of packs held it back, in order
+    deferred: Vec<Incoming>,
     /// the order `remesh` meshes `dirty` in (kept here, not in a system's `Local`, so a reset
     /// of `dirty` in `welcome` also resets it)
     remesh: chunks::RemeshQueue,
@@ -444,6 +483,9 @@ pub struct WorldClient {
     /// on the way to another world: the one you came from, when you left and where you stood
     /// (to go back to if the way turns out to be closed)
     travel: Option<(String, f64, [f32; 3])>,
+    /// `travel`, kept past the new world's Welcome until it says Ready: its `Packs` come after
+    /// the Welcome, and one that can't be had must still turn the trip back (`refuse_world`)
+    back: Option<(String, f64, [f32; 3])>,
     /// a trip asked for and not yet answered: the arrival worked out here (the world's answer
     /// says where exactly) and when it was asked
     asked: Option<(Arrival, f64)>,
@@ -506,9 +548,14 @@ impl Default for WorldClient {
             view: View::default(),
             names: Vec::new(),
             remap: Vec::new(),
+            missing: 1,
             block_size: vox_core::BLOCK_M,
             ready: false,
             dirty: HashSet::new(),
+            pack_job: None,
+            pack_active: None,
+            pack_stale: false,
+            deferred: Vec::new(),
             remesh: chunks::RemeshQueue::default(),
             meshes: HashMap::new(),
             cmds: Vec::new(),
@@ -584,6 +631,7 @@ impl Default for WorldClient {
             portals_gen: 0,
             arrival: None,
             travel: None,
+            back: None,
             asked: None,
             ticket: None,
             portal_go: None,
@@ -705,7 +753,7 @@ impl WorldClient {
 
     /// This app's palette id for a server block id.
     fn local(&self, id: u16) -> u16 {
-        if id == 0 { 0 } else { self.remap.get(id as usize).copied().unwrap_or(1) }
+        if id == 0 { 0 } else { self.remap.get(id as usize).copied().unwrap_or(self.missing) }
     }
 
     /// This app's palette id for a server block id (public for the far field's colour table).
@@ -849,6 +897,8 @@ impl WorldClient {
         }
         crate::note!("[world] through a portal to {url}");
         self.url = Some(url);
+        self.back = None;
+        self.pack_reset();
         self.link = None;
         self.status.clear();
         // nothing goes out until the new world has said hello (a pose first would be refused)
@@ -860,7 +910,7 @@ impl WorldClient {
     /// checks we're there and answers with where to go and a ticket for it
     /// ([`WorldClient::travelled`]). Not in a world (nothing to ask): straight there.
     pub fn through(&mut self, portal: &str, side: f32, url: &str, a: Arrival) {
-        if !self.ready || self.asked.is_some() {
+        if !self.ready || self.asked.is_some() || self.travel_pending() {
             if self.link.is_none() {
                 self.travel(url, a);
             }
@@ -971,7 +1021,7 @@ impl WorldClient {
     /// `arrive` (where the world there will put us), still falling as `motion` says. `frame` (how
     /// the two worlds meet) is for drawing the far side in place, once crossings stream it
     /// (vox-81l.3); one that isn't sane is not used.
-    pub fn travelled(&mut self, url: &str, ticket: Option<String>, arrive: [f32; 3], motion: vox_core::travel::Motion, frame: vox_core::travel::Frame) {
+    pub fn travelled(&mut self, url: &str, ticket: Option<String>, arrive: [f32; 3], motion: vox_core::travel::Motion, frame: vox_core::travel::Frame, packs: Vec<vox_core::wire::PackSource>) {
         if !arrive.iter().all(|v| v.is_finite()) {
             return;
         }
@@ -983,8 +1033,23 @@ impl WorldClient {
         };
         a.pos = arrive;
         a.vy = motion.sane(self.block_size).velocity[1];
+        // the packs the world there requires come first: the hop waits for them, and a pack that
+        // can't be had leaves you here (`pack_step`)
+        if !packs.is_empty() {
+            if !vox_core::wire::sane_sources(&packs) {
+                crate::note!("[world] a travel with a list of packs that is not sane: staying");
+                return self.notice("The way is closed");
+            }
+            let wants = packs.iter().map(crate::packs::Want::from).collect();
+            return self.start_pack_job(wants, Then::Travel(Box::new((url.to_string(), ticket, a))));
+        }
         self.ticket = ticket;
         self.travel(url, a);
+    }
+
+    /// Whether a portal's packs are being fetched: the trip is decided, but not started.
+    pub(crate) fn travel_pending(&self) -> bool {
+        matches!(&self.pack_job, Some(PackJob { then: Then::Travel(_), .. }))
     }
 
     /// At an edge of a tile that leads on: ask the world the way over it. Once per trip: an
@@ -1046,6 +1111,7 @@ impl WorldClient {
         let a = self.arrival(pos, 0.0);
         crate::note!("[world] the way is closed ({}): back to {back}", self.status);
         self.url = Some(back);
+        self.pack_reset();
         self.link = None;
         self.status.clear();
         self.ready = false;
@@ -1218,9 +1284,29 @@ impl WorldClient {
         self.hotbar[i] = block;
     }
 
-    /// Every block this world has, by id (1 up).
-    pub fn block_ids(&self) -> std::ops::RangeInclusive<u16> {
-        1..=self.names.len() as u16
+    /// Every block this world defines, by id (1 up). A hole in the merged palette (a name of
+    /// `""`: an id in no required pack's range) is not a block, so every list built from this
+    /// (the wheel, Inventory, the editor's lists and fills) leaves it out.
+    pub fn block_ids(&self) -> impl Iterator<Item = u16> + '_ {
+        self.names.iter().enumerate().filter(|(_, n)| !n.is_empty()).map(|(i, _)| i as u16 + 1)
+    }
+
+    /// The highest id the palette runs to, holes included (0 before a Welcome): what an id must
+    /// stay within, as against [`Self::block_ids`], which lists only the defined ones.
+    pub fn block_span(&self) -> u16 {
+        u16::try_from(self.names.len()).unwrap_or(u16::MAX)
+    }
+
+    /// Takes the world's merged names (the Welcome's base names, then each required pack's names
+    /// at its offset, holes `""`: `vox_core::pack::Merged::names`) in place of the Welcome's, once
+    /// `local` is the palette rebuilt for them (`blocks::Blocks::rebuild`). The block kinds,
+    /// `block_ids()` and the map to this app's ids follow. Without it the Welcome's names stand.
+    pub fn use_merged_names(&mut self, names: Vec<String>, local: &crate::blocks::Palette) {
+        self.view.confirmed.kinds = u16::try_from(names.len()).unwrap_or(u16::MAX);
+        self.remap = remap_of(&names, local);
+        self.liquid = liquid_of(&names, local);
+        self.missing = local.missing().unwrap_or(1);
+        self.names = names;
     }
 
     pub fn selected(&self) -> u16 {
@@ -1239,6 +1325,22 @@ impl WorldClient {
     #[cfg(test)]
     pub(crate) fn add_other_for_test(&mut self, player: u32, name: &str) {
         self.others.insert(player, Other { name: name.into(), entity: None, stream: Stream::default(), places: VecDeque::new() });
+    }
+
+    /// A test's world with the base blocks and pack `cave-stone`'s two (`rock` and `vein`, ids 256
+    /// and 257), its names merged as a `Packs` would leave them: ids 26 to 255 are holes. Also
+    /// the palette rebuilt for them.
+    #[cfg(test)]
+    pub(crate) fn merged_for_test() -> (WorldClient, crate::blocks::Palette) {
+        use vox_core::pack::{PackBlocks, RangeTable, merge};
+        let base = include_str!("../../../../data/blocks.json");
+        let table = RangeTable::default().with_required(&["cave-stone"]).unwrap();
+        let pack = PackBlocks::parse("cave-stone", r#"{"blocks":[{"name":"rock","top":"rock"},{"name":"vein","top":"rock"}]}"#).unwrap();
+        let merged = merge(base, &table, &[pack]).unwrap();
+        let local = crate::blocks::Palette::merged(&merged).unwrap();
+        let mut w = WorldClient::new(None, "me".into());
+        w.use_merged_names(merged.names, &local);
+        (w, local)
     }
 
     pub fn players(&self) -> Vec<String> {
@@ -1323,8 +1425,8 @@ impl WorldClient {
         // the last world's air stays behind: this one sends its own, or has none (orbit)
         self.set_weather(None);
         self.view = View::new(vox_core::World::new(bounds, palette.len() as u16));
-        let fallback = local.id("stone").unwrap_or(1);
-        self.remap = std::iter::once(0).chain(palette.iter().map(|n| local.id(n).unwrap_or(fallback))).collect();
+        self.remap = remap_of(&palette, local);
+        self.missing = local.missing().unwrap_or(1);
         self.names = palette;
         if (block_size - local.size).abs() > 1e-4 {
             crate::note!("[world] the world's blocks are {block_size} m, this app's {} m", local.size);
@@ -1353,10 +1455,35 @@ impl WorldClient {
         self.lamp_id = self.block_id("lamp").unwrap_or(0);
         self.fire_id = self.block_id("fire").unwrap_or(0);
         self.lights.clear();
-        self.liquid = std::iter::once(false)
-            .chain(self.names.iter().map(|n| local.id(n).and_then(|i| local.def(i)).is_some_and(|d| d.liquid || d.flame)))
-            .collect();
+        self.liquid = liquid_of(&self.names, local);
     }
+}
+
+/// The map from server ids to this app's palette ids (index 0 is air). A base name this app
+/// lacks falls back to stone, as it always has. A hole, and a pack block this palette lacks, take
+/// the missing block, so a pack block is never drawn as stone; stone stands in only for
+/// a palette with no missing block (the base set).
+fn remap_of(names: &[String], local: &crate::blocks::Palette) -> Vec<u16> {
+    // one index for the whole list: `Palette::id` scans every def, and a world with packs has up
+    // to about 16k names (this runs on the main thread in the browser)
+    let index = local.index();
+    let stone = index.get("stone").copied().unwrap_or(1);
+    let missing = local.missing().unwrap_or(stone);
+    let id = |n: &String| {
+        if n.is_empty() {
+            return missing;
+        }
+        index.get(n.as_str()).copied().unwrap_or(if n.contains(':') { missing } else { stone })
+    };
+    std::iter::once(0).chain(names.iter().map(id)).collect()
+}
+
+/// Which server ids are liquid or flame, by id (index 0 is air).
+fn liquid_of(names: &[String], local: &crate::blocks::Palette) -> Vec<bool> {
+    let index = local.index();
+    std::iter::once(false)
+        .chain(names.iter().map(|n| index.get(n.as_str()).and_then(|i| local.def(*i)).is_some_and(|d| d.liquid || d.flame)))
+        .collect()
 }
 
 /// A world's settings as the Settings entity holds them: without the keys the server merges
@@ -1495,6 +1622,25 @@ mod tests {
         assert!(facing(0.0, -0.5).y < 0.0);
         // a quarter turn left
         assert!((facing(std::f32::consts::FRAC_PI_2, 0.0) - Vec3::NEG_X).length() < 1e-6);
+    }
+
+    #[test]
+    fn merged_names_with_a_hole_list_only_defined_ids() {
+        let (w, local) = WorldClient::merged_for_test();
+        let ids: Vec<u16> = w.block_ids().collect();
+        assert_eq!(ids.len(), 27, "25 base blocks and the pack's two");
+        assert!(ids.contains(&1) && ids.contains(&25) && ids.contains(&256) && ids.contains(&257));
+        assert!(!ids.contains(&26) && !ids.contains(&255) && !ids.contains(&258), "holes are not blocks");
+        assert_eq!(w.block_span(), 510, "the span runs to the end of the pack's range");
+        assert_eq!(w.view.confirmed.kinds, 510, "the world's kinds follow the merged names");
+        assert_eq!(w.block_name(256), "cave-stone:rock");
+        // the map to this app's ids: a pack block to its own def, a hole and an id in no range
+        // to the missing block
+        let missing = local.missing().unwrap();
+        assert_eq!(w.local(256), local.id("cave-stone:rock").unwrap());
+        assert_eq!(w.local(100), missing);
+        assert_eq!(w.local(9999), missing);
+        assert_eq!(w.local(0), 0);
     }
 
     #[test]

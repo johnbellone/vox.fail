@@ -1,0 +1,326 @@
+name: vox-launcher
+
+# The desktop launcher (bins/vox-launcher, a Tauri app; the page is apps/launcher), for its own tag
+# prefix launcher-v* (`git tag launcher-v0.1.0`), so its release is never made by the Vox
+# workflows on v* (release.yml, steam.yml, servers.yml) or by avatar.yml. It builds:
+#   - Windows: an NSIS installer (x64);
+#   - macOS: a dmg of a universal app (arm64 and x64), and the app's tar.gz the updater reads;
+#   - Linux: an AppImage and a deb (x64), built on Ubuntu 22.04 so they run on older systems.
+# Tauri signs the updater files (the AppImage, the setup.exe and the app's tar.gz) with its own
+# minisign key, TAURI_SIGNING_PRIVATE_KEY (docs/design/launcher.md, "The launcher itself"; ADR
+# 0007). That is a second key beside the release key (VOX_RELEASE_KEY), which signs the game's
+# index. Without it nothing here is published.
+#
+# The release job lists every file in vox-launcher-<version>-SHA256SUMS.txt (tools/release/pack.py),
+# signs it with cosign (keyless), attests the files (GitHub build provenance) and publishes the
+# release (tools/release/publish.sh); how to check a download: docs/help/verify-downloads.md. The
+# r2 job puts the updater's files under launcher/ on R2, and launcher/latest.json last
+# (tools/release/launcher_latest.py), so a launcher never reads a latest.json whose files are
+# missing. A manual run builds the files as artifacts and attaches or uploads nothing.
+#
+# Settings (repository): secrets TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
+# variables TAURI_UPDATER_PUBKEY (the key's .pub file, which is base64 text) and
+# VOX_RELEASE_PUBKEY (64 hex digits; built into the launcher, which checks the game's index with
+# it). The r2 job uses the downloads environment and the variables of steam.yml's downloads job.
+#
+# Not signed: Windows has no Authenticode certificate yet, so SmartScreen warns about the
+# installer. macOS is signed and notarised only when the five secrets steam.yml's macOS job uses
+# are all set (MACOS_CERT_P12, MACOS_CERT_PASSWORD, APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD);
+# without them the app is built unsigned, and the log says so.
+
+on:
+  push:
+    tags: ["launcher-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    # one answer for every job: the launcher's version, checked against the tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the version
+        id: v
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cargo_v="$(sed -n 's/^version = "\(.*\)"$/\1/p' bins/vox-launcher/Cargo.toml | head -1)"
+          conf_v="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' bins/vox-launcher/tauri.conf.json)"
+          [ -n "$cargo_v" ] || { echo "no version in bins/vox-launcher/Cargo.toml"; exit 1; }
+          [ "$cargo_v" = "$conf_v" ] || { echo "Cargo.toml says $cargo_v but tauri.conf.json says $conf_v"; exit 1; }
+          V="v$cargo_v"
+          [[ "$V" =~ ^v[A-Za-z0-9._-]{1,63}$ ]] || { echo "odd version: $V"; exit 1; }
+          if [ "$REF_TYPE" = tag ]; then
+            [ "$TAG" = "launcher-$V" ] || { echo "the tag is $TAG but the launcher's version is $cargo_v: the tag must be launcher-$V"; exit 1; }
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [version]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-latest
+            bundles: nsis
+            target_args: ""
+            bundle_dir: bins/vox-launcher/target/release/bundle
+            rust_targets: ""
+          - platform: macos-universal
+            os: macos-latest
+            bundles: app,dmg
+            target_args: "--target universal-apple-darwin"
+            bundle_dir: bins/vox-launcher/target/universal-apple-darwin/release/bundle
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - platform: linux-x64
+            os: ubuntu-22.04
+            bundles: appimage,deb
+            target_args: ""
+            bundle_dir: bins/vox-launcher/target/release/bundle
+            rust_targets: ""
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages (Tauri 2's Linux dependencies)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libdbus-1-dev patchelf
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - name: Build the launcher's page
+        working-directory: apps/launcher
+        run: bun run build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bins/vox-launcher
+      - name: Sign and notarise on macOS, when the Apple secrets are set
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          missing=""
+          for v in MACOS_CERT_P12 MACOS_CERT_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
+            [ -n "${!v:-}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "launcher: not signed or notarised: these secrets are not set:$missing"
+            echo "launcher: the app is unsigned, so Gatekeeper may refuse to open it on a Mac"
+            exit 0
+          fi
+          # a throwaway keychain on a throwaway runner; Tauri finds the identity in it by name
+          kc="$RUNNER_TEMP/build.keychain-db"
+          kc_pass="$(openssl rand -hex 16)"
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" login.keychain
+          identity="$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application:.*\)".*/\1/p' | head -1)"
+          [ -n "$identity" ] || { echo "no Developer ID Application identity in the certificate"; exit 1; }
+          # Tauri reads these names when it signs and notarises
+          {
+            echo "APPLE_SIGNING_IDENTITY=$identity"
+            echo "APPLE_ID=$APPLE_ID"
+            echo "APPLE_PASSWORD=$APPLE_APP_PASSWORD"
+            echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
+          } >> "$GITHUB_ENV"
+          echo "launcher: the app will be signed and notarised"
+      - name: Build the installers
+        working-directory: bins/vox-launcher
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # built in: the launcher checks the game's index with this key (src/dl.rs)
+          VOX_RELEASE_PUBKEY: ${{ vars.VOX_RELEASE_PUBKEY }}
+          UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          BUNDLES: ${{ matrix.bundles }}
+          TARGET_ARGS: ${{ matrix.target_args }}
+        run: |
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "the repository has no TAURI_SIGNING_PRIVATE_KEY secret"; exit 1; }
+          [[ "$VOX_RELEASE_PUBKEY" =~ ^[0-9a-f]{64}$ ]] || { echo "the repository's VOX_RELEASE_PUBKEY variable is empty or not 64 hex digits: the launcher must have the release key"; exit 1; }
+          [[ "$UPDATER_PUBKEY" =~ ^[A-Za-z0-9+/=]+$ ]] || { echo "the repository's TAURI_UPDATER_PUBKEY variable is empty or not base64"; exit 1; }
+          # tauri.conf.json keeps a placeholder public key; the real one goes in here. A file, not a
+          # JSON string, so Windows' argument quoting can't mangle it.
+          printf '{"plugins":{"updater":{"pubkey":"%s"}}}' "$UPDATER_PUBKEY" > "$RUNNER_TEMP/updater.json"
+          # TARGET_ARGS is unquoted on purpose: empty, or "--target universal-apple-darwin"
+          # shellcheck disable=SC2086
+          bunx @tauri-apps/cli@2 build --bundles "$BUNDLES" $TARGET_ARGS --config "$RUNNER_TEMP/updater.json"
+      - name: Name the files
+        env:
+          V: ${{ needs.version.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+          BUNDLE_DIR: ${{ matrix.bundle_dir }}
+        run: |
+          mkdir -p out
+          # Tauri names files after the product ("Vox Launcher_0.1.0_x64-setup.exe"); the release's
+          # files are all vox-launcher-<version>-<platform>.<ext>. take <folder> <pattern> <new name> [sig]
+          take() {
+            local found=()
+            while IFS= read -r f; do found+=("$f"); done < <(find "$BUNDLE_DIR/$1" -maxdepth 1 -type f -name "$2")
+            [ ${#found[@]} -eq 1 ] || { echo "expected one $2 in $BUNDLE_DIR/$1, found ${#found[@]}" >&2; exit 1; }
+            cp "${found[0]}" "out/vox-launcher-$V-$3"
+            if [ "${4:-}" = sig ]; then
+              [ -f "${found[0]}.sig" ] || { echo "no signature beside ${found[0]}" >&2; exit 1; }
+              cp "${found[0]}.sig" "out/vox-launcher-$V-$3.sig"
+            fi
+          }
+          case "$PLATFORM" in
+            windows-x64) take nsis '*-setup.exe' windows-x64-setup.exe sig ;;
+            macos-universal)
+              take dmg '*.dmg' macos-universal.dmg
+              take macos '*.app.tar.gz' macos-universal.app.tar.gz sig ;;
+            linux-x64)
+              take appimage '*.AppImage' linux-x64.AppImage sig
+              take deb '*.deb' linux-x64.deb ;;
+            *) echo "odd platform: $PLATFORM"; exit 1 ;;
+          esac
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vox-launcher-${{ matrix.platform }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    # only a pushed launcher-v tag makes a release: a manual run builds and keeps the artifacts
+    needs: [version, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/launcher-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # one at a time per tag, as steam.yml's release job (tools/release/publish.sh)
+    concurrency:
+      group: release-files-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      # keyless signing (cosign) and build provenance (attest-build-provenance) need the job's
+      # OIDC identity; only this job gets it
+      id-token: write
+      attestations: write
+    steps:
+      # pack.py and the scripts come from the checkout; the builds come from the artifacts
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vox-launcher-*
+          merge-multiple: true
+          path: out
+      - name: Check and list the downloads
+        env:
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          for s in windows-x64-setup.exe windows-x64-setup.exe.sig macos-universal.dmg macos-universal.app.tar.gz \
+                   macos-universal.app.tar.gz.sig linux-x64.AppImage linux-x64.AppImage.sig linux-x64.deb; do
+            [ -f "out/vox-launcher-$V-$s" ] || { echo "missing out/vox-launcher-$V-$s"; exit 1; }
+          done
+          n="$(find out -type f | wc -l)"
+          [ "$n" -eq 8 ] || { echo "expected 8 files in out, found $n"; ls -l out; exit 1; }
+          mapfile -t files < <(find out -maxdepth 1 -type f | sort)
+          python3 tools/release/pack.py sums "out/vox-launcher-$V-SHA256SUMS.txt" "${files[@]}"
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign the checksums (keyless, Sigstore)
+        env:
+          V: ${{ needs.version.outputs.version }}
+        run: cosign sign-blob --yes --bundle "out/vox-launcher-$V-SHA256SUMS.txt.sigstore.json" "out/vox-launcher-$V-SHA256SUMS.txt"
+      - name: Attest where the downloads were built
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            out/vox-launcher-*-setup.exe
+            out/vox-launcher-*.dmg
+            out/vox-launcher-*.app.tar.gz
+            out/vox-launcher-*.AppImage
+            out/vox-launcher-*.deb
+            out/vox-launcher-*.sig
+            out/vox-launcher-*-SHA256SUMS.txt
+      - name: Attach to the release and publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: bash tools/release/publish.sh "$TAG" vox-launcher out/*
+
+  r2:
+    # the updater's files on R2 (served at /dl/launcher/), only once the release (sums, cosign,
+    # attestation) is out, so nothing reaches players unattested
+    needs: [version, build, release]
+    if: vars.VOX_DL_BUCKET != '' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/launcher-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: downloads
+    # one at a time: each run ends by writing launcher/latest.json
+    concurrency:
+      group: launcher-downloads
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vox-launcher-*
+          merge-multiple: true
+          path: out
+      - name: Publish to R2
+        env:
+          V: ${{ needs.version.outputs.version }}
+          DL_BUCKET: ${{ vars.VOX_DL_BUCKET }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_DL_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_DL_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          # newer aws CLI builds add checksums R2 may not accept; only when an API needs them
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          [[ "$V" =~ ^v[A-Za-z0-9._-]{1,63}$ ]] || { echo "odd version: $V"; exit 1; }
+          # the tagged commit's time is the update's date
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          # refuses to write latest.json unless all three systems' files and signatures are there
+          python3 tools/release/launcher_latest.py out --version "$V" --out latest.json
+          put() { # <file> <key> <cache-control> <content-type>
+            aws --endpoint-url "$R2_ENDPOINT" s3api put-object --bucket "$DL_BUCKET" --key "$2" \
+              --body "$1" --cache-control "$3" --content-type "$4" > /dev/null
+            echo "uploaded $2"
+          }
+          immutable="public, max-age=31536000, immutable"
+          for s in windows-x64-setup.exe macos-universal.app.tar.gz linux-x64.AppImage; do
+            f="vox-launcher-$V-$s"
+            put "out/$f" "launcher/$V/$f" "$immutable" application/octet-stream
+            put "out/$f.sig" "launcher/$V/$f.sig" "$immutable" text/plain
+          done
+          # a pre-release (a dash in the version) is uploaded but does not move the pointer, so
+          # installed launchers are not offered it
+          if [[ "$V" == *-* ]]; then
+            echo "$V is a pre-release: launcher/latest.json is left as it was"
+          else
+            # last, so a launcher reading it finds every file it names
+            put latest.json launcher/latest.json "public, max-age=60" application/json
+          fi

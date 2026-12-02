@@ -3,7 +3,7 @@
 //! [--voice-radius <blocks, default 64, which is 16 m>]
 //! [--directory-key <hex or file> [--guests]] [--directory-url http://127.0.0.1:7700]
 //! [--snapshots <dir> | --no-snapshots] [--snapshot-every <seconds>] [--oxen [<binary>]]
-//! [--fire off|on] [--fire-cap <1 to 4096: burning cells spreading per tick, default 256>] [--snow off|on] [--wet off|on]`.
+//! [--packs <folder of unpacked content packs>] [--fire off|on] [--fire-cap <1 to 4096: burning cells spreading per tick, default 256>] [--snow off|on] [--wet off|on]`.
 //!
 //! Snapshots (vox-format) go to `<db>.snapshots/` by default: the zones that changed (and their regions), every
 //! five minutes and on closing, kept a week. With `--oxen` (or `VOX_OXEN=<binary>`; the
@@ -12,7 +12,9 @@
 //! snapshots from before is taken in as the first commit. With the world closed:
 //! `vox-server --db world.db --list-snapshots`, `--restore <id|latest>`, or `--restore-at <unix
 //! time>` (the snapshot before it plus the edits up to it). A restore first snapshots the world
-//! as it is, so it can be undone.
+//! as it is, so it can be undone. Also with the world closed, `--drop-pack <id>` makes air of a
+//! removed content pack's range for good (docs/design/content-packs.md, d): it needs snapshots,
+//! refuses a pack still required, and snapshots first.
 //!
 //! With `--directory-url` and `VOX_WORLD_SECRET` (the directory's too), the world reports who
 //! is in it each minute (so players earn authority, and raids are won) and takes the plots and
@@ -69,6 +71,27 @@ async fn main() {
             println!("{id}  taken {at}  {holds}");
         }
         return;
+    }
+    match vox_server::flags::drop_pack(&args) {
+        Ok(None) => {}
+        Ok(Some(_)) if args.iter().any(|a| a.starts_with("--restore")) => {
+            eprintln!("vox-server: --drop-pack and --restore-at are separate runs: give one");
+            std::process::exit(2);
+        }
+        Ok(Some(id)) => {
+            match vox_server::drop_pack(cfg, &id) {
+                Ok(what) => println!("{what}"),
+                Err(e) => {
+                    eprintln!("can't drop pack: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Err(e) => {
+            eprintln!("vox-server: {e}");
+            std::process::exit(2);
+        }
     }
     let restore = arg("--restore")
         .map(vox_server::Restore::Snapshot)

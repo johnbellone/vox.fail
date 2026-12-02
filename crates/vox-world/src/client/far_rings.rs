@@ -345,9 +345,23 @@ pub struct FarState {
     backlog: VecDeque<RingKey>,
     /// the mesh tables of each level's scaled palette, built once
     tables: HashMap<u8, MeshTables>,
+    /// the `Blocks::generation` the tables and meshes were made from
+    generation: Option<u32>,
 }
 
 impl FarState {
+    /// Starts over when the blocks were rebuilt (a world with packs): the tables hold the old
+    /// palette's tiles and rectangles, and the ring meshes and their materials come from the old
+    /// atlas, so every ring is meshed again.
+    fn follow_generation(&mut self, generation: u32, commands: &mut Commands) {
+        if self.generation == Some(generation) {
+            return;
+        }
+        self.generation = Some(generation);
+        self.tables.clear();
+        self.reset(commands);
+    }
+
     /// Takes a ring's entity away (its mesh is out of date, or it is no longer drawn).
     fn despawn(&mut self, k: RingKey, commands: &mut Commands) {
         self.hashes.remove(&k);
@@ -410,6 +424,7 @@ pub fn far_rings(
         }
     };
     let st = &mut *state;
+    st.follow_generation(blocks.generation, &mut commands);
 
     // the same radius and rings the server is asked for (`WorldClient::view_now`), and the view's
     // chunk; the rings are drawn from the middle of that chunk
@@ -582,6 +597,26 @@ mod tests {
         assert!(needs_replan(Some(a), PlanInputs { radius_chunks: 9, ..a }, false));
         assert!(needs_replan(Some(a), PlanInputs { rings: 2, ..a }, false));
         assert!(needs_replan(Some(a), PlanInputs { y: (0, 256), ..a }, false));
+    }
+
+    #[test]
+    fn a_rebuild_of_the_blocks_clears_the_tables_and_the_rings() {
+        let pal = Palette { size: 0.25, defs: vec![] };
+        let mut st = FarState::default();
+        let mut world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut commands = Commands::new(&mut queue, &world);
+        st.follow_generation(0, &mut commands);
+        st.tables.insert(1, MeshTables::new(&pal, &HashMap::new()));
+        st.hashes.insert(ring(0), 7);
+        st.plan.inputs = Some(inputs());
+        st.follow_generation(0, &mut commands);
+        assert!(st.tables.contains_key(&1) && st.hashes.contains_key(&ring(0)), "the same blocks: nothing is forgotten");
+        st.follow_generation(1, &mut commands);
+        assert!(st.tables.is_empty() && st.hashes.is_empty(), "rebuilt blocks: the tables and fingerprints go");
+        assert!(st.plan.inputs.is_none(), "and the plan starts over, so every ring is queued again");
+        assert_eq!(st.generation, Some(1));
+        queue.apply(&mut world);
     }
 
     #[test]

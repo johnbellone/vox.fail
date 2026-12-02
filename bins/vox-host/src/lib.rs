@@ -45,6 +45,8 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use vox_server::{Config, Server};
 
+mod packs;
+
 /// The config a world takes from the command line: what `vox-host` builds for each `--world`, for
 /// each instance's template and for each atlas. The shared flags in `args` (`--max-players`,
 /// `--max-watchers`, ...) go through here, so they reach every world the host makes. `db` is the
@@ -209,6 +211,8 @@ impl World {
         let cfg = self.cfg.clone();
         self.state.store(STARTING, Ordering::Release);
         let mut starting = Starting(&self.state, false);
+        // its packs are in place before it opens; a failure returns here, and the guard puts it back to stopped
+        packs::ready(&cfg).await?;
         // opening its database and loading its chunks is blocking work
         let server = tokio::task::spawn_blocking(move || Server::start(cfg)).await.map_err(|e| e.to_string())??;
         self.state.store(RUNNING, Ordering::Release);
@@ -383,6 +387,11 @@ impl Host {
             atlases: Arc::downgrade(&host.atlases),
         });
         for w in host.all().into_iter().filter(|w| w.keep) {
+            // a world whose packs can't be had stays stopped, with its reason logged; the others start
+            if let Err(e) = packs::ready(&w.cfg).await {
+                eprintln!("vox-host: \"{}\" not started: {e}", w.id);
+                continue;
+            }
             if let Err(e) = w.ensure().await {
                 host.shutdown().await;
                 return Err(format!("world \"{}\": {e}", w.id));

@@ -105,6 +105,7 @@ async fn serve() -> (Directory, String, Sites) {
         instance_host: None,
         atlases: vec![("earth".into(), [3, 2])],
         reports: None,
+        release: None,
     };
     let d = Directory::open(cfg).unwrap();
     let app = d.router().into_make_service_with_connect_info::<std::net::SocketAddr>();

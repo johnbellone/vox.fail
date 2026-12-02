@@ -10,8 +10,8 @@ run that uploads nothing. The first upload is step 12, the `v*` tag.
 2. **Steamworks: the depots.** Windows, Linux + SteamOS, and macOS. Note each depot id (step 2).
 3. **Steamworks: launch options.** Windows `vox-client.exe`, Linux `vox-client`, macOS
    `Vox.app/Contents/MacOS/vox-client` (not checked, step 3). The launch options need no `vox://`
-   entry. Steam's own launch does not pass a link, and a player's launch code reaches the client
-   by the site's button or by `--token` ([The vox:// link](#the-vox-link)).
+   entry. Steam's own launch does not pass a link, and the Steam depots register no scheme, so a
+   player's launch code reaches the client as `--token <code>` ([The vox:// link](#the-vox-link)).
 4. **Steamworks: runtime and redistributable.** Steam Linux Runtime 3.0 (sniper), and Visual C++
    Redist 2022 (steps 4 and 5).
 5. **Steamworks: the `beta` branch,** with a password (step 6). Publish last (step 7).
@@ -35,7 +35,7 @@ run that uploads nothing. The first upload is step 12, the `v*` tag.
     three depots and uploads them to `beta`.
 13. **Check the build** in Steamworks (SteamPipe → Builds): it is on `beta`, with each depot.
 14. **Play it** from the `beta` branch on Windows, Linux, a Steam Deck and, if its depot is up, a
-    Mac. Check that a launch code works (the site's **Open in the desktop app**, or `--token`) and
+    Mac. Check that a launch code works (the site's **Copy launch code**, then `--token`) and
     that `vox.log` is where [Sign-in from the game](#sign-in-from-the-game-and-where-the-client-writes)
     says.
 15. **Promote by hand.** Set the build live on `default` in Steamworks. No script does this.
@@ -245,6 +245,56 @@ makes a `v*` tag's release, and adds `client-build.yml` and `nightly.yml`. Read
 [deploy/README.md](../README.md#releasing) before it merges: its release step has to make the
 release the draft-then-publish way that `steam.yml` now uses.
 
+## Launcher downloads (/dl)
+
+The `downloads` job in `steam.yml` puts the launcher's files on R2 (docs/design/launcher.md,
+"Game versions" and "Formats (as built)"): each platform's files by hash, a manifest per
+platform, and a new `index.json` signed with the release key. It runs on a `v*` tag, after the
+three client builds, and only when the variable `VOX_DL_BUCKET` is set. It doesn't touch Steam or
+the GitHub release. The steps are in `tools/release/dl_publish.py`; `tools/ci/dl_dry_run.sh`
+tries them on a folder (the docs job runs it, with no bucket).
+
+Repository variables:
+
+- `VOX_DL_BUCKET`: the R2 bucket, `vox-dl`. Setting it turns the job on.
+- `VOX_RELEASE_PUBKEY`: the release public key (64 hex digits). The job checks the index already
+  published with it, and the new one, and publishes nothing without it.
+- `R2_ENDPOINT`: the R2 S3 endpoint for the account, passed to the aws CLI as `--endpoint-url`.
+
+Secrets, in the `downloads` environment (set it to admit `v*` tags only, as the `steam` one is):
+
+- `VOX_RELEASE_KEY`: the release seed (64 hex digits). It signs `index.json` and is never printed.
+- `R2_DL_ACCESS_KEY_ID`, `R2_DL_SECRET_ACCESS_KEY`: an R2 API token with Object Read & Write on `vox-dl`
+  only.
+
+To make the key, run this on Linux or macOS (vox-dist's usage):
+
+```bash
+cargo run -p vox-dist -- keygen
+```
+
+It prints a `seed` line and a `public` line, once. Keep the seed only in the `VOX_RELEASE_KEY`
+secret. Put the public value in `VOX_RELEASE_PUBKEY`. The launcher checks `index.json` with the key
+built into it, so the launcher's release build must have `VOX_RELEASE_PUBKEY` set at build time:
+the launcher reads it with `option_env!` (`bins/vox-launcher/src/dl.rs`). Without it a release build
+has no key and refuses every install and refresh. The launcher workflow (`launcher.yml`,
+docs/design/launcher.md) requires it and stops without it. A new key means launchers built with the old public key
+can't check the new index.
+
+**Channels.** A tag with a dash (`v0.4.0-rc1`) moves only `beta`. Any other tag moves `beta` and
+`stable`. A channel never moves to a version released earlier than the one it names now. Such a
+publish is refused before anything is uploaded. `dl_publish.py --allow-older-channel` does it on
+purpose and warns. The version is listed either way. `released` is the tag's commit time, which
+`dl_publish.py` reads from the tag (`--released` gives it).
+
+**A failed run.** If the job fails after it uploaded some files or manifests, re-run the failed job.
+It finds the same bytes and doesn't send them again. A rebuild that changes a manifest's bytes is
+refused for that tag, because a published version doesn't change: publish a new tag.
+
+The objects and manifests go up first, then `index.json`, then `index.json.sig`. Between those two
+uploads a launcher can see a new index with the old signature. Its check fails there, and it
+tries again (docs/design/launcher.md).
+
 ## vox-avatar
 
 vox-avatar, the streaming avatar app (the `block_avatar` crate), is its own Steam app with one
@@ -317,12 +367,14 @@ by an earlier build: its player's own folder starts empty.
 
 ## The vox:// link
 
-The site's **Open in the desktop app** button opens `vox://login/<code>`, where the code is a
-launch code (a sign-in token, a day long). The client takes the code from a `vox://login/` or
+A `vox://login/<code>` link carries a launch code (a sign-in token, a day long); the site no
+longer makes such links (its **Copy launch code** is for `--token`). The client takes the code from a `vox://login/` or
 `vox://login?token=` link anywhere on its command line (`parse_launch_url` in
 `bins/vox-client/src/launch.rs`). A code given as `--token` or `VOX_TOKEN` is saved in
-`launch-code.txt` in the player's folder. A code from a link is used for that start only and is not
-saved, because any web page can open a link. An expired code is skipped, and the next source is
+`launch-code.txt` in the player's folder, except a `VOX_TOKEN` with `VOX_TOKEN_NOSAVE=1`: that code
+is used for that start only and not saved, as a link's is. The desktop launcher is designed to pass
+its codes this way (`docs/design/launcher.md`). A code from a link is used for that start only and
+is not saved, because any web page can open a link. An expired code is skipped, and the next source is
 tried. A later start with none of those uses the saved code, until its expiry. The code is never
 written to `vox.log`; the log names the player a link's code signs in as
 (`signing in as <name> from a link`).
@@ -334,12 +386,19 @@ per-user one.
 
 Where the link reaches the client:
 
-- **Windows and Linux.** Something must register the `vox` scheme with the operating system. The
-  Steam depots register nothing (`stage.sh` stages files only). The installers that do are on the
-  unmerged branch `origin/ci/installers` (bead `vox-u0m`), not in this repository's main line.
-- **macOS.** `macos/Info.plist` declares the `vox` scheme (`CFBundleURLTypes`). macOS hands a link
-  to an app as an Apple Event, and `vox-client` reads only its command line, so the link probably
-  does nothing there yet. Not checked on a Mac.
+- **The launcher owns the scheme.** It is the only app that declares `vox` (ADR 0007):
+  `bins/vox-launcher/tauri.conf.json` lists it under `deep-link`, and `macos/Info.plist` no longer
+  declares it. The launcher takes `vox://login/cb?...` only for a sign-in it started; any other
+  `vox://` link only brings its window forward (`docs/design/launcher.md`, "Sign-in").
+- **Windows and Linux.** The Steam depots register nothing (`stage.sh` stages files only). The
+  launcher's Windows setup.exe and its `.deb` register the scheme when they are installed. An
+  AppImage has no install step, so it registers nothing unless the player integrates it with their
+  desktop.
+- **macOS.** The Steam app does not declare the scheme, so macOS does not hand it a link. The
+  launcher's app does, through `tauri-plugin-deep-link`, which the client never could (it reads
+  only its command line). Not checked on a Mac.
+- **Installs without the launcher.** The client still takes a code from a `vox://login/` link on
+  its command line (above), so a player who runs `vox-client` by hand can still use the link.
 - **Steam's launch.** The Steam build does not pass a link. `steam://run/<app id>` can carry
   launch arguments, which would be the way to do it, but nothing implements or checks that here.
 

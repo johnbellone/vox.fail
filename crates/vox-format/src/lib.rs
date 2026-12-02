@@ -10,6 +10,8 @@
 //!   behind the same trait; object storage next), and snapshots: manifests of region hashes,
 //!   kept for a week, restorable.
 //! - [`oxen`]: the Oxen store, with history older than the week squashed away.
+//! - [`pack`] (native only): a content pack's zip, unpacked only if it passes every rule of
+//!   `docs/design/content-packs.md` section i.
 //! - [`prop`]: a prop (its `vox-art` definition and voxels) as a `VOXP` blob named by its
 //!   version, and the catalogue of accepted props.
 //!
@@ -18,6 +20,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod oxen;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pack;
 pub mod prop;
 pub mod region;
 pub mod store;

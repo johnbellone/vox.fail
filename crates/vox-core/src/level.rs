@@ -174,6 +174,9 @@ pub fn apply(text: &str, names: &[String], within: Bounds, mut put: impl FnMut(C
     let id = |name: &str| -> Result<u16, String> {
         if name == "air" {
             Ok(0)
+        } else if name.is_empty() {
+            // "" marks a hole in a palette merged with content packs, never a block
+            Err("a block's name is empty".into())
         } else {
             names
                 .iter()

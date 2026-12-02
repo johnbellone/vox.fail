@@ -1,0 +1,940 @@
+//! The launcher's Tauri shell: one window that shows the launcher's version, checks for and
+//! installs the launcher's own updates, and installs, checks and starts a game version. The
+//! page is apps/launcher. The page can call only the commands here (see
+//! capabilities/default.json); the updater, opener and deep-link plugins and every download are
+//! Rust only, so the page never reaches the network itself. The downloads are in `dl`, the game
+//! process in `game`, the sign-in, the keychain and `vox://` links in `account`, the profiles
+//! that decide how the game starts in `profiles`, the game's own settings files in `settings`, and
+//! the resource packs in `packs` (the file dialog that adds one is opened from Rust here, so the
+//! page needs no dialog permission).
+
+pub mod account;
+pub mod dl;
+pub mod game;
+pub mod packs;
+pub mod profiles;
+pub mod settings;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_updater::UpdaterExt;
+use vox_dist::{Platform, install};
+
+/// The configuration file, for the tests that check its shape. At run time the key comes from
+/// the configuration the app was built with (`app.config()`), which a release build may have
+/// had its real key merged into (`tauri build --config`).
+#[cfg(test)]
+const CONFIG: &str = include_str!("../tauri.conf.json");
+
+/// What tauri.conf.json holds until a real updater key is put in. Updates stay off with it.
+const PLACEHOLDER_PUBKEY: &str = "REPLACE_WITH_TAURI_UPDATER_PUBKEY";
+
+const UPDATES_OFF: &str = "updates are not set up in this build";
+
+#[derive(Serialize)]
+pub struct LauncherInfo {
+    pub version: String,
+    pub platform: String,
+    pub data_dir: String,
+    pub updates: bool,
+}
+
+#[derive(Serialize)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub notes: Option<String>,
+}
+
+/// Whether a configured updater key can be used: present, not empty, not the placeholder.
+fn pubkey_usable(key: Option<&str>) -> bool {
+    matches!(key, Some(k) if !k.trim().is_empty() && k != PLACEHOLDER_PUBKEY)
+}
+
+fn configured_pubkey(app: &AppHandle) -> Option<String> {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|u| u.get("pubkey"))
+        .and_then(|k| k.as_str())
+        .map(str::to_string)
+}
+
+fn updates_enabled(app: &AppHandle) -> bool {
+    pubkey_usable(configured_pubkey(app).as_deref())
+}
+
+/// Removes control characters, and anything after `?` or `#` in a URL, so a log line or an
+/// error shown to the page never carries a query string (which may hold a token).
+fn scrub(msg: &str) -> String {
+    // control characters become spaces, so a new line still separates words
+    let clean: String = msg
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    clean
+        .split(' ')
+        // a URL, or anything with a query (`/dl/x?token=...`), loses everything from `?` or `#`
+        .map(|word| match word.find(['?', '#']) {
+            Some(cut) if word.contains("://") || word[cut..].contains('=') => &word[..cut],
+            _ => word,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Appends one line to <app data>/launcher.log. Logging must never fail the caller, so
+/// errors here are dropped.
+fn log_line(app: &AppHandle, msg: &str) {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("launcher.log"))
+    else {
+        return;
+    };
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(file, "{secs} {}", scrub(msg));
+}
+
+/// Logs a failure and returns it for the page, without any query string.
+fn fail(app: &AppHandle, what: &str, err: impl std::fmt::Display) -> String {
+    let msg = scrub(&format!("{what} failed: {err}"));
+    log_line(app, &msg);
+    msg
+}
+
+#[tauri::command]
+fn launcher_info(app: AppHandle) -> Result<LauncherInfo, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(LauncherInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: vox_dist::Platform::current()
+            .map_or("unknown", |p| p.as_str())
+            .to_string(),
+        data_dir: data_dir.to_string_lossy().into_owned(),
+        updates: updates_enabled(&app),
+    })
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
+    if !updates_enabled(&app) {
+        log_line(&app, &format!("update check skipped: {UPDATES_OFF}"));
+        return Ok(None);
+    }
+    let found = app
+        .updater()
+        .map_err(|e| fail(&app, "update check", e))?
+        .check()
+        .await
+        .map_err(|e| fail(&app, "update check", e))?;
+    match found {
+        Some(update) => {
+            log_line(
+                &app,
+                &format!("launcher update {} is available", update.version),
+            );
+            Ok(Some(UpdateInfo {
+                version: update.version,
+                notes: update.body,
+            }))
+        }
+        None => {
+            log_line(&app, "no launcher update");
+            Ok(None)
+        }
+    }
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    if !updates_enabled(&app) {
+        return Err(UPDATES_OFF.to_string());
+    }
+    // Check again here: the page may have been open for a while, and the install must use the
+    // update the server offers now.
+    let update = app
+        .updater()
+        .map_err(|e| fail(&app, "install", e))?
+        .check()
+        .await
+        .map_err(|e| fail(&app, "install", e))?
+        .ok_or_else(|| "no update is available".to_string())?;
+    log_line(&app, &format!("installing launcher {}", update.version));
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| fail(&app, "install", e))?;
+    log_line(&app, "launcher update installed; restarting");
+    // Restart into the new build. This does not return.
+    app.restart();
+}
+
+/// What the commands share: one install at a time, the game that may be running, and one lock
+/// for the profiles file and the packs folder (each change reads, checks and writes, and unpacks
+/// into the packs folder must not overlap).
+#[derive(Default)]
+struct Launcher {
+    install: Mutex<()>,
+    game: game::Game,
+    store: Mutex<()>,
+}
+
+fn store_lock(launcher: &Launcher) -> std::sync::MutexGuard<'_, ()> {
+    launcher.store.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_data_dir().map_err(|e| e.to_string())
+}
+
+fn this_platform() -> Result<Platform, String> {
+    Platform::current().ok_or_else(|| "there is no game build for this system".to_string())
+}
+
+/// What a channel offers, what is installed, and whether it matches the worlds. Fetches the
+/// index and `/api/version`; a failure goes in the answer's `error`, so the page can still list
+/// what is installed.
+#[tauri::command]
+async fn versions_state(app: AppHandle, channel: String) -> Result<dl::VersionsState, String> {
+    dl::valid_channel(&channel)?;
+    let platform = this_platform()?;
+    let dirs = dl::Dirs::new(data_dir(&app)?);
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = dl::config();
+        dl::state(
+            config.as_ref().map_err(Clone::clone),
+            &dirs,
+            &channel,
+            platform,
+        )
+    })
+    .await
+    .map_err(|e| fail(&app, "version check", e))
+}
+
+/// Installs the version a channel points at, for this platform. One install runs at a time, and
+/// none while the game runs (an install replaces files it is using).
+#[tauri::command]
+async fn install_channel(app: AppHandle, channel: String) -> Result<(), String> {
+    dl::valid_channel(&channel)?;
+    let platform = this_platform()?;
+    let dirs = dl::Dirs::new(data_dir(&app)?);
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let launcher = handle.state::<Launcher>();
+        let _one_at_a_time = match launcher.install.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err("an install is already running".into()),
+        };
+        if launcher.game.is_running() {
+            return Err("close the game before installing".to_string());
+        }
+        let config = dl::config()?;
+        let index = config.fetch_index(&dirs)?;
+        let id = dl::channel_version(&index, &channel, platform)?.id.clone();
+        log_line(
+            &handle,
+            &format!("installing {id} for {}", platform.as_str()),
+        );
+        let note = dl::install_version(&config, &dirs, &index, &id, platform, &|progress| {
+            let _ = handle.emit("install-progress", progress);
+        })?;
+        match note {
+            Some(note) => log_line(&handle, &format!("installed {id}; tidying failed: {note}")),
+            None => log_line(&handle, &format!("installed {id}")),
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| fail(&app, "install", e))?
+    .map_err(|e| fail(&app, "install", e))
+}
+
+/// Starts the installed version of the selected profile's channel with that profile's options,
+/// unless its protocol is known not to match the worlds'. The index is read and checked again
+/// first, so what runs is what the signed index pins.
+#[tauri::command]
+async fn start_game(app: AppHandle) -> Result<Option<String>, String> {
+    let platform = this_platform()?;
+    let dirs = dl::Dirs::new(data_dir(&app)?);
+    let handle = app.clone();
+    let root = dirs.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+        let launcher = handle.state::<Launcher>();
+        let events = handle.clone();
+        let sink: Arc<dyn Fn(game::Event) + Send + Sync> = Arc::new(move |event| match event {
+            game::Event::Line(line) => {
+                let _ = events.emit("game-line", line);
+            }
+            game::Event::Exit(exit) => {
+                match exit.code {
+                    Some(code) => log_line(&events, &format!("the game exited with code {code}")),
+                    None => log_line(&events, "the game was ended by a signal"),
+                }
+                let _ = events.emit("game-exit", exit);
+            }
+        });
+        // Asked just before the start, so the token is as fresh as it can be. A refused
+        // credential is gone by the time this returns, and the page is told.
+        let token = || -> Result<Option<String>, String> {
+            let api = account::Api::new(&dl::base_url())?;
+            let log = |m: &str| log_line(&handle, m);
+            account::launch_token(&account::OsKeychain, &api, &root, &log).map_err(|e| {
+                if e == account::LaunchError::SignedOut {
+                    log_line(&handle, "the launch token was refused: signed out");
+                    let _ = handle.emit("signed-out", ());
+                }
+                e.message()
+            })
+        };
+        start_channel(&launcher, &dirs, platform, sink, &token, &|msg| {
+            log_line(&handle, msg)
+        })
+    })
+    .await
+    .map_err(|e| fail(&app, "start", e))?
+    // The sign-in message is shown as it is, without "start failed:" in front.
+    .map_err(|e| {
+        if e == account::SIGNED_OUT {
+            e
+        } else {
+            fail(&app, "start", e)
+        }
+    })
+}
+
+/// The part of `start_game` that can be tested without the app: the install lock, the checks,
+/// the start. It answers the id started without the index (offline), if that is how it went. The
+/// install lock is held until the start is recorded, so an install cannot replace
+/// the version in between. `token` gives the launch token for the player who is signed in (none
+/// for a guest start, an error to refuse the start); it is asked once the checks pass, and while
+/// the install lock is held, so an install asked for meanwhile is refused until the start is
+/// recorded. `log` gets the lines for the launcher's log. The profile (the selected one, read
+/// under the install lock) decides the channel, the game's flags and its folder; it was checked
+/// when it was saved or loaded.
+fn start_channel(
+    launcher: &Launcher,
+    dirs: &dl::Dirs,
+    platform: Platform,
+    sink: Arc<dyn Fn(game::Event) + Send + Sync>,
+    token: &dyn Fn() -> Result<Option<String>, String>,
+    log: &dyn Fn(&str),
+) -> Result<Option<String>, String> {
+    let _one_at_a_time = match launcher.install.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return Err("an install is running".into()),
+    };
+    if launcher.game.is_running() {
+        return Err("the game is already running".to_string());
+    }
+    // Read under the install lock: remove_pack takes the same lock before it deletes a pack, so
+    // this profile never names a pack that is being removed.
+    let profile = {
+        let _store = store_lock(launcher);
+        profiles::load(dirs.root(), log)
+            .selected()
+            .cloned()
+            .ok_or_else(|| "no profile is selected".to_string())?
+    };
+    let config = dl::config()?;
+    // Offline: when only the network failed, the version this channel last started may start
+    // again if its kept manifest still matches the pin recorded at install. The protocol is
+    // unknown then, so it is not checked.
+    let mut offline_id = None;
+    let (id, manifest) = match config.fetch_index_or_offline(dirs) {
+        Ok(index) => {
+            let version = dl::channel_version(&index, &profile.channel, platform)?;
+            // An unknown protocol (the directory is down) does not stop play.
+            if let Ok(worlds) = config.fetch_protocol()
+                && worlds != version.protocol
+            {
+                return Err(format!(
+                    "{} speaks protocol {}, the worlds speak {worlds}; install the update first",
+                    version.id, version.protocol
+                ));
+            }
+            let manifest = dl::load_installed(dirs, &index, &version.id, platform)?;
+            // The manifest has just matched the fresh index, so its pin is recorded now: an
+            // install from before pins were kept can then start offline too.
+            if let Err(e) = dl::keep_pin(dirs, &index, &version.id, platform) {
+                log(&format!("could not keep the manifest's pin: {e}"));
+            }
+            (version.id.clone(), manifest)
+        }
+        Err(failure) => {
+            let (id, manifest) = dl::offline_start(failure, dirs, &profile.channel, platform)?;
+            log(&format!("offline: starting {id}, the version played last"));
+            offline_id = Some(id.clone());
+            (id, manifest)
+        }
+    };
+    let program = install::entry_path(&dirs.versions(), &manifest)
+        .map_err(|e| format!("the entry is refused: {e}"))?;
+    let cwd = dirs.versions().join(&id);
+    let home = profiles::home_for(&profile, &game::player_dir()?);
+    // A game folder the player named may not be there yet.
+    std::fs::create_dir_all(&home).map_err(|e| format!("could not make the game folder: {e}"))?;
+    let args = profiles::game_args(&profile, &packs::packs_dir(dirs.root()));
+    let token = token()?;
+    let command = game::command(&program, &cwd, &home, token.as_deref(), &args);
+    // Recorded before the start, so the next install keeps this version for rollback. A failure
+    // here does not stop the game: the record only decides what an install keeps.
+    if let Err(e) = dl::record_started(dirs, &profile.channel, &id) {
+        log(&format!("could not record the started version: {e}"));
+    }
+    launcher.game.start(command, sink)?;
+    log(&format!("started {id}"));
+    Ok(offline_id)
+}
+
+/// Whether a credential is kept, and the account's name.
+#[tauri::command]
+async fn account_state(app: AppHandle) -> Result<account::AccountState, String> {
+    let root = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || account::state(&account::OsKeychain, &root))
+        .await
+        .map_err(|e| fail(&app, "account", e))
+}
+
+/// Signs in through the system browser; answers when the sign-in is done, cancelled or timed
+/// out. One at a time.
+#[tauri::command]
+async fn sign_in(app: AppHandle) -> Result<account::AccountState, String> {
+    let root = data_dir(&app)?;
+    let handle = app.clone();
+    let name = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let api = account::Api::new(&dl::base_url())?;
+        let open = |url: &str| {
+            use tauri_plugin_opener::OpenerExt;
+            handle
+                .opener()
+                .open_url(url, None::<&str>)
+                .map_err(|e| e.to_string())
+        };
+        let pending = handle.state::<account::Account>();
+        let name = account::sign_in_waiting(&pending, &account::OsKeychain, &api, &root, &open)?;
+        log_line(&handle, "signed in");
+        Ok(name)
+    })
+    .await
+    .map_err(|e| fail(&app, "sign-in", e))?
+    .map_err(|e| fail(&app, "sign-in", e))?;
+    // A link may have finished the sign-in while the window was behind the browser.
+    focus_main(&app);
+    Ok(account::AccountState {
+        signed_in: true,
+        name: Some(name),
+    })
+}
+
+/// Ends the sign-in that is waiting, if any.
+#[tauri::command]
+fn cancel_sign_in(pending: tauri::State<account::Account>) {
+    pending.cancel();
+}
+
+/// Forgets the credential here and tells the server (a network failure does not stop it).
+#[tauri::command]
+async fn sign_out(app: AppHandle) -> Result<(), String> {
+    let root = data_dir(&app)?;
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let api = account::Api::new(&dl::base_url())?;
+        account::sign_out(&account::OsKeychain, &api, &root)
+    })
+    .await
+    .map_err(|e| fail(&app, "sign-out", e))?;
+    let _ = app.emit("signed-out", ());
+    log_line(&app, "signed out");
+    result.map_err(|e| fail(&app, "sign-out", e))
+}
+
+/// Brings the window forward, for a `vox://` link or a second start.
+fn focus_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// A `vox://` link: the window comes forward, and the link finishes the pending sign-in only if
+/// it carries that sign-in's state. Any other link does nothing more. The log has the link's
+/// host only: the old `vox://login/<token>` form has a token in its path.
+fn handle_link(app: &AppHandle, link: &str) {
+    focus_main(app);
+    let took = app.state::<account::Account>().deliver(link);
+    let what = if took {
+        "finished the sign-in"
+    } else {
+        "ignored"
+    };
+    log_line(app, &format!("link {} {what}", account::link_label(link)));
+}
+
+/// The site's address that opens the report form for a bug (`/?report=bug`, apps/site). Built
+/// here, not taken from the page, so the page cannot make the launcher open any address.
+fn report_url(base: &str) -> String {
+    format!("{}/?report=bug", base.trim_end_matches('/'))
+}
+
+/// Opens the site's report form in the system browser, for after a crash.
+#[tauri::command]
+fn open_report(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(report_url(&dl::base_url()), None::<&str>)
+        .map_err(|e| fail(&app, "report", e))
+}
+
+/// The last lines of the game's own log, `vox.log` in the folder the selected profile uses.
+#[tauri::command]
+fn game_log_tail(app: AppHandle) -> Result<String, String> {
+    let root = data_dir(&app)?;
+    let book = {
+        let launcher = app.state::<Launcher>();
+        let _store = store_lock(&launcher);
+        profiles::load(&root, &|m| log_line(&app, m))
+    };
+    let home = match book.selected() {
+        Some(p) => profiles::home_for(p, &game::player_dir()?),
+        None => game::player_dir()?,
+    };
+    game::log_tail(&home, game::LOG_LINES).map(|text| scrub_text(&text))
+}
+
+/// The profiles and which one is selected.
+#[tauri::command]
+fn list_profiles(app: AppHandle, launcher: tauri::State<Launcher>) -> Result<profiles::Profiles, String> {
+    let root = data_dir(&app)?;
+    let _store = store_lock(&launcher);
+    Ok(profiles::load(&root, &|m| log_line(&app, m)))
+}
+
+/// Adds a profile (an empty id) or replaces one, after the checks. Answers with all of them.
+#[tauri::command]
+fn save_profile(
+    app: AppHandle,
+    launcher: tauri::State<Launcher>,
+    profile: profiles::Profile,
+) -> Result<profiles::Profiles, String> {
+    let root = data_dir(&app)?;
+    let _store = store_lock(&launcher);
+    profiles::upsert(&root, profile, &|m| log_line(&app, m))
+}
+
+/// Deletes a profile, never the last one.
+#[tauri::command]
+fn delete_profile(
+    app: AppHandle,
+    launcher: tauri::State<Launcher>,
+    id: String,
+) -> Result<profiles::Profiles, String> {
+    let root = data_dir(&app)?;
+    let _store = store_lock(&launcher);
+    profiles::delete(&root, &id, &|m| log_line(&app, m))
+}
+
+/// Makes a profile the one Play uses.
+#[tauri::command]
+fn select_profile(
+    app: AppHandle,
+    launcher: tauri::State<Launcher>,
+    id: String,
+) -> Result<profiles::Profiles, String> {
+    let root = data_dir(&app)?;
+    let _store = store_lock(&launcher);
+    profiles::select(&root, &id, &|m| log_line(&app, m))
+}
+
+/// The folder the game keeps its settings in for a profile: its game folder, else the player's
+/// folder (the rule `start_channel` uses for `VOX_HOME`).
+fn settings_folder(app: &AppHandle, launcher: &Launcher, profile_id: &str) -> Result<PathBuf, String> {
+    let book = {
+        let _store = store_lock(launcher);
+        profiles::load(&data_dir(app)?, &|m| log_line(app, m))
+    };
+    settings::folder_for(&book, profile_id, &game::player_dir()?)
+}
+
+/// The settings the game keeps in a profile's folder: graphics, controls and voice.
+#[tauri::command]
+fn get_game_settings(
+    app: AppHandle,
+    launcher: tauri::State<Launcher>,
+    profile_id: String,
+) -> Result<settings::Loaded, String> {
+    let dir = settings_folder(&app, &launcher, &profile_id)?;
+    Ok(settings::load(&dir))
+}
+
+/// Checks and saves the sections of a profile's game settings the page edited. Answers with the files read back.
+#[tauri::command]
+fn save_game_settings(
+    app: AppHandle,
+    launcher: tauri::State<Launcher>,
+    profile_id: String,
+    changes: settings::Changes,
+) -> Result<settings::Loaded, String> {
+    let dir = settings_folder(&app, &launcher, &profile_id)?;
+    save_settings_in(&launcher, &dir, changes).map_err(|e| fail(&app, "save settings", e))
+}
+
+/// The part of `save_game_settings` that can be tested without the app. Not while the game runs:
+/// it saves these files itself and would overwrite the change, or be read half-written. The
+/// install lock is the one `start_channel` holds until the start is recorded, so a start cannot
+/// begin during the write.
+fn save_settings_in(
+    launcher: &Launcher,
+    dir: &std::path::Path,
+    changed: settings::Changes,
+) -> Result<settings::Loaded, String> {
+    let _one_at_a_time = match launcher.install.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            return Err("the game is starting or an install is running; try again".into());
+        }
+    };
+    if launcher.game.is_running() {
+        return Err("close the game before changing its settings".to_string());
+    }
+    settings::save(dir, changed)
+}
+
+/// The installed resource packs.
+#[tauri::command]
+fn list_packs(app: AppHandle, launcher: tauri::State<Launcher>) -> Result<Vec<packs::PackInfo>, String> {
+    let root = data_dir(&app)?;
+    let _store = store_lock(&launcher);
+    Ok(packs::list(&root))
+}
+
+/// Asks for a resource pack zip with the system's file dialog, checks it and installs it.
+/// Answers None when the dialog is closed without a choice.
+#[tauri::command]
+async fn add_pack(app: AppHandle) -> Result<Option<packs::PackInfo>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let root = data_dir(&app)?;
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<packs::PackInfo>, String> {
+        // The dialog blocks, so it is opened here and not on the main thread.
+        let Some(chosen) = handle
+            .dialog()
+            .file()
+            .add_filter("Resource pack (zip)", &["zip"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = chosen.into_path().map_err(|e| e.to_string())?;
+        let launcher = handle.state::<Launcher>();
+        let _store = store_lock(&launcher);
+        let info = packs::add_file(&root, &path)?;
+        log_line(&handle, &format!("added the pack {} {}", info.id, info.version));
+        Ok(Some(info))
+    })
+    .await
+    .map_err(|e| fail(&app, "add pack", e))?
+    .map_err(|e| fail(&app, "add pack", e))
+}
+
+/// Deletes a resource pack and drops it from every profile. Not while the game runs: it may be
+/// reading the pack.
+#[tauri::command]
+fn remove_pack(
+    app: AppHandle,
+    launcher: tauri::State<Launcher>,
+    hash: String,
+) -> Result<profiles::Profiles, String> {
+    // The install lock is the one start_channel holds from its check until the start is recorded,
+    // so the running check below cannot race a start.
+    let _one_at_a_time = match launcher.install.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            return Err("the game is starting or an install is running; try again".into());
+        }
+    };
+    if launcher.game.is_running() {
+        return Err("close the game before removing a pack".to_string());
+    }
+    let root = data_dir(&app)?;
+    let _store = store_lock(&launcher);
+    let book = profiles::remove_pack(&root, &hash, &|m| log_line(&app, m))
+        .map_err(|e| fail(&app, "remove pack", e))?;
+    log_line(&app, "removed a pack");
+    Ok(book)
+}
+
+/// [`scrub`] for several lines: each line on its own, so line breaks stay.
+fn scrub_text(text: &str) -> String {
+    text.lines().map(scrub).collect::<Vec<_>>().join("\n")
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        // First, so a second start hands its link to the running launcher and quits.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main(app);
+        }))
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(Launcher::default())
+        .manage(account::Account::default())
+        .setup(|app| {
+            use tauri_plugin_deep_link::DeepLinkExt;
+            // An unbundled debug run has no installed scheme handler of its own.
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            app.deep_link().register_all()?;
+            let handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    handle_link(&handle, url.as_str());
+                }
+            });
+            // The link the launcher was started with (Windows and Linux pass it as an argument).
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for url in urls {
+                    handle_link(app.handle(), url.as_str());
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            launcher_info,
+            check_update,
+            install_update,
+            versions_state,
+            install_channel,
+            start_game,
+            game_log_tail,
+            open_report,
+            list_profiles,
+            save_profile,
+            delete_profile,
+            select_profile,
+            get_game_settings,
+            save_game_settings,
+            list_packs,
+            add_pack,
+            remove_pack,
+            account_state,
+            sign_in,
+            cancel_sign_in,
+            sign_out
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running the Vox launcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conf() -> serde_json::Value {
+        serde_json::from_str(CONFIG).expect("tauri.conf.json parses")
+    }
+
+    #[test]
+    fn csp_has_no_eval_and_only_the_ipc_origin() {
+        let csp = conf()["app"]["security"]["csp"]
+            .as_str()
+            .expect("csp is a string")
+            .to_string();
+        assert!(!csp.contains("unsafe-eval"), "csp allows eval: {csp}");
+        for token in csp.split_whitespace() {
+            if token.contains("://") {
+                let token = token.trim_end_matches(';');
+                assert_eq!(token, "http://ipc.localhost", "remote source in csp: {csp}");
+            }
+        }
+    }
+
+    #[test]
+    fn global_tauri_is_off_and_frontend_is_local() {
+        let c = conf();
+        assert_eq!(c["app"]["withGlobalTauri"].as_bool(), Some(false));
+        let dist = c["build"]["frontendDist"].as_str().expect("frontendDist");
+        assert!(!dist.contains("://"), "frontendDist is remote: {dist}");
+        assert!(!dist.starts_with('/'), "frontendDist is absolute: {dist}");
+        assert!(c["build"].get("devUrl").is_none(), "devUrl is set");
+    }
+
+    #[test]
+    fn updater_endpoint_is_the_launcher_channel() {
+        let c = conf();
+        let endpoints: Vec<&str> = c["plugins"]["updater"]["endpoints"]
+            .as_array()
+            .expect("endpoints")
+            .iter()
+            .map(|v| v.as_str().expect("endpoint string"))
+            .collect();
+        assert_eq!(endpoints, vec!["https://vox.fail/dl/launcher/latest.json"]);
+    }
+
+    #[test]
+    fn capabilities_allow_exactly_the_launcher_commands() {
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("capability parses");
+        let mut got: Vec<&str> = cap["permissions"]
+            .as_array()
+            .expect("permissions")
+            .iter()
+            .map(|v| v.as_str().expect("permission string"))
+            .collect();
+        got.sort_unstable();
+        let mut want = vec![
+            "core:app:default",
+            "core:event:default",
+            "core:window:default",
+            "allow-launcher-info",
+            "allow-check-update",
+            "allow-install-update",
+            "allow-versions-state",
+            "allow-install-channel",
+            "allow-start-game",
+            "allow-game-log-tail",
+            "allow-open-report",
+            "allow-list-profiles",
+            "allow-save-profile",
+            "allow-delete-profile",
+            "allow-select-profile",
+            "allow-get-game-settings",
+            "allow-save-game-settings",
+            "allow-list-packs",
+            "allow-add-pack",
+            "allow-remove-pack",
+            "allow-account-state",
+            "allow-sign-in",
+            "allow-cancel-sign-in",
+            "allow-sign-out",
+        ];
+        want.sort_unstable();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn placeholder_key_turns_updates_off() {
+        assert!(!pubkey_usable(None));
+        assert!(!pubkey_usable(Some("")));
+        assert!(!pubkey_usable(Some("  ")));
+        assert!(!pubkey_usable(Some(PLACEHOLDER_PUBKEY)));
+        assert!(pubkey_usable(Some("dW50cnVzdGVkIGNvbW1lbnQ6")));
+    }
+
+    #[test]
+    fn the_report_address_is_the_sites_form() {
+        assert_eq!(report_url("https://vox.fail"), "https://vox.fail/?report=bug");
+        assert_eq!(report_url("http://127.0.0.1:7700/"), "http://127.0.0.1:7700/?report=bug");
+    }
+
+    #[test]
+    fn a_start_is_refused_while_an_install_holds_the_lock() {
+        let launcher = Launcher::default();
+        let _install = launcher.install.lock().unwrap_or_else(|e| e.into_inner());
+        let sink: Arc<dyn Fn(game::Event) + Send + Sync> = Arc::new(|_| {});
+        // The lock is checked first, so no network or file is touched on this path.
+        let err = start_channel(
+            &launcher,
+            &dl::Dirs::new(PathBuf::new()),
+            Platform::WindowsX64,
+            sink,
+            &|| panic!("no token is asked while an install holds the lock"),
+            &|_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, "an install is running");
+        assert!(!launcher.game.is_running());
+    }
+
+    #[test]
+    fn the_deep_link_scheme_is_vox_and_no_plugin_is_given_to_the_page() {
+        let c = conf();
+        assert_eq!(
+            c["plugins"]["deep-link"]["desktop"]["schemes"],
+            serde_json::json!(["vox"])
+        );
+        let cap = include_str!("../capabilities/default.json");
+        for plugin in [
+            "opener",
+            "dialog",
+            "deep-link",
+            "single-instance",
+            "updater",
+            "keyring",
+        ] {
+            assert!(
+                !cap.contains(&format!("{plugin}:")),
+                "the page may use {plugin}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_not_saved_while_the_game_runs() {
+        let dir = std::env::temp_dir().join(format!("vox-launcher-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let changed = settings::Changes {
+            graphics: Some(settings::GraphicsForm { detail: Some("mobile".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let launcher = Launcher::default();
+        // idle: saved
+        assert!(save_settings_in(&launcher, &dir, changed.clone()).is_ok());
+        assert!(dir.join("settings.toml").exists());
+        std::fs::remove_file(dir.join("settings.toml")).unwrap();
+        // an install or a start holds the lock: refused
+        {
+            let _install = launcher.install.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(save_settings_in(&launcher, &dir, changed.clone()).is_err());
+        }
+        // running: refused
+        let sink: Arc<dyn Fn(game::Event) + Send + Sync> = Arc::new(|_| {});
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 1"]);
+        launcher.game.start(cmd, sink).unwrap();
+        let err = save_settings_in(&launcher, &dir, changed).unwrap_err();
+        assert!(err.contains("close the game"), "{err}");
+        assert!(!dir.join("settings.toml").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrub_text_keeps_the_line_breaks() {
+        assert_eq!(scrub_text("a\nb?x=1\nc"), "a\nb\nc");
+    }
+
+    #[test]
+    fn scrub_drops_query_and_fragment() {
+        assert_eq!(
+            scrub("failed https://vox.fail/dl/launcher/latest.json?token=abc#x now"),
+            "failed https://vox.fail/dl/launcher/latest.json now"
+        );
+        assert_eq!(scrub("a\u{7}b"), "a b");
+        assert_eq!(scrub("GET /dl/x?token=abc failed"), "GET /dl/x failed");
+        assert_eq!(scrub("what? nothing"), "what? nothing");
+    }
+}
