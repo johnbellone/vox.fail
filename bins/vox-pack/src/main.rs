@@ -4,12 +4,30 @@
 //! manifest and, given the folder, check every file's length and hash. The rules are in
 //! `vox_core::pack`; this tool reads files and prints. Signing and keygen come in a later step.
 //!
+//! How `build` picks a file's kind (resource-packs.md section 2). The first matching row wins;
+//! a file that matches no row is refused, so the list of kinds stays closed.
+//!
+//! | Path or extension | Kind | Format tag |
+//! | --- | --- | --- |
+//! | a `shaders` folder; `.wgsl`, `.wesl`, `.glsl`, `.spv` | refused | |
+//! | `.wasm`; `.js`, `.lua`, `.py`, `.sh` | refused | |
+//! | `textures/<map>.<px>.<format>.ktx2` | texture | `ktx2-<format>` |
+//! | `blocks.json`, `shapes.json`, `reactions.json`, `materials.json` (any folder) | blocks, shapes, reactions, materials | `json` |
+//! | other `.json` under a `props` folder | prop | `json` |
+//! | other `.json` | data | `json` |
+//! | `.voxp` | prop | `voxp` |
+//! | `.glb` | model | `glb` |
+//! | `.png` | image | `png` |
+//! | `.wav` | sound | `wav` |
+//! | `.ttf` | font | `ttf` |
+//! | `.txt` under a `fonts` folder (its licence) | font | `txt` |
+//!
 //! `cargo run -p vox-pack -- build source/packs/vox-textures --name vox-textures --version 1 --publisher <hex>`
 
 use std::{
     fs,
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::ExitCode,
 };
 
@@ -22,6 +40,10 @@ const USAGE: &str = "usage:
 
 /// How much of a file is read at a time when hashing it.
 const BUF: usize = 1 << 16;
+
+/// The most bytes read from a manifest file: the body's cap plus the 64-byte Ed25519 signature
+/// (the cap `pack::verify` uses). A longer file is refused before it is read.
+const MANIFEST_READ_CAP: u64 = pack::MAX_BODY_BYTES as u64 + 64;
 
 /// Why a command stopped: a bad command line (exit 2) or a check that failed (exit 1).
 enum Stop {
@@ -180,8 +202,22 @@ fn verify_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
     Ok(())
 }
 
+/// Reads a manifest file. A file longer than a signed manifest can be is refused before it is read,
+/// and reading stops one byte past that, so a file that grows meanwhile cannot fill memory.
+/// `pack::verify` and `pack::decode` refuse anything over their own caps.
 fn read(path: &Path) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+    let at = path.display();
+    let file = fs::File::open(path).map_err(|e| format!("{at}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{at}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{at}: not a plain file"));
+    }
+    if meta.len() > MANIFEST_READ_CAP {
+        return Err(format!("{at}: {} bytes; a manifest is at most {MANIFEST_READ_CAP}", meta.len()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MANIFEST_READ_CAP + 1).read_to_end(&mut bytes).map_err(|e| format!("{at}: {e}"))?;
+    Ok(bytes)
 }
 
 /// A manifest read from a file, with the id of its signed file when it had one.
@@ -261,12 +297,17 @@ fn build(
     if !fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?.file_type().is_dir() {
         return Err(format!("{} is not a plain folder (a link is refused)", dir.display()));
     }
+    // worked out first, so a folder with no usable name is refused before it is hashed
+    let path = match out {
+        Some(p) => p.to_path_buf(),
+        None => default_out(dir)?,
+    };
     let mut paths = Vec::new();
     walk(dir, dir, &mut paths)?;
     paths.sort();
     let mut entries = Vec::with_capacity(paths.len());
     for path in paths {
-        pack::check_path(&path)?;
+        pack::check_path(&path).map_err(|e| format!("{path}: {e}"))?;
         let (kind, format, px) = classify(&path)?;
         let (len, hash) = hash_file(&dir.join(&path))?;
         entries.push(Entry { path, kind, format, px, len, hash });
@@ -285,19 +326,21 @@ fn build(
     };
     let body = pack::encode(&manifest);
     // the checks `verify` makes, so a folder that would fail is refused here
-    pack::decode(&body)?;
-    let path = out.map(Path::to_path_buf).unwrap_or_else(|| default_out(dir));
+    pack::decode(&body).map_err(|e| format!("{}: {e}", dir.display()))?;
     fs::write(&path, &body).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((path, manifest.entries.len()))
 }
 
 /// `<dir>.manifest` beside the folder. `components` drops a trailing `/`, so `packs/vox-textures/`
-/// gives `packs/vox-textures.manifest`.
-fn default_out(dir: &Path) -> PathBuf {
-    let base: PathBuf = dir.components().collect();
+/// gives `packs/vox-textures.manifest`. A folder with no name of its own (`.`, `..`) needs `--out`.
+fn default_out(dir: &Path) -> Result<PathBuf, String> {
+    let base: PathBuf = dir.components().filter(|c| !matches!(c, Component::CurDir)).collect();
+    if base.file_name().is_none() {
+        return Err(format!("{}: give --out for a folder without a name", dir.display()));
+    }
     let mut name = base.into_os_string();
     name.push(".manifest");
-    PathBuf::from(name)
+    Ok(PathBuf::from(name))
 }
 
 /// Adds the files under `dir` to `out` as paths relative to `root`, with `/` between parts.
@@ -353,7 +396,7 @@ fn classify(path: &str) -> Result<(Kind, String, u16), String> {
                 "shapes.json" => Kind::Shapes,
                 "reactions.json" => Kind::Reactions,
                 "materials.json" => Kind::Materials,
-                _ if path.starts_with("props/") => Kind::Prop,
+                _ if path.split('/').any(|part| part == "props") => Kind::Prop,
                 _ => Kind::Data,
             };
             plain(kind, "json")
@@ -363,6 +406,7 @@ fn classify(path: &str) -> Result<(Kind, String, u16), String> {
         "png" => plain(Kind::Image, "png"),
         "wav" => plain(Kind::Sound, "wav"),
         "ttf" => plain(Kind::Font, "ttf"),
+        "txt" if path.split('/').any(|part| part == "fonts") => plain(Kind::Font, "txt"),
         _ => Err(format!("{path}: no kind for this file type (refused)")),
     }
 }
@@ -379,26 +423,59 @@ fn texture(path: &str) -> Result<(Kind, String, u16), String> {
     Ok((Kind::Texture, format!("ktx2-{}", parts[2]), px))
 }
 
-/// Hashes one file with BLAKE3, reading it in pieces. Returns its length and hash.
+/// Hashes one file with BLAKE3, reading it in pieces. Returns its length and hash. The file is
+/// opened once and checked through that handle, so a path that `walk` saw as a plain file cannot
+/// be swapped for a link or a special file before it is read.
 fn hash_file(path: &Path) -> Result<(u64, [u8; 32]), String> {
     let at = path.display();
-    let size = fs::metadata(path).map_err(|e| format!("{at}: {e}"))?.len();
-    if size > pack::max_file_bytes() {
-        return Err(format!("{at}: {size} bytes; the largest file is {} bytes", pack::max_file_bytes()));
+    let file = fs::File::open(path).map_err(|e| format!("{at}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{at}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{at}: not a plain file"));
     }
-    let mut file = fs::File::open(path).map_err(|e| format!("{at}: {e}"))?;
+    let max = pack::max_file_bytes();
+    if meta.len() > max {
+        return Err(format!("{at}: {} bytes; the largest file is {max} bytes", meta.len()));
+    }
+    // one byte past the cap, so a file that grows while it is read is caught too
+    let mut reader = file.take(max + 1);
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; BUF];
     let mut total = 0u64;
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("{at}: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| format!("{at}: {e}"))?;
         if n == 0 {
             break;
         }
         total += n as u64;
+        if total > max {
+            return Err(format!("{at}: grew past {max} bytes while it was read"));
+        }
         hasher.update(&buf[..n]);
     }
     Ok((total, *hasher.finalize().as_bytes()))
+}
+
+/// Opens the file an entry names under `dir`. Each folder on the way must be a plain folder, and
+/// the file must be a plain file as the open handle reports it: a link anywhere on the way would
+/// point outside the pack.
+fn open_entry(dir: &Path, rel: &str) -> Result<fs::File, String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut at = dir.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
+        at.push(part);
+        let meta = fs::symlink_metadata(&at).map_err(|e| e.to_string())?;
+        let last = i + 1 == parts.len();
+        let plain = if last { meta.is_file() } else { meta.is_dir() };
+        if !plain {
+            return Err("not a plain file or folder (a link is refused)".into());
+        }
+    }
+    let file = fs::File::open(&at).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("not a plain file".into());
+    }
+    Ok(file)
 }
 
 /// Checks every entry of `m` against the file of the same path under `dir`: its length, then its
@@ -407,15 +484,12 @@ fn verify_folder(m: &Manifest, dir: &Path) -> Result<(), String> {
     let mut buf = vec![0u8; BUF];
     for e in &m.entries {
         let problem = |why: String| format!("{}: {why}", e.path);
-        let at = dir.join(&e.path);
-        let meta = fs::symlink_metadata(&at).map_err(|err| problem(err.to_string()))?;
-        if !meta.file_type().is_file() {
-            return Err(problem("not a plain file (a link or a folder)".into()));
-        }
-        let mut file = fs::File::open(&at).map_err(|err| problem(err.to_string()))?;
+        let file = open_entry(dir, &e.path).map_err(&problem)?;
+        // one byte past the entry's length, so FileCheck sees a file that grows
+        let mut reader = file.take(e.len.saturating_add(1));
         let mut check = FileCheck::new(e);
         loop {
-            let n = file.read(&mut buf).map_err(|err| problem(err.to_string()))?;
+            let n = reader.read(&mut buf).map_err(|err| problem(err.to_string()))?;
             if n == 0 {
                 break;
             }
@@ -460,7 +534,7 @@ mod tests {
     fn build_then_verify_unsigned() {
         let dir = sample_folder("build");
         let (out, n) = build(&dir, "vox-test", 3, PUBLISHER, None).expect("build");
-        assert_eq!(out, default_out(&dir));
+        assert_eq!(out, default_out(&dir).expect("a default name"));
         assert!(out.exists(), "the manifest is written beside the folder");
         assert_eq!(n, 4);
         let bytes = fs::read(&out).expect("manifest");
@@ -540,7 +614,7 @@ mod tests {
         let dir = temp_dir("refuse");
         put(&dir, "fx/block.wgsl", b"fn main() {}");
         assert!(build(&dir, "vox-test", 1, PUBLISHER, None).is_err(), "a shader in the folder stops the build");
-        assert!(!default_out(&dir).exists(), "nothing is written when the build is refused");
+        assert!(!default_out(&dir).expect("a default name").exists(), "nothing is written when the build is refused");
     }
 
     #[test]
@@ -564,7 +638,92 @@ mod tests {
 
     #[test]
     fn default_out_drops_a_trailing_slash() {
-        assert_eq!(default_out(Path::new("build/packs/vox-textures/")), PathBuf::from("build/packs/vox-textures.manifest"));
-        assert_eq!(default_out(Path::new("build/packs/vox-textures")), PathBuf::from("build/packs/vox-textures.manifest"));
+        assert_eq!(
+            default_out(Path::new("build/packs/vox-textures/")).expect("a name"),
+            PathBuf::from("build/packs/vox-textures.manifest"),
+        );
+        assert_eq!(
+            default_out(Path::new("build/packs/vox-textures")).expect("a name"),
+            PathBuf::from("build/packs/vox-textures.manifest"),
+        );
+    }
+
+    #[test]
+    fn default_out_needs_a_name_for_the_current_folder() {
+        assert!(default_out(Path::new(".")).is_err(), "`.` has no name; --out is needed");
+        assert!(default_out(Path::new("..")).is_err(), "`..` has no name; --out is needed");
+    }
+
+    #[test]
+    fn fonts_take_their_licence_as_text() {
+        assert_eq!(classify("fonts/PressStart2P-OFL.txt"), Ok((Kind::Font, "txt".into(), 0)));
+        assert_eq!(classify("fonts/PressStart2P-Regular.ttf"), Ok((Kind::Font, "ttf".into(), 0)));
+        assert!(classify("notes/readme.txt").is_err(), "a text file outside fonts/ is refused");
+    }
+
+    #[test]
+    fn a_font_folder_with_its_licence_builds() {
+        let dir = temp_dir("font");
+        // pack paths are lower case (section 2), so the names here are too
+        put(&dir, "fonts/press-start-2p.ttf", b"ttf");
+        put(&dir, "fonts/press-start-2p-ofl.txt", b"licence");
+        let (_, n) = build(&dir, "vox-test", 1, PUBLISHER, None).expect("a font and its licence build");
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn props_and_data_json_are_told_apart_by_path() {
+        assert_eq!(classify("data/props/catalogue.json"), Ok((Kind::Prop, "json".into(), 0)));
+        assert_eq!(classify("props/catalogue.json"), Ok((Kind::Prop, "json".into(), 0)));
+        assert_eq!(classify("data/blocks.json"), Ok((Kind::Blocks, "json".into(), 0)));
+        assert_eq!(classify("data/wardrobe.json"), Ok((Kind::Data, "json".into(), 0)));
+        assert!(classify("data/props/README.md").is_err(), "a prop folder's readme has no kind");
+    }
+
+    #[test]
+    fn build_refuses_wasm_and_scripts_in_the_folder() {
+        for (tag, rel) in [("wasm", "lib/x.wasm"), ("js", "ui/menu.js")] {
+            let dir = temp_dir(tag);
+            put(&dir, "blocks.json", b"[]");
+            put(&dir, rel, b"x");
+            assert!(build(&dir, "vox-test", 1, PUBLISHER, None).is_err(), "{rel} stops the build");
+        }
+    }
+
+    #[test]
+    fn a_folder_or_an_oversize_file_is_not_hashed() {
+        let dir = temp_dir("hash");
+        put(&dir, "a.json", b"[]");
+        assert!(hash_file(&dir).is_err(), "a folder is not a file");
+        // a sparse file one byte past the largest allowed is refused before it is read
+        let big = dir.join("big.json");
+        let f = fs::File::create(&big).expect("file");
+        f.set_len(pack::max_file_bytes() + 1).expect("sparse length");
+        assert!(hash_file(&big).unwrap_err().contains("bytes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_on_the_way_is_refused() {
+        let dir = temp_dir("parent-link");
+        put(&dir, "real/a.json", b"[]");
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("alias")).expect("symlink");
+        assert!(open_entry(&dir, "real/a.json").is_ok());
+        assert!(open_entry(&dir, "alias/a.json").is_err(), "a folder link on the way is refused");
+    }
+
+    fn words(v: &[&str]) -> impl Iterator<Item = String> {
+        v.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn flags_a_command_does_not_take_are_refused() {
+        assert!(matches!(list_cmd(words(&["--name", "x", "a.manifest"])), Err(Stop::Usage(_))));
+        assert!(matches!(build_cmd(words(&["dir", "--name", "x"])), Err(Stop::Usage(_))), "no --version");
+        assert!(matches!(build_cmd(words(&["dir", "--unsigned"])), Err(Stop::Usage(_))));
+        assert!(matches!(verify_cmd(words(&["--official", "a.manifest"])), Err(Stop::Usage(_))), "no key");
+        assert!(matches!(verify_cmd(words(&["--official-key", "00", "a.manifest"])), Err(Stop::Usage(_))));
+        assert!(matches!(verify_cmd(words(&["--bogus", "a.manifest"])), Err(Stop::Usage(_))));
+        assert!(matches!(verify_cmd(words(&[])), Err(Stop::Usage(_))), "no file");
     }
 }
