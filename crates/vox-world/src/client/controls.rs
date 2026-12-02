@@ -1,8 +1,12 @@
 //! Walking, looking and building from the input actions.
 
 use super::*;
-use vox_core::body::{Body, Occupancy, PLAYER_HALF, push_apart, with_props};
+use vox_core::body::{Body, Occupancy, PLAYER_HALF, push_apart};
+use vox_core::shape::Box16;
 use vox_core::world::Cell;
+
+/// One full cube: the boxes of a solid cell with no shape (and of a prop or a trunk cell).
+const FULL_CUBE: &[Box16] = &[Box16::FULL];
 
 /// Vertical speed after one step of gravity, in blocks a second, never falling faster than
 /// `vox_core::moves::TERMINAL_FALL` (the server refuses falls faster than MAX_FALL).
@@ -11,13 +15,15 @@ fn fall_step(vy: f32, gravity: f32, dt: f32, size: f32) -> f32 {
 }
 
 /// The optional resources the walk reads: the wheels, the prop cells, the plant cells, the
-/// editor's view and its outbox (in edit mode; the outbox takes a brush's refusal).
+/// editor's view and its outbox (in edit mode; the outbox takes a brush's refusal), and the
+/// blocks (their shapes; without a palette every solid block is a cube).
 type Overlay<'w> = (
     Option<Res<'w, crate::wheel::Wheels>>,
     Option<Res<'w, crate::props::PropOccupancy>>,
     Option<Res<'w, crate::plants::PlantCells>>,
     Option<Res<'w, crate::editor::view::EditorView>>,
     Option<ResMut<'w, crate::editor::EditorOutbox>>,
+    Option<Res<'w, crate::blocks::Blocks>>,
 );
 
 /// The most a player is pushed by the others, in blocks a second (1 m/s), and the overlap it
@@ -27,12 +33,37 @@ const PUSH_DEAD_ZONE: f32 = vox_core::in_blocks(0.1);
 /// Players farther apart than this are not looked at for a push, in blocks (3 m).
 const PUSH_REACH: f32 = vox_core::in_blocks(3.0);
 
-/// What a walking body is stopped by: the blocks, the props and the plants' trunks. A body that
-/// starts inside a trunk (after a spawn or a portal) can walk out of it (`Body::escaping`). Only
+/// The boxes of each cell a walking body meets: a solid block's shape (a slab, stairs, a post),
+/// or a full cube where the block has none. Liquids, plants and air are `None`, as `stands_on`
+/// says. The floor and the palette-less client use cubes, as before shapes.
+fn block_boxes<'a>(w: &'a WorldClient, pal: Option<&'a crate::blocks::Palette>) -> impl Fn(Cell) -> Option<&'a [Box16]> + Copy + 'a {
+    move |c: Cell| {
+        if !w.stands_on(c) {
+            return None;
+        }
+        match pal.and_then(|p| p.shape(w.view.get(c))) {
+            Some(s) => Some(s.boxes()),
+            None => Some(FULL_CUBE),
+        }
+    }
+}
+
+/// What a walking body is stopped by, as boxes per cell: the blocks (their shapes, from
+/// `blocks`), the props (whole cells) and the plants' trunks (whole cells). A body that starts
+/// inside a trunk (after a spawn or a portal) can walk out of it, as `Body::escaping` allows. Only
 /// a trunk that is not a real block is soft: a block is never opened, even where a trunk is too.
-fn walk_solid<'a, B: Fn(Cell) -> bool + Copy + 'a>(body: &Body, blocks: B, props: &'a Occupancy, trunks: &'a Occupancy) -> impl Fn(Cell) -> bool + use<'a, B> {
-    let solid = move |c: Cell| with_props(blocks, props)(c) || trunks.contains(c);
-    body.escaping(solid, move |c| trunks.contains(c) && !blocks(c))
+fn walk_boxes<'a, B: Fn(Cell) -> Option<&'a [Box16]> + 'a>(body: &Body, blocks: B, props: &'a Occupancy, trunks: &'a Occupancy) -> impl Fn(Cell) -> Option<&'a [Box16]> + use<'a, B> {
+    // the trunks the body overlaps now are open to it (`Body::escaping`, taken when called)
+    let inside = body.overlapped();
+    move |c: Cell| {
+        if props.contains(c) {
+            return Some(FULL_CUBE);
+        }
+        match blocks(c) {
+            Some(b) => Some(b),
+            None => (trunks.contains(c) && !inside.contains(&c)).then_some(FULL_CUBE),
+        }
+    }
 }
 
 /// The push (blocks a second, horizontal) the other players give `me` (id `my_id`): each one's
@@ -87,7 +118,8 @@ pub fn controls(
     overlay: Overlay<'_>,
     mut editor: Option<ResMut<crate::editor::EditorState>>,
 ) {
-    let (wheels, props, plant_cells, editor_view, mut outbox) = overlay;
+    let (wheels, props, plant_cells, editor_view, mut outbox, blocks) = overlay;
+    let pal = blocks.as_ref().and_then(|b| b.palette.as_ref());
     // a wheel open has the mouse and the right stick, and you stand still while you choose
     let wheel_open = wheels.as_ref().is_some_and(|q| q.is_open());
     // in the emote wheel the left stick looks round, to aim at what to lock on to (the right
@@ -408,8 +440,8 @@ pub fn controls(
         let mut body = w.body;
         let contact = {
             let wr: &WorldClient = &w;
-            let solid = walk_solid(&body, |c| wr.stands_on(c), occupancy, trunks);
-            body.travel(solid, (vel * dt).to_array(), step)
+            let boxes = walk_boxes(&body, block_boxes(wr, pal), occupancy, trunks);
+            body.travel_shaped(boxes, (vel * dt).to_array(), step)
         };
         w.body = body;
         if contact.hit[1] {
@@ -418,7 +450,7 @@ pub fn controls(
         // the ground is what the body would be stopped by: a trunk it starts inside is not ground
         w.grounded = !w.fly && {
             let wr: &WorldClient = &w;
-            contact.ground || (w.vy <= 0.0 && wr.body.on_ground(walk_solid(&wr.body, |c| wr.stands_on(c), occupancy, trunks)))
+            contact.ground || (w.vy <= 0.0 && wr.body.on_ground_shaped(walk_boxes(&wr.body, block_boxes(wr, pal), occupancy, trunks)))
         };
     }
     // how fast we really moved, for a crossing to carry on
@@ -618,17 +650,40 @@ mod tests {
         let no_props = Occupancy::default();
         let mut trunks = Occupancy::default();
         trunks.extend([[6, 10, 5]]);
-        let open = |_: Cell| false;
+        let open = |_: Cell| None;
         // from the west, walking east: the trunk's west face stops the box at x = 6 - half width
         let mut b = Body { pos: [2.5, 10.0, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
-        let solid = walk_solid(&b, open, &no_props, &trunks);
-        b.travel(solid, [5.0, 0.0, 0.0], 0.0);
+        let boxes = walk_boxes(&b, open, &no_props, &trunks);
+        b.travel_shaped(boxes, [5.0, 0.0, 0.0], 0.0);
         assert!((b.pos[0] - (6.0 - PLAYER_HALF)).abs() < 0.05, "{:?}", b.pos);
         // a body already inside the trunk (after a portal, say) walks out of it to the west
         let mut inside = Body { pos: [6.5, 10.0, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
-        let solid = walk_solid(&inside, open, &no_props, &trunks);
-        inside.travel(solid, [-2.0, 0.0, 0.0], 0.0);
+        let boxes = walk_boxes(&inside, open, &no_props, &trunks);
+        inside.travel_shaped(boxes, [-2.0, 0.0, 0.0], 0.0);
         assert!(inside.pos[0] < 5.0, "{:?}", inside.pos);
+    }
+
+    #[test]
+    fn a_slab_stops_a_walker_at_its_side_and_is_ground_under_its_top() {
+        // a bottom slab (half a block high) in cell [6, 10, 5]; nothing else is solid
+        let slab: [Box16; 1] = [Box16::new([0, 0, 0], [16, 8, 16])];
+        let at = |c: Cell| (c == [6, 10, 5]).then_some(&slab[..]);
+        let no_props = Occupancy::default();
+        let no_trunks = Occupancy::default();
+        // feet in the slab's height: the slab's west face stops the walker at x = 6 - half width
+        let mut b = Body { pos: [2.5, 10.0, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        let boxes = walk_boxes(&b, at, &no_props, &no_trunks);
+        b.travel_shaped(boxes, [5.0, 0.0, 0.0], 0.0);
+        assert!((b.pos[0] - (6.0 - PLAYER_HALF)).abs() < 0.05, "{:?}", b.pos);
+        // feet on the slab's top (y = 10.5): the walker passes over it, and it is ground
+        let mut top = Body { pos: [2.5, 10.5, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        let boxes = walk_boxes(&top, at, &no_props, &no_trunks);
+        top.travel_shaped(boxes, [5.0, 0.0, 0.0], 0.0);
+        assert!(top.pos[0] > 7.0, "{:?}", top.pos);
+        let mut on = Body { pos: [6.5, 10.5, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        assert!(on.on_ground_shaped(walk_boxes(&on, at, &no_props, &no_trunks)));
+        on.pos[0] = 20.5;
+        assert!(!on.on_ground_shaped(walk_boxes(&on, at, &no_props, &no_trunks)));
     }
 
     #[test]
