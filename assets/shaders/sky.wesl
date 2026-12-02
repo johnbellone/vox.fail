@@ -50,6 +50,9 @@ struct Sky {
     // the planet's map texture: x: 1 when there is one; y, z: the km it spans east and south;
     // w: the km from its north edge to the point the station hangs over
     map: vec4<f32>,
+    // the map as the whole globe: x: the station's latitude (degrees); y: the latitudes the map
+    // spans (degrees); z: how much of the globe mapping there is against the true-scale one (0-1)
+    globe: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> sky: Sky;
@@ -318,17 +321,43 @@ fn planet_view(dir: vec3<f32>, h: f32, sun: vec3<f32>) -> vec4<f32> {
     var cover = 0.7;
     var lit_land = land;
     if sky.map.x > 0.5 {
-        // the planet's own map: the point's offset from the sub-station point in km (east, south;
-        // the angle by atan2, as acos of a number near 1 loses everything a map tile wide), then
-        // texture coordinates (`map_uv` in outdoors.rs does the same sum). East to west texel i
-        // sits at (i - N/2) / N of the map's span and the sampler repeats; north to south texel j
-        // sits at j / N of the span from the north edge and the sampler clamps, so past the map's
-        // ends the planet is its ice rows. Hence the half texel in both.
+        // the planet's own map, drawn two ways blended by `sky.globe.z` (`globe_weight` in
+        // outdoors.rs; every sum here is mirrored there). Both read the texture's texel centres:
+        // hence the half texel.
+        let half = vec2(0.5 / MAP_N);
+        // low down, true scale: the point's offset from the sub-station point in km (east, south;
+        // the angle by atan2, as acos of a number near 1 loses everything a map tile wide). East to
+        // west texel i sits at (i - N/2) / N of the map's span and the sampler repeats; north to
+        // south texel j sits at j / N of the span from the north edge and the sampler clamps.
         let across = n.xz;
         let len = length(across);
         let off = across / max(len, 1e-6) * atan2(len, n.y) * PLANET_KM;
-        let uv = vec2(off.x / sky.map.y + 0.5, (sky.map.w + off.y) / sky.map.z) + vec2(0.5 / MAP_N);
-        let m = textureSampleLevel(map_tex, map_samp, uv, 0.0);
+        let uv_low = vec2(off.x / sky.map.y + 0.5, (sky.map.w + off.y) / sky.map.z) + half;
+        // high up, the globe: the map is the whole planet, its rows the latitudes from +span/2
+        // down to -span/2 and its columns the 360 degrees round from the station's meridian
+        // (`globe_uv`). Past the span the sampler's clamp gives the ice rows: the poles.
+        let lat0 = radians(sky.globe.x);
+        let sl = sin(lat0);
+        let cl = cos(lat0);
+        let lat = degrees(asin(clamp(sl * n.y - cl * n.z, -1.0, 1.0)));
+        let lon = degrees(atan2(n.x, cl * n.y + sl * n.z));
+        let uv_high = vec2(lon / 360.0 + 0.5, (sky.globe.y * 0.5 - lat) / sky.globe.y) + half;
+        let g = sky.globe.z;
+        var m_low = vec4(0.0);
+        var m_high = vec4(0.0);
+        // the map's ends are far from the station but not past the haze's reach from a few km up:
+        // the land turns to ice over the last km before them (more of them the higher you are, as
+        // the ground there is seen at a grazing angle), so there is no edge
+        let to_end = min(uv_low.y, 1.0 - uv_low.y) * sky.map.z;
+        let edge = smoothstep(0.0, 2.0 + 0.6 * alt, to_end);
+        if g < 1.0 {
+            m_low = textureSampleLevel(map_tex, map_samp, uv_low, 0.0);
+            m_low = vec4(mix(vec3(0.85, 0.9, 0.95), m_low.rgb, edge), m_low.a);
+        }
+        if g > 0.0 {
+            m_high = textureSampleLevel(map_tex, map_samp, uv_high, 0.0);
+        }
+        let m = mix(m_low, m_high, g);
         // from low down the map's texels (200 m) are too coarse: add the ground's own grain
         let grain = 0.8 + 0.4 * fbm3(vec3(off * 12.0, 0.7));
         surface = m.rgb * 0.5 * mix(grain, 1.0, smoothstep(20.0, 100.0, alt));
@@ -336,8 +365,9 @@ fn planet_view(dir: vec3<f32>, h: f32, sun: vec3<f32>) -> vec4<f32> {
         land = 1.0 - smoothstep(2.0, 4.0, m.b / max(m.r, 0.02));
         lit_land = land * (1.0 - smoothstep(0.65, 0.8, min(m.r, min(m.g, m.b))));
         // the clouds' cover is the weather's over the map; towards and past its north and south
-        // ends it settles to a middling one, so the ice beyond is not striped by the columns'
-        cover = mix(0.5, m.a, smoothstep(0.0, 0.1, min(uv.y, 1.0 - uv.y)));
+        // ends (true scale) it settles to a middling one, so the ice beyond is not striped by the
+        // columns'; on the globe the poles are ice rows already
+        cover = mix(mix(0.5, m_low.a, edge), m_high.a, g);
     }
     let swirl = fbm3(q * 4.0 + 3.0);
     let lo = 0.86 - 0.5 * cover;

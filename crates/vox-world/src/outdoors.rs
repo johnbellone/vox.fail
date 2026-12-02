@@ -120,6 +120,10 @@ pub struct SkyUniform {
     /// the planet's map texture: x: 1 when there is one, y, z: the km it spans east and south,
     /// w: the km from its north edge to the point the station hangs over
     pub map: Vec4,
+    /// the planet's map drawn as the whole globe: x: the latitude (degrees) of the point the
+    /// station hangs over, y: the latitudes the map spans (degrees), z: how much of the globe
+    /// mapping there is against the true-scale one (0-1, [`globe_weight`])
+    pub globe: Vec4,
 }
 
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
@@ -839,6 +843,34 @@ pub fn map_texel(uv: Vec2) -> (usize, usize) {
     (i as usize, j as usize)
 }
 
+/// Below this altitude (km) the planet's map is drawn at true scale ([`map_uv`]); above
+/// [`SPACE_KM`] it is the whole globe ([`globe_uv`]); between, the two blend.
+pub const GLOBE_LOW_KM: f32 = 40.0;
+
+/// How much of the globe mapping ([`globe_uv`]) the planet shows at `alt_km` against the true-scale
+/// one: 0 below [`GLOBE_LOW_KM`], 1 above [`SPACE_KM`], smooth between, where the re-entry glow is
+/// strongest and hides the change. The shader reads it from the uniform.
+pub fn globe_weight(alt_km: f32) -> f32 {
+    smooth(GLOBE_LOW_KM, SPACE_KM, alt_km)
+}
+
+/// Texture coordinates on the planet's map ([`planet_map`]) when the map is the whole planet: its
+/// rows span the latitudes +`span_deg`/2 (top) to -`span_deg`/2 and its columns the 360 degrees of
+/// longitude round. `n` is a point of the drawn sphere as a unit vector in the station's frame (y
+/// up from the planet's centre through the station, east +x, south +z) and `station_lat_deg` the
+/// latitude the station hangs at. Longitude 0 is the station's column, which the texture is rolled
+/// to put at `MAP_N/2`. Past the span the sampler's clamp gives the edge rows: ice. The shader does
+/// the same sum.
+pub fn globe_uv(n: Vec3, station_lat_deg: f32, span_deg: f32) -> Vec2 {
+    let (s, c) = station_lat_deg.to_radians().sin_cos();
+    // the planet's axis is the station's up turned towards north (-z) by its latitude
+    let lat = (s * n.y - c * n.z).clamp(-1.0, 1.0).asin().to_degrees();
+    // the angle east of the station's meridian
+    let lon = n.x.atan2(c * n.y + s * n.z).to_degrees();
+    let half = 0.5 / MAP_N as f32;
+    Vec2::new(lon / 360.0 + 0.5 + half, (span_deg * 0.5 - lat) / span_deg + half)
+}
+
 /// The map as an image the sky shader samples: linear filtered, repeating east to west and
 /// clamped north to south.
 fn map_image(data: Vec<u8>) -> Image {
@@ -1276,6 +1308,7 @@ pub fn sky_uniform(look: &SkyLook, clouds: f32, wind: Vec4) -> SkyUniform {
         orbit: Vec4::new(look.altitude_km, look.glow, 0.0, 0.0),
         // set by `update` when the world has a map texture
         map: Vec4::ZERO,
+        globe: Vec4::ZERO,
     }
 }
 
@@ -1518,6 +1551,8 @@ pub fn update(
             let km = |tiles: i32| tiles as f32 * TILE as f32 * vox_core::BLOCK_M / 1000.0;
             // w: how far the station is from the map's north edge
             u.map = Vec4::new(1.0, km(b.planet.size[0]), km(b.planet.size[1]), b.over[1] as f32 * vox_core::BLOCK_M / 1000.0);
+            let lat = b.planet.latitude_mdeg(b.over[1]) as f32 / 1000.0;
+            u.globe = Vec4::new(lat, f32::from(b.planet.params.lat_span_deg), globe_weight(u.orbit.x), 0.0);
         }
         if sky_mats.get(mat).is_some_and(|m| m.sky != u || m.map != out.below_tex) {
             if let Some(mut m) = sky_mats.get_mut(mat) {
@@ -2369,5 +2404,47 @@ mod tests {
         assert_eq!(south.1, MAP_N - 1);
         // and a span south is not the same row as here: v does not repeat
         assert_ne!(map_texel(map_uv(Vec2::new(0.0, 51.2), 10.0, span)).1, map_texel(map_uv(Vec2::new(0.0, 0.0), 10.0, span)).1);
+    }
+
+    #[test]
+    fn the_globe_maps_the_whole_planet_onto_the_map() {
+        let (span, lat0) = (140.0, 12.0);
+        let up = Vec3::Y;
+        // under the station: its own column, and the row of its latitude
+        let (i, j) = map_texel(globe_uv(up, lat0, span));
+        assert_eq!(i, MAP_N / 2);
+        let expect = ((span / 2.0 - lat0) / span * MAP_N as f32) as usize;
+        assert!(j.abs_diff(expect) <= 1, "{j} vs {expect}");
+        // the station's row agrees with the planet's own rows for the yard's tile
+        let below = vox_core::biome::planet_below(&serde_json::json!({
+            "planet_below": {"seed": 7, "size": [200, 200], "version": 2, "over": [39, 154]}
+        }))
+        .unwrap();
+        let z = below.over[1];
+        let lat = below.planet.latitude_mdeg(z) as f32 / 1000.0;
+        let (_, jz) = map_texel(globe_uv(up, lat, f32::from(below.planet.params.lat_span_deg)));
+        let row = (i64::from(z) * MAP_N as i64 / (200 * i64::from(TILE))) as usize;
+        assert!(jz.abs_diff(row) <= 1, "{jz} vs {row}");
+        // 90 degrees east of a station on the equator: a quarter
+        // of the way round, to the east
+        let (i, _) = map_texel(globe_uv(Vec3::X, 0.0, span));
+        assert_eq!(i, MAP_N / 2 + MAP_N / 4);
+        let (i, _) = map_texel(globe_uv(-Vec3::X, 0.0, span));
+        assert_eq!(i, MAP_N / 2 - MAP_N / 4);
+        // the far side of the planet is half a map round: the columns wrap
+        let (i, _) = map_texel(globe_uv(Vec3::new(1e-4, -1.0, 0.0), 0.0, span));
+        assert!(i == MAP_N - 1 || i == 0, "{i}");
+        // north of the span's north edge, and south of its south, is the first and last row: ice
+        let north = Vec3::new(0.0, 80f32.to_radians().cos(), -80f32.to_radians().sin());
+        assert_eq!(map_texel(globe_uv(north, 0.0, span)).1, 0);
+        assert_eq!(map_texel(globe_uv(Vec3::new(north.x, north.y, -north.z), 0.0, span)).1, MAP_N - 1);
+        // inside it the rows run north to south
+        let inside = Vec3::new(0.0, 30f32.to_radians().cos(), -30f32.to_radians().sin());
+        let j = map_texel(globe_uv(inside, 0.0, span)).1;
+        assert!(j > 0 && j < MAP_N / 2, "{j}");
+        // the globe takes over with altitude, and only there
+        assert_eq!(globe_weight(10.0), 0.0);
+        assert_eq!(globe_weight(250.0), 1.0);
+        assert!(globe_weight(70.0) > 0.0 && globe_weight(70.0) < 1.0);
     }
 }
