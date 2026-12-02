@@ -3007,6 +3007,27 @@
         1.019,
         1.128
       ]
+    },
+    {
+      "average": [
+        0.891403,
+        0.673298,
+        0.282479
+      ],
+      "bump": 0.8,
+      "glow": 0.0,
+      "layer": 18,
+      "metallic": 0.3,
+      "name": "switch_lamp_brass",
+      "of": "lamp_brass",
+      "relief": 0.0,
+      "slot": 147,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
     }
   ],
   "version": 1

@@ -530,7 +530,11 @@
       "files": [],
       "licence": "CC0-1.0",
       "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
-      "mineral": [28, 28, 30],
+      "mineral": [
+        28,
+        28,
+        30
+      ],
       "name": "coal_ore",
       "normal_convention": "gl",
       "notes": "Own kind ore, seed 501 (build_materials.py own --kind ore --seed 501): a coal vein over stone_grey, mineral colour 28, 28, 30. Our own noise, not a source.",
@@ -545,7 +549,11 @@
       "files": [],
       "licence": "CC0-1.0",
       "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
-      "mineral": [196, 160, 128],
+      "mineral": [
+        196,
+        160,
+        128
+      ],
       "name": "iron_ore",
       "normal_convention": "gl",
       "notes": "Own kind ore, seed 502 (build_materials.py own --kind ore --seed 502): an iron vein over stone_grey, mineral colour 196, 160, 128. Our own noise, not a source.",
@@ -560,7 +568,11 @@
       "files": [],
       "licence": "CC0-1.0",
       "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
-      "mineral": [200, 110, 60],
+      "mineral": [
+        200,
+        110,
+        60
+      ],
       "name": "copper_ore",
       "normal_convention": "gl",
       "notes": "Own kind ore, seed 503 (build_materials.py own --kind ore --seed 503): a copper vein over stone_grey, mineral colour 200, 110, 60. Our own noise, not a source.",
@@ -575,7 +587,11 @@
       "files": [],
       "licence": "CC0-1.0",
       "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
-      "mineral": [235, 190, 60],
+      "mineral": [
+        235,
+        190,
+        60
+      ],
       "name": "gold_ore",
       "normal_convention": "gl",
       "notes": "Own kind ore, seed 504 (build_materials.py own --kind ore --seed 504): a gold vein over stone_grey, mineral colour 235, 190, 60. Our own noise, not a source.",
@@ -590,7 +606,11 @@
       "files": [],
       "licence": "CC0-1.0",
       "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
-      "mineral": [40, 80, 200],
+      "mineral": [
+        40,
+        80,
+        200
+      ],
       "name": "azurite_ore",
       "normal_convention": "gl",
       "notes": "Own kind ore, seed 505 (build_materials.py own --kind ore --seed 505): an azurite vein over stone_grey, mineral colour 40, 80, 200. Our own noise, not a source.",
@@ -605,7 +625,11 @@
       "files": [],
       "licence": "CC0-1.0",
       "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
-      "mineral": [150, 230, 230],
+      "mineral": [
+        150,
+        230,
+        230
+      ],
       "name": "diamond_ore",
       "normal_convention": "gl",
       "notes": "Own kind ore, seed 506 (build_materials.py own --kind ore --seed 506): a diamond vein over stone_grey, mineral colour 150, 230, 230. Our own noise, not a source.",
@@ -620,7 +644,11 @@
       "files": [],
       "licence": "CC0-1.0",
       "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
-      "mineral": [40, 190, 100],
+      "mineral": [
+        40,
+        190,
+        100
+      ],
       "name": "emerald_ore",
       "normal_convention": "gl",
       "notes": "Own kind ore, seed 507 (build_materials.py own --kind ore --seed 507): an emerald vein over stone_grey, mineral colour 40, 190, 100. Our own noise, not a source.",
@@ -635,7 +663,11 @@
       "files": [],
       "licence": "CC0-1.0",
       "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
-      "mineral": [190, 40, 40],
+      "mineral": [
+        190,
+        40,
+        40
+      ],
       "name": "cinnabar_ore",
       "normal_convention": "gl",
       "notes": "Own kind ore, seed 508 (build_materials.py own --kind ore --seed 508): a cinnabar vein over stone_grey, mineral colour 190, 40, 40. Our own noise, not a source.",
@@ -1603,7 +1635,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.237, 2.0, 1.94]
+      "tint": [
+        1.237,
+        2.0,
+        1.94
+      ]
     },
     {
       "asset_id": "marble_white",
@@ -1618,7 +1654,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.077, 0.951, 0.217]
+      "tint": [
+        0.077,
+        0.951,
+        0.217
+      ]
     },
     {
       "asset_id": "marble_white",
@@ -1633,7 +1673,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.051, 0.19, 1.094]
+      "tint": [
+        0.051,
+        0.19,
+        1.094
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1648,7 +1692,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.995, 0.995, 0.995]
+      "tint": [
+        0.995,
+        0.995,
+        0.995
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1663,7 +1711,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.459, 0.459, 0.459]
+      "tint": [
+        0.459,
+        0.459,
+        0.459
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1678,7 +1730,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.146, 0.146, 0.146]
+      "tint": [
+        0.146,
+        0.146,
+        0.146
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1693,7 +1749,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.019, 0.019, 0.022]
+      "tint": [
+        0.019,
+        0.019,
+        0.022
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1708,7 +1768,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.214, 0.092, 0.036]
+      "tint": [
+        0.214,
+        0.092,
+        0.036
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1723,7 +1787,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.459, 0.03, 0.024]
+      "tint": [
+        0.459,
+        0.03,
+        0.024
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1738,7 +1806,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.86, 0.214, 0.024]
+      "tint": [
+        0.86,
+        0.214,
+        0.024
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1753,7 +1825,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.904, 0.66, 0.052]
+      "tint": [
+        0.904,
+        0.66,
+        0.052
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1768,7 +1844,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.255, 0.588, 0.036]
+      "tint": [
+        0.255,
+        0.588,
+        0.036
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1783,7 +1863,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.07, 0.178, 0.024]
+      "tint": [
+        0.07,
+        0.178,
+        0.024
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1798,7 +1882,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.024, 0.299, 0.348]
+      "tint": [
+        0.024,
+        0.299,
+        0.348
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1813,7 +1901,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.146, 0.401, 0.817]
+      "tint": [
+        0.146,
+        0.401,
+        0.817
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1828,7 +1920,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.036, 0.07, 0.459]
+      "tint": [
+        0.036,
+        0.07,
+        0.459
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1843,7 +1939,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.214, 0.044, 0.401]
+      "tint": [
+        0.214,
+        0.044,
+        0.401
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1858,7 +1958,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.521, 0.07, 0.459]
+      "tint": [
+        0.521,
+        0.07,
+        0.459
+      ]
     },
     {
       "asset_id": "cloth_woven",
@@ -1873,7 +1977,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.86, 0.299, 0.459]
+      "tint": [
+        0.86,
+        0.299,
+        0.459
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -1888,7 +1996,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.257, 1.305, 1.348]
+      "tint": [
+        1.257,
+        1.305,
+        1.348
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -1903,7 +2015,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.58, 0.602, 0.622]
+      "tint": [
+        0.58,
+        0.602,
+        0.622
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -1918,7 +2034,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.184, 0.191, 0.197]
+      "tint": [
+        0.184,
+        0.191,
+        0.197
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -1933,7 +2053,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.024, 0.025, 0.03]
+      "tint": [
+        0.024,
+        0.025,
+        0.03
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -1948,7 +2072,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.271, 0.12, 0.049]
+      "tint": [
+        0.271,
+        0.12,
+        0.049
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -1963,7 +2091,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.58, 0.039, 0.033]
+      "tint": [
+        0.58,
+        0.039,
+        0.033
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -1978,7 +2110,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.086, 0.281, 0.033]
+      "tint": [
+        1.086,
+        0.281,
+        0.033
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -1993,7 +2129,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.142, 0.865, 0.07]
+      "tint": [
+        1.142,
+        0.865,
+        0.07
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -2008,7 +2148,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.322, 0.771, 0.049]
+      "tint": [
+        0.322,
+        0.771,
+        0.049
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -2023,7 +2167,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.088, 0.233, 0.033]
+      "tint": [
+        0.088,
+        0.233,
+        0.033
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -2038,7 +2186,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.031, 0.393, 0.472]
+      "tint": [
+        0.031,
+        0.393,
+        0.472
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -2053,7 +2205,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.184, 0.526, 1.107]
+      "tint": [
+        0.184,
+        0.526,
+        1.107
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -2068,7 +2224,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.046, 0.092, 0.622]
+      "tint": [
+        0.046,
+        0.092,
+        0.622
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -2083,7 +2243,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.271, 0.057, 0.544]
+      "tint": [
+        0.271,
+        0.057,
+        0.544
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -2098,7 +2262,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.658, 0.092, 0.622]
+      "tint": [
+        0.658,
+        0.092,
+        0.622
+      ]
     },
     {
       "asset_id": "stucco_smooth",
@@ -2113,7 +2281,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.086, 0.393, 0.622]
+      "tint": [
+        1.086,
+        0.393,
+        0.622
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2128,7 +2300,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.378, 1.378, 1.378]
+      "tint": [
+        1.378,
+        1.378,
+        1.378
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2143,7 +2319,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.636, 0.636, 0.636]
+      "tint": [
+        0.636,
+        0.636,
+        0.636
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2158,7 +2338,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.202, 0.202, 0.202]
+      "tint": [
+        0.202,
+        0.202,
+        0.202
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2173,7 +2357,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.027, 0.027, 0.031]
+      "tint": [
+        0.027,
+        0.027,
+        0.031
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2188,7 +2376,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.297, 0.127, 0.05]
+      "tint": [
+        0.297,
+        0.127,
+        0.05
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2203,7 +2395,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.636, 0.041, 0.034]
+      "tint": [
+        0.636,
+        0.041,
+        0.034
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2218,7 +2414,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.191, 0.297, 0.034]
+      "tint": [
+        1.191,
+        0.297,
+        0.034
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2233,7 +2433,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.251, 0.913, 0.071]
+      "tint": [
+        1.251,
+        0.913,
+        0.071
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2248,7 +2452,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.353, 0.814, 0.05]
+      "tint": [
+        0.353,
+        0.814,
+        0.05
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2263,7 +2471,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.097, 0.247, 0.034]
+      "tint": [
+        0.097,
+        0.247,
+        0.034
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2278,7 +2490,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.034, 0.415, 0.482]
+      "tint": [
+        0.034,
+        0.415,
+        0.482
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2293,7 +2509,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.202, 0.556, 1.132]
+      "tint": [
+        0.202,
+        0.556,
+        1.132
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2308,7 +2528,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.05, 0.097, 0.636]
+      "tint": [
+        0.05,
+        0.097,
+        0.636
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2323,7 +2547,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.297, 0.06, 0.556]
+      "tint": [
+        0.297,
+        0.06,
+        0.556
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2338,7 +2566,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.722, 0.097, 0.636]
+      "tint": [
+        0.722,
+        0.097,
+        0.636
+      ]
     },
     {
       "asset_id": "clay_glazed",
@@ -2353,7 +2585,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.191, 0.415, 0.636]
+      "tint": [
+        1.191,
+        0.415,
+        0.636
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2368,7 +2604,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.289, 1.1, 1.028]
+      "tint": [
+        1.289,
+        1.1,
+        1.028
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2383,7 +2623,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.595, 0.508, 0.474]
+      "tint": [
+        0.595,
+        0.508,
+        0.474
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2398,7 +2642,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.189, 0.161, 0.15]
+      "tint": [
+        0.189,
+        0.161,
+        0.15
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2413,7 +2661,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.025, 0.021, 0.023]
+      "tint": [
+        0.025,
+        0.021,
+        0.023
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2428,7 +2680,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.278, 0.101, 0.038]
+      "tint": [
+        0.278,
+        0.101,
+        0.038
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2443,7 +2699,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.595, 0.033, 0.025]
+      "tint": [
+        0.595,
+        0.033,
+        0.025
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2458,7 +2718,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.114, 0.237, 0.025]
+      "tint": [
+        1.114,
+        0.237,
+        0.025
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2473,7 +2737,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.171, 0.729, 0.053]
+      "tint": [
+        1.171,
+        0.729,
+        0.053
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2488,7 +2756,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.33, 0.65, 0.038]
+      "tint": [
+        0.33,
+        0.65,
+        0.038
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2503,7 +2775,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.091, 0.197, 0.025]
+      "tint": [
+        0.091,
+        0.197,
+        0.025
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2518,7 +2794,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.031, 0.331, 0.36]
+      "tint": [
+        0.031,
+        0.331,
+        0.36
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2533,7 +2813,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.189, 0.444, 0.844]
+      "tint": [
+        0.189,
+        0.444,
+        0.844
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2548,7 +2832,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.047, 0.077, 0.474]
+      "tint": [
+        0.047,
+        0.077,
+        0.474
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2563,7 +2851,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.278, 0.048, 0.415]
+      "tint": [
+        0.278,
+        0.048,
+        0.415
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2578,7 +2870,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.675, 0.077, 0.474]
+      "tint": [
+        0.675,
+        0.077,
+        0.474
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2593,7 +2889,11 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [1.114, 0.331, 0.474]
+      "tint": [
+        1.114,
+        0.331,
+        0.474
+      ]
     },
     {
       "asset_id": "glass_clear",
@@ -2608,7 +2908,25 @@
       "retrieved": "2026-12-02",
       "source": "variant",
       "tileable": true,
-      "tint": [0.913, 1.019, 1.128]
+      "tint": [
+        0.913,
+        1.019,
+        1.128
+      ]
+    },
+    {
+      "asset_id": "lamp_brass",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "switch_lamp_brass",
+      "normal_convention": "gl",
+      "notes": "the switch lamp: lamp_brass with no glow of its own; it lights only while charged (block.wesl, the glow mask)",
+      "of": "lamp_brass",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true
     }
   ],
   "version": 1

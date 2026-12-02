@@ -145,6 +145,7 @@ All the block materials here are CC0 1.0 (no rights reserved). Each row names wh
 | stucco_smooth | ambientcg | Plaster002 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | stucco_white | variant | stucco_smooth | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | stucco_yellow | variant | stucco_smooth | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
+| switch_lamp_brass | variant | lamp_brass | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | tile_white | ambientcg | Tiles107 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | tuff_grey | ambientcg | Rock032 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | walnut_bark | ambientcg | Bark012 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |

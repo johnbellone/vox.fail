@@ -150,7 +150,7 @@
     { "name": "plate_wood", "material": "planks_tan", "top": "planks_tan", "roughness": 0.7, "bump": 1.0, "group": "works" },
     { "name": "plate_stone", "material": "stone_grey", "top": "stone_grey", "roughness": 0.8, "bump": 0.8, "group": "works" },
     { "name": "plate_metal", "material": "metal_steel", "top": "metal_steel", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "group": "works" },
-    { "name": "switch_lamp", "material": "lamp_brass", "top": "lamp_brass", "roughness": 0.5, "metallic": 0.3, "bump": 0.8, "glow": 0.0, "group": "works" },
+    { "name": "switch_lamp", "material": "switch_lamp_brass", "top": "switch_lamp_brass", "roughness": 0.5, "metallic": 0.3, "bump": 0.8, "glow": 0.0, "group": "works" },
     { "name": "lantern", "material": "lamp_brass", "top": "lamp_brass", "roughness": 0.5, "metallic": 0.3, "bump": 0.8, "glow": 4.0, "group": "works" },
     { "name": "torch", "material": "planks_tan", "top": "planks_tan", "roughness": 0.7, "bump": 1.0, "glow": 5.0, "group": "works" },
     { "name": "generator", "material": "copper_plate", "top": "copper_plate", "roughness": 0.35, "metallic": 0.9, "bump": 0.7, "glow": 1.0, "group": "works" },

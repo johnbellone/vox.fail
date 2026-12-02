@@ -207,6 +207,8 @@ const NORMAL_STRENGTH: f32 = 0.5;
 // how much a charged face glows, in the glow's own units (the emissive; a lamp's is about 1 to 3).
 // It is added on top of the block's glow, and the char darkening dims it (block.wesl, below).
 const CHARGED_GLOW: f32 = 3.0;
+// how much a charged face without a glow mask warms its own colour (see the fragment)
+const CHARGED_WARM: f32 = 0.6;
 
 @fragment
 fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
@@ -271,15 +273,18 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     // for every block, and each material has its own glow here.
     let own_glow = pbr_input.material.emissive;
     pbr_input.material.emissive = vec4(colour.rgb * data.b * t1.a, own_glow.a);
-    // a charged face (blue's second flag, see block_vertex.wesl) adds CHARGED_GLOW: the block's own
-    // colour where its glow mask is, or a warm light over the whole face for a block with no glow
+    // a charged face (blue's second flag, see block_vertex.wesl) lights up. A material with a glow
+    // mask (a lamp) lights where its mask is, at CHARGED_GLOW; anything else (wire, stone, a
+    // gate) only warms its own colour by CHARGED_WARM, so its texture still reads. Judged on the
+    // GPU with tools/dev/state_shots.sh's charged scene: a flat warm light over every face washed
+    // the texture out to cream.
     let blue_bits = u32(floor(in.color.b * 3.0 + 0.5));
     if (blue_bits & 2u) == 2u {
-        let has_glow = t1.a > 0.0;
-        let lit = select(vec3(1.0, 0.7, 0.4), colour.rgb, has_glow);
-        let mask = select(1.0, data.b, has_glow);
+        let has_mask = data.b > 0.05;
+        let lit = select(colour.rgb * vec3(1.0, 0.8, 0.55), colour.rgb, has_mask);
+        let strength = select(CHARGED_WARM, CHARGED_GLOW * data.b, has_mask);
         let em_now = pbr_input.material.emissive;
-        pbr_input.material.emissive = vec4(em_now.rgb + lit * CHARGED_GLOW * mask, em_now.a);
+        pbr_input.material.emissive = vec4(em_now.rgb + lit * strength, em_now.a);
     }
     // the normal: x and y from the array, z rebuilt (the normal points out of the surface). Our
     // packs are GL (green up the image), but the tangent frame's +y (the bitangent) runs down the
