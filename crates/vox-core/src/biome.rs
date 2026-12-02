@@ -408,6 +408,16 @@ pub struct PlanetBelow {
     pub over: [i32; 2],
 }
 
+impl Source {
+    /// The planet a tile of it hangs over, for a sky that draws that planet's map from high above
+    /// the tile: the tile itself is what it is over (`over` is its corner). None unless it is a
+    /// planet's.
+    pub fn planet_below(&self) -> Option<PlanetBelow> {
+        let Source::Planet { planet, origin, sky } = self else { return None };
+        Some(PlanetBelow { planet: planet.clone(), sky: sky.clone(), over: *origin })
+    }
+}
+
 /// The planet under a world, from its settings' `"planet_below": {"seed", "size", "version",
 /// "over": [tile x, tile z]}` (and optional `"params"`, the generator's own defaults when left out).
 /// None when there is none, or when this build would refuse the planet (a version other than

@@ -53,6 +53,10 @@ struct Sky {
     // the map as the whole globe: x: the station's latitude (degrees); y: the latitudes the map
     // spans (degrees); z: how much of the globe mapping there is against the true-scale one (0-1)
     globe: vec4<f32>,
+    // x: how much of the planet below the earth look draws where there is a map (1 in the orbit's
+    // descent; on a planet's tile, fading with the height over the ground); y: the km east of the
+    // map's rolled column the eye is (0 in the orbit's descent), as true scale reads it
+    tile: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> sky: Sky;
@@ -332,7 +336,7 @@ fn planet_view(dir: vec3<f32>, h: f32, sun: vec3<f32>) -> vec4<f32> {
         let across = n.xz;
         let len = length(across);
         let off = across / max(len, 1e-6) * atan2(len, n.y) * PLANET_KM;
-        let uv_low = vec2(off.x / sky.map.y + 0.5, (sky.map.w + off.y) / sky.map.z) + half;
+        let uv_low = vec2((sky.tile.y + off.x) / sky.map.y + 0.5, (sky.map.w + off.y) / sky.map.z) + half;
         // high up, the globe: the map is the whole planet, its rows the latitudes from +span/2
         // down to -span/2 and its columns the 360 degrees round from the station's meridian
         // (`globe_uv`). Past the span the sampler's clamp gives the ice rows: the poles.
@@ -359,7 +363,8 @@ fn planet_view(dir: vec3<f32>, h: f32, sun: vec3<f32>) -> vec4<f32> {
         }
         let m = mix(m_low, m_high, g);
         // from low down the map's texels (200 m) are too coarse: add the ground's own grain
-        let grain = 0.8 + 0.4 * fbm3(vec3(off * 12.0, 0.7));
+        // (in map km, not from the eye, so the grain stays put on the ground as you move)
+        let grain = 0.8 + 0.4 * fbm3(vec3((off + vec2(sky.tile.y, sky.map.w)) * 12.0, 0.7));
         surface = m.rgb * 0.5 * mix(grain, 1.0, smoothstep(20.0, 100.0, alt));
         // water is the blue-dominant colours; ice and snow are bright, and take no city lights
         land = 1.0 - smoothstep(2.0, 4.0, m.b / max(m.r, 0.02));
@@ -553,13 +558,17 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         // haze goes by 60 km, where the orbit look draws the planet itself.
         let alt = sky.orbit.x;
         let mapped = sky.map.x > 0.5;
-        if (alt > 20.0 || mapped) && e < 0.0 {
+        if (alt > 20.0 || (mapped && sky.tile.x > 0.0)) && e < 0.0 {
             let h = 1.0 + alt / PLANET_KM;
             let pv = planet_view(dir, h, sun);
             if pv.a > 0.5 {
                 var pw = 1.0;
                 if !mapped {
                     pw = smoothstep(20.0, 45.0, alt);
+                } else if alt < 20.0 {
+                    // on a planet's tile the map fades out towards the ground, where the real
+                    // far field and chunks are (`tile_map_weight` in outdoors.rs)
+                    pw = sky.tile.x;
                 }
                 let dist = planet_hit(dir, h) * PLANET_KM;
                 let haze = (1.0 - exp(-dist / (10.0 + 4.0 * alt))) * (1.0 - smoothstep(20.0, 60.0, alt));

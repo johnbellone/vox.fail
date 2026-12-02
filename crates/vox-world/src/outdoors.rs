@@ -20,7 +20,10 @@
 //! between ([`altitude_look`]), with a re-entry glow round the faller from about 120 to 40 km
 //! ([`reentry_glow`]). The planet drawn from orbit is home's own map (land, sea, ice and biomes
 //! from its natural ground) with its weather's cloud cover, in a texture made once ([`planet_map`]).
-//! On a planet tile the altitude is the height over sea level. Worlds without either are unchanged.
+//! On a planet tile the altitude is the height over sea level, and the tile's own planet is drawn
+//! below you from higher than [`TILE_MAP_GONE_M`] over the ground (in full from [`TILE_MAP_FULL_M`]),
+//! with the haze reaching further as you rise ([`height_visibility`]), so the fall from orbit shows
+//! the same ground across the crossing. Worlds without either are unchanged.
 //!
 //! A world can also set how its water looks (`"water": {"colour": [r, g, b], "swell": metres,
 //! "opacity": 0-1}`): the colour it's tinted, how high its swell rolls, and how much it hides
@@ -124,6 +127,10 @@ pub struct SkyUniform {
     /// station hangs over, y: the latitudes the map spans (degrees), z: how much of the globe
     /// mapping there is against the true-scale one (0-1, [`globe_weight`])
     pub globe: Vec4,
+    /// x: how much of the planet below the earth look draws where there is a map (1 in the orbit's
+    /// descent; on a planet's tile [`tile_map_weight`]); y: the km east of the map's rolled column
+    /// the eye is (0 in the orbit's descent)
+    pub tile: Vec4,
 }
 
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
@@ -314,6 +321,11 @@ pub struct Outdoors {
     /// (made once, when first wanted)
     below: Option<PlanetBelow>,
     below_tex: Option<Handle<Image>>,
+    /// `below` is this planet tile's own planet (from its biome source), not a settings' block
+    on_tile: bool,
+    /// the last map made, with what it was made from (seed, size, parameters, the column it is
+    /// rolled to), kept across worlds
+    map_made: Option<MapKey>,
     /// the true altitude this frame (km): in a world with a planet below, from how far you have
     /// fallen; on a planet's tile, the height over sea level; none otherwise
     altitude_km: Option<f32>,
@@ -349,6 +361,8 @@ impl Default for Outdoors {
             planet_sky: None,
             below: None,
             below_tex: None,
+            on_tile: false,
+            map_made: None,
             altitude_km: None,
         }
     }
@@ -399,6 +413,9 @@ impl Outdoors {
         }
     }
 }
+
+/// What a made planet map was made from, and its image ([`Outdoors::map_made`]).
+type MapKey = ((u64, [i32; 2], vox_core::planet::Params, i32), Handle<Image>);
 
 /// A moon: towards it, its angular radius (radians), colour and glow.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1309,7 +1326,28 @@ pub fn sky_uniform(look: &SkyLook, clouds: f32, wind: Vec4) -> SkyUniform {
         // set by `update` when the world has a map texture
         map: Vec4::ZERO,
         globe: Vec4::ZERO,
+        tile: Vec4::new(1.0, 0.0, 0.0, 0.0),
     }
+}
+
+/// Height over the local ground (m) above which a planet's tile draws the planet's own map below it
+/// in full, and below which it draws none (the real far field and chunks are there).
+pub const TILE_MAP_FULL_M: f32 = 600.0;
+pub const TILE_MAP_GONE_M: f32 = 200.0;
+
+/// How much of the planet's map a planet's tile draws below you at `agl_m` metres over the local
+/// ground: 0 under [`TILE_MAP_GONE_M`], 1 over [`TILE_MAP_FULL_M`], smooth between.
+pub fn tile_map_weight(agl_m: f32) -> f32 {
+    smooth(TILE_MAP_GONE_M, TILE_MAP_FULL_M, agl_m)
+}
+
+/// The haze's visibility (m) when you are `agl_m` over the local ground: the same under
+/// [`TILE_MAP_GONE_M`], then growing with height, so the ground far below is seen through the air
+/// and not lost in a haze a few hundred metres deep. It follows the cap [`fog_visibility`] puts on
+/// the haze (which hides the far field's last ring), because that cap would close in on the ground
+/// the map is drawn for.
+pub fn height_visibility(vis: f32, agl_m: f32) -> f32 {
+    vis + 12.0 * (agl_m - TILE_MAP_GONE_M).max(0.0)
 }
 
 /// The haze's visibility in metres, held to where the far field ends. With far tiles drawn the
@@ -1390,9 +1428,28 @@ pub fn update(
         // making it is tens of thousands of column samples
         let same = matches!((&out.below, &below), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(&a.planet, &b.planet) && a.over == b.over);
         out.below = below;
+        out.on_tile = false;
         if !same {
             out.below_tex = None;
         }
+    }
+    // a planet's tile hangs over its own planet: the sky draws that planet's map below you from
+    // high up. (A settings' "planet_below", above, is the orbit world's way to have one.)
+    match w.biomes.source.as_ref().and_then(Source::planet_below) {
+        Some(t) if out.below.is_none() || out.on_tile => {
+            let same = matches!(&out.below, Some(a) if std::sync::Arc::ptr_eq(&a.planet, &t.planet) && a.over == t.over);
+            if !same {
+                out.below = Some(t);
+                out.below_tex = None;
+            }
+            out.on_tile = true;
+        }
+        None if out.on_tile => {
+            out.below = None;
+            out.below_tex = None;
+            out.on_tile = false;
+        }
+        _ => {}
     }
     // a planet's tile: its clock sets the hour and the sun, from wall time, the place's longitude
     // and latitude and the season (ADR 0007; docs/design/planet.md "The clock"). It overwrites
@@ -1433,12 +1490,21 @@ pub fn update(
     }
     // the true altitude: falling from the station over a planet, or the height over sea level on a
     // planet's tile; hand-built worlds have none and look as they always did
-    out.altitude_km = if out.below.is_some() {
-        Some(descent_altitude_km(w.body.pos[1]))
-    } else if matches!(&w.biomes.source, Some(Source::Planet { .. })) {
+    out.altitude_km = if out.on_tile {
         Some((w.body.pos[1] - SEA as f32) * vox_core::BLOCK_M / 1000.0)
+    } else if out.below.is_some() {
+        Some(descent_altitude_km(w.body.pos[1]))
     } else {
         None
+    };
+    // on a planet's tile: the height over the ground under you (m), which says how much of the
+    // planet's map to draw below and how far the haze reaches
+    let agl_m = match &w.biomes.source {
+        Some(src @ Source::Planet { .. }) if out.on_tile => {
+            let ground = src.height(w.body.pos[0].floor() as i32, w.body.pos[2].floor() as i32).unwrap_or(SEA);
+            Some((w.body.pos[1] - ground as f32) * vox_core::BLOCK_M)
+        }
+        _ => None,
     };
     let mut look = out.sky();
     // the biome you're in tints the sky and the haze, and changes the light and how far you see
@@ -1523,11 +1589,22 @@ pub fn update(
     }
     // ---- the planet's map, made once for a world that hangs over one (a few hundred milliseconds
     // at most; the planet itself was made with the settings)
+    // (on a planet's tile only once you are high enough to see it; the one made for the orbit's
+    // descent is the same map, so the crossing keeps it instead of making it again)
     if out.below_tex.is_none()
+        && agl_m.is_none_or(|a| a > TILE_MAP_GONE_M)
         && let Some(b) = out.below.clone()
     {
-        let t = planet_time(&b.planet.params, wall_unix_s());
-        out.below_tex = Some(images.add(map_image(planet_map(&b.planet, b.sky.as_ref(), b.over[0], t))));
+        let key = (b.planet.seed, b.planet.size, b.planet.params.clone(), b.over[0]);
+        out.below_tex = match &out.map_made {
+            Some((k, h)) if *k == key => Some(h.clone()),
+            _ => {
+                let t = planet_time(&b.planet.params, wall_unix_s());
+                let h = images.add(map_image(planet_map(&b.planet, b.sky.as_ref(), b.over[0], t)));
+                out.map_made = Some((key, h.clone()));
+                Some(h)
+            }
+        };
     }
     // ---- the dome follows the camera; its colours follow the time
     if let Some((dome, mat)) = &out.dome {
@@ -1566,6 +1643,19 @@ pub fn update(
             u.map = Vec4::new(1.0, km(b.planet.size[0]), km(b.planet.size[1]), b.over[1] as f32 * vox_core::BLOCK_M / 1000.0);
             let lat = b.planet.latitude_mdeg(b.over[1]) as f32 / 1000.0;
             u.globe = Vec4::new(lat, f32::from(b.planet.params.lat_span_deg), globe_weight(u.orbit.x), 0.0);
+            // on a planet's tile the eye is where you stand, not at the tile's corner; the map
+            // is only drawn while you are high enough (the material is not touched each frame
+            // you walk on the ground)
+            u.tile = Vec4::ZERO;
+            match agl_m {
+                None => u.tile.x = 1.0,
+                Some(a) if tile_map_weight(a) > 0.0 => {
+                    let km = vox_core::BLOCK_M / 1000.0;
+                    u.map.w += w.body.pos[2] * km;
+                    u.tile = Vec4::new(tile_map_weight(a), w.body.pos[0] * km, 0.0, 0.0);
+                }
+                Some(_) => {}
+            }
         }
         if sky_mats.get(mat).is_some_and(|m| m.sky != u || m.map != out.below_tex) {
             if let Some(mut m) = sky_mats.get_mut(mat) {
@@ -1626,6 +1716,10 @@ pub fn update(
     // the app's own Detail (the avatar app has none: no cap there)
     if let Some(d) = extras.detail.as_deref() {
         vis = fog_visibility(vis, d.view_m, d.lod_rings, d.far);
+    }
+    // high over a planet's ground the air does not hide it (see `height_visibility`)
+    if let Some(a) = agl_m {
+        vis = height_visibility(vis, a);
     }
     // under water: a short blue-green haze, lit from above, instead of the sky's
     let eye = (cam_t.translation / w.block_size()).floor();
@@ -2361,6 +2455,50 @@ mod tests {
         assert!(orbit_ground(Vec3::new(1.0, -0.03, 0.0).normalize(), 2.0).is_some(), "below the rim");
         assert!(orbit_ground(Vec3::new(1.0, -0.02, 0.0).normalize(), 2.0).is_none(), "above the rim");
         assert!(orbit_ground(Vec3::NEG_Y, 2.0).is_some_and(|n| (n - Vec3::Y).length() < 1e-4));
+    }
+
+    #[test]
+    fn a_tiles_map_fades_with_the_height_over_the_ground() {
+        assert_eq!(tile_map_weight(0.0), 0.0);
+        assert_eq!(tile_map_weight(TILE_MAP_GONE_M), 0.0);
+        assert_eq!(tile_map_weight(TILE_MAP_FULL_M), 1.0);
+        assert_eq!(tile_map_weight(2000.0), 1.0);
+        let mut last = 0.0;
+        for m in (200..=600).step_by(20) {
+            let w = tile_map_weight(m as f32);
+            assert!(w >= last, "{m} m: {w} after {last}");
+            last = w;
+        }
+        assert!(tile_map_weight(400.0) > 0.4 && tile_map_weight(400.0) < 0.6);
+    }
+
+    #[test]
+    fn the_haze_reaches_further_the_higher_you_are() {
+        // on the ground, and up to where the map starts to show, it is the weather's
+        assert_eq!(height_visibility(520.0, 0.0), 520.0);
+        assert_eq!(height_visibility(520.0, TILE_MAP_GONE_M), 520.0);
+        let mut last = 520.0;
+        for m in (200..=3000).step_by(100) {
+            let v = height_visibility(520.0, m as f32);
+            assert!(v >= last);
+            last = v;
+        }
+        // from 2 km up the ground below is seen: well past the distance to it
+        assert!(height_visibility(520.0, 2000.0) > 10_000.0);
+    }
+
+    #[test]
+    fn a_tile_hangs_over_itself() {
+        use serde_json::json;
+        let below = vox_core::biome::planet_below(&json!({
+            "planet_below": {"seed": 7, "size": [200, 200], "version": 2, "over": [39, 154]}
+        }))
+        .unwrap();
+        let src = Source::Planet { planet: below.planet.clone(), origin: [39 * TILE, 154 * TILE], sky: below.sky.clone() };
+        let tile = src.planet_below().unwrap();
+        assert_eq!(tile.over, below.over);
+        assert!(std::sync::Arc::ptr_eq(&tile.planet, &below.planet));
+        assert!(Source::One(vox_core::biome::table().id("sea").unwrap()).planet_below().is_none());
     }
 
     #[test]
