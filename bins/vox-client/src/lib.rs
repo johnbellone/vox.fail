@@ -640,22 +640,24 @@ mod native_packs {
     //! only, redirects followed here (three at most, each checked), and every address a host
     //! resolves to checked before the connection is made.
 
-    use std::collections::HashMap;
     use std::io::{self, Read};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use ureq::config::Config;
     use ureq::http::Uri;
     use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
     use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
     use ureq::Agent;
-    use vox_world::packs::{Fetcher, forbidden};
+    use vox_world::packs::{Fetcher, Mailbox, forbidden};
 
     /// Redirects followed by hand, each under the same address and scheme rules.
     const MAX_REDIRECTS: u32 = 3;
 
-    type Answers = Arc<Mutex<HashMap<String, Result<Vec<u8>, String>>>>;
+    /// Ten minutes for the whole fetch, redirects included (the server's rule too).
+    const WHOLE: Duration = Duration::from_secs(600);
+
+    type Answers = Arc<Mutex<Mailbox<String, Result<Vec<u8>, String>>>>;
 
     /// Starts each request on its own thread and keeps the answer until [`Fetcher::take`] asks.
     #[derive(Default)]
@@ -667,14 +669,20 @@ mod native_packs {
         fn request(&mut self, url: &str, max_bytes: u64) {
             let answers = self.answers.clone();
             let url = url.to_string();
+            // the epoch is noted now: an answer to a list that has changed since is dropped
+            let epoch = answers.lock().unwrap_or_else(|e| e.into_inner()).epoch();
             std::thread::spawn(move || {
                 let answer = get(&url, max_bytes);
-                answers.lock().unwrap_or_else(|e| e.into_inner()).insert(url, answer);
+                answers.lock().unwrap_or_else(|e| e.into_inner()).put(epoch, url, answer);
             });
         }
 
         fn take(&mut self, url: &str) -> Option<Result<Vec<u8>, String>> {
-            self.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(url)
+            self.answers.lock().unwrap_or_else(|e| e.into_inner()).take(&url.to_string())
+        }
+
+        fn forget(&mut self) {
+            self.answers.lock().unwrap_or_else(|e| e.into_inner()).forget();
         }
     }
 
@@ -698,25 +706,20 @@ mod native_packs {
         }
     }
 
-    /// A GET of `url`, reading at most `max_bytes`. 10 seconds to connect, 10 minutes in all.
+    /// A GET of `url`, reading at most `max_bytes`. 10 seconds to connect, ten minutes in all.
     fn get(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-        let config = Agent::config_builder()
-            .https_only(true)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(600)))
-            .build();
-        let agent = Agent::with_parts(config, DefaultConnector::default(), Checked(DefaultResolver::default()));
+        let started = Instant::now();
         let mut url = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
+            // what is left of the ten minutes, so the redirects share them rather than each taking ten
+            let left = WHOLE.checked_sub(started.elapsed()).ok_or_else(|| format!("{url} took too long"))?;
+            let agent = agent(left);
             let mut r = agent.get(url.as_str()).call().map_err(|e| format!("can't reach {url} ({e})"))?;
             let status = r.status().as_u16();
             if (300..400).contains(&status) {
                 // only an absolute https address is followed; it is checked like the first one
                 let to = r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-                if !to.starts_with("https://") {
+                if !to.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
                     return Err(format!("{url} redirects to an address that is not https"));
                 }
                 url = to;
@@ -731,6 +734,22 @@ mod native_packs {
         }
         Err(format!("too many redirects from {url}"))
     }
+
+    /// An agent for one hop, with `timeout` left for it. The environment's proxy is switched off: a
+    /// proxy would connect to the name itself, so the addresses checked by `Checked` would not be the
+    /// ones connected to (the same rule as the server's `no_proxy`, packs.rs in vox-server).
+    fn agent(timeout: Duration) -> Agent {
+        let config = Agent::config_builder()
+            .proxy(None)
+            .https_only(true)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(10).min(timeout)))
+            .timeout_global(Some(timeout))
+            .build();
+        Agent::with_parts(config, DefaultConnector::default(), Checked(DefaultResolver::default()))
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -738,10 +757,10 @@ mod web {
     //! The browser: fetch the game's files before starting, and others as they're wanted.
 
     use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::VecDeque;
     use std::rc::Rc;
 
-    use vox_world::packs::Fetcher;
+    use vox_world::packs::{Fetcher, Mailbox};
 
     use bevy::prelude::ResMut;
     use super::queue_admits;
@@ -787,7 +806,7 @@ mod web {
     /// headers itself; the address rules of resource-packs.md section 10 are the server's job.
     #[derive(Default)]
     pub struct WebFetcher {
-        answers: Rc<RefCell<HashMap<String, Result<Vec<u8>, String>>>>,
+        answers: Rc<RefCell<Mailbox<String, Result<Vec<u8>, String>>>>,
     }
 
     impl Fetcher for WebFetcher {
@@ -796,14 +815,20 @@ mod web {
             let url = url.to_string();
             // the browser holds every byte in memory, so the cap is the wasm one whatever the entry says
             let cap = max_bytes.min(vox_core::pack::max_file_bytes());
+            // the epoch is noted now: an answer to a list that has changed since is dropped
+            let epoch = answers.borrow().epoch();
             spawn_local(async move {
                 let answer = get_capped(&url, cap).await;
-                answers.borrow_mut().insert(url, answer);
+                answers.borrow_mut().put(epoch, url, answer);
             });
         }
 
         fn take(&mut self, url: &str) -> Option<Result<Vec<u8>, String>> {
-            self.answers.borrow_mut().remove(url)
+            self.answers.borrow_mut().take(&url.to_string())
+        }
+
+        fn forget(&mut self) {
+            self.answers.borrow_mut().forget();
         }
     }
 
@@ -820,7 +845,10 @@ mod web {
         }
         let body = resp.body().ok_or_else(|| format!("{url} sent no body"))?;
         let reader: web_sys::ReadableStreamDefaultReader = body.get_reader().dyn_into().map_err(|_| "no reader".to_string())?;
-        let mut out: Vec<u8> = Vec::new();
+        // the length the server states, when it does, so the buffer is not grown (and copied) piece by
+        // piece up to twice the cap; a longer body is still stopped at the cap below
+        let stated = resp.headers().get("content-length").ok().flatten().and_then(|v| v.trim().parse::<u64>().ok());
+        let mut out: Vec<u8> = Vec::with_capacity(stated.unwrap_or(0).min(max) as usize);
         loop {
             let step = JsFuture::from(reader.read()).await.map_err(|_| format!("can't read {url}"))?;
             let done = js_sys::Reflect::get(&step, &JsValue::from_str("done")).ok().and_then(|v| v.as_bool()).unwrap_or(true);

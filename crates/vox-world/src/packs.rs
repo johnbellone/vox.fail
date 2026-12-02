@@ -7,6 +7,9 @@
 //! The state machine does no I/O of its own and never blocks: the network is behind [`Fetcher`]
 //! and the disk behind [`Cache`], and the caller drives it by calling [`PackFetch::poll`].
 
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
@@ -14,7 +17,7 @@ use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats};
 use bevy::prelude::{DetectChanges, NonSendMut, Res, Resource};
 use vox_core::pack::{
     Entry, HighWater, Kind, Manifest, PackId, PackRef, PackUse, Trust, Verified, accepts, check_file, check_uses,
-    key_from_hex, key_hex, verify, MAX_BODY_BYTES,
+    key_from_hex, key_hex, verify, MAX_BODY_BYTES, MAX_MARK_BYTES,
 };
 
 use crate::detail::Detail;
@@ -72,6 +75,44 @@ pub const OFFICIAL_HOST: &str = "https://vox.fail/packs";
 /// that a longer file reaches [`verify`] and is refused there rather than cut short.
 const MANIFEST_READ: u64 = MAX_BODY_BYTES as u64 + 64 + 1;
 
+/// Answers from background work (a thread, or the page's queue), kept until the driver takes them.
+/// [`Mailbox::forget`] drops what is held and the answers still to come from work started before
+/// it: they belong to a list that has since changed, so nobody would take them.
+pub struct Mailbox<K, V> {
+    epoch: u64,
+    held: HashMap<K, V>,
+}
+
+impl<K, V> Default for Mailbox<K, V> {
+    fn default() -> Self {
+        Mailbox { epoch: 0, held: HashMap::new() }
+    }
+}
+
+impl<K: Eq + Hash, V> Mailbox<K, V> {
+    /// The epoch to note before the work starts; pass it back to [`Mailbox::put`].
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Keeps `value` for `key`, unless [`Mailbox::forget`] has run since `epoch` was noted.
+    pub fn put(&mut self, epoch: u64, key: K, value: V) {
+        if epoch == self.epoch {
+            self.held.insert(key, value);
+        }
+    }
+
+    /// The answer for `key`, if it has come in (it is taken once).
+    pub fn take(&mut self, key: &K) -> Option<V> {
+        self.held.remove(key)
+    }
+
+    pub fn forget(&mut self) {
+        self.epoch += 1;
+        self.held.clear();
+    }
+}
+
 /// Fetches addresses without blocking. [`Fetcher::request`] starts one and returns at once;
 /// [`Fetcher::take`] hands the answer over once it has come in. The browser and native drivers
 /// implement it (step R4.5); tests use a fake.
@@ -81,13 +122,22 @@ pub trait Fetcher {
     fn request(&mut self, url: &str, max_bytes: u64);
     /// The answer to an earlier `request` of `url`, or `None` while it is still pending.
     fn take(&mut self, url: &str) -> Option<Result<Vec<u8>, String>>;
+    /// Drops the answers held, and those still to come from requests made before this call.
+    fn forget(&mut self);
 }
 
-/// Files kept by their BLAKE3 hash. What [`Cache::get`] returns is checked again before use, so a
-/// damaged copy is fetched again.
+/// Files kept by their BLAKE3 hash. Reads are asked for and taken back, as [`Fetcher`] does, so a
+/// disk read never holds the frame. What comes back is checked again before use, so a damaged copy
+/// is fetched again.
 pub trait Cache {
-    fn get(&mut self, hash: &[u8; 32]) -> Option<Vec<u8>>;
+    /// Starts reading the copy of `hash`, at most `max_bytes` of it.
+    fn request(&mut self, hash: &[u8; 32], max_bytes: u64);
+    /// The answer to an earlier `request`: `None` while it is pending, `Some(None)` when there is no
+    /// copy.
+    fn take(&mut self, hash: &[u8; 32]) -> Option<Option<Vec<u8>>>;
     fn put(&mut self, hash: &[u8; 32], bytes: &[u8]);
+    /// Drops the answers held, and those still to come from reads made before this call.
+    fn forget(&mut self);
 }
 
 /// Where one pack is in its fetch (resource-packs.md, section 4).
@@ -162,6 +212,8 @@ pub struct PackFetch {
     /// the most bytes the world's packs may take together
     budget: u64,
     inflight: bool,
+    /// the hash of the cache read asked for and not yet taken (its answer is waited for, not asked again)
+    cache_asked: Option<[u8; 32]>,
     /// set when an accepted manifest moved a high-water mark; [`PackFetch::high_water_changed`] reads it
     changed: bool,
 }
@@ -177,7 +229,7 @@ impl PackFetch {
         wanted: impl Fn(&Manifest) -> Vec<Entry> + 'static,
         budget_bytes: u64,
     ) -> Result<PackFetch, String> {
-        Ok(PackFetch { packs: packs_of(uses)?, trust, high, wanted: Box::new(wanted), budget: budget_bytes, inflight: false, changed: false })
+        Ok(PackFetch { packs: packs_of(uses)?, trust, high, wanted: Box::new(wanted), budget: budget_bytes, inflight: false, cache_asked: None, changed: false })
     }
 
     /// A new list (a `Travel` to another world). Ready packs that the new list holds again keep
@@ -203,6 +255,7 @@ impl PackFetch {
         // waited for. The fetcher may still hold that answer; a driver should drop it too. Every
         // answer is checked before use, so a stale one can only cost a retry.
         self.inflight = false;
+        self.cache_asked = None;
         Ok(())
     }
 
@@ -272,17 +325,35 @@ impl PackFetch {
         p.state = PackState::Manifest;
     }
 
+    /// The cache's copy of `hash`, asked for and then taken back: `None` while the read is pending
+    /// (the caller waits), else `Some(bytes)` or `Some(None)` for no copy. Asking once per hash is
+    /// what keeps a frame from waiting on the disk.
+    fn cached(&mut self, hash: &[u8; 32], max_bytes: u64, cache: &mut dyn Cache) -> Option<Option<Vec<u8>>> {
+        if self.cache_asked != Some(*hash) {
+            cache.request(hash, max_bytes);
+            self.cache_asked = Some(*hash);
+            return None;
+        }
+        let answer = cache.take(hash)?;
+        self.cache_asked = None;
+        Some(answer)
+    }
+
     /// One step of a pack fetching its manifest: the cache first (a copy is checked as a fetched
     /// one is), then the next address.
     fn manifest_step(&mut self, i: usize, fetcher: &mut dyn Fetcher, cache: &mut dyn Cache) -> bool {
         let id = self.packs[i].id;
-        if !self.inflight && self.packs[i].base == 0 && let Some(bytes) = cache.get(&id.0) {
-            match self.check_manifest(i, &bytes) {
-                Ok(v) => {
-                    self.accept(i, v);
-                    return false;
-                }
-                Err(e) => crate::note!("{}: the cached manifest is damaged ({e}); fetching it again", self.packs[i].usage.name),
+        if !self.inflight && self.packs[i].base == 0 {
+            match self.cached(&id.0, MANIFEST_READ, cache) {
+                None => return true,
+                Some(Some(bytes)) => match self.check_manifest(i, &bytes) {
+                    Ok(v) => {
+                        self.accept(i, v);
+                        return false;
+                    }
+                    Err(e) => crate::note!("{}: the cached manifest is damaged ({e}); fetching it again", self.packs[i].usage.name),
+                },
+                Some(None) => {}
             }
         }
         let base = self.packs[i].base;
@@ -321,13 +392,17 @@ impl PackFetch {
         let p = &self.packs[i];
         let entry = p.wanted[p.next].clone();
         let base = p.base;
-        if !self.inflight && base == 0 && let Some(bytes) = cache.get(&entry.hash) {
-            match check_file(&entry, &bytes) {
-                Ok(()) => {
-                    self.file_done(i, bytes);
-                    return false;
-                }
-                Err(e) => crate::note!("a cached copy of {} is damaged ({e}); fetching it again", entry.path),
+        if !self.inflight && base == 0 {
+            match self.cached(&entry.hash, entry.len, cache) {
+                None => return true,
+                Some(Some(bytes)) => match check_file(&entry, &bytes) {
+                    Ok(()) => {
+                        self.file_done(i, bytes);
+                        return false;
+                    }
+                    Err(e) => crate::note!("a cached copy of {} is damaged ({e}); fetching it again", entry.path),
+                },
+                Some(None) => {}
             }
         }
         let Some(root) = self.packs[i].bases.get(base).cloned() else {
@@ -442,8 +517,9 @@ const BUDGET: u64 = 256 << 20;
 #[cfg(not(target_arch = "wasm32"))]
 const BUDGET: u64 = 1 << 30;
 
-/// The packs the world named in its `Welcome`, kept until the next one. A `Travel` clears them, and
-/// the driver then forgets the files of the world the player left.
+/// The packs the world named in its `Welcome`, kept until the next one. A `Travel` leaves them as they
+/// are until the new world's `Welcome` replaces them, so a trip that fails and returns to the old
+/// world finds its list again; the driver then forgets the files of any pack the new list drops.
 #[derive(Resource, Default, Debug, Clone, PartialEq)]
 pub struct WorldPacks(pub Vec<PackUse>);
 
@@ -456,17 +532,22 @@ fn wanted_for(px: u32, fmt: PackFormat) -> impl Fn(&Manifest) -> Vec<Entry> + 's
     }
 }
 
-/// The high-water marks from `path`. A missing or damaged file gives none, so the client takes the
-/// first version it verifies, as on a first run (resource-packs.md, section 4).
-fn load_high(path: Option<&Path>) -> HighWater {
-    let Some(path) = path else { return HighWater::default() };
-    match std::fs::read_to_string(path) {
-        Ok(text) => HighWater::from_text(&text).unwrap_or_else(|e| {
-            crate::note!("packs: the high-water file is damaged ({e}); starting from none");
-            HighWater::default()
-        }),
-        Err(_) => HighWater::default(),
-    }
+/// The high-water marks from `path`. A missing file gives none, as on a first run or in a new cache
+/// folder. A file that is damaged or cannot be read is an error: a version below a mark the client
+/// cannot read could then come back, so the caller fetches nothing (resource-packs.md, section 4).
+fn load_high(path: Option<&Path>) -> Result<HighWater, String> {
+    let Some(path) = path else { return Ok(HighWater::default()) };
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HighWater::default()),
+        Err(e) => return Err(format!("the high-water file {} can't be opened ({e})", path.display())),
+    };
+    // one byte past the cap, so a longer file is refused by from_text rather than cut short
+    let mut text = String::new();
+    file.take(MAX_MARK_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("the high-water file {} can't be read ({e})", path.display()))?;
+    HighWater::from_text(&text).map_err(|e| format!("the high-water file {} is damaged ({e})", path.display()))
 }
 
 /// Keeps a world's packs fetched: the app's fetcher, the cache, and the [`PackFetch`] for the list
@@ -499,7 +580,7 @@ impl PackDriver {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn desktop(fetcher: Box<dyn Fetcher>) -> PackDriver {
         let root = files::user_dir().join("cache");
-        let cache = DiskCache { dir: root.join("packs") };
+        let cache = DiskCache::new(root.join("packs"));
         PackDriver::new(OFFICIAL_KEY, fetcher, Box::new(cache), Some(root.join("high-water.txt")))
     }
 
@@ -517,6 +598,9 @@ impl PackDriver {
             if let Err(e) = f.set_uses(uses.to_vec()) {
                 crate::note!("packs: {e}");
             }
+            // a request in hand belongs to the list that has just gone; its answer is dropped
+            self.fetcher.forget();
+            self.cache.forget();
             return;
         }
         if uses.is_empty() {
@@ -526,7 +610,15 @@ impl PackDriver {
             crate::note!("packs: the world names {} packs, but no official key is built in yet, so none are fetched", uses.len());
             return;
         };
-        let high = load_high(self.high_path.as_deref());
+        let high = match load_high(self.high_path.as_deref()) {
+            Ok(h) => h,
+            Err(e) => {
+                // fail closed: nothing is fetched until the file is mended or removed by hand. Each
+                // new list tries again, so a fixed file takes effect at the next Welcome or Travel.
+                crate::note!("packs: {e}; no pack is fetched until it is fixed or removed");
+                return;
+            }
+        };
         match PackFetch::new(uses.to_vec(), Trust { official, list: None }, high, wanted_for(px, fmt), BUDGET) {
             Ok(f) => self.fetch = Some(f),
             Err(e) => crate::note!("packs: {e}"),
@@ -539,8 +631,11 @@ impl PackDriver {
         let PackDriver { fetcher, cache, high_path, fetch, reported, .. } = self;
         let Some(f) = fetch.as_mut() else { return };
         let p = f.poll(&mut **fetcher, &mut **cache);
-        if f.high_water_changed() && let Some(path) = high_path.as_ref() {
-            write_later(path.clone(), f.high_water().to_text().into_bytes());
+        if f.high_water_changed()
+            && let Some(path) = high_path.as_ref()
+            && let Err(e) = write_now(path, f.high_water().to_text().as_bytes())
+        {
+            crate::note!("packs: the high-water file can't be written ({e}); its marks are kept in memory");
         }
         if p.done && !*reported {
             *reported = true;
@@ -565,28 +660,52 @@ pub fn drive_packs(
     driver.poll();
 }
 
-/// The desktop's cache: one file per hash in `dir`. A file is checked when it is read, so a damaged
-/// copy is deleted and fetched again (resource-packs.md, section 9).
+/// The desktop's cache: one file per hash in `dir`. Reads run on a thread (as the fetcher's do), and
+/// what comes back is not hashed here: the caller's `check_file` does that once, and a copy that
+/// fails it is fetched again and written over (resource-packs.md, section 9).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct DiskCache {
     dir: PathBuf,
+    answers: CacheAnswers,
+}
+
+/// The reads' answers, by hash: `None` for no copy. Shared with the threads that read.
+#[cfg(not(target_arch = "wasm32"))]
+type CacheAnswers = std::sync::Arc<std::sync::Mutex<Mailbox<[u8; 32], Option<Vec<u8>>>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DiskCache {
+    pub fn new(dir: PathBuf) -> DiskCache {
+        DiskCache { dir, answers: Default::default() }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Cache for DiskCache {
-    fn get(&mut self, hash: &[u8; 32]) -> Option<Vec<u8>> {
+    fn request(&mut self, hash: &[u8; 32], max_bytes: u64) {
         let path = self.dir.join(key_hex(hash));
-        let bytes = std::fs::read(&path).ok()?;
-        if blake3::hash(&bytes).as_bytes() == hash {
-            return Some(bytes);
-        }
-        crate::note!("packs: a cached file is damaged; it is fetched again");
-        let _ = std::fs::remove_file(&path);
-        None
+        let answers = self.answers.clone();
+        let hash = *hash;
+        let epoch = answers.lock().unwrap_or_else(|e| e.into_inner()).epoch();
+        std::thread::spawn(move || {
+            let bytes = std::fs::File::open(&path).ok().and_then(|f| {
+                let mut out = Vec::new();
+                f.take(max_bytes).read_to_end(&mut out).ok().map(|_| out)
+            });
+            answers.lock().unwrap_or_else(|e| e.into_inner()).put(epoch, hash, bytes);
+        });
+    }
+
+    fn take(&mut self, hash: &[u8; 32]) -> Option<Option<Vec<u8>>> {
+        self.answers.lock().unwrap_or_else(|e| e.into_inner()).take(hash)
     }
 
     fn put(&mut self, hash: &[u8; 32], bytes: &[u8]) {
         write_later(self.dir.join(key_hex(hash)), bytes.to_vec());
+    }
+
+    fn forget(&mut self) {
+        self.answers.lock().unwrap_or_else(|e| e.into_inner()).forget();
     }
 }
 
@@ -594,16 +713,20 @@ impl Cache for DiskCache {
 pub struct NoCache;
 
 impl Cache for NoCache {
-    fn get(&mut self, _hash: &[u8; 32]) -> Option<Vec<u8>> {
-        None
+    fn request(&mut self, _hash: &[u8; 32], _max_bytes: u64) {}
+
+    fn take(&mut self, _hash: &[u8; 32]) -> Option<Option<Vec<u8>>> {
+        Some(None)
     }
 
     fn put(&mut self, _hash: &[u8; 32], _bytes: &[u8]) {}
+
+    fn forget(&mut self) {}
 }
 
 /// Writes `bytes` to `path` on a thread, so the frame does not wait for the disk. The bytes go to a
-/// `.tmp` file first and are renamed into place. Two writes of one name can share the temporary
-/// file; the file is then damaged, and the check on read deletes it.
+/// `.tmp` file first and are renamed into place. Used for cache copies only: two writes of one name
+/// can share the temporary file, which leaves a damaged copy that the check on read refuses.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_later(path: PathBuf, bytes: Vec<u8>) {
     std::thread::spawn(move || {
@@ -618,9 +741,27 @@ fn write_later(path: PathBuf, bytes: Vec<u8>) {
     });
 }
 
-/// No threads and no disk in the browser: nothing calls this there.
+/// Writes the high-water file: a temporary name of its own, then a rename, so a reader never sees a
+/// half file. It runs on the frame, since it is a few bytes and written only when a mark moves; two
+/// writes cannot share a temporary file, so the last one written is the file that stays.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_now(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder for it"))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// The browser writes no high-water file (its driver has no path for one).
 #[cfg(target_arch = "wasm32")]
-fn write_later(_path: PathBuf, _bytes: Vec<u8>) {}
+fn write_now(_path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+    Ok(())
+}
 
 /// Whether packs may not be fetched from `ip` (resource-packs.md, section 10): loopback, private,
 /// link-local, unique-local, carrier-grade NAT, unspecified, multicast and broadcast, also in their
@@ -817,18 +958,35 @@ mod state {
             }
             self.answers.remove(url)
         }
+
+        fn forget(&mut self) {
+            self.answers.clear();
+        }
     }
 
+    /// The files kept in memory; a read is answered at once.
     #[derive(Default)]
-    struct Mem(HashMap<[u8; 32], Vec<u8>>);
+    struct Mem {
+        files: HashMap<[u8; 32], Vec<u8>>,
+        asked: HashMap<[u8; 32], Option<Vec<u8>>>,
+    }
 
     impl Cache for Mem {
-        fn get(&mut self, hash: &[u8; 32]) -> Option<Vec<u8>> {
-            self.0.get(hash).cloned()
+        fn request(&mut self, hash: &[u8; 32], max_bytes: u64) {
+            let found = self.files.get(hash).map(|b| b[..(b.len() as u64).min(max_bytes) as usize].to_vec());
+            self.asked.insert(*hash, found);
+        }
+
+        fn take(&mut self, hash: &[u8; 32]) -> Option<Option<Vec<u8>>> {
+            self.asked.remove(hash)
         }
 
         fn put(&mut self, hash: &[u8; 32], bytes: &[u8]) {
-            self.0.insert(*hash, bytes.to_vec());
+            self.files.insert(*hash, bytes.to_vec());
+        }
+
+        fn forget(&mut self) {
+            self.asked.clear();
         }
     }
 
@@ -976,7 +1134,7 @@ mod state {
         assert_eq!(run(&mut f, &mut fake, &mut cache).ready, 1);
         assert!(fake.was_asked(&file_url(A, good)).is_some());
         assert_eq!(read_back(&p, "data/one.json"), Some(good.to_vec()));
-        assert_eq!(cache.0.get(blake3::hash(good).as_bytes()), Some(&good.to_vec()));
+        assert_eq!(cache.files.get(blake3::hash(good).as_bytes()), Some(&good.to_vec()));
     }
 
     #[test]
@@ -1253,24 +1411,80 @@ mod state {
     }
 }
 
+/// Waits for the read of `hash` (a thread's answer) and gives what it found.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn disk_answer(cache: &mut DiskCache, hash: &[u8; 32]) -> Option<Vec<u8>> {
+    for _ in 0..10_000 {
+        if let Some(answer) = cache.take(hash) {
+            return answer;
+        }
+        std::thread::yield_now();
+    }
+    panic!("the cache read did not answer");
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod disk {
     use super::*;
 
     #[test]
-    fn a_damaged_cached_file_is_deleted_and_a_good_one_is_read() {
+    fn the_disk_cache_gives_back_the_copy_as_it_is_and_none_for_a_miss() {
         let dir = std::env::temp_dir().join(format!("vox-packs-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let good: &[u8] = b"{\"a\":1}";
         let hash = *blake3::hash(good).as_bytes();
-        let mut cache = DiskCache { dir: dir.clone() };
+        let mut cache = DiskCache::new(dir.clone());
         std::fs::write(dir.join(key_hex(&hash)), good).unwrap();
-        assert_eq!(cache.get(&hash), Some(good.to_vec()));
-        // the same name, other bytes: refused, and the file is gone
-        std::fs::write(dir.join(key_hex(&hash)), b"{\"a\":9}").unwrap();
-        assert_eq!(cache.get(&hash), None);
-        assert!(!dir.join(key_hex(&hash)).exists());
+        cache.request(&hash, 1 << 20);
+        assert_eq!(disk_answer(&mut cache, &hash), Some(good.to_vec()));
+        // the read is capped: a longer copy gives its first bytes, and the caller's check refuses it
+        cache.request(&hash, 3);
+        assert_eq!(disk_answer(&mut cache, &hash), Some(good[..3].to_vec()));
+        // no copy at all
+        let other = *blake3::hash(b"other").as_bytes();
+        cache.request(&other, 1 << 20);
+        assert_eq!(disk_answer(&mut cache, &other), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_high_water_file_missing_is_none_and_damaged_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("vox-packs-hw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("high-water.txt");
+        assert!(load_high(Some(path.as_path())).is_ok_and(|h| h == HighWater::default()));
+        std::fs::write(&path, "not a mark file\n").unwrap();
+        assert!(load_high(Some(path.as_path())).is_err());
+        assert!(load_high(None).is_ok_and(|h| h == HighWater::default()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_high_water_write_replaces_the_file() {
+        let dir = std::env::temp_dir().join(format!("vox-packs-write-{}", std::process::id()));
+        let path = dir.join("high-water.txt");
+        write_now(&path, b"one\n").unwrap();
+        write_now(&path, b"two\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod mailbox {
+    use super::*;
+
+    #[test]
+    fn an_answer_to_a_forgotten_request_is_dropped() {
+        let mut m: Mailbox<u8, u8> = Mailbox::default();
+        let old = m.epoch();
+        m.forget();
+        m.put(old, 1, 9);
+        assert_eq!(m.take(&1), None);
+        let now = m.epoch();
+        m.put(now, 1, 7);
+        assert_eq!(m.take(&1), Some(7));
+        assert_eq!(m.take(&1), None);
     }
 }
 

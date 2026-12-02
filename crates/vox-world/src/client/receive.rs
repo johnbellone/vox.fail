@@ -380,11 +380,9 @@ pub fn receive(
                         w.status = if w.travel.is_some() { format!("Can't reach the world: {why}") } else { why };
                         w.ready = false;
                     }
+                    // the list stays until the new world's Welcome replaces it: a trip that fails
+                    // and goes back to the old world is Welcomed again with the same list
                     ToClient::Travel { url, ticket, arrive, motion, frame } => {
-                        // the world left behind is no longer named: the driver forgets its files
-                        if let Some(wp) = worlds.as_mut() {
-                            wp.0.clear();
-                        }
                         w.travelled(&url, ticket, arrive, motion, frame)
                     }
                     // what a doorway shows about where it leads: kept by name for its look and for
