@@ -680,8 +680,8 @@ sensors) and are pure rules in `vox-core::circuit`:
 - **Two limits, and what happens at each.** (1) A chunk holds at most `MAX_STATES_PER_CHUNK`
   (4096) states of all kinds together (`state.rs`). A long wire, with snow and wet states in the
   same chunk, can fill it, and `kindle` then refuses. The solver treats a refused cell as not
-  charged in that solve, so the network stops at the full chunk, and it says so once with
-  `crate::note!` (not on every tick). (2) Timers are not saved: a relay's pending output, a
+  charged in that solve, so the refused cells stay uncharged; cells past them in another chunk can
+  still charge. The server logs it once to stderr (not on every tick). (2) Timers are not saved: a relay's pending output, a
   button's release and a plate's check are in memory. On open they are not restored: every relay
   and plate is read from its inputs as if just placed, so a delay starts again, and a pressed button is
   released. A clock made of inverters starts by itself (an inverter
@@ -695,12 +695,22 @@ measures it). Its block id changes are ordinary `Applied` edits. `Kind::from_u8`
 a kind the build does not know, so an older client would skip `Charged`; the protocol goes to 15
 anyway because the palette, `Use` and shapes make an older client wrong in other ways.
 
-**Drawing.** A charged block draws lit: a spare face bit (bit 5 of the packed face, if free; to
-check) means "charged", and `block.wesl` adds the material's glow to a charged face. The
-chunk remeshes when a cell's `Charged` changes, as for char, snow and wet (`state_marks` in the
-client). Lamps, wires and gates light this way; doors and levers show their state by their id.
-Sounds: real CC0 recordings only (AGENTS.md hard constraints); the lead sources them and the
-bead only wires them in.
+**Drawing.** A charged block draws lit. Face bit 6 of the packed face means "charged"
+(`CHARGED_BIT` in `blocks.rs`; bit 5 is the shaped flag). `with_mood` sets it from the cell's
+`Charged` state (`state_mood` in `client/chunks.rs`), and the chunk remeshes when a charge turns
+on or off, as for char, snow and wet (`state_marks`; a stronger charge is the same bit).
+`block_vertex.wesl` folds it into the vertex colour's blue, with the sky flag. `block.wesl` then
+lights a charged face: a material with a glow mask (a lamp, a lantern) adds its glow at
+`CHARGED_GLOW` (3.0) where the mask is; any other material (wire, stone, a gate) is only warmed by
+`CHARGED_WARM` (0.6) of its own colour, so its texture still reads. A flat warm light over every
+face washed the texture out. The switch lamp has its own material, `switch_lamp_brass`: a copy of
+`lamp_brass` with glow 0.0, so it is dark until it is charged. Doors and levers show their state
+by their id.
+Sounds: four real CC0 recordings from ESC-50, credited in `assets/sounds/README.md`: a door, gate
+or trapdoor (`door_creak.wav`), a lever (`lever_click.wav`), a button pressed (`button_click.wav`),
+and a pressure plate pressed (`thud.wav`, which the giant tomato also uses). `blocks.rs` sets which
+one each block plays and `works_sound.rs` plays it. The official pack (`tools/assets/pack_official.sh`)
+and `deploy/steam/client-assets.txt` ship all four.
 
 ## 9. Charged and reactions (P8)
 

@@ -246,4 +246,19 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert!(got[0].1 > 0.0 && got[0].1 < LOUD, "quieter than full at {}", got[0].1);
     }
+
+    /// The four recordings the toggles name must be there and decode with the loader's reader. A
+    /// bad or missing file would otherwise show only at run time, as silence.
+    #[test]
+    fn every_recording_the_toggles_name_decodes() {
+        let dir = crate::files::base().join("assets");
+        for sound in ["sounds/door_creak.wav", "sounds/lever_click.wav", "sounds/button_click.wav", "sounds/thud.wav"] {
+            let bytes = std::fs::read(dir.join(sound)).unwrap_or_else(|e| panic!("{sound}: {e}"));
+            let (rate, samples) = avatar_voice::wav::decode_wav_mono(&bytes).unwrap_or_else(|e| panic!("{sound}: {e}"));
+            let secs = samples.len() as f64 / rate.max(1) as f64;
+            assert!(rate >= 8000, "{sound}: a rate of {rate}");
+            // ESC-50 clips are five seconds at most, and these are trimmed from them
+            assert!(secs > 0.0 && secs <= 5.0, "{sound}: {secs:.2} s");
+        }
+    }
 }

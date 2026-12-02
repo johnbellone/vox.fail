@@ -1562,7 +1562,8 @@ impl WorldState {
                         continue;
                     }
                     charges += 1;
-                    // a full chunk refuses the state: the cell is not charged; the solver offers it again
+                    // a full chunk refuses the state: this cell stays uncharged (cells past it in another
+                    // chunk can still charge); the solver offers it again
                     if !self.set_cell_state(cell, Kind::Charged, strength) {
                         refused += 1;
                     }

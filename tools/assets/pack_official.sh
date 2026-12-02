@@ -90,6 +90,10 @@ PLAN = [
 FILES = [
     ("assets/sounds/splat.wav", "sounds/splat.wav"),
     ("assets/sounds/pop.wav", "sounds/pop.wav"),
+    ("assets/sounds/door_creak.wav", "sounds/door_creak.wav"),
+    ("assets/sounds/lever_click.wav", "sounds/lever_click.wav"),
+    ("assets/sounds/button_click.wav", "sounds/button_click.wav"),
+    ("assets/sounds/thud.wav", "sounds/thud.wav"),
     ("assets/sounds/README.md", "sounds/readme.md"),
     ("data/props/README.md", "data/props/readme.md"),
 ]

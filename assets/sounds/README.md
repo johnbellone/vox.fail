@@ -8,7 +8,7 @@ github.com/karoldvl/ESC-50), using only clips whose Freesound originals are CC0 
 | splat.wav | tomato hits; the studio intro's ink drop | water_splash_10shots.wav (50623), vibe_crc |
 | pop.wav | confetti; the studio intro's red dot | Soda Can Open.aif (144031), timgormly |
 | knock.wav | a hat landing | Wood_Knocks_2.aif (103999), RutgerMuller |
-| thud.wav | giant tomato, landing from a hop | Footsteps in Factory Hall on Wood and Concrete.wav (155858), RutgerMuller |
+| thud.wav | giant tomato, landing from a hop; a pressure plate pressed | Footsteps in Factory Hall on Wood and Concrete.wav (155858), RutgerMuller |
 | door_creak.wav | a door, gate or trapdoor opening or shutting | creaking door.wav (173568), Bratok999 |
 | lever_click.wav | a lever flipped | 003_click.wav (152964), JL_barrett |
 | button_click.wav | a button pressed | Mouse Click 7.wav (155556), BigKahuna360 |
