@@ -40,6 +40,7 @@ pub mod predict;
 pub mod ray;
 pub mod relief;
 pub mod rescale;
+pub mod shape;
 pub mod state;
 pub mod sweep;
 pub mod terrain;
