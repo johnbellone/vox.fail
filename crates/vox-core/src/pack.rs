@@ -17,6 +17,13 @@
 //! key succeeds which. It is signed by the official key, offline, in the same shape as a pack
 //! file ([`PublisherList`], [`sign_list`], [`verify_list`]); [`Trust`] answers the trust questions
 //! (keys, successions, pack-name prefixes, freshness) from it. Time is passed in, never read.
+//!
+//! A world names the packs it wants as [`PackRef`]s, read from its settings by
+//! [`refs_from_settings`]. [`accepts`] decides whether a verified manifest satisfies one,
+//! [`HighWater`] keeps the highest version accepted for each publisher's pack, and [`check_deps`]
+//! checks that a loaded set is complete. Fetching and choosing the newest version are not here.
+
+use std::collections::BTreeMap;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -661,6 +668,263 @@ impl Trust {
     }
 }
 
+/// The most packs a world loads, `vox` included (resource-packs.md section 6, proposed).
+pub const MAX_WORLD_PACKS: usize = 16;
+/// The most `urls` one reference lists (section 6, proposed).
+pub const MAX_REF_URLS: usize = 4;
+/// The longest reference URL, in bytes (section 6, proposed).
+pub const MAX_REF_URL_BYTES: usize = 256;
+/// The most packs on one dependency chain, the top pack included (section 6, proposed; the
+/// document does not say whether it counts the top pack, and this reads it so).
+pub const MAX_DEPTH: usize = 4;
+/// The most bytes [`HighWater::from_text`] reads. A full table of [`MAX_MARKS`] lines is about 450 KB.
+pub const MAX_MARK_BYTES: usize = 1 << 19;
+/// The most (publisher, name) marks one table holds.
+pub const MAX_MARKS: usize = 4096;
+
+/// A pack a world names: the key that publishes it, its name, the oldest version it accepts, an
+/// optional pin to one exact signed file, and where to fetch it (resource-packs.md section 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackRef {
+    pub name: String,
+    /// Ed25519 public key
+    pub publisher: [u8; 32],
+    pub min_version: u32,
+    pub pin: Option<PackId>,
+    pub urls: Vec<String>,
+}
+
+/// One entry of a world's `packs` key as written. Unknown keys are refused, so a typo in a
+/// reference is an error rather than a silently ignored pin.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRef {
+    name: String,
+    publisher: String,
+    #[serde(default)]
+    min_version: u32,
+    pin: Option<String>,
+    #[serde(default)]
+    urls: Vec<String>,
+}
+
+/// A reference to an official pack: any version, from the built-in official host (no `urls`).
+fn official_ref(name: &str, official: &[u8; 32]) -> PackRef {
+    PackRef { name: name.into(), publisher: *official, min_version: 0, pin: None, urls: Vec::new() }
+}
+
+/// The references a world's settings name. `json` is `Settings::json`, the level's `world` object
+/// as text.
+///
+/// With no `packs` key the world gets the official default: `vox` and `vox-textures`, any version.
+/// Otherwise the listed packs are read, and `vox` is added first when the list leaves it out,
+/// since every palette's bare names are its blocks. `official` is the key that publishes the
+/// official packs (the built-in key, passed in until step R2.4 builds it in).
+///
+/// Refused: a key or pin that is not 64 lower-case hex digits, a name outside [`check_name`], a
+/// URL that is not `https` (no `http`, not even to loopback: local play is the fetch layer's
+/// business), a URL over [`MAX_REF_URL_BYTES`] or with spaces or control characters, more than
+/// [`MAX_REF_URLS`] URLs in one reference, more than [`MAX_WORLD_PACKS`] packs in all, the same
+/// name listed twice, and any unknown key in a reference.
+pub fn refs_from_settings(json: &str, official: &[u8; 32]) -> Result<Vec<PackRef>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("the world's settings are not JSON: {e}"))?;
+    let obj = v.as_object().ok_or("the world's settings are not a JSON object")?;
+    let Some(packs) = obj.get("packs") else {
+        return Ok(vec![official_ref("vox", official), official_ref("vox-textures", official)]);
+    };
+    let items = packs.as_array().ok_or("the world's packs must be a list")?;
+    // checked before any reference is read, so a long list costs nothing
+    if items.len() > MAX_WORLD_PACKS {
+        return Err(format!("a world lists at most {MAX_WORLD_PACKS} packs"));
+    }
+    let mut refs: Vec<PackRef> = Vec::with_capacity(items.len() + 1);
+    for item in items {
+        let raw: RawRef =
+            serde_json::from_value(item.clone()).map_err(|e| format!("a pack reference is wrong: {e}"))?;
+        let r = ref_from_raw(raw)?;
+        if refs.iter().any(|q| q.name == r.name) {
+            return Err(format!("the world lists {} twice", r.name));
+        }
+        refs.push(r);
+    }
+    if !refs.iter().any(|r| r.name == "vox") {
+        refs.insert(0, official_ref("vox", official));
+    }
+    if refs.len() > MAX_WORLD_PACKS {
+        return Err(format!("a world loads at most {MAX_WORLD_PACKS} packs, vox included"));
+    }
+    Ok(refs)
+}
+
+fn ref_from_raw(raw: RawRef) -> Result<PackRef, String> {
+    check_name(&raw.name)?;
+    let publisher = key_from_hex(&raw.publisher)?;
+    let pin = raw.pin.as_deref().map(PackId::from_hex).transpose()?;
+    if raw.urls.len() > MAX_REF_URLS {
+        return Err(format!("a pack reference lists at most {MAX_REF_URLS} urls"));
+    }
+    for url in &raw.urls {
+        check_ref_url(url)?;
+    }
+    Ok(PackRef { name: raw.name, publisher, min_version: raw.min_version, pin, urls: raw.urls })
+}
+
+fn check_ref_url(url: &str) -> Result<(), String> {
+    if url.len() > MAX_REF_URL_BYTES {
+        return Err(format!("a pack url is at most {MAX_REF_URL_BYTES} bytes"));
+    }
+    let rest = url.strip_prefix("https://").unwrap_or("");
+    if rest.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("a pack url is https:// with no spaces or control characters".into());
+    }
+    Ok(())
+}
+
+/// Whether a verified manifest satisfies a reference. It must be published by the reference's
+/// key, or by a key that succeeds it (section 5); that key must be trusted now (a revoked key
+/// fails here even if the file verified earlier); the manifest's name must be the reference's and
+/// a name its publisher may use (section 7). Then either the file is the pinned one (a pin
+/// overrides `min_version`), or, with no pin, its version is at least `min_version`.
+pub fn accepts(r: &PackRef, v: &Verified, trust: &Trust) -> Result<(), String> {
+    let from = v.manifest.publisher;
+    if from != r.publisher && !trust.speaks_for(&r.publisher, &from) {
+        return Err(format!("{} is not published by the key the world names", r.name));
+    }
+    if !trust.trusts(&from) {
+        return Err(format!("{}'s publisher is not trusted now", r.name));
+    }
+    if v.manifest.name != r.name {
+        return Err(format!("the pack is {}, not {}", v.manifest.name, r.name));
+    }
+    if !trust.name_ok(&from, &r.name) {
+        return Err(format!("{} is not a name its publisher may use", r.name));
+    }
+    match r.pin {
+        Some(pin) if v.id != pin => Err(format!("{} is not the pinned file", r.name)),
+        Some(_) => Ok(()),
+        None if v.manifest.version < r.min_version => Err(format!(
+            "{} is version {}; the world needs {} or later",
+            r.name, v.manifest.version, r.min_version
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The highest version of each `(publisher, name)` this process has verified and accepted
+/// (resource-packs.md section 4). It defends a world with no `packs` key, which takes the official
+/// packs at any version: a host cannot roll a client back to an older signed manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HighWater {
+    marks: BTreeMap<([u8; 32], String), u32>,
+}
+
+impl HighWater {
+    /// Refuses a manifest whose version is below the mark of its `(publisher, name)`. A pin does
+    /// not get round this: a pinned file below the mark is refused too.
+    pub fn check(&self, v: &Verified) -> Result<(), String> {
+        let mark = self.marks.get(&(v.manifest.publisher, v.manifest.name.clone())).copied().unwrap_or(0);
+        if v.manifest.version < mark {
+            return Err(format!(
+                "{} is version {}; this build has accepted version {mark}",
+                v.manifest.name, v.manifest.version
+            ));
+        }
+        Ok(())
+    }
+
+    /// Moves the mark up to this manifest's version, never down. Call it only after [`check`] has
+    /// passed and the pack was accepted.
+    ///
+    /// [`check`]: HighWater::check
+    pub fn note(&mut self, v: &Verified) {
+        let mark = self.marks.entry((v.manifest.publisher, v.manifest.name.clone())).or_insert(0);
+        *mark = (*mark).max(v.manifest.version);
+    }
+
+    /// The marks as text: one `<publisher hex> <name> <version>` line each, sorted. The caller
+    /// writes it to disk; [`HighWater::from_text`] reads it back.
+    pub fn to_text(&self) -> String {
+        self.marks.iter().map(|((key, name), v)| format!("{} {name} {v}\n", key_hex(key))).collect()
+    }
+
+    /// Reads [`HighWater::to_text`]'s form back. The text is untrusted: its size and line count
+    /// are capped, each line is checked, and the text must be exactly what `to_text` would write
+    /// (sorted, no repeats, no stray spaces), so a damaged or hand-edited file is refused.
+    pub fn from_text(text: &str) -> Result<HighWater, String> {
+        if text.len() > MAX_MARK_BYTES {
+            return Err(format!("the high-water file is {} bytes; at most {MAX_MARK_BYTES} are allowed", text.len()));
+        }
+        let mut hw = HighWater::default();
+        for line in text.lines() {
+            if hw.marks.len() >= MAX_MARKS {
+                return Err(format!("the high-water file holds more than {MAX_MARKS} marks"));
+            }
+            let mut parts = line.split(' ');
+            let (Some(key), Some(name), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err("a high-water line is: publisher name version".into());
+            };
+            let key = key_from_hex(key)?;
+            check_name(name)?;
+            let version: u32 = version.parse().map_err(|_| "a high-water version is a number".to_string())?;
+            hw.marks.insert((key, name.to_string()), version);
+        }
+        if hw.to_text() != text {
+            return Err("the high-water file is not in its canonical form".into());
+        }
+        Ok(hw)
+    }
+}
+
+/// Checks the packs a world loads together, each a [`Verified`] file: every dependency a pack
+/// names is in the set with at least its `min_version`, no chain is deeper than [`MAX_DEPTH`],
+/// no pack depends on itself through others, and no (publisher, name) is in the set twice.
+pub fn check_deps(packs: &[Verified]) -> Result<(), String> {
+    for (i, p) in packs.iter().enumerate() {
+        let dup = packs[..i]
+            .iter()
+            .any(|q| q.manifest.publisher == p.manifest.publisher && q.manifest.name == p.manifest.name);
+        if dup {
+            return Err(format!("{} is loaded twice", p.manifest.name));
+        }
+    }
+    for i in 0..packs.len() {
+        visit(packs, i, &mut Vec::new())?;
+    }
+    Ok(())
+}
+
+/// Walks the dependencies of `packs[i]`. `path` holds the packs above it on this walk, so a
+/// pack that is already there is a cycle. Each step is bounded by [`MAX_DEPTH`], so the walk
+/// stops early on a long chain and the recursion stays short. Every path is walked, not just the
+/// first one to reach a pack, so a deep chain is not hidden behind a shallow one.
+fn visit(packs: &[Verified], i: usize, path: &mut Vec<usize>) -> Result<(), String> {
+    if path.contains(&i) {
+        return Err(format!("{} depends on itself through other packs", packs[i].manifest.name));
+    }
+    if path.len() >= MAX_DEPTH {
+        return Err(format!("a chain of packs is deeper than {MAX_DEPTH}"));
+    }
+    path.push(i);
+    let m = &packs[i].manifest;
+    for d in &m.depends {
+        let j = packs
+            .iter()
+            .position(|q| q.manifest.name == d.name && q.manifest.publisher == d.publisher)
+            .ok_or_else(|| format!("{} needs {}, which the world does not list", m.name, d.name))?;
+        if packs[j].manifest.version < d.min_version {
+            return Err(format!(
+                "{} needs {} version {} or later; the world has {}",
+                m.name, d.name, d.min_version, packs[j].manifest.version
+            ));
+        }
+        visit(packs, j, path)?;
+    }
+    path.pop();
+    Ok(())
+}
+
 #[cfg(test)]
 mod manifest {
     use super::*;
@@ -1141,5 +1405,244 @@ mod trust {
         assert!(decode_list(&trailing).unwrap_err().contains("after"));
         // over the size cap
         assert!(verify_list(&vec![0u8; MAX_LIST_BYTES + 1], &key_of(&official())).is_err());
+    }
+}
+
+#[cfg(test)]
+mod refs {
+    use super::*;
+    use crate::auth::key_from_seed;
+
+    const ISSUED: u64 = 1_800_000_000;
+
+    fn official() -> SigningKey {
+        key_from_seed([30; 32])
+    }
+
+    fn acme() -> SigningKey {
+        key_from_seed([31; 32])
+    }
+
+    fn key_of(k: &SigningKey) -> [u8; 32] {
+        k.verifying_key().to_bytes()
+    }
+
+    /// A trust that holds a verified list approving `acme` (prefix `acme`).
+    fn trust_with_acme() -> Trust {
+        let l = PublisherList {
+            serial: 1,
+            issued: ISSUED,
+            publishers: vec![Publisher { name: "acme".into(), key: key_of(&acme()), prefix: "acme".into() }],
+            revoked: vec![],
+            successions: vec![],
+        };
+        let bytes = sign_list(&l, &official()).unwrap();
+        Trust { official: key_of(&official()), list: Some(verify_list(&bytes, &key_of(&official())).unwrap()) }
+    }
+
+    fn manifest(name: &str, version: u32, publisher: &SigningKey, depends: Vec<Depend>) -> Manifest {
+        Manifest {
+            format: FORMAT,
+            name: name.into(),
+            version,
+            publisher: key_of(publisher),
+            depends,
+            entries: vec![],
+            mirrors: vec![],
+        }
+    }
+
+    /// The signed file for `m`, verified. Trust is checked separately by `accepts`.
+    fn verified(m: &Manifest, k: &SigningKey) -> Verified {
+        verify(&sign(m, k), |_| true).unwrap()
+    }
+
+    fn reference(name: &str, publisher: &SigningKey, min_version: u32) -> PackRef {
+        PackRef { name: name.into(), publisher: key_of(publisher), min_version, pin: None, urls: vec![] }
+    }
+
+    fn settings(packs: serde_json::Value) -> String {
+        serde_json::json!({ "packs": packs }).to_string()
+    }
+
+    fn acme_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({ "name": name, "publisher": key_hex(&key_of(&acme())) })
+    }
+
+    #[test]
+    fn an_older_version_than_the_minimum_is_refused() {
+        let v2 = verified(&manifest("acme-castle", 2, &acme(), vec![]), &acme());
+        let t = trust_with_acme();
+        assert!(accepts(&reference("acme-castle", &acme(), 3), &v2, &t).is_err());
+        assert!(accepts(&reference("acme-castle", &acme(), 2), &v2, &t).is_ok());
+    }
+
+    #[test]
+    fn a_pin_to_another_id_is_refused() {
+        let v1 = verified(&manifest("acme-castle", 1, &acme(), vec![]), &acme());
+        let v2 = verified(&manifest("acme-castle", 2, &acme(), vec![]), &acme());
+        let t = trust_with_acme();
+        let mut r = reference("acme-castle", &acme(), 0);
+        r.pin = Some(v2.id);
+        assert!(accepts(&r, &v1, &t).is_err());
+        assert!(accepts(&r, &v2, &t).is_ok());
+        // a pin overrides min_version: the pinned file is accepted whatever min_version says
+        r.min_version = 9;
+        assert!(accepts(&r, &v2, &t).is_ok());
+    }
+
+    #[test]
+    fn a_missing_dependency_is_refused() {
+        let base = verified(&manifest("acme-base", 2, &acme(), vec![]), &acme());
+        let dep = Depend { name: "acme-base".into(), publisher: key_of(&acme()), min_version: 2 };
+        let castle = verified(&manifest("acme-castle", 1, &acme(), vec![dep]), &acme());
+        assert!(check_deps(std::slice::from_ref(&castle)).is_err());
+        assert!(check_deps(&[castle.clone(), base.clone()]).is_ok());
+        // a dependency present but below its minimum version
+        let old_base = verified(&manifest("acme-base", 1, &acme(), vec![]), &acme());
+        assert!(check_deps(&[castle, old_base]).is_err());
+    }
+
+    #[test]
+    fn a_cycle_is_refused() {
+        let to_b = Depend { name: "acme-b".into(), publisher: key_of(&acme()), min_version: 0 };
+        let to_a = Depend { name: "acme-a".into(), publisher: key_of(&acme()), min_version: 0 };
+        let a = verified(&manifest("acme-a", 1, &acme(), vec![to_b]), &acme());
+        let b = verified(&manifest("acme-b", 1, &acme(), vec![to_a]), &acme());
+        assert!(check_deps(&[a, b]).is_err());
+    }
+
+    #[test]
+    fn a_chain_deeper_than_the_cap_is_refused() {
+        // chain-1 depends on chain-2, and so on; `n` packs make a chain `n` deep
+        let chain = |n: usize| -> Vec<Verified> {
+            (1..=n)
+                .map(|i| {
+                    let deps = if i < n {
+                        vec![Depend { name: format!("acme-{}", i + 1), publisher: key_of(&acme()), min_version: 0 }]
+                    } else {
+                        vec![]
+                    };
+                    verified(&manifest(&format!("acme-{i}"), 1, &acme(), deps), &acme())
+                })
+                .collect()
+        };
+        assert!(check_deps(&chain(MAX_DEPTH)).is_ok());
+        assert!(check_deps(&chain(MAX_DEPTH + 1)).is_err());
+    }
+
+    #[test]
+    fn too_many_packs_five_urls_and_an_http_url_are_refused() {
+        let many: Vec<serde_json::Value> = (0..MAX_WORLD_PACKS).map(|i| acme_entry(&format!("acme-{i}"))).collect();
+        // 16 listed plus vox added makes 17
+        assert!(refs_from_settings(&settings(many.clone().into()), &key_of(&official())).is_err());
+        let mut sixteen = many;
+        sixteen.truncate(MAX_WORLD_PACKS - 1);
+        assert!(refs_from_settings(&settings(sixteen.into()), &key_of(&official())).is_ok());
+
+        let five = serde_json::json!({
+            "name": "acme-castle",
+            "publisher": key_hex(&key_of(&acme())),
+            "urls": ["https://a.example", "https://b.example", "https://c.example", "https://d.example", "https://e.example"]
+        });
+        assert!(refs_from_settings(&settings(vec![five].into()), &key_of(&official())).is_err());
+
+        let http = serde_json::json!({
+            "name": "acme-castle",
+            "publisher": key_hex(&key_of(&acme())),
+            "urls": ["http://127.0.0.1:8000/packs"]
+        });
+        assert!(refs_from_settings(&settings(vec![http].into()), &key_of(&official())).is_err());
+
+        let long = format!("https://{}", "a".repeat(MAX_REF_URL_BYTES));
+        let long_entry = serde_json::json!({
+            "name": "acme-castle",
+            "publisher": key_hex(&key_of(&acme())),
+            "urls": [long]
+        });
+        assert!(refs_from_settings(&settings(vec![long_entry].into()), &key_of(&official())).is_err());
+    }
+
+    #[test]
+    fn a_world_with_no_packs_key_gets_the_two_official_packs() {
+        let refs = refs_from_settings("{\"name\": \"void\"}", &key_of(&official())).unwrap();
+        let names: Vec<&str> = refs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["vox", "vox-textures"]);
+        for r in &refs {
+            assert_eq!(r.publisher, key_of(&official()));
+            assert_eq!(r.min_version, 0);
+            assert_eq!(r.pin, None);
+            assert!(r.urls.is_empty());
+        }
+    }
+
+    #[test]
+    fn vox_is_loaded_when_a_list_leaves_it_out() {
+        let refs = refs_from_settings(&settings(vec![acme_entry("acme-castle")].into()), &key_of(&official())).unwrap();
+        let vox: Vec<&PackRef> = refs.iter().filter(|r| r.name == "vox").collect();
+        assert_eq!(vox.len(), 1);
+        assert_eq!(vox[0].publisher, key_of(&official()));
+        assert!(refs.iter().any(|r| r.name == "acme-castle"));
+
+        // a listed vox is kept once, with the version the list gives
+        let with_vox = serde_json::json!({
+            "name": "vox",
+            "publisher": key_hex(&key_of(&official())),
+            "min_version": 3
+        });
+        let refs = refs_from_settings(&settings(vec![with_vox].into()), &key_of(&official())).unwrap();
+        assert_eq!(refs.iter().filter(|r| r.name == "vox").count(), 1);
+        assert_eq!(refs[0].min_version, 3);
+    }
+
+    #[test]
+    fn an_upper_case_key_is_refused() {
+        let upper = serde_json::json!({
+            "name": "acme-castle",
+            "publisher": key_hex(&key_of(&acme())).to_uppercase()
+        });
+        assert!(refs_from_settings(&settings(vec![upper].into()), &key_of(&official())).is_err());
+        let upper_pin = serde_json::json!({
+            "name": "acme-castle",
+            "publisher": key_hex(&key_of(&acme())),
+            "pin": "A".repeat(64)
+        });
+        assert!(refs_from_settings(&settings(vec![upper_pin].into()), &key_of(&official())).is_err());
+    }
+
+    #[test]
+    fn a_manifest_below_the_high_water_mark_is_refused_even_when_pinned() {
+        let v2 = verified(&manifest("acme-castle", 2, &acme(), vec![]), &acme());
+        let v3 = verified(&manifest("acme-castle", 3, &acme(), vec![]), &acme());
+        let t = trust_with_acme();
+        let mut hw = HighWater::default();
+        hw.note(&v3);
+        assert!(hw.check(&v2).is_err());
+        assert!(hw.check(&v3).is_ok());
+        // pinned to the old file: the reference accepts it, the mark still refuses it
+        let mut r = reference("acme-castle", &acme(), 0);
+        r.pin = Some(v2.id);
+        assert!(accepts(&r, &v2, &t).is_ok());
+        assert!(hw.check(&v2).is_err());
+        // the mark only goes up
+        hw.note(&v2);
+        assert!(hw.check(&v2).is_err());
+    }
+
+    #[test]
+    fn the_high_water_mark_survives_a_write_and_read_back() {
+        let v3 = verified(&manifest("acme-castle", 3, &acme(), vec![]), &acme());
+        let v2 = verified(&manifest("acme-castle", 2, &acme(), vec![]), &acme());
+        let mut hw = HighWater::default();
+        hw.note(&v3);
+        let text = hw.to_text();
+        let back = HighWater::from_text(&text).unwrap();
+        assert_eq!(back, hw);
+        assert!(back.check(&v2).is_err());
+        assert!(back.check(&v3).is_ok());
+        // damaged or hand-edited text is refused
+        assert!(HighWater::from_text("not a mark\n").is_err());
+        assert!(HighWater::from_text(&text.replace(" 3\n", " 03\n")).is_err());
+        assert!(HighWater::from_text(&format!("{text}{text}")).is_err());
     }
 }
