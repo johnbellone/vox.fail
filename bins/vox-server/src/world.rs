@@ -2418,6 +2418,10 @@ impl WorldState {
         let now = self.started.elapsed().as_secs_f64();
         let Some(p) = self.players.get(&conn) else { return };
         let (player, name, account, tx, at) = (p.id, p.name.clone(), p.account, p.tx.clone(), p.at);
+        // a world that refuses building says so before anyone is asked for rights (see `building_allowed`)
+        if !building_allowed(&self.applied) {
+            return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
+        }
         // who is judged, and as what: a guest is an editor only on a local `--editors-all` world
         // (judged as its local account, see `guest_account`); a signed-in account whose rights are
         // not known (the kept answer lasts EDITOR_CACHE) is asked of the directory, and the fill is
@@ -2793,6 +2797,11 @@ impl WorldState {
                 Ok(())
             }
             Edit::Build { node } => {
+                // a build (a node, a painted biome's regrow) changes blocks: never where building
+                // is off (Limbo)
+                if !building_allowed(&self.applied) {
+                    return Err(EntityWhy::Unavailable);
+                }
                 // advanced rights only, as every advanced edit; the node must be in reach (as a
                 // Put of it would be), and a world starts one build per BUILD_EVERY
                 if role != Role::Editor {
@@ -3021,7 +3030,11 @@ impl WorldState {
                 }
             }
             ToServer::Edit { id, cell, block } => {
-                let checked = if !p.bucket.take(now) {
+                // a world that refuses building answers before anything else is judged, and the
+                // player's edit budget is not spent (see `building_allowed`)
+                let checked = if !building_allowed(&self.applied) {
+                    Err(Why::Outside)
+                } else if !p.bucket.take(now) {
                     Err(Why::TooFast)
                 } else {
                     // the world's own checks first (bounds, palette), then reach, then plots
@@ -3850,6 +3863,53 @@ mod net_tests {
         (0..n).flat_map(|x| (0..n).map(move |z| [x, y, z])).collect()
     }
 
+    /// A world whose Settings entity says `json`, taken up as the entities are (see
+    /// `refresh_from_entities`).
+    fn open_with_settings(name: &str, json: &str) -> WorldState {
+        let mut s = open(name);
+        let seq = s.seq + 1;
+        let settings = Component::Settings(Settings { json: json.into() });
+        s.entities.put(seq, 0, "unit".into(), None, None, settings).expect("a settings entity");
+        s.seq = seq;
+        s.refresh_from_entities();
+        s
+    }
+
+    /// Everything waiting in a player's channel, decoded.
+    fn received(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                out.push(wire::decode(&b).unwrap());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn build_false_refuses_edits() {
+        let mut s = open_with_settings("build-false-edit", r#"{"build": false}"#);
+        let (conn, mut rx) = join(&mut s, AT);
+        edit(&mut s, conn, [1, 0, 1], 1);
+        assert_eq!(s.world.get([1, 0, 1]), 0, "the block stays");
+        let got = received(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::Refused { id: 0, why: Why::Outside })));
+    }
+
+    #[test]
+    fn build_false_refuses_fills() {
+        let mut s = open_with_settings("build-false-fill", r#"{"build": false}"#);
+        // a guest is an editor on a local `--editors-all` world, so only the setting refuses this fill
+        s.cfg.editors_all = true;
+        let (tx, mut rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Guest".into(), vec![], None, Some(AT), None);
+        s.message(1, ToServer::Fill { id: 50, min: [0, 1, 0], max: [3, 4, 3], block: 1, mode: edit::FillMode::Solid });
+        assert!(s.builds.is_empty(), "nothing is queued");
+        assert_eq!(s.world.get([0, 1, 0]), 0);
+        let got = received(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 50, why: EntityWhy::Unavailable })));
+    }
+
     #[test]
     fn placing_and_breaking_the_same_block_over_and_over_earns_nothing() {
         let mut s = open("loop");
@@ -4323,6 +4383,12 @@ fn settings_of(ents: &Entities) -> serde_json::Value {
         })
         .unwrap_or("{}");
     serde_json::from_str(json).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+/// May players build here? Only a Settings `"build": false` says no (Limbo, a place to wait and
+/// not to build, ADR 0007 decision 13). Any other value, or none, leaves building on.
+fn building_allowed(applied: &serde_json::Value) -> bool {
+    !matches!(applied.get("build"), Some(serde_json::Value::Bool(false)))
 }
 
 /// The world's objective, from its Objective entity (the first, if there are two).
