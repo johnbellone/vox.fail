@@ -938,8 +938,9 @@ struct Tiles {
 /// slot of its face name when that name is a material in the index (grass: a grass top, dirt
 /// sides); otherwise the block's `material` slot; otherwise slot 0. A face is drawn when the
 /// atlas has its tile or its name is a material; a material with no atlas tile has a zero rect.
-/// The glass, water, flame and avatar meshes read the rect, but they are only built for blocks
-/// whose tiles are in the atlas, so the zero rect never reaches them.
+/// The glass, water, flame and avatar meshes read the rect: `setup` keeps the atlas tiles of every
+/// face name that is not a material (or that still has its PNG), so glass, water and fire, which
+/// keep their tiles until P4.7, never meet a zero rect; a hand-built `rects` could.
 fn tiles(pal: &Palette, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> Vec<Tiles> {
     let mut out = vec![Tiles::default()];
     for d in &pal.defs {
@@ -1088,10 +1089,26 @@ pub fn setup(
     mut flame_mats: ResMut<Assets<FlameMaterial>>,
 ) {
     let base = crate::files::base();
+    // the material index (`data/materials.json`), read first: a face may name a material instead
+    // of an atlas tile (block-catalogue.md P4), and such a face needs no tile PNG
+    let index = match crate::files::read_string(&base.join("data/materials.json")) {
+        Some(text) => crate::materials::MaterialIndex::parse(&text).unwrap_or_else(|e| {
+            crate::note!("[blocks] {e}");
+            crate::materials::MaterialIndex::empty()
+        }),
+        None => crate::materials::MaterialIndex::empty(),
+    };
     let made = (|| -> Result<(Palette, Atlas), String> {
         let pal = Palette::load(&base.join("data/blocks.json"))?;
         let dir = base.join("assets/blocks/tiles");
-        let tiles = pal.tiles().into_iter().map(|t| load_tile(&dir, &t).map(|px| (t, px))).collect::<Result<Vec<_>, _>>()?;
+        // a name that is a material is skipped when it has no tile: the arrays draw it. The atlas
+        // still feeds glass, water and fire, which keep their tiles until the atlas is retired (P4.7)
+        let tiles = pal
+            .tiles()
+            .into_iter()
+            .filter(|t| index.slot(t).is_none() || crate::files::exists(&dir.join(format!("{t}.png"))))
+            .map(|t| load_tile(&dir, &t).map(|px| (t, px)))
+            .collect::<Result<Vec<_>, _>>()?;
         let atlas = build_atlas(&pal, &tiles);
         Ok((pal, atlas))
     })();
@@ -1104,13 +1121,6 @@ pub fn setup(
             let glow = images.add(image(a.glow, w, h, TextureFormat::Rgba8UnormSrgb));
             // the material arrays from the fallback PNGs (P2). Without the index or a PNG: one
             // dummy layer, and a note says why.
-            let index = match crate::files::read_string(&base.join("data/materials.json")) {
-                Some(text) => crate::materials::MaterialIndex::parse(&text).unwrap_or_else(|e| {
-                    crate::note!("[blocks] {e}");
-                    crate::materials::MaterialIndex::empty()
-                }),
-                None => crate::materials::MaterialIndex::empty(),
-            };
             let arrays = crate::materials::build_fallback_arrays(&index, &base.join("assets/blocks/materials")).unwrap_or_else(|e| {
                 crate::note!("[blocks] {e}");
                 crate::materials::dummy_arrays()
