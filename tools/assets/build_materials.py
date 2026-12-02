@@ -20,6 +20,7 @@ white, bright lights the brightest colours. An emission map always wins.
 
 A roughness mean (--roughness-mean, a number above 0 and at most 1, or the manifest's roughness_mean
 field when the flag is not given) scales the roughness map so its mean is that value, keeping its detail.
+
     python3 tools/assets/build_materials.py own --name glass_tint --seed 7 --kind tint
 
 The own kinds are noise from build_blocks.py (its fbm, voronoi and ramp), not from any game or photo.
@@ -1111,8 +1112,8 @@ def credits(manifest_path=materials.MANIFEST, out_path=CREDITS_OUT):
 # ---------------------------------------------------------------- fixture (P1.9)
 
 # The engine's test set: three materials made from our own noise, run through the same steps as the
-# real ones, so the engine's tests read what this tool builds and not data/materials.json (which is
-# empty until P4.2). fix_wood is noise too (seed 2), not a wood photo.
+# real ones, so the engine's tests read what this tool builds and not data/materials.json (which
+# changes with every material added). fix_wood is noise too (seed 2), not a wood photo.
 FIXTURE_OUT = ROOT / "crates" / "vox-world" / "testdata" / "materials"
 FIXTURE_MATERIALS = (("fix_stone", 1), ("fix_wood", 2), ("fix_glow", 3))
 FIXTURE_KIND = "stone_noise"

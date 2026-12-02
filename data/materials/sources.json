@@ -290,6 +290,7 @@
       "notes": "Top of the log block. ambientCG's tree-end photos (TreeEnd001-005) are single discs, not tileable, so this is a tileable pale wood with knots. It has no rings. Replace it if a tileable end-grain appears. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
       "overlay": null,
       "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
       "source": "ambientcg",
       "tileable": true
     },

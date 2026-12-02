@@ -11,6 +11,8 @@ All the block materials here are CC0 1.0 (no rights reserved). Each row names wh
 | concrete_grey | ambientcg | Concrete016 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | crystal_ice | ambientcg | Ice002 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | dirt_earth | ambientcg | Ground103 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
+| fire_hearth | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
+| glass_clear | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |
 | grass_meadow | ambientcg | Grass004 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | gravel_pebbles | ambientcg | Gravel023 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | lamp_brass | ambientcg | Metal042A | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
@@ -27,3 +29,4 @@ All the block materials here are CC0 1.0 (no rights reserved). Each row names wh
 | snow_fresh | ambientcg | Snow010A | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | stone_grey | ambientcg | Rock060 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
 | tile_white | ambientcg | Tiles107 | CC0-1.0 | [https://docs.ambientcg.com/license/](https://docs.ambientcg.com/license/) |
+| water_clear | own | made by tools/assets/build_materials.py from noise | CC0-1.0 | [https://creativecommons.org/publicdomain/zero/1.0/](https://creativecommons.org/publicdomain/zero/1.0/) |

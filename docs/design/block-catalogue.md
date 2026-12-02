@@ -854,7 +854,7 @@ Standing rules for every step:
    (the fixture build is stable across two runs and the index has three rows).
    Acceptance: `python3 tools/assets/test_materials.py && test -s
    crates/vox-world/testdata/materials/materials.json` -> `OK`, exit 0. The engine steps of P2
-   test against this set, not against `data/materials.json`, which is empty until P4.2 to P4.6.
+   test against this set, not against `data/materials.json`, which changes with every material added.
 10. **P1.10 Data map packing.**
    Depends on: P1.9.
    Read: `tools/assets/build_materials.py`; `tools/assets/test_materials.py`; section 4 "Packs";
