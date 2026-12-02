@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Orbit: a station 250 km above the planet, the world turning slowly beneath it.
 
-    the Hub          where you arrive: a deck under a glass dome open at its crown, its outer
-                     ring glass underfoot (the planet below), the Down
-                     Gate (back to the dark sea) on its west side
+    the Hub          where you arrive from Limbo: a deck under a glass dome open at its crown,
+                     its outer ring glass underfoot (the planet below), the Down Gate (back to
+                     the dark sea) on its west side and the Ember Gate (to the islands) on its east
     the Mast         an antenna mast and dish standing on the truss east of the Hub
     the Truss        a lattice spine running east and west, with a walkway along it
     the Arrays       four pairs of solar wings off the truss, dark cells in metal frames
@@ -145,14 +145,19 @@ def main():
         a = i / 8 * math.tau
         put(round(math.cos(a) * 6), -1, round(math.sin(a) * 6), "lamp")
     dome(0, 0, -1, 22)
-    # the Down Gate, west: a metal ring with lights, back to the dark sea
+    # the gates, west and east: a metal ring with lights each. The Down Gate (west) is back to
+    # the dark sea; the Ember Gate (east, its mirror) is to the islands
     gx = -12
-    for dz, top in ((-5, 14), (4, 14)):
-        box("metal", (gx, 0, dz), (gx, top, dz))
-    box("metal", (gx, 14, -5), (gx, 15, 4))
-    for y in (0, 5, 10):
-        put(gx, y, -5, "lumen")
-        put(gx, y, 4, "lumen")
+    # its mirror: the frame block that spans [11, 12), so its middle (11.5) mirrors the Down
+    # Gate's (-11.5)
+    ex = -gx - 1
+    for x in (gx, ex):
+        for dz, top in ((-5, 14), (4, 14)):
+            box("metal", (x, 0, dz), (x, top, dz))
+        box("metal", (x, 14, -5), (x, 15, 4))
+        for y in (0, 5, 10):
+            put(x, y, -5, "lumen")
+            put(x, y, 4, "lumen")
     # benches and a console facing the view south
     for x in (-6, 6):
         box("concrete", (x - 2, 0, 9), (x + 2, 0, 10))
@@ -226,10 +231,12 @@ def main():
     level = {
         "name": "Orbit",
         "about": "A station 250 km above the planet, which turns slowly beneath it: the Hub under its "
-                 "glass dome (where you arrive, with the Down Gate back to the dark sea), a truss east and "
-                 "west with solar wings and radiators, a habitat at each end, and a lander docked to the "
-                 "north. Black sky, hard sunlight, stars. Made by tools/assets/build_orbit.py.",
+                 "glass dome (the Down Gate back to the dark sea, the Ember Gate to the islands; you arrive "
+                 "here from Limbo), a truss east and west with solar wings and radiators, a habitat at each "
+                 "end, and a lander docked to the north. Black sky, hard sunlight, stars. "
+                 "Made by tools/assets/build_orbit.py.",
         "world": {
+            "biome": "space",
             "sky": "orbit",
             "time": 10.0,
             # no air, so no weather: the world server runs no simulation and sends none
@@ -237,6 +244,9 @@ def main():
             "portals": [
                 {"name": "sea", "at": [gx + 0.5, 0, 0], "axis": "x", "size": [8, 14], "level": "sea",
                  "url": ":7783", "arrive": [8.5, 0, 0], "yaw": 270},
+                # arrive at the islands' Pale Door (x -13.5, its matching point), facing east into the plaza
+                {"name": "islands", "at": [ex + 0.5, 0, 0], "axis": "x", "size": [8, 14], "level": "islands",
+                 "url": ":7782", "arrive": [-13.5, 0, 0], "yaw": 270},
             ],
             "hotbar": ["metal", "glass", "concrete", "tile", "pearl", "lamp", "lumen", "obsidian", "crystal"],
         },
