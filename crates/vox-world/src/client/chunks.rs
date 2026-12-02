@@ -257,14 +257,15 @@ pub fn wet_level(value: u16) -> u8 {
 
 /// Whether a state changing from `old` to `new` changes what the chunk's opaque mesh shows: the
 /// char level, the snow bit or the wet level. Burning draws in the fire overlay (no remesh);
-/// PlantChar is drawn by the plant (no remesh).
+/// PlantChar is drawn by the plant (no remesh). Charged does not draw yet (no remesh until its
+/// lit drawing step).
 pub fn state_marks(old: u16, new: u16, kind: vox_core::state::Kind) -> bool {
     use vox_core::state::Kind;
     match kind {
         Kind::Char => char_mood(old) != char_mood(new),
         Kind::Snow => (old > 0) != (new > 0),
         Kind::Wet => wet_level(old) != wet_level(new),
-        Kind::Burning | Kind::PlantChar => false,
+        Kind::Burning | Kind::PlantChar | Kind::Charged => false,
     }
 }
 

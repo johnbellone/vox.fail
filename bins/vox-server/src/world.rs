@@ -2888,6 +2888,8 @@ impl WorldState {
         let mut lit_by: Option<([i32; 3], Option<u64>)> = None;
         match msg {
             ToServer::Hello { .. } | ToServer::Watch { .. } => {}
+            // `Use` (protocol 15) is not handled yet: the server acts on it in step P7.2
+            ToServer::Use { .. } => {}
             ToServer::Put { id, entity, expect, component } => {
                 self.entity_edit(conn, id, Edit::Put { entity, expect, component });
             }

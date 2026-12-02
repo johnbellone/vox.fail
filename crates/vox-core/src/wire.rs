@@ -41,7 +41,9 @@ use serde::{Deserialize, Serialize};
 /// per-block state (`ToClient::ChunkState`, `ToClient::State`, `Keyframe::snow`;
 /// docs/design/block-state.md); 14: box fills and rights (`ToServer::Fill`, `ToClient::FillDone`,
 /// `ToClient::Rights`; docs/design/editor-camera-and-volumes.md); 15: Welcome carries the
-/// world's packs (`ToClient::Welcome`'s `packs`; docs/design/resource-packs.md section 6).
+/// world's packs (`ToClient::Welcome`'s `packs`; docs/design/resource-packs.md section 6), and
+/// `ToServer::Use` (a lever, door or button used; docs/design/block-catalogue.md section 8), the
+/// reserved players [`CIRCUIT_PLAYER`] and [`REACTION_PLAYER`], and `state::Kind::Charged`.
 pub const PROTOCOL: u32 = 15;
 
 /// The player number of the edits fire makes (a block burnt, a leaf gone to air). No real player
@@ -49,6 +51,12 @@ pub const PROTOCOL: u32 = 15;
 /// Not `u32::MAX`: that is the server's number for a watcher (who is no player), so it must not
 /// be taken for one.
 pub const FIRE_PLAYER: u32 = u32::MAX - 1;
+/// The player number of the edits a circuit makes (a door swapped open or shut by a lever's
+/// network). Logged as "circuit". Like [`FIRE_PLAYER`], no real player has it.
+pub const CIRCUIT_PLAYER: u32 = u32::MAX - 2;
+/// The player number of the edits a reaction makes (a block burnt by a rule in
+/// `data/reactions.json`). Logged as "reaction". Like [`FIRE_PLAYER`], no real player has it.
+pub const REACTION_PLAYER: u32 = u32::MAX - 3;
 /// Most [`StateChange`]s in one [`ToClient::State`]. The receivers' cap: a longer one is refused
 /// whole. (At most 13 bytes an entry, so this stays under [`MAX_MESSAGE`].)
 pub const MAX_STATE_CHANGES: usize = 4096;
@@ -195,6 +203,10 @@ pub enum ToServer {
     /// [`ToClient::FillDone`] under `id` when it ends, or refused with [`ToClient::EntityRefused`].
     /// Added last, so older messages keep their numbers.
     Fill { id: u32, min: Cell, max: Cell, block: u16, mode: crate::edit::FillMode },
+    /// Use the block at `cell`, which the client says is block `id` (protocol 15): flip a lever,
+    /// open a door, press a button. The server checks reach, rights and that the block is usable
+    /// there. Added last, so older messages keep their numbers.
+    Use { id: u16, cell: Cell },
 }
 
 /// A player's view: see [`ToServer::View`].
@@ -440,6 +452,8 @@ mod tests {
             ToServer::Fill { id: 10, min: [2, 9, 40], max: [-3, 0, 5], block: 0, mode: FillMode::Hollow },
             ToServer::Fill { id: 11, min: [0, 0, 0], max: [7, 3, 7], block: 4, mode: FillMode::Walls },
             ToServer::Fill { id: 12, min: [0, 0, 0], max: [7, 3, 7], block: 4, mode: FillMode::Replace { from: 2 } },
+            ToServer::Use { id: 65535, cell: [-3, 0, 12] },
+            ToServer::Use { id: 1, cell: [0, 0, 0] },
         ];
         for m in msgs {
             assert_eq!(decode::<ToServer>(&encode(&m)).unwrap(), m);
@@ -537,6 +551,20 @@ mod tests {
         assert_eq!(encode(&ToServer::Fill { id: 0, min: [0; 3], max: [0; 3], block: 0, mode: FillMode::Solid })[0], 12);
         assert_eq!(encode(&ToClient::FillDone { id: 0, seq: 0, changed: 0, left: 0 })[0], 22);
         assert_eq!(encode(&ToClient::Rights { editor: false, plots: vec![] })[0], 23);
+        assert_eq!(encode(&ToServer::Use { id: 0, cell: [0; 3] })[0], 13);
+    }
+
+    #[test]
+    fn reserved_players_are_distinct_and_not_the_watchers() {
+        assert_eq!(CIRCUIT_PLAYER, u32::MAX - 2);
+        assert_eq!(REACTION_PLAYER, u32::MAX - 3);
+        let reserved = [FIRE_PLAYER, CIRCUIT_PLAYER, REACTION_PLAYER];
+        for (i, a) in reserved.iter().enumerate() {
+            assert_ne!(*a, u32::MAX, "u32::MAX is the watchers' number");
+            for b in &reserved[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
     }
 
     #[test]
