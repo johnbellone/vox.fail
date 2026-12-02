@@ -238,14 +238,14 @@ that world until the world has been restarted and resolved again. Official packs
 age rule is the server's; the client checks `serial` and `revoked`.
 
 **Revocation.** A key in `revoked` is refused everywhere: its new packs, and its packs already in
-the cache, when they are next used.
+the cache, when they are next used. A list that revokes the official key is refused, since the official key changes only by a new client build (see Rotation).
 
 **Rotation.** A `Succession` says `new` replaces `old`. Its signature is by `old` over
 `b"vox-succession-v1\0" || old || new`. A pack signed by `new` meets a reference naming `old`
 when the statement verifies, and `new` is on the approved list and not revoked. The second
 condition is what stops someone who has stolen `old` from naming their own key. A list holds at
 most one succession for each `old`, and `new` must not itself be an `old` in the list (one step
-only), so an old key cannot name two successors; a list that breaks either rule is refused. A stolen
+only), so an old key cannot name two successors; a list that breaks either rule is refused. A list is also refused when a succession names the official key as its `old`, for the same reason. A stolen
 **official** key is the exception: it could approve anything, so the answer is a new client build
 with a new built-in key. This is a known limit.
 

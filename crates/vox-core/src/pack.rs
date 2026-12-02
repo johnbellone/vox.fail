@@ -415,7 +415,8 @@ pub struct Publisher {
     pub name: String,
     /// Ed25519 public key
     pub key: [u8; 32],
-    /// lowercase letters, digits and `-`; a pack name is this or this followed by `-` and more
+    /// lowercase letters, digits and `-`, not starting or ending with `-`; a pack name is this or
+    /// this followed by `-` and more
     pub prefix: String,
 }
 
@@ -446,8 +447,9 @@ pub fn encode_list(l: &PublisherList) -> Vec<u8> {
 }
 
 /// Read a publisher list, refusing anything [`encode_list`] would not have written, and anything
-/// [`check_list`] refuses. Signatures are not checked here; [`verify_list`] does that.
-pub fn decode_list(bytes: &[u8]) -> Result<PublisherList, String> {
+/// [`check_list`] refuses. `official` is the key the list must be signed by; the signature itself
+/// is checked by [`verify_list`], which calls this.
+pub fn decode_list(bytes: &[u8], official: &[u8; 32]) -> Result<PublisherList, String> {
     if bytes.len() > MAX_LIST_BYTES {
         return Err(format!("the publisher list is {} bytes; at most {MAX_LIST_BYTES} are allowed", bytes.len()));
     }
@@ -455,7 +457,7 @@ pub fn decode_list(bytes: &[u8]) -> Result<PublisherList, String> {
     if !rest.is_empty() {
         return Err("there are bytes after the publisher list".into());
     }
-    check_list(&l)?;
+    check_list(&l, official)?;
     if encode_list(&l) != bytes {
         return Err("the publisher list is not in its canonical form".into());
     }
@@ -492,9 +494,12 @@ pub fn succession(old: &SigningKey, new: &[u8; 32]) -> Succession {
     Succession { old: old_bytes, new: *new, signature: sig.to_bytes().to_vec() }
 }
 
-/// The checks on a list's fields and caps, without signatures: names and prefixes, the prefix
-/// clashes (the built-in `vox` counts), duplicate keys, and the succession rules of section 5.
-fn check_list(l: &PublisherList) -> Result<(), String> {
+/// The checks on a list, shared by [`decode_list`], [`sign_list`] and [`verify_list`], so the tool
+/// can never sign a list that clients refuse. They cover the caps, names and prefixes, the prefix
+/// clashes (the built-in `vox` counts), duplicate keys, the official key's place (never a
+/// publisher, never revoked, never replaced), and the succession rules of section 5, signatures
+/// included. `official` is the key the list is signed by.
+fn check_list(l: &PublisherList, official: &[u8; 32]) -> Result<(), String> {
     if l.publishers.len() > MAX_PUBLISHERS {
         return Err(format!("a list holds at most {MAX_PUBLISHERS} publishers"));
     }
@@ -504,6 +509,12 @@ fn check_list(l: &PublisherList) -> Result<(), String> {
     if l.successions.len() > MAX_SUCCESSIONS {
         return Err(format!("a list holds at most {MAX_SUCCESSIONS} successions"));
     }
+    // A list cannot revoke the official key: with no list the official key is trusted, and a
+    // list that revoked it would switch every official pack off. Rotating it needs a new client
+    // build (resource-packs.md section 5).
+    if l.revoked.contains(official) {
+        return Err("the official key cannot be revoked by a list; rotating it needs a client build".into());
+    }
     let mut prefixes: Vec<&str> = vec![OFFICIAL_PREFIX];
     let mut keys: Vec<&[u8; 32]> = Vec::new();
     for p in &l.publishers {
@@ -511,11 +522,17 @@ fn check_list(l: &PublisherList) -> Result<(), String> {
             return Err(format!("a publisher name is 1 to {MAX_PUBLISHER_NAME_BYTES} bytes with no control characters"));
         }
         check_name(&p.prefix).map_err(|_| "a publisher's prefix is 1 to 32 characters of a-z, 0-9 and -".to_string())?;
+        if p.prefix.starts_with('-') || p.prefix.ends_with('-') {
+            return Err("a publisher's prefix does not start or end with -".into());
+        }
         if prefixes.iter().any(|q| clash(q, &p.prefix)) {
             return Err(format!("the prefix {} clashes with another prefix in the list", p.prefix));
         }
         if VerifyingKey::from_bytes(&p.key).is_err() {
             return Err("a publisher's key is not a public key".into());
+        }
+        if p.key == *official {
+            return Err("the official key is listed as a publisher".into());
         }
         if keys.contains(&&p.key) {
             return Err("a key is listed as a publisher twice".into());
@@ -530,6 +547,9 @@ fn check_list(l: &PublisherList) -> Result<(), String> {
         if s.old == s.new {
             return Err("a succession names the same key twice".into());
         }
+        if s.old == *official {
+            return Err("a succession cannot replace the official key; rotating it needs a client build".into());
+        }
         if l.successions[..i].iter().any(|t| t.old == s.old) {
             return Err("a list holds one succession for each old key".into());
         }
@@ -537,25 +557,32 @@ fn check_list(l: &PublisherList) -> Result<(), String> {
         if l.successions.iter().any(|t| t.old == s.new) {
             return Err("a succession's new key is itself an old key in the list".into());
         }
+        if !succession_ok(s) {
+            return Err("a succession is not signed by its old key".into());
+        }
+        if !l.publishers.iter().any(|p| p.key == s.new) {
+            return Err("a succession names a key that is not an approved publisher".into());
+        }
     }
     Ok(())
 }
 
 /// The signed list file for `l`: its body, then the official key's signature over [`LIST_DOMAIN`]
-/// and the body. `key` must be the official key; [`verify_list`] refuses the file otherwise.
+/// and the body. `key` must be the official key; [`verify_list`] refuses the file otherwise. The
+/// same checks as [`verify_list`] run first, so a list that clients would refuse is not signed.
 pub fn sign_list(l: &PublisherList, key: &SigningKey) -> Result<Vec<u8>, String> {
     let body = encode_list(l);
     if body.len() + SIG_BYTES > MAX_LIST_BYTES {
         return Err(format!("the publisher list is more than {MAX_LIST_BYTES} bytes"));
     }
-    check_list(l)?;
+    check_list(l, &key.verifying_key().to_bytes())?;
     let sig = key.sign(&[LIST_DOMAIN, &body].concat());
     Ok([body, sig.to_bytes().to_vec()].concat())
 }
 
 /// Check a signed list and read it. Size first, then the official signature (`verify_strict`),
-/// and only then the body is decoded. The official key may not be listed as a publisher, and
-/// every succession must be signed by its old key and name an approved publisher as `new`.
+/// and only then the body is decoded and checked by [`check_list`] (the official key may not be a
+/// publisher, and every succession must be signed by its old key and name an approved publisher).
 pub fn verify_list(bytes: &[u8], official: &[u8; 32]) -> Result<PublisherList, String> {
     if bytes.len() > MAX_LIST_BYTES {
         return Err(format!("the publisher list is {} bytes; at most {MAX_LIST_BYTES} are allowed", bytes.len()));
@@ -568,19 +595,7 @@ pub fn verify_list(bytes: &[u8], official: &[u8; 32]) -> Result<PublisherList, S
     let sig = Signature::from_slice(sig).map_err(|_| "bad signature")?;
     key.verify_strict(&[LIST_DOMAIN, body].concat(), &sig)
         .map_err(|_| "the publisher list wasn't signed by the official key")?;
-    let l = decode_list(body)?;
-    if l.publishers.iter().any(|p| p.key == *official) {
-        return Err("the official key is listed as a publisher".into());
-    }
-    for s in &l.successions {
-        if !succession_ok(s) {
-            return Err("a succession is not signed by its old key".into());
-        }
-        if !l.publishers.iter().any(|p| p.key == s.new) {
-            return Err("a succession names a key that is not an approved publisher".into());
-        }
-    }
-    Ok(l)
+    decode_list(body, official)
 }
 
 /// What a client trusts: the built-in official key and the last publisher list it verified
@@ -594,7 +609,8 @@ pub struct Trust {
 
 impl Trust {
     /// Whether packs signed by `key` may load. A revoked key is refused everywhere, the official
-    /// key included; otherwise the official key and any approved publisher are trusted.
+    /// key included (though [`check_list`] never lets a list revoke it, so that case needs a
+    /// `Trust` built by hand). Otherwise the official key and any approved publisher are trusted.
     pub fn trusts(&self, key: &[u8; 32]) -> bool {
         if self.revoked(key) {
             return false;
@@ -630,14 +646,17 @@ impl Trust {
         self.list.as_ref().is_some_and(|l| now_secs.saturating_sub(l.issued) <= max_age_secs)
     }
 
-    /// Take a list if its serial is not lower than the one held. Pass only a list from
-    /// [`verify_list`]; this does not check the signature.
+    /// Take a list if its serial is not lower than the one held, and if its serial is the same its
+    /// `issued` is not earlier. Pass only a list from [`verify_list`]; this does not check the
+    /// signature.
     pub fn accept_newer(&mut self, list: PublisherList) -> Result<(), String> {
         match &self.list {
-            Some(held) if list.serial < held.serial => Err(format!(
-                "the publisher list is serial {}; this client holds serial {}",
-                list.serial, held.serial
-            )),
+            Some(held) if list.serial < held.serial || (list.serial == held.serial && list.issued < held.issued) => {
+                Err(format!(
+                    "the publisher list is serial {} issued {}; this client holds serial {} issued {}",
+                    list.serial, list.issued, held.serial, held.issued
+                ))
+            }
             _ => {
                 self.list = Some(list);
                 Ok(())
@@ -1304,7 +1323,8 @@ mod trust {
         let forged = succession(&other(), &key_of(&heir()));
         let mut l = list(1, vec![publisher(&heir(), "acme")]);
         l.successions.push(Succession { old: key_of(&acme()), new: key_of(&heir()), signature: forged.signature.clone() });
-        assert!(verify_list(&signed(&l), &key_of(&official())).unwrap_err().contains("old key"));
+        // built without sign_list's checks: this is the forgery verify_list itself must refuse
+        assert!(verify_list(&signed_unchecked(&l), &key_of(&official())).unwrap_err().contains("old key"));
         let t = Trust { official: key_of(&official()), list: Some(l) };
         assert!(!t.speaks_for(&key_of(&acme()), &key_of(&heir())));
     }
@@ -1317,6 +1337,52 @@ mod trust {
         assert!(t.trusts(&key_of(&acme())), "the held list is kept");
         t.accept_newer(list(3, vec![])).unwrap();
         assert!(!t.trusts(&key_of(&acme())));
+    }
+
+    #[test]
+    fn an_equal_serial_with_an_earlier_issue_is_refused() {
+        let mut t = Trust { official: key_of(&official()), list: None };
+        t.accept_newer(list(2, vec![publisher(&acme(), "acme")])).unwrap();
+        let mut earlier = list(2, vec![]);
+        earlier.issued = ISSUED - 1;
+        assert!(t.accept_newer(earlier).unwrap_err().contains("issued"));
+        assert!(t.trusts(&key_of(&acme())), "the held list is kept");
+        // the same serial and date is a re-issue, and is taken
+        t.accept_newer(list(2, vec![])).unwrap();
+        assert!(!t.trusts(&key_of(&acme())));
+    }
+
+    #[test]
+    fn the_official_key_is_not_a_publisher_and_cannot_be_revoked_or_replaced() {
+        let l = list(1, vec![publisher(&official(), "acme")]);
+        assert!(sign_list(&l, &official()).is_err());
+        assert!(verify_list(&signed_unchecked(&l), &key_of(&official())).unwrap_err().contains("listed as a publisher"));
+
+        let mut revoke = list(1, vec![publisher(&acme(), "acme")]);
+        revoke.revoked.push(key_of(&official()));
+        assert!(sign_list(&revoke, &official()).is_err());
+        assert!(verify_list(&signed_unchecked(&revoke), &key_of(&official())).unwrap_err().contains("cannot be revoked"));
+
+        let mut replace = list(1, vec![publisher(&heir(), "acme")]);
+        replace.successions.push(succession(&official(), &key_of(&heir())));
+        assert!(sign_list(&replace, &official()).is_err());
+        assert!(verify_list(&signed_unchecked(&replace), &key_of(&official())).unwrap_err().contains("replace the official key"));
+    }
+
+    #[test]
+    fn a_key_listed_twice_is_refused() {
+        let l = list(1, vec![publisher(&acme(), "acme"), publisher(&acme(), "other")]);
+        assert!(sign_list(&l, &official()).is_err());
+        assert!(verify_list(&signed_unchecked(&l), &key_of(&official())).unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn a_prefix_that_starts_or_ends_with_a_dash_is_refused() {
+        for prefix in ["-x", "acme-"] {
+            let l = list(1, vec![publisher(&acme(), prefix)]);
+            assert!(sign_list(&l, &official()).is_err(), "{prefix} was accepted");
+            assert!(verify_list(&signed_unchecked(&l), &key_of(&official())).is_err());
+        }
     }
 
     #[test]
@@ -1402,9 +1468,27 @@ mod trust {
         // trailing bytes after the body
         let mut trailing = body.clone();
         trailing.push(0);
-        assert!(decode_list(&trailing).unwrap_err().contains("after"));
+        assert!(decode_list(&trailing, &key_of(&official())).unwrap_err().contains("after"));
+        // the serial 1 written in two bytes: postcard reads it, encode_list would not write it
+        let padded = [vec![0x81, 0x00], body[1..].to_vec()].concat();
+        assert!(decode_list(&padded, &key_of(&official())).is_err());
         // over the size cap
         assert!(verify_list(&vec![0u8; MAX_LIST_BYTES + 1], &key_of(&official())).is_err());
+    }
+
+    #[test]
+    fn a_signature_from_the_other_domain_is_refused() {
+        let (a, h) = (key_of(&acme()), key_of(&heir()));
+        // a list signed over the succession domain
+        let l = list(1, vec![publisher(&acme(), "acme")]);
+        let body = encode_list(&l);
+        let wrong_list = [body.clone(), official().sign(&[SUCCESSION_DOMAIN, &body].concat()).to_bytes().to_vec()].concat();
+        assert!(verify_list(&wrong_list, &key_of(&official())).is_err());
+        // a succession signed over the list domain
+        let mut s = list(1, vec![publisher(&acme(), "acme"), publisher(&heir(), "heir")]);
+        let sig = acme().sign(&[LIST_DOMAIN, &a, &h].concat());
+        s.successions.push(Succession { old: a, new: h, signature: sig.to_bytes().to_vec() });
+        assert!(verify_list(&signed_unchecked(&s), &key_of(&official())).unwrap_err().contains("old key"));
     }
 }
 
