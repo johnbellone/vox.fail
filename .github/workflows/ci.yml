@@ -165,11 +165,13 @@ jobs:
         run: bash tools/ci/dl_dry_run.sh
       - name: Release packaging tests (tools/release/pack.py)
         run: python3 tools/release/test_pack.py
+      - name: The launcher's updater manifest builder (tools/release/launcher_latest.py)
+        run: python3 tools/release/launcher_latest.py --self-test
       - name: Release packaging dry run (stage, pack twice alike, verify; signs nothing)
         run: bash tools/ci/release_dry_run.sh
 
   gate:
-    # The one check to require in branch protection: it covers the three jobs above.
+    # The one check to require in branch protection: it covers the four jobs above.
     needs: [rust, site, launcher, docs]
     if: always()
     runs-on: ubuntu-24.04
