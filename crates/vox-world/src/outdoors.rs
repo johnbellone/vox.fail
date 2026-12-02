@@ -1174,11 +1174,12 @@ pub fn update(
             }
         }
     }
-    // ---- the environment map, redrawn when the sky has changed enough (every 6 game minutes)
+    // ---- the environment map, redrawn when the sky has changed enough (about every 6 game
+    // minutes: 0.1 h, or the sun 0.025 rad, about as far)
     let stale = match out.env_for {
         None => true,
         // the sun too: a planet's season moves it when the hour has not changed
-        Some((st, h, s)) => st != out.style || (out.hours - h).abs() > 0.1 || look.sun.distance(s) > 0.01,
+        Some((st, h, s)) => st != out.style || (out.hours - h).abs() > 0.1 || look.sun.distance(s) > 0.025,
     };
     if stale && studio.env_maps {
         let cube = sky_cube(&look, ENV_SIZE);

@@ -22,9 +22,12 @@
 //!    ground's relief: `docs/design/ground-relief.md`) and warm, dry, windy air dries them.
 //!    It runs at a game's pace, not nature's: steady rain fills them in minutes, not hours.
 //!
-//! The grid repeats across x and z, so the weather has no edge (like the world's fog), and it
-//! is deterministic: the same climate, start and steps give the same weather. A world server
-//! runs it and sends keyframes; players run it too between keyframes.
+//! A plain grid repeats across x and z, so its weather has no edge (like the world's fog). A
+//! planet tile's grid (with forcing, see [`Forcing`]) has open edges instead: the air from beyond
+//! the grid is the planet's air at the nearest edge column, and each column is pulled to the
+//! planet's sky there, not to one climate. Either way it is deterministic: the same climate,
+//! start and steps give the same weather. A world server runs it and sends keyframes; players run
+//! it too between keyframes.
 
 use serde::{Deserialize, Serialize};
 
@@ -416,6 +419,10 @@ impl Weather {
         self.forcing = forcing;
         if self.forcing.is_some() {
             self.refresh_columns();
+            // the dips start as full as the planet keeps each column (its own wetness, not one climate's)
+            for (g, c) in self.ground.iter_mut().zip(&self.col) {
+                *g = start_puddles(c.wetness);
+            }
             self.reset_air();
         }
     }
@@ -431,10 +438,13 @@ impl Weather {
 
     /// The planet's sky at each column's centre, now, put through `Climate::sane`. The ground is
     /// kept as the planet gives it: `sane` holds the ground to ±100 m, and a planet's ground runs
-    /// higher; the air is measured from the ground there (`ground_of`).
+    /// higher; the air is measured from the ground there (`ground_of`). The planet gives the ground
+    /// from sea level, but the air's heights (`to_cells`, the client's and the server's) are from
+    /// y = 0, so the ground is moved up by the sea's height here: or the air would sit that much low.
     fn refresh_columns(&mut self) {
         let Some(f) = &self.forcing else { return };
         let t = f.t0 + self.time;
+        let sea = crate::terrain::SEA as f32 * BLOCK_M;
         let mut col = Vec::with_capacity(self.nx * self.nz);
         let mut col_ground = Vec::with_capacity(self.nx * self.nz);
         for k in 0..self.nz {
@@ -443,7 +453,7 @@ impl Weather {
                 let x = f.corner[0] + ((i as f32 + 0.5) * self.cell[0] / BLOCK_M).round() as i32;
                 let z = f.corner[1] + ((k as f32 + 0.5) * self.cell[2] / BLOCK_M).round() as i32;
                 let raw = f.sky.sky(x, z, t).climate;
-                let ground = if raw.ground.is_finite() { raw.ground } else { 0.0 };
+                let ground = (if raw.ground.is_finite() { raw.ground } else { 0.0 }) + sea;
                 col.push(Climate { ground, ..raw.sane() });
                 col_ground.push(ground);
             }
@@ -485,7 +495,8 @@ impl Weather {
         (t, q)
     }
 
-    /// Trilinear sample of a field at a position in cells (periodic in x and z).
+    /// Trilinear sample of a field at a position in cells: periodic in x and z for a plain grid,
+    /// clamped to the edge columns with forcing (open edges, see the module doc).
     fn sample_field(&self, f: &[f32], x: f32, y: f32, z: f32) -> f32 {
         let y = y.clamp(0.0, (self.ny - 1) as f32);
         let (i0, j0, k0) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
@@ -597,6 +608,24 @@ impl Weather {
         }
     }
 
+    /// The wind the gust noise is carried along by: the mean of the column targets with forcing,
+    /// the climate's own without. One wind for the whole grid keeps the gusts from tearing apart
+    /// where the planet's winds differ.
+    fn gust_wind(&self) -> [f32; 2] {
+        if self.forcing.is_none() || self.col.is_empty() {
+            let w = self.climate.wind();
+            return [w[0], w[1]];
+        }
+        let mut sum = [0.0f32; 2];
+        for c in &self.col {
+            let w = c.wind();
+            sum[0] += w[0];
+            sum[1] += w[1];
+        }
+        let n = self.col.len() as f32;
+        [sum[0] / n, sum[1] / n]
+    }
+
     fn force(&mut self, dt: f32) {
         let t = self.time as f32;
         let gust_scale = 48.0; // m across a gust
@@ -606,6 +635,7 @@ impl Weather {
         let relax_climate = (dt / 1800.0).min(1.0);
         let relax_ground = (dt / 240.0).min(1.0);
         let relax_moist = (dt / 600.0).min(1.0);
+        let mean = self.gust_wind();
         for k in 0..self.nz {
             for j in 0..self.ny {
                 for i in 0..self.nx {
@@ -615,9 +645,9 @@ impl Weather {
                     // moist air keeps coming in when the climate is wetter than saturation (rain, storms)
                     let relax_inflow = (dt / if c.humidity > 1.0 { 400.0 } else { 1800.0 }).min(1.0);
                     let ci = self.idx(i, j, k);
-                    // gusts: noise carried along with the wind
-                    let gx = i as f32 / self.nx as f32 * px as f32 - wind[0] * t / gust_scale;
-                    let gz = k as f32 / self.nz as f32 * pz as f32 - wind[1] * t / gust_scale;
+                    // gusts: noise carried along with the grid's mean wind (see `gust_wind`)
+                    let gx = i as f32 / self.nx as f32 * px as f32 - mean[0] * t / gust_scale;
+                    let gz = k as f32 / self.nz as f32 * pz as f32 - mean[1] * t / gust_scale;
                     let gy = j as f32 * 0.3 + t / 25.0;
                     let g1 = noise(gx, gy, gz, px.max(pz), self.seed);
                     let g2 = noise(gx + 7.3, gy + 3.1, gz - 2.2, px.max(pz), self.seed ^ 0x9e37);
@@ -1272,8 +1302,9 @@ mod tests {
         let a = low.air([-28.0, 2.5, -28.0]);
         let b = high.air([-28.0, 12.5, -28.0]);
         assert!((a.temperature - b.temperature).abs() < 1e-4, "{} against {}", a.temperature, b.temperature);
-        // the pressure is the air's height above sea level: 10 m more ground, 10 m more altitude
-        let want = 1013.0 * (-(10.0 + 2.5) / 8400.0f32).exp();
+        // the pressure is the air's height above y = 0: 10 m more ground is 10 m more altitude, on
+        // top of the sea's 2 m (the planet's ground is from sea level)
+        let want = 1013.0 * (-(10.0 + 2.0 + 2.5) / 8400.0f32).exp();
         assert!((b.pressure - want).abs() < 0.01, "{} against {want}", b.pressure);
     }
 
@@ -1301,8 +1332,36 @@ mod tests {
             assert_eq!(a.col[k * nx + 31].temperature, east.temperature);
             let west = sky.sky(512 + 16, z(k), 0.0).climate;
             assert_eq!(b.col[k * nx].temperature, west.temperature);
-            assert_eq!(b.col_ground[k * nx], west.ground);
+            assert_eq!(b.col_ground[k * nx], west.ground + crate::terrain::SEA as f32 * BLOCK_M);
         }
+    }
+
+    #[test]
+    fn a_forced_grid_starts_its_dips_as_wet_as_the_planet_keeps_each_column() {
+        // the west is soaked (wetness 0.9) and the east dry (0.1): the dips start full and empty
+        let w = forced_small(Halves(0.0));
+        assert!((w.ground[0] - start_puddles(0.9)).abs() < 1e-6, "{}", w.ground[0]);
+        assert_eq!(w.ground[w.nx - 1], 0.0);
+    }
+
+    #[test]
+    fn a_forced_hour_stays_finite_and_gentle() {
+        // the planet's own sky (Formula) over a 4 x 3 planet, a tile's grid at its corner: an hour
+        // of weather, in two-minute steps (each cut into 2 s pieces by `step`)
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        let mut w = Weather::with_grid(Climate::default(), 7, [8, 4, 8], [8.0, 5.0, 8.0], [-32.0, -32.0]);
+        w.set_forcing(Some(Forcing { sky: Arc::new(Formula { planet }), corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        for _ in 0..30 {
+            w.step(120.0);
+        }
+        assert!((w.time - 3600.0).abs() < 1e-3, "{}", w.time);
+        let fields: [(&str, &Vec<f32>); 10] =
+            [("t", &w.t), ("q", &w.q), ("qc", &w.qc), ("qr", &w.qr), ("u", &w.u), ("v", &w.v), ("w", &w.w), ("rain", &w.rain), ("ground", &w.ground), ("snow", &w.snow)];
+        for (name, f) in fields {
+            assert!(f.iter().all(|x| x.is_finite()), "{name} is not finite");
+        }
+        let worst = w.w.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(worst < 20.0, "vertical wind {worst} m/s");
     }
 
     #[test]

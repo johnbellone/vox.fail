@@ -3949,6 +3949,10 @@ impl WorldState {
             ToServer::Climate(c) => {
                 // no air here to change
                 let Some(w) = &mut self.weather else { return };
+                // a planet's tile takes its air from the planet's sky: a climate set here would not hold
+                if w.forcing.is_some() {
+                    return;
+                }
                 if !p.bucket.take(now) {
                     return;
                 }
@@ -5730,7 +5734,11 @@ fn planet_forcing(tile: &vox_core::terrain::Tile, origin: [f32; 2]) -> Option<vo
     let grid = |m: f32| (m / vox_core::BLOCK_M).round() as i32;
     Some(vox_core::weather::Forcing {
         sky: std::sync::Arc::new(vox_core::planet::Formula { planet: planet.clone() }),
-        corner: [tile.at[0] * vox_core::terrain::TILE + grid(origin[0]), tile.at[1] * vox_core::terrain::TILE + grid(origin[1])],
+        // saturating, as `terrain.rs` does: the tile's index comes from its world id, and the sum must not wrap
+        corner: [
+            tile.at[0].saturating_mul(vox_core::terrain::TILE).saturating_add(grid(origin[0])),
+            tile.at[1].saturating_mul(vox_core::terrain::TILE).saturating_add(grid(origin[1])),
+        ],
         t0: vox_core::planet::planet_time(&planet.params, unix_s),
         every: 10.0,
     })
@@ -5763,6 +5771,27 @@ mod prestep_tests {
         assert_eq!(parse_prestep(Some("7200")), 3600.0, "held to an hour");
         assert_eq!(parse_prestep(Some("inf")), 120.0, "not finite is unset");
         assert_eq!(parse_prestep(Some("soon")), 120.0, "not a number is unset");
+    }
+}
+
+#[cfg(test)]
+mod planet_weather_tests {
+    use super::*;
+    use std::sync::Arc;
+    use vox_core::planet::{Params, Planet};
+    use vox_core::terrain::{TILE, Tile, tile_id};
+
+    #[test]
+    fn a_planet_tile_is_forced_at_its_corner_and_a_plain_world_is_not() {
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        let tile = Tile::of_planet(&tile_id("earth", [2, 1]), "earth", planet).unwrap();
+        let settings = serde_json::json!({});
+        let w = weather_from(Climate::default(), &settings, 7, Some(&tile)).unwrap();
+        let f = w.forcing.as_ref().expect("a planet's tile has forcing");
+        // the grid's corner is the tile's origin less the grid's half-width (512 blocks)
+        assert_eq!(f.corner, [2 * TILE - 512, TILE - 512]);
+        let plain = weather_from(Climate::default(), &settings, 7, None).unwrap();
+        assert!(plain.forcing.is_none());
     }
 }
 
