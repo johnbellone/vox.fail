@@ -2,7 +2,7 @@
 //! reaches the right one, unknown paths don't, the list says who's running, and two worlds
 //! can't share a name; and with an idle time, worlds start when asked for and stop unused.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -206,7 +206,7 @@ async fn tiles_of_an_atlas() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut base = Config::new(dir.join("atlas-earth.db"), ["grass", "dirt", "stone", "sand", "water"].map(String::from).to_vec());
     base.snapshots = None;
-    let earth = Atlas { name: "earth".into(), seed: 7, size: [3, 2], base, data: dir.clone(), snapshots: false };
+    let earth = Atlas { name: "earth".into(), seed: 7, size: [3, 2], base, data: dir.clone(), snapshots: false, planet: None, places: vec![], landing: None, aliases: vec![], keep: false };
     let host = Host::start(vec![], Options { idle: None, instances: None, atlases: vec![earth] }).await.unwrap();
     let addr = serve(&host).await;
     // a tile nobody has been to: there, not made
@@ -222,5 +222,44 @@ async fn tiles_of_an_atlas() {
     for name in ["atlas-earth-3-0", "atlas-earth-0-2", "atlas-earth-01-1", "atlas-mars-0-0"] {
         assert!(connect_async(format!("ws://{addr}/w/{name}/ws")).await.is_err(), "{name}");
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planets_landing_and_tiles() {
+    let dir = std::env::temp_dir().join(format!("vox-host-planet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let planet = vox_core::planet::Planet::new(7, [4, 3], vox_core::planet::Params::default()).unwrap();
+    let mut base = Config::new(dir.join("atlas-home.db"), ["grass", "dirt", "stone", "sand", "water"].map(String::from).to_vec());
+    base.snapshots = None;
+    let home = Atlas {
+        name: "home".into(),
+        seed: 7,
+        size: [4, 3],
+        base,
+        data: dir.clone(),
+        snapshots: false,
+        planet: Some(Arc::new(planet)),
+        places: vec![],
+        landing: Some([1, 1]),
+        aliases: vec!["home".into()],
+        keep: false,
+    };
+    let host = Host::start(vec![], Options { idle: None, instances: None, atlases: vec![home] }).await.unwrap();
+    let addr = serve(&host).await;
+    // the planet's name is its landing tile's: asking doesn't make it
+    let status: serde_json::Value = serde_json::from_str(&http_get(&addr, "/w/home/").await).unwrap();
+    assert_eq!(status["world"], "atlas-home-1-1");
+    assert_eq!(status["running"], false);
+    assert!(host.ids().is_empty());
+    // a visit makes the landing tile, and another tile; both are listed, and each has its file
+    assert_eq!(welcomed_by(&format!("ws://{addr}/w/home/ws")).await, "atlas-home-1-1");
+    assert_eq!(welcomed_by(&format!("ws://{addr}/w/atlas-home-3-0/ws")).await, "atlas-home-3-0");
+    assert_eq!(host.ids(), ["atlas-home-1-1", "atlas-home-3-0"]);
+    host.shutdown().await;
+    assert_eq!(vox_host::list_tiles(&dir.join("atlas-home.db")).unwrap(), ["atlas-home-1-1", "atlas-home-3-0"]);
+    assert!(dir.join("atlas-home/1-1.db").exists());
+    assert!(dir.join("atlas-home/3-0.db").exists());
     let _ = std::fs::remove_dir_all(dir);
 }

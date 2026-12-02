@@ -44,8 +44,10 @@ pub struct Placed {
 /// name (hashed as the client always has), but only where something is painted (a hand-built
 /// world gets no trees its owner didn't paint). `None` where no plants grow.
 pub fn placement_seed(src: &biome::Lookup, world_name: &str) -> Option<u64> {
-    match src.source {
-        Some(biome::Source::Map { seed, .. }) => Some(seed),
+    match &src.source {
+        Some(biome::Source::Map { seed, .. }) => Some(*seed),
+        // a planet's tiles share its seed, so the same trees grow on every tile of it
+        Some(biome::Source::Planet { planet, .. }) => Some(planet.seed),
         _ if !src.paint.is_empty() => Some(world_name.bytes().fold(0xC0FF_EE00u64, |h, b| h.rotate_left(5) ^ u64::from(b))),
         _ => None,
     }
@@ -59,7 +61,7 @@ pub fn placement_seed(src: &biome::Lookup, world_name: &str) -> Option<u64> {
 /// client checks) and the column is known; `None` otherwise. Nothing is placed where the world
 /// has no biome, no species of that name, or the sea is too shallow for the species.
 pub fn place_cell(src: &biome::Lookup, seed: u64, cell: [i32; 2], root: &impl Fn(i32, i32, biome::BiomeId) -> Option<i32>) -> Option<Placed> {
-    let generated = matches!(src.source, Some(biome::Source::Map { .. }));
+    let generated = matches!(src.source, Some(biome::Source::Map { .. } | biome::Source::Planet { .. }));
     let [cx, cz] = cell;
     // checked: the cell comes from positions the network sent, so it can be anything
     let c = biome::CELL;
@@ -70,6 +72,10 @@ pub fn place_cell(src: &biome::Lookup, seed: u64, cell: [i32; 2], root: &impl Fn
     let rooted = biome::plant(seed, cell_biome, cx, cz)?;
     let sp = species(&rooted.species)?;
     let (x, z) = (bx.checked_add(rooted.at[0])?, bz.checked_add(rooted.at[1])?);
+    // a planet's place is floored by hand (a yard): its biome's trees don't grow in it
+    if src.source.as_ref().is_some_and(|s| s.in_place(x, z)) {
+        return None;
+    }
     // the column's height only matters to a generated map (`Source::at` ignores it otherwise)
     let column = src.at(x, z, src.height(x, z).unwrap_or(terrain::SEA))?;
     let y = root(x, z, column)?;
@@ -511,5 +517,31 @@ mod tests {
         // one biome for a whole hand-built world, not painted: no plants
         let one = biome::Lookup { source: Some(biome::Source::One(forest)), paint: Vec::new() };
         assert_eq!(placement_seed(&one, "yard"), None);
+    }
+
+    #[test]
+    fn a_planets_place_grows_no_plant_and_a_planet_seeds_by_its_seed() {
+        use crate::planet::{Params, PlaceShape, Planet};
+        let mut p = Planet::new(7, [4, 3], Params::default()).unwrap();
+        let place = PlaceShape {
+            name: "yard".into(),
+            tile: [1, 1],
+            at: [0, 0, 0],
+            lo: [-100, -100],
+            hi: [100, 100],
+            floor: -1,
+            blend: 0,
+            biome: "meadow".into(),
+        };
+        p.set_places(vec![place]).unwrap();
+        let src = biome::Lookup { source: Some(biome::Source::Planet { planet: std::sync::Arc::new(p), origin: [0, 0] }), paint: Vec::new() };
+        assert_eq!(placement_seed(&src, "yard"), Some(7));
+        // cell (64, 64) is blocks 1024..1040, inside the place; meadow grows a tree there for some seeds
+        let meadow = biome::table().id("meadow").unwrap();
+        let (cx, cz) = (1024 / biome::CELL, 1024 / biome::CELL);
+        assert!((0..400).any(|s| biome::plant(s, meadow, cx, cz).is_some()), "meadow plants this cell for some seed");
+        for s in 0..400 {
+            assert_eq!(place_cell(&src, s, [cx, cz], &flat), None, "seed {s}");
+        }
     }
 }

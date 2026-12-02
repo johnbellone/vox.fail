@@ -7130,6 +7130,7 @@ version = "0.3.0"
 dependencies = [
  "axum",
  "futures-util",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

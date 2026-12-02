@@ -23,3 +23,4 @@ apps/site/public/pkg/
 # cf build output (apps/edge)
 .cloudflare/
 apps/edge/.env*
+local-worlds/

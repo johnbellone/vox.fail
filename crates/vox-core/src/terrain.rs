@@ -124,6 +124,9 @@ impl Tile {
                     "size": p.size,
                     "version": crate::planet::VERSION,
                     "params": serde_json::to_value(&p.params).unwrap_or(serde_json::Value::Null),
+                    // the places shape the ground (flat yards, no trees in them): clients need them
+                    // to agree with the server about biomes and plants
+                    "places": serde_json::to_value(p.places()).unwrap_or(serde_json::Value::Null),
                 });
             }
             // and the biomes the same way: the client works out what's round it from these

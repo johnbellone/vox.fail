@@ -16,11 +16,13 @@
 //! machine, natively and in wasm. Changing the choice or the table changes every generated
 //! world, so [`VERSION`] pins it and a world's settings record the version it was made with.
 
-use std::sync::OnceLock;
+use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 
-use crate::terrain::{noise, SEA};
+use crate::planet::{Params, Planet};
+use crate::terrain::{SEA, TILE, noise};
 
 /// The biome map this build makes. A world whose settings ask for another version still gets
 /// its biomes' look and plants, but its ground was made by that other version.
@@ -267,16 +269,52 @@ pub fn at(seed: u64, x: i32, z: i32, h: i32) -> BiomeId {
     l
 }
 
-/// Where a world's biomes come from, read from its settings: a generated map (an atlas tile's
+/// Where a world's biomes come from, read from its settings: a planet's tile (its `"planet"`
+/// block, with the tile's corner from `"atlas"`: ADR 0007), a generated map (an atlas tile's
 /// `"biomes": {"seed", "origin", "version"}`), or one biome for the whole world (`"biome"`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone)]
 pub enum Source {
     Map { seed: u64, origin: [i32; 2] },
+    /// The planet's own ground and biomes; `origin` is the tile's corner in the planet's blocks.
+    Planet { planet: Arc<Planet>, origin: [i32; 2] },
     One(BiomeId),
+}
+
+// Two sources are equal when they name the same map. A planet is made from its seed, size and
+// parameters alone (`planet_for` sets nothing else on it), so those decide it: comparing whole
+// maps every frame, as the plants do, would cost far more than this.
+impl PartialEq for Source {
+    fn eq(&self, other: &Source) -> bool {
+        match (self, other) {
+            (Source::Map { seed: a, origin: o }, Source::Map { seed: b, origin: p }) => a == b && o == p,
+            (Source::Planet { planet: a, origin: o }, Source::Planet { planet: b, origin: p }) => {
+                o == p && (Arc::ptr_eq(a, b) || (a.seed == b.seed && a.size == b.size && a.params == b.params && a.places() == b.places()))
+            }
+            (Source::One(a), Source::One(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+// the planet's map is too big to print; its seed, size and the tile's corner tell sources apart
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Source::Map { seed, origin } => f.debug_struct("Map").field("seed", seed).field("origin", origin).finish(),
+            Source::Planet { planet, origin } => {
+                f.debug_struct("Planet").field("seed", &planet.seed).field("size", &planet.size).field("origin", origin).finish()
+            }
+            Source::One(b) => f.debug_tuple("One").field(b).finish(),
+        }
+    }
 }
 
 impl Source {
     pub fn from_settings(v: &serde_json::Value) -> Option<Source> {
+        // a planet's tile first: its settings have no "biomes" block
+        if let Some(p) = v.get("planet") {
+            return planet_source(p, v);
+        }
         if let Some(m) = v.get("biomes") {
             let seed = m.get("seed")?.as_u64()?;
             let o = m.get("origin")?.as_array()?;
@@ -288,19 +326,85 @@ impl Source {
 
     /// The biome at world column `(x, z)`, given the ground's height there (blocks).
     pub fn at(&self, x: i32, z: i32, h: i32) -> BiomeId {
-        match *self {
-            Source::One(b) => b,
-            Source::Map { seed, origin } => at(seed, origin[0].saturating_add(x), origin[1].saturating_add(z), h),
+        match self {
+            Source::One(b) => *b,
+            Source::Map { seed, origin } => at(*seed, origin[0].saturating_add(x), origin[1].saturating_add(z), h),
+            // the planet knows its own ground, so the height it was given is not needed
+            Source::Planet { planet, origin } => planet.column(origin[0].saturating_add(x), origin[1].saturating_add(z)).biome,
         }
+    }
+
+    /// Whether world column `(x, z)` lies in one of a planet's place footprints. Its ground is the
+    /// place's floor, not the biome's, so no plant grows there (`plants::place_cell`). The footprint
+    /// is taken across the east-west wrap, as the planet's own ground takes it.
+    pub fn in_place(&self, x: i32, z: i32) -> bool {
+        let Source::Planet { planet, origin } = self else { return false };
+        let (x, z) = (i64::from(origin[0].saturating_add(x)), i64::from(origin[1].saturating_add(z)));
+        let (tile, width) = (i64::from(TILE), i64::from(planet.size[0]) * i64::from(TILE));
+        planet.places().iter().any(|p| {
+            let (ox, oz) = (i64::from(p.tile[0]) * tile + i64::from(p.at[0]), i64::from(p.tile[1]) * tile + i64::from(p.at[2]));
+            let (x0, x1) = (ox + i64::from(p.lo[0]), ox + i64::from(p.hi[0]) - 1);
+            let (z0, z1) = (oz + i64::from(p.lo[1]), oz + i64::from(p.hi[1]) - 1);
+            // the copy of the footprint nearest the column
+            let mid = (x0 + x1) / 2;
+            let d = (x - mid).rem_euclid(width);
+            let xn = mid + if d > width / 2 { d - width } else { d };
+            (x0..=x1).contains(&xn) && (z0..=z1).contains(&z)
+        })
     }
 
     /// The generated ground's height at world column `(x, z)`, where there is a map.
     pub fn height(&self, x: i32, z: i32) -> Option<i32> {
-        match *self {
+        match self {
             Source::One(_) => None,
-            Source::Map { seed, origin } => Some(crate::terrain::height(seed, origin[0].saturating_add(x), origin[1].saturating_add(z))),
+            Source::Map { seed, origin } => Some(crate::terrain::height(*seed, origin[0].saturating_add(x), origin[1].saturating_add(z))),
+            Source::Planet { planet, origin } => Some(planet.column(origin[0].saturating_add(x), origin[1].saturating_add(z)).height),
         }
     }
+}
+
+/// The planet a `"planet"` settings block names, on the tile `"atlas"` names. A version other
+/// than [`crate::planet::VERSION`] gives none: its biomes would be another version's.
+fn planet_source(p: &serde_json::Value, v: &serde_json::Value) -> Option<Source> {
+    if p.get("version")?.as_u64()? != u64::from(crate::planet::VERSION) {
+        return None;
+    }
+    let seed = p.get("seed")?.as_u64()?;
+    let size = pair(p.get("size")?)?;
+    let params: Params = serde_json::from_value(p.get("params")?.clone()).ok()?;
+    // places are optional (older settings had none); a list that doesn't read or set gives none
+    let places: Vec<crate::planet::PlaceShape> = p.get("places").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let planet = planet_for(seed, size, params, places)?;
+    let tile = pair(v.get("atlas")?.get("tile")?)?;
+    let origin = [tile[0].checked_mul(TILE)?, tile[1].checked_mul(TILE)?];
+    Some(Source::Planet { planet, origin })
+}
+
+/// `[a, b]` as two whole numbers.
+fn pair(v: &serde_json::Value) -> Option<[i32; 2]> {
+    let a = v.as_array()?;
+    Some([i32::try_from(a.first()?.as_i64()?).ok()?, i32::try_from(a.get(1)?.as_i64()?).ok()?])
+}
+
+/// The planet made last, with its key (seed, size, parameters as JSON). Settings come again on
+/// every world change, and building a planet takes tens of milliseconds, so the last one is kept.
+type PlanetKey = (u64, [i32; 2], String, String);
+static PLANET: Mutex<Option<(PlanetKey, Arc<Planet>)>> = Mutex::new(None);
+
+fn planet_for(seed: u64, size: [i32; 2], params: Params, places: Vec<crate::planet::PlaceShape>) -> Option<Arc<Planet>> {
+    let key = (seed, size, serde_json::to_string(&params).ok()?, serde_json::to_string(&places).ok()?);
+    let mut last = PLANET.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, p)) = last.as_ref().filter(|(k, _)| *k == key) {
+        return Some(p.clone());
+    }
+    let mut planet = Planet::new(seed, size, params).ok()?;
+    if planet.set_places(places).is_err() {
+        // a list the planet refuses (from the network: untrusted) shapes nothing
+        planet.set_places(Vec::new()).ok()?;
+    }
+    let planet = Arc::new(planet);
+    *last = Some((key, planet.clone()));
+    Some(planet)
 }
 
 /// A world's biomes as everyone sees them: where they come from ([`Source`]), with the painted
@@ -336,12 +440,12 @@ impl Lookup {
 
     /// The biome at column `(x, z)` whose ground is at `h`: painted, else the source's.
     pub fn at(&self, x: i32, z: i32, h: i32) -> Option<BiomeId> {
-        self.painted(x, z).or_else(|| self.source.map(|s| s.at(x, z, h)))
+        self.painted(x, z).or_else(|| self.source.as_ref().map(|s| s.at(x, z, h)))
     }
 
     /// The generated ground's height there, where the world has a map.
     pub fn height(&self, x: i32, z: i32) -> Option<i32> {
-        self.source.and_then(|s| s.height(x, z))
+        self.source.as_ref().and_then(|s| s.height(x, z))
     }
 }
 
@@ -516,6 +620,59 @@ mod tests {
         assert_eq!(Source::from_settings(&one), Some(Source::One(t.id("space").unwrap())));
         assert_eq!(Source::from_settings(&serde_json::json!({ "biome": "nowhere" })), None);
         assert_eq!(Source::from_settings(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn a_planet_tile_gives_the_planets_biomes() {
+        use crate::planet::{Params, Planet};
+        use crate::terrain::{Tile, tile_id};
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        let tile = Tile::of_planet(&tile_id("earth", [1, 2]), "earth", planet.clone()).unwrap();
+        let s = tile.settings();
+        let src = Source::from_settings(&s).expect("a planet tile has a source");
+        let (x, z) = (17, -40);
+        let column = planet.column(TILE + x, 2 * TILE + z);
+        assert_eq!(src.at(x, z, 0), column.biome);
+        // the planet knows its ground: the height the caller gives doesn't change the biome
+        assert_eq!(src.at(x, z, 500), column.biome);
+        assert_eq!(src.height(x, z), Some(column.height));
+        // another version's planet gives no source at all
+        let mut old = s.clone();
+        old["planet"]["version"] = serde_json::json!(crate::planet::VERSION + 1);
+        assert_eq!(Source::from_settings(&old), None);
+        // the same settings again give the planet already made, not a new one
+        let again = Source::from_settings(&s).unwrap();
+        match (&src, &again) {
+            (Source::Planet { planet: a, .. }, Source::Planet { planet: b, .. }) => assert!(Arc::ptr_eq(a, b)),
+            _ => panic!("expected planet sources"),
+        }
+        assert_eq!(src, again);
+    }
+
+    #[test]
+    fn a_place_footprint_is_in_place_and_nothing_else() {
+        use crate::planet::{Params, PlaceShape, Planet};
+        let mut p = Planet::new(7, [4, 3], Params::default()).unwrap();
+        let place = PlaceShape {
+            name: "yard".into(),
+            tile: [1, 1],
+            at: [0, 0, 0],
+            lo: [-100, -100],
+            hi: [100, 100],
+            floor: -1,
+            blend: 0,
+            biome: "meadow".into(),
+        };
+        p.set_places(vec![place]).unwrap();
+        let src = Source::Planet { planet: Arc::new(p), origin: [0, 0] };
+        // the footprint is blocks 924..1124 east and 924..1124 south of the map's origin
+        assert!(src.in_place(TILE, TILE));
+        assert!(src.in_place(TILE - 100, TILE + 99));
+        assert!(!src.in_place(TILE + 100, TILE));
+        assert!(!src.in_place(0, 0));
+        assert_eq!(src.at(TILE, TILE, 0), table().id("meadow").unwrap());
+        // a map without a planet has no places
+        assert!(!Source::One(0).in_place(TILE, TILE));
     }
 
     #[test]
