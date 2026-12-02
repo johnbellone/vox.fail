@@ -117,6 +117,8 @@ pub fn receive(
     mut worlds: Option<ResMut<crate::packs::WorldPacks>>,
     // optional: the working blocks' sounds are a client thing (works_sound.rs), not block_avatar's
     mut works: Option<ResMut<crate::works_sound::WorksSounds>>,
+    // optional: the steam of a fire put out in water, or of ice that melts (fire_draw.rs); nothing on the wire
+    mut steam: Option<ResMut<crate::fire_draw::Steam>>,
 ) {
     // how far this device sees (its profile can change: the page picks one for a phone)
     let d = crate::detail::Detail::of(detail.as_deref());
@@ -317,6 +319,12 @@ pub fn receive(
                                 w.dirty.insert(ChunkKey::of([c[0], c[1] - 1, c[2]]));
                                 w.dirty.insert(ChunkKey::of([c[0], c[1] - 24, c[2]]));
                                 fire_dirty.bump();
+                                if let Some(s) = steam.as_mut() {
+                                    let (was, is) = (crate::fire_draw::name_of(local, before), crate::fire_draw::name_of(local, a.block));
+                                    if crate::fire_draw::melts(was, is) {
+                                        s.note(a.cell);
+                                    }
+                                }
                             }
                             if let Some(q) = works.as_mut() {
                                 q.note(local, a.cell, before, a.block);
@@ -437,6 +445,12 @@ pub fn receive(
                     ToClient::State(changes) => {
                         if vox_core::wire::sane_changes(&changes) {
                             let applied = apply_state_changes(&mut w.view, &changes);
+                            // read after the whole message, so a wet change in it counts
+                            if let Some(s) = steam.as_mut() {
+                                for cell in crate::fire_draw::burnt_out_wet(&applied, |p| w.view.confirmed.state(p, vox_core::state::Kind::Wet)) {
+                                    s.note(cell);
+                                }
+                            }
                             if w.states_changed(&applied) {
                                 fire_dirty.bump();
                             }

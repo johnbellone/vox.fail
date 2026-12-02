@@ -5,6 +5,8 @@
 //! rebuilt when the chunk's flames change and is kept apart from the chunk's solid mesh, so a fire
 //! never remeshes the blocks (`docs/design/block-state.md`, section 5). Burning plants are not
 //! drawn here: the client does not yet know which plant a ground cell roots (block-state.md, spike A).
+//! Steam is drawn the same way, below: a fire put out in water, and ice or snow that melts
+//! (block-catalogue.md, section 9, step P8.8). The server sends none; the client works it out.
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,7 +14,7 @@ use bevy::prelude::*;
 use vox_core::state::{ChunkStates, Kind};
 use vox_core::world::{Cell, ChunkKey};
 
-use crate::blocks::{Blocks, MeshData, flame_quads};
+use crate::blocks::{Blocks, MeshData, Palette, flame_quads};
 use crate::client::WorldClient;
 
 /// Most chunks' flame meshes rebuilt in a frame; the rest wait for the next.
@@ -158,11 +160,176 @@ pub fn draw_fire(
     }
 }
 
+/// How long a puff of steam is drawn, in seconds.
+pub const STEAM_LIFE: f32 = 1.5;
+/// Most puffs live at once. An event past that is dropped: a puff that starts a second late is not
+/// worth drawing.
+pub const STEAM_MAX_LIVE: usize = 64;
+/// The `Wet` value at which a burning cell that goes out is drawn as steam: the server's `WET_OUT`
+/// (bins/vox-server/src/sim.rs), the wetness at which water puts a fire out (block-catalogue.md,
+/// section 9, the fire-out row). Kept in step by hand: the client cannot see the server's crate.
+pub const STEAM_WET: u16 = 8;
+/// How far a puff rises over its life, in blocks.
+const STEAM_RISE: f32 = 2.0;
+/// The opacity of a puff when it starts; it fades to nothing over its life.
+const STEAM_ALPHA: f32 = 0.55;
+
+/// One puff on screen: its entity, its own material (its opacity fades), where it starts (world
+/// units), how far it drifts (blocks, over its life) and when it started (seconds).
+struct Puff {
+    entity: Entity,
+    material: Handle<StandardMaterial>,
+    base: Vec3,
+    drift: Vec2,
+    born: f32,
+}
+
+/// The steam events waiting for the next frame (cells), and the puffs on screen.
+#[derive(Resource, Default)]
+pub struct Steam {
+    queue: Vec<Cell>,
+    puffs: Vec<Puff>,
+}
+
+impl Steam {
+    /// A puff for this cell: a fire put out in water, or ice or snow that melted. An event that
+    /// would not fit in the queue is dropped (no more than the live cap can start in a frame).
+    pub fn note(&mut self, cell: Cell) {
+        if self.queue.len() < STEAM_MAX_LIVE {
+            self.queue.push(cell);
+        }
+    }
+}
+
+/// The cells where steam starts for these applied state changes (cell, kind, value before, value
+/// after): a burning cell that went out while its `Wet` is [`STEAM_WET`] or more. `wet` reads the
+/// world as it is after the message, so a wet change in the same message counts. A burn-out on a
+/// dry cell is no steam.
+pub fn burnt_out_wet(applied: &[(Cell, Kind, u16, u16)], wet: impl Fn(Cell) -> u16) -> Vec<Cell> {
+    applied
+        .iter()
+        .filter(|&&(c, kind, old, new)| kind == Kind::Burning && old > 0 && new == 0 && wet(c) >= STEAM_WET)
+        .map(|&(c, _, _, _)| c)
+        .collect()
+}
+
+/// Whether an applied edit from block `before` to block `after` (their names) melts: ice, dense
+/// ice or snow into water or air.
+pub fn melts(before: &str, after: &str) -> bool {
+    matches!(before, "ice" | "dense_ice" | "snow") && matches!(after, "water" | "air")
+}
+
+/// The name of block `id` (0 is air).
+pub fn name_of(pal: &Palette, id: u16) -> &str {
+    if id == 0 { "air" } else { pal.def(id).map_or("", |d| d.name.as_str()) }
+}
+
+/// How many of `queued` new puffs fit when `live` are on screen.
+pub fn steam_room(live: usize, queued: usize) -> usize {
+    queued.min(STEAM_MAX_LIVE.saturating_sub(live))
+}
+
+/// A hash of a cell (FNV-1a over its coordinates): the same cell always draws the same puff.
+pub fn cell_hash(c: Cell) -> u32 {
+    c.iter().flat_map(|v| v.to_le_bytes()).fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
+fn steam_colour(alpha: f32) -> Color {
+    Color::srgba(0.93, 0.95, 0.97, alpha)
+}
+
+/// Three pale quads crossed round the vertical axis, each a square of half a unit (scaled when
+/// drawn). The angles come from the cell's hash. Unlit and two-sided, so the material says so.
+fn puff_mesh(h: u32) -> MeshData {
+    let mut out = MeshData::default();
+    let turn = (h & 0xffff) as f32 / 65536.0 * std::f32::consts::FRAC_PI_3;
+    for i in 0..3 {
+        let a = turn + i as f32 * std::f32::consts::FRAC_PI_3;
+        let d = Vec3::new(a.cos(), 0.0, a.sin());
+        let base = out.pos.len() as u32;
+        let corners = [(-d, -1.0_f32), (d, -1.0), (d, 1.0), (-d, 1.0)];
+        for (k, (p, y)) in corners.into_iter().enumerate() {
+            out.pos.push((p + Vec3::Y * y).to_array());
+            out.nrm.push([0.0, 1.0, 0.0]);
+            out.uv.push([(k == 1 || k == 2) as u8 as f32, (k >= 2) as u8 as f32]);
+            out.tan.push([1.0, 0.0, 0.0, 1.0]);
+            out.col.push([1.0; 4]);
+        }
+        out.idx.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    out
+}
+
+/// Every frame: the queued steam starts as puffs (as many as the live cap leaves room for). Each
+/// puff rises, grows and fades for [`STEAM_LIFE`] seconds, then goes. Nothing is sent or kept.
+pub fn draw_steam(
+    mut steam: ResMut<Steam>,
+    time: Res<Time>,
+    blocks: Option<Res<Blocks>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut transforms: Query<&mut Transform>,
+    mut commands: Commands,
+) {
+    // the sizes are the palette's: without it there is no world to draw in, so the queue is dropped
+    let Some(size) = blocks.as_deref().and_then(|b| b.palette.as_ref()).map(|p| p.size) else {
+        steam.queue.clear();
+        return;
+    };
+    let now = time.elapsed_secs();
+    let Steam { queue, puffs } = &mut *steam;
+    puffs.retain(|p| {
+        let keep = now - p.born < STEAM_LIFE;
+        if !keep {
+            commands.entity(p.entity).try_despawn();
+        }
+        keep
+    });
+    let room = steam_room(puffs.len(), queue.len());
+    for cell in queue.drain(..).take(room) {
+        let h = cell_hash(cell);
+        let base = Vec3::new(cell[0] as f32 + 0.5, cell[1] as f32 + 1.0, cell[2] as f32 + 0.5) * size;
+        let drift = Vec2::new(((h >> 16) & 0xff) as f32 / 255.0 - 0.5, ((h >> 24) & 0xff) as f32 / 255.0 - 0.5);
+        let mesh = puff_mesh(h);
+        let bounds = mesh.bounds();
+        let material = mats.add(StandardMaterial {
+            base_color: steam_colour(STEAM_ALPHA),
+            alpha_mode: AlphaMode::Blend,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        let mut e = commands.spawn((
+            Mesh3d(meshes.add(mesh.into_gpu_mesh())),
+            MeshMaterial3d(material.clone()),
+            Transform::from_translation(base).with_scale(Vec3::splat(size * 0.35)),
+            crate::NoBevel,
+            Name::new(format!("steam {cell:?}")),
+        ));
+        // (its data lives only on the GPU, so its bounds are given, as the fire's are)
+        if let Some(b) = bounds {
+            e.insert(b);
+        }
+        puffs.push(Puff { entity: e.id(), material, base, drift, born: now });
+    }
+    for p in puffs.iter() {
+        let t = ((now - p.born) / STEAM_LIFE).clamp(0.0, 1.0);
+        if let Ok(mut tf) = transforms.get_mut(p.entity) {
+            tf.translation = p.base + Vec3::new(p.drift.x * t, STEAM_RISE * t, p.drift.y * t) * size;
+            tf.scale = Vec3::splat(size * (0.35 + 0.6 * t));
+        }
+        if let Some(mut m) = mats.get_mut(&p.material) {
+            m.base_color = steam_colour(STEAM_ALPHA * (1.0 - t));
+        }
+    }
+}
+
 pub struct FirePlugin;
 
 impl Plugin for FirePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<FireDraw>().init_resource::<FireDirty>().add_systems(Update, draw_fire);
+        app.init_resource::<FireDraw>().init_resource::<FireDirty>().init_resource::<Steam>().add_systems(Update, (draw_fire, draw_steam));
     }
 }
 
@@ -207,5 +374,87 @@ mod tests {
         let m = flame_mesh(&cells, 0.25);
         let lowest = m.pos.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
         assert_eq!(lowest, 10.0 * 0.25);
+    }
+
+    use vox_core::state::StateChange;
+    use vox_core::world::{Bounds, World};
+
+    /// Applies one change the way `receive.rs` does, and returns it as (cell, kind, before, after).
+    fn change(w: &mut World, cell: Cell, kind: Kind, value: u16) -> (Cell, Kind, u16, u16) {
+        let old = w.state(cell, kind);
+        w.apply_state_change(&StateChange { cell, kind: kind as u8, value });
+        (cell, kind, old, w.state(cell, kind))
+    }
+
+    fn held_world(c: Cell) -> World {
+        let mut w = World::new(Bounds::default(), 4);
+        w.set(c, 2);
+        w
+    }
+
+    #[test]
+    fn steam_is_made_when_burning_clears_on_a_wet_cell() {
+        let c = [1, 1, 1];
+        let mut w = held_world(c);
+        change(&mut w, c, Kind::Burning, 500);
+        change(&mut w, c, Kind::Wet, 8);
+        let out = change(&mut w, c, Kind::Burning, 0);
+        assert_eq!(burnt_out_wet(&[out], |p| w.state(p, Kind::Wet)), vec![c]);
+    }
+
+    #[test]
+    fn steam_is_not_made_for_a_plain_burn_out() {
+        let c = [1, 1, 1];
+        let mut w = held_world(c);
+        change(&mut w, c, Kind::Burning, 500);
+        let out = change(&mut w, c, Kind::Burning, 0);
+        assert!(burnt_out_wet(&[out], |p| w.state(p, Kind::Wet)).is_empty());
+    }
+
+    #[test]
+    fn steam_needs_wet_of_at_least_eight() {
+        let c = [1, 1, 1];
+        let mut w = held_world(c);
+        change(&mut w, c, Kind::Burning, 500);
+        change(&mut w, c, Kind::Wet, 7);
+        let out = change(&mut w, c, Kind::Burning, 0);
+        assert!(burnt_out_wet(&[out], |p| w.state(p, Kind::Wet)).is_empty(), "wet 7 is below 8");
+        change(&mut w, c, Kind::Wet, 8);
+        assert_eq!(burnt_out_wet(&[out], |p| w.state(p, Kind::Wet)), vec![c], "wet 8 is enough");
+    }
+
+    #[test]
+    fn steam_is_made_when_a_melt_edit_applies() {
+        assert!(melts("ice", "water"));
+        assert!(melts("dense_ice", "air"));
+        assert!(melts("snow", "air"));
+        assert!(!melts("stone", "air"));
+        assert!(!melts("water", "ice"));
+        let mut s = Steam::default();
+        if melts("ice", "water") {
+            s.note([4, 4, 4]);
+        }
+        assert_eq!(s.queue, vec![[4, 4, 4]]);
+    }
+
+    #[test]
+    fn steam_is_at_most_64_puffs_live() {
+        assert_eq!(steam_room(0, 100), 64);
+        assert_eq!(steam_room(60, 10), 4);
+        assert_eq!(steam_room(64, 1), 0);
+        let mut s = Steam::default();
+        for i in 0..100 {
+            s.note([i, 0, 0]);
+        }
+        assert_eq!(s.queue.len(), 64);
+    }
+
+    #[test]
+    fn steam_puff_is_the_same_for_the_same_cell() {
+        assert_eq!(cell_hash([3, 4, 5]), cell_hash([3, 4, 5]));
+        assert_ne!(cell_hash([3, 4, 5]), cell_hash([5, 4, 3]));
+        let m = puff_mesh(cell_hash([3, 4, 5]));
+        assert_eq!(m.faces(), 3);
+        assert_eq!(m.pos, puff_mesh(cell_hash([3, 4, 5])).pos);
     }
 }
