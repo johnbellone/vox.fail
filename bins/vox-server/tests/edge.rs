@@ -291,3 +291,140 @@ async fn a_far_tile_past_the_edge_is_the_planets_ground() {
     assert!(!bytes.is_empty());
     assert_eq!(bytes, want, "far tile {key:?} at depth {depth} is not the planet's ground over its box");
 }
+
+/// Tile `at` of `planet` as a world on its own, its database at `db` and, when given, the folder its
+/// neighbours' databases are read from. With `secret` (and the base its neighbours dial), it links
+/// with them. Guests may edit, and positions are trusted, so a test can stand where it edits.
+async fn tile_at(planet: Arc<Planet>, at: [i32; 2], listener: tokio::net::TcpListener, db: impl Into<std::path::PathBuf>, tile_dir: Option<std::path::PathBuf>, secret: Option<(&str, String)>) -> (Server, String) {
+    let tile = Tile::of_planet(&tile_id("earth", at), "earth", planet).unwrap();
+    let mut cfg = Config::new(db, palette());
+    cfg.name = tile.id();
+    cfg.tile = Some(tile);
+    cfg.tile_dir = tile_dir;
+    cfg.view_radius_m = 64.0;
+    cfg.editors_all = true;
+    cfg.trust_moves = true;
+    cfg.snow = false;
+    cfg.wet = false;
+    cfg.fire = false;
+    if let Some((secret, base)) = secret {
+        cfg.world_secret = Some(secret.into());
+        cfg.link_base = Some(base);
+    }
+    let server = Server::start(cfg).unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let router = server.router();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (server, url)
+}
+
+/// Is `server` linked with the world `other`?
+fn linked_with(server: &Server, other: &str) -> bool {
+    server.neighbours().iter().any(|n| n.world == other && n.linked)
+}
+
+/// Borders heard from the world `other` over its link.
+fn borders_from(server: &Server, other: &str) -> u64 {
+    server.neighbours().iter().find(|n| n.world == other).map_or(0, |n| n.borders_in)
+}
+
+/// Whether `msgs` has the block `block` in chunk `key`.
+fn holds(msgs: &[ToClient], key: ChunkKey, block: u16) -> bool {
+    msgs.iter().any(|m| match m {
+        ToClient::Chunk { key: k, version, data } if *k == key => {
+            Chunk::decode(data, *version).is_ok_and(|c| (0..CHUNK).any(|x| (0..CHUNK).any(|y| (0..CHUNK).any(|z| c.get([x, y, z]) == block))))
+        }
+        _ => false,
+    })
+}
+
+/// Whether `msgs` echoes an applied edit at `cell`.
+fn edited(msgs: &[ToClient], cell: [i32; 3]) -> bool {
+    msgs.iter().any(|m| matches!(m, ToClient::Edits(v) if v.iter().any(|a| a.cell == cell)))
+}
+
+/// Messages from `ws` until `done` holds over them, or 10 s.
+async fn until_msgs(ws: &mut Ws, done: impl Fn(&[ToClient]) -> bool) -> Vec<ToClient> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut msgs = Vec::new();
+    while !done(&msgs) && Instant::now() < deadline {
+        msgs.extend(gather(ws, 0.5).await);
+    }
+    msgs
+}
+
+/// The view of a player on the east edge of a tile: the chunks past it (x 16 and on) are wanted.
+fn east_view() -> View {
+    View { centre: ChunkKey([14, 1, 0]), radius: 8, rings: 0, budget_kbps: 0 }
+}
+
+/// Joins at the spawn, then looks east as a streaming client does (the join's view is the spawn's).
+async fn join_east(url: &str) -> Ws {
+    let spawn = View { centre: ChunkKey([0, 0, 0]), radius: 4, rings: 0, budget_kbps: 0 };
+    let (mut ws, _) = join(url, spawn).await;
+    send(&mut ws, &ToServer::View(east_view())).await;
+    ws
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_in_the_margin_reaches_the_neighbours_ground() {
+    let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+    let (a_id, b_id) = (tile_id("earth", [1, 1]), tile_id("earth", [2, 1]));
+    let la = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (a_addr, b_addr) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+    // [1, 1] dials [2, 1] (the lower id dials); each listens for the other on its own listener
+    let (a, a_url) = tile_at(planet.clone(), [1, 1], la, ":memory:", None, Some(("s3cret", format!("ws://{b_addr}")))).await;
+    let (b, b_url) = tile_at(planet.clone(), [2, 1], lb, ":memory:", None, Some(("s3cret", format!("ws://{a_addr}")))).await;
+    let t = Instant::now() + Duration::from_secs(10);
+    while !(linked_with(&a, &b_id) && linked_with(&b, &a_id)) && Instant::now() < t {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(linked_with(&a, &b_id) && linked_with(&b, &a_id), "the two tiles never linked");
+    let planks = id("planks");
+    let mut ws_a = join_east(&a_url).await;
+    let (mut ws_b, _) = join(&b_url, View { centre: ChunkKey([0, 0, 0]), radius: 4, rings: 0, budget_kbps: 0 }).await;
+    send(&mut ws_b, &ToServer::Pose { at: [-300.5, 41.0, 0.5], blob: vec![] }).await;
+    // (b) an edit 300 blocks in (chunk -10): outside the margin, so it is not sent to [1, 1]
+    send(&mut ws_b, &ToServer::Edit { id: 2, cell: [-300, 40, 0], block: planks }).await;
+    let own = until_msgs(&mut ws_b, |m| edited(m, [-300, 40, 0])).await;
+    assert!(edited(&own, [-300, 40, 0]), "the edit at -300 was not applied");
+    let quiet = gather(&mut ws_a, 2.0).await;
+    assert!(!holds(&quiet, ChunkKey([22, 1, 0]), planks), "an edit outside the margin was sent");
+    assert_eq!(borders_from(&a, &b_id), 0, "a border came for an edit outside the margin");
+    // (a) an edit 500 blocks in (chunk -16, in the margin): [1, 1] gets it as its chunk 16
+    send(&mut ws_b, &ToServer::Pose { at: [-500.5, 41.0, 0.5], blob: vec![] }).await;
+    send(&mut ws_b, &ToServer::Edit { id: 3, cell: [-500, 40, 0], block: planks }).await;
+    let got = until_msgs(&mut ws_a, |m| holds(m, ChunkKey([16, 1, 0]), planks)).await;
+    assert!(holds(&got, ChunkKey([16, 1, 0]), planks), "the edit in the margin did not reach [1, 1]'s ground");
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_in_a_stopped_neighbours_margin_is_read_from_its_database() {
+    let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+    let dir = std::env::temp_dir().join(format!("vox-edge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("2-1.db");
+    let planks = id("planks");
+    // tile [2, 1] makes the edit, saves it and stops
+    {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (b, b_url) = tile_at(planet.clone(), [2, 1], l, db.clone(), None, None).await;
+        let (mut ws_b, _) = join(&b_url, View { centre: ChunkKey([0, 0, 0]), radius: 4, rings: 0, budget_kbps: 0 }).await;
+        send(&mut ws_b, &ToServer::Pose { at: [-500.5, 41.0, 0.5], blob: vec![] }).await;
+        send(&mut ws_b, &ToServer::Edit { id: 1, cell: [-500, 40, 0], block: planks }).await;
+        let own = until_msgs(&mut ws_b, |m| edited(m, [-500, 40, 0])).await;
+        assert!(edited(&own, [-500, 40, 0]), "the edit was not applied");
+        b.shutdown().await;
+    }
+    // [1, 1] runs with no link up: it reads [2, 1]'s margin from the database
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (a, a_url) = tile_at(planet.clone(), [1, 1], l, ":memory:", Some(dir.clone()), None).await;
+    let mut ws_a = join_east(&a_url).await;
+    let got = until_msgs(&mut ws_a, |m| holds(m, ChunkKey([16, 1, 0]), planks)).await;
+    a.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(holds(&got, ChunkKey([16, 1, 0]), planks), "the stopped tile's edit was not read from its database");
+}

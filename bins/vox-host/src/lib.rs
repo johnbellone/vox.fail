@@ -173,6 +173,7 @@ impl Atlas {
         let mut cfg = self.base.clone();
         cfg.name = id.to_string();
         cfg.db = dir.join(format!("{}-{}.db", tile.at[0], tile.at[1]));
+        cfg.tile_dir = Some(dir.clone());
         cfg.snapshots = self.snapshots.then(|| dir.join(format!("{}-{}.db.snapshots", tile.at[0], tile.at[1])));
         cfg.seed = None;
         cfg.seed_world = None;

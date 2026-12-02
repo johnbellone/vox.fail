@@ -252,6 +252,13 @@ impl Interest {
         self.sent.insert(k);
     }
 
+    /// Chunk `k` changed where the player holds it (a neighbour's edit past a planet tile's edge):
+    /// it is forgotten as sent, and queued again if the view wants it.
+    pub fn resend(&mut self, k: ChunkKey) {
+        self.sent.remove(&k);
+        self.queue([k]);
+    }
+
     /// Whether the player holds chunk `k`.
     pub fn holds(&self, k: ChunkKey) -> bool {
         self.sent.contains(&k)

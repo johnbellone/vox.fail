@@ -27,7 +27,7 @@ use std::{
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
-use vox_core::neighbour::{self, Answer, Border, Hail, LINK_PROTOCOL, Side};
+use vox_core::neighbour::{self, Answer, Border, BorderChunk, Hail, LINK_PROTOCOL, Side};
 
 /// How often the dialler pings, and how long without hearing from the far end counts as down.
 const PING_EVERY: Duration = Duration::from_secs(5);
@@ -46,6 +46,50 @@ const STEP: Duration = Duration::from_millis(50);
 /// The most borders queued for one neighbour. Each may be up to 4 MiB, so the queue is kept short;
 /// past this the oldest is dropped (a neighbour that stays away must not fill memory).
 const OUTBOX_MOST: usize = 256;
+/// The most bytes queued for one neighbour, borders' data included. Past this the oldest go too.
+const OUTBOX_BYTES: usize = 16 << 20;
+/// The data one border may carry: a message's cap less a margin for its own encoding, so a border
+/// split by [`split_border`] always fits a link message.
+const BORDER_BYTES: usize = neighbour::MAX_BORDER_MESSAGE - (64 << 10);
+/// What a chunk costs in a border beyond its data (its key, version and length).
+const CHUNK_OVERHEAD: usize = 32;
+
+/// The bytes a border takes, as the outbox counts them.
+fn border_size(b: &Border) -> usize {
+    b.chunks.iter().map(|c| c.data.len() + CHUNK_OVERHEAD).sum()
+}
+
+/// Splits edited chunks into borders a link message can carry: at most [`neighbour::MAX_BORDER_CHUNKS`]
+/// chunks and [`BORDER_BYTES`] each. A chunk too big for any border is left out, with a log.
+pub(crate) fn split_border(from: [i32; 2], chunks: Vec<BorderChunk>) -> Vec<Border> {
+    let mut out = Vec::new();
+    let mut cur: Vec<BorderChunk> = Vec::new();
+    let mut bytes = 0usize;
+    for c in chunks {
+        let size = c.data.len() + CHUNK_OVERHEAD;
+        if size > BORDER_BYTES {
+            eprintln!("a chunk of {} bytes is too big for a border and was left out", c.data.len());
+            continue;
+        }
+        if !cur.is_empty() && (cur.len() >= neighbour::MAX_BORDER_CHUNKS || bytes + size > BORDER_BYTES) {
+            out.push(Border { from, chunks: std::mem::take(&mut cur) });
+            bytes = 0;
+        }
+        bytes += size;
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        out.push(Border { from, chunks: cur });
+    }
+    out
+}
+
+/// The borders queued for one neighbour, each with its bytes (see [`OUTBOX_BYTES`]).
+#[derive(Default)]
+struct Queue {
+    items: VecDeque<(Border, usize)>,
+    bytes: usize,
+}
 
 /// A world this one meets: its id when known (an atlas tile), or a status page that names it
 /// (a doorway's url may be an alias, such as a port), and where its `/link` answers.
@@ -127,7 +171,7 @@ pub(crate) struct Links {
     pub secret: Option<String>,
     table: Mutex<BTreeMap<String, Entry>>,
     /// the borders queued for each neighbour, sent when its link is up
-    outbox: Mutex<HashMap<String, VecDeque<Border>>>,
+    outbox: Mutex<HashMap<String, Queue>>,
     next: AtomicU64,
 }
 
@@ -148,20 +192,28 @@ impl Links {
         if !known {
             return false;
         }
+        let size = border_size(&b);
         let mut o = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
         let q = o.entry(to.to_string()).or_default();
-        if q.len() >= OUTBOX_MOST {
-            q.pop_front();
+        // the oldest go first, past the count or the bytes
+        while !q.items.is_empty() && (q.items.len() >= OUTBOX_MOST || q.bytes + size > OUTBOX_BYTES) {
+            if let Some((_, old)) = q.items.pop_front() {
+                q.bytes -= old;
+            }
             eprintln!("{}: the border queue to {to} is full; dropped its oldest", self.world);
         }
-        q.push_back(b);
+        q.bytes += size;
+        q.items.push_back((b, size));
         true
     }
 
     /// The next border queued for `to`, if any.
     fn next_border(&self, to: &str) -> Option<Border> {
         let mut o = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
-        o.get_mut(to)?.pop_front()
+        let q = o.get_mut(to)?;
+        let (b, size) = q.items.pop_front()?;
+        q.bytes -= size;
+        Some(b)
     }
 
     /// A border came in from `from` over its link.
@@ -285,7 +337,14 @@ pub(crate) async fn listen(links: Arc<Links>, world: mpsc::Sender<crate::Event>,
     let mut next_hail = async || -> Option<Result<Hail, String>> {
         loop {
             match tokio::time::timeout(HANDSHAKE_WITHIN, stream.next()).await.ok()?? {
-                Ok(Message::Binary(b)) => return Some(neighbour::decode_hail(&b)),
+                Ok(Message::Binary(b)) => {
+                    // refused before it is decoded: nothing this long is a hail, and no border is sent
+                    // before the link is proved
+                    if b.len() > neighbour::MAX_LINK_MESSAGE {
+                        return Some(Err(format!("a message of {} bytes before the link is proved", b.len())));
+                    }
+                    return Some(neighbour::decode_hail(&b));
+                }
                 Ok(Message::Close(_)) | Err(_) => return None,
                 Ok(_) => {}
             }
@@ -298,6 +357,7 @@ pub(crate) async fn listen(links: Arc<Links>, world: mpsc::Sender<crate::Event>,
             }
             (from, nonce)
         }
+        Some(Err(why)) => return refuse(&mut sink, "", why).await,
         _ => return refuse(&mut sink, "", "say hello first".into()).await,
     };
     if !links.listens_for(&from) {
@@ -417,6 +477,10 @@ impl Dialler {
                 }
                 vox_link::Event::Status(_) => self.lost(links, id),
                 vox_link::Event::Data(b, _) => {
+                    // before the link is up an answer is short; checked before it is decoded
+                    if !matches!(self.phase, Phase::Linked(_)) && b.len() > neighbour::MAX_LINK_MESSAGE {
+                        return Some(format!("a {}-byte answer before the link is up", b.len()));
+                    }
                     let answer = match neighbour::decode_answer(&b) {
                         Ok(a) => a,
                         Err(e) => return Some(format!("a garbled answer ({e})")),

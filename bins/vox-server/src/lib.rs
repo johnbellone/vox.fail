@@ -151,6 +151,10 @@ pub struct Config {
     /// a tile of an atlas: a new world is filled with its generated ground (not `seed`), and its
     /// edges lead to the next tiles (`edge:east` and so on, through the directory like portals)
     pub tile: Option<vox_core::terrain::Tile>,
+    /// the folder holding this atlas's tile databases (`<dir>/<i>-<j>.db`). A neighbouring tile with
+    /// no link up has its margin's edits read from there, so the ground past the edge shows them
+    /// (ADR 0007 decision 7). None: not read.
+    pub tile_dir: Option<PathBuf>,
     /// the directory to report to and take plots and portals from (`http://127.0.0.1:7700`),
     /// with the secret it shares with its worlds
     pub directory_url: Option<String>,
@@ -228,6 +232,7 @@ impl Config {
             guests: false,
             level: String::new(),
             tile: None,
+            tile_dir: None,
             directory_url: None,
             world_secret: None,
             report_every: Duration::from_secs(60),
@@ -512,6 +517,8 @@ impl Server {
         let linking = cfg.world_secret.is_some() && cfg.link_base.is_some();
         let links = Arc::new(neighbours::Links::new(cfg.name.clone(), cfg.world_secret.clone().filter(|_| linking)));
         let mut state = WorldState::open(cfg)?;
+        // the link task and the world share one set of links (its outbox is what borders go through)
+        state.links = links.clone();
         let plan = linking.then(|| {
             let (plan_tx, plan_rx) = watch::channel(Vec::new());
             state.plan = Some(plan_tx);
@@ -698,6 +705,18 @@ struct WorldState {
     watchers: HashMap<u64, mpsc::Sender<Message>>,
     /// what each watcher that streams by view is sent (others get everything)
     watcher_interest: HashMap<u64, interest::Interest>,
+    /// the neighbours and their links, shared with the link task (`Server::start` sets it)
+    links: Arc<neighbours::Links>,
+    /// a planet tile's neighbours' edited chunks past this tile's edge, in this tile's keys: kept
+    /// (not saved), and made into the ground there before the generated one (`borrowed_chunk`)
+    neighbour_chunks: HashMap<ChunkKey, Chunk>,
+    /// this tile's chunks edited since the last tick that lie in a margin: sent to the neighbours they
+    /// face (`send_border_edits`)
+    border_dirty: HashSet<ChunkKey>,
+    /// when the neighbours' databases were last read for their margins (no link up), and which
+    /// neighbours' trouble with that was logged (once each)
+    offline_at: Option<Instant>,
+    offline_logged: HashSet<String>,
     /// the far tiles each watcher with a view is sent (same view as `watcher_interest`)
     watcher_far: HashMap<u64, far::FarInterest>,
     /// the far field: the octrees of the tiles somebody wants, kept up to date by edits

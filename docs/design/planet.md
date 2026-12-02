@@ -214,6 +214,19 @@ river, ice), `chunk.rs` (`Planet::chunk`, `Planet::fill`). What settled:
 - A neighbour that isn't running has no link; its stored edits are read from its database
   (read-only) when the link can't be made, so a stopped tile's builds still show.
 
+*As built (vox-pln.6):* the link (protocol 2) carries `Border { from, chunks }` both ways once
+proved, chunks keyed by map chunk coordinates, at most 64 and under 4 MiB a message (a long
+message is refused by its tag before decoding, and anything over 1 KiB before the link is
+proved); each neighbour's outbox holds at most 256 messages and 16 MiB. A planet tile sends the
+edited chunks in its 4-chunk (32 m) margin facing a neighbour when their link comes up, and those
+edited each tick after that (a corner chunk to both edge neighbours, not the diagonal). The
+receiver checks the sender is the tile across an open edge and each chunk lies in the sender's
+facing margin, keeps it (capped at 8192), lays it over the borrowed ground and sends it again to
+views that had the chunk. Without a link, the neighbour's database (`tile_dir`, set by vox-host)
+is read read-only for its margin, then at most once a minute. Not yet: players across the edge,
+edits farther than 32 m (the far tiles stay generated), a restore's margin chunks before the
+next link-up.
+
 ## Weather
 
 ### Planet weather (a function)
