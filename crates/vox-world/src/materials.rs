@@ -1359,7 +1359,7 @@ mod tests {
         let mid = bytes.len() / 2;
         bytes[mid] ^= 0x01;
         std::fs::write(&path, &bytes).expect("write copy");
-        let err = load_packs(&list, &dir, 128, PackFormat::Raw, CompressedImageFormats::NONE, 3).err().expect("corrupt");
+        let err = load_packs(&list, &dir, 128, PackFormat::Raw, CompressedImageFormats::NONE, 3).expect_err("corrupt");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(err.contains("hashes to"), "{err}");
     }
@@ -1372,7 +1372,7 @@ mod tests {
         let path = dir.join(format!("{}.ktx2", c.blake3));
         let bytes = std::fs::read(&path).expect("read copy");
         std::fs::write(&path, &bytes[..bytes.len() - 1]).expect("write copy");
-        let err = load_packs(&list, &dir, 128, PackFormat::Raw, CompressedImageFormats::NONE, 3).err().expect("short");
+        let err = load_packs(&list, &dir, 128, PackFormat::Raw, CompressedImageFormats::NONE, 3).expect_err("short");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(err.contains("bytes"), "{err}");
     }
@@ -1381,8 +1381,7 @@ mod tests {
     fn a_missing_pack_is_an_error() {
         let list = PackList::parse(PACKS).expect("fixture list parses");
         let err = load_packs(&list, Path::new("/nonexistent"), 128, PackFormat::Raw, CompressedImageFormats::NONE, 3)
-            .err()
-            .expect("missing");
+            .expect_err("missing");
         assert!(err.contains("can't read"), "{err}");
     }
 
@@ -1391,12 +1390,11 @@ mod tests {
         let list = PackList::parse(PACKS).expect("fixture list parses");
         // the index has two materials, the packs three layers
         let err = load_packs(&list, &packs_dir(), 128, PackFormat::Raw, CompressedImageFormats::NONE, 2)
-            .err()
-            .expect("layers");
+            .expect_err("layers");
         assert!(err.contains("the index has 2"), "{err}");
         // a list that says two materials cannot name three-layer packs
         let two = PACKS.replace("\"materials\": 3", "\"materials\": 2");
-        let err = PackList::parse(&two).err().expect("layers");
+        let err = PackList::parse(&two).expect_err("layers");
         assert!(err.contains("layers"), "{err}");
     }
 

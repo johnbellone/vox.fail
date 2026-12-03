@@ -2420,7 +2420,7 @@ mod shape_mesh_tests {
         assert_eq!(quads_in_plane_x(&row, seam), 4, "the rails of both fences meet at the seam");
         let lone = mesh_cells([(IVec3::ZERO, 4)], |p| if p == IVec3::ZERO { 4 } else { 0 }, |_| 0, &pal, &rects, &mats, false).opaque;
         assert_eq!(quads_in_plane_x(&lone, seam), 0, "a lone fence is a post with no rails");
-        assert!(lone.pos.len() > 0, "the post is drawn");
+        assert!(!lone.pos.is_empty(), "the post is drawn");
     }
 
     #[test]

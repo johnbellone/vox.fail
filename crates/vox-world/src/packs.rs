@@ -1528,7 +1528,7 @@ mod state {
         let mut fake = Fake::default();
         serve(&mut fake, A, &p, &[("data/x.json", one)]);
         let mut d = PackDriver::new(None, Box::new(fake), Box::new(Mem::default()), None);
-        d.set_list(&[p.usage.clone()], 256, PackFormat::Bc);
+        d.set_list(std::slice::from_ref(&p.usage), 256, PackFormat::Bc);
         for _ in 0..8 {
             d.poll();
         }
@@ -1545,7 +1545,7 @@ mod state {
         // the publisher is the official key here, so its manifest is asked at the official host first
         let official = key_from_seed([49; 32]).verifying_key().to_bytes();
         let mut d = PackDriver::new(Some(official), Box::new(fake), Box::new(Mem::default()), None);
-        d.set_list(&[p.usage.clone()], 256, PackFormat::Bc);
+        d.set_list(std::slice::from_ref(&p.usage), 256, PackFormat::Bc);
         for _ in 0..64 {
             d.poll();
         }

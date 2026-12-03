@@ -766,6 +766,9 @@ impl Fire {
     /// Light the grown plant whose anchor is `anchor`, lit by `account`, as a fire that burns for
     /// `burn` (see [`plant_burn`]). Returns the change to apply. Refused when it is already
     /// burning, charred (`PlantChar` above 0), or the set is full.
+    // Why: the callers sit in world.rs, outside this file, and `Fire` keeps neither the tick nor the
+    // seed, so a struct for them would change those callers too. Eight arguments read clearly here.
+    #[allow(clippy::too_many_arguments)]
     pub fn ignite_plant(&mut self, anchor: Cell, account: Option<u64>, world: &World, rules: &Rules, burn: Burn, tick: u64, seed: u32) -> Option<Change> {
         if self.plants.contains_key(&anchor)
             || self.total() >= MAX_BURNING

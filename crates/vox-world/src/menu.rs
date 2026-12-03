@@ -67,6 +67,8 @@ pub struct Menus {
     last: Vec<(Screen, Choice)>,
     /// the page of props the Blocks screen shows
     prop_page: usize,
+    /// the page of blocks the Blocks screen shows
+    block_page: usize,
 }
 
 impl Menus {
@@ -128,6 +130,8 @@ pub enum Choice {
     Prop(usize),
     /// step the Blocks screen's props by this many pages
     PropPage(i8),
+    /// step the Blocks screen's blocks by this many pages
+    BlockPage(i8),
     /// make this quick slot the current one
     Slot(usize),
     /// step the emote in this slot of the emote wheel through the character's clips
@@ -497,12 +501,16 @@ fn build(
                 }
                 Screen::Inventory => {
                     panel.spawn(text("Choose a block to put in your hand. Every block is yours to build with.", &style, 14.0, QUIET));
-                    let ids: Vec<u16> = w.block_ids().filter(|id| !w.is_liquid(*id)).collect();
+                    // a page of blocks at a time, as the props have: a full grid runs off the panel at 1280x720
+                    let ids = inventory_ids(&w);
                     let per_row = 9;
+                    let pages = pages_of(ids.len(), BLOCKS_PER_PAGE);
+                    let page = menus.block_page.min(pages - 1);
+                    let shown: Vec<u16> = ids.iter().skip(page * BLOCKS_PER_PAGE).take(BLOCKS_PER_PAGE).copied().collect();
                     panel
                         .spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(4.0), ..default() })
                         .with_children(|grid| {
-                            for row in ids.chunks(per_row) {
+                            for row in shown.chunks(per_row) {
                                 grid.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
                                     for id in row {
                                         let c = Choice::Block(*id);
@@ -520,6 +528,19 @@ fn build(
                                 });
                             }
                         });
+                    if pages > 1 {
+                        panel.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(8.0), ..default() }).with_children(|r| {
+                            let prev = r.spawn(choice(Choice::BlockPage(-1), button_node())).with_children(|b| {
+                                b.spawn(text("Previous page", &style, 15.0, INK));
+                            }).id();
+                            note(prev, Choice::BlockPage(-1));
+                            r.spawn(text(format!("Blocks, page {} of {}", page + 1, pages), &style, 15.0, QUIET));
+                            let next = r.spawn(choice(Choice::BlockPage(1), button_node())).with_children(|b| {
+                                b.spawn(text("Next page", &style, 15.0, INK));
+                            }).id();
+                            note(next, Choice::BlockPage(1));
+                        });
+                    }
                     panel.spawn(text("The hotbar: 1 to 9 pick a block. The bumpers (LB, RB) step through them.", &style, 15.0, QUIET));
                     panel.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
                         for i in 0..9 {
@@ -543,7 +564,7 @@ fn build(
                     // the props, as the block wheel's Props sector gave them: a page at a time, in hand the same way
                     let list = props.as_deref_mut().map(|p| { p.refresh(); p.props.clone() }).unwrap_or_default();
                     if !list.is_empty() {
-                        let pages = prop_pages(list.len());
+                        let pages = pages_of(list.len(), PROPS_PER_PAGE);
                         let page = menus.prop_page.min(pages - 1);
                         panel.spawn(text(format!("Props, page {} of {}: put one in your hand", page + 1, pages), &style, 15.0, QUIET));
                         panel
@@ -841,8 +862,13 @@ fn choose(
             menus.dirty = true;
         }
         Choice::PropPage(step) => {
-            let pages = prop_pages(props.as_deref().map_or(0, |p| p.props.len()));
-            menus.prop_page = prop_page_step(menus.prop_page, step, pages);
+            let pages = pages_of(props.as_deref().map_or(0, |p| p.props.len()), PROPS_PER_PAGE);
+            menus.prop_page = page_step(menus.prop_page, step, pages);
+            menus.dirty = true;
+        }
+        Choice::BlockPage(step) => {
+            let pages = pages_of(inventory_ids(&w).len(), BLOCKS_PER_PAGE);
+            menus.block_page = page_step(menus.block_page, step, pages);
             menus.dirty = true;
         }
         Choice::Slot(i) => {
@@ -964,12 +990,23 @@ pub struct Clicked(Option<Choice>);
 /// Props per page on the Blocks screen: two rows of three, so the panel stays short on a small screen.
 const PROPS_PER_PAGE: usize = 6;
 
-fn prop_pages(n: usize) -> usize {
-    n.div_ceil(PROPS_PER_PAGE).max(1)
+/// Blocks per page on the Blocks screen: two rows of nine. At 1280x720 the panel is capped at 94% of
+/// the height and has no clip, so with four rows (or three) the props and the hand line below the
+/// grid ran past its bottom edge.
+const BLOCKS_PER_PAGE: usize = 18;
+
+/// The blocks the Blocks screen lists: every block but the liquids, in the order the world gives them.
+fn inventory_ids(w: &WorldClient) -> Vec<u16> {
+    w.block_ids().filter(|id| !w.is_liquid(*id)).collect()
+}
+
+/// How many pages `n` items take at `per_page` each (at least one, so an empty list still has a page).
+fn pages_of(n: usize, per_page: usize) -> usize {
+    n.div_ceil(per_page).max(1)
 }
 
 /// The page `step` pages from `page`, kept to the pages there are.
-fn prop_page_step(page: usize, step: i8, pages: usize) -> usize {
+fn page_step(page: usize, step: i8, pages: usize) -> usize {
     (page as i64 + step as i64).clamp(0, pages.saturating_sub(1) as i64) as usize
 }
 
@@ -1143,12 +1180,20 @@ mod tests {
 
     #[test]
     fn props_page_in_sixes_and_stop_at_the_ends() {
-        assert_eq!(prop_pages(0), 1);
-        assert_eq!(prop_pages(6), 1);
-        assert_eq!(prop_pages(7), 2);
-        assert_eq!(prop_page_step(0, -1, 3), 0, "no page before the first");
-        assert_eq!(prop_page_step(0, 1, 3), 1);
-        assert_eq!(prop_page_step(2, 1, 3), 2, "no page after the last");
+        assert_eq!(pages_of(0, PROPS_PER_PAGE), 1);
+        assert_eq!(pages_of(6, PROPS_PER_PAGE), 1);
+        assert_eq!(pages_of(7, PROPS_PER_PAGE), 2);
+        assert_eq!(page_step(0, -1, 3), 0, "no page before the first");
+        assert_eq!(page_step(0, 1, 3), 1);
+        assert_eq!(page_step(2, 1, 3), 2, "no page after the last");
+    }
+
+    #[test]
+    fn blocks_page_in_rows_of_nine() {
+        assert_eq!(pages_of(BLOCKS_PER_PAGE, BLOCKS_PER_PAGE), 1);
+        assert_eq!(pages_of(BLOCKS_PER_PAGE + 1, BLOCKS_PER_PAGE), 2);
+        assert_eq!(BLOCKS_PER_PAGE % 9, 0, "whole rows of nine");
+        assert_eq!(BLOCKS_PER_PAGE / 9, 2, "two rows");
     }
 
     #[test]
