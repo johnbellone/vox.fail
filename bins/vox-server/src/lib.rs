@@ -116,6 +116,9 @@ pub(crate) const FILL_CELLS_PER_MINUTE: u32 = 262_144;
 const EDITOR_CACHE: Duration = Duration::from_secs(5);
 /// Rights questions waiting for the directory at most; past this an edit is refused.
 const ASKS_QUEUED: usize = 256;
+/// Owner rechecks (one batch a minute) waiting for the directory at most; past this a batch is
+/// dropped and the next minute asks again.
+const OWNER_CHECKS_QUEUED: usize = 4;
 /// Player portal calls to the directory waiting at most; past this an edit is refused.
 const PORTAL_ASKS_QUEUED: usize = 256;
 
@@ -308,6 +311,9 @@ enum Event {
     /// the directory's answer on whether an account may make advanced edits (None: no answer,
     /// which refuses the edit)
     Editor { conn: u64, account: u64, editor: Option<bool> },
+    /// the directory's answer on whether the owner of Account triggers is still an editor (None:
+    /// no answer, which changes nothing; scripting.md, Authority)
+    Owner { account: u64, editor: Option<bool> },
     /// the directory's answer to a player's portal call (`status` None: no answer in time)
     Portal { conn: u64, account: u64, id: u32, call: PortalCall, status: Option<u16>, body: serde_json::Value },
     /// a far tile built off the world thread (`world.rs`, `start_far_build`); None if the build
@@ -512,15 +518,22 @@ impl Server {
         if cfg.editors_all && (cfg.directory_url.is_some() || cfg.directory.is_some()) {
             return Err("editors_all is for local play and tests; not with a directory".into());
         }
+        // a directory key without an address and secret: no owner check can be made, so Account
+        // triggers wait for ever (fail closed); say so once, as the answers never come
+        let keyed = cfg.directory.is_some();
         let gate = Arc::new(Gate { key: cfg.directory, guests: cfg.guests, world: cfg.name.clone(), used: Mutex::new(HashMap::new()) });
         let office = match (&cfg.directory_url, &cfg.world_secret) {
             (Some(u), Some(s)) => Some((u.trim_end_matches('/').to_string(), s.clone(), cfg.name.clone())),
             _ => None,
         };
+        if keyed && office.is_none() {
+            eprintln!("{}: a directory key but no directory address and world secret; Account triggers will not run", cfg.name);
+        }
         let (trip_tx, trip_rx) = mpsc::channel(TRIPS_QUEUED);
         let (goal_tx, goal_rx) = mpsc::channel(GOALS_QUEUED);
         let (ask_tx, ask_rx) = mpsc::channel(ASKS_QUEUED);
         let (portal_tx, portal_rx) = mpsc::channel(PORTAL_ASKS_QUEUED);
+        let (owner_tx, owner_rx) = mpsc::channel(OWNER_CHECKS_QUEUED);
         // woken when the directory has changed its portals, so the rules are fetched at once
         let rules_now = Arc::new(Notify::new());
         // the whole addresses on other hosts the doorways here lead to (see `WorldState::door_urls`)
@@ -549,6 +562,7 @@ impl Server {
             state.trips = Some(trip_tx);
             state.goals = Some(goal_tx);
             state.editors = Some(ask_tx);
+            state.owner_asks = Some(owner_tx);
             state.portals = Some(portal_tx);
             state.rules_now = Some(rules_now.clone());
             state.door_urls = Some(door_urls.clone());
@@ -578,6 +592,7 @@ impl Server {
             tokio::spawn(objective_reached(goal_rx, url.clone(), secret.clone(), world.clone()));
             tokio::spawn(editor_office(tx.clone(), ask_rx, url.clone(), secret.clone(), world.clone()));
             tokio::spawn(portal_office(tx.clone(), portal_rx, rules_now, url.clone(), secret.clone(), world.clone()));
+            tokio::spawn(connection::owner_office(tx.clone(), owner_rx, url.clone(), secret.clone(), world.clone()));
             tokio::spawn(ticket_office(tx.clone(), trip_rx, url, secret, world));
         }
         Ok(Server { tx, gate, thread: Arc::new(Mutex::new(Some(thread))), next_conn: Arc::new(AtomicU64::new(1)), links })
@@ -842,6 +857,11 @@ struct WorldState {
     remote: Option<(Instant, HashMap<String, doors::Remote>)>,
     /// the directory's answers on advanced rights, by account, with when they came
     editor_cache: HashMap<u64, (Instant, bool)>,
+    /// where the owners of Account triggers go for a recheck with the directory, one batch a minute
+    /// (B11b; None: no directory to ask)
+    owner_asks: Option<mpsc::Sender<Vec<u64>>>,
+    /// what the directory has said about those owners (B11b)
+    owners: world::OwnerChecks,
     /// the settings the ground, climate and sun were last built from
     applied: serde_json::Value,
     /// the world's palette as a vox-art palette (one colour each, in block id order) and each

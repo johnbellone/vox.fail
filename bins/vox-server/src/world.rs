@@ -37,6 +37,121 @@ use crate::interest::{self, Interest};
 use crate::far::{self, FarInterest};
 use vox_core::octree::TileKey;
 
+/// How often the owners of Account triggers are rechecked with the directory (scripting.md,
+/// Authority). Once a minute is often enough to stop a revoked editor's triggers soon after.
+const OWNER_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// How long an owner may go with no answer at all before the log says so. Their triggers wait
+/// until an answer comes either way; this is only the log's line for the wait.
+const OWNER_PAUSE_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// What the directory has said about the owners of Account triggers (scripting.md, Authority;
+/// B11b). An owner is in view while one of their triggers is enabled: each check sends the
+/// batch of those owners, and an owner who drops out of the batches is forgotten, so one who
+/// comes back starts unknown. An Account trigger runs only for an owner whose latest answer is
+/// yes and no older than `OWNER_PAUSE_AFTER`; a world with no directory (local play) runs them all.
+#[derive(Debug)]
+pub(super) struct OwnerChecks {
+    /// whether there is a directory to ask; without one every owner runs
+    directory: bool,
+    /// when the next batch is due; None until the first
+    next_at: Option<Instant>,
+    /// the owners in view, by account
+    owners: std::collections::BTreeMap<u64, OwnerState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// no answer yet
+    Unknown,
+    /// an editor, as of this answer
+    Yes(Instant),
+    /// not an editor
+    No,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OwnerState {
+    /// when the owner came into view: the start of the window with no answer, until a yes
+    since: Instant,
+    answer: Answer,
+    /// whether the log has already said this owner is paused
+    paused: bool,
+}
+
+impl OwnerState {
+    /// When the directory last spoke for this owner: its yes, or when the owner came into view with
+    /// no yes since. None after a no, which is an answer and not a silence.
+    fn heard(&self) -> Option<Instant> {
+        match self.answer {
+            Answer::Unknown => Some(self.since),
+            Answer::Yes(at) => Some(at),
+            Answer::No => None,
+        }
+    }
+}
+
+/// Whether an owner has had no answer for `OWNER_PAUSE_AFTER` at `now`: no yes for that long, so
+/// a yes that has gone stale pauses the owner's triggers as much as a first wait does.
+fn waiting_out(o: &OwnerState, now: Instant) -> bool {
+    o.heard().is_some_and(|at| now.duration_since(at) >= OWNER_PAUSE_AFTER)
+}
+
+impl OwnerChecks {
+    pub(super) fn new(directory: bool) -> OwnerChecks {
+        OwnerChecks { directory, next_at: None, owners: std::collections::BTreeMap::new() }
+    }
+
+    /// The owners to ask now, when a batch is due at `now`: the distinct `owners` given (those of
+    /// the enabled Account triggers). None when nothing is due, when there is no directory, or when
+    /// no owner is in view.
+    pub(super) fn due(&mut self, now: Instant, owners: impl IntoIterator<Item = u64>) -> Option<Vec<u64>> {
+        if !self.directory || self.next_at.is_some_and(|at| now < at) {
+            return None;
+        }
+        self.next_at = Some(now + OWNER_CHECK_EVERY);
+        let set: std::collections::BTreeSet<u64> = owners.into_iter().collect();
+        self.owners.retain(|account, _| set.contains(account));
+        for account in &set {
+            self.owners.entry(*account).or_insert(OwnerState { since: now, answer: Answer::Unknown, paused: false });
+        }
+        (!set.is_empty()).then(|| set.into_iter().collect())
+    }
+
+    /// Whether an Account trigger of `owner` may run at `now`: always with no directory, otherwise
+    /// only with a yes as the latest answer that is not yet `OWNER_PAUSE_AFTER` old.
+    pub(super) fn runs(&self, owner: u64, now: Instant) -> bool {
+        !self.directory || self.owners.get(&owner).is_some_and(|o| matches!(o.answer, Answer::Yes(_)) && !waiting_out(o, now))
+    }
+
+    /// Whether `owner` has had no answer for `OWNER_PAUSE_AFTER` at `now`. Tests read it; the log
+    /// takes its line from `newly_paused`.
+    #[cfg(test)]
+    pub(super) fn paused(&self, owner: u64, now: Instant) -> bool {
+        self.owners.get(&owner).is_some_and(|o| waiting_out(o, now))
+    }
+
+    /// Records the directory's answer on `owner` (`editor`), if it is in view; true when it was.
+    fn answer(&mut self, owner: u64, editor: bool, now: Instant) -> bool {
+        let Some(o) = self.owners.get_mut(&owner) else { return false };
+        o.answer = if editor { Answer::Yes(now) } else { Answer::No };
+        // a fresh answer ends a pause, so the next silence is logged again
+        o.paused = false;
+        true
+    }
+
+    /// The owners who have just gone `OWNER_PAUSE_AFTER` with no answer, each once.
+    fn newly_paused(&mut self, now: Instant) -> Vec<u64> {
+        let mut out = Vec::new();
+        for (account, o) in self.owners.iter_mut() {
+            if !o.paused && waiting_out(o, now) {
+                o.paused = true;
+                out.push(*account);
+            }
+        }
+        out
+    }
+}
+
 /// How far from a doorway's plane (blocks) a player may be and still go through it: their last
 /// checked pose can be a step or two behind the client's.
 const THROUGH_SLACK: f32 = vox_core::in_blocks(1.5);
@@ -483,6 +598,8 @@ pub fn drop_pack(cfg: Config, id: &str) -> Result<String, String> {
 impl WorldState {
     pub(super) fn open(mut cfg: Config) -> Result<WorldState, String> {
         let e = |e: rusqlite::Error| e.to_string();
+        // with a directory, Account triggers wait for its answers (B11b); read before `cfg` moves
+        let directory = cfg.directory.is_some();
         let db = Connection::open(&cfg.db).map_err(e)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -802,6 +919,8 @@ impl WorldState {
             props,
             editors: None,
             editor_cache: HashMap::new(),
+            owner_asks: None,
+            owners: OwnerChecks::new(directory),
             portals: None,
             portal_routes: HashMap::new(),
             held: Vec::new(),
@@ -938,6 +1057,7 @@ impl WorldState {
                     self.build_step();
                     self.sim_step();
                     self.script_step();
+                    self.owner_step(Instant::now());
                     self.broadcast_states();
                     self.stream_step();
                     self.limbo_step();
@@ -1003,6 +1123,7 @@ impl WorldState {
                     }
                 }
                 Event::Editor { conn, account, editor } => self.editor_answer(conn, account, editor),
+                Event::Owner { account, editor } => self.owner_answer(account, editor),
                 Event::Portal { conn, account, id, call, status, body } => self.portal_answer(conn, account, id, call, status, body),
                 Event::FarBuilt { key, made: Some(made) } => {
                     let tick = self.far.current_tick();
@@ -9053,6 +9174,11 @@ impl WorldState {
     fn script_call_with(&mut self, call: Call, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)], deadline: Instant, whole: bool) -> Option<bool> {
         let id = call.trigger;
         let t = self.script_mirror.get(&id).filter(|t| t.enabled).cloned()?;
+        // an Account trigger runs only while its owner is still an editor (scripting.md, Authority).
+        // One that may not run yet is skipped, not failed: nothing ran, so its event is dropped
+        if t.owner.is_some_and(|owner| !self.owners.runs(owner, Instant::now())) {
+            return None;
+        }
         let key = format!("e{}", id.0);
         if self.scripts.script(&t.script).is_none() {
             // a restore can drop a script a trigger still names: the trigger can never run again, so
@@ -9218,6 +9344,41 @@ impl WorldState {
         }
         let hash: String = script.iter().map(|b| format!("{b:02x}")).collect();
         eprintln!("{}: trigger '{name}' (script {hash}) was switched off: {reason}", self.cfg.name);
+    }
+
+    /// The directory's answer on whether `account`, an owner of Account triggers, is still an
+    /// editor (`Event::Owner`). No answer changes nothing. A no switches their enabled triggers off
+    /// (scripting.md, Authority); a yes is what lets their triggers run.
+    fn owner_answer(&mut self, account: u64, editor: Option<bool>) {
+        self.owner_answer_at(account, editor, Instant::now());
+    }
+
+    /// `owner_answer` with the clock given, so a test can run ten minutes at once.
+    fn owner_answer_at(&mut self, account: u64, editor: Option<bool>, now: Instant) {
+        let Some(editor) = editor else { return };
+        if !self.owners.answer(account, editor, now) || editor {
+            return;
+        }
+        let off: Vec<EntityId> = self.script_mirror.iter().filter(|(_, t)| t.enabled && t.owner == Some(account)).map(|(id, _)| *id).collect();
+        for id in off {
+            self.script_switch_off(id, "owner is no longer an editor".to_owned());
+        }
+    }
+
+    /// One owner recheck step (B11b), once per `Event::Tick`. When a minute is up, the owners of the
+    /// enabled Account triggers go to the owner task, which asks the directory off this thread (a
+    /// full queue drops the batch, and the next minute asks again). An owner with no answer for ten
+    /// minutes is logged once as paused. `now` is passed in so a test can run the clock on.
+    pub(super) fn owner_step(&mut self, now: Instant) {
+        if let Some(asks) = self.owner_asks.as_ref() {
+            let owners = self.script_mirror.values().filter(|t| t.enabled).filter_map(|t| t.owner);
+            if let Some(batch) = self.owners.due(now, owners) {
+                let _ = asks.try_send(batch);
+            }
+        }
+        for account in self.owners.newly_paused(now) {
+            eprintln!("{}: no answer on whether account {account} is an editor for ten minutes; its triggers wait until one comes", self.cfg.name);
+        }
     }
 
     /// One script step, once per `Event::Tick` (scripting.md, How events are found). The players'
@@ -9594,6 +9755,111 @@ mod script_index_tests {
         let mut c = Config::new(db, vec!["grass".into(), "stone".into()]);
         c.name = "unit".into();
         WorldState::open(c).unwrap()
+    }
+
+    /// B11b: an Account trigger's owner is rechecked with the directory. The world gets a batch
+    /// channel, and the clock is passed in, so a test runs ten minutes at once.
+    fn owner_world(db: &str) -> (WorldState, mpsc::Receiver<Vec<u64>>) {
+        let mut s = open(db);
+        let (tx, rx) = mpsc::channel(8);
+        s.owner_asks = Some(tx);
+        s.owners = OwnerChecks::new(true);
+        (s, rx)
+    }
+
+    fn trigger_now(s: &WorldState, id: EntityId) -> Option<Trigger> {
+        match s.entities.map.get(&id) {
+            Some((_, Component::Trigger(t))) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    /// A trigger on channel 3's signal, owned by `owner` (a script that counts its calls in `n`).
+    fn owned_signal(script: [u8; 16], owner: Option<u64>) -> Trigger {
+        Trigger { watch: Watch::Channel { channel: 3 }, on: vec![On::Signal], owner, ..trigger(script, vec![On::Signal]) }
+    }
+
+    const COUNTS: &str = "function on_event(ev, ctx)\n  ctx.state.n = (ctx.state.n or 0) + 1\nend\n";
+
+    #[test]
+    fn owner_recheck_revoked_owner_switches_off() {
+        let (mut s, mut asks) = owner_world(&db("owner-revoked"));
+        let hash = s.scripts.add_script(COUNTS.as_bytes()).unwrap();
+        let id = put(&mut s, owned_signal(hash, Some(7)));
+        s.owner_step(Instant::now());
+        assert_eq!(asks.try_recv().ok(), Some(vec![7]), "the owner is asked at once");
+        s.owner_answer(7, None);
+        assert!(trigger_now(&s, id).is_some_and(|t| t.enabled), "no answer switched the trigger off");
+        s.owner_answer(7, Some(false));
+        let t = trigger_now(&s, id).expect("the trigger");
+        assert!(!t.enabled, "a revoked owner's trigger is still on");
+        assert_eq!(t.off.as_deref(), Some("owner is no longer an editor"));
+    }
+
+    #[test]
+    fn owner_recheck_no_answer_for_ten_minutes_pauses_without_switching_off() {
+        let (mut s, mut asks) = owner_world(&db("owner-silent"));
+        let hash = s.scripts.add_script(COUNTS.as_bytes()).unwrap();
+        let id = put(&mut s, owned_signal(hash, Some(7)));
+        let t0 = Instant::now();
+        s.owner_step(t0);
+        assert!(!s.owners.runs(7, t0), "a trigger waits for the first answer");
+        s.owner_step(t0 + Duration::from_secs(9 * 60));
+        assert!(!s.owners.paused(7, t0 + Duration::from_secs(9 * 60 + 59)), "paused before ten minutes");
+        s.owner_step(t0 + Duration::from_secs(10 * 60));
+        assert!(s.owners.paused(7, t0 + Duration::from_secs(10 * 60)), "not paused after ten minutes");
+        while asks.try_recv().is_ok() {}
+        let t = trigger_now(&s, id).expect("the trigger");
+        assert!(t.enabled && t.off.is_none(), "a pause is not a switch-off");
+        s.owner_answer_at(7, Some(true), t0 + Duration::from_secs(10 * 60));
+        assert!(s.owners.runs(7, t0 + Duration::from_secs(11 * 60)) && !s.owners.paused(7, t0 + Duration::from_secs(11 * 60)), "a first answer ends the pause");
+    }
+
+    #[test]
+    fn owner_recheck_a_stale_yes_pauses_until_a_fresh_one() {
+        let (mut s, mut asks) = owner_world(&db("owner-stale"));
+        let hash = s.scripts.add_script(COUNTS.as_bytes()).unwrap();
+        let id = put(&mut s, owned_signal(hash, Some(7)));
+        let t0 = Instant::now();
+        s.owner_step(t0);
+        assert!(asks.try_recv().is_ok(), "the owner is asked at once");
+        s.owner_answer_at(7, Some(true), t0);
+        assert!(s.owners.runs(7, t0 + Duration::from_secs(9 * 60)), "a yes runs for nine minutes");
+        assert!(!s.owners.runs(7, t0 + Duration::from_secs(10 * 60)), "a yes older than ten minutes waits");
+        assert!(s.owners.paused(7, t0 + Duration::from_secs(10 * 60)), "a stale yes is a pause");
+        let t = trigger_now(&s, id).expect("the trigger");
+        assert!(t.enabled && t.off.is_none(), "a stale yes is a pause, not a switch-off");
+        s.owner_step(t0 + Duration::from_secs(10 * 60));
+        s.owner_answer_at(7, Some(true), t0 + Duration::from_secs(10 * 60));
+        assert!(s.owners.runs(7, t0 + Duration::from_secs(10 * 60 + 1)), "a fresh yes resumes the trigger");
+        assert!(!s.owners.paused(7, t0 + Duration::from_secs(10 * 60 + 1)), "a fresh yes ends the pause");
+    }
+
+    #[test]
+    fn owner_recheck_no_directory_runs() {
+        let mut s = open(&db("owner-local"));
+        let hash = s.scripts.add_script(COUNTS.as_bytes()).unwrap();
+        let id = put(&mut s, owned_signal(hash, Some(7)));
+        assert!(s.owners.runs(7, Instant::now()), "local play runs an owner's triggers with no answer");
+        s.script_index.signal(s.script_tick, 3, 1, crate::triggers::Cause::Fact);
+        s.script_step();
+        assert_eq!(state_of(&s, id)["n"], 1, "the owner's trigger did not run");
+    }
+
+    #[test]
+    fn owner_recheck_a_positive_answer_lets_a_waiting_trigger_run() {
+        let (mut s, mut asks) = owner_world(&db("owner-waiting"));
+        let hash = s.scripts.add_script(COUNTS.as_bytes()).unwrap();
+        let id = put(&mut s, owned_signal(hash, Some(7)));
+        s.owner_step(Instant::now());
+        assert!(asks.try_recv().is_ok(), "the owner is asked at once");
+        s.script_index.signal(s.script_tick, 3, 1, crate::triggers::Cause::Fact);
+        s.script_step();
+        assert_eq!(state_of(&s, id)["n"], serde_json::Value::Null, "the trigger ran before any answer");
+        s.owner_answer(7, Some(true));
+        s.script_index.signal(s.script_tick, 3, 1, crate::triggers::Cause::Fact);
+        s.script_step();
+        assert_eq!(state_of(&s, id)["n"], 1, "the trigger did not run after a yes");
     }
 
     /// A box of one column from block 0 to 4 above the origin, watched on `on`.
