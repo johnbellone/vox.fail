@@ -26,9 +26,15 @@ bevy.workspace = true
 ureq = "3"
 # `--pack <dir>`: reads and checks a resource pack's pack.json and folder (pack.rs)
 vox-dist = { path = "../../crates/vox-dist" }
+# the support bundle (applog.rs): the crash record, the run marker and the zip
+vox-support.workspace = true
 # decodes a pack's block tiles before the game takes them (main.rs `tile_decodes`)
 png.workspace = true
 steamworks = { version = "0.13", optional = true }
+
+# the backtrace's frames with their module and offset (applog.rs `capture_frames`)
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [features]
 # The Steam build: signs in with the Steam client's ticket. Needs Steam's API library beside the program.

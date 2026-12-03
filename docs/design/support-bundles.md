@@ -127,10 +127,12 @@ One zip. The files are fixed; a bundle never holds anything else.
   marker, see section 3).
 
 **A crash record** holds the panic message and its location (what the hook writes now,
-`applog.rs:217-221`), the thread's name, a backtrace from `std::backtrace::Backtrace::force_capture()`
-taken inside the hook, the build's commit, the time, and the last 50 lines of the log at that moment.
-The backtrace is written as frames with the module's name, its load address and the offset, as well
-as any name the binary can resolve. Section 7 says why: the offsets let us symbolicate later even if
+`applog.rs:217-221`), the thread's name, a backtrace taken inside the hook, the build's commit, the time, and the last 50
+lines of the log at that moment. The message is cut to 4 KiB. The backtrace takes at most 64 frames
+from `backtrace(3)` and its text is made from those frames; `std::backtrace::Backtrace` (which
+resolves every frame it has, with no cap) is the fallback only where `backtrace(3)` is not declared
+(musl, Android, Windows). A frame is written with the module's name, its load address and the offset,
+as well as any name the binary can resolve. Section 7 says why: the offsets let us symbolicate later even if
 the shipped file has no names.
 
 **The frame summary** is new. Today frames are timed only in measurement mode, a CSV the player
@@ -147,7 +149,9 @@ of a few counters a frame.
 - IP addresses and host names of servers other than the project's own (a `--world` address a
   player typed is dropped to `custom`);
 - chat, voice (audio, device names, the voice settings' device fields), player names, the
-  character's name or model;
+  character's name or model. The client's log lines leave these out too: `[launch]` says that it
+  is signing in, not as whom; `[voice]` says the microphone is ready, not which device; `[world]`
+  lines give a path, not a host;
 - world databases, zone blobs, anything in `*.db`, `directory.key*`;
 - screenshots (a possible later addition, section 12).
 
@@ -158,11 +162,16 @@ of a few counters a frame.
    any system (the same reasoning as `is_managed_install`, `applog.rs:43-52`). This also fixes the
    `[log] <path>` line (`applog.rs:223`).
 2. The launcher's rule: control characters become spaces and a query string is cut from anything
-   that looks like a URL (`bins/vox-launcher/src/lib.rs:72-88`), plus `name=value` pairs whose name
-   has a secret word are cut to `name=[removed]` (as `scrubText` does, `context.ts:100-103`).
-3. Anything shaped like a token is dropped: the sign-in token is `w1.<a>.<b>` (the shape used in
-   `vox_core::wire` tests, `wire.rs:566`), the Steam id is a 17-digit number, and any run of 32 or
-   more hex digits.
+   that looks like a URL (`bins/vox-launcher/src/lib.rs:72-88`). A pair whose name has a secret word
+   loses its value, to `name=[removed]` (as `scrubText` does, `context.ts:100-103`), whether it is
+   written `name=value`, `name="a b"`, `"name":"value"`, `name: value` or `name: Some("value")` (a
+   `Debug` print). `Bearer <x>` becomes `Bearer [removed]`. A `ws://` or `wss://` address keeps its
+   scheme and loses its host (`ws://[host]`).
+3. Anything shaped like a token is dropped: the sign-in token is `v1.<claims>.<signature>` and a
+   ticket is `t1.<...>.<...>` (`vox_core::auth::sign` and `sign_ticket`; both parts are base64url, so
+   they hold no dot), the Steam id is a 17-digit number, any run of 32 or more hex digits, and an
+   IPv4 or IPv6 address (`[2001:db8::7]`, `::1`, eight groups). A Rust path (`vox::files`) and a
+   time (`10:00:00`) are not addresses and stay.
 4. `settings.json` is built from a list of keys (graphics, window, detail), not by copying the
    file.
 
@@ -181,8 +190,10 @@ frames.
 
 The hook must not panic, must not take a lock it may already hold (the log's mutex is taken with
 `lock().unwrap_or_else(|e| e.into_inner())`, `applog.rs:204`, which keeps a poisoned lock usable),
-and must cap its own work: the backtrace is cut at 64 frames. If writing fails, it says so on
-stderr and goes on.
+and must cap its own work: at most 64 frames are taken and formatted, the message is cut to 4 KiB,
+and a run writes at most three records (a later panic is logged, not written). Each write uses a
+temporary name of its own, and its record file is reserved by creating it, so two panics in one
+second do not share a file. If writing fails, it says so on stderr and goes on.
 
 A panic on a worker thread, as in #83 (the audio thread), may not stop the process. The record is
 still the evidence: the next start sees it. So the marker is not "the run died" but "this run saw
@@ -191,7 +202,13 @@ a panic".
 **Runs that die without a panic.** A driver crash, an out-of-memory kill or a `abort()` run no hook.
 So the client writes `run.json` (start time, build, pid) at start and deletes it on a clean exit.
 A `run.json` found at the next start means the last run did not exit cleanly: `last_exit` is
-`unknown`, and the bundle says so. The launcher also sees the exit code or signal
+`unknown`, and the bundle says so. A marker whose process is still running is a live run, not a
+crash: a second client on the same folder, or `--support-bundle` run while the game is open, leaves
+it alone and this run is not recorded. A panic record of the same run replaces the marker's record,
+so one run gives one record. `last_exit` is the latest record by time, and at the same time the more
+serious kind. The live check is `kill(pid, 0)` on Unix. **Known limit:** on Windows it cannot tell,
+so a run still going there looks stale until the check is added (`OpenProcess`, which needs the
+`windows-sys` crate). The launcher also sees the exit code or signal
 (`game.rs:113-116`) and records it next to the marker, which tells a signal death from a clean
 exit that left a stale file. **Owner:** whether a stale `run.json` alone, with no panic record,
 should raise the "last run crashed" prompt. Proposed: yes, because a silent exit at start is the case
@@ -446,7 +463,7 @@ acceptance command. A reviewer (`vox-reviewer`) checks each before it closes. St
   (`--support-bundle <path>`); `bins/vox-client/Cargo.toml`.
 - **Do:** write the crash record and the manifest of section 2 as types with round-trip tests;
   scrub as in section 2 with a test per rule (a Windows home path, a `token=` pair, a 17-digit
-  Steam id, a `w1.a.b` token); build the zip within the caps with a test that it stays under 2 MiB
+  Steam id, a `v1.a.b` token, an IPv6 address); build the zip within the caps with a test that it stays under 2 MiB
   with a 20 MB log; a test that a hook run on a panicking thread leaves a readable record; report
   the binary sizes with and without symbols for the target you build.
 - **Do not:** touch the network, the menu, the launcher or the release profile.

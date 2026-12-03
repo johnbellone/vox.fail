@@ -14,10 +14,33 @@
 //! Its files go to the player's own folder instead.
 
 use std::{
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
+    panic::PanicHookInfo,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
+use vox_support::{bundle, crash, manifest, scrub};
+
+/// The most lines of the log a crash record keeps (design section 3).
+const LOG_TAIL_LINES: usize = 50;
+/// The end of the log the hook reads: far more than fifty lines.
+const LOG_TAIL_BYTES: u64 = 64 * 1024;
+/// The most lines of a backtrace a record keeps when the text comes from the standard library.
+const BACKTRACE_LINES: usize = 128;
+/// Whether this system's libc declares `backtrace(3)` and `dladdr(3)`: the `libc` crate does for
+/// glibc and Apple's libc, not for musl or Android. Where it does, the frames come from them and
+/// the record's text is made from the frames; elsewhere the text is the standard library's.
+const FRAMES_OK: bool = cfg!(all(unix, any(target_env = "gnu", target_vendor = "apple")));
+/// The most frames `capture_frames` takes. The text is made from them, so this caps the text too:
+/// resolving and formatting a frame is the slow part of a backtrace, and a deep recursion has many.
+#[cfg(all(unix, any(target_env = "gnu", target_vendor = "apple")))]
+const MAX_FRAMES: usize = 64;
+/// The most crash records one run writes. A panic in a loop still logs each line, but writes no
+/// more files past this (design section 2).
+const RECORDS_PER_RUN: usize = 3;
 
 /// The most the log file takes before it stops: 8 MB.
 const CAP: u64 = 8 * 1024 * 1024;
@@ -103,6 +126,11 @@ pub fn set_data_dir(dir: PathBuf) {
     let _ = DATA_DIR.set(std::path::absolute(&dir).unwrap_or(dir));
 }
 
+/// Whether Steam started the program: its app id is in the environment.
+fn steam_started() -> bool {
+    ["SteamAppId", "SteamGameId"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
 /// The Vox folder for this run (made if it is missing).
 pub fn user_dir() -> PathBuf {
     let exe = std::env::current_exe().ok();
@@ -111,7 +139,7 @@ pub fn user_dir() -> PathBuf {
         .and_then(|e| e.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let env_home = DATA_DIR.get().cloned().or_else(|| std::env::var_os("VOX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from));
-    let steam_env = ["SteamAppId", "SteamGameId"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    let steam_env = steam_started();
     let managed = exe.as_deref().map_or(steam_env, |e| is_managed_install(e, steam_env));
     // only probe the program's folder when it could be chosen: a managed install's folder is
     // never written to, not even by the probe
@@ -205,22 +233,244 @@ pub fn write(msg: &str) {
     }
 }
 
+/// The folder the run marker and the crash records are in, for `clean_exit`.
+static RUN_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The build as the manifest names it. The commit, target and profile come from `build.rs`.
+fn build_info(steam: bool) -> manifest::Build {
+    manifest::Build {
+        version: env!("CARGO_PKG_VERSION").into(),
+        commit: env!("VOX_COMMIT").into(),
+        protocol: vox_core::wire::PROTOCOL,
+        target: env!("VOX_TARGET").into(),
+        profile: env!("VOX_PROFILE").into(),
+        steam,
+    }
+}
+
+fn machine() -> manifest::Machine {
+    manifest::Machine {
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        cpus: std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX)),
+    }
+}
+
+/// The text of a file, or nothing when it cannot be read (a log that is not there yet).
+fn read_text(path: &Path) -> Option<String> {
+    std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// The last `max` bytes of a file, from a line break on, read without the log's lock: the hook
+/// may run while the log is in use.
+fn read_tail(path: &Path, max: u64) -> String {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0 {
+        // the first line may have been cut, so it is dropped
+        return text.find('\n').map_or(String::new(), |i| text[i + 1..].to_string());
+    }
+    text
+}
+
+/// The frames of the current stack: the file each falls in, where it was loaded, and the offset
+/// from there. The offset still locates a frame when the binary has no names (design section 2).
+#[cfg(all(unix, any(target_env = "gnu", target_vendor = "apple")))]
+fn capture_frames() -> Vec<crash::Frame> {
+    let mut ips: [*mut libc::c_void; MAX_FRAMES] = [std::ptr::null_mut(); MAX_FRAMES];
+    // SAFETY: backtrace writes at most the number of entries it is given, and that is the array's
+    // length, so it never writes past the array.
+    let n = unsafe { libc::backtrace(ips.as_mut_ptr(), MAX_FRAMES as libc::c_int) };
+    let n = usize::try_from(n).unwrap_or(0).min(MAX_FRAMES);
+    ips[..n].iter().filter_map(|&ip| frame_at(ip)).collect()
+}
+
+/// Not on other systems (see `FRAMES_OK`): the text backtrace is what there is.
+#[cfg(not(all(unix, any(target_env = "gnu", target_vendor = "apple"))))]
+fn capture_frames() -> Vec<crash::Frame> {
+    Vec::new()
+}
+
+/// The backtrace text of a record: one line per frame, from the frames when they could be taken,
+/// otherwise the standard library's (its `Backtrace` resolves every frame it has, with no cap, so
+/// it is only the fallback).
+fn backtrace_text(frames: &[crash::Frame]) -> String {
+    if FRAMES_OK {
+        return frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| format!("{i:>4}: {} at {}+{:#x}", f.name.as_deref().unwrap_or("?"), f.module, f.offset))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    std::backtrace::Backtrace::force_capture()
+        .to_string()
+        .lines()
+        .take(BACKTRACE_LINES)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(all(unix, any(target_env = "gnu", target_vendor = "apple")))]
+fn frame_at(ip: *mut libc::c_void) -> Option<crash::Frame> {
+    // SAFETY: `info` is plain C data, all zeros is a valid value, and dladdr fills it in or returns
+    // 0 without touching it.
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: `ip` is an address `backtrace` returned; dladdr only reads the address and writes
+    // into `info`, which lives for the call.
+    if unsafe { libc::dladdr(ip, &mut info) } == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: dladdr sets dli_fname to a NUL-terminated string that lives as long as the library
+    // does, so it is valid to read here.
+    let module = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy().into_owned();
+    let name = if info.dli_sname.is_null() {
+        None
+    } else {
+        // SAFETY: as above; dli_sname is checked for null first.
+        Some(unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy().into_owned())
+    };
+    let base = info.dli_fbase as usize as u64;
+    let addr = ip as usize as u64;
+    Some(crash::Frame { module, base, offset: addr.wrapping_sub(base), name })
+}
+
+/// The crash record for a panic: its message and where it happened, the thread, the backtrace
+/// and the end of the log. Taken inside the hook, so it does not panic and takes no lock.
+fn panic_record(dir: &Path, info: &PanicHookInfo<'_>) -> crash::CrashRecord {
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "the panic's message is not text".to_string());
+    let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_default();
+    // the frames first: the text is made from them, so a deep stack is capped before it is formatted
+    let frames = capture_frames();
+    let backtrace = backtrace_text(&frames);
+    crash::CrashRecord {
+        kind: crash::Kind::Panic,
+        time: now_secs(),
+        commit: env!("VOX_COMMIT").into(),
+        thread: std::thread::current().name().unwrap_or("unnamed").to_string(),
+        message: crash::truncate_head(&message, crash::MESSAGE_CAP),
+        location,
+        frames,
+        backtrace,
+        log_tail: bundle::last_lines(&read_tail(&dir.join("vox.log"), LOG_TAIL_BYTES), LOG_TAIL_LINES),
+    }
+}
+
+/// Writes the crash record of a panic. A failure is said on stderr: the rest of the hook still
+/// runs, so the panic is still logged.
+fn write_panic_record(dir: &Path, info: &PanicHookInfo<'_>) {
+    if let Err(e) = crash::write_record(dir, &panic_record(dir, info)) {
+        eprintln!("could not write the crash record: {e}");
+    }
+}
+
+/// The panic hook. It writes the crash record into the Vox folder, then the `PANIC` lines to the
+/// log (which stays the first thing a person reads), then runs the previous hook, which prints to
+/// stderr. A record that cannot be written says so on stderr, and the rest still runs.
+fn panic_hook(
+    dir: PathBuf,
+    previous: Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>,
+) -> Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static> {
+    // the records this run has tried to write, counted by the hook itself (one per install)
+    let tried = AtomicUsize::new(0);
+    Box::new(move |info| {
+        if tried.fetch_add(1, Ordering::Relaxed) < RECORDS_PER_RUN {
+            write_panic_record(&dir, info);
+        }
+        for line in info.to_string().lines() {
+            write(&format!("PANIC {line}"));
+        }
+        previous(info);
+    })
+}
+
 /// Opens the log, sends `vox_world::note!` to it, and writes panics to it. Call once, first
 /// thing in `main`.
 pub fn init() {
     let dir = user_dir();
     let _ = LOG.set(Mutex::new(open_in(&dir, CAP)));
     vox_world::files::set_logger(write);
+    // a run that dies with no panic leaves its run.json; the next start turns it into a crash
+    // record (crash::begin_run), so the player can be asked about it
+    let marker = crash::RunMarker {
+        started: now_secs(),
+        commit: env!("VOX_COMMIT").into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        pid: std::process::id(),
+    };
+    match crash::begin_run(&dir, &marker) {
+        Ok(true) => {}
+        Ok(false) => vox_world::note!("[crash] another run is using this folder; this run is not recorded"),
+        Err(e) => vox_world::note!("[crash] could not record this run: {e}"),
+    }
+    let pending = crash::pending(&dir).len();
+    if pending > 0 {
+        vox_world::note!("[crash] {pending} crash record(s) from earlier runs are waiting in {}", dir.join(crash::CRASH_DIR).display());
+    }
+    let _ = RUN_DIR.set(dir.clone());
     // a panic is what a player most needs to send back, and a windowless build shows none; the
     // previous hook still runs (it prints to stderr)
     let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        for line in info.to_string().lines() {
-            write(&format!("PANIC {line}"));
-        }
-        previous(info);
-    }));
-    vox_world::note!("[log] {}", dir.join("vox.log").display());
+    std::panic::set_hook(panic_hook(dir.clone(), previous));
+    let shown = scrub::scrub(&dir.join("vox.log").display().to_string(), &scrub::Homes::from_env(&dir, &std::env::temp_dir()));
+    vox_world::note!("[log] {shown}");
+}
+
+/// Called when the game exits normally: removes `run.json`, so the next start does not take this
+/// run for a crash.
+pub fn clean_exit() {
+    let Some(dir) = RUN_DIR.get() else {
+        return;
+    };
+    if let Err(e) = crash::end_run(dir) {
+        vox_world::note!("[crash] could not remove run.json: {e}");
+    }
+}
+
+/// `--support-bundle <path>`: writes a bundle of this folder's logs and crash records to `out`.
+/// It runs without a window and before the log opens, since opening it moves `vox.log` to
+/// `vox.prev.log`. Returns the bundle's size.
+pub fn support_bundle(out: &Path) -> Result<usize, String> {
+    let dir = user_dir();
+    let records = crash::pending(&dir);
+    let last_exit = crash::latest(&records).map_or(manifest::LastExit::Clean, |r| r.kind.last_exit());
+    let input = bundle::Input {
+        manifest: manifest::Manifest {
+            schema: manifest::SCHEMA,
+            made: now_secs(),
+            build: build_info(steam_started()),
+            machine: machine(),
+            last_exit,
+            started: None,
+        },
+        crashes: records,
+        log: read_text(&dir.join("vox.log")),
+        log_prev: read_text(&dir.join("vox.prev.log")),
+        homes: scrub::Homes::from_env(&dir, &std::env::temp_dir()),
+    };
+    let bytes = bundle::build(&input).map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(bytes.len())
 }
 
 #[cfg(test)]
@@ -394,6 +644,93 @@ mod tests {
                 "10:00:00 log full: later lines are only on the screen",
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tests that swap the process's panic hook take this lock, so that one test's panics do
+    /// not land in another's records (the hook is global; the tests run in parallel).
+    static HOOK_TESTS: Mutex<()> = Mutex::new(());
+
+    /// The hook's record, for a panic on a named thread that is not the main one.
+    #[test]
+    fn a_panic_on_another_thread_leaves_a_readable_crash_record() {
+        let _guard = HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("hook");
+        std::fs::write(dir.join("vox.log"), "10:00:00 started\n10:00:01 working\n").unwrap();
+        // the previous hook is the default one: it still prints, so a failing assertion is seen
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(panic_hook(dir.clone(), previous));
+        let worker = std::thread::Builder::new().name("audio".into()).spawn(|| panic!("the audio thread broke")).unwrap();
+        let joined = worker.join();
+        // take_hook gives back ours and leaves the default hook in place
+        let _ = std::panic::take_hook();
+        assert!(joined.is_err());
+
+        let records = crash::pending(&dir);
+        assert_eq!(records.len(), 1, "{records:?}");
+        let r = &records[0];
+        assert_eq!(r.kind, crash::Kind::Panic);
+        assert_eq!(r.message, "the audio thread broke");
+        assert_eq!(r.thread, "audio");
+        assert!(r.location.contains("applog.rs:"), "{}", r.location);
+        assert!(r.log_tail.iter().any(|l| l.contains("working")), "{:?}", r.log_tail);
+        assert!(!r.backtrace.is_empty());
+        if cfg!(unix) {
+            assert!(!r.frames.is_empty());
+            assert!(r.frames.iter().all(|f| !f.module.is_empty()));
+        }
+        // the record is on disk and reads back as the same thing
+        let on_disk = std::fs::read_dir(dir.join(crash::CRASH_DIR)).unwrap().count();
+        assert_eq!(on_disk, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A panic in a loop writes three records and no more; each message is cut to 4 KiB.
+    #[test]
+    fn a_run_writes_at_most_three_crash_records_and_a_long_message_is_cut() {
+        let _guard = HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("many");
+        std::fs::write(dir.join("vox.log"), "10:00:00 started\n").unwrap();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(panic_hook(dir.clone(), previous));
+        let long = "x".repeat(10_000);
+        for i in 0..5 {
+            let text = format!("loop {i} {long}");
+            // catch_unwind runs the hook on this thread, one panic after another
+            assert!(std::panic::catch_unwind(move || panic!("{text}")).is_err());
+        }
+        let _ = std::panic::take_hook();
+
+        let records = crash::pending(&dir);
+        assert_eq!(records.len(), 3, "{records:?}");
+        assert!(records.iter().all(|r| r.message.len() <= crash::MESSAGE_CAP), "{}", records[0].message.len());
+        assert!(records.iter().all(|r| r.message.starts_with("loop ")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clean_exit_leaves_no_run_json_behind() {
+        let dir = temp_dir("run");
+        let marker = crash::RunMarker { started: 1, commit: "unknown".into(), version: "0.4.0".into(), pid: std::process::id() };
+        crash::begin_run(&dir, &marker).unwrap();
+        assert!(dir.join(crash::RUN_FILE).exists());
+        crash::end_run(&dir).unwrap();
+        assert!(!dir.join(crash::RUN_FILE).exists());
+        assert!(crash::pending(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tail_of_a_long_log_starts_on_a_whole_line() {
+        let dir = temp_dir("tail");
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("10:00:00 line {i}\n"));
+        }
+        std::fs::write(dir.join("vox.log"), &text).unwrap();
+        let tail = read_tail(&dir.join("vox.log"), 1000);
+        assert!(tail.starts_with("10:00:00 line "), "{tail:?}");
+        assert!(tail.ends_with("line 19999\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
