@@ -34,6 +34,7 @@ pub mod required;
 mod props;
 mod rescale;
 // the world's Luau VM (ADR 0003); a spike, not yet wired into the world
+mod script_host;
 mod scripting;
 // the event index of the scripts' triggers (scripting.md, How events are found); pure, not yet
 // wired into the world (B10b1)

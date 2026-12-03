@@ -184,6 +184,12 @@ impl Vm {
         self.meter.points()
     }
 
+    /// The VM's Lua state, for the tests that build tables for it.
+    #[cfg(test)]
+    pub(crate) fn lua(&self) -> &Lua {
+        &self.lua
+    }
+
     /// The bytes the VM uses now.
     fn used(&self) -> usize {
         self.lua.used_memory()
@@ -405,6 +411,21 @@ impl Meter {
     }
 }
 
+/// The run's point counter, lent to a host function so that it charges the work it does
+/// (scripting.md, Budgets and caps). A charge past the budget or the deadline is an error, and the
+/// stop is sticky, as for the interrupt.
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct Points<'a>(&'a Meter);
+
+#[allow(dead_code)]
+impl Points<'_> {
+    /// Charges `n` points before the work they pay for runs.
+    pub(crate) fn charge(&self, n: u64) -> mlua::Result<()> {
+        self.0.charge(n)
+    }
+}
+
 fn budget_error() -> mlua::Error {
     mlua::Error::runtime("instruction budget exceeded")
 }
@@ -540,6 +561,12 @@ impl Instance {
         self.id
     }
 
+    /// The instance's environment, for the tests that check what a call left in it.
+    #[cfg(test)]
+    pub(crate) fn env(&self) -> &Table {
+        &self.env
+    }
+
     /// Makes a trigger instance from the script `source` (named by `hash`): a copy of the
     /// script's function with its own environment, the top level run under `budget` points and
     /// `deadline`, then `host` set as `vox` and the environment frozen. It returns the load's
@@ -587,18 +614,55 @@ impl Instance {
         if Instant::now() >= deadline {
             return Err(Failure::new(FailureKind::Deadline, Duration::ZERO));
         }
-        let func = match self.env.raw_get::<Value>(name) {
-            Ok(Value::Function(f)) => f,
-            _ => {
-                return Err(Failure::new(
-                    FailureKind::Error(format!("no function `{name}`")),
-                    Duration::ZERO,
-                ));
-            }
-        };
+        let func = self.function(name)?;
         let before = vm.used();
         let ran = vm.run(budget, Some(deadline), || func.call::<()>(args));
         vm.settle(self.id, before, ran)
+    }
+
+    /// Calls the function `name` as one budgeted run, like `call`, but `body` makes the call and
+    /// has the run's points (scripting.md, The call). `body` gets the VM's Lua state, this
+    /// instance's environment, the function and `Points`, so the host can set `vox` inside
+    /// `Lua::scope` and read `ctx.state` while the budget is still armed. Its value comes back
+    /// with the outcome; an error from it is the call's failure, as a Lua error is.
+    #[allow(dead_code)]
+    pub(crate) fn call_with<R>(
+        &self,
+        vm: &Vm,
+        name: &str,
+        budget: u64,
+        deadline: Instant,
+        body: impl FnOnce(&Lua, &Table, &Function, Points<'_>) -> mlua::Result<R>,
+    ) -> Result<(R, Outcome), Failure> {
+        if Instant::now() >= deadline {
+            return Err(Failure::new(FailureKind::Deadline, Duration::ZERO));
+        }
+        let func = self.function(name)?;
+        let before = vm.used();
+        let mut value = None;
+        let ran = vm.run(budget, Some(deadline), || {
+            value = Some(body(&vm.lua, &self.env, &func, Points(&vm.meter))?);
+            Ok(())
+        });
+        let outcome = vm.settle(self.id, before, ran)?;
+        match value {
+            Some(v) => Ok((v, outcome)),
+            None => Err(Failure::new(
+                FailureKind::Error("the call gave no result".to_owned()),
+                outcome.gc,
+            )),
+        }
+    }
+
+    /// The instance's function `name`, or a failure when there is none.
+    fn function(&self, name: &str) -> Result<Function, Failure> {
+        match self.env.raw_get::<Value>(name) {
+            Ok(Value::Function(f)) => Ok(f),
+            _ => Err(Failure::new(
+                FailureKind::Error(format!("no function `{name}`")),
+                Duration::ZERO,
+            )),
+        }
     }
 }
 
@@ -726,7 +790,7 @@ fn push_new(seen: &mut HashSet<usize>, todo: &mut Vec<Table>, t: Table) {
 
 /// Makes `root` and every table reachable from it read-only. `set_readonly` does not set
 /// `safeenv`, which matters for environments (scripting.md, item 8).
-fn freeze_deep(root: &Table) -> mlua::Result<()> {
+pub(crate) fn freeze_deep(root: &Table) -> mlua::Result<()> {
     for t in reachable(root)? {
         t.set_readonly(true);
     }
