@@ -1,34 +1,37 @@
 # Design: content packs and pack block ids
 
-- **Status:** accepted (oracle review PASS WITH FIXES, fixes applied), 2026-12-01
+- **Status:** accepted (oracle review PASS WITH FIXES, fixes applied), 2026-12-01; amended in place
+  2026-12-02 (v1 gains scripts and triggers, section l; no schema or version bump, nothing was published)
 - **Builds on:** [the desktop launcher](launcher.md) ("Packs", "Formats (as built)"),
   [world-format.md](world-format.md) (the zone blob)
 - **Review:** the project's oracle, before any code
 
 ## What it is for
 
-A world can require content packs that add blocks and props, and a player needs every required
+A world can require content packs that add blocks, props, and (section l) scripts and triggers, and a player needs every required
 pack to join. This note settles what a pack holds, how its block ids sit beside the base palette
 and are saved, the wire, what server and client rebuild, and the registry's gate. Resource packs
 are different (launcher.md, "Resource packs"). This note supersedes launcher.md:245 and answers its open question at :248.
 
 ## a. What a pack may contain (v1)
 
-**Decision:** two kinds. **Biomes are out of v1.**
+**Decision:** four kinds. **Biomes are out of v1.**
 
 | Content | Files in the pack | Same shape as |
 | --- | --- | --- |
 | Blocks | `blocks.json`, `blocks/tiles/<name>.png`, optional `blocks/tiles/<name>.height.png` and `blocks/tiles/<name>.glow.png` | `data/blocks.json`, `assets/blocks/tiles` |
 | Props | `props/catalogue.json`, `props/palette.json`, `props/<hash>.voxp`, `props/<hash>.png` | `data/props/README.md` |
+| Scripts | `scripts/<name>.luau` | Luau source run only by the world server (section l, `docs/design/scripting.md`) |
+| Triggers | `triggers.json` | what runs a script and when: section l |
 
 - `pack.json` holds `id`, `version`, `kind`, the protocol range and the files (launcher.md,
-  "Packs"). `kind` stays `content`; a content pack may hold blocks and props.
+  "Packs"). `kind` stays `content`; a content pack may hold blocks, props, scripts and triggers.
 - A block entry uses the keys `data/blocks.json` uses today: `name`, `top`, `side`, `bottom`,
   `side_covered`, `roughness`, `bump`, `relief`, `soak`, `metallic`, `burn`, `glow`, `glass`,
   `liquid`, `flame`, `snow_hold` (read from its first 40 lines). A new flag needs code.
 - A pack's `blocks.json` has no `block_size` key (one is refused, whatever its value). The base's size applies, and a palette that
   names another size is refused (`vox_core::block_size`, `crates/vox-core/src/lib.rs:84-93`).
-- No code, no scripts, no shaders, no sound files in v1.
+- **Scripts and triggers** (section l) are the only code a pack may hold: Luau, run only by a world server in its sandbox, never by a client. No shaders, no native code and no sound files in v1.
 
 **Why biomes wait:** `data/biomes.json` is compiled into `vox-core` (`include_str!` behind a
 `OnceLock`, `crates/vox-core/src/biome.rs:147-154`), `BiomeId` is a `u8` (`biome.rs:30`), and
@@ -36,7 +39,7 @@ walking rules read that static table (`biome.rs:120-122`). A later biome pack ne
 `Biomes` value threaded from the server to the client and the generator, ids appended like block
 ids, and only existing `vox-art::grow` species.
 
-**Rejected:** code or scripts (ADR 0003 puts scripts on the world server; data can be checked).
+**Rejected:** code that runs on a client, shaders and native code. (Scripts were rejected here on 2026-12-01 and accepted on 2026-12-02, when ADR 0003 was accepted with scripts in packs: they run only on the world server, under a restricted authority, section l.)
 
 ## b. Names
 
@@ -270,7 +273,7 @@ A pack is a stranger's file. Every check runs before the bytes are used: on uplo
 
 - **Names:** only these paths are allowed: `pack.json`, `blocks.json`, `blocks/tiles/<n>.png`,
   `blocks/tiles/<n>.height.png`, `blocks/tiles/<n>.glow.png`, `props/catalogue.json`, `props/palette.json`,
-  `props/<32 hex>.voxp`, `props/<32 hex>.png`. An unknown file is refused, not ignored, so a hash
+  `props/<32 hex>.voxp`, `props/<32 hex>.png`, `triggers.json` and `scripts/<n>.luau` (`<n>` is 1 to 32 of `a-z`, `0-9` and `_`). An unknown file is refused, not ignored, so a hash
   means exactly what was reviewed.
 - **Entries:** refuse absolute paths, `..`, backslashes, symlinks, duplicates, non-regular files.
 - **Tiles:** exactly 128 x 128 RGBA, as the loader requires (`blocks.rs:31`, `:162-164`). The
@@ -288,6 +291,8 @@ A pack is a stranger's file. Every check runs before the bytes are used: on uplo
 | `blocks.json` | 256 KiB, 255 entries |
 | One tile PNG | 128 x 128, 96 KiB |
 | Props catalogue and palette | 256 KiB each, 256 props |
+| `triggers.json` | 64 KiB, 64 triggers |
+| One script | 64 KiB, UTF-8 (`vox_format::script::check` rules); 32 scripts in a pack |
 | One `.voxp` | 1 MiB |
 | One thumbnail | PNG, 256 x 256, 128 KiB |
 | Packs required at once | 16; 64 ranges ever |
@@ -309,8 +314,84 @@ A placed prop names its blob by 16-byte hash (`vox_core::entity::Prop::prop`), n
 
 ## k. What stays out
 
-Scripts, code, shaders, biomes (a), replacing base blocks, physics rules (they stay in `vox-core`)
-and dependencies between packs.
+Code that runs on a client, shaders, biomes (a), replacing base blocks, physics rules (they stay in `vox-core`),
+dependencies between packs, and a pack's scripts editing blocks, moving players, sending them through doorways or
+ending a raid (section l: a later pack schema would need its own review).
+
+## l. Scripts and triggers in a pack
+
+The design is [scripting.md](scripting.md); this section is what a pack holds and how a world uses it.
+
+**Files.** `scripts/<name>.luau` (Luau source, UTF-8, at most 64 KiB, at most 32 per pack) and
+`triggers.json` (at most 64 KiB, at most 64 triggers). `pack.json` pins them by SHA-256 like any
+file (`launcher.md`, "pack.json"). A pack that lists either file must say `protocol.min` 17 or more
+(triggers exist from wire protocol 17); a pack without them is unchanged.
+
+```json
+{ "triggers": [
+  { "name": "count-uses", "script": "count", "fn": "on_use", "on": ["use"],
+    "watch": { "prop": "<32-hex hash of a prop only this pack defines>" }, "params": { "limit": 5 } } ] }
+```
+
+- `name`: 1 to 32 characters. `script`: a file stem in `scripts/` (`count` for
+  `scripts/count.luau`, the same form a level's trigger uses). `fn`: a global function of the
+  script. `params`: a JSON object, at most 4 KiB.
+- `watch.prop`: the 32-hex hash of a prop **in this pack's own `props/catalogue.json`** that **no
+  other source defines**: not the base catalogue (the base's Crate, `241fdaa00ada20a4caa7f179bcd42612`,
+  is not allowed) and not another required pack. A world has one library of props with no record of
+  origin today (`PropLibrary.defs`, `props.rs:96-99`), so the server records each hash's origin,
+  and a trigger whose prop is not only this pack's is switched off at load. `on` is
+  `["use"]`, `["state"]` or both. Nothing else may be watched: a pack knows no world coordinates
+  (no boxes) and channel numbers are world-wide (a pack's channel would clash with the world's).
+
+**How a world uses it.** Nothing is copied into the world. At start, for each required pack the
+server reads `scripts/` and `triggers.json` from the pack's folder (as it reads its props,
+`PropLibrary::add_pack`), compiles the scripts, and binds each trigger to every prop the world
+holds whose hash is `watch.prop` (at most 64 props per trigger and 512 in the world), now and as props
+are placed or removed. These are **virtual triggers**: they are not entities, they are not saved in zones or snapshots, and clients do not
+receive them (a client that holds the pack has the files). Their saved state is a row in the world's
+`trigger_state` table keyed by `(pack id, trigger name, prop entity)`, kept while the prop exists
+and left alone if the pack is removed (re-adding it picks it up). Whether a trigger is switched off,
+and its window of failures, are per `(pack id, trigger name)`, not per prop.
+A pack's scripts run in **a VM of their own** (4 MiB), apart from the world's own scripts (a world loads scripts from at most 4 required packs, so at worst 24 MiB in all, with the world's own 8 MiB), and each
+trigger has its own frozen environment, so a pack cannot starve or tamper with the world's scripts.
+Scripts of a required pack are also in the world's *known* set, so an editor's own `Trigger`
+entity may name one. **It then runs that source in the world's VM with that editor's rights, not
+the pack's**: the editor is choosing to run the pack's code as their own, and a later editor panel
+must say so. This is how a world owner reuses a pack's script away from its props, and with the
+pack as a hashed, reviewed library, it is the way scripts are shared between worlds for now
+(copying one script by use and copy rights waits for the editor's upload message, `vox-n4k.5`;
+scripting.md, "What this does not do").
+
+**Rights: a restricted Pack authority.** A pack trigger may read; set the `state` of props of its
+own pack within 16 m of the prop it is bound to; show a notice to players within 16 m; call itself
+later (`vox.after`); and keep its own state. It may **not** set blocks, move players, send them
+through doorways, send on channels, or start or end an objective. **Why not the world owner's
+rights:** the owner required the pack for its props, and a moderator reviewed the files for
+content (h); neither reviewed it for the power to rebuild or relocate a world. A pack that needs more
+needs a new pack schema and its own review. The world's own level scripts and its editors'
+triggers have the world's rights (scripting.md, "Authority").
+
+**Checks.**
+
+- `vox-dist` (`crates/vox-dist/src/pack.rs`) **does not change**. It has no content allow-list: it
+  checks only resource paths (`pack.rs:208-213`), and a content pack takes any checked path (the
+  test `content_pack_takes_any_checked_path`, `:476`). It has no `vox-core` dependency, so it does
+  not read the JSON.
+- `vox-format` (`crates/vox-format/src/pack.rs`): the allow-list is its `cap_of` (`:295-325`), so
+  the two paths and their sizes join it there, and `protocol.min >= 17` is checked when either is
+  listed. On upload and on load, `triggers.json` is parsed
+  by `vox_core::trigger::PackTriggers::parse` (shape, caps, names), every `script` names a file in
+  the pack, every `watch.prop` is a hash in the pack's catalogue (that no other source defines is
+  checked when a world loads the pack), and every `.luau` passes the
+  `vox_format::script::check` rule (UTF-8, size, no control characters but `\n`, `\t`, `\r`).
+- **Luau is not compiled by the directory** (it has no Luau). A script that does not compile is
+  found when a world starts: its triggers are switched off with the message in the log, and the
+  world still starts (unlike a bad block list, a script gives out no ids).
+- The client's loader (`crates/vox-world/src/packs.rs`, `content_path_ok`, `:521`) accepts these
+  two paths and **fetches and verifies them** like every file in the pack (size and SHA-256), so
+  its store matches `pack.json`. It never runs them: a script runs only on a world server.
+- A moderator reads the scripts as part of review (h).
 
 ## Decisions on review
 
@@ -325,6 +406,7 @@ and dependencies between packs.
 7. **Gate:** pending packs only in the uploader's own unlisted worlds; moderators approve (h).
 8. **Serving:** zips are blobs in the directory's SQLite (Litestream keeps them), unpacked on demand; approved packs' files are public at `/api/packs/<blake3>/files/<path>`, immutable; uploads under `/api/packs/*`. The `/dl/p/...` R2 keys wait for a later sync (h).
 9. **The required list** changes only at world start (e).
+10. **Scripts and triggers** (2026-12-02): a pack may carry them; they are virtual, bound to props that only the pack defines, run only on the world server, in a VM of the pack's own, with a restricted authority; no schema or version bump (l). A pack is also the way scripts are shared between worlds for now.
 
 ## Implementation steps
 
