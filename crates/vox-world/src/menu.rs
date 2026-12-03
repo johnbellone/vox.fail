@@ -510,8 +510,8 @@ fn build(
                                         let e = r
                                             .spawn(choice(c, Node { width: Val::Px(52.0), height: Val::Px(52.0), padding: UiRect::all(Val::Px(5.0)), ..button_node() }))
                                             .with_children(|b| {
-                                                if let Some(h) = icon {
-                                                    b.spawn((ImageNode::new(h), Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
+                                                if let Some((h, tint)) = icon {
+                                                    b.spawn((ImageNode { color: tint, ..ImageNode::new(h) }, Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
                                                 }
                                             })
                                             .id();
@@ -532,8 +532,8 @@ fn build(
                                     Outline::new(Val::Px(2.0), Val::Px(2.0), if picked { Color::WHITE } else { Color::NONE }),
                                 ))
                                 .with_children(|b| {
-                                    if let Some(h) = icon {
-                                        b.spawn((ImageNode::new(h), Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
+                                    if let Some((h, tint)) = icon {
+                                        b.spawn((ImageNode { color: tint, ..ImageNode::new(h) }, Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
                                     }
                                 })
                                 .id();

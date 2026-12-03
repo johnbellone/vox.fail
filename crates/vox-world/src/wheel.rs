@@ -71,7 +71,8 @@ pub struct WheelView {
 pub struct SlotView {
     /// from the wheel's middle, pixels, x right and y down
     pub at: Vec2,
-    pub icon: Option<Handle<Image>>,
+    /// the picture and its tint (`hud::BlockIcons`)
+    pub icon: Option<(Handle<Image>, Color)>,
     /// shown when there's no picture (props, the two sectors, emotes)
     pub label: String,
     pub picked: bool,
@@ -771,8 +772,9 @@ fn draw_wheel(
     }
     for (i, mut img, mut vis) in &mut pics {
         match view.slots.get(i.0).and_then(|s| s.icon.clone()) {
-            Some(h) => {
+            Some((h, tint)) => {
                 img.image = h;
+                img.color = tint;
                 *vis = Visibility::Inherited;
             }
             None => *vis = Visibility::Hidden,

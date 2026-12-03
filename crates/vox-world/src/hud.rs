@@ -14,6 +14,7 @@ use vox_core::wire::VOICE_PARTY;
 use crate::{
     blocks::Blocks,
     client::{CamMode, WorldClient},
+    materials::MaterialIndex,
     voice::plugin::{VoiceSettings, VoiceState},
     input::{
         Action, ActiveDevice, UiMode,
@@ -74,29 +75,32 @@ pub fn slot_look(picked: bool) -> SlotLook {
     }
 }
 
-/// Block pictures by world block id: the block's side tile.
+/// The file a face's picture is drawn from, and the colour it is drawn in. A face that names a
+/// material shows that material's colour map, a variant's being its base's, tinted as the block
+/// shader tints it; a legacy tile (glass, water, fire) shows its tile, untinted.
+pub fn picture_for(materials: &MaterialIndex, side: &str) -> (String, Color) {
+    match materials.photo(side) {
+        Some((photo, [r, g, b])) => (format!("blocks/materials/{photo}.colour.png"), Color::linear_rgb(r, g, b)),
+        None => (format!("blocks/tiles/{side}.png"), Color::WHITE),
+    }
+}
+
+/// Block pictures by world block id: the block's side tile, and the tint it is drawn in.
 #[derive(Resource, Default)]
-pub struct BlockIcons(HashMap<u16, Handle<Image>>);
+pub struct BlockIcons(HashMap<u16, (Handle<Image>, Color)>);
 
 impl BlockIcons {
-    /// The picture for world block `id`, loading it the first time.
-    pub fn get(&mut self, id: u16, w: &WorldClient, blocks: &Blocks, assets: &AssetServer) -> Option<Handle<Image>> {
-        if let Some(h) = self.0.get(&id) {
-            return Some(h.clone());
+    /// The picture and its tint for world block `id`, loading it the first time.
+    pub fn get(&mut self, id: u16, w: &WorldClient, blocks: &Blocks, assets: &AssetServer) -> Option<(Handle<Image>, Color)> {
+        if let Some(p) = self.0.get(&id) {
+            return Some(p.clone());
         }
         let pal = blocks.palette.as_ref()?;
         let def = pal.id(w.block_name(id)).and_then(|local| pal.def(local))?;
-        // a face that names a material shows that material's colour map; a legacy tile (glass,
-        // water, fire) its tile
-        let side = def.side();
-        let path = if blocks.materials.slot(side).is_some() {
-            format!("blocks/materials/{side}.colour.png")
-        } else {
-            format!("blocks/tiles/{side}.png")
-        };
+        let (path, tint) = picture_for(&blocks.materials, def.side());
         let h: Handle<Image> = assets.load(path);
-        self.0.insert(id, h.clone());
-        Some(h)
+        self.0.insert(id, (h.clone(), tint));
+        Some((h, tint))
     }
 }
 
@@ -240,9 +244,12 @@ fn update(
     }
     for (i, mut img, mut v) in &mut pics {
         match w.hotbar().get(i.0).and_then(|id| icons.get(*id, &w, &blocks, &assets)) {
-            Some(h) => {
+            Some((h, tint)) => {
                 if img.image != h {
                     img.image = h;
+                }
+                if img.color != tint {
+                    img.color = tint;
                 }
                 if *v != Visibility::Inherited {
                     *v = Visibility::Inherited;
@@ -416,6 +423,26 @@ impl Plugin for HudPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_variant_is_drawn_from_its_base_in_its_tint_and_a_base_from_itself_in_white() {
+        let idx = MaterialIndex::parse(
+            r#"{"version": 1, "materials": [
+                {"name": "cloth_woven", "layer": 0},
+                {"name": "cloth_white", "layer": 0, "of": "cloth_woven", "tint": [0.5, 0.25, 1.0]}
+            ]}"#,
+        )
+        .expect("an index");
+        let (path, tint) = picture_for(&idx, "cloth_white");
+        assert_eq!(path, "blocks/materials/cloth_woven.colour.png");
+        assert_eq!(tint, Color::linear_rgb(0.5, 0.25, 1.0));
+        let (path, tint) = picture_for(&idx, "cloth_woven");
+        assert_eq!(path, "blocks/materials/cloth_woven.colour.png");
+        assert_eq!(tint, Color::WHITE);
+        let (path, tint) = picture_for(&idx, "glass");
+        assert_eq!(path, "blocks/tiles/glass.png", "a legacy tile is its own file");
+        assert_eq!(tint, Color::WHITE);
+    }
 
     #[test]
     fn the_picked_slot_is_lighter_and_its_picture_larger() {

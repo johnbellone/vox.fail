@@ -73,6 +73,8 @@ pub fn hud(
     mut texts: Query<&mut Text, With<WorldHud>>,
     mut crosshairs: Query<&mut Visibility, With<Crosshair>>,
     pixel: Option<Res<crate::hud::PixelHud>>,
+    // the UI face, when the app has one (block_avatar does not, so it keeps the default font)
+    style: Option<Res<crate::input::hints::HintStyle>>,
 ) {
     if !w.active() || w.watch {
         return;
@@ -120,10 +122,14 @@ pub fn hud(
                     ..default()
                 }
             };
+            let mut font = TextFont { font_size: bevy::text::FontSize::Px(if pixel { 13.0 } else { 16.0 }), ..default() };
+            if let Some(style) = style.as_deref() {
+                font.font = style.font.clone().into();
+            }
             let e = commands
                 .spawn((
                     Text::new(""),
-                    TextFont { font_size: bevy::text::FontSize::Px(if pixel { 13.0 } else { 16.0 }), ..default() },
+                    font,
                     TextColor(Color::srgb(0.96, 0.96, 0.98)),
                     TextLayout::justify(if pixel { Justify::Left } else { Justify::Center }),
                     node,

@@ -57,6 +57,9 @@ pub struct MaterialRow {
     pub metallic: f32,
     #[serde(default)]
     pub glow: f32,
+    /// the base this material is a variant of (its photos are the base's); None for a base
+    #[serde(default)]
+    pub of: Option<String>,
     /// the average colour in linear light (the far field's colour)
     #[serde(default)]
     pub average: [f32; 3],
@@ -147,6 +150,17 @@ impl MaterialIndex {
 
     pub fn row(&self, slot: u32) -> Option<&MaterialRow> {
         self.rows.get(slot as usize)
+    }
+
+    /// The colour map a material's picture is drawn from, and the tint it is drawn with. A variant
+    /// has no photo of its own: it reads its base's (`of`) and is tinted by its own `tint`, as the
+    /// block shader tints it. A base is its own photo with no tint. `None` for a name not in the index.
+    pub fn photo(&self, name: &str) -> Option<(&str, [f32; 3])> {
+        let row = self.rows.iter().find(|r| r.name == name)?;
+        Some(match &row.of {
+            Some(base) => (base.as_str(), row.tint),
+            None => (row.name.as_str(), white()),
+        })
     }
 
     /// An index with no rows (no `data/materials.json`): the dummy arrays and table.
