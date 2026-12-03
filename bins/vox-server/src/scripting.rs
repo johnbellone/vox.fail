@@ -498,7 +498,7 @@ impl Meter {
         // and once a millisecond of wall time has passed since the last read, so a script that lines
         // its points up with the stride cannot run many straight-line stretches between two reads
         let mut last = self.last_read.lock().unwrap_or_else(|e| e.into_inner());
-        if n == 1 && total % CLOCK_STRIDE != 0 && last.elapsed() < CLOCK_WALL_GATE {
+        if n == 1 && !total.is_multiple_of(CLOCK_STRIDE) && last.elapsed() < CLOCK_WALL_GATE {
             return Ok(());
         }
         *last = std::time::Instant::now();
