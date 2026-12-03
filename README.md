@@ -127,7 +127,7 @@ tools/dev/play-local.sh --name Sam --model models/dog.glb  # your name and chara
 That builds in release mode (the first build compiles Bevy and takes several minutes), starts
 the Void, the yard, the islands, the Dark Sea and orbit on your machine with guests allowed, and
 opens the game in the Void. Click to look round, WASD to walk, left click breaks, right click
-places, E for every block, hold Tab for the block wheel and G for emotes, Esc for the menu. A
+places, 1 to 9 or the mouse wheel for the quick blocks, E for every block, hold B for emotes, Esc for the menu. A
 controller works too, with its own button hints. Walk into a doorway to cross to another world.
 If a port is taken by a leftover server, `pkill vox-server`.
 

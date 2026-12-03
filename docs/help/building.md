@@ -10,27 +10,15 @@ You build with blocks. Each block is a cube, a quarter of a metre (0.25 m) on a 
 
 ## Quick blocks
 
-Each world gives you up to nine quick blocks. There is no bar on screen: what is in your hand
-shows small, bottom right, with its name for a moment when it changes.
+Each world gives you up to nine quick blocks. They show in a bar at the bottom centre of the
+screen, as pictures. The lighter slot is the block in your hand, and its name shows for a moment
+when it changes.
 
 - Press **1** to **9** on the keyboard to choose one; the mouse wheel steps through them.
-- On a controller, use the block wheel.
+- On a controller, the **right bumper** (RB) takes the next quick block and the **left bumper**
+  (LB) the previous one. They wrap round.
 
-## The block wheel
-
-1. Hold **Tab** (or the controller's **left bumper**) to open it.
-2. The top half holds your quick blocks, left to right. Point with the mouse or the right stick.
-3. Let go to take the block you point at.
-
-The bottom half has two more: **All** (lower left) and **Props** (lower right). Point at one
-for a moment, or press South or the right trigger (Enter or left click), and a second wheel opens with every block in the
-world, or every prop, sixteen at a time. Turn its pages with the left stick or the mouse wheel;
-East (or Backspace) goes back. Let go to take what you point at:
-
-- a block from **All** goes into your current quick slot;
-- a **prop** goes in your hand (until you take a block or go to another world). Place puts it down where you aim, facing you, and it stays in
-  your hand for the next one. The world decides whether it may go there (on your plot, with room
-  for it). Take a block to put the prop away.
+The block wheel is off for now.
 
 ## Picking a block
 

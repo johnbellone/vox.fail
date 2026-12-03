@@ -1,7 +1,7 @@
 //! The wheels that replace the hotbar (docs/design/controls-and-hud.md, "Wheels instead of a
 //! hotbar"), held open by a bumper (or a key) and worked with the right stick or the mouse:
 //!
-//! - the **block wheel** (left bumper, Tab): the world's quick blocks round the top, and two
+//! - the **block wheel** (off for now, see [`BLOCK_WHEEL`]; it was the left bumper or Tab): the world's quick blocks round the top, and two
 //!   sectors at the bottom, *All blocks* and *Props*, each opening a second wheel of every block
 //!   in the world (by group) or every prop it accepts, sixteen to a page;
 //! - the **emote wheel** (right bumper, G): see [`crate::emote`].
@@ -21,6 +21,16 @@ use crate::{
     hud::{BlockIcons, EDGE, PICKED, SLOT, pretty},
     input::{Action, Actions, UiMode, hints::HintStyle},
 };
+
+/// Whether the block wheel opens at all. Off for now (owner, 2026-12): the hotbar is back, so
+/// the bumper and Tab are free for it. The code stays; set this to true to bring the wheel back.
+pub const BLOCK_WHEEL: bool = false;
+
+/// Whether the block wheel is held open this frame: only when it is on, in play, and its button is
+/// held or a script has opened it (for screenshots).
+pub fn block_wheel_held(enabled: bool, playing: bool, pressed: bool, scripted: bool) -> bool {
+    enabled && playing && (pressed || scripted)
+}
 
 /// Which wheel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,7 +438,7 @@ pub fn block_wheel(
     // in edit mode the wheels stay shut: the mouse and stick fly the edit camera
     let playing = w.active() && w.ready && !w.watch && *mode == UiMode::Game && edit.is_none();
     let scripted = wheels.scripted.filter(|(k, _)| *k == WheelKind::Blocks).map(|(_, p)| p);
-    let held = playing && (actions.pressed(Action::QuickWheel) || scripted.is_some());
+    let held = block_wheel_held(BLOCK_WHEEL, playing, actions.pressed(Action::QuickWheel), scripted.is_some());
     if held && wheels.open.is_none() {
         wheels.open = Some(WheelKind::Blocks);
         *st = BlockWheel::default();
@@ -811,6 +821,14 @@ impl Plugin for WheelPlugin {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_block_wheel_does_not_open_while_it_is_off() {
+        assert!(!block_wheel_held(false, true, true, false), "a pressed button does not open it");
+        assert!(!block_wheel_held(false, true, false, true), "nor does a script, while it is off");
+        assert!(block_wheel_held(true, true, true, false), "it does open when it is on");
+        assert!(!block_wheel_held(true, false, true, false), "not in play: shut");
+    }
+
     use super::*;
 
     #[test]

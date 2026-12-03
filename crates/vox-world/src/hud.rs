@@ -1,7 +1,7 @@
-//! The pixel HUD: what is in your hand (bottom right, with its name for a moment when it
-//! changes), a row of button hints for the device in use, and the voice corner. There is no
-//! hotbar: blocks and props are picked on the block wheel ([`crate::wheel`]) or with the number
-//! keys.
+//! The pixel HUD: the hotbar (nine quick blocks at bottom centre, the picked one lit, its name
+//! above it for a moment when it changes), a row of button hints for the device in use, and the
+//! voice corner. Blocks are picked from the hotbar with the number keys, the mouse wheel or the
+//! left bumper; the block wheel ([`crate::wheel`]) is off for now.
 //!
 //! Add [`HudPlugin`] to draw it; without it, [`crate::client::hud`] keeps showing the quick blocks
 //! as text (the streaming app does that).
@@ -21,7 +21,7 @@ use crate::{
     },
 };
 
-/// Present when the pixel HUD draws what is in your hand (the status text then moves top left).
+/// Present when the pixel HUD draws the hotbar (the status text then moves top left).
 #[derive(Resource, Default)]
 pub struct PixelHud;
 
@@ -46,15 +46,33 @@ pub fn ui_scale_for(deck: bool, logical_height: f32) -> f32 {
 }
 
 #[derive(Component)]
-struct HudRoot;
+struct HotbarRoot;
 #[derive(Component)]
-struct HandIcon;
+struct HotbarSlot(usize);
 #[derive(Component)]
-struct HandLabel;
+struct HotbarIcon(usize);
 #[derive(Component)]
-struct HandName;
+struct HotbarName;
 #[derive(Component)]
 struct HintRow;
+
+/// How a hotbar slot is drawn: its fill, and the padding round its picture (the picked slot's
+/// picture is a little larger). Neither the bar nor its slots have a border: the picked slot is
+/// told apart by its lighter fill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotLook {
+    pub background: Color,
+    pub padding: f32,
+}
+
+/// The look of one slot: dark and see-through, or lighter and a touch less see-through when picked.
+pub fn slot_look(picked: bool) -> SlotLook {
+    if picked {
+        SlotLook { background: Color::srgba(1.0, 1.0, 1.0, 0.32), padding: 4.0 }
+    } else {
+        SlotLook { background: Color::srgba(0.0, 0.0, 0.0, 0.35), padding: 6.0 }
+    }
+}
 
 /// Block pictures by world block id: the block's side tile.
 #[derive(Resource, Default)]
@@ -82,14 +100,15 @@ impl BlockIcons {
     }
 }
 
-/// What is in your hand, as the HUD shows it: a block (by id) or a prop (by name).
+/// What is in your hand, as the HUD shows it: a block (by id) or a prop (by name). A prop in hand
+/// takes no hotbar slot, so no slot is lit then.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Hand {
     Block(u16),
     Prop(String),
 }
 
-/// What the HUD showed last, so it's only redrawn on change.
+/// What the HUD showed last, so the name only shows on change.
 #[derive(Default)]
 struct Shown {
     hand: Option<Hand>,
@@ -100,73 +119,67 @@ struct Shown {
 
 fn spawn(mut commands: Commands, style: Res<HintStyle>) {
     let font = |px: f32| TextFont { font: style.font.clone().into(), font_size: bevy::text::FontSize::Px(px), ..default() };
+    // bottom centre: the hints, then the name of what is in your hand, then the hotbar
     commands
         .spawn((
-            Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() },
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(14.0),
+                left: Val::Px(0.0),
+                right: Val::Px(0.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(8.0),
+                ..default()
+            },
             Pickable::IGNORE,
-            HudRoot,
+            HotbarRoot,
             Visibility::Hidden,
         ))
-        .with_children(|hud| {
-            // the hints, bottom centre
-            hud.spawn((
-                Node { position_type: PositionType::Absolute, bottom: Val::Px(14.0), left: Val::Px(0.0), right: Val::Px(0.0), justify_content: JustifyContent::Center, ..default() },
-                Pickable::IGNORE,
-            ))
-            .with_children(|c| {
-                c.spawn((hint_node_row(), BackgroundColor(FRAME), HintRow, Visibility::Hidden)).with_children(|row| {
-                    for a in [Action::Break, Action::Place, Action::QuickWheel, Action::EmoteWheel, Action::Inventory, Action::Menu] {
-                        row.spawn((hint_node(), Hint::new(a)));
-                    }
-                });
+        .with_children(|col| {
+            // the block wheel's hint is left out while the wheel is off
+            let mut actions = vec![Action::Break, Action::Place];
+            if crate::wheel::BLOCK_WHEEL {
+                actions.push(Action::QuickWheel);
+            }
+            actions.extend([Action::EmoteWheel, Action::Inventory, Action::Menu]);
+            col.spawn((hint_node_row(), BackgroundColor(FRAME), HintRow, Visibility::Hidden)).with_children(|row| {
+                for a in actions {
+                    row.spawn((hint_node(), Hint::new(a)));
+                }
             });
-            // in your hand, bottom right: its name, then its picture
-            hud.spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    bottom: Val::Px(14.0),
-                    right: Val::Px(14.0),
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(8.0),
-                    ..default()
-                },
-                Pickable::IGNORE,
-            ))
-            .with_children(|corner| {
-                corner.spawn((Text::new(""), font(12.0), TextColor(Color::srgb(0.98, 0.98, 1.0)), crate::input::hints::pixel_shadow(), HandName));
-                corner
-                    .spawn((
+            col.spawn((Text::new(""), font(12.0), TextColor(Color::srgb(0.98, 0.98, 1.0)), crate::input::hints::pixel_shadow(), HotbarName));
+            col.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), ..default() }).with_children(|bar| {
+                for i in 0..9 {
+                    bar.spawn((
                         Node {
                             width: Val::Px(SLOT),
                             height: Val::Px(SLOT),
-                            padding: UiRect::all(Val::Px(6.0)),
-                            border: UiRect::all(Val::Px(2.0)),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            padding: UiRect::all(Val::Px(slot_look(false).padding)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
                             justify_content: JustifyContent::Center,
                             align_items: AlignItems::Center,
                             ..default()
                         },
-                        BorderColor::all(PICKED),
-                        BackgroundColor(FRAME),
+                        BackgroundColor(slot_look(false).background),
+                        HotbarSlot(i),
                     ))
                     .with_children(|slot| {
                         slot.spawn((
                             ImageNode::default(),
                             Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() },
                             Visibility::Hidden,
-                            HandIcon,
+                            HotbarIcon(i),
                         ));
                         slot.spawn((
-                            Text::new(""),
-                            font(7.0),
-                            TextColor(Color::srgb(0.98, 0.98, 1.0)),
+                            Text::new(format!("{}", i + 1)),
+                            font(8.0),
+                            TextColor(Color::srgba(1.0, 1.0, 1.0, 0.8)),
                             crate::input::hints::pixel_shadow(),
-                            TextLayout::justify(Justify::Center),
-                            Node { position_type: PositionType::Absolute, ..default() },
-                            HandLabel,
+                            Node { position_type: PositionType::Absolute, top: Val::Px(2.0), left: Val::Px(3.0), ..default() },
                         ));
                     });
+                }
             });
         });
 }
@@ -190,11 +203,11 @@ fn update(
     assets: Res<AssetServer>,
     mut icons: ResMut<BlockIcons>,
     mut shown: Local<Shown>,
-    mut root: Query<&mut Visibility, (With<HudRoot>, Without<HandIcon>, Without<HintRow>)>,
-    mut rows: Query<&mut Visibility, (With<HintRow>, Without<HandIcon>, Without<HudRoot>)>,
-    mut pics: Query<(&mut ImageNode, &mut Visibility), (With<HandIcon>, Without<HudRoot>, Without<HintRow>)>,
-    mut labels: Query<&mut Text, (With<HandLabel>, Without<HandName>)>,
-    mut names: Query<&mut Text, (With<HandName>, Without<HandLabel>)>,
+    mut root: Query<&mut Visibility, (With<HotbarRoot>, Without<HotbarIcon>, Without<HintRow>)>,
+    mut rows: Query<&mut Visibility, (With<HintRow>, Without<HotbarIcon>, Without<HotbarRoot>)>,
+    mut slots: Query<(&HotbarSlot, &mut Node, &mut BackgroundColor)>,
+    mut pics: Query<(&HotbarIcon, &mut ImageNode, &mut Visibility), (Without<HotbarRoot>, Without<HintRow>)>,
+    mut names: Query<&mut Text, With<HotbarName>>,
 ) {
     let playing = w.active() && w.ready && !w.watch;
     let want = if playing && *mode == UiMode::Game { Visibility::Inherited } else { Visibility::Hidden };
@@ -211,27 +224,37 @@ fn update(
         Some(p) => Some(Hand::Prop(p.name.clone())),
         None => w.hotbar().get(w.slot).map(|b| Hand::Block(*b)),
     };
-    if hand != shown.hand {
-        let icon = match &hand {
-            Some(Hand::Block(id)) => icons.get(*id, &w, &blocks, &assets),
-            _ => None,
-        };
-        for (mut img, mut v) in &mut pics {
-            match &icon {
-                Some(h) => {
-                    img.image = h.clone();
+    let picked = if matches!(hand, Some(Hand::Prop(_))) { None } else { Some(w.slot) };
+    // the slots are looked at every frame and written only where they differ: a picture is
+    // missing until the block palette has loaded, and then it appears without a change of bar
+    for (s, mut node, mut bg) in &mut slots {
+        let look = slot_look(Some(s.0) == picked);
+        if bg.0 != look.background {
+            bg.0 = look.background;
+        }
+        let pad = UiRect::all(Val::Px(look.padding));
+        if node.padding != pad {
+            node.padding = pad;
+        }
+    }
+    for (i, mut img, mut v) in &mut pics {
+        match w.hotbar().get(i.0).and_then(|id| icons.get(*id, &w, &blocks, &assets)) {
+            Some(h) => {
+                if img.image != h {
+                    img.image = h;
+                }
+                if *v != Visibility::Inherited {
                     *v = Visibility::Inherited;
                 }
-                None => *v = Visibility::Hidden,
+            }
+            None => {
+                if *v != Visibility::Hidden {
+                    *v = Visibility::Hidden;
+                }
             }
         }
-        let label = match &hand {
-            Some(Hand::Prop(name)) if icon.is_none() => name.clone(),
-            _ => String::new(),
-        };
-        for mut t in &mut labels {
-            t.0 = label.clone();
-        }
+    }
+    if hand != shown.hand {
         shown.name_until = now + 2.0;
         shown.hand = hand.clone();
     }
@@ -318,7 +341,7 @@ fn show_text(text: &mut Text, vis: &mut Visibility, want: &str) {
     }
 }
 
-/// The voice corner, bottom left (the hints are bottom centre, your hand bottom right): the mic marker, and under it
+/// The voice corner, bottom left (the hotbar and hints are bottom centre): the mic marker, and under it
 /// the names of players who are speaking. Each text hides itself while it is empty.
 fn spawn_voice_mark(mut commands: Commands, style: Res<HintStyle>) {
     let label = || {
@@ -375,7 +398,7 @@ fn voice_mark(
     }
 }
 
-/// The pixel HUD: your hand, its name, hints, the voice corner. Needs
+/// The pixel HUD: the hotbar, its block name, hints, the voice corner. Needs
 /// [`crate::input::InputPlugin`].
 pub struct HudPlugin;
 
@@ -392,6 +415,17 @@ impl Plugin for HudPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picked_slot_is_lighter_and_its_picture_larger() {
+        let picked = slot_look(true);
+        let plain = slot_look(false);
+        assert!(picked.background.to_srgba().red > plain.background.to_srgba().red, "the picked slot is the lighter one (white, not black)");
+        assert!(picked.padding < plain.padding, "its picture has less padding, so it is larger");
+        let dark = plain.background.to_srgba();
+        assert!(dark.red == 0.0 && dark.green == 0.0 && dark.blue == 0.0, "a plain slot is dark");
+        assert!(plain.background.to_srgba().alpha < 1.0 && picked.background.to_srgba().alpha < 1.0, "both see through");
+    }
 
     #[test]
     fn mic_marker_shows_only_while_sending_with_voice_on() {
