@@ -129,3 +129,111 @@ async fn a_channel_send_raises_a_signal_for_a_second_trigger() {
     let got = until(&mut ann, 5.0, |g| edit_at(g, [4, 2, 4], 2)).await;
     assert!(edit_at(&got, [4, 2, 4], 2), "the signal did not reach the second trigger");
 }
+
+/// The place a `Correct` puts the player at, if one came.
+fn correct_of(got: &[ToClient]) -> Option<[f32; 3]> {
+    got.iter().find_map(|m| match m {
+        ToClient::Correct { at } => Some(*at),
+        _ => None,
+    })
+}
+
+/// A box trigger on enter: the script moves the player 5 blocks up, onto the stone laid under there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_moves_the_player_up() {
+    let lvl = level(
+        "lift",
+        r#"{"name": "lift", "world": {"triggers": [{"name": "lift", "script": "lift", "fn": "on_enter",
+            "watch": {"box": {"from": [-2, 0, -2], "to": [2, 3, 2]}}, "on": ["enter"]}]}, "boxes": [{"block": "stone", "from": [-2, 4, -2], "to": [2, 4, 2]}]}"#,
+        &[("lift.luau", "function on_enter(ev, ctx)\n  vox.players.move(ev.player.id, 0.5, 5.0, 0.5)\nend\n")],
+    );
+    let (_server, url) = start(lvl).await;
+    let mut ann = join(&url, "Ann").await;
+    send(&mut ann, &ToServer::Pose { at: [0.5, 0.0, 0.5], blob: vec![] }).await;
+    let got = until(&mut ann, 5.0, |g| correct_of(g).is_some()).await;
+    assert_eq!(correct_of(&got), Some([0.5, 5.0, 0.5]), "the script's move did not reach the player as a correction");
+}
+
+/// A box trigger on enter: the script completes the objective under its own name, which wins over
+/// the entity's ("the altar"). Everyone here hears it, and a second complete says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_completes_the_objective_with_its_name() {
+    let lvl = level(
+        "complete",
+        r#"{"name": "gate", "world": {"objective": {"name": "the altar", "at": [20.0, 0, 20.0], "radius": 1},
+            "triggers": [{"name": "gate", "script": "gate", "fn": "on_enter",
+            "watch": {"box": {"from": [-2, 0, -2], "to": [2, 3, 2]}}, "on": ["enter"]}]}, "boxes": []}"#,
+        &[("gate.luau", "function on_enter(ev, ctx)\n  vox.objective.complete(\"the gate\")\n  vox.notice(\"entered\", ev.player.id)\nend\n")],
+    );
+    let (_server, url) = start(lvl).await;
+    let mut ann = join(&url, "Ann").await;
+    send(&mut ann, &ToServer::Pose { at: [0.5, 0.0, 0.5], blob: vec![] }).await;
+    let got = until(&mut ann, 5.0, |g| notice_of(g, "The gate: reached") && notice_of(g, "entered")).await;
+    assert!(notice_of(&got, "The gate: reached"), "the script's completion was not told to the player");
+    assert!(!notice_of(&got, "The altar: reached"), "the entity's name won over the script's");
+    // back out and in again: the script runs again ("entered" comes), and the complete is no change
+    send(&mut ann, &ToServer::Pose { at: [9.5, 0.0, 9.5], blob: vec![] }).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    send(&mut ann, &ToServer::Pose { at: [0.5, 0.0, 0.5], blob: vec![] }).await;
+    let got = until(&mut ann, 5.0, |g| notice_of(g, "entered")).await;
+    assert!(notice_of(&got, "entered"), "the trigger did not run on the second enter");
+    assert!(!notice_of(&got, "The gate: reached"), "an objective already reached was reported again");
+}
+
+/// The doorway a trip is sent on, if one came: its url and the arrival point.
+fn travel_of(got: &[ToClient]) -> Option<(String, [f32; 3])> {
+    got.iter().find_map(|m| match m {
+        ToClient::Travel { url, arrive, .. } => Some((url.clone(), *arrive)),
+        _ => None,
+    })
+}
+
+/// A doorway at z 2 to another world on this host (as the doorway tests have it), and one trigger
+/// box around it (`from`..`to`) whose script sends the player through it.
+fn doorway_level(name: &str, from: &str, to: &str, script: &str) -> std::sync::Arc<Level> {
+    let level_json = format!(
+        r#"{{"name": "{name}", "world": {{"portals": [
+            {{"name": "sea", "at": [0.5, 0, 2.0], "axis": "z", "size": [4, 6], "level": "sea", "url": "/w/sea/ws", "arrive": [0, 0, 11.5], "yaw": 0}}],
+          "triggers": [{{"name": "trip", "script": "trip", "fn": "on_enter",
+            "watch": {{"box": {{"from": {from}, "to": {to}}}}}, "on": ["enter"]}}]}}, "boxes": []}}"#
+    );
+    level(name, &level_json, &[("trip.luau", script)])
+}
+
+/// A box trigger's script sends the player through a doorway they stand in: the trip goes on to
+/// that doorway's world, arriving at its arrival point.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_sends_a_player_through_the_doorway_they_stand_in() {
+    let lvl = doorway_level(
+        "trip",
+        "[-2, 0, 0]",
+        "[2, 3, 4]",
+        "function on_enter(ev, ctx)\n  vox.players.send_through(ev.player.id, \"sea\")\nend\n",
+    );
+    let (_server, url) = start(lvl).await;
+    let mut ann = join(&url, "Ann").await;
+    send(&mut ann, &ToServer::Pose { at: [9.5, 0.0, 9.5], blob: vec![] }).await;
+    send(&mut ann, &ToServer::Pose { at: [0.5, 0.0, 2.0], blob: vec![] }).await;
+    let got = until(&mut ann, 5.0, |g| travel_of(g).is_some()).await;
+    assert_eq!(travel_of(&got), Some(("/w/sea/ws".to_string(), [0.0, 0.0, 11.5])), "the script's trip was not sent on");
+}
+
+/// A script's trip from a player who is not in the doorway (here, well off it) is skipped: they
+/// are not sent anywhere, and the script itself still ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_does_not_send_a_player_through_from_far_off() {
+    let lvl = doorway_level(
+        "far",
+        "[20, 0, 20]",
+        "[22, 3, 22]",
+        "function on_enter(ev, ctx)\n  vox.notice(\"ran\", ev.player.id)\n  vox.players.send_through(ev.player.id, \"sea\")\nend\n",
+    );
+    let (_server, url) = start(lvl).await;
+    let mut ann = join(&url, "Ann").await;
+    send(&mut ann, &ToServer::Pose { at: [9.5, 0.0, 9.5], blob: vec![] }).await;
+    send(&mut ann, &ToServer::Pose { at: [21.0, 0.0, 21.0], blob: vec![] }).await;
+    let got = until(&mut ann, 5.0, |g| notice_of(g, "ran")).await;
+    assert!(notice_of(&got, "ran"), "the script did not run");
+    let got = until(&mut ann, 1.5, |g| travel_of(g).is_some()).await;
+    assert_eq!(travel_of(&got), None, "a player far from the doorway was sent through it");
+}

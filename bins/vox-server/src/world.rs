@@ -1568,6 +1568,47 @@ impl WorldState {
         }
     }
 
+    /// The doorway a trip names: the portal entity with that name, when it leads to another world
+    /// (`travel` says which). A doorway within this world is no trip, and neither is one whose way
+    /// is not known yet.
+    fn trip_door(&self, portal: &str) -> Option<Door> {
+        self.entities.map.values().find_map(|(_, c)| match c {
+            Component::Portal(p) if p.name == portal => self.travel_of(p).filter(|(url, _)| url.is_some()).map(|(url, arrive)| Door::from_portal(p, url, arrive)),
+            _ => None,
+        })
+    }
+
+    /// Sends `conn` through `door`, from `at` on `side` (the side they are on), moving as `motion`,
+    /// once they are in the doorway (or a script has put them there). What the doorway shows decides
+    /// whether it lets them through now (decision 4); a world still waking holds them (`held`).
+    fn go_through(&mut self, conn: u64, door: &Door, at: [f32; 3], side: f32, motion: Motion) {
+        let Some((account, tx)) = self.players.get(&conn).map(|p| (p.account, p.tx.clone())) else { return };
+        let arrive = door.carry(at, side);
+        let frame = door.frame(side);
+        let url = door.url.clone().unwrap_or_default();
+        let dest = self.entities.map.values().find_map(|(_, c)| match c {
+            Component::Portal(p) if p.name == door.name => Some(self.door_dest(p)),
+            _ => None,
+        });
+        let who = self.who(account);
+        let state = dest.as_ref().map_or(DoorState::Unknown, |d| doors::state(d, who, self.cfg.directory.is_some(), self.cfg.ways.as_deref()));
+        match (state, dest) {
+            (DoorState::Waking, Some(doors::Dest::World(name))) => {
+                let text = state.line(&door.name).unwrap_or_default();
+                let _ = Self::send_to(&tx, &ToClient::Notice { text });
+                self.held.retain(|h| h.conn != conn);
+                self.held.push(Held { conn, name, door: door.name.clone(), sill: door.at, reach: HOLD_NEAR.max(door.size[0] * 0.5 + vox_core::in_blocks(1.0)), url, arrive, motion: motion.through(&frame), frame, since: Instant::now() });
+            }
+            (s, _) if !s.lets_through() => {
+                let text = s.line(&door.name).unwrap_or_default();
+                let _ = Self::send_to(&tx, &ToClient::Notice { text });
+                // and the state itself, so the client stops waiting for an answer
+                self.tell_door(conn, &door.name, s);
+            }
+            _ => self.send_on(conn, account, &tx, url, arrive, motion.through(&frame), frame),
+        }
+    }
+
     /// Who a player is, for what doorways show them.
     fn who(&self, account: Option<u64>) -> doors::Who {
         doors::Who { signed_in: account.is_some(), in_party: account.is_some_and(|a| self.party_of.contains_key(&a)) }
@@ -2075,11 +2116,12 @@ impl WorldState {
         });
     }
 
-    /// Someone stands at the objective: it's reached (once), everyone here is told, and the
-    /// directory hears who was here.
-    pub(super) fn reach(&mut self) {
+    /// Someone stands at the objective, or a script completes it: it's reached (once), everyone here
+    /// is told, and the directory hears who was here. `name` is the script's name for it, which wins
+    /// over the entity's; with neither there is nothing to reach.
+    pub(super) fn reach(&mut self, name: Option<&str>) {
+        let Some(name) = name.map(str::to_owned).or_else(|| self.objective.as_ref().map(|o| o.name.clone())) else { return };
         self.reached = true;
-        let name = self.objective.as_ref().map_or_else(|| "the objective".into(), |o| o.name.clone());
         let mut c = name.chars();
         let name = c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect());
         eprintln!("{name} reached");
@@ -4441,49 +4483,17 @@ impl WorldState {
                 if let Some(edge) = portal.strip_prefix("edge:") {
                     return self.over_edge(conn, edge, motion);
                 }
-                let (at, account, tx) = (p.at, p.account, p.tx.clone());
-                // the doorway is a portal entity by name. A doorway within this world (no url)
-                // is not a trip; a world or pair doorway is resolved by the directory (phase 2),
-                // so it is not a trip here either. `travel` says which is which.
-                let door = self.entities.map.values().find_map(|(_, c)| match c {
-                    Component::Portal(p) if p.name == portal => self
-                        .travel_of(p)
-                        .filter(|(url, _)| url.is_some())
-                        .map(|(url, arrive)| Door::from_portal(p, url, arrive)),
-                    _ => None,
-                });
-                let Some((door, at)) = door.zip(at) else { return };
+                let at = p.at;
+                // a doorway within this world (no url) is not a trip; a world or pair doorway is
+                // resolved by the directory, and `trip_door` finds only those that lead somewhere
+                let Some((door, at)) = self.trip_door(&portal).zip(at) else { return };
                 // they must be in the doorway (or as good as: a pose or two behind), unless this
                 // world takes positions on trust
                 let side = if side < 0 { -1.0 } else { 1.0 };
                 if !self.cfg.trust_moves && !(door.within(at) && door.side_of(at).abs() <= THROUGH_SLACK) {
                     return;
                 }
-                let arrive = door.carry(at, side);
-                let frame = door.frame(side);
-                let url = door.url.clone().unwrap_or_default();
-                // what the doorway shows decides whether it lets them through now (decision 4)
-                let dest = self.entities.map.values().find_map(|(_, c)| match c {
-                    Component::Portal(p) if p.name == portal => Some(self.door_dest(p)),
-                    _ => None,
-                });
-                let who = self.who(account);
-                let state = dest.as_ref().map_or(DoorState::Unknown, |d| doors::state(d, who, self.cfg.directory.is_some(), self.cfg.ways.as_deref()));
-                match (state, dest) {
-                    (DoorState::Waking, Some(doors::Dest::World(name))) => {
-                        let text = state.line(&door.name).unwrap_or_default();
-                        let _ = Self::send_to(&tx, &ToClient::Notice { text });
-                        self.held.retain(|h| h.conn != conn);
-                        self.held.push(Held { conn, name, door: door.name.clone(), sill: door.at, reach: HOLD_NEAR.max(door.size[0] * 0.5 + vox_core::in_blocks(1.0)), url, arrive, motion: motion.through(&frame), frame, since: Instant::now() });
-                    }
-                    (s, _) if !s.lets_through() => {
-                        let text = s.line(&door.name).unwrap_or_default();
-                        let _ = Self::send_to(&tx, &ToClient::Notice { text });
-                        // and the state itself, so the client stops waiting for an answer
-                        self.tell_door(conn, &door.name, s);
-                    }
-                    _ => self.send_on(conn, account, &tx, url, arrive, motion.through(&frame), frame),
-                }
+                self.go_through(conn, &door, at, side, motion);
             }
             ToServer::Climate(c) => {
                 // no air here to change
@@ -4561,7 +4571,7 @@ impl WorldState {
                         let m = ToClient::Pose { player: p.id, blob };
                         self.broadcast(&m, Some(conn));
                         if !self.reached && self.objective.as_ref().is_some_and(|o| o.holds(at)) {
-                            self.reach();
+                            self.reach(None);
                         }
                     }
                     Err(back) => {
@@ -9307,8 +9317,8 @@ impl WorldState {
     /// through `apply_block_edit` as the trigger's script (`script:<name>`, the owner's account, and
     /// never `net.count`, which is the player's Authority accounting). Prop states and channel sends
     /// go through the same path a prop's change takes and raise their events one deeper than the
-    /// call. Notices go to their players. Moves, doorways and objectives are not applied yet: they
-    /// are counted for the log line.
+    /// call. Notices go to their players. Moves and doorways are `script_move` and `script_through`,
+    /// objectives are `reach`, as a player's own are.
     fn script_apply(&mut self, id: EntityId, trigger: &str, depth: u8, auth: &vox_core::trigger::Authority, actions: &[vox_core::trigger::Action], inside: &[u32]) {
         use vox_core::trigger::{Action, Authority};
         let account = match auth {
@@ -9354,11 +9364,49 @@ impl WorldState {
                         }
                     }
                 }
-                Action::Move { .. } | Action::Through { .. } | Action::ObjectiveComplete { .. } | Action::ObjectiveReset => {
-                    self.script_unapplied = self.script_unapplied.saturating_add(1);
+                Action::Move { player, at } => self.script_move(*player, *at),
+                Action::Through { player, portal } => self.script_through(*player, portal),
+                // once until reset: a second complete is no change (and no second report)
+                Action::ObjectiveComplete { name } => {
+                    if !self.reached {
+                        // control characters are stripped, as a notice's are: the name goes to everyone here
+                        let name: Option<String> = name.as_ref().map(|n| n.chars().filter(|c| !c.is_control()).collect());
+                        self.reach(name.as_deref());
+                    }
                 }
+                Action::ObjectiveReset => self.reached = false,
             }
         }
+    }
+
+    /// A script's move (`vox.players.move`): the player is put at `at` as `Respawn` puts them at the
+    /// spawn in a world with no Limbo, and their moves check starts from there. A player who left
+    /// since the judge is skipped.
+    fn script_move(&mut self, player: u32, at: [f32; 3]) {
+        let now = self.started.elapsed().as_secs_f64();
+        let Some(p) = self.players.values_mut().find(|q| q.id == player) else { return };
+        p.moves.start(at, now);
+        p.at = Some(at);
+        let _ = Self::send_to(&p.tx, &ToClient::Correct { at });
+    }
+
+    /// A script's trip (`vox.players.send_through`): the player goes through the named doorway from
+    /// where they stand, on the side they are on, as a walk through it does. A player with no
+    /// position yet, a name that is no trip, or a player not in the doorway is skipped. The doorway
+    /// check holds even when positions are taken on trust: the arrival point is carried from where
+    /// the player stands, so a player far off would arrive far off.
+    fn script_through(&mut self, player: u32, portal: &str) {
+        let Some((conn, at, velocity)) = self.players.iter().find(|(_, q)| q.id == player).map(|(c, q)| (*c, q.at, q.velocity)) else { return };
+        let Some(at) = at else { return };
+        let Some(door) = self.trip_door(portal) else { return };
+        if !(door.within(at) && door.side_of(at).abs() <= THROUGH_SLACK) {
+            return;
+        }
+        let side = if door.side_of(at) < 0.0 { -1.0 } else { 1.0 };
+        // the server keeps no facing for a player, so yaw is 0; their speed carries over, held to
+        // what a player can do, as a walk's motion is
+        let motion = Motion { velocity, yaw: 0.0 }.sane(self.cfg.block_size);
+        self.go_through(conn, &door, at, side, motion);
     }
 
     /// One block a script changes. A cell that already holds the block is left alone. The change is
