@@ -166,6 +166,18 @@ impl Index {
         }
     }
 
+    /// Binds virtual trigger `id` to watch `prop` on `on`, or unbinds it (`None`). A pack trigger's
+    /// binding is a prop watch only (content-packs.md, l): no box, no timer, no enable state. Its
+    /// queued events go with it, since they were raised for a prop it may no longer have.
+    pub fn set_prop_watch(&mut self, id: EntityId, watch: Option<(EntityId, Vec<On>)>) {
+        self.queue.retain(|e| e.trigger != id);
+        self.unindex(id);
+        if let Some((prop, on)) = watch {
+            self.by_prop.entry(prop).or_default().insert(id);
+            self.armed.insert(id, Armed { watch: Watch::Prop { prop }, on });
+        }
+    }
+
     /// Takes the index entries of trigger `id` out of every watch map.
     fn unindex(&mut self, id: EntityId) {
         if let Some(armed) = self.armed.remove(&id) {

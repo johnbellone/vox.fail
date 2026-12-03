@@ -8589,6 +8589,8 @@ struct ScriptView<'a> {
     time: f64,
     /// the box of the trigger being called, if it watches one
     boxed: Option<([i32; 3], [i32; 3])>,
+    /// the bound prop's position, for a pack trigger: its 16 m rule is measured from it
+    anchor: Option<[f32; 3]>,
 }
 
 impl ScriptView<'_> {
@@ -8843,8 +8845,8 @@ impl script_host::Host for ScriptView<'_> {
             block_at: &block_at,
             solid: &solid,
             prop: &prop,
-            // a script's trigger is an entity, not bound to a prop, so a pack's reach fails closed
-            anchor: None,
+            // an entity's trigger is bound to no prop (its anchor is None); a pack's call has its prop's
+            anchor: self.anchor,
             player: &player,
             portal: &portal,
             box_trigger: self.boxed.is_some(),
@@ -8971,7 +8973,7 @@ impl WorldState {
 
     /// The view a call of a trigger owned by `auth` reads, with the players it is given.
     fn script_view<'a>(&'a self, auth: &'a vox_core::trigger::Authority, players: &'a [(script_host::PlayerInfo, Option<[f32; 3]>)], boxed: Option<([i32; 3], [i32; 3])>) -> ScriptView<'a> {
-        ScriptView { world: &self.world, state: self, players, entities: &self.entities, auth, tick: self.script_tick, time: self.script_time(), boxed }
+        ScriptView { world: &self.world, state: self, players, entities: &self.entities, auth, tick: self.script_tick, time: self.script_time(), boxed, anchor: None }
     }
 
     /// The players as scripts see them, by id, each with its checked position (None until one is
@@ -9000,6 +9002,8 @@ impl WorldState {
     /// removed. A trigger whose script changed loses its instance. Calls waiting for the trigger's
     /// old version are dropped with it.
     fn script_sync(&mut self, id: EntityId) {
+        // a prop's pack bindings go first: they change even when the prop is no trigger
+        self.pack_sync_prop(id);
         let new = match self.entities.map.get(&id) {
             Some((_, Component::Trigger(t))) => Some(t.clone()),
             _ => None,
@@ -9040,14 +9044,18 @@ impl WorldState {
     /// change (`refresh_from_entities`). An instance whose script the world no longer holds is
     /// dropped, so it is never called again.
     fn script_sync_all(&mut self) {
+        self.pack_load_check();
         let mut ids: std::collections::BTreeSet<EntityId> = self.script_mirror.keys().copied().collect();
+        // props too: a pack trigger is bound to the props that match it, and one that is gone
+        // loses its bindings (the bound props are listed as well)
         ids.extend(
             self.entities
                 .map
                 .iter()
-                .filter(|(_, (_, c))| matches!(c, Component::Trigger(_)))
+                .filter(|(_, (_, c))| matches!(c, Component::Trigger(_) | Component::Prop(_)))
                 .map(|(id, _)| *id),
         );
+        ids.extend(self.packs.as_ref().map_or_else(Vec::new, |a| a.runtime.bindings.props()));
         for id in ids {
             self.script_sync(id);
         }
@@ -9139,6 +9147,8 @@ impl WorldState {
         // a use names the prop it was raised for: the trigger's own watch (its prop)
         let prop = match (&ev.fire, self.script_mirror.get(&ev.trigger).map(|t| &t.watch)) {
             (crate::triggers::Fire::Use | crate::triggers::Fire::State { .. }, Some(vox_core::trigger::Watch::Prop { prop })) => Some(prop.0),
+            // a pack's binding names the prop it is bound to
+            (crate::triggers::Fire::Use | crate::triggers::Fire::State { .. }, None) => self.packs.as_ref().and_then(|a| a.runtime.bindings.pair(ev.trigger)).map(|(_, p)| p.0),
             _ => None,
         };
         let (kind, player) = match ev.fire {
@@ -9173,6 +9183,9 @@ impl WorldState {
     /// Some(false) when a script ran (even if it failed).
     fn script_call_with(&mut self, call: Call, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)], deadline: Instant, whole: bool) -> Option<bool> {
         let id = call.trigger;
+        if packs::is_binding(id) {
+            return self.pack_call(call, players, deadline, whole);
+        }
         let t = self.script_mirror.get(&id).filter(|t| t.enabled).cloned()?;
         // an Account trigger runs only while its owner is still an editor (scripting.md, Authority).
         // One that may not run yet is skipped, not failed: nothing ran, so its event is dropped
@@ -9286,7 +9299,12 @@ impl WorldState {
         // a memory failure switches off the instance it blames, which may not be the one that ran
         // (scripting.md, Memory); the running call still counts toward its own window
         if let crate::scripting::FailureKind::Memory { blamed } = f.kind {
-            let target = self.script_instance_trigger(blamed).unwrap_or(id);
+            let target = if packs::is_pack_trigger(id) {
+                self.pack_instance_trigger(id, blamed)
+            } else {
+                self.script_instance_trigger(blamed)
+            }
+            .unwrap_or(id);
             self.script_switch_off(target, "out of memory".to_owned());
         }
         self.script_window(id, &msg);
@@ -9296,6 +9314,7 @@ impl WorldState {
     /// Counts one failure of trigger `id` and keeps `msg` as its last error. Counted and logged a
     /// minute (script_step), so a failing script cannot flood the log.
     fn script_count(&mut self, id: EntityId, key: &str, msg: &str) {
+        let id = self.owner(id);
         let n = self.script_failures.entry(id).or_insert(0);
         *n = n.saturating_add(1);
         self.script_failed_calls = self.script_failed_calls.saturating_add(1);
@@ -9305,6 +9324,7 @@ impl WorldState {
     /// Adds a failure of trigger `id` to its window (`triggers::Index::record_failure`). The fifth in
     /// the window switches it off with its last error as the reason.
     fn script_window(&mut self, id: EntityId, msg: &str) {
+        let id = self.owner(id);
         if self.script_index.record_failure(self.script_tick, id) {
             self.script_switch_off(id, switch_reason("too many errors", Some(msg)));
         }
@@ -9315,12 +9335,27 @@ impl WorldState {
         self.script_insts.iter().find(|(_, (_, inst))| inst.id() == blamed).map(|(id, _)| *id)
     }
 
+    /// The pack trigger of the same pack as pack trigger `id` whose instance has VM id `blamed`.
+    /// Each pack has its own VM, so another pack's instance can carry the same id; only this
+    /// pack's are searched (scripting.md, Memory).
+    fn pack_instance_trigger(&self, id: EntityId, blamed: u64) -> Option<EntityId> {
+        let a = self.packs.as_ref()?;
+        let pack = a.runtime.triggers.iter().find(|p| p.id == id)?.pack();
+        let mine = |t: &EntityId| a.runtime.triggers.iter().any(|p| p.id == *t && p.pack() == pack);
+        a.runtime.insts.iter().find(|(t, inst)| inst.id() == blamed && mine(t)).map(|(t, _)| *t)
+    }
+
     /// Switches trigger `id` off with `reason` (scripting.md, Failure and switch-off). It is put
     /// with `enabled: false` and `off` set, as the player "script", so it is stored, versioned,
     /// snapshotted and broadcast like any change. Its instance goes, and its index entry (`script_sync`).
     /// Its owner's players are told, and one line is logged. A trigger that is not enabled (or not a
     /// trigger) is left alone.
     fn script_switch_off(&mut self, id: EntityId, reason: String) {
+        let id = self.owner(id);
+        if packs::is_pack_trigger(id) {
+            self.pack_switch_off(id, reason);
+            return;
+        }
         let (was, owner, name, script) = match self.entities.map.get(&id) {
             Some((_, Component::Trigger(t))) if t.enabled => (t.clone(), t.owner, t.name.clone(), t.script),
             _ => return,
@@ -9386,7 +9421,7 @@ impl WorldState {
     /// While no trigger is enabled nothing runs, the script tick stands still, and the players are
     /// not even read.
     pub(super) fn script_step(&mut self) {
-        if self.script_mirror.values().any(|t| t.enabled) {
+        if self.script_mirror.values().any(|t| t.enabled) || self.packs.as_ref().is_some_and(|a| !a.runtime.bindings.is_empty()) {
             let players = self.script_players();
             self.script_run(&players);
             self.script_remember(&players);
@@ -9646,11 +9681,199 @@ impl WorldState {
         self.script_seen = seen;
     }
 
+    /// The pack trigger a call's id answers for: a binding's pack trigger, else the id itself.
+    /// Failures, the failure window, the instance and a switch-off are per trigger, not per prop
+    /// (content-packs.md, l).
+    fn owner(&self, id: EntityId) -> EntityId {
+        self.packs.as_ref().and_then(|a| a.runtime.bindings.pair(id)).map_or(id, |(t, _)| t)
+    }
+
+    /// A pack trigger by its id.
+    fn pack_trig(&self, id: EntityId) -> Option<packs::PackTrig> {
+        self.packs.as_ref()?.runtime.triggers.iter().find(|p| p.id == id).cloned()
+    }
+
+    /// The `trigger_state` key a trigger's last error is kept under: `p<pack>/<name>` for a pack's
+    /// trigger, `e<id>` for an entity's.
+    fn state_key(&self, id: EntityId) -> String {
+        match self.pack_trig(id).filter(|_| packs::is_pack_trigger(id)) {
+            Some(p) => p.key(),
+            None => format!("e{}", id.0),
+        }
+    }
+
+    /// Checks each pack trigger at start (content-packs.md, l): one whose script did not compile is
+    /// off with its reason, as is one whose prop is not only its pack's. Each is switched off once
+    /// (`pack_switch_off` keeps the first reason).
+    fn pack_load_check(&mut self) {
+        let Some(all) = self.packs.as_ref().map(|a| a.runtime.triggers.clone()) else { return };
+        for pt in all {
+            let t = pt.trigger();
+            let reason = match pt.scripts.off.get(&t.name) {
+                Some(why) => why.clone(),
+                None if self.props.pack_only(&t.prop) != Some(pt.pack()) => "its prop is not only this pack's".to_owned(),
+                None => continue,
+            };
+            self.pack_switch_off(pt.id, reason);
+        }
+    }
+
+    /// Keeps the pack triggers' bindings to prop `prop` in step with the entity it is now: bound to
+    /// each trigger whose `watch.prop` is its hash, that is not off at load, and that only its pack
+    /// defines; unbound from the rest. A binding that stays keeps its queued events.
+    fn pack_sync_prop(&mut self, prop: EntityId) {
+        let Some(a) = self.packs.as_ref() else { return };
+        let hash = match self.entities.map.get(&prop) {
+            Some((_, Component::Prop(p))) => Some(p.prop),
+            _ => None,
+        };
+        let mut want: Vec<(EntityId, Vec<vox_core::trigger::On>)> = Vec::new();
+        if let Some(hash) = hash {
+            let only = self.props.pack_only(&hash);
+            for pt in &a.runtime.triggers {
+                let t = pt.trigger();
+                if t.prop == hash && !pt.scripts.off.contains_key(&t.name) && only == Some(pt.pack()) {
+                    want.push((pt.id, t.on.clone()));
+                }
+            }
+        }
+        let have = a.runtime.bindings.triggers_of(prop);
+        let Some(rt) = self.packs.as_mut().map(|a| &mut a.runtime) else { return };
+        for t in have.iter().filter(|t| !want.iter().any(|(w, _)| w == *t)) {
+            if let Some(vid) = rt.bindings.unbind(*t, prop) {
+                self.script_index.set_prop_watch(vid, None);
+                self.script_after.retain(|c| c.trigger != vid);
+                self.script_carry.retain(|e| e.trigger != vid);
+            }
+        }
+        for (t, on) in want.into_iter().filter(|(t, _)| !have.contains(t)) {
+            match rt.bindings.bind(t, prop) {
+                Ok(vid) => self.script_index.set_prop_watch(vid, Some((prop, on))),
+                Err(why) => eprintln!("{}: pack trigger {} is not bound to prop {}: {why}", self.cfg.name, t.0, prop.0),
+            }
+        }
+    }
+
+    /// Switches pack trigger `pt` off for every prop it is bound to (content-packs.md, l). The reason
+    /// is kept in `trigger_state` under `p<pack>/<name>` (its off state, not an entity's), and its
+    /// instance goes. A trigger already off keeps its first reason and is not logged again.
+    fn pack_switch_off(&mut self, pt: EntityId, reason: String) {
+        let Some(p) = self.pack_trig(pt) else { return };
+        let key = p.key();
+        if self.scripts.state(&key).is_some_and(|s| s.off.is_some()) || self.packs.as_ref().is_some_and(|a| a.runtime.off.contains(&pt)) {
+            return;
+        }
+        let reason: String = reason.chars().filter(|c| !c.is_control()).take(vox_core::trigger::MAX_OFF).collect();
+        let (data, error) = self.scripts.state(&key).map_or_else(|| ("{}".to_owned(), None), |s| (s.data.clone(), s.last_error.clone()));
+        // the trigger stops in this run even when its state cannot be saved (the store is full);
+        // the next start then retries the save, and the failure is counted
+        let saved = self.scripts.set_state(&key, &data, error.as_deref(), Some(&reason)).is_ok();
+        if !saved {
+            self.script_unsaved = self.script_unsaved.saturating_add(1);
+        }
+        if let Some(rt) = self.packs.as_mut().map(|a| &mut a.runtime) {
+            rt.insts.remove(&pt);
+            rt.off.insert(pt);
+        }
+        if saved {
+            eprintln!("{}: pack trigger '{key}' was switched off: {reason}", self.cfg.name);
+        } else {
+            eprintln!("{}: pack trigger '{key}' was switched off for this run, but its state could not be saved: {reason}", self.cfg.name);
+        }
+    }
+
+    /// Calls the pack trigger bound by call `call.trigger` (content-packs.md, l; scripting.md, The
+    /// call): in the pack's own VM, under the Pack authority, with the bound prop as the anchor. Its
+    /// state is kept per prop; its failures and switch-off are per (pack, trigger). The return is as
+    /// `script_call_with`'s.
+    fn pack_call(&mut self, call: Call, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)], deadline: Instant, whole: bool) -> Option<bool> {
+        let vid = call.trigger;
+        let (pt_id, prop) = self.packs.as_ref()?.runtime.bindings.pair(vid)?;
+        let pt = self.pack_trig(pt_id)?;
+        let t = pt.trigger().clone();
+        let pack_key = pt.key();
+        // a switched-off trigger is skipped for every prop it is bound to
+        let off_here = self.packs.as_ref().is_some_and(|a| a.runtime.off.contains(&pt_id));
+        if off_here || self.scripts.state(&pack_key).is_some_and(|s| s.off.is_some()) {
+            return None;
+        }
+        // the 16 m rule is measured from the bound prop (`ActionCtx::anchor`)
+        let per = f64::from(vox_core::entity::PROP_UNITS_PER_BLOCK);
+        let anchor = match self.entities.map.get(&prop) {
+            Some((_, Component::Prop(p))) => p.at.map(|c| (f64::from(c) / per) as f32),
+            _ => return None,
+        };
+        let key = format!("{pack_key}/{}", prop.0);
+        let Some(source) = pt.scripts.sources.get(&t.script) else {
+            self.script_count(pt_id, &pack_key, "no such script");
+            self.pack_switch_off(pt_id, "its script is missing".to_owned());
+            return Some(false);
+        };
+        // one instance per trigger, made at its first call
+        if !self.packs.as_ref()?.runtime.insts.contains_key(&pt_id) {
+            let hash = vox_format::script::hash(source.as_bytes()).hex();
+            match crate::scripting::Instance::load(&pt.scripts.vm, &hash, source, crate::scripting::CALL_POINTS, deadline) {
+                Ok((inst, _)) => {
+                    self.packs.as_mut()?.runtime.insts.insert(pt_id, inst);
+                }
+                Err(f) => {
+                    if let crate::scripting::FailureKind::Error(msg) = &f.kind {
+                        let msg = msg.clone();
+                        self.script_count(pt_id, &pack_key, &msg);
+                        self.pack_switch_off(pt_id, switch_reason("would not compile", Some(&msg)));
+                        return Some(false);
+                    }
+                    return Some(self.script_failed(pt_id, &pack_key, f, whole));
+                }
+            }
+        }
+        let stored = self.scripts.state(&key).map_or_else(|| "{}".to_owned(), |s| s.data.clone());
+        let auth = vox_core::trigger::Authority::Pack { pack: pt.pack().to_owned() };
+        let mut view = self.script_view(&auth, players, None);
+        view.anchor = Some(anchor);
+        let input = script_host::Input {
+            func: call.func.as_deref().unwrap_or(&t.func),
+            name: &t.name,
+            key: &key,
+            params: &t.params,
+            state: &stored,
+            event: &call.event,
+            sim_seed: self.sim_seed,
+            sequence: call.seq,
+            auth: &auth,
+            queued: script_host::Queued {
+                trigger: self.script_after.iter().filter(|a| a.trigger == vid).count(),
+                world: self.script_after.len(),
+            },
+        };
+        let inst = self.packs.as_ref()?.runtime.insts.get(&pt_id)?;
+        match script_host::call(inst, &pt.scripts.vm, &view, &input, crate::scripting::CALL_POINTS, deadline) {
+            Ok((done, _)) => {
+                if let Err(msg) = self.script_check_apply(&done.actions) {
+                    return Some(self.script_failed(pt_id, &pack_key, script_failure(&msg), whole));
+                }
+                if done.state != stored {
+                    self.script_save(&key, Some(&done.state), None);
+                }
+                self.script_apply(vid, &t.name, call.depth, &auth, &done.actions, &[]);
+                self.script_queue_after(vid, &pack_key, call.depth, done.after);
+                Some(false)
+            }
+            Err(f) => Some(self.script_failed(pt_id, &pack_key, f, whole)),
+        }
+    }
+
     /// The timers, the boxes and the calls of one script tick (`script_step`).
     fn script_run(&mut self, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)]) {
         self.script_tick += 1;
         let now = self.script_tick;
         self.script_vm.new_tick();
+        // each pack's VM has its own full GC once a tick (scripting.md, Memory)
+        if let Some(a) = self.packs.as_ref() {
+            for s in &a.scripts {
+                s.vm.new_tick();
+            }
+        }
         let deadline = Instant::now() + SCRIPT_TICK_BUDGET;
         let at: Vec<(u32, Option<[f32; 3]>)> = players.iter().map(|(p, at)| (p.id, *at)).collect();
         self.script_index.advance(now);
@@ -9674,7 +9897,7 @@ impl WorldState {
             let call = Call { trigger: a.trigger, seq: a.seq, depth: a.depth, func: Some(a.func.clone()), event };
             let started = Instant::now();
             let done = self.script_call_with(call, players, deadline, whole);
-            spent.push((a.trigger, started.elapsed()));
+            spent.push((self.owner(a.trigger), started.elapsed()));
             match done {
                 None => {}
                 Some(true) => {
@@ -9703,7 +9926,7 @@ impl WorldState {
             let whole = calls == 0;
             let started = Instant::now();
             let done = self.script_call(&ev, players, deadline, whole);
-            spent.push((ev.trigger, started.elapsed()));
+            spent.push((self.owner(ev.trigger), started.elapsed()));
             match done {
                 None => {}
                 Some(true) => {
@@ -9714,10 +9937,12 @@ impl WorldState {
             }
         }
         self.script_carry = carry;
-        for (id, n) in self.script_index.take_failures() {
+        for (raiser, n) in self.script_index.take_failures() {
+            let id = self.owner(raiser);
             let total = self.script_failures.entry(id).or_insert(0);
             *total = total.saturating_add(n);
-            self.script_save(&format!("e{}", id.0), None, Some("an event chain went too deep"));
+            let key = self.state_key(id);
+            self.script_save(&key, None, Some("an event chain went too deep"));
             // each one is in the window; the fifth switches the trigger off, and the rest then do nothing
             for _ in 0..n.min(crate::triggers::MAX_FAILURES as u32) {
                 self.script_window(id, "an event chain went too deep");
@@ -10749,5 +10974,277 @@ mod switch_off_tests {
         // the fiftieth tick: light used 49 × 4 ms, heavy 49 × 3 ms in this streak
         assert_eq!(ix.hogged(true, &[(light, ms(1)), (heavy, ms(1))]), Some(light));
         assert_eq!(ix.hogged(true, &[]), None, "the streak started again");
+    }
+}
+
+#[cfg(test)]
+mod pack_script_tests {
+    //! A required script pack's triggers (content-packs.md, l; scripting.md, Authority): each bound
+    //! to the props of its pack, called in the pack's own VM under the Pack rights with the prop as
+    //! the anchor, its state kept per prop, and its failures and switch-off kept per (pack, trigger).
+
+    use super::*;
+    use vox_core::entity::Prop;
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+    /// The base catalogue's Crate: no pack's trigger may watch it.
+    const BASE_CRATE: &str = "241fdaa00ada20a4caa7f179bcd42612";
+    const COUNT: &str = "function on_use(ev, ctx)\n  ctx.state.n = (ctx.state.n or 0) + 1\nend\n";
+    const FAIL: &str = "function on_use(ev, ctx)\n  error('boom')\nend\n";
+    const SET_BLOCK: &str = "function on_use(ev, ctx)\n  vox.blocks.set(1, 0, 0, 'stone')\nend\n";
+    const RAISE: &str = "function on_use(ev, ctx)\n  vox.props.set_state(ev.prop, 2)\nend\n";
+    // big tables made in one step each (as the world's memory bomb), so the pack's 4 MB runs out
+    // within a call's budget
+    const BOMB: &str = "local cache = {}\nfunction on_use(ev, ctx)\n  for i = 1, 100 do\n    cache[#cache + 1] = table.create(4096, 1)\n  end\nend\n";
+
+    /// A fresh folder for one test's database and packs.
+    fn dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("vox-pack-script-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A pack's files, each with its path in the pack.
+    type Files = Vec<(String, Vec<u8>)>;
+
+    /// The catalogue and blob of one prop `tally`, which only the pack defines: its files, its hash
+    /// as bytes, and as the 32 hex digits a trigger names it by.
+    fn tally_prop() -> (Files, [u8; 16], String) {
+        named_prop("tally")
+    }
+
+    /// The catalogue and blob of one prop called `id`, which only the pack defines (see `tally_prop`).
+    fn named_prop(id: &str) -> (Files, [u8; 16], String) {
+        let def: vox_art::prop::PropDef = serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "scale": "prop", "size": [4, 4, 4], "pivot": [1, 0, 1],
+            "place": { "on": ["floor"], "footprint": [[0, 0]], "height": 2 }, "collide": "footprint", "palette_version": 1,
+        }))
+        .unwrap();
+        let mut grid = vox_art::VoxelGrid::new(def.scale.scale(), def.size).unwrap();
+        grid.set([1, 0, 1], 1).unwrap();
+        let (bytes, hash) = vox_format::prop::PropBlob { def, grid }.encode().unwrap();
+        let mut cat = vox_format::prop::Catalogue::default();
+        cat.props.insert(id.to_string(), vox_format::prop::CatalogueEntry { hash, name: id.to_string(), tags: vec![] });
+        let files = vec![(format!("props/{}.voxp", hash.hex()), bytes.to_vec()), ("props/catalogue.json".to_string(), cat.encode().unwrap().to_vec())];
+        (files, hash.0, hash.hex())
+    }
+
+    /// `triggers.json` with one use trigger per (name, script stem, prop hash).
+    fn triggers(list: &[(&str, &str, &str)]) -> (String, Vec<u8>) {
+        let items: Vec<_> = list
+            .iter()
+            .map(|(name, script, prop)| serde_json::json!({ "name": name, "script": script, "fn": "on_use", "on": ["use"], "watch": { "prop": prop } }))
+            .collect();
+        ("triggers.json".to_string(), serde_json::json!({ "triggers": items }).to_string().into_bytes())
+    }
+
+    /// Unpacks content pack `id` (`files` plus its `pack.json`) under `packs`, in the folder its
+    /// BLAKE3 names. Returns that name.
+    fn unpack(packs: &std::path::Path, id: &str, files: Files) -> String {
+        let listed: Vec<_> = files.iter().map(|(p, b)| serde_json::json!({ "path": p, "sha256": vox_dist::sha256_hex(b), "size": b.len() })).collect();
+        let manifest = serde_json::json!({
+            "schema": 1, "id": id, "version": "1.0.0", "kind": "content", "name": id,
+            "protocol": { "min": 17, "max": 99 }, "files": listed,
+        })
+        .to_string();
+        let hash = vox_dist::pack::pack_hash(manifest.as_bytes());
+        let folder = packs.join(&hash);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("pack.json"), &manifest).unwrap();
+        for (path, bytes) in files {
+            let file = folder.join(&path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+        hash
+    }
+
+    /// A new world under `d` that requires pack `id` (folder `hash`), with a stone floor.
+    fn start(d: &std::path::Path, id: &str, hash: &str) -> WorldState {
+        start_with(d, &[(id, hash)])
+    }
+
+    /// A new world under `d` that requires each (pack id, folder) of `packs`, in that order, with a
+    /// stone floor.
+    fn start_with(d: &std::path::Path, packs: &[(&str, &str)]) -> WorldState {
+        let listed: Vec<_> = packs.iter().map(|(id, hash)| serde_json::json!({ "id": id, "blake3": hash })).collect();
+        let level = serde_json::json!({
+            "world": { "packs": listed },
+            "boxes": [{ "block": "stone", "from": [-8, -1, -8], "to": [8, -1, 8] }],
+        });
+        let mut c = Config::new(d.join("w.db").to_str().unwrap(), vox_core::palette_names(BLOCKS).unwrap());
+        c.name = "unit".into();
+        c.seed = Some(level.to_string());
+        c.blocks_json = Some(BLOCKS.into());
+        c.packs = Some(d.join("packs"));
+        c.editors_all = true;
+        WorldState::open(c).unwrap()
+    }
+
+    /// Places a `tally` prop at `x` (5 cm units) and syncs it, as an edit does.
+    fn place(s: &mut WorldState, hash: [u8; 16], x: i32) -> EntityId {
+        s.seq += 1;
+        let prop = Prop { prop: hash, at: [x, 0, 0], yaw: 0, variant: 0, state: 0, channel: None, text: None, owner: None };
+        let id = s.entities.put(s.seq, 0, "p".into(), None, None, Component::Prop(prop)).unwrap();
+        s.script_sync(id);
+        id
+    }
+
+    /// Joins one player standing near the origin. The receiver keeps the channel open.
+    fn join(s: &mut WorldState) -> mpsc::Receiver<Message> {
+        let (tx, rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], Some(7), Some([0.5, 3.0, 0.5]), None);
+        rx
+    }
+
+    /// One use of `prop` by player 1, then one script tick.
+    fn use_prop(s: &mut WorldState, prop: EntityId) {
+        s.script_index.use_prop(s.script_tick, prop, 1);
+        s.script_step();
+    }
+
+    fn bound(s: &WorldState) -> usize {
+        s.packs.as_ref().map_or(0, |a| a.runtime.bindings.len())
+    }
+
+    /// The id of the pack's first trigger.
+    fn first(s: &WorldState) -> EntityId {
+        s.packs.as_ref().expect("packs").runtime.triggers[0].id
+    }
+
+    fn n_of(s: &WorldState, key: &str) -> Option<i64> {
+        let st = s.scripts.state(key)?;
+        serde_json::from_str::<serde_json::Value>(&st.data).ok()?.get("n")?.as_i64()
+    }
+
+    fn state_of(s: &WorldState, id: EntityId) -> Option<u8> {
+        match s.entities.map.get(&id) {
+            Some((_, Component::Prop(p))) => Some(p.state),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn pack_script_counts_uses_of_its_own_prop() {
+        let d = dir("count");
+        let (mut files, hash, hex) = tally_prop();
+        files.push(triggers(&[("count-uses", "count", &hex)]));
+        files.push(("scripts/count.luau".into(), COUNT.as_bytes().to_vec()));
+        let pack = unpack(&d.join("packs"), "count-pack", files);
+        let mut s = start(&d, "count-pack", &pack);
+        let _rx = join(&mut s);
+        let a = place(&mut s, hash, 10);
+        let b = place(&mut s, hash, 20);
+        assert_eq!(bound(&s), 2, "each prop of the pack's hash is bound");
+        use_prop(&mut s, a);
+        use_prop(&mut s, a);
+        use_prop(&mut s, b);
+        let key = |p: EntityId| format!("pcount-pack/count-uses/{}", p.0);
+        assert_eq!(n_of(&s, &key(a)), Some(2), "a's state counts its own uses");
+        assert_eq!(n_of(&s, &key(b)), Some(1), "b's state counts its own");
+        // a prop that goes takes its binding with it
+        s.seq += 1;
+        let seq = s.seq;
+        s.entities.remove(seq, 0, "p".into(), None, b);
+        s.script_sync(b);
+        assert_eq!(bound(&s), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pack_script_cannot_set_a_block() {
+        let d = dir("block");
+        let (mut files, hash, hex) = tally_prop();
+        files.push(triggers(&[("shout", "set", &hex)]));
+        files.push(("scripts/set.luau".into(), SET_BLOCK.as_bytes().to_vec()));
+        let pack = unpack(&d.join("packs"), "set-pack", files);
+        let mut s = start(&d, "set-pack", &pack);
+        let _rx = join(&mut s);
+        let a = place(&mut s, hash, 10);
+        let stone = s.block_of("stone").expect("stone");
+        use_prop(&mut s, a);
+        assert_ne!(s.world.get([1, 0, 0]), stone, "a pack's call set a block");
+        assert_eq!(s.script_failures.get(&first(&s)), Some(&1), "the Pack authority's refusal fails the call");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pack_script_sets_its_own_prop_within_16_m() {
+        let d = dir("raise");
+        let (mut files, hash, hex) = tally_prop();
+        files.push(triggers(&[("raise", "raise", &hex)]));
+        files.push(("scripts/raise.luau".into(), RAISE.as_bytes().to_vec()));
+        let pack = unpack(&d.join("packs"), "raise-pack", files);
+        let mut s = start(&d, "raise-pack", &pack);
+        let _rx = join(&mut s);
+        let a = place(&mut s, hash, 10);
+        assert_eq!(state_of(&s, a), Some(0));
+        use_prop(&mut s, a);
+        assert_eq!(state_of(&s, a), Some(2), "the trigger did not set its own prop's state");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pack_script_a_base_prop_trigger_is_off_at_load() {
+        let d = dir("base");
+        let files = vec![triggers(&[("count-uses", "count", BASE_CRATE)]), ("scripts/count.luau".into(), COUNT.as_bytes().to_vec())];
+        let pack = unpack(&d.join("packs"), "base-watch", files);
+        let s = start(&d, "base-watch", &pack);
+        let st = s.scripts.state("pbase-watch/count-uses").expect("the off state is kept");
+        assert_eq!(st.off.as_deref(), Some("its prop is not only this pack's"));
+        assert_eq!(bound(&s), 0, "an off trigger is bound to no prop");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pack_script_five_failures_switch_off_the_trigger_for_every_prop() {
+        let d = dir("fail");
+        let (mut files, hash, hex) = tally_prop();
+        files.push(triggers(&[("fail-on", "fail", &hex)]));
+        files.push(("scripts/fail.luau".into(), FAIL.as_bytes().to_vec()));
+        let pack = unpack(&d.join("packs"), "fail-pack", files);
+        let mut s = start(&d, "fail-pack", &pack);
+        let _rx = join(&mut s);
+        let a = place(&mut s, hash, 10);
+        let b = place(&mut s, hash, 20);
+        for _ in 0..5 {
+            use_prop(&mut s, a);
+        }
+        let st = s.scripts.state("pfail-pack/fail-on").expect("the state is kept");
+        assert!(st.off.as_deref().is_some_and(|r| r.starts_with("too many errors")), "{:?}", st.off);
+        assert_eq!(s.script_failures.get(&first(&s)), Some(&5));
+        // the other prop is not called: the switch-off is for the trigger, not the prop
+        use_prop(&mut s, b);
+        assert_eq!(s.script_failures.get(&first(&s)), Some(&5), "a switched-off trigger was called for another prop");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pack_script_a_memory_bomb_switches_off_only_its_own_packs_trigger() {
+        let d = dir("bomb-two");
+        // the counting pack is required first, so its trigger comes first in the runtime's order;
+        // both VMs number their instances from 0, so the bomb's blame (0) names the counter's too
+        let (mut good_files, good_hash, good_hex) = named_prop("tally");
+        good_files.push(triggers(&[("count-uses", "count", &good_hex)]));
+        good_files.push(("scripts/count.luau".into(), COUNT.as_bytes().to_vec()));
+        let good = unpack(&d.join("packs"), "good-pack", good_files);
+        let (mut bad_files, bad_hash, bad_hex) = named_prop("bomb");
+        bad_files.push(triggers(&[("bomb", "bomb", &bad_hex)]));
+        bad_files.push(("scripts/bomb.luau".into(), BOMB.as_bytes().to_vec()));
+        let bad = unpack(&d.join("packs"), "bomb-pack", bad_files);
+        let mut s = start_with(&d, &[("good-pack", &good), ("bomb-pack", &bad)]);
+        let _rx = join(&mut s);
+        let g = place(&mut s, good_hash, 10);
+        let b = place(&mut s, bad_hash, 20);
+        use_prop(&mut s, g);
+        use_prop(&mut s, b);
+        let st = s.scripts.state("pbomb-pack/bomb").expect("the bomb's off state is kept");
+        assert_eq!(st.off.as_deref(), Some("out of memory"), "the bomb's pack trigger was not switched off");
+        assert!(s.scripts.state("pgood-pack/count-uses").is_none_or(|st| st.off.is_none()), "the other pack's trigger was switched off");
+        // the counter keeps running for its prop
+        use_prop(&mut s, g);
+        assert_eq!(n_of(&s, &format!("pgood-pack/count-uses/{}", g.0)), Some(2), "the counter stopped");
+        let _ = std::fs::remove_dir_all(d);
     }
 }

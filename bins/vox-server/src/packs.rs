@@ -10,13 +10,14 @@
 //! A pack that is missing, whose bytes do not match its name, or that does not pass the checks
 //! stops the world from starting: its ids would mean nothing, and the world would save them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use vox_core::entity::EntityId;
 use vox_core::pack::{self, Merged, PackBlocks, RangeTable};
 use vox_core::trigger::{MAX_OFF, MAX_PACK_TRIGGERS_FILE, PackTrigger, PackTriggers, is_stem};
 use vox_dist::pack::{PackKind, PackManifest, check_dir};
@@ -87,7 +88,7 @@ pub(crate) struct Entry {
 }
 
 /// What a world with packs holds: the merged palette and the row that made it.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Active {
     pub merged: Merged,
     /// every range the world has reserved, lowest first
@@ -96,9 +97,11 @@ pub(crate) struct Active {
     /// `props/catalogue.json` and `props/<hash>.voxp` are read (`PropLibrary::add_pack`)
     pub prop_folders: Vec<(String, std::path::PathBuf)>,
     /// the scripts of each script pack the world binds (at most `MAX_SCRIPT_PACKS`), in the
-    /// order the required list gives them (bound by B12b2)
+    /// order the required list gives them
     #[allow(dead_code)]
     pub scripts: Vec<Arc<PackScripts>>,
+    /// what the world runs of those scripts: their triggers, bindings and instances
+    pub runtime: Runtime,
 }
 
 impl Active {
@@ -352,7 +355,8 @@ pub(crate) fn resolve(
     }
     entries.sort_by_key(|e| e.offset);
     let merged = pack::merge(base_json, &table, &blocks)?;
-    Ok(Some(Active { merged, entries, prop_folders, scripts }))
+    let runtime = Runtime::new(&scripts);
+    Ok(Some(Active { merged, entries, prop_folders, scripts, runtime }))
 }
 
 /// A script pack's triggers and scripts, checked at start (content-packs.md, l). Its triggers are
@@ -478,6 +482,159 @@ fn switch_off(head: &str, message: &str) -> String {
     format!("{head} ({cut})")
 }
 
+/// Most props one pack trigger may be bound to (content-packs.md, l).
+pub(crate) const MAX_PROPS_PER_TRIGGER: usize = 64;
+
+/// Most bindings one world holds (content-packs.md, l).
+pub(crate) const MAX_BINDINGS: usize = 512;
+
+/// The ids the world gives its virtual triggers. Entity ids count up from 1, far below
+/// `PACK_TRIGGER_BASE`, so the three ranges never meet, and `triggers::Index`, which keys its
+/// watches by id, takes all of them alike.
+pub(crate) const PACK_TRIGGER_BASE: u32 = 0x4000_0000;
+/// The first id of a binding (a pack trigger bound to one prop, see `Bindings`).
+pub(crate) const BINDING_BASE: u32 = 0x8000_0000;
+
+/// Whether `id` is a pack trigger: the unit its failures, failure window and switch-off are kept
+/// per (pack, trigger).
+pub(crate) fn is_pack_trigger(id: EntityId) -> bool {
+    (PACK_TRIGGER_BASE..BINDING_BASE).contains(&id.0)
+}
+
+/// Whether `id` is a binding of a pack trigger to a prop: what the index watches and the calls
+/// are made for.
+pub(crate) fn is_binding(id: EntityId) -> bool {
+    id.0 >= BINDING_BASE
+}
+
+/// One trigger of a required script pack as the world holds it: its id, and where its trigger is
+/// in the pack's `triggers`.
+#[derive(Clone)]
+pub(crate) struct PackTrig {
+    pub id: EntityId,
+    pub scripts: Arc<PackScripts>,
+    pub at: usize,
+}
+
+impl PackTrig {
+    pub(crate) fn trigger(&self) -> &PackTrigger {
+        &self.scripts.triggers[self.at]
+    }
+
+    pub(crate) fn pack(&self) -> &str {
+        &self.scripts.pack
+    }
+
+    /// The key its switch-off and last error are kept under in `trigger_state`: `p<pack>/<name>`.
+    pub(crate) fn key(&self) -> String {
+        format!("p{}/{}", self.pack(), self.trigger().name)
+    }
+}
+
+/// The bindings of pack triggers to props (content-packs.md, l): one for each (pack trigger, prop),
+/// with the virtual id the index watches the prop by. Capped at `MAX_PROPS_PER_TRIGGER` props per
+/// trigger and `MAX_BINDINGS` in the world.
+#[derive(Debug, Default)]
+pub(crate) struct Bindings {
+    /// (pack trigger, prop) to the binding's virtual id
+    by_pair: BTreeMap<(EntityId, EntityId), EntityId>,
+    /// the binding's virtual id to its (pack trigger, prop)
+    by_id: BTreeMap<EntityId, (EntityId, EntityId)>,
+}
+
+impl Bindings {
+    pub(crate) fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    /// The (pack trigger, prop) a virtual id stands for.
+    pub(crate) fn pair(&self, id: EntityId) -> Option<(EntityId, EntityId)> {
+        self.by_id.get(&id).copied()
+    }
+
+    /// The pack triggers bound to `prop`.
+    pub(crate) fn triggers_of(&self, prop: EntityId) -> Vec<EntityId> {
+        self.by_pair.keys().filter(|(_, p)| *p == prop).map(|(t, _)| *t).collect()
+    }
+
+    /// Every prop some pack trigger is bound to, once each.
+    pub(crate) fn props(&self) -> Vec<EntityId> {
+        let mut props: Vec<EntityId> = self.by_pair.keys().map(|(_, p)| *p).collect();
+        props.sort();
+        props.dedup();
+        props
+    }
+
+    /// Binds pack trigger `trigger` to `prop`, and returns the virtual id. Refused, with the reason,
+    /// when the trigger has `MAX_PROPS_PER_TRIGGER` props or the world has `MAX_BINDINGS`.
+    pub(crate) fn bind(&mut self, trigger: EntityId, prop: EntityId) -> Result<EntityId, String> {
+        if let Some(id) = self.by_pair.get(&(trigger, prop)) {
+            return Ok(*id);
+        }
+        let mine = self.by_pair.range((trigger, EntityId(0))..).take_while(|((t, _), _)| *t == trigger).count();
+        if mine >= MAX_PROPS_PER_TRIGGER {
+            return Err(format!("its pack trigger has {MAX_PROPS_PER_TRIGGER} props already"));
+        }
+        // a slot is free while fewer than MAX_BINDINGS hold one, so the search ends at the cap
+        let free = (0..MAX_BINDINGS as u32).map(|s| EntityId(BINDING_BASE | s)).find(|id| !self.by_id.contains_key(id));
+        let Some(id) = free else {
+            return Err(format!("the world has {MAX_BINDINGS} bindings already"));
+        };
+        self.by_pair.insert((trigger, prop), id);
+        self.by_id.insert(id, (trigger, prop));
+        Ok(id)
+    }
+
+    /// Removes the binding of `trigger` to `prop`, and returns its virtual id.
+    pub(crate) fn unbind(&mut self, trigger: EntityId, prop: EntityId) -> Option<EntityId> {
+        let id = self.by_pair.remove(&(trigger, prop))?;
+        self.by_id.remove(&id);
+        Some(id)
+    }
+}
+
+/// What a world runs of its script packs' triggers (content-packs.md, l), kept with the packs it
+/// belongs to: every trigger of a script pack, the bindings of those triggers to props, and one
+/// instance of each trigger that has been called (one per trigger, not per prop).
+#[derive(Default)]
+pub(crate) struct Runtime {
+    pub triggers: Vec<PackTrig>,
+    pub bindings: Bindings,
+    pub insts: BTreeMap<EntityId, Instance>,
+    /// the pack triggers switched off in this run. Kept here as well as in `trigger_state`, so a
+    /// switch-off whose state could not be saved still stops the trigger (`World::pack_switch_off`).
+    pub off: BTreeSet<EntityId>,
+}
+
+impl Runtime {
+    /// The runtime of `scripts`: each trigger gets its id in pack order, from `PACK_TRIGGER_BASE`.
+    fn new(scripts: &[Arc<PackScripts>]) -> Runtime {
+        let mut triggers = Vec::new();
+        for s in scripts {
+            for at in 0..s.triggers.len() {
+                let id = EntityId(PACK_TRIGGER_BASE + triggers.len() as u32);
+                triggers.push(PackTrig { id, scripts: Arc::clone(s), at });
+            }
+        }
+        Runtime { triggers, ..Runtime::default() }
+    }
+}
+
+impl fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // an instance has no Debug; the counts say what the runtime holds
+        f.debug_struct("Runtime")
+            .field("triggers", &self.triggers.len())
+            .field("bindings", &self.bindings.len())
+            .field("instances", &self.insts.len())
+            .finish()
+    }
+}
+
 /// The defined blocks of a merged palette as `(name, id)` pairs, for `build_palette`.
 pub(crate) fn defined_blocks(merged: &Merged) -> Vec<(String, u16)> {
     merged
@@ -528,6 +685,7 @@ mod tests {
             entries: vec![entry("cave-stone", 256, &["slate", "chalk"], State::Required), entry("lunar-dust", 511, &[], State::Removed)],
             prop_folders: Vec::new(),
             scripts: Vec::new(),
+            runtime: Runtime::default(),
         };
         let row = a.row().unwrap();
         assert_eq!(read_row(Some(&row)).unwrap(), a.entries);
@@ -551,6 +709,7 @@ mod tests {
             ],
             prop_folders: Vec::new(),
             scripts: Vec::new(),
+            runtime: Runtime::default(),
         };
         let refs = a.refs();
         assert_eq!(refs.iter().map(|r| (r.id.as_str(), r.offset, r.count)).collect::<Vec<_>>(), [("cave-stone", 256, 1), ("props-only", 0, 0)]);
@@ -616,6 +775,26 @@ mod tests {
     const GOOD: &str = "local uses = 0\nfunction on_use(ctx)\n\tuses = uses + 1\nend\n";
     // a function whose parameter list is never closed: a compile error
     const BROKEN: &str = "function on_use(ctx\n  return\n";
+
+    #[test]
+    fn pack_script_bindings_are_capped_per_trigger_and_per_world() {
+        let mut b = Bindings::default();
+        let triggers = MAX_BINDINGS / MAX_PROPS_PER_TRIGGER;
+        for k in 0..triggers as u32 {
+            let t = EntityId(PACK_TRIGGER_BASE + k);
+            for p in 1..=MAX_PROPS_PER_TRIGGER as u32 {
+                b.bind(t, EntityId(p)).expect("under both caps");
+            }
+        }
+        assert_eq!(b.len(), MAX_BINDINGS);
+        let first = EntityId(PACK_TRIGGER_BASE);
+        assert!(b.bind(first, EntityId(1000)).is_err(), "a 65th prop was bound to one trigger");
+        let next = EntityId(PACK_TRIGGER_BASE + triggers as u32);
+        assert!(b.bind(next, EntityId(1)).is_err(), "a 513th binding was made in one world");
+        // a binding that goes frees its slot for another
+        assert!(b.unbind(first, EntityId(1)).is_some(), "the binding was not there to remove");
+        assert!(b.bind(next, EntityId(1)).is_ok(), "the freed slot was not reused");
+    }
 
     fn pack_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("vox-packs-{name}-{}", std::process::id()));
