@@ -376,7 +376,8 @@ impl<S: BlobStore> Snapshots<S> {
     /// A script's source, read and checked against its name.
     pub fn script(&self, h: &Hash) -> Result<Vec<u8>, Error> {
         let bytes = self.store.get(&blob_key(h))?.ok_or_else(|| Error(format!("script {h:?} is missing")))?;
-        // checked before hashing, as put_script does: an oversized blob is refused unread
+        // the whole blob is read first (`BlobStore` has no size query), then checked before hashing, as
+        // put_script does: an oversized blob is read in full and then refused
         script::check(&bytes).map_err(|e| Error(format!("script {h:?}: {e}")))?;
         if script::hash(&bytes) != *h {
             return err(format!("script {h:?}: the blob isn't what its name says"));

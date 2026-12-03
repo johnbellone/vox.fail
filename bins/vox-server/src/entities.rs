@@ -480,14 +480,14 @@ impl ScriptStore {
         Ok(())
     }
 
-    /// Saves a trigger's state under `key`. Refused (and named on stderr) when the data or the
-    /// reason it is off is over its cap, or when the row would be one past `MAX_STATES`; a last
-    /// error over `MAX_LAST_ERROR` characters is cut to that length.
+    /// Saves a trigger's state under `key`. Refused when the data or the reason it is off is over
+    /// its cap, or when the row would be one past `MAX_STATES`; a last error over `MAX_LAST_ERROR`
+    /// characters is cut to that length. A caller counts a refusal and logs the count (once a
+    /// minute), so this does not log: a full store would otherwise log on every call.
     pub(crate) fn set_state(&mut self, key: &str, data: &str, last_error: Option<&str>, off: Option<&str>) -> Result<(), String> {
         let last_error = last_error.map(|s| s.chars().take(MAX_LAST_ERROR).collect::<String>());
         check_state(data, last_error.as_deref(), off)?;
         if !self.states.contains_key(key) && self.states.len() >= MAX_STATES {
-            eprintln!("trigger state {key} not saved: the world keeps at most {MAX_STATES}");
             return Err(format!("the world keeps at most {MAX_STATES} trigger states"));
         }
         self.states.insert(key.to_owned(), TriggerState { data: data.to_owned(), last_error, off: off.map(str::to_owned) });

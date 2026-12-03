@@ -91,13 +91,6 @@ pub(crate) struct PropInfo {
     pub(crate) at: [f64; 3],
 }
 
-/// What a search found, and how many entities it looked at: the search is charged by the latter.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Scan<T> {
-    pub(crate) found: Vec<T>,
-    pub(crate) scanned: u64,
-}
-
 /// `vox.props.find`'s filter once checked: a channel, and a sphere (centre and radius in blocks).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PropFilter {
@@ -120,12 +113,17 @@ pub(crate) trait Host {
     fn count(&self, min: Cell, max: Cell, name: &str) -> u64;
     /// The players inside the trigger's box (`{}` for a trigger that has no box).
     fn players_inside(&self) -> Vec<PlayerInfo>;
-    /// The players within `radius` of `at`, and the players looked at.
-    fn players_near(&self, at: [f64; 3], radius: f64) -> Scan<PlayerInfo>;
+    /// The players within `radius` of `at`.
+    fn players_near(&self, at: [f64; 3], radius: f64) -> Vec<PlayerInfo>;
+    /// How many players a player search scans (`players.inside` and `players.near`). Charged before
+    /// the scan runs, so one scan is the most a call can overrun by.
+    fn players_scan(&self) -> u64;
     /// The prop with this id, if there is one.
     fn prop(&self, id: u32) -> Option<PropInfo>;
-    /// The props the filter keeps, and the props looked at.
-    fn props_find(&self, filter: &PropFilter) -> Scan<PropInfo>;
+    /// The props the filter keeps.
+    fn props_find(&self, filter: &PropFilter) -> Vec<PropInfo>;
+    /// How many entities `props_find` scans. Charged before the scan runs, as `players_scan` is.
+    fn entities_scan(&self) -> u64;
     /// Phase one of a call's actions (scripting.md, Host API): judges the whole batch in order under
     /// `auth` with `check_batch`, over an `ActionCtx` the world builds from its own state. The
     /// ctx's `rate_ok` says yes, because the rate is asked once for the batch by `spend`. The `Err`
@@ -806,16 +804,18 @@ fn players_table<'s, 'e: 's>(
 ) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     let inside = scope
-        .create_function(move |lua: &Lua, _: ()| players_out(lua, call.host.players_inside()))?;
+        .create_function(move |lua: &Lua, _: ()| {
+            call.points.charge(call.host.players_scan() / ENTITIES_PER_POINT)?;
+            players_out(lua, call.host.players_inside())
+        })?;
     t.raw_set("inside", inside)?;
     let near = scope.create_function(
         move |lua: &Lua, (x, y, z, r): (Value, Value, Value, Value)| {
             let what = "vox.players.near";
             let at = [real(&x, what)?, real(&y, what)?, real(&z, what)?];
             let r = radius_arg(&r, what)?;
-            let scan = call.host.players_near(at, r);
-            call.points.charge(scan.scanned / ENTITIES_PER_POINT)?;
-            players_out(lua, scan.found)
+            call.points.charge(call.host.players_scan() / ENTITIES_PER_POINT)?;
+            players_out(lua, call.host.players_near(at, r))
         },
     )?;
     t.raw_set("near", near)?;
@@ -883,9 +883,8 @@ fn props_table<'s, 'e: 's>(
             (Some(_), None) => return Err(refused(what, "near needs a radius")),
             (None, Some(_)) => return Err(refused(what, "a radius needs near")),
         };
-        let scan = call.host.props_find(&PropFilter { channel, near });
-        call.points.charge(scan.scanned / ENTITIES_PER_POINT)?;
-        props_out(lua, scan.found)
+        call.points.charge(call.host.entities_scan() / ENTITIES_PER_POINT)?;
+        props_out(lua, call.host.props_find(&PropFilter { channel, near }))
     })?;
     t.raw_set("find", find)?;
     let set_state = scope.create_function(move |_: &Lua, (id, state): (Value, Value)| {
@@ -1209,33 +1208,29 @@ mod tests {
         fn players_inside(&self) -> Vec<PlayerInfo> {
             self.players.clone()
         }
-        fn players_near(&self, at: [f64; 3], radius: f64) -> Scan<PlayerInfo> {
-            let found = self
-                .players
+        fn players_near(&self, at: [f64; 3], radius: f64) -> Vec<PlayerInfo> {
+            self.players
                 .iter()
                 .filter(|p| dist2(p.at, at) <= radius * radius)
                 .cloned()
-                .collect();
-            Scan {
-                found,
-                scanned: self.scanned,
-            }
+                .collect()
+        }
+        fn players_scan(&self) -> u64 {
+            self.scanned
         }
         fn prop(&self, id: u32) -> Option<PropInfo> {
             self.props.iter().find(|p| p.id == id).cloned()
         }
-        fn props_find(&self, filter: &PropFilter) -> Scan<PropInfo> {
-            let found = self
-                .props
+        fn props_find(&self, filter: &PropFilter) -> Vec<PropInfo> {
+            self.props
                 .iter()
                 .filter(|p| filter.channel.is_none_or(|c| p.channel == Some(c)))
                 .filter(|p| filter.near.is_none_or(|(at, r)| dist2(p.at, at) <= r * r))
                 .cloned()
-                .collect();
-            Scan {
-                found,
-                scanned: self.scanned,
-            }
+                .collect()
+        }
+        fn entities_scan(&self) -> u64 {
+            self.scanned
         }
 
         fn judge(&self, auth: &Authority, actions: &[Action]) -> Result<(), (usize, Denied)> {

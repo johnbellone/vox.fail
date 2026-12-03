@@ -933,6 +933,12 @@ struct WorldState {
     script_after_next: u64,
     /// refused calls since the last log line (counted, logged a minute)
     script_failed_calls: u64,
+    /// the script tick of each trigger's last call that overran its tick badly (`world::overran_badly`):
+    /// a second within `SLOW_WINDOW_TICKS` switches it off, so one host stall alone does not
+    script_slow: std::collections::HashMap<vox_core::entity::EntityId, u64>,
+    /// pack trigger bindings refused since the last log line (counted, logged a minute): a prop
+    /// past its trigger's or the world's cap (`pack_sync_prop`)
+    pack_binds_refused: u64,
     /// block ids by palette name (`WorldState::block_of`), built at open: packs and the palette do
     /// not change after that (the only writes are in the constructor, `packs: required`)
     block_ids: HashMap<String, u16>,

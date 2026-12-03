@@ -971,6 +971,8 @@ impl WorldState {
             script_after: Vec::new(),
             script_after_next: 0,
             script_failed_calls: 0,
+            script_slow: std::collections::HashMap::new(),
+            pack_binds_refused: 0,
             block_ids,
         };
         // the entities are the source of truth: where the stored settings differ from them, the
@@ -8789,16 +8791,18 @@ impl script_host::Host for ScriptView<'_> {
             .collect()
     }
 
-    fn players_near(&self, at: [f64; 3], radius: f64) -> script_host::Scan<script_host::PlayerInfo> {
+    fn players_near(&self, at: [f64; 3], radius: f64) -> Vec<script_host::PlayerInfo> {
         let r2 = radius * radius;
-        let found = self
-            .players
+        self.players
             .iter()
             .filter(|(_, p)| p.is_some_and(|p| dist2(p.map(f64::from), at) <= r2))
             .take(MAX_HOST_RESULTS)
             .map(|(p, _)| p.clone())
-            .collect();
-        script_host::Scan { found, scanned: self.players.len() as u64 }
+            .collect()
+    }
+
+    fn players_scan(&self) -> u64 {
+        self.players.len() as u64
     }
 
     fn prop(&self, id: u32) -> Option<script_host::PropInfo> {
@@ -8808,9 +8812,8 @@ impl script_host::Host for ScriptView<'_> {
         }
     }
 
-    fn props_find(&self, filter: &script_host::PropFilter) -> script_host::Scan<script_host::PropInfo> {
-        let found = self
-            .entities
+    fn props_find(&self, filter: &script_host::PropFilter) -> Vec<script_host::PropInfo> {
+        self.entities
             .map
             .iter()
             .filter_map(|(id, (_, c))| match c {
@@ -8820,8 +8823,11 @@ impl script_host::Host for ScriptView<'_> {
             .filter(|p| filter.channel.is_none_or(|ch| p.channel == Some(ch)))
             .filter(|p| filter.near.is_none_or(|(c, r)| dist2(p.at, c) <= r * r))
             .take(MAX_HOST_RESULTS)
-            .collect();
-        script_host::Scan { found, scanned: self.entities.map.len() as u64 }
+            .collect()
+    }
+
+    fn entities_scan(&self) -> u64 {
+        self.entities.map.len() as u64
     }
 
     /// Phase one (scripting.md, Host API): the whole batch judged under `auth` by `check_batch`, over
@@ -8952,6 +8958,37 @@ fn switch_reason(head: &str, message: Option<&str>) -> String {
     let room = vox_core::trigger::MAX_OFF.saturating_sub(head.chars().count() + " ()".len());
     let cut: String = message.chars().take(room).collect();
     format!("{head} ({cut})")
+}
+
+/// How far a call ended past its tick's deadline (scripting.md, Budgets: "too slow"). A
+/// straight-line stretch has no interrupt point, so the meter cannot stop it; this bounds what it
+/// may cost. A call only a little over is the hog rule's business (`triggers::Index::hogged`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Overran {
+    No,
+    /// more than ten budgets past (20 ms at 2 ms): twice within `SLOW_WINDOW_TICKS` is "too slow"
+    Badly,
+    /// more than a hundred budgets past (200 ms): "too slow" at once
+    Far,
+}
+
+/// The window in which a second bad overrun switches a trigger off: 60 s of script ticks.
+const SLOW_WINDOW_TICKS: u64 = 600;
+
+fn overran(past: std::time::Duration, budget: std::time::Duration) -> Overran {
+    if past > budget.saturating_mul(100) {
+        Overran::Far
+    } else if past > budget.saturating_mul(10) {
+        Overran::Badly
+    } else {
+        Overran::No
+    }
+}
+
+/// Whether a call ended badly past its deadline (more than ten budgets).
+#[cfg(test)]
+fn overran_badly(past: std::time::Duration, budget: std::time::Duration) -> bool {
+    overran(past, budget) != Overran::No
 }
 
 /// A failure a call did not get to run into: a load that could not start, or no script.
@@ -9441,6 +9478,10 @@ impl WorldState {
             if unsaved > 0 {
                 eprintln!("{unsaved} trigger state(s) not saved in the last minute: the state store refused them");
             }
+            let refused = std::mem::take(&mut self.pack_binds_refused);
+            if refused > 0 {
+                eprintln!("{refused} pack trigger binding(s) refused in the last minute: a prop is not bound to its trigger (the cap is reached)");
+            }
         }
     }
 
@@ -9756,7 +9797,8 @@ impl WorldState {
         for (t, on) in want.into_iter().filter(|(t, _)| !have.contains(t)) {
             match rt.bindings.bind(t, prop) {
                 Ok(vid) => self.script_index.set_prop_watch(vid, Some((prop, on))),
-                Err(why) => eprintln!("{}: pack trigger {} is not bound to prop {}: {why}", self.cfg.name, t.0, prop.0),
+                // counted, not logged per sync: a builder placing props past the cap would log every sync
+                Err(_) => self.pack_binds_refused = self.pack_binds_refused.saturating_add(1),
             }
         }
     }
@@ -9870,6 +9912,41 @@ impl WorldState {
         }
     }
 
+    /// Switches trigger `id` off as too slow when the call that just ran ended `overran_badly` past the
+    /// tick's deadline, whether or not it began the tick. Returns true when it did, so the call is not
+    /// put back. `id` may be a pack binding (`script_switch_off` takes the trigger it is bound to).
+    /// Only called for a call that reached a script (`done` is Some): a call that did nothing cannot
+    /// be the slow one, and the clock may have run on for other reasons before it.
+    fn script_too_slow(&mut self, id: EntityId, deadline: Instant) -> bool {
+        let past = Instant::now().saturating_duration_since(deadline);
+        match overran(past, SCRIPT_TICK_BUDGET) {
+            Overran::No => false,
+            // so far over that no host stall explains it: off at once
+            Overran::Far => {
+                self.script_slow.remove(&id);
+                self.script_switch_off(id, "too slow".to_owned());
+                true
+            }
+            // badly over: the call is dropped (not put back), and a second time within the window
+            // switches the trigger off; one stall of the host alone does not
+            Overran::Badly => {
+                let now = self.script_tick;
+                let again = self.script_slow.get(&id).is_some_and(|&at| now.saturating_sub(at) <= SLOW_WINDOW_TICKS);
+                if again {
+                    self.script_slow.remove(&id);
+                    self.script_switch_off(id, "too slow".to_owned());
+                } else {
+                    // bounded: at most one entry per trigger, and old ones go when the map is full
+                    if self.script_slow.len() >= 1024 {
+                        self.script_slow.retain(|_, &mut at| now.saturating_sub(at) <= SLOW_WINDOW_TICKS);
+                    }
+                    self.script_slow.insert(id, now);
+                }
+                true
+            }
+        }
+    }
+
     /// The timers, the boxes and the calls of one script tick (`script_step`).
     fn script_run(&mut self, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)]) {
         self.script_tick += 1;
@@ -9905,6 +9982,10 @@ impl WorldState {
             let started = Instant::now();
             let done = self.script_call_with(call, players, deadline, whole);
             spent.push((self.owner(a.trigger), started.elapsed()));
+            // a switched-off trigger's call is not put back, whatever the call returned
+            if done.is_some() && self.script_too_slow(a.trigger, deadline) {
+                continue;
+            }
             match done {
                 None => {}
                 Some(true) => {
@@ -9934,6 +10015,9 @@ impl WorldState {
             let started = Instant::now();
             let done = self.script_call(&ev, players, deadline, whole);
             spent.push((self.owner(ev.trigger), started.elapsed()));
+            if done.is_some() && self.script_too_slow(ev.trigger, deadline) {
+                continue;
+            }
             match done {
                 None => {}
                 Some(true) => {
@@ -10965,6 +11049,56 @@ mod switch_off_tests {
         assert!(ix.record_failure(604, id), "five within the window did not count");
     }
 
+    /// A handler (`handler`, its name) whose one call has a long straight-line stretch: two strings
+    /// of 64 KiB doubled `doublings` times (`string.rep` stops at 64 KiB, so the length comes from
+    /// `..`), one a prefix of the other, compared 10,000 times. `r=x<y` is six bytes a line, so the
+    /// source stays under the 64 KiB cap. Straight-line code has no interrupt point, so the meter
+    /// cannot stop it.
+    pub(super) fn slow_src(handler: &str, doublings: u32) -> String {
+        let mut src = format!(
+            "function {handler}(ev, ctx)\nlocal a = string.rep('a', 65536)\nfor _ = 1, {doublings} do a = a .. a end\nlocal x = a\nlocal y = a .. 'b'\nlocal r\n"
+        );
+        for _ in 0..10_000 {
+            src.push_str("r=x<y\n");
+        }
+        src.push_str("end\n");
+        src
+    }
+
+    #[test]
+    fn switch_off_a_call_that_overruns_far_past_its_deadline_is_switched_off_at_once() {
+        let mut s = open(&db("too-slow"));
+        let src = slow_src("on_event", 5);
+        assert!(src.len() < vox_format::script::MAX_SCRIPT, "the test script is {} bytes", src.len());
+        let hash = s.scripts.add_script(src.as_bytes()).unwrap();
+        // compiled first, under a deadline of its own: the first call is then the straight-line
+        // stretch alone, not the compile too
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(crate::scripting::Instance::load(&s.script_vm, &hex, &src, crate::scripting::CALL_POINTS, Instant::now() + std::time::Duration::from_secs(60)).is_ok());
+        let id = put(&mut s, timer("slow", hash));
+        steps_until(&mut s, "the switch-off", |s| !trigger_of(s, id).enabled);
+        assert_eq!(trigger_of(&s, id).off.as_deref(), Some("too slow"), "the reason");
+        assert_eq!(failures(&s, id), 1, "the first call is the only call");
+        assert!(!s.script_insts.contains_key(&id), "the instance was kept");
+        // a timer that is on fires every ten ticks, so fifty more ticks would call it five times
+        for _ in 0..50 {
+            s.script_step();
+        }
+        assert_eq!(failures(&s, id), 1, "the switched-off trigger was called again");
+        assert!(!trigger_of(&s, id).enabled, "a switched-off trigger came back on");
+    }
+
+    #[test]
+    fn switch_off_overran_badly_is_more_than_ten_budgets_past_the_deadline() {
+        let budget = std::time::Duration::from_millis(2);
+        assert!(!overran_badly(std::time::Duration::ZERO, budget), "on time");
+        assert!(!overran_badly(budget * 10, budget), "exactly ten budgets past is not badly");
+        assert!(overran_badly(budget * 10 + std::time::Duration::from_micros(1), budget), "past ten budgets");
+        assert!(!overran_badly(budget * 5, budget), "five budgets past is a stall, not a trigger's fault");
+        assert_eq!(overran(budget * 50, budget), Overran::Badly, "badly: off only the second time");
+        assert_eq!(overran(budget * 100 + std::time::Duration::from_micros(1), budget), Overran::Far, "far: off at once");
+    }
+
     #[test]
     fn switch_off_hogging_needs_fifty_ticks_in_a_row_and_picks_the_heaviest() {
         let mut ix = crate::triggers::Index::default();
@@ -11252,6 +11386,29 @@ mod pack_script_tests {
         // the counter keeps running for its prop
         use_prop(&mut s, g);
         assert_eq!(n_of(&s, &format!("pgood-pack/count-uses/{}", g.0)), Some(2), "the counter stopped");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A pack's trigger switched off as too slow keeps its reason in its state, and is not called
+    /// again for any prop (`pack_switch_off`). The overrun itself is timed, so this test switches it
+    /// off directly; the timed path is `switch_off_a_call_that_overruns_far_past_its_deadline_is_switched_off_at_once`.
+    #[test]
+    fn pack_script_a_trigger_switched_off_as_too_slow_is_not_called_again() {
+        let d = dir("slow");
+        let (mut files, hash, hex) = tally_prop();
+        files.push(triggers(&[("slow-on", "count", &hex)]));
+        files.push(("scripts/count.luau".into(), COUNT.as_bytes().to_vec()));
+        let pack = unpack(&d.join("packs"), "slow-pack", files);
+        let mut s = start(&d, "slow-pack", &pack);
+        let _rx = join(&mut s);
+        let a = place(&mut s, hash, 10);
+        use_prop(&mut s, a);
+        assert_eq!(n_of(&s, &format!("pslow-pack/slow-on/{}", a.0)), Some(1), "the first call did not run");
+        s.script_switch_off(first(&s), "too slow".to_owned());
+        let st = s.scripts.state("pslow-pack/slow-on").expect("the switch-off is kept");
+        assert_eq!(st.off.as_deref(), Some("too slow"), "the reason");
+        use_prop(&mut s, a);
+        assert_eq!(n_of(&s, &format!("pslow-pack/slow-on/{}", a.0)), Some(1), "a switched-off trigger was called again");
         let _ = std::fs::remove_dir_all(d);
     }
 

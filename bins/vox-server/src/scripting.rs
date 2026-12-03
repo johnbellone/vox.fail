@@ -86,6 +86,9 @@ pub(crate) struct Vm {
     allow: Table,
     // compiled scripts by hash, each a function with a plain environment that no instance uses
     scripts: Mutex<HashMap<String, Function>>,
+    // the error of each script that did not compile, by hash, so a trigger that names it again does
+    // not compile it again (a memory error is not kept: it says how full the VM was, not the script)
+    failed: Mutex<HashMap<String, mlua::Error>>,
     // the points of the current run, its budget and deadline, and the sticky stop
     meter: Arc<Meter>,
     // the memory limit the VM was made with, in bytes
@@ -168,6 +171,7 @@ impl Vm {
             lua,
             allow,
             scripts: Mutex::new(HashMap::new()),
+            failed: Mutex::new(HashMap::new()),
             meter,
             limit: memory_limit,
             next_id: AtomicU64::new(0),
@@ -296,15 +300,31 @@ impl Vm {
         if let Some(f) = scripts.get(hash) {
             return Ok(f.clone());
         }
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = failed.get(hash) {
+            return Err(err.clone());
+        }
         // A plain table that no instance uses: every instance swaps in its own environment.
         // It is not read-only and not safeenv, so nothing about it is shared with a run.
         let plain = self.lua.create_table()?;
-        let f = self
+        // Text only: mlua would load a chunk whose first byte looks like bytecode as bytecode, and
+        // Luau's bytecode loader is not memory-safe. The source is checked before it gets here too.
+        let compiled = self
             .lua
             .load(source)
             .set_name("=script")
+            .set_mode(mlua::chunk::ChunkMode::Text)
             .set_environment(plain)
-            .into_function()?;
+            .into_function();
+        let f = match compiled {
+            Ok(f) => f,
+            Err(err) => {
+                if !is_memory_error(&err) {
+                    failed.insert(hash.to_owned(), err.clone());
+                }
+                return Err(err);
+            }
+        };
         scripts.insert(hash.to_owned(), f.clone());
         Ok(f)
     }
@@ -874,11 +894,19 @@ fn arg_len(lua: &Lua, v: &Value) -> mlua::Result<Option<usize>> {
     })
 }
 
-/// The argument at `i` as a number, coerced as Luau would (`None` when it is absent or nil).
+/// The argument at `i` as a number, coerced as Luau would (`None` when it is absent or nil). A
+/// number outside the `i32` range, or NaN and the infinities, is refused: Luau turns a number into
+/// an integer for its counts and positions, and that conversion is undefined in C out of range.
 fn num_at(lua: &Lua, args: &MultiValue, i: usize) -> mlua::Result<Option<f64>> {
     match args.get(i) {
         None | Some(Value::Nil) => Ok(None),
-        Some(v) => f64::from_lua(v.clone(), lua).map(Some),
+        Some(v) => {
+            let n = f64::from_lua(v.clone(), lua)?;
+            if !n.is_finite() || n < f64::from(i32::MIN) || n > f64::from(i32::MAX) {
+                return Err(mlua::Error::runtime("a number argument must be finite and within the 32-bit range"));
+            }
+            Ok(Some(n))
+        }
     }
 }
 
@@ -903,9 +931,13 @@ fn table_at(args: &MultiValue, i: usize) -> Option<Table> {
     }
 }
 
-/// An element count from the arguments, refused past the cap. A count below one (or NaN)
-/// touches nothing: the original reports the bad argument.
+/// An element count from the arguments, refused past the cap. A count below one touches nothing:
+/// the original reports the bad argument. NaN is refused first (`num_at` keeps it from here too):
+/// both comparisons below are false for it, so it would pass the cap.
 fn elements(full: &str, n: f64) -> mlua::Result<u64> {
+    if !n.is_finite() {
+        return Err(refused(full, "a count that is not a number"));
+    }
     if n > CAP_ELEMENTS as f64 {
         return Err(refused(full, "more than 4,096 elements"));
     }
@@ -1543,6 +1575,16 @@ mod tests {
     }
 
     #[test]
+    fn scripting_a_script_that_does_not_compile_is_compiled_once() {
+        let vm = Vm::new(MEMORY).expect("vm");
+        let bad = "function on_event( end";
+        assert!(Instance::load(&vm, "bad", bad, BUDGET, far()).is_err());
+        assert!(Instance::load(&vm, "bad", bad, BUDGET, far()).is_err());
+        assert_eq!(vm.failed.lock().expect("failed").len(), 1, "the compile error is kept once");
+        assert!(vm.scripts.lock().expect("scripts").is_empty(), "nothing compiled");
+    }
+
+    #[test]
     fn scripting_tamper_is_contained() {
         let vm = Vm::new(MEMORY).expect("vm");
         let src = "function tamper() vox.blocks.get = nil end\n\
@@ -1731,6 +1773,10 @@ mod tests {
         refuses("return table.create(4097)", "4,096");
         refuses("return table.unpack({}, 1, 4097)", "4,096");
         refuses("return table.move({}, 1, 4097, 1)", "4,096");
+        // NaN passed both comparisons of the cap as 0, and Luau then converted it (undefined in C)
+        refuses("return table.move({}, 0/0, 1e9, 1)", "32-bit range");
+        refuses("return table.create(-1e10)", "32-bit range");
+        refuses("return table.unpack({}, 1, 1/0)", "32-bit range");
         refuses(&format!("{big} return table.sort(t)"), "4,096");
         refuses(&format!("{big} return table.clone(t)"), "4,096");
         refuses(&format!("{big} table.clear(t)"), "4,096");
