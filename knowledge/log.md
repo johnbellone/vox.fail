@@ -1,4 +1,6 @@
 ## 2026-12-03
+* **Update** [2026-12-03T16:09:16Z]: Updated concept `status/current-state.md`. — Snapshot for release 0.4.0
+* **Update** [2026-12-03T16:09:16Z]: Updated concept `status/roadmap.md`. — Release 0.4.0: what ships, and the owner's steps before the tag
 * **Update** [2026-12-03T15:16:27Z]: Updated concept `architecture/wire-protocol.md`. — Protocol 17 also carries the block catalogue's UseBlock, signed packs and the reserved players
 * **Update** [2026-12-03T14:46:17Z]: Updated concept `decisions/content-packs.md`. — Merged with the block catalogue (owner, 2026-12-03): base ids 1-2047, ranges from 2048; scripts kept
 * **Update** [2026-12-03T13:42:42Z]: Updated concept `decisions/block-catalogue-and-resource-packs.md`. — Merged with main: protocol 17, signed packs renamed

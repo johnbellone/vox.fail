@@ -68,6 +68,15 @@ between them on the server. Magma and water make obsidian or basalt, heat melts 
 put out fire. A pack of art and block data is a signed file that a world names and any host can
 serve ([help: blocks and circuits](docs/help/blocks-and-circuits.md)).
 
+**Worlds that act, and packs a world requires.** A world can run Luau scripts on its server:
+a trigger watches a box, a prop, a channel or a timer and reacts, like the altar in the Crypt. A
+world can also require content packs that add blocks, props and scripts, and the game fetches
+what you lack before you join ([help: scripting](docs/help/scripting.md)).
+
+**A launcher for the desktop game.** The Vox launcher installs and updates the desktop game outside
+Steam, signs you in through your browser, keeps profiles (channel, world, settings, resource packs)
+and starts the game ([help: the launcher](docs/help/launcher.md)).
+
 **The server decides, and costs nothing when empty.** The server puts every edit in order. Your
 game shows your own edits at once using the same rules, and the server corrects a move that
 isn't possible. Many worlds share one program: a world starts when its first visitor arrives and
@@ -110,7 +119,8 @@ is a visual-test reference, refreshed with `tools/test/visual_test.py --update`.
 
 ## Where it stands
 
-The latest version is 0.4.0 (see its [release notes](docs/releases/0.4.0.md)). Earlier:
+The latest version is 0.4.0 (see its [release notes](docs/releases/0.4.0.md)): the photo-textured
+blocks with circuits, the planet Home and Limbo, the launcher, scripting and content packs. Earlier:
 [0.3.0](docs/releases/0.3.0.md), [0.2.1](docs/releases/0.2.1.md) and [0.2.0](docs/releases/0.2.0.md); each lists what changes for
 players, server runners and developers. Tagging a version builds the desktop game for Windows and Linux and deploys vox.fail.
 
@@ -128,8 +138,8 @@ for plots and doorways.
 
 - **Goals.** Vox is a place to build, not yet a game with something to win or lose. There is no
   health, nothing to collect and nothing that fights back, and the one dungeon is a short walk.
-- **Things you can use.** Doors, gates, levers, buttons, pressure plates and lamps work. Props
-  light up and move, but cannot be used; seats and signs are designed, not built.
+- **Things you can use.** Doors, gates, levers, buttons, pressure plates and lamps work. A prop
+  can be used only where a world's script watches it; seats and signs are designed, not built.
 - **Copy and paste.** The editor fills, hollows and replaces boxes; copying, pasting, turning and
   mirroring a box are planned.
 - **Crowds.** A world should be comfortable with a few dozen players at once. That is an
@@ -158,7 +168,7 @@ If a port is taken by a leftover server, `pkill vox-server`.
 
 | Folder | What |
 | --- | --- |
-| `crates/vox-core` | The rules every part shares, with no game engine: blocks and chunks, edits, raycasts, walking, levels, the messages between game and server, sign-in tokens, weather, block shapes, circuits, reactions between blocks, signed signed packs, generated ground and its kinds of land, the far view's data |
+| `crates/vox-core` | The rules every part shares, with no game engine: blocks and chunks, edits, raycasts, walking, levels, the messages between game and server, sign-in tokens, weather, block shapes, circuits, reactions between blocks, signed packs, script triggers, generated ground and its kinds of land, the far view's data |
 | `crates/vox-world` | A world on screen (Bevy): drawing blocks near and far (photo materials), sky, doorways, signed packs, the link to the server, input, the on-screen display, menus, voice, the editor's in-world side |
 | `crates/vox-format` | How a world is saved: compressed pieces named by their contents, grouped into areas; snapshots kept a week, in a folder or in Oxen |
 | `crates/vox-art`, `crates/vox-graph` | Building things from recipes with no game engine: props, plants and structures; a world laid out as a graph of parts that expand into blocks |
@@ -170,6 +180,8 @@ If a port is taken by a leftover server, `pkill vox-server`.
 | `bins/vox-directory` | Accounts, characters, the economy, and what the web pages ask for |
 | `bins/vox-relay` | Passes network shows along for the avatar app |
 | `bins/vox-props` | Builds the accepted props from their recipes |
+| `bins/vox-launcher`, `apps/launcher` | The desktop launcher (Tauri; its own Cargo workspace) and its page: installs and updates the game, signs in, keeps profiles |
+| `crates/vox-dist`, `crates/vox-settings` | The launcher's downloads and installs, with no game engine; the player's settings files |
 | `bins/vox-pack` | Builds, signs and checks signed packs; prints the upload commands (it never uploads) |
 | `bins/block-avatar` | The streaming avatar app |
 | `apps/site` | The vox.fail pages (React, Mantine, Bun), including the editor |
