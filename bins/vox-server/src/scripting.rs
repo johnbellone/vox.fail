@@ -569,17 +569,17 @@ impl Instance {
 
     /// Makes a trigger instance from the script `source` (named by `hash`): a copy of the
     /// script's function with its own environment, the top level run under `budget` points and
-    /// `deadline`, then `host` set as `vox` and the environment frozen. It returns the load's
-    /// `Outcome`, whose GC time the caller adds to the tick's budget as it does a call's. `host` is a stand-in until
-    /// B8a; the top level runs without it, so it cannot act or read the world while it loads.
-    /// The memory the load uses counts to this instance, as a call's does.
+    /// `deadline`, then the environment frozen. No `vox` is set here: the top level runs before
+    /// there is one, and a call sets `vox` for its own length and removes it after (script_host.rs),
+    /// so none is left in the environment between calls. It returns the load's `Outcome`, whose GC
+    /// time the caller adds to the tick's budget as it does a call's. The memory the load uses
+    /// counts to this instance, as a call's does.
     pub(crate) fn load(
         vm: &Vm,
         hash: &str,
         source: &str,
         budget: u64,
         deadline: Instant,
-        host: &Table,
     ) -> Result<(Instance, Outcome), Failure> {
         let id = vm.next_id.fetch_add(1, Ordering::Relaxed);
         let before = vm.used();
@@ -593,9 +593,6 @@ impl Instance {
             ledger: Arc::clone(&vm.ledger),
         };
         let outcome = vm.settle(id, before, ran)?;
-        inst.env
-            .raw_set("vox", host)
-            .map_err(|e| load_failure(id, e))?;
         freeze_deep(&inst.env).map_err(|e| load_failure(id, e))?;
         Ok((inst, outcome))
     }
@@ -1261,7 +1258,7 @@ mod tests {
     const MEMORY: usize = 16 * 1024 * 1024;
     const BUDGET: u64 = 1_000_000;
 
-    /// The stand-in host until B8a: a plain table with `blocks.get`.
+    /// A stand-in `vox` for the tests that read one: a plain table with `blocks.get`.
     fn fake_host(vm: &Vm) -> mlua::Result<Table> {
         let get = vm.lua.create_function(|_, ()| Ok(()))?;
         let blocks = vm.lua.create_table()?;
@@ -1278,8 +1275,16 @@ mod tests {
 
     /// Loads `source` as its own instance, named by its own text (a distinct hash each time).
     fn load(vm: &Vm, source: &str, budget: u64) -> Result<Instance, Failure> {
+        Instance::load(vm, source, source, budget, far()).map(|(inst, _)| inst)
+    }
+
+    /// Puts a stand-in `vox` in an instance's environment and freezes it, as a call would, for the
+    /// tests that reach `vox` outside a call.
+    fn install_vox(vm: &Vm, inst: &Instance) {
         let host = fake_host(vm).expect("the fake host");
-        Instance::load(vm, source, source, budget, far(), &host).map(|(inst, _)| inst)
+        inst.env.set_readonly(false);
+        inst.env.raw_set("vox", host).expect("set vox");
+        super::freeze_deep(&inst.env).expect("freeze");
     }
 
     fn func(inst: &Instance, name: &str) -> Function {
@@ -1421,9 +1426,7 @@ mod tests {
         };
         let mut want: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
         want.sort();
-        // `vox` is the fake host, the one name that is not on the list.
-        let mut env_names = names(&inst.env);
-        env_names.retain(|n| n != "vox");
+        let env_names = names(&inst.env);
         assert_eq!(env_names, want, "the names reachable from env");
         assert_eq!(names(&vm.lua.globals()), Vec::<String>::new());
         // Library keys: the dropped ones are gone, the kept ones are there.
@@ -1458,6 +1461,7 @@ mod tests {
             string_meta,
         ];
         // A table that the instance's environment reaches only through a value.
+        install_vox(&vm, &inst);
         roots.push(inst.env.get::<Table>("vox").expect("the fake host"));
         let mut total = 0;
         for root in &roots {
@@ -1526,9 +1530,8 @@ mod tests {
         let vm = Vm::new(MEMORY).expect("vm");
         let src = "if seen == nil then seen = 'first' else seen = 'second' end\n\
                    function read() return seen end";
-        let host = fake_host(&vm).expect("host");
-        let (a, _) = Instance::load(&vm, "same", src, BUDGET, far(), &host).expect("instance a");
-        let (b, _) = Instance::load(&vm, "same", src, BUDGET, far(), &host).expect("instance b");
+        let (a, _) = Instance::load(&vm, "same", src, BUDGET, far()).expect("instance a");
+        let (b, _) = Instance::load(&vm, "same", src, BUDGET, far()).expect("instance b");
         let read = |i: &Instance| -> String {
             vm.budgeted(BUDGET, || func(i, "read").call(()))
                 .expect("read runs")
@@ -1544,10 +1547,10 @@ mod tests {
         let vm = Vm::new(MEMORY).expect("vm");
         let src = "function tamper() vox.blocks.get = nil end\n\
                    function still_there() return type(vox.blocks.get) == 'function' end";
-        let host_a = fake_host(&vm).expect("host a");
-        let host_b = fake_host(&vm).expect("host b");
-        let (a, _) = Instance::load(&vm, "tamper", src, BUDGET, far(), &host_a).expect("instance a");
-        let (b, _) = Instance::load(&vm, "tamper", src, BUDGET, far(), &host_b).expect("instance b");
+        let (a, _) = Instance::load(&vm, "tamper", src, BUDGET, far()).expect("instance a");
+        let (b, _) = Instance::load(&vm, "tamper", src, BUDGET, far()).expect("instance b");
+        install_vox(&vm, &a);
+        install_vox(&vm, &b);
         let Err(err) = vm.budgeted(BUDGET, || func(&a, "tamper").call::<()>(())) else {
             panic!("assigning vox.blocks.get must fail");
         };

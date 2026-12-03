@@ -1,50 +1,98 @@
 //! The host side of a trigger's call (scripting.md, "Host API" and "The call"): the `Host` trait the
 //! world implements for the reads, the per-call `vox` table that `Lua::scope` lends to the script,
 //! the `ev` and `ctx` tables, the check of `ctx.state` after the call, and the seeded generator
-//! behind `vox.random`. Stage B8a: the reads only. The actions (`vox.blocks.set` and the rest) and
-//! their judging come in B8b, so a call hands back an empty action list for now.
+//! behind `vox.random`, and the actions: each action function appends to the call's buffer, and
+//! `vox.after` and `vox.log` are kept for the caller. When the call returns `Ok`, the buffer is
+//! judged as one batch (`Host::judge`) and its rate asked once (`Host::spend`). Nothing is applied
+//! here: `Done` hands the judged actions back, so a refused call applies none of them.
 //!
 //! Each read charges the call's points for the work it stands for (a box's cells, the entities a
 //! search scans) and refuses what the design caps. Script tables are read raw (`raw_get`,
 //! `pairs`), and a table with a metatable is refused, so no script code runs from a read.
 
-#![allow(dead_code)]
-
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use mlua::{Lua, Scope, Table, Value};
-use vox_core::entity::EntityWhy;
-use vox_core::trigger::{Action, MAX_STATE_KEYS, MAX_STATE_STR, check_params, check_state_json};
+use vox_core::entity::{EntityId, EntityWhy};
+use vox_core::trigger::{
+    Action, Authority, Denied, MAX_FILL_CALL, MAX_FUNC, MAX_PER_CALL, MAX_STATE_KEYS,
+    MAX_STATE_STR, check_params, check_state_json,
+};
 use vox_core::world::Cell;
 
 use crate::scripting::{Failure, Instance, Outcome, Points, Vm, freeze_deep};
 use crate::sim::mix;
 
 /// Cells a call may read in all, every count added up (scripting.md, Budgets and caps).
+#[allow(dead_code)]
 pub(crate) const MAX_CELLS: u64 = 65_536;
 
 /// Cells per point a `count` charges (scripting.md, Budgets and caps).
+#[allow(dead_code)]
 const CELLS_PER_POINT: u64 = 256;
 
 /// Entities per point a search charges, for the entities it scanned (scripting.md, Budgets).
+#[allow(dead_code)]
 const ENTITIES_PER_POINT: u64 = 16;
 
 /// Most players or props one read returns (scripting.md, Host API).
+#[allow(dead_code)]
 const MAX_RESULTS: usize = 64;
 
 /// Most blocks from the centre a search reaches: `in_blocks(32.0)` (32 m), scripting.md.
+#[allow(dead_code)]
 const MAX_RADIUS: f64 = 128.0;
 
 /// Largest `hi - lo` that `vox.random.int` takes (scripting.md, Host API).
+#[allow(dead_code)]
 const MAX_SPAN: i128 = 1 << 31;
 
 /// The largest whole number a script may pass: 2^53, where every whole number is exact as a Luau
 /// number.
+#[allow(dead_code)]
 const MAX_WHOLE: f64 = 9_007_199_254_740_992.0;
+
+/// The same bound for an integer value (`Value::Integer`), so a Rust-made integer is held to it too.
+#[allow(dead_code)]
+const MAX_WHOLE_INT: i64 = 1 << 53;
+
+/// Most actions one call may buffer, `vox.after` included (scripting.md, Limits: 32 a call).
+#[allow(dead_code)]
+const MAX_ACTIONS: usize = 32;
+
+/// Most block cells one call may ask to set: a `set` is one cell, a `fill` its box (scripting.md:
+/// "block cells 512"). It must be the same as `MAX_FILL_CALL`, the judge's own cap on a fill.
+#[allow(dead_code)]
+pub(crate) const MAX_BLOCK_CELLS: u64 = 512;
+const _: () = assert!(MAX_BLOCK_CELLS as i64 == MAX_FILL_CALL);
+
+/// Most `vox.log` lines one call keeps, and the most characters of each (scripting.md, Limits).
+#[allow(dead_code)]
+const MAX_LOG_LINES: usize = 8;
+#[allow(dead_code)]
+const MAX_LOG_CHARS: usize = 200;
+
+/// `vox.after`'s delay, in seconds (scripting.md, Host API: 0.1 to 3600).
+#[allow(dead_code)]
+const MIN_AFTER_S: f64 = 0.1;
+#[allow(dead_code)]
+const MAX_AFTER_S: f64 = 3600.0;
+
+/// Most bytes of `vox.after`'s string argument (scripting.md, Host API).
+#[allow(dead_code)]
+const MAX_AFTER_ARG: usize = 64;
+
+/// Most `vox.after` calls pending for one trigger, and for one world (scripting.md, Limits).
+#[allow(dead_code)]
+pub(crate) const MAX_AFTER_TRIGGER: usize = 8;
+#[allow(dead_code)]
+pub(crate) const MAX_AFTER_WORLD: usize = 256;
 
 /// A player as a script sees one: no account id (scripting.md, The call). `at` is in blocks.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct PlayerInfo {
     pub(crate) id: u32,
     pub(crate) name: String,
@@ -53,6 +101,7 @@ pub(crate) struct PlayerInfo {
 
 /// A prop as a script sees one (`vox.props.get`, `vox.props.find`). `at` is in blocks.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct PropInfo {
     pub(crate) id: u32,
     pub(crate) state: u8,
@@ -63,6 +112,7 @@ pub(crate) struct PropInfo {
 
 /// What a search found, and how many entities it looked at: the search is charged by the latter.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct Scan<T> {
     pub(crate) found: Vec<T>,
     pub(crate) scanned: u64,
@@ -70,6 +120,7 @@ pub(crate) struct Scan<T> {
 
 /// `vox.props.find`'s filter once checked: a channel, and a sphere (centre and radius in blocks).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct PropFilter {
     pub(crate) channel: Option<u16>,
     pub(crate) near: Option<([f64; 3], f64)>,
@@ -78,6 +129,7 @@ pub(crate) struct PropFilter {
 /// The world, as a call may read it (scripting.md, Host API). The world implements it; the
 /// reads are the only way a script sees the world, and the call holds it read-only. Positions are
 /// in blocks. A search returns at most what the caller caps, sorted by id by the caller.
+#[allow(dead_code)]
 pub(crate) trait Host {
     /// The script tick (`vox.world.tick()`).
     fn tick(&self) -> u64;
@@ -96,10 +148,30 @@ pub(crate) trait Host {
     fn prop(&self, id: u32) -> Option<PropInfo>;
     /// The props the filter keeps, and the props looked at.
     fn props_find(&self, filter: &PropFilter) -> Scan<PropInfo>;
+    /// Phase one of a call's actions (scripting.md, Host API): judges the whole batch in order under
+    /// `auth` with `check_batch`, over an `ActionCtx` the world builds from its own state. The
+    /// ctx's `rate_ok` says yes, because the rate is asked once for the batch by `spend`. The `Err`
+    /// is the index of the first refused action and its reason.
+    fn judge(&self, auth: &Authority, actions: &[Action]) -> Result<(), (usize, Denied)>;
+    /// The rate limits, asked once for a judged batch before any of it is applied (`Denied::Rate`
+    /// refuses the call). The world keeps its buckets behind this call, so it may charge them here;
+    /// a refused batch charges none of them.
+    fn spend(&self, spend: &Spend) -> Result<(), Denied>;
+}
+
+/// What a judged batch asks of the rate limits, summed over the batch (see `Host::spend`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct Spend {
+    /// the block cells the batch changes (a cell that already holds the block is not one)
+    pub(crate) cells: u64,
+    /// one entry per notice: the player it names, or `None` for the crowd inside a box
+    pub(crate) notices: Vec<Option<u32>>,
 }
 
 /// What a trigger is called for (scripting.md, `ev.kind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum Kind {
     Enter,
     Leave,
@@ -111,6 +183,7 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    #[allow(dead_code)]
     fn as_str(self) -> &'static str {
         match self {
             Kind::Enter => "enter",
@@ -126,6 +199,7 @@ impl Kind {
 
 /// `ev.arg`: a boolean, a number or a string (`vox.after`'s argument, scripting.md).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
 pub(crate) enum Arg {
     Bool(bool),
     Number(f64),
@@ -134,6 +208,7 @@ pub(crate) enum Arg {
 
 /// One event a call is made for: `ev` in the script (scripting.md, The call).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct Event {
     pub(crate) kind: Kind,
     pub(crate) tick: u64,
@@ -148,6 +223,7 @@ pub(crate) struct Event {
 /// saved state (both JSON object text), the event, and the seed's other inputs: the world's
 /// `sim_seed` and the event's enqueue sequence number (scripting.md, Determinism).
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub(crate) struct Input<'a> {
     pub(crate) func: &'a str,
     pub(crate) name: &'a str,
@@ -157,13 +233,40 @@ pub(crate) struct Input<'a> {
     pub(crate) event: &'a Event,
     pub(crate) sim_seed: u32,
     pub(crate) sequence: u64,
+    /// whose rights judge the call's actions (scripting.md, Authority)
+    pub(crate) auth: &'a Authority,
+    /// the `vox.after` calls already pending from the caller's queue, for this trigger and the world
+    pub(crate) queued: Queued,
 }
 
-/// A call that returned: the actions it asked for, which B8b judges and applies, and the state it
-/// leaves, checked, as JSON text.
+/// The `vox.after` calls the caller's queue already holds (scripting.md, Limits).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct Queued {
+    pub(crate) trigger: usize,
+    pub(crate) world: usize,
+}
+
+/// A `vox.after` request, for the caller to queue with its due time (scripting.md, Host API).
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+pub(crate) struct After {
+    /// the delay in seconds, 0.1 to 3600
+    pub(crate) seconds: f64,
+    /// the global function of this script to call when due
+    pub(crate) func: String,
+    pub(crate) arg: Option<Arg>,
+}
+
+/// A call that returned `Ok`: its actions, judged and rate-checked, in the order to apply them (the
+/// caller applies them; a call that fails hands back nothing), its `vox.after` requests and its
+/// `vox.log` lines, and the state it leaves, checked, as JSON text.
 #[derive(Debug, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct Done {
     pub(crate) actions: Vec<Action>,
+    pub(crate) after: Vec<After>,
+    pub(crate) logs: Vec<String>,
     pub(crate) state: String,
 }
 
@@ -171,6 +274,7 @@ pub(crate) struct Done {
 /// of the trigger key, the script tick and the event's sequence number, folded through `mix` one
 /// after another as `sim::roll` folds its inputs. A zero state never moves, so it becomes a fixed
 /// non-zero one.
+#[allow(dead_code)]
 pub(crate) fn seed(sim_seed: u32, key: &str, tick: u64, sequence: u64) -> u64 {
     let mut h = mix(u64::from(sim_seed));
     h = mix(h ^ key_hash(key));
@@ -180,6 +284,7 @@ pub(crate) fn seed(sim_seed: u32, key: &str, tick: u64, sequence: u64) -> u64 {
 }
 
 /// A hash of a trigger key: its length, then each byte through `mix`.
+#[allow(dead_code)]
 fn key_hash(key: &str) -> u64 {
     let mut h = mix(key.len() as u64);
     for b in key.bytes() {
@@ -189,6 +294,7 @@ fn key_hash(key: &str) -> u64 {
 }
 
 /// The next value of xorshift64*, the generator behind `vox.random` (scripting.md, Determinism).
+#[allow(dead_code)]
 fn next_u64(state: &std::cell::Cell<u64>) -> u64 {
     let mut x = state.get();
     x ^= x >> 12;
@@ -199,19 +305,27 @@ fn next_u64(state: &std::cell::Cell<u64>) -> u64 {
 }
 
 /// What the functions of one call share: the host, the run's points, the generator, the cells
-/// read so far and the actions asked for (B8b fills them).
+/// read so far, the block cells asked to change, what the queue holds, and what the call has
+/// asked for: its actions, its `vox.after` requests and its log lines.
+#[allow(dead_code)]
 struct Call<'a> {
     host: &'a dyn Host,
     points: Points<'a>,
     rng: std::cell::Cell<u64>,
     cells: std::cell::Cell<u64>,
+    block_cells: std::cell::Cell<u64>,
+    queued: Queued,
     actions: RefCell<Vec<Action>>,
+    after: RefCell<Vec<After>>,
+    logs: RefCell<Vec<String>>,
 }
 
 /// Runs one call of the instance's function for `input` (scripting.md, The call), with at most
 /// `budget` points and until `deadline`. The `vox` table is set for the call and removed after
-/// it, on success and on failure. On success the state is read back and checked while the budget
-/// is still armed.
+/// it, on success and on failure. On success the state is read back and checked, and the actions
+/// judged and their rate asked, while the budget is still armed. Nothing is applied here: a call
+/// that fails hands back no actions, and the caller applies `Done.actions` only on `Ok`.
+#[allow(dead_code)]
 pub(crate) fn call(
     inst: &Instance,
     vm: &Vm,
@@ -232,7 +346,11 @@ pub(crate) fn call(
                 points,
                 rng: std::cell::Cell::new(rng),
                 cells: std::cell::Cell::new(0),
+                block_cells: std::cell::Cell::new(0),
+                queued: input.queued,
                 actions: RefCell::new(Vec::new()),
+                after: RefCell::new(Vec::new()),
+                logs: RefCell::new(Vec::new()),
             };
             lua.scope(|scope| {
                 let vox = vox_table(lua, scope, &call)?;
@@ -242,9 +360,16 @@ pub(crate) fn call(
                 let out = func
                     .call::<()>((ev, ctx))
                     .and_then(|()| read_state(&state))
-                    .map(|state| Done {
-                        actions: call.actions.take(),
-                        state,
+                    .and_then(|state| {
+                        // Judged before anything is handed back: a refusal leaves nothing to apply.
+                        let actions = call.actions.take();
+                        judge_and_spend(host, input.auth, &actions)?;
+                        Ok(Done {
+                            actions,
+                            after: call.after.take(),
+                            logs: call.logs.take(),
+                            state,
+                        })
                     });
                 // The script may have failed partway: `vox` is removed either way, and the first
                 // error is the one reported.
@@ -257,6 +382,7 @@ pub(crate) fn call(
 
 /// Sets (or removes) `vox` in the instance's environment. The environment is frozen, so its own
 /// read-only flag is cleared for the write and set again, and nothing else's is touched.
+#[allow(dead_code)]
 fn set_vox(env: &Table, vox: Value) -> mlua::Result<()> {
     env.set_readonly(false);
     let set = env.raw_set("vox", vox);
@@ -264,13 +390,131 @@ fn set_vox(env: &Table, vox: Value) -> mlua::Result<()> {
     set
 }
 
+/// Phase one for a call's actions: the host judges the whole batch, then asks the rate once for
+/// it. The first refusal fails the call, and the message names that action's function.
+#[allow(dead_code)]
+fn judge_and_spend(host: &dyn Host, auth: &Authority, actions: &[Action]) -> mlua::Result<()> {
+    if let Err((i, why)) = host.judge(auth, actions) {
+        let what = actions.get(i).map_or("vox", describe);
+        return Err(refused(what, &why.to_string()));
+    }
+    host.spend(&spend_of(host, actions))
+        .map_err(|why| refused("vox", &why.to_string()))
+}
+
+/// What a judged batch asks of the rate: the block cells it changes, judged in order over the
+/// call's own earlier changes (as `check_batch` does), and the player of each notice.
+#[allow(dead_code)]
+fn spend_of(host: &dyn Host, actions: &[Action]) -> Spend {
+    let mut spend = Spend::default();
+    let mut pending: HashMap<Cell, String> = HashMap::new();
+    for a in actions {
+        match a {
+            Action::SetBlock { cell, name } => {
+                set_change(host, &mut pending, &mut spend, *cell, name);
+            }
+            Action::Fill { min, max, name } => {
+                for x in min[0]..=max[0] {
+                    for y in min[1]..=max[1] {
+                        for z in min[2]..=max[2] {
+                            set_change(host, &mut pending, &mut spend, [x, y, z], name);
+                        }
+                    }
+                }
+            }
+            Action::Notice { player, .. } => spend.notices.push(*player),
+            _ => {}
+        }
+    }
+    spend
+}
+
+/// Counts one cell a batch would change, unless it already holds the block by then.
+#[allow(dead_code)]
+fn set_change(
+    host: &dyn Host,
+    pending: &mut HashMap<Cell, String>,
+    spend: &mut Spend,
+    at: Cell,
+    name: &str,
+) {
+    let now = pending.get(&at).cloned().or_else(|| host.block(at));
+    if now.as_deref() != Some(name) {
+        spend.cells += 1;
+    }
+    pending.insert(at, name.to_owned());
+}
+
+/// The function a judged action came from, for a refusal's message.
+#[allow(dead_code)]
+fn describe(a: &Action) -> &'static str {
+    match a {
+        Action::SetBlock { .. } => "vox.blocks.set",
+        Action::Fill { .. } => "vox.blocks.fill",
+        Action::SetPropState { .. } => "vox.props.set_state",
+        Action::ChannelSend { .. } => "vox.channel.send",
+        Action::Notice { .. } => "vox.notice",
+        Action::Move { .. } => "vox.players.move",
+        Action::Through { .. } => "vox.players.send_through",
+        Action::ObjectiveComplete { .. } => "vox.objective.complete",
+        Action::ObjectiveReset => "vox.objective.reset",
+    }
+}
+
+/// The caps every action shares: 32 a call, `vox.after` included. Asked before an action is
+/// buffered, so an action past the cap fails the call (scripting.md, Limits).
+#[allow(dead_code)]
+fn room(call: &Call<'_>, what: &str) -> mlua::Result<()> {
+    if call.actions.borrow().len() + call.after.borrow().len() >= MAX_ACTIONS {
+        return Err(refused(what, "more than 32 actions in one call"));
+    }
+    Ok(())
+}
+
+/// Buffers one action, after the caps for it: the room, and 4 notices, moves or doorways a call.
+#[allow(dead_code)]
+fn buffer(call: &Call<'_>, what: &str, a: Action) -> mlua::Result<()> {
+    room(call, what)?;
+    if matches!(
+        a,
+        Action::Notice { .. } | Action::Move { .. } | Action::Through { .. }
+    ) {
+        let same = std::mem::discriminant(&a);
+        let held = call
+            .actions
+            .borrow()
+            .iter()
+            .filter(|x| std::mem::discriminant(*x) == same)
+            .count();
+        if held >= MAX_PER_CALL {
+            let why = format!("more than {MAX_PER_CALL} of this action in one call");
+            return Err(refused(what, &why));
+        }
+    }
+    call.actions.borrow_mut().push(a);
+    Ok(())
+}
+
+/// Charges `n` block cells against the call's 512, before the action that asks for them.
+#[allow(dead_code)]
+fn block_cells(call: &Call<'_>, what: &str, n: u64) -> mlua::Result<()> {
+    let total = call.block_cells.get().saturating_add(n);
+    if total > MAX_BLOCK_CELLS {
+        return Err(refused(what, "more than 512 block cells in one call"));
+    }
+    call.block_cells.set(total);
+    Ok(())
+}
+
 /// A refusal: the message names the function, so the script's error says which call failed.
+#[allow(dead_code)]
 fn refused(what: &str, why: &str) -> mlua::Error {
     mlua::Error::runtime(format!("{what}: {why}"))
 }
 
 /// A table argument that a script gave: refused when it has a metatable, so that no script code
 /// runs from reading it (scripting.md, "Rust reads script tables raw").
+#[allow(dead_code)]
 fn plain(t: &Table, what: &str) -> mlua::Result<()> {
     if t.metatable().is_some() {
         return Err(refused(what, "a table with a metatable"));
@@ -279,6 +523,7 @@ fn plain(t: &Table, what: &str) -> mlua::Result<()> {
 }
 
 /// The table in `v`, which must be a plain table.
+#[allow(dead_code)]
 fn table_arg(v: &Value, what: &str) -> mlua::Result<Table> {
     let Value::Table(t) = v else {
         return Err(refused(what, "expected a table"));
@@ -288,6 +533,7 @@ fn table_arg(v: &Value, what: &str) -> mlua::Result<Table> {
 }
 
 /// A real number: a finite number, not a string.
+#[allow(dead_code)]
 fn real(v: &Value, what: &str) -> mlua::Result<f64> {
     let x = match v {
         Value::Number(n) => *n,
@@ -301,9 +547,10 @@ fn real(v: &Value, what: &str) -> mlua::Result<f64> {
 }
 
 /// A whole number, up to 2^53 in size.
+#[allow(dead_code)]
 fn whole(v: &Value, what: &str) -> mlua::Result<i64> {
     match v {
-        Value::Integer(i) => Ok(*i),
+        Value::Integer(i) if (-MAX_WHOLE_INT..=MAX_WHOLE_INT).contains(i) => Ok(*i),
         Value::Number(n) if n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_WHOLE => {
             Ok(*n as i64)
         }
@@ -312,16 +559,19 @@ fn whole(v: &Value, what: &str) -> mlua::Result<i64> {
 }
 
 /// A whole number of blocks, as one axis of a `Cell`.
+#[allow(dead_code)]
 fn axis(v: &Value, what: &str) -> mlua::Result<i32> {
     i32::try_from(whole(v, what)?).map_err(|_| refused(what, "a whole number of blocks"))
 }
 
 /// A `Cell` from three values, each a whole number of blocks.
+#[allow(dead_code)]
 fn cell3(x: &Value, y: &Value, z: &Value, what: &str) -> mlua::Result<Cell> {
     Ok([axis(x, what)?, axis(y, what)?, axis(z, what)?])
 }
 
 /// A `Cell` from a script's `{ x, y, z }` table, read raw.
+#[allow(dead_code)]
 fn cell_arg(v: &Value, what: &str) -> mlua::Result<Cell> {
     let t = table_arg(v, what)?;
     cell3(
@@ -333,6 +583,7 @@ fn cell_arg(v: &Value, what: &str) -> mlua::Result<Cell> {
 }
 
 /// A `Vec3` from a script's `{ x, y, z }` table, read raw, as finite numbers.
+#[allow(dead_code)]
 fn vec3_arg(v: &Value, what: &str) -> mlua::Result<[f64; 3]> {
     let t = table_arg(v, what)?;
     Ok([
@@ -343,6 +594,7 @@ fn vec3_arg(v: &Value, what: &str) -> mlua::Result<[f64; 3]> {
 }
 
 /// A search radius in blocks: from 0 to `MAX_RADIUS`.
+#[allow(dead_code)]
 fn radius_arg(v: &Value, what: &str) -> mlua::Result<f64> {
     let r = real(v, what)?;
     if !(0.0..=MAX_RADIUS).contains(&r) {
@@ -352,20 +604,31 @@ fn radius_arg(v: &Value, what: &str) -> mlua::Result<f64> {
 }
 
 /// An id: a whole number from 0 to 2^32 - 1.
+#[allow(dead_code)]
 fn id_arg(v: &Value, what: &str) -> mlua::Result<u32> {
     u32::try_from(whole(v, what)?).map_err(|_| refused(what, "an id from 0 to 4294967295"))
 }
 
 /// A channel: a whole number from 0 to 65535.
+#[allow(dead_code)]
 fn channel_arg(v: &Value, what: &str) -> mlua::Result<u16> {
     u16::try_from(whole(v, what)?).map_err(|_| refused(what, "a channel from 0 to 65535"))
 }
 
 /// A string argument, read as text.
+#[allow(dead_code)]
+/// The longest string an action takes (in bytes).
+const MAX_NAME_ARG: usize = 1024;
+
 fn name_arg(v: &Value, what: &str) -> mlua::Result<String> {
     let Value::String(s) = v else {
         return Err(refused(what, "expected a string"));
     };
+    // no block, portal or objective name or notice (140 characters) is longer than this: the
+    // length is checked before the bytes are copied out of the VM
+    if s.as_bytes().len() > MAX_NAME_ARG {
+        return Err(refused(what, "too long"));
+    }
     let text = s
         .to_str()
         .map_err(|_| refused(what, "expected a UTF-8 string"))?;
@@ -374,6 +637,7 @@ fn name_arg(v: &Value, what: &str) -> mlua::Result<String> {
 
 /// The number of cells in the box `lo..=hi`, or `None` when it is empty (on some axis `hi` is
 /// below `lo`). The product saturates: a box that big is refused by the cap anyway.
+#[allow(dead_code)]
 fn box_cells(lo: Cell, hi: Cell) -> Option<u64> {
     let mut n: u64 = 1;
     for (l, h) in lo.iter().zip(hi.iter()) {
@@ -388,6 +652,7 @@ fn box_cells(lo: Cell, hi: Cell) -> Option<u64> {
 
 /// The `vox` table for one call: its functions are made in `scope`, so they expire when the
 /// scope ends (a kept reference fails on the next call). It is frozen as it is made.
+#[allow(dead_code)]
 fn vox_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -399,11 +664,132 @@ fn vox_table<'s, 'e: 's>(
     vox.raw_set("props", props_table(lua, scope, call)?)?;
     vox.raw_set("world", world_table(lua, scope, call)?)?;
     vox.raw_set("random", random_table(lua, scope, call)?)?;
+    vox.raw_set("channel", channel_table(lua, scope, call)?)?;
+    vox.raw_set("objective", objective_table(lua, scope, call)?)?;
+
+    let notice = scope.create_function(move |_: &Lua, (text, player): (Value, Value)| {
+        let what = "vox.notice";
+        let text = name_arg(&text, what)?;
+        let player = match player {
+            Value::Nil => None,
+            v => Some(id_arg(&v, what)?),
+        };
+        buffer(call, what, Action::Notice { text, player })
+    })?;
+    vox.raw_set("notice", notice)?;
+
+    let after = scope.create_function(
+        move |_: &Lua, (seconds, func, arg): (Value, Value, Value)| {
+            let what = "vox.after";
+            let seconds = real(&seconds, what)?;
+            if !(MIN_AFTER_S..=MAX_AFTER_S).contains(&seconds) {
+                return Err(refused(what, "seconds from 0.1 to 3600"));
+            }
+            let func = name_arg(&func, what)?;
+            if func.is_empty() || func.len() > MAX_FUNC {
+                return Err(refused(what, "a function name of 1 to 32 bytes"));
+            }
+            let arg = match arg {
+                Value::Nil => None,
+                Value::Boolean(b) => Some(Arg::Bool(b)),
+                v @ (Value::Number(_) | Value::Integer(_)) => Some(Arg::Number(real(&v, what)?)),
+                Value::String(s) => {
+                    if s.as_bytes().len() > MAX_AFTER_ARG {
+                        return Err(refused(what, "an argument over 64 bytes"));
+                    }
+                    let text = s
+                        .to_str()
+                        .map_err(|_| refused(what, "an argument that is not UTF-8"))?;
+                    Some(Arg::Text(String::from(&*text)))
+                }
+                _ => {
+                    return Err(refused(
+                        what,
+                        "an argument that is a boolean, a number or a string",
+                    ));
+                }
+            };
+            // Refused past the queue's room: 8 for this trigger, 256 for the world, counting the
+            // requests this call has made already (scripting.md, Limits).
+            let mine = call.after.borrow().len();
+            if call.queued.trigger + mine >= MAX_AFTER_TRIGGER {
+                return Err(refused(what, "8 pending for this trigger"));
+            }
+            if call.queued.world + mine >= MAX_AFTER_WORLD {
+                return Err(refused(what, "256 pending in the world"));
+            }
+            room(call, what)?;
+            call.after.borrow_mut().push(After { seconds, func, arg });
+            Ok(())
+        },
+    )?;
+    vox.raw_set("after", after)?;
+
+    // Cut and kept, never refused: control characters go, a line past 200 characters is cut, and
+    // lines past 8 a call are dropped (scripting.md, Limits).
+    let log = scope.create_function(move |_: &Lua, text: Value| {
+        let text = name_arg(&text, "vox.log")?;
+        let line: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_LOG_CHARS)
+            .collect();
+        let mut logs = call.logs.borrow_mut();
+        if logs.len() < MAX_LOG_LINES {
+            logs.push(line);
+        }
+        Ok(())
+    })?;
+    vox.raw_set("log", log)?;
+
     freeze_deep(&vox)?;
     Ok(vox)
 }
 
+/// `vox.channel`: `send`.
+#[allow(dead_code)]
+fn channel_table<'s, 'e: 's>(
+    lua: &Lua,
+    scope: &'s Scope<'s, 'e>,
+    call: &'e Call<'e>,
+) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    let send = scope.create_function(move |_: &Lua, (channel, state): (Value, Value)| {
+        let what = "vox.channel.send";
+        let channel = channel_arg(&channel, what)?;
+        let state = whole(&state, what)?;
+        buffer(call, what, Action::ChannelSend { channel, state })
+    })?;
+    t.raw_set("send", send)?;
+    Ok(t)
+}
+
+/// `vox.objective`: `complete` and `reset`.
+#[allow(dead_code)]
+fn objective_table<'s, 'e: 's>(
+    lua: &Lua,
+    scope: &'s Scope<'s, 'e>,
+    call: &'e Call<'e>,
+) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    let complete = scope.create_function(move |_: &Lua, name: Value| {
+        let what = "vox.objective.complete";
+        let name = match name {
+            Value::Nil => None,
+            v => Some(name_arg(&v, what)?),
+        };
+        buffer(call, what, Action::ObjectiveComplete { name })
+    })?;
+    t.raw_set("complete", complete)?;
+    let reset = scope.create_function(move |_: &Lua, _: ()| {
+        buffer(call, "vox.objective.reset", Action::ObjectiveReset)
+    })?;
+    t.raw_set("reset", reset)?;
+    Ok(t)
+}
+
 /// `vox.blocks`: `get` and `count`.
+#[allow(dead_code)]
 fn blocks_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -438,10 +824,41 @@ fn blocks_table<'s, 'e: 's>(
             Ok(call.host.count(lo, hi, &name) as f64)
         })?;
     t.raw_set("count", count)?;
+    let set = scope.create_function(
+        move |_: &Lua, (x, y, z, name): (Value, Value, Value, Value)| {
+            let what = "vox.blocks.set";
+            let cell = cell3(&x, &y, &z, what)?;
+            let name = name_arg(&name, what)?;
+            block_cells(call, what, 1)?;
+            buffer(call, what, Action::SetBlock { cell, name })
+        },
+    )?;
+    t.raw_set("set", set)?;
+    let fill = scope.create_function(move |_: &Lua, (min, max, name): (Value, Value, Value)| {
+        let what = "vox.blocks.fill";
+        let lo = cell_arg(&min, what)?;
+        let hi = cell_arg(&max, what)?;
+        let name = name_arg(&name, what)?;
+        let Some(cells) = box_cells(lo, hi) else {
+            return Err(refused(what, "min is above max"));
+        };
+        block_cells(call, what, cells)?;
+        buffer(
+            call,
+            what,
+            Action::Fill {
+                min: lo,
+                max: hi,
+                name,
+            },
+        )
+    })?;
+    t.raw_set("fill", fill)?;
     Ok(t)
 }
 
 /// `vox.players`: `inside` and `near`.
+#[allow(dead_code)]
 fn players_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -462,10 +879,35 @@ fn players_table<'s, 'e: 's>(
         },
     )?;
     t.raw_set("near", near)?;
+    let mv = scope.create_function(
+        move |_: &Lua, (player, x, y, z): (Value, Value, Value, Value)| {
+            let what = "vox.players.move";
+            let player = id_arg(&player, what)?;
+            let at = [
+                real(&x, what)? as f32,
+                real(&y, what)? as f32,
+                real(&z, what)? as f32,
+            ];
+            // A finite f64 can be an infinite f32, so the check is made on the f32.
+            if !at.iter().all(|v| v.is_finite()) {
+                return Err(refused(what, "expected a finite number"));
+            }
+            buffer(call, what, Action::Move { player, at })
+        },
+    )?;
+    t.raw_set("move", mv)?;
+    let through = scope.create_function(move |_: &Lua, (player, portal): (Value, Value)| {
+        let what = "vox.players.send_through";
+        let player = id_arg(&player, what)?;
+        let portal = name_arg(&portal, what)?;
+        buffer(call, what, Action::Through { player, portal })
+    })?;
+    t.raw_set("send_through", through)?;
     Ok(t)
 }
 
 /// `vox.props`: `get` and `find`.
+#[allow(dead_code)]
 fn props_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -507,10 +949,25 @@ fn props_table<'s, 'e: 's>(
         props_out(lua, scan.found)
     })?;
     t.raw_set("find", find)?;
+    let set_state = scope.create_function(move |_: &Lua, (id, state): (Value, Value)| {
+        let what = "vox.props.set_state";
+        let id = id_arg(&id, what)?;
+        let state = whole(&state, what)?;
+        buffer(
+            call,
+            what,
+            Action::SetPropState {
+                prop: EntityId(id),
+                state,
+            },
+        )
+    })?;
+    t.raw_set("set_state", set_state)?;
     Ok(t)
 }
 
 /// `vox.world`: `tick` and `time_of_day`.
+#[allow(dead_code)]
 fn world_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -525,6 +982,7 @@ fn world_table<'s, 'e: 's>(
 }
 
 /// `vox.random`: `float` and `int`, from the call's seeded generator.
+#[allow(dead_code)]
 fn random_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -558,6 +1016,7 @@ fn random_table<'s, 'e: 's>(
 }
 
 /// A player's table: `{ id, name, x, y, z }`, with no account id (scripting.md, The call).
+#[allow(dead_code)]
 fn player_table(lua: &Lua, p: &PlayerInfo) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.raw_set("id", f64::from(p.id))?;
@@ -569,6 +1028,7 @@ fn player_table(lua: &Lua, p: &PlayerInfo) -> mlua::Result<Table> {
 }
 
 /// A prop's table: `{ id, state, variant, channel?, x, y, z }` (`vox.props.get`).
+#[allow(dead_code)]
 fn prop_table(lua: &Lua, p: &PropInfo) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.raw_set("id", f64::from(p.id))?;
@@ -585,6 +1045,7 @@ fn prop_table(lua: &Lua, p: &PropInfo) -> mlua::Result<Table> {
 
 /// A list of players, sorted by id and cut to `MAX_RESULTS`, as an array table. The sort makes
 /// the answer the same whatever order the host gave them in.
+#[allow(dead_code)]
 fn players_out(lua: &Lua, mut found: Vec<PlayerInfo>) -> mlua::Result<Table> {
     found.sort_by_key(|p| p.id);
     found.truncate(MAX_RESULTS);
@@ -596,6 +1057,7 @@ fn players_out(lua: &Lua, mut found: Vec<PlayerInfo>) -> mlua::Result<Table> {
 }
 
 /// A list of props, sorted by id and cut to `MAX_RESULTS`, as an array table.
+#[allow(dead_code)]
 fn props_out(lua: &Lua, mut found: Vec<PropInfo>) -> mlua::Result<Table> {
     found.sort_by_key(|p| p.id);
     found.truncate(MAX_RESULTS);
@@ -607,6 +1069,7 @@ fn props_out(lua: &Lua, mut found: Vec<PropInfo>) -> mlua::Result<Table> {
 }
 
 /// The `ev` table: `{ kind, tick, player?, prop?, state?, channel?, arg? }`, frozen.
+#[allow(dead_code)]
 fn event_table(lua: &Lua, e: &Event) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.raw_set("kind", e.kind.as_str())?;
@@ -636,9 +1099,10 @@ fn event_table(lua: &Lua, e: &Event) -> mlua::Result<Table> {
 /// The `ctx` table: `{ trigger, params (frozen), state }`, with `ctx` itself frozen and `state`
 /// left writable. Returns `ctx` and `state`. The params and the state are checked first; the
 /// state is copied from its saved JSON.
+#[allow(dead_code)]
 fn ctx_table(lua: &Lua, input: &Input<'_>) -> mlua::Result<(Table, Table)> {
     check_params(input.params).map_err(|why| match why {
-        EntityWhy::TooBig => refused("ctx.params", "over 4 KiB or nested too deep"),
+        EntityWhy::TooBig => refused("ctx.params", "too big"),
         _ => refused("ctx.params", "not a JSON object"),
     })?;
     let params_json: serde_json::Value =
@@ -650,7 +1114,7 @@ fn ctx_table(lua: &Lua, input: &Input<'_>) -> mlua::Result<(Table, Table)> {
     freeze_deep(&params)?;
 
     check_state_json(input.state).map_err(|why| match why {
-        EntityWhy::TooBig => refused("ctx.state", "over 4 KiB or 32 keys"),
+        EntityWhy::TooBig => refused("ctx.state", "too big"),
         _ => refused(
             "ctx.state",
             "not a flat table of names to numbers, booleans and strings",
@@ -675,6 +1139,7 @@ fn ctx_table(lua: &Lua, input: &Input<'_>) -> mlua::Result<(Table, Table)> {
 }
 
 /// A JSON value as a Luau value: objects and arrays as tables (arrays from 1), `null` as nil.
+#[allow(dead_code)]
 fn json_value(lua: &Lua, v: &serde_json::Value) -> mlua::Result<Value> {
     Ok(match v {
         serde_json::Value::Null => Value::Nil,
@@ -702,6 +1167,7 @@ fn json_value(lua: &Lua, v: &serde_json::Value) -> mlua::Result<Value> {
 /// metatable, a nested table, a non-string key or a value that is not a number, boolean or string
 /// is refused, and so is anything `check_state_json` refuses. At most 33 keys are read: the 33rd
 /// is the refusal, so a huge state costs no more than the cap.
+#[allow(dead_code)]
 fn read_state(state: &Table) -> mlua::Result<String> {
     plain(state, "ctx.state")?;
     let mut map = serde_json::Map::new();
@@ -713,6 +1179,10 @@ fn read_state(state: &Table) -> mlua::Result<String> {
         let Value::String(key) = key else {
             return Err(refused("ctx.state", "a key that is not a name"));
         };
+        // The length is read before the text is converted, so a long key costs no copy.
+        if key.as_bytes().len() > MAX_FUNC {
+            return Err(refused("ctx.state", "a name that is not a Luau name"));
+        }
         let key = key
             .to_str()
             .map(|text| String::from(&*text))
@@ -729,12 +1199,12 @@ fn read_state(state: &Table) -> mlua::Result<String> {
                 None => return Err(refused("ctx.state", "a number that is not finite")),
             },
             Value::String(s) => {
+                if s.as_bytes().len() > MAX_STATE_STR {
+                    return Err(refused("ctx.state", "a string over 256 bytes"));
+                }
                 let text = s
                     .to_str()
                     .map_err(|_| refused("ctx.state", "a string that is not UTF-8"))?;
-                if text.len() > MAX_STATE_STR {
-                    return Err(refused("ctx.state", "a string over 256 bytes"));
-                }
                 serde_json::Value::String(String::from(&*text))
             }
             _ => {
@@ -748,7 +1218,7 @@ fn read_state(state: &Table) -> mlua::Result<String> {
     }
     let json = serde_json::Value::Object(map).to_string();
     check_state_json(&json).map_err(|why| match why {
-        EntityWhy::TooBig => refused("ctx.state", "over 4 KiB"),
+        EntityWhy::TooBig => refused("ctx.state", "too big"),
         _ => refused("ctx.state", "a name that is not a Luau name"),
     })?;
     Ok(json)
@@ -760,6 +1230,8 @@ mod tests {
     use crate::scripting::{FailureKind, WORLD_MEMORY};
     use std::collections::HashMap;
     use std::time::Duration;
+    use vox_core::trigger::{ActionCtx, PropSpot, check_batch};
+    use vox_core::world::Bounds;
 
     const BUDGET: u64 = 1_000_000;
 
@@ -772,6 +1244,11 @@ mod tests {
         players: Vec<PlayerInfo>,
         props: Vec<PropInfo>,
         scanned: u64,
+        box_trigger: bool,
+        /// the block cells a batch may change, or `None` for no limit
+        cell_room: Option<u64>,
+        /// the notices a batch may send, or `None` for no limit
+        notice_room: Option<usize>,
     }
 
     fn in_box(at: Cell, lo: Cell, hi: Cell) -> bool {
@@ -831,6 +1308,56 @@ mod tests {
                 scanned: self.scanned,
             }
         }
+
+        fn judge(&self, auth: &Authority, actions: &[Action]) -> Result<(), (usize, Denied)> {
+            // Blocks not set are air; the ground is what is set and not air.
+            let block_at = |c: Cell| {
+                self.blocks
+                    .get(&c)
+                    .cloned()
+                    .unwrap_or_else(|| "air".to_owned())
+            };
+            let ground = |c: Cell| self.blocks.get(&c).is_some_and(|n| n != "air");
+            let solid = |n: &str| n != "air";
+            let prop = |id: EntityId| {
+                self.props.iter().find(|p| p.id == id.0).map(|p| PropSpot {
+                    at: p.at.map(|v| v as f32),
+                    only_pack: false,
+                })
+            };
+            let player = |id: u32| {
+                self.players
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.at.map(|v| v as f32))
+            };
+            let block_defined = |_: &str| true;
+            let portal = |_: &str| true;
+            let rate_ok = |_: &Action| true;
+            let ctx = ActionCtx {
+                bounds: Bounds::default(),
+                plots: &[],
+                block_defined: &block_defined,
+                ground: &ground,
+                block_at: &block_at,
+                solid: &solid,
+                prop: &prop,
+                anchor: None,
+                player: &player,
+                portal: &portal,
+                box_trigger: self.box_trigger,
+                rate_ok: &rate_ok,
+            };
+            check_batch(auth, actions, &ctx)
+        }
+        fn spend(&self, s: &Spend) -> Result<(), Denied> {
+            let cells = self.cell_room.is_some_and(|room| s.cells > room);
+            let notices = self.notice_room.is_some_and(|room| s.notices.len() > room);
+            if cells || notices {
+                return Err(Denied::Rate);
+            }
+            Ok(())
+        }
     }
 
     fn far() -> Instant {
@@ -839,8 +1366,7 @@ mod tests {
 
     /// Loads `source` as its own instance (its text is its hash).
     fn load(vm: &Vm, source: &str) -> Instance {
-        let stand_in = vm.lua().create_table().expect("the stand-in");
-        Instance::load(vm, source, source, BUDGET, far(), &stand_in)
+        Instance::load(vm, source, source, BUDGET, far())
             .expect("the script loads")
             .0
     }
@@ -857,11 +1383,18 @@ mod tests {
         }
     }
 
-    /// Calls `func` of `inst` with `state` and `event`, under `budget` points.
-    fn run(
+    /// Who a call is for: the host, the authority that judges it, and what the queue holds.
+    struct Who<'a> {
+        host: &'a dyn Host,
+        auth: &'a Authority,
+        queued: Queued,
+    }
+
+    /// Calls `func` of `inst` for `who` with `state` and `event`, under `budget` points.
+    fn run_as(
         vm: &Vm,
         inst: &Instance,
-        host: &dyn Host,
+        who: &Who<'_>,
         func: &str,
         state: &str,
         ev: &Event,
@@ -876,8 +1409,28 @@ mod tests {
             event: ev,
             sim_seed: 7,
             sequence: 11,
+            auth: who.auth,
+            queued: who.queued,
         };
-        call(inst, vm, host, &input, budget, far())
+        call(inst, vm, who.host, &input, budget, far())
+    }
+
+    /// Calls `func` of `inst` as the World, with nothing queued.
+    fn run(
+        vm: &Vm,
+        inst: &Instance,
+        host: &dyn Host,
+        func: &str,
+        state: &str,
+        ev: &Event,
+        budget: u64,
+    ) -> Result<(Done, Outcome), Failure> {
+        let who = Who {
+            host,
+            auth: &Authority::World,
+            queued: Queued::default(),
+        };
+        run_as(vm, inst, &who, func, state, ev, budget)
     }
 
     /// The call's result when it must succeed.
@@ -1428,5 +1981,438 @@ mod tests {
             BUDGET,
         );
         assert!(err.is_err());
+    }
+
+    /// A host with a block, a player to move and a prop to set, for the action tests.
+    fn action_host() -> FakeHost {
+        let mut blocks = HashMap::new();
+        blocks.insert([6, 0, 6], "stone".to_owned());
+        FakeHost {
+            blocks,
+            players: vec![PlayerInfo {
+                id: 3,
+                name: "Ann".to_owned(),
+                at: [6.0, 1.0, 5.0],
+            }],
+            props: vec![PropInfo {
+                id: 4,
+                state: 0,
+                variant: 0,
+                channel: Some(7),
+                at: [0.0, 1.0, 0.0],
+            }],
+            ..FakeHost::default()
+        }
+    }
+
+    #[test]
+    fn script_host_actions_buffer_their_fields() {
+        let vm = fake_vm();
+        let host = action_host();
+        let inst = load(
+            &vm,
+            "function f(ev, ctx)\n\
+             vox.props.set_state(4, 2)\n\
+             vox.channel.send(7, 1)\n\
+             vox.notice('hi', 3)\n\
+             vox.players.move(3, 6.5, 1, 6.5)\n\
+             vox.players.send_through(3, 'north')\n\
+             vox.objective.complete('boss')\n\
+             vox.objective.reset()\n\
+             end",
+        );
+        let done = ok(&vm, &inst, &host, "f", "{}");
+        assert_eq!(
+            done.actions,
+            vec![
+                Action::SetPropState {
+                    prop: EntityId(4),
+                    state: 2
+                },
+                Action::ChannelSend {
+                    channel: 7,
+                    state: 1
+                },
+                Action::Notice {
+                    text: "hi".to_owned(),
+                    player: Some(3)
+                },
+                Action::Move {
+                    player: 3,
+                    at: [6.5, 1.0, 6.5]
+                },
+                Action::Through {
+                    player: 3,
+                    portal: "north".to_owned()
+                },
+                Action::ObjectiveComplete {
+                    name: Some("boss".to_owned())
+                },
+                Action::ObjectiveReset,
+            ]
+        );
+    }
+
+    #[test]
+    fn script_host_set_and_fill_buffer_their_boxes() {
+        let vm = fake_vm();
+        let host = FakeHost::default();
+        let inst = load(
+            &vm,
+            "function f(ev, ctx)\n\
+             vox.blocks.set(1, 2, 3, 'stone')\n\
+             vox.blocks.fill({x=0,y=0,z=0}, {x=1,y=0,z=0}, 'gold')\n\
+             end",
+        );
+        let done = ok(&vm, &inst, &host, "f", "{}");
+        assert_eq!(
+            done.actions,
+            vec![
+                Action::SetBlock {
+                    cell: [1, 2, 3],
+                    name: "stone".to_owned()
+                },
+                Action::Fill {
+                    min: [0, 0, 0],
+                    max: [1, 0, 0],
+                    name: "gold".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn script_host_actions_refuse_bad_arguments() {
+        let vm = fake_vm();
+        let host = action_host();
+        let cases = [
+            ("vox.blocks.set(1.5, 0, 0, 'a')", "vox.blocks.set"),
+            (
+                "vox.blocks.fill({x=2,y=0,z=0}, {x=1,y=0,z=0}, 'a')",
+                "above",
+            ),
+            ("vox.props.set_state(-1, 1)", "vox.props.set_state"),
+            ("vox.channel.send(70000, 1)", "vox.channel.send"),
+            ("vox.players.move(3, 0/0, 1, 1)", "finite"),
+            ("vox.notice(5)", "vox.notice"),
+            ("vox.objective.complete(5)", "vox.objective.complete"),
+        ];
+        for (i, (src, want)) in cases.iter().enumerate() {
+            let inst = load(&vm, &format!("function f(ev, ctx) {src} end"));
+            let msg = fails(&vm, &inst, &host, "f", "{}");
+            assert!(msg.contains(want), "case {i}: {msg}");
+        }
+    }
+
+    #[test]
+    fn script_host_judge_refusal_applies_nothing() {
+        let vm = fake_vm();
+        let host = action_host();
+        // The third of four actions names a prop that is not there, so the call fails and hands
+        // back no actions: the first two are not applied either.
+        let inst = load(
+            &vm,
+            "function f(ev, ctx)\n\
+             vox.blocks.set(1, 0, 0, 'stone')\n\
+             vox.blocks.set(2, 0, 0, 'stone')\n\
+             vox.props.set_state(99, 1)\n\
+             vox.blocks.set(3, 0, 0, 'stone')\n\
+             end",
+        );
+        let msg = fails(&vm, &inst, &host, "f", "{}");
+        assert!(msg.contains("vox.props.set_state"), "{msg}");
+        assert!(msg.contains("no such prop"), "{msg}");
+        let res = run(&vm, &inst, &host, "f", "{}", &event(Kind::Tick, 5), BUDGET);
+        assert!(res.is_err(), "a refused batch is not handed back");
+    }
+
+    #[test]
+    fn script_host_pack_refuses_block_edits() {
+        let vm = fake_vm();
+        let host = action_host();
+        let auth = Authority::Pack {
+            pack: "pack-a".to_owned(),
+        };
+        let who = Who {
+            host: &host,
+            auth: &auth,
+            queued: Queued::default(),
+        };
+        for src in [
+            "function f(ev, ctx) vox.blocks.set(1, 0, 0, 'stone') end",
+            "function f(ev, ctx) vox.blocks.fill({x=0,y=0,z=0}, {x=1,y=0,z=0}, 'stone') end",
+        ] {
+            let inst = load(&vm, src);
+            let err = run_as(&vm, &inst, &who, "f", "{}", &event(Kind::Tick, 5), BUDGET)
+                .expect_err("a pack may not edit blocks")
+                .to_string();
+            assert!(err.contains("not allowed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn script_host_rate_refusal_applies_nothing() {
+        let vm = fake_vm();
+        let mut host = action_host();
+        host.cell_room = Some(2);
+        // Three cells would change and the room is two: the whole batch is refused.
+        let inst = load(
+            &vm,
+            "function f(ev, ctx) vox.blocks.fill({x=0,y=0,z=0}, {x=2,y=0,z=0}, 'gold') end",
+        );
+        let msg = fails(&vm, &inst, &host, "f", "{}");
+        assert!(msg.contains("rate limit"), "{msg}");
+        // A set that changes nothing is no change, so it is not charged and succeeds.
+        let same = load(
+            &vm,
+            "function g(ev, ctx) vox.blocks.set(6, 0, 6, 'stone') end",
+        );
+        let done = ok(&vm, &same, &host, "g", "{}");
+        assert_eq!(done.actions.len(), 1);
+    }
+
+    #[test]
+    fn script_host_notice_rate_refusal_applies_nothing() {
+        let vm = fake_vm();
+        let mut host = action_host();
+        host.notice_room = Some(0);
+        let inst = load(&vm, "function f(ev, ctx) vox.notice('hi', 3) end");
+        let msg = fails(&vm, &inst, &host, "f", "{}");
+        assert!(msg.contains("rate limit"), "{msg}");
+    }
+
+    #[test]
+    fn script_host_actions_cap_32_a_call() {
+        let vm = fake_vm();
+        let host = action_host();
+        let inst = load(
+            &vm,
+            "function f(ev, ctx) for i = 1, 32 do vox.channel.send(7, 1) end end",
+        );
+        let done = ok(&vm, &inst, &host, "f", "{}");
+        assert_eq!(done.actions.len(), 32);
+        let inst = load(
+            &vm,
+            "function g(ev, ctx) for i = 1, 33 do vox.channel.send(7, 1) end end",
+        );
+        let msg = fails(&vm, &inst, &host, "g", "{}");
+        assert!(msg.contains("32 actions"), "{msg}");
+    }
+
+    #[test]
+    fn script_host_block_cells_cap_512_a_call() {
+        let vm = fake_vm();
+        let host = FakeHost::default();
+        // A 8 x 8 x 8 box is 512 cells: the most a call may ask to change.
+        let inst = load(
+            &vm,
+            "function f(ev, ctx) vox.blocks.fill({x=0,y=0,z=0}, {x=7,y=7,z=7}, 'gold') end",
+        );
+        let done = ok(&vm, &inst, &host, "f", "{}");
+        assert_eq!(done.actions.len(), 1);
+        // One more cell is past the cap, whether it is a set or part of a larger fill.
+        let inst = load(
+            &vm,
+            "function g(ev, ctx)\n\
+             vox.blocks.fill({x=0,y=0,z=0}, {x=7,y=7,z=7}, 'gold')\n\
+             vox.blocks.set(0, 0, 0, 'gold')\n\
+             end",
+        );
+        let msg = fails(&vm, &inst, &host, "g", "{}");
+        assert!(msg.contains("512"), "{msg}");
+        let inst = load(
+            &vm,
+            "function h(ev, ctx) vox.blocks.fill({x=0,y=0,z=0}, {x=5,y=9,z=9}, 'gold') end",
+        );
+        assert!(fails(&vm, &inst, &host, "h", "{}").contains("512"));
+    }
+
+    #[test]
+    fn script_host_notices_moves_and_doorways_cap_4_a_call() {
+        let vm = fake_vm();
+        let host = action_host();
+        for (src, what) in [
+            ("vox.notice('a', 3)", "vox.notice"),
+            ("vox.players.move(3, 6.5, 1, 6.5)", "vox.players.move"),
+            (
+                "vox.players.send_through(3, 'north')",
+                "vox.players.send_through",
+            ),
+        ] {
+            // Four are a call's most; the fifth is refused as it is asked for.
+            let inst = load(
+                &vm,
+                &format!("function g(ev, ctx) for i = 1, 5 do {src} end end"),
+            );
+            let msg = fails(&vm, &inst, &host, "g", "{}");
+            assert!(
+                msg.contains("4 of this action") && msg.contains(what),
+                "{what}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_host_after_buffers_its_requests() {
+        let vm = fake_vm();
+        let host = FakeHost::default();
+        let inst = load(
+            &vm,
+            "function f(ev, ctx)\n\
+             vox.after(1.5, 'later', 'x')\n\
+             vox.after(2, 'again')\n\
+             vox.after(3, 'flag', true)\n\
+             vox.after(4, 'count', 7)\n\
+             end",
+        );
+        let done = ok(&vm, &inst, &host, "f", "{}");
+        assert_eq!(
+            done.after,
+            vec![
+                After {
+                    seconds: 1.5,
+                    func: "later".to_owned(),
+                    arg: Some(Arg::Text("x".to_owned())),
+                },
+                After {
+                    seconds: 2.0,
+                    func: "again".to_owned(),
+                    arg: None,
+                },
+                After {
+                    seconds: 3.0,
+                    func: "flag".to_owned(),
+                    arg: Some(Arg::Bool(true)),
+                },
+                After {
+                    seconds: 4.0,
+                    func: "count".to_owned(),
+                    arg: Some(Arg::Number(7.0)),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn script_host_after_refuses_bad_requests() {
+        let vm = fake_vm();
+        let host = FakeHost::default();
+        let cases = [
+            ("vox.after(0.05, 'f')", "seconds"),
+            ("vox.after(3601, 'f')", "seconds"),
+            ("vox.after(1, '')", "function name"),
+            ("vox.after(1, 'f', string.rep('a', 65))", "64 bytes"),
+            ("vox.after(1, 'f', {})", "boolean, a number or a string"),
+        ];
+        for (i, (src, want)) in cases.iter().enumerate() {
+            let inst = load(&vm, &format!("function f(ev, ctx) {src} end"));
+            let msg = fails(&vm, &inst, &host, "f", "{}");
+            assert!(msg.contains(want), "case {i}: {msg}");
+        }
+    }
+
+    #[test]
+    fn script_host_after_caps_the_queue_per_trigger_and_per_world() {
+        let vm = fake_vm();
+        let host = FakeHost::default();
+        let inst = load(
+            &vm,
+            "function f(ev, ctx) vox.after(1, 'a') vox.after(1, 'a') end",
+        );
+        // Seven pending for this trigger leave one room: the second request is refused.
+        let seven = Who {
+            host: &host,
+            auth: &Authority::World,
+            queued: Queued {
+                trigger: 7,
+                world: 7,
+            },
+        };
+        let msg = run_as(&vm, &inst, &seven, "f", "{}", &event(Kind::Tick, 5), BUDGET)
+            .expect_err("the trigger's queue is full")
+            .to_string();
+        assert!(msg.contains("8 pending"), "{msg}");
+        // Two pending for the world with 255 pending leave one room: the second is refused.
+        let full = Who {
+            host: &host,
+            auth: &Authority::World,
+            queued: Queued {
+                trigger: 0,
+                world: 255,
+            },
+        };
+        let msg = run_as(&vm, &inst, &full, "f", "{}", &event(Kind::Tick, 5), BUDGET)
+            .expect_err("the world's queue is full")
+            .to_string();
+        assert!(msg.contains("256 pending"), "{msg}");
+        // With room to spare, both requests are kept.
+        let room = Who {
+            host: &host,
+            auth: &Authority::World,
+            queued: Queued {
+                trigger: 6,
+                world: 254,
+            },
+        };
+        let (done, _) = run_as(&vm, &inst, &room, "f", "{}", &event(Kind::Tick, 5), BUDGET)
+            .expect("two requests fit");
+        assert_eq!(done.after.len(), 2);
+    }
+
+    #[test]
+    fn script_host_log_keeps_8_lines_of_200_characters() {
+        let vm = fake_vm();
+        let host = FakeHost::default();
+        let inst = load(
+            &vm,
+            "function f(ev, ctx)\n\
+             vox.log(string.rep('a', 300))\n\
+             for i = 1, 8 do vox.log('b') end\n\
+             end",
+        );
+        let done = ok(&vm, &inst, &host, "f", "{}");
+        assert_eq!(done.logs.len(), 8);
+        assert_eq!(done.logs[0].chars().count(), 200);
+        assert_eq!(done.logs[1], "b");
+    }
+
+    #[test]
+    fn script_host_log_strips_control_characters() {
+        let vm = fake_vm();
+        let host = FakeHost::default();
+        let inst = load(&vm, "function f(ev, ctx) vox.log('a\\nb\\tc') end");
+        let done = ok(&vm, &inst, &host, "f", "{}");
+        assert_eq!(done.logs, vec!["abc".to_owned()]);
+        let bad = load(&vm, "function g(ev, ctx) vox.log(5) end");
+        assert!(fails(&vm, &bad, &host, "g", "{}").contains("expected a string"));
+    }
+
+    #[test]
+    fn script_host_vox_is_not_left_by_load() {
+        let vm = fake_vm();
+        let inst = load(&vm, "function f(ev, ctx) end");
+        assert!(inst.env().raw_get::<Value>("vox").expect("a read").is_nil());
+    }
+
+    #[test]
+    fn script_host_whole_numbers_stop_at_2_to_the_53() {
+        let vm = fake_vm();
+        let host = FakeHost::default();
+        let inst = load(
+            &vm,
+            "function f(ev, ctx) vox.props.get(9007199254740994) end",
+        );
+        assert!(fails(&vm, &inst, &host, "f", "{}").contains("whole number"));
+    }
+
+    #[test]
+    fn script_host_state_refuses_a_long_name_before_copying_it() {
+        let vm = fake_vm();
+        let host = FakeHost::default();
+        let inst = load(
+            &vm,
+            "function f(ev, ctx) ctx.state[string.rep('k', 33)] = 1 end",
+        );
+        assert!(fails(&vm, &inst, &host, "f", "{}").contains("Luau name"));
     }
 }
