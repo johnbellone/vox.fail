@@ -350,8 +350,6 @@ pub struct Loaded {
 impl Loaded {
     /// The bytes of the file at logical path `path` (`textures/a.png`), checked against its entry.
     /// Refused if the pack has no such path, or the file is missing or no longer matches.
-    // read when a pack's blocks join the palette (resource-packs.md step R3.4)
-    #[allow(dead_code)]
     pub fn file(&self, path: &str) -> Result<Vec<u8>, String> {
         let e = self
             .verified
@@ -802,6 +800,9 @@ pub struct Resolved {
     pub id: String,
     /// the reference's `urls` (none for an official default)
     pub urls: Vec<String>,
+    /// the block definitions this pack adds to the palette, each named `<pack>:<name>` (see
+    /// [`pack_block_defs`]); empty for the base pack `vox`, whose blocks are the bare names
+    pub blocks: Vec<serde_json::Value>,
 }
 
 /// A resolved pack as a `Welcome` carries it (`PackUse`): the same fields, in the same order.
@@ -814,6 +815,79 @@ pub fn to_use(r: &Resolved) -> PackUse {
         id: r.id.clone(),
         urls: r.urls.clone(),
     }
+}
+
+/// The name of the official base pack. Its blocks are the palette's bare names (block-catalogue
+/// section 1, item 5), already in every palette, so it adds none.
+const BASE_PACK: &str = "vox";
+
+/// The block definitions a loaded pack adds to the palette (resource-packs.md section 7): every
+/// `blocks` file's `blocks` list, each named `<pack>:<name>`. The base pack adds none. A file that
+/// does not read as `{"blocks": [...]}` refuses the pack.
+pub fn pack_block_defs(got: &Loaded) -> Result<Vec<serde_json::Value>, String> {
+    let m = &got.verified.manifest;
+    if m.name == BASE_PACK {
+        return Ok(Vec::new());
+    }
+    let mut defs = Vec::new();
+    for e in m.entries.iter().filter(|e| e.kind == pack::Kind::Blocks) {
+        let bytes = got.file(&e.path)?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", e.path))?;
+        let list = v
+            .get("blocks")
+            .and_then(|b| b.as_array())
+            .ok_or_else(|| format!("{}: no blocks list", e.path))?;
+        defs.extend(list.iter().cloned());
+    }
+    name_blocks(&m.name, defs)
+}
+
+/// Names each block `<pack>:<name>`. A block name is bare in its file and has no `:` (section 7):
+/// one with a `:`, an empty one, or a name listed twice is refused, so a pack can never put a
+/// block in another pack's name space.
+pub fn name_blocks(pack: &str, defs: Vec<serde_json::Value>) -> Result<Vec<serde_json::Value>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(defs.len());
+    for mut d in defs {
+        let bare = d
+            .get("name")
+            .and_then(|n| n.as_str())
+            .ok_or_else(|| format!("{pack}: a block has no name"))?
+            .to_string();
+        if bare.is_empty() || bare.contains(':') || bare.chars().any(char::is_control) {
+            return Err(format!("{pack}: block name {bare:?} is not a bare name (no ':', not empty)"));
+        }
+        let full = format!("{pack}:{bare}");
+        if !seen.insert(full.clone()) {
+            return Err(format!("{pack}: block {bare:?} is listed twice"));
+        }
+        d["name"] = serde_json::Value::String(full);
+        out.push(d);
+    }
+    Ok(out)
+}
+
+/// Appends the names of the packs' blocks to a world's palette, in pack order, each name the
+/// palette does not hold yet. Only the end grows, so every id the palette had keeps its block; a
+/// reopened world, whose stored palette already has these names, gets the same ids again. Returns
+/// how many names were added.
+pub fn add_block_names(palette: &mut Vec<String>, packs: &[Resolved]) -> Result<usize, String> {
+    let mut added = 0;
+    for d in packs.iter().flat_map(|p| p.blocks.iter()) {
+        let Some(name) = d.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        if palette.iter().any(|p| p == name) {
+            continue;
+        }
+        // block ids are u16 and 0 is air, so at most u16::MAX names
+        if palette.len() >= usize::from(u16::MAX) {
+            return Err(format!("the palette is full; {name} has no id"));
+        }
+        palette.push(name.to_string());
+        added += 1;
+    }
+    Ok(added)
 }
 
 /// Whether a world's Settings JSON has a `packs` key.
@@ -988,6 +1062,16 @@ fn open_here(
                 }
             }
         };
+        let blocks = match pack_block_defs(&got) {
+            Ok(b) => b,
+            Err(e) => {
+                if explicit {
+                    return Err(format!("{world}: pack {} does not open: {e}", r.name));
+                }
+                eprintln!("{world}: default pack {} is not loaded ({e}); the world uses its built-in data", r.name);
+                continue;
+            }
+        };
         let v = got.verified;
         resolved.push(Resolved {
             name: v.manifest.name.clone(),
@@ -995,6 +1079,7 @@ fn open_here(
             version: v.manifest.version,
             id: v.id.to_hex(),
             urls: r.urls.clone(),
+            blocks,
         });
         verified.push(v);
     }
@@ -2099,6 +2184,7 @@ mod welcome {
             version: 3,
             id: "cd".repeat(32),
             urls: vec!["https://packs.test/vox".into()],
+            blocks: Vec::new(),
         };
         let u = to_use(&r);
         assert_eq!(
@@ -2338,5 +2424,142 @@ mod list {
             .unwrap_err();
         assert!(err.contains("revoked") && err.contains("acme-castle"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod palette {
+    use super::tests::{official, put, scratch, set_head};
+    use super::*;
+    use crate::{Config, WorldState};
+    use vox_core::auth::SigningKey;
+    use vox_core::pack::{Entry, FORMAT, Kind, Manifest, pack_id, sign};
+
+    /// The `blocks` list of a `{"blocks": [...]}` file, as a pack's file holds it.
+    fn defs(json: &str) -> Vec<serde_json::Value> {
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        v["blocks"].as_array().unwrap().clone()
+    }
+
+    /// A resolved pack that adds the blocks in `json`, named as `open_here` names them.
+    fn resolved_pack(name: &str, json: &str) -> Resolved {
+        Resolved {
+            name: name.into(),
+            publisher: String::new(),
+            version: 1,
+            id: String::new(),
+            urls: Vec::new(),
+            blocks: name_blocks(name, defs(json)).unwrap(),
+        }
+    }
+
+    fn base() -> Vec<String> {
+        vec!["grass".into(), "stone".into(), "dirt".into()]
+    }
+
+    /// Writes a pack of one `blocks.json` file into `folder` and heads it, signed by `key`.
+    fn blocks_pack(folder: &Path, key: &SigningKey, name: &str, body: &[u8]) {
+        let entries = vec![Entry {
+            path: "blocks.json".into(),
+            kind: Kind::Blocks,
+            format: "json".into(),
+            px: 0,
+            len: body.len() as u64,
+            hash: pack_id(body).0,
+        }];
+        let m = Manifest {
+            format: FORMAT,
+            name: name.into(),
+            version: 1,
+            publisher: key.verifying_key().to_bytes(),
+            depends: Vec::new(),
+            entries,
+            mirrors: Vec::new(),
+        };
+        let signed = sign(&m, key);
+        put(folder, &[("blocks.json", body.to_vec())], &signed, pack_id(&signed));
+        set_head(folder, key, name, &signed);
+    }
+
+    #[test]
+    fn a_pack_block_gets_an_id_at_the_end() {
+        let mut p = base();
+        let added = add_block_names(&mut p, &[resolved_pack("vox-castle", r#"{"blocks":[{"name":"tower"}]}"#)]).unwrap();
+        assert_eq!(added, 1);
+        assert_eq!(p, ["grass", "stone", "dirt", "vox-castle:tower"]);
+    }
+
+    #[test]
+    fn older_ids_do_not_move_and_reopening_keeps_them() {
+        let packs = [
+            resolved_pack("vox-castle", r#"{"blocks":[{"name":"tower"},{"name":"wall"}]}"#),
+            resolved_pack("vox-farm", r#"{"blocks":[{"name":"roof"}]}"#),
+        ];
+        let mut p = base();
+        add_block_names(&mut p, &packs).unwrap();
+        // ids are index + 1: the base keeps 1 to 3, and the pack blocks follow in pack order
+        assert_eq!(p, ["grass", "stone", "dirt", "vox-castle:tower", "vox-castle:wall", "vox-farm:roof"]);
+        // a reopened world has the stored palette; the same packs add nothing and move nothing
+        let stored = p.clone();
+        let added = add_block_names(&mut p, &packs).unwrap();
+        assert_eq!(added, 0);
+        assert_eq!(p, stored);
+    }
+
+    #[test]
+    fn a_bare_name_from_a_pack_is_never_added_bare() {
+        let mut p = base();
+        add_block_names(&mut p, &[resolved_pack("vox-castle", r#"{"blocks":[{"name":"tower"}]}"#)]).unwrap();
+        assert!(!p.iter().any(|n| n == "tower"), "{p:?}");
+    }
+
+    #[test]
+    fn a_block_name_with_a_colon_or_no_name_is_refused() {
+        let colon = name_blocks("vox-castle", defs(r#"{"blocks":[{"name":"acme:tower"}]}"#));
+        assert!(colon.unwrap_err().contains("not a bare name"));
+        assert!(name_blocks("vox-castle", defs(r#"{"blocks":[{"name":""}]}"#)).is_err());
+        assert!(name_blocks("vox-castle", defs(r#"{"blocks":[{"tags":[]}]}"#)).is_err());
+    }
+
+    #[test]
+    fn a_block_listed_twice_in_one_pack_is_refused() {
+        let twice = name_blocks("vox-castle", defs(r#"{"blocks":[{"name":"tower"},{"name":"tower"}]}"#));
+        assert!(twice.unwrap_err().contains("listed twice"));
+    }
+
+    /// A world whose folder holds the official `vox` (its blocks are the bare names, so it adds
+    /// none) and `vox-textures` (its `tower` joins as `vox-textures:tower`). Both are defaults, so
+    /// the world needs no settings.
+    fn world_with_packs(tag: &str) -> (PathBuf, PathBuf) {
+        let packs = scratch(tag);
+        let key = official();
+        blocks_pack(&packs, &key, "vox", br#"{"blocks":[{"name":"grass"}]}"#);
+        blocks_pack(&packs, &key, "vox-textures", br#"{"blocks":[{"name":"tower"}]}"#);
+        let db = std::env::temp_dir().join(format!("vox-palette-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&db);
+        fs::create_dir_all(&db).unwrap();
+        (packs, db.join("world.db"))
+    }
+
+    fn open_with(packs: &Path, db: &Path) -> WorldState {
+        let mut c = Config::new(db.to_str().unwrap(), base());
+        c.name = "palette".into();
+        c.packs = Some(packs.to_path_buf());
+        c.official_key = Some(official().verifying_key().to_bytes());
+        WorldState::open(c).unwrap()
+    }
+
+    #[test]
+    fn a_world_appends_its_default_packs_blocks_and_keeps_them_on_reopen() {
+        let (packs, db) = world_with_packs("palette-world");
+        let mut ws = open_with(&packs, &db);
+        assert_eq!(ws.cfg.palette, ["grass", "stone", "dirt", "vox-textures:tower"]);
+        assert_eq!(ws.world.kinds, 4);
+        // the stored palette is written at a flush; the reopened world reads it back
+        ws.flush().unwrap();
+        drop(ws);
+        let again = open_with(&packs, &db);
+        assert_eq!(again.cfg.palette, ["grass", "stone", "dirt", "vox-textures:tower"]);
+        assert_eq!(again.world.kinds, 4);
     }
 }

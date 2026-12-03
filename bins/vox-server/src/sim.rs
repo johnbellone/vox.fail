@@ -165,16 +165,26 @@ impl Rules {
     /// The rules for a palette (`palette[i]` is block `i + 1`). `blocks_json` is `data/blocks.json`;
     /// when it is missing or doesn't parse, the built-in defaults are used (leaves, logs and planks
     /// burn; water is the block named "water").
+    // the server builds its rules with `from_palette_with` (the packs' blocks are in them); this form
+    // is the one the tests use, with no packs
+    #[cfg(test)]
     pub fn from_palette(palette: &[String], blocks_json: Option<&str>) -> Rules {
+        Rules::from_palette_with(palette, blocks_json, &[])
+    }
+
+    /// As [`Rules::from_palette`], with the block definitions of the packs a world opened: each
+    /// is named `<pack>:<name>` (resource-packs.md section 7; `packs::Resolved::blocks`). They are
+    /// read after the base file, so a base name keeps its own rules.
+    pub fn from_palette_with(palette: &[String], blocks_json: Option<&str>, packs: &[serde_json::Value]) -> Rules {
         let parsed: Option<serde_json::Value> = blocks_json.and_then(|t| serde_json::from_str(t).ok());
-        let blocks: &[serde_json::Value] = parsed
+        let base: &[serde_json::Value] = parsed
             .as_ref()
             .and_then(|v| v.get("blocks"))
             .and_then(|b| b.as_array())
             .map_or(&[], |a| a.as_slice());
         // the first entry with a name wins, as the palette's own reader takes it
         let mut by_name: HashMap<&str, &serde_json::Value> = HashMap::new();
-        for b in blocks {
+        for b in base.iter().chain(packs) {
             if let Some(name) = b.get("name").and_then(|n| n.as_str()) {
                 by_name.entry(name).or_insert(b);
             }

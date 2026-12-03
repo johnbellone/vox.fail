@@ -211,6 +211,17 @@ impl WorldState {
             &cfg.name,
             &crate::packs::HttpsFetcher { allow_loopback: cfg.packs_allow_loopback },
         )?;
+        // a pack's blocks join the palette at its end, after every id the world has, so no older id
+        // moves (resource-packs.md section 7; block-catalogue P4.9). The world's block count follows,
+        // and the far field's classes, which are indexed by id, are read again for the longer palette.
+        let added = crate::packs::add_block_names(&mut cfg.palette, &packs)?;
+        world.kinds = cfg.palette.len() as u16;
+        if added > 0
+            && let Some(text) = cfg.blocks_json.as_deref()
+            && let Ok(classes) = vox_core::octree::Classes::from_palette(&cfg.palette, text)
+        {
+            cfg.far_classes = classes;
+        }
         let mut props = props::PropLibrary::load(&cfg.props);
         props.index_all(ents.map.iter().map(|(id, (_, c))| (*id, c)));
         let climate = match meta("climate").and_then(|c| serde_json::from_str::<Climate>(&c).ok()) {
@@ -219,7 +230,8 @@ impl WorldState {
         };
         let weather = weather_from(climate, &set, name_seed(&cfg.name));
         let build_palette = vox_graph::entity::build_palette(&cfg.palette);
-        let mut rules = sim::Rules::from_palette(&cfg.palette, cfg.blocks_json.as_deref());
+        let pack_defs: Vec<serde_json::Value> = packs.iter().flat_map(|p| p.blocks.iter().cloned()).collect();
+        let mut rules = sim::Rules::from_palette_with(&cfg.palette, cfg.blocks_json.as_deref(), &pack_defs);
         let (circuit_rules, circuit_scan) = circuit_rules_for(&cfg);
         let reaction_table = reaction_table_for(&cfg, &rules);
         // fire's wet thresholds come from the table's fire rows (`sim::WET_OUT_ROW`), else the constants
