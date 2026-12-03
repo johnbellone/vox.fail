@@ -415,6 +415,10 @@ pub fn check_put(ctx: &Ctx, old: Option<&Component>, new: &Component) -> Result<
         Component::Prop(p) => Some(prop_cell(p.at)),
         Component::Node(n) => Some(n.at),
         Component::BiomePaint(b) => Some(paint_cell(ctx, b)),
+        Component::Trigger(t) => match &t.watch {
+            crate::trigger::Watch::Box { min, .. } => Some(*min),
+            _ => None,
+        },
         Component::Settings(_) => None,
     };
     if let Some(cell) = cell {
@@ -494,6 +498,10 @@ pub fn check_remove(ctx: &Ctx, old: &Component) -> Result<(), EntityWhy> {
         (Role::Editor, Component::Prop(p)) => Some(prop_cell(p.at)),
         (Role::Editor, Component::Node(n)) => Some(n.at),
         (Role::Editor, Component::BiomePaint(b)) => Some(paint_cell(ctx, b)),
+        (Role::Editor, Component::Trigger(t)) => match &t.watch {
+            crate::trigger::Watch::Box { min, .. } => Some(*min),
+            _ => None,
+        },
     };
     if let Some(cell) = cell {
         check_cell(ctx, cell)?;
