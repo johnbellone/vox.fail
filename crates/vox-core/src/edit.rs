@@ -243,12 +243,18 @@ fn check_footprint(ctx: &Ctx, account: u64, cells: &[Cell]) -> Result<(), Entity
 /// A spawn needs room to stand: the cell under the feet solid, and the character's height
 /// above the feet clear. Only the centre column is checked.
 fn check_standing(ctx: &Ctx, at: [f32; 3]) -> Result<(), EntityWhy> {
+    standing_room(ctx.ground, at)
+}
+
+/// Is there room to stand at `at` (see [`check_standing`])? Its own function so a script's move,
+/// which has no [`Ctx`], judges the same room.
+pub fn standing_room(ground: &dyn Fn(Cell) -> bool, at: [f32; 3]) -> Result<(), EntityWhy> {
     let [x, y, z] = cell_of(at);
-    if !(ctx.ground)([x, y - 1, z]) {
+    if !ground([x, y - 1, z]) {
         return Err(EntityWhy::Blocked);
     }
     let cells = CHARACTER_HEIGHT.ceil() as i32;
-    if (0..cells).any(|dy| (ctx.ground)([x, y + dy, z])) {
+    if (0..cells).any(|dy| ground([x, y + dy, z])) {
         return Err(EntityWhy::Blocked);
     }
     Ok(())
@@ -398,6 +404,24 @@ pub fn check_put(ctx: &Ctx, old: Option<&Component>, new: &Component) -> Result<
         }
     }
 
+    // The owner rule (scripting.md, decision 8). A trigger names the editor who last chose it, and
+    // its rights are that editor's. Pausing (enabled from true to false, nothing else changed) and
+    // a Put that changes nothing keep the owner; any other change, re-enabling included, makes
+    // the editor making it the owner. A builder never gets here: its `_` arm refused the trigger.
+    if let Component::Trigger(t) = new {
+        let kept = match old {
+            Some(Component::Trigger(o))
+                if o == t || (o.enabled && !t.enabled && *t == crate::trigger::Trigger { enabled: false, ..o.clone() }) =>
+            {
+                o.owner
+            }
+            _ => Some(account),
+        };
+        if t.owner != kept {
+            return Err(EntityWhy::NotYours);
+        }
+    }
+
     if let (Role::Editor, Component::Portal(p)) = (ctx.role, new) {
         match &p.to {
             Dest::Url { url, .. } if !valid_url(url) => return Err(EntityWhy::BadDest),
@@ -415,6 +439,10 @@ pub fn check_put(ctx: &Ctx, old: Option<&Component>, new: &Component) -> Result<
         Component::Prop(p) => Some(prop_cell(p.at)),
         Component::Node(n) => Some(n.at),
         Component::BiomePaint(b) => Some(paint_cell(ctx, b)),
+        Component::Trigger(t) => match &t.watch {
+            crate::trigger::Watch::Box { min, .. } => Some(*min),
+            _ => None,
+        },
         Component::Settings(_) => None,
     };
     if let Some(cell) = cell {
@@ -494,6 +522,10 @@ pub fn check_remove(ctx: &Ctx, old: &Component) -> Result<(), EntityWhy> {
         (Role::Editor, Component::Prop(p)) => Some(prop_cell(p.at)),
         (Role::Editor, Component::Node(n)) => Some(n.at),
         (Role::Editor, Component::BiomePaint(b)) => Some(paint_cell(ctx, b)),
+        (Role::Editor, Component::Trigger(t)) => match &t.watch {
+            crate::trigger::Watch::Box { min, .. } => Some(*min),
+            _ => None,
+        },
     };
     if let Some(cell) = cell {
         check_cell(ctx, cell)?;
@@ -642,6 +674,7 @@ pub fn fill_count(min: Cell, max: Cell, mode: FillMode) -> u32 {
 mod tests {
     use super::*;
     use crate::entity::{Axis, Objective, PROP_UNITS_PER_BLOCK, Portal, Prop, Settings, Spawn};
+    use crate::trigger::Trigger;
 
     /// The prop every test places: a catalogue name nobody's world refuses by default.
     const HASH: [u8; 16] = [9; 16];
@@ -1677,5 +1710,112 @@ mod tests {
             }
         }
         assert_eq!(fill_count([0, 0, 0], [63, 63, 63], FillMode::Solid), MAX_FILL_CELLS);
+    }
+
+    /// A trigger on the box at (5, 0, 5), the cell every trigger test's editor reaches.
+    fn trig(owner: Option<u64>, enabled: bool) -> Trigger {
+        use crate::trigger::{On, Watch};
+        Trigger {
+            name: "altar".into(),
+            watch: Watch::Box { min: [5, 0, 5], max: [5, 0, 5] },
+            on: vec![On::Enter],
+            script: [7; 16],
+            func: "on_enter".into(),
+            params: "{}".into(),
+            owner,
+            enabled,
+            off: None,
+        }
+    }
+
+    #[test]
+    fn trigger_builder_is_refused() {
+        let plots = [plot(&[7])];
+        let c = ctx(Role::Builder, Some(7), Some([5.0, 0.0, 5.0]), &plots, &floor);
+        let t = Component::Trigger(trig(Some(7), true));
+        assert_eq!(check_put(&c, None, &t), Err(EntityWhy::NotYours));
+        assert_eq!(check_remove(&c, &t), Err(EntityWhy::NotYours));
+    }
+
+    #[test]
+    fn trigger_editor_put_is_ok() {
+        let plots = [plot(&[])];
+        let c = ctx(Role::Editor, Some(1), Some([5.0, 0.0, 5.0]), &plots, &floor);
+        let t = Component::Trigger(trig(Some(1), true));
+        assert_eq!(check_put(&c, None, &t), Ok(()));
+        assert_eq!(check_remove(&c, &t), Ok(()));
+        // a new trigger must name the placer: nobody else, and not nobody
+        let other = Component::Trigger(trig(Some(2), true));
+        assert_eq!(check_put(&c, None, &other), Err(EntityWhy::NotYours));
+        let nobody = Component::Trigger(trig(None, true));
+        assert_eq!(check_put(&c, None, &nobody), Err(EntityWhy::NotYours));
+    }
+
+    #[test]
+    fn trigger_edit_of_a_level_trigger_re_owns_it() {
+        let plots = [plot(&[])];
+        let c = ctx(Role::Editor, Some(1), Some([5.0, 0.0, 5.0]), &plots, &floor);
+        let old = Component::Trigger(trig(None, true));
+        let mut edited = trig(Some(1), true);
+        edited.params = r#"{"bell":true}"#.into();
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(edited.clone())), Ok(()));
+        // keeping the level's owner (None) after a change is refused
+        let kept_none = Trigger { owner: None, ..edited.clone() };
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(kept_none)), Err(EntityWhy::NotYours));
+        // so is naming another editor
+        let theirs = Trigger { owner: Some(2), ..edited };
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(theirs)), Err(EntityWhy::NotYours));
+    }
+
+    #[test]
+    fn trigger_edit_by_another_editor_re_owns_it() {
+        let plots = [plot(&[])];
+        let c = ctx(Role::Editor, Some(1), Some([5.0, 0.0, 5.0]), &plots, &floor);
+        let old = Component::Trigger(trig(Some(2), true));
+        let mut edited = trig(Some(1), true);
+        edited.func = "on_leave".into();
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(edited)), Ok(()));
+    }
+
+    #[test]
+    fn trigger_re_enable_re_owns_it() {
+        let plots = [plot(&[])];
+        let c = ctx(Role::Editor, Some(1), Some([5.0, 0.0, 5.0]), &plots, &floor);
+        let old = Component::Trigger(trig(Some(2), false));
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(trig(Some(1), true))), Ok(()));
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(trig(Some(2), true))), Err(EntityWhy::NotYours));
+    }
+
+    #[test]
+    fn trigger_pause_keeps_the_owner() {
+        let plots = [plot(&[])];
+        let c = ctx(Role::Editor, Some(1), Some([5.0, 0.0, 5.0]), &plots, &floor);
+        // another editor's trigger: pausing it keeps its owner, so the pauser does not take it over
+        let old = Component::Trigger(trig(Some(2), true));
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(trig(Some(2), false))), Ok(()));
+        // a pause that drops the owner is a change other than pausing, and names no editor
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(trig(None, false))), Err(EntityWhy::NotYours));
+        // a pause that names the pauser changes the owner, so it is an edit that re-owns it
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(trig(Some(1), false))), Ok(()));
+        // a level trigger stays unowned when paused
+        let level = Component::Trigger(trig(None, true));
+        assert_eq!(check_put(&c, Some(&level), &Component::Trigger(trig(None, false))), Ok(()));
+        // pausing and changing anything else at once is an edit, so it re-owns
+        let mut paused_and_edited = trig(Some(1), false);
+        paused_and_edited.func = "on_leave".into();
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(paused_and_edited)), Ok(()));
+        let mut paused_and_edited_kept = trig(Some(2), false);
+        paused_and_edited_kept.func = "on_leave".into();
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(paused_and_edited_kept)), Err(EntityWhy::NotYours));
+    }
+
+    #[test]
+    fn trigger_put_that_changes_nothing_keeps_the_owner() {
+        let plots = [plot(&[])];
+        let c = ctx(Role::Editor, Some(1), Some([5.0, 0.0, 5.0]), &plots, &floor);
+        let old = Component::Trigger(trig(Some(2), true));
+        assert_eq!(check_put(&c, Some(&old), &old), Ok(()));
+        // dropping the owner in a Put that changes nothing else is refused
+        assert_eq!(check_put(&c, Some(&old), &Component::Trigger(trig(None, true))), Err(EntityWhy::NotYours));
     }
 }

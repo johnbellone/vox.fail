@@ -77,6 +77,13 @@ pub enum Restore {
 }
 
 impl WorldState {
+    /// The hashes of the scripts the world holds, sorted as a manifest keeps them.
+    fn script_hashes(&self) -> Vec<vox_format::Hash> {
+        let mut out: Vec<vox_format::Hash> = self.scripts.held().into_iter().map(vox_format::Hash).collect();
+        out.sort();
+        out
+    }
+
     /// The zones to write: all of them, or the ones changed since the last snapshot. Each holds
     /// its chunks and the entities whose position is in it.
     fn zones_to_write(&self, all: bool) -> Result<Vec<Zone>, String> {
@@ -130,14 +137,24 @@ impl WorldState {
     pub(super) fn snapshot(&mut self) -> Result<(), String> {
         self.last_snapshot = Instant::now();
         let Some(snaps) = &self.snaps else { return Ok(()) };
-        if !self.snap_full && self.snap_changed.is_empty() {
+        // a script added or removed with no zone changed is a change too: the manifest names the
+        // scripts the world holds, so it is compared with the last snapshot's
+        let scripts_moved = self.snap_prev.as_ref().is_none_or(|p| p.scripts != self.script_hashes());
+        if !self.snap_full && self.snap_changed.is_empty() && !scripts_moved {
             return Ok(());
         }
         let zones = self.zones_to_write(self.snap_full)?;
         let prev = if self.snap_full { None } else { self.snap_prev.as_ref() };
         let now = unix_now();
         let identity = self.packs.as_ref().and_then(|p| p.identity());
-        let m = match snaps.take_with_packs(prev, &zones, now, self.seq, self.cfg.palette.len() as u16, identity) {
+        // each script's source goes to the store (kept while a snapshot names it, see prune)
+        let mut scripts = Vec::new();
+        for name in self.scripts.held() {
+            let text = self.scripts.script(&name).ok_or("a held script is missing")?;
+            scripts.push(snaps.put_script(text.as_bytes()).map_err(|e| e.to_string())?);
+        }
+        let extra = vox_format::Extra { packs: identity, scripts };
+        let m = match snaps.take_with(prev, &zones, now, self.seq, self.cfg.palette.len() as u16, &extra) {
             Ok(m) => m,
             Err(e) => {
                 // a snapshot builds on the last one's region blobs; if one of those can't be
@@ -181,6 +198,17 @@ impl WorldState {
             Restore::Snapshot(id) => (snaps.get(id).map_err(|e| e.to_string())?, None),
             Restore::At(t) => (snaps.at_or_before(*t).map_err(|e| e.to_string())?.ok_or("no snapshot that early (they're kept a week)")?, Some(*t)),
         };
+        // the snapshot's scripts are read before anything is changed: one that is missing stops the
+        // restore, as a missing zone does
+        if m.scripts.len() > crate::entities::MAX_SCRIPTS {
+            return Err(format!("snapshot {}: more than {} scripts", m.id, crate::entities::MAX_SCRIPTS));
+        }
+        let mut scripts: std::collections::BTreeMap<[u8; 16], String> = std::collections::BTreeMap::new();
+        for h in &m.scripts {
+            let bytes = snaps.script(h).map_err(|e| format!("snapshot {}: {e}", m.id))?;
+            let text = String::from_utf8(bytes).map_err(|_| format!("snapshot {}: script {h:?} isn't UTF-8", m.id))?;
+            scripts.insert(h.0, text);
+        }
         // the merged ids' count, not the base's: a snapshot holds pack ids, and `World::put_chunk`
         // refuses an id past `kinds`
         let kinds = self.world.kinds;
@@ -311,6 +339,13 @@ impl WorldState {
                     .map_err(|e| e.to_string())?;
             }
             t.commit().map_err(|e| e.to_string())?;
+        }
+        // the world's scripts are the snapshot's: a script added since is removed, one removed since
+        // comes back (its row is written by the flush below)
+        // a snapshot without entities (older than entities in snapshots) keeps the world's entities,
+        // so it keeps their scripts too
+        if m.entities {
+            self.scripts.replace_scripts(&scripts)?;
         }
         // the awake set is rebuilt from the restored blocks (no states survive a restore)
         self.rebuild_reactions();

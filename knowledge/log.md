@@ -1,9 +1,14 @@
 ## 2026-12-03
+* **Update** [2026-12-03T14:46:17Z]: Updated concept `decisions/content-packs.md`. — Merged with the block catalogue (owner, 2026-12-03): base ids 1-2047, ranges from 2048; scripts kept
 * **Update** [2026-12-03T13:42:42Z]: Updated concept `decisions/block-catalogue-and-resource-packs.md`. — Merged with main: protocol 17, signed packs renamed
 * **Update** [2026-12-03T13:41:59Z]: Updated concept `decisions/content-packs.md`. — Merged with the block catalogue (owner, 2026-12-03): base ids 1-2047, ranges from 2048
 * **Update** [2026-12-03T04:53:10Z]: Updated concept `decisions/wheels-replace-hotbar.md`. — Partly superseded by decisions/hotbar-returns-reference-controls
 * **Creation** [2026-12-03T04:53:07Z]: Documented concept `decisions/hotbar-returns-reference-controls.md` (Decision: The Hotbar Returns; Controls Follow the Reference Game). — Owner request during the block catalogue branch
 * **Update** [2026-12-03T04:53:07Z]: Updated concept `decisions/block-catalogue-and-resource-packs.md`. — Built on branch feat-hires-block-textures (release 0.4.0): what was built and decided while building
+* **Update** [2026-12-03T13:26:53Z]: Updated concept `decisions/lua-triggers.md`. — Budgets measured in thread CPU time; too-slow rule and the documented bounds (final security review).
+* **Update** [2026-12-03T10:21:57Z]: Updated concept `architecture/wire-protocol.md`. — Protocol 13-17 summarised; 17 adds Component::Trigger, ToServer::Use and EntityWhy::NoSuchScript.
+* **Update** [2026-12-03T10:21:48Z]: Updated concept `decisions/content-packs.md`. — Content packs may now carry Luau scripts and triggers (ADR 0003, scripting.md).
+* **Update** [2026-12-03T10:21:48Z]: Updated concept `decisions/lua-triggers.md`. — Accepted and built on branch feat/lua-scripting (epic vox-n4k); design in docs/design/scripting.md.
 
 ## 2026-12-02
 * **Update** [2026-12-02T11:46:49Z]: Updated concept `decisions/seamless-transitions.md`. — Built and playtested

@@ -1,0 +1,20 @@
+{
+    "def": {
+        "id": "counter",
+        "name": "Counter",
+        "tags": ["device", "furniture"],
+        "pivot": [4, 0, 4],
+        "place": { "on": ["floor"], "footprint": [[0, 0], [1, 0], [0, 1], [1, 1]], "height": 2 },
+        "collide": "footprint",
+        "palette_version": 1
+    },
+    "recipe": {
+        "version": 1, "scale": "prop", "seed": 4, "size": [8, 8, 8],
+        "ops": [
+            { "part": { "name": "case", "from": [1, 0, 1], "to": [6, 5, 6], "mat": "paint", "tone": 1 } },
+            { "part": { "name": "top", "from": [1, 6, 1], "to": [6, 6, 6], "mat": "iron", "tone": 0 } },
+            { "part": { "name": "face", "from": [2, 1, 6], "to": [5, 4, 6], "mat": "black", "tone": 0 } },
+            { "part": { "name": "dial", "from": [3, 2, 6], "to": [4, 3, 6], "mat": "lamp", "tone": 1 } }
+        ]
+    }
+}

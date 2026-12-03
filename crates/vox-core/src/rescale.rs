@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::entity::{Component, Dest, MAX_PAINT_SIDE, MAX_RADIUS};
+use crate::trigger::{MAX_BOX_SIDE, MAX_TRIGGER_COORD, Watch};
 use crate::world::{CHUNK, Cell, Chunk, ChunkKey};
 
 /// Half-metre blocks to [`crate::BLOCK_M`] blocks: each old block is this many new ones along
@@ -110,6 +111,22 @@ pub fn component(c: &Component, k: i32) -> Component {
         Component::BiomePaint(b) => {
             b.at = b.at.map(|v| v.saturating_mul(k));
             b.size = b.size.map(|v| (i64::from(v) * i64::from(k)).clamp(1, i64::from(MAX_PAINT_SIDE)) as u16);
+        }
+        // corners grow like Node.at; a scaled side can pass 64 cells and a corner the cap, so
+        // both are clamped (the order keeps min <= max and every side within 1 to 64)
+        Component::Trigger(t) => {
+            if let Watch::Box { min, max } = &mut t.watch {
+                for axis in 0..3 {
+                    let a = min[axis].saturating_mul(k).clamp(-MAX_TRIGGER_COORD, MAX_TRIGGER_COORD);
+                    let b = max[axis].saturating_mul(k).clamp(-MAX_TRIGGER_COORD, MAX_TRIGGER_COORD);
+                    let (lo, mut hi) = (a.min(b), a.max(b));
+                    if hi - lo + 1 > MAX_BOX_SIDE {
+                        hi = lo + MAX_BOX_SIDE - 1;
+                    }
+                    min[axis] = lo;
+                    max[axis] = hi.min(MAX_TRIGGER_COORD);
+                }
+            }
         }
     }
     c

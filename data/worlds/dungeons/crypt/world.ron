@@ -195,10 +195,21 @@
             ),
             key: None,
         )),
-        Objective((
-            name: "the altar",
-            at: (0.0, 0.0, -16.0),
-            radius: 6.0,
+        Trigger((
+            name: "altar",
+            watch: Box(
+                min: (-6, 0, -22),
+                max: (6, 6, -10),
+            ),
+            on: [
+                Enter,
+            ],
+            script: (212, 170, 245, 13, 221, 89, 41, 30, 240, 36, 69, 25, 154, 205, 50, 132),
+            func: "on_enter",
+            params: "{\"message\":\"The altar hums.\"}",
+            owner: None,
+            enabled: true,
+            off: None,
         )),
     ],
 )

@@ -39,15 +39,33 @@
     "yaw": 180
    }
   ],
-  "objective": {
-   "name": "the altar",
-   "at": [
-    0,
-    0,
-    -16
-   ],
-   "radius": 6
-  }
+  "triggers": [
+   {
+    "name": "altar",
+    "script": "altar",
+    "fn": "on_enter",
+    "watch": {
+     "box": {
+      "from": [
+       -6,
+       0,
+       -22
+      ],
+      "to": [
+       6,
+       6,
+       -10
+      ]
+     }
+    },
+    "on": [
+     "enter"
+    ],
+    "params": {
+     "message": "The altar hums."
+    }
+   }
+  ]
  },
  "boxes": [
   {

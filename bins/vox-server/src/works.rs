@@ -524,7 +524,7 @@ mod use_tests {
     }
 
     fn use_cell(s: &mut WorldState, conn: u64, cell: [i32; 3]) {
-        s.message(conn, ToServer::Use { id: 9, cell });
+        s.message(conn, ToServer::UseBlock { id: 9, cell });
     }
 
     fn drain(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
@@ -753,7 +753,7 @@ mod real_tests {
     }
 
     fn use_cell(s: &mut WorldState, conn: u64, cell: [i32; 3]) {
-        s.message(conn, ToServer::Use { id: 9, cell });
+        s.message(conn, ToServer::UseBlock { id: 9, cell });
     }
 
     /// The cells the messages edited, and the players the edits are under.

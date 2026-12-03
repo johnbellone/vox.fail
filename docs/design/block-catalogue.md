@@ -617,7 +617,7 @@ lower or upper half.
 
 ## 8. Working blocks and circuits (P7)
 
-**What a player does.** A new message `ToServer::Use { id, cell }` (protocol 15; shipped as protocol 17, after main's 15 and 16). The server
+**What a player does.** A new message `ToServer::UseBlock { id, cell }` (protocol 15; shipped as protocol 17, after main's 15 and 16). The server
 checks reach (as an edit does, `Why::TooFar`), that the cell holds a usable block, and rights
 (decided 2026-12-02: doors, gates, trapdoors and buttons may be used by anyone who can
 reach them; levers need the same build rights as an edit, since they change a circuit lastingly;
@@ -817,7 +817,7 @@ identically.
 world's packs). Step P7.1 adds `Use`, `Kind::Charged` and the new reserved player ids under 15
 and does not bump again; it depends on R4.1. If a release is cut between the two, P7.1 bumps to
 16 (signed-packs.md, section 6; shipped as protocol 17, after main's 15 and 16). The doc comment on `PROTOCOL` in `wire.rs` lists each version;
-R4.1 writes the line for 15 and P7.1 extends it: the block catalogue (`ToServer::Use`,
+R4.1 writes the line for 15 and P7.1 extends it: the block catalogue (`ToServer::UseBlock`,
 `Kind::Charged`, shapes in the palette). Older readers skip an unknown
 kind (`Kind::from_u8`), but the protocol check refuses an older protocol anyway, so the server,
 the site's wasm and the desktop client ship together, as for 0.2.
@@ -1309,7 +1309,7 @@ item 5; P4.9).
    Read: `crates/vox-core/src/wire.rs` lines 30-60, 134-200, and its tests that pin message
    numbers; `crates/vox-core/src/state.rs` lines 1-50; sections 8 and 9.
    Change: `crates/vox-core/src/wire.rs` (under `PROTOCOL` 15, which R4.1 set: extend its doc
-   line and do not bump; `ToServer::Use { id, cell }` last; `CIRCUIT_PLAYER` and `REACTION_PLAYER` next to `FIRE_PLAYER`; tests that pin the new
+   line and do not bump; `ToServer::UseBlock { id, cell }` last; `CIRCUIT_PLAYER` and `REACTION_PLAYER` next to `FIRE_PLAYER`; tests that pin the new
    message's number and round trip), `crates/vox-core/src/state.rs` (`Kind::Charged = 6`,
    `from_u8`; a doc line).
    Acceptance: `cargo test -p vox-core` -> ok (`from_u8(6)` is `Charged`, and `from_u8(7)` still
@@ -1332,7 +1332,7 @@ item 5; P4.9).
    `crates/vox-world/src/client/mod.rs` lines 1265-1285 (`edit`: the model for a send with a reach
    check); `docs/design/controls-and-hud.md` (the use action).
    Change: `crates/vox-world/src/client/mod.rs` (`use_block(cell)`: the reach check of `edit`, then
-   `ToServer::Use`), `crates/vox-world/src/client/controls.rs` (a place click on a block that
+   `ToServer::UseBlock`), `crates/vox-world/src/client/controls.rs` (a place click on a block that
    `data/works.json` lists as usable calls `use_block` instead of `edit`; the usable names are in
    the palette's data, not hard-coded). It adds no key: `Place` already means "use what you aim at".
    A separate key would be the lead's decision.

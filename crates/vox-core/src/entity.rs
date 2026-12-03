@@ -259,6 +259,7 @@ pub enum Component {
     Prop(Prop),
     Node(Node),
     BiomePaint(BiomePaint),
+    Trigger(crate::trigger::Trigger),
 }
 
 impl Component {
@@ -272,6 +273,7 @@ impl Component {
             Component::Prop(_) => "vox::Prop",
             Component::Node(_) => "vox::Node",
             Component::BiomePaint(_) => "vox::BiomePaint",
+            Component::Trigger(_) => "vox::Trigger",
         }
     }
 
@@ -285,6 +287,7 @@ impl Component {
             Component::Prop(_) => Prop::VERSION,
             Component::Node(_) => Node::VERSION,
             Component::BiomePaint(_) => BiomePaint::VERSION,
+            Component::Trigger(_) => crate::trigger::Trigger::VERSION,
         }
     }
 
@@ -326,6 +329,7 @@ impl Component {
                 b.biome = strip_control(&b.biome);
                 b.size = b.size.map(|s| s.clamp(1, MAX_PAINT_SIDE));
             }
+            Component::Trigger(t) => t.tidy(),
             Component::Spawn(_) | Component::Settings(_) => {}
         }
     }
@@ -373,7 +377,8 @@ impl Component {
                 }
                 match serde_json::from_str::<serde_json::Value>(&s.json) {
                     Ok(serde_json::Value::Object(map)) => {
-                        if map.contains_key("portals") || map.contains_key("objective") {
+                        // portals, the objective and triggers are entities now, not settings
+                        if map.contains_key("portals") || map.contains_key("objective") || map.contains_key("triggers") {
                             Err(EntityWhy::Invalid)
                         } else {
                             Ok(())
@@ -417,6 +422,7 @@ impl Component {
                 }
                 Ok(())
             }
+            Component::Trigger(t) => t.validate(),
         }
     }
 }
@@ -453,6 +459,8 @@ pub enum EntityWhy {
     /// a prop with nothing under (or behind, or over) it to stand on; last, as the wire numbers
     /// the variants in order
     NoSupport,
+    /// the script it names is not in this world; last, as the wire numbers the variants in order
+    NoSuchScript,
 }
 
 impl std::fmt::Display for EntityWhy {
@@ -472,6 +480,7 @@ impl std::fmt::Display for EntityWhy {
             EntityWhy::Unavailable => "that's not available right now",
             EntityWhy::Invalid => "that isn't a valid value",
             EntityWhy::NoSupport => "it has nothing to stand on",
+            EntityWhy::NoSuchScript => "there's no such script",
         })
     }
 }
@@ -480,7 +489,7 @@ fn finite<const N: usize>(v: &[f32; N]) -> Result<(), EntityWhy> {
     if v.iter().all(|c| c.is_finite()) { Ok(()) } else { Err(EntityWhy::Invalid) }
 }
 
-fn text(s: &str, max: usize) -> Result<(), EntityWhy> {
+pub(crate) fn text(s: &str, max: usize) -> Result<(), EntityWhy> {
     if s.chars().count() > max {
         return Err(EntityWhy::TooBig);
     }
@@ -494,7 +503,7 @@ fn tidy_size(c: f32, default: f32) -> f32 {
     crate::portal::clamp_side(c)
 }
 
-fn strip_control(s: &str) -> String {
+pub(crate) fn strip_control(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 

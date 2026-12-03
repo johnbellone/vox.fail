@@ -10,6 +10,7 @@ Player help for Vox: how to get in, play, build and get out of trouble.
 - [The editor](editor.md): changing a world in place, with portals, props and undo.
 - [Worlds](worlds.md): Limbo, the yard, the islands, the Dark Sea, orbit and the Crypt, and the
   doorways between them.
+- [Scripting a world](scripting.md): triggers in Luau, for world owners and pack authors.
 - [Accounts](accounts.md): sign-in, characters and your launch code.
 - [Avatar](avatar.md): the streaming avatar app.
 - [Launcher](launcher.md): installing and starting Vox outside Steam, signing in and profiles.

@@ -35,6 +35,7 @@ type Overlay<'w> = (
     Option<ResMut<'w, crate::editor::EditorOutbox>>,
     Option<Res<'w, crate::blocks::Blocks>>,
     Option<ResMut<'w, crate::wheel::ShapeMenu>>,
+    Option<Res<'w, crate::entities::WorldEntities>>,
 );
 
 /// The most a player is pushed by the others, in blocks a second (1 m/s), and the overlap it
@@ -102,6 +103,16 @@ fn placed_cell(h: Hit) -> Cell {
     [h.cell[0] + h.normal[0], h.cell[1] + h.normal[1], h.cell[2] + h.normal[2]]
 }
 
+/// What a fresh press of Place does with the hit of the aim: a prop within reach is used (its id
+/// is returned, and the press places nothing); anything else is a placement, as before. Pure, so
+/// the choice is tested on its own. `prop_in_reach` says whether a prop is within [`REACH`].
+pub fn use_or_place(hit: Option<crate::editor::pick::Hit>, prop_in_reach: impl Fn(vox_core::entity::EntityId) -> bool) -> Option<vox_core::entity::EntityId> {
+    match hit {
+        Some(crate::editor::pick::Hit::Entity { id, .. }) if prop_in_reach(id) => Some(id),
+        _ => None,
+    }
+}
+
 /// The push (blocks a second, horizontal) the other players give `me` (id `my_id`): each one's
 /// `push_apart`, summed and capped at [`PUSH_MAX`]. Positions are in blocks. The lower id breaks
 /// a tie when two stand on the same spot, so they part instead of moving together.
@@ -154,7 +165,7 @@ pub fn controls(
     overlay: Overlay<'_>,
     mut editor: Option<ResMut<crate::editor::EditorState>>,
 ) {
-    let (wheels, props, plant_cells, editor_view, mut outbox, blocks, mut shapes) = overlay;
+    let (wheels, props, plant_cells, editor_view, mut outbox, blocks, mut shapes, world_entities) = overlay;
     let pal = blocks.as_ref().and_then(|b| b.palette.as_ref());
     // a wheel open has the mouse and the right stick, and you stand still while you choose
     let wheel_open = wheels.as_ref().is_some_and(|q| q.is_open());
@@ -365,8 +376,9 @@ pub fn controls(
     // (holding the button and looking round must not sweep blocks away)
     let turned = actions.mouse_delta.length() * settings.mouse_look * w.captured as i32 as f32
         + actions.look_stick.length() * settings.stick_look * dt;
-    // `place_press`: the place click is a press (or a discrete click), not a held button's repeat
-    let (mut place, mut remove, mut place_press) = (false, false, false);
+    let (mut place, mut remove) = (false, false);
+    // whether this frame's place is a press and not a repeat of a held button: Use happens once per press
+    let mut press_place = false;
     if wheel_open {
         // a wheel's choosing is not building; a button held as it closes doesn't count
         repeat.held = None;
@@ -377,8 +389,8 @@ pub fn controls(
         // and not when the press moved
         let click = if view_on { mouse.just_released(MouseButton::Right) && !view_dragged } else { clicked.1 };
         place = click && !shift;
-        place_press = place;
         remove = click && shift;
+        press_place = place;
     } else if !swallowed {
         let mut held = (actions.pressed(A::Break), actions.pressed(A::Place));
         let mut just = (actions.just_pressed(A::Break), actions.just_pressed(A::Place));
@@ -389,7 +401,7 @@ pub fn controls(
             just.0 = false;
         }
         (remove, place) = repeat.step(held, just, now, turned);
-        place_press = place && just.1;
+        press_place = place && just.1;
     }
     // in the editor's view a middle press that became a pan is not a pick: the pick counts on the release
     let pick = if view_on { actions.just_released(A::Pick) && !view_dragged } else { actions.just_pressed(A::Pick) };
@@ -558,27 +570,44 @@ pub fn controls(
                 d2 <= REACH * REACH
             }
     };
-    w.target = if diablo || view_on {
+    // the ray the aim goes along (origin and direction, in blocks) and how far it reaches
+    let aim: Option<(Vec3, Vec3, f32)> = if diablo || view_on {
         let from_pad = pad_active || cursor_at.is_none();
         if from_pad {
             let ahead = Vec3::new(w.yaw.sin(), 0.0, w.yaw.cos());
-            let o = head;
-            let d = (ahead * 2.2 - Vec3::Y * 1.6).normalize();
-            ray::raycast_shaped(pick_boxes(&w, pal), o.to_array(), d.to_array(), vox_core::in_blocks(4.0))
-        } else if let Some((o, d)) = w.pick {
-            ray::raycast_shaped(pick_boxes(&w, pal), o.to_array(), d.to_array(), crate::editor::pick::PICK_REACH).filter(in_reach)
+            Some((head, (ahead * 2.2 - Vec3::Y * 1.6).normalize(), vox_core::in_blocks(4.0)))
         } else {
-            None
+            w.pick.map(|(o, d)| (o, d, crate::editor::pick::PICK_REACH))
         }
     } else {
         let f = facing(w.cam_yaw, w.cam_pitch);
         let cam = w.cam_at / size;
         // start the ray level with the head, so blocks between the camera and you don't count
         let start = cam + f * (head - cam).dot(f).max(0.0);
-        ray::raycast_shaped(pick_boxes(&w, pal), start.to_array(), f.to_array(), REACH + vox_core::in_blocks(2.0)).filter(in_reach)
+        Some((start, f, REACH + vox_core::in_blocks(2.0)))
     };
+    // (the pad's ray is 4 m, well inside REACH, so the reach filter only matters for the others)
+    // a shaped block (a slab, a post) is hit where its boxes are, not as a whole cube
+    w.target = aim.and_then(|(o, d, max)| ray::raycast_shaped(pick_boxes(&w, pal), o.to_array(), d.to_array(), max)).filter(in_reach);
     w.target = w.target.filter(|h| may_target(w.view.confirmed.bounds, h.cell));
-    if let Some(h) = w.target {
+    // Use wins over placing: a fresh press of Place whose nearest hit is a prop within reach uses
+    // it and places nothing. A held Place repeats placement only. Edit mode is building, so its
+    // place click always places a block, even beside a prop (the player's Use is not for the editor).
+    let use_id = match (aim, place && press_place && !remove && !edit, world_entities.as_deref()) {
+        (Some((o, d, max)), true, Some(ents)) => {
+            let props = ents.prop_boxes();
+            let hit = crate::editor::pick::pick(o.to_array(), d.to_array(), max, |c| w.pick_solid_at(c), &[], &props);
+            // the prop's box centre, as the eye's distance, the same reach as a block
+            let reach = |id: vox_core::entity::EntityId| {
+                props.iter().any(|(i, b)| *i == id && ((Vec3::from(b.min) + Vec3::from(b.max)) * 0.5).distance(head) <= REACH)
+            };
+            use_or_place(hit, reach)
+        }
+        _ => None,
+    };
+    if let Some(id) = use_id {
+        w.use_prop(id);
+    } else if let Some(h) = w.target {
         if remove {
             // edit mode's brush breaks by a fill; otherwise the block is edited as it always was
             if !crate::editor::fill::brush_click(&w, editor.as_deref_mut(), outbox.as_deref_mut(), h.cell, h.normal, false, 0) {
@@ -587,7 +616,7 @@ pub fn controls(
         } else if place && !edit && !down && pal.and_then(|p| p.def(w.local(w.view.get(h.cell)))).is_some_and(|d| d.usable) {
             // a usable block (a door, a lever) is used by a press, never built against; holding
             // the button does not toggle it again. Sneak to build against it instead.
-            if place_press {
+            if press_place {
                 w.use_block(h.cell);
             }
         } else if place && !may_target(w.view.confirmed.bounds, placed_cell(h)) {
@@ -1005,5 +1034,21 @@ mod tests {
             vy = fall_step(vy, Falling::default(), 1.0, 0.05, size);
         }
         assert!((vy - (-22.0 * 0.5 / size)).abs() < 1e-3, "vy {vy}");
+    }
+
+    #[test]
+    fn use_wins_over_placing_only_for_a_prop_in_reach() {
+        use crate::editor::pick::Hit;
+        use vox_core::entity::EntityId;
+        let prop = |id: u32| Hit::Entity { id: EntityId(id), dist: 2.0 };
+        let block = Hit::Block { cell: [1, 2, 3], face: [0, 1, 0] };
+        let near = |id: EntityId| id == EntityId(4);
+        // a prop in reach is used, and nothing is placed
+        assert_eq!(super::use_or_place(Some(prop(4)), near), Some(EntityId(4)));
+        // a prop out of reach is not used: the press places as before
+        assert_eq!(super::use_or_place(Some(prop(5)), near), None);
+        // a block is placed, and nothing is aimed at places nothing to use
+        assert_eq!(super::use_or_place(Some(block), near), None);
+        assert_eq!(super::use_or_place(None, near), None);
     }
 }

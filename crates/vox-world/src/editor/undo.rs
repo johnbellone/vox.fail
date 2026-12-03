@@ -156,7 +156,8 @@ pub fn may_pass_later(why: EntityWhy) -> bool {
         | EntityWhy::NoSuchProp
         | EntityWhy::Changed
         | EntityWhy::Invalid
-        | EntityWhy::NoSupport => false,
+        | EntityWhy::NoSupport
+        | EntityWhy::NoSuchScript => false,
     }
 }
 
@@ -673,12 +674,13 @@ mod tests {
             EntityWhy::Unavailable => 11,
             EntityWhy::Invalid => 12,
             EntityWhy::NoSupport => 13,
+            EntityWhy::NoSuchScript => 14,
         }
     }
 
     #[test]
     fn every_reason_is_classified() {
-        let table: [(EntityWhy, bool); 14] = [
+        let table: [(EntityWhy, bool); 15] = [
             (EntityWhy::NotYours, false),
             (EntityWhy::Outside, false),
             (EntityWhy::TooFar, true),
@@ -693,6 +695,7 @@ mod tests {
             (EntityWhy::Unavailable, true),
             (EntityWhy::Invalid, false),
             (EntityWhy::NoSupport, false),
+            (EntityWhy::NoSuchScript, false),
         ];
         for (i, (why, pass)) in table.iter().enumerate() {
             assert_eq!(row(*why), i, "{why:?} is listed in the wrong row");

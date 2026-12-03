@@ -845,6 +845,12 @@ impl WorldClient {
         self.send(&ToServer::Respawn);
     }
 
+    /// Uses the prop you aim at (`ToServer::Use`, scripting.md): the world checks it is within reach
+    /// and raises its triggers' `use` events. The caller sends it once per press, never on a repeat.
+    pub fn use_prop(&self, prop: vox_core::entity::EntityId) {
+        self.send(&ToServer::Use { prop });
+    }
+
     fn send(&self, m: &ToServer) {
         if let Some(l) = &self.link {
             l.send(wire::encode(m));
@@ -1747,7 +1753,7 @@ impl WorldClient {
             return None;
         }
         let id = self.view.get(cell);
-        (id != 0).then_some(ToServer::Use { id, cell })
+        (id != 0).then_some(ToServer::UseBlock { id, cell })
     }
 
     /// Use the block at `cell` (a door, a lever): sent to the server, which checks the rest.
@@ -2139,7 +2145,7 @@ mod tests {
         w.view.confirmed.set([2, 0, 0], 2);
         w.view.confirmed.set([60, 0, 0], 1);
         assert_eq!(w.use_message([60, 0, 0]), None, "too far sends nothing");
-        assert_eq!(w.use_message([2, 0, 0]), Some(ToServer::Use { id: 2, cell: [2, 0, 0] }), "the server's id");
+        assert_eq!(w.use_message([2, 0, 0]), Some(ToServer::UseBlock { id: 2, cell: [2, 0, 0] }), "the server's id");
         assert_eq!(w.use_message([0, 5, 0]), None, "air is not used");
     }
 
