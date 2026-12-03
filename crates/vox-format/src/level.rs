@@ -5,6 +5,8 @@
 //! world.ron          name, about, bounds, the block palette by name, settings, entities
 //! zones/0_0.blocks   the blocks of zone 0,0 (chunk columns 0..16, 0..16), a zone blob
 //! zones/-1_0.blocks  and so on; a zone with no blocks has no file
+//! scripts/<hash>.luau  a script a trigger names (its hash is the trigger's `script`); a level
+//!                      with no triggers has none
 //! ```
 //!
 //! RON is for the readable part: a person can open `world.ron` and see the name, the palette
@@ -19,7 +21,7 @@
 //! give the same blocks and entities. The folder functions use the file system, so they are
 //! not built for wasm32.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,7 +33,8 @@ use vox_core::{
 };
 
 use crate::{
-    Error,
+    Error, script,
+    store::Hash,
     zone::{Zone, ZoneKey, zone_of},
 };
 
@@ -69,6 +72,12 @@ const PLANET_FILE: &str = "planet.ron";
 /// Most places a planet's `world.ron` may list (the planet takes at most this many).
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_PLACES: usize = 64;
+/// The folder of scripts beside `world.ron`: a script is `scripts/<hash>.luau`.
+#[cfg(not(target_arch = "wasm32"))]
+const SCRIPTS_DIR: &str = "scripts";
+/// The extension of a script's file name.
+#[cfg(not(target_arch = "wasm32"))]
+const SCRIPT_EXT: &str = ".luau";
 
 /// What a world folder's `world.ron` says. Blocks are not here: they are in the zones.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -134,6 +143,9 @@ pub struct Level {
     /// A planet's numbers, from `planet.ron` (the defaults when the file is absent). `None` for
     /// a world with no planet generator.
     pub params: Option<Params>,
+    /// The scripts the level's triggers name, by the hash of their source (the trigger's `script`).
+    /// Written to `scripts/<hash>.luau`. Empty for a level with no triggers.
+    pub scripts: BTreeMap<Hash, String>,
 }
 
 impl Level {
@@ -141,6 +153,43 @@ impl Level {
     /// looked up in (`vox_core::palette_names` of `data/blocks.json`); the folder keeps all of
     /// it, so its ids match the JSON's.
     pub fn from_json(text: &str, palette: &[String]) -> Result<Level, Error> {
+        // a level with triggers is refused here (its entities need their scripts): use from_json_in
+        let components = json_level::entities(text).map_err(Error)?;
+        Self::from_components(text, palette, components, BTreeMap::new())
+    }
+
+    /// As [`Level::from_json`], for a level whose triggers name scripts: each script a trigger
+    /// names is read from `scripts_dir` (a level's `<stem>.scripts/`, scripting.md, Level files),
+    /// checked and hashed. A missing or bad script is an error that names it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_json_in(text: &str, palette: &[String], scripts_dir: &Path) -> Result<Level, Error> {
+        let v: Value = serde_json::from_str(text).map_err(|e| Error(e.to_string()))?;
+        let mut hashes: BTreeMap<String, Hash> = BTreeMap::new();
+        let mut scripts = BTreeMap::new();
+        if let Some(list) = v.get("world").and_then(|w| w.get("triggers")) {
+            for t in vox_core::trigger::parse_level(list).map_err(Error)? {
+                if hashes.contains_key(&t.script) {
+                    continue;
+                }
+                let source = read_script(scripts_dir, &t.script)?;
+                let h = script::hash(&source);
+                hashes.insert(t.script, h);
+                let source = String::from_utf8(source).map_err(|_| Error("a script isn't UTF-8".into()))?;
+                scripts.insert(h, source);
+            }
+        }
+        let resolve = |stem: &str| hashes.get(stem).map(|h| h.0).ok_or_else(|| format!("no script `{stem}`"));
+        let components = json_level::entities_with(text, &resolve).map_err(Error)?;
+        Self::from_components(text, palette, components, scripts)
+    }
+
+    /// The level from its entities (as `vox_core::level` gives them) and its scripts.
+    fn from_components(
+        text: &str,
+        palette: &[String],
+        components: Vec<Component>,
+        scripts: BTreeMap<Hash, String>,
+    ) -> Result<Level, Error> {
         let v: Value = serde_json::from_str(text).map_err(|e| Error(e.to_string()))?;
         let text_of = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let bounds = json_level::bounds(text);
@@ -151,7 +200,7 @@ impl Level {
         // the settings are one of the entities, and go to their own field
         let mut settings = Value::Object(serde_json::Map::new());
         let mut entities = Vec::new();
-        for c in json_level::entities(text).map_err(Error)? {
+        for c in components {
             match c {
                 Component::Settings(s) => {
                     settings = serde_json::from_str(&s.json).map_err(|e| Error(format!("settings: {e}")))?;
@@ -176,20 +225,18 @@ impl Level {
             })
             .collect();
 
-        Ok(Level {
-            file: WorldFile {
-                name: text_of("name"),
-                about: text_of("about"),
-                bounds,
-                palette: palette.to_vec(),
-                settings,
-                entities,
-                generator: None,
-                places: Vec::new(),
-            },
-            zones,
-            params: None,
-        })
+        let file = WorldFile {
+            name: text_of("name"),
+            about: text_of("about"),
+            bounds,
+            palette: palette.to_vec(),
+            settings,
+            entities,
+            generator: None,
+            places: Vec::new(),
+        };
+        check_scripts(&file, &scripts)?;
+        Ok(Level { file, zones, params: None, scripts })
     }
 
     /// The world's size, if it gave one.
@@ -285,6 +332,8 @@ impl Level {
     /// `zones/` that this level doesn't have are removed, so the folder is this level after.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn write_dir(&self, dir: &Path) -> Result<(), Error> {
+        // what is written must read back: the same check as reading
+        check_scripts(&self.file, &self.scripts)?;
         let zones_dir = dir.join(ZONES_DIR);
         fs::create_dir_all(&zones_dir)?;
         // planet.ron belongs to a planet and only to one: what is written must read back the same
@@ -324,6 +373,33 @@ impl Level {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(BLOCKS_EXT) && !keep.contains(&name) {
                 fs::remove_file(entry.path())?;
+            }
+        }
+        // each script is written under its hash. Everything else in scripts/ goes too: read_dir
+        // refuses any file a trigger doesn't name, so a stray file (a backup, .DS_Store) would
+        // leave the folder unreadable.
+        let scripts_dir = dir.join(SCRIPTS_DIR);
+        if !self.scripts.is_empty() {
+            fs::create_dir_all(&scripts_dir)?;
+        }
+        let mut keep_scripts = BTreeSet::new();
+        for (h, source) in &self.scripts {
+            let name = format!("{}{SCRIPT_EXT}", h.hex());
+            fs::write(scripts_dir.join(&name), source)?;
+            keep_scripts.insert(name);
+        }
+        if scripts_dir.is_dir() {
+            for entry in fs::read_dir(&scripts_dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if keep_scripts.contains(&name) {
+                    continue;
+                }
+                if entry.file_type()?.is_dir() {
+                    fs::remove_dir_all(entry.path())?;
+                } else {
+                    fs::remove_file(entry.path())?;
+                }
             }
         }
         Ok(())
@@ -476,7 +552,9 @@ impl Level {
             zones.push(zone);
         }
         zones.sort_by_key(|z| z.key);
-        Ok(Level { file, zones, params })
+        let scripts = read_scripts(dir, &file)?;
+        check_scripts(&file, &scripts)?;
+        Ok(Level { file, zones, params, scripts })
     }
 }
 
@@ -554,6 +632,93 @@ fn is_folder_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// The scripts a level's triggers name, checked as values from a folder are: each trigger's script
+/// is in `scripts`, each script is named by a trigger, each passes [`script::check`], and each
+/// hashes to the name it is kept under. No more scripts than a level may have triggers.
+fn check_scripts(file: &WorldFile, scripts: &BTreeMap<Hash, String>) -> Result<(), Error> {
+    let most = vox_core::trigger::MAX_LEVEL_TRIGGERS;
+    if scripts.len() > most {
+        return Err(Error(format!("{} scripts: a level has at most {most} triggers", scripts.len())));
+    }
+    let mut named = BTreeSet::new();
+    for c in &file.entities {
+        if let Component::Trigger(t) = c {
+            let h = Hash(t.script);
+            if !scripts.contains_key(&h) {
+                return Err(Error(format!(
+                    "trigger \"{}\" names script {}, which the level does not have",
+                    t.name,
+                    h.hex()
+                )));
+            }
+            named.insert(h);
+        }
+    }
+    for (h, source) in scripts {
+        if !named.contains(h) {
+            return Err(Error(format!("script {} is named by no trigger", h.hex())));
+        }
+        script::check(source.as_bytes()).map_err(|e| Error(format!("script {}: {e}", h.hex())))?;
+        if script::hash(source.as_bytes()) != *h {
+            return Err(Error(format!("script {} does not hash to its name", h.hex())));
+        }
+    }
+    Ok(())
+}
+
+/// The source of a level's script `<stem>.luau` in `dir` (the level's `<stem>.scripts/`), read
+/// with the cap a script may have, and checked. The error names the script.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_script(dir: &Path, stem: &str) -> Result<Vec<u8>, Error> {
+    let path = dir.join(format!("{stem}{SCRIPT_EXT}"));
+    let source = read_capped(&path, script::MAX_SCRIPT as u64)
+        .map_err(|e| Error(format!("script `{stem}` ({}): {e}", path.display())))?;
+    script::check(&source).map_err(|e| Error(format!("script `{stem}`: {e}")))?;
+    Ok(source)
+}
+
+/// The scripts in a folder's `scripts/`, by hash: one `<hash>.luau` for each script a trigger
+/// names. Each is read with the script cap, checked, and kept only if it hashes to its name. A
+/// file that no trigger names is refused, so the folder is the level it reads as.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_scripts(dir: &Path, file: &WorldFile) -> Result<BTreeMap<Hash, String>, Error> {
+    let named: BTreeSet<Hash> = file
+        .entities
+        .iter()
+        .filter_map(|c| match c {
+            Component::Trigger(t) => Some(Hash(t.script)),
+            _ => None,
+        })
+        .collect();
+    let most = vox_core::trigger::MAX_LEVEL_TRIGGERS;
+    if named.len() > most {
+        return Err(Error(format!("{} scripts: a level has at most {most} triggers", named.len())));
+    }
+    let name_of = |h: &Hash| format!("{}{SCRIPT_EXT}", h.hex());
+    let scripts_dir = dir.join(SCRIPTS_DIR);
+    if scripts_dir.is_dir() {
+        for entry in fs::read_dir(&scripts_dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !named.iter().any(|h| name_of(h) == name) {
+                return Err(Error(format!("{SCRIPTS_DIR}/{name} is not a script a trigger names")));
+            }
+        }
+    }
+    let mut scripts = BTreeMap::new();
+    for h in &named {
+        let name = name_of(h);
+        let bytes = read_capped(&scripts_dir.join(&name), script::MAX_SCRIPT as u64)
+            .map_err(|e| Error(format!("{SCRIPTS_DIR}/{name}: {e}")))?;
+        script::check(&bytes).map_err(|e| Error(format!("{SCRIPTS_DIR}/{name}: {e}")))?;
+        if script::hash(&bytes) != *h {
+            return Err(Error(format!("{SCRIPTS_DIR}/{name} holds other source than its name gives")));
+        }
+        let source = String::from_utf8(bytes).map_err(|_| Error(format!("{SCRIPTS_DIR}/{name} isn't UTF-8")))?;
+        scripts.insert(*h, source);
+    }
+    Ok(scripts)
 }
 
 /// The numbers in `planet.ron`, or the generator's defaults when the folder has no such file.
@@ -680,7 +845,9 @@ mod tests {
             let text = fs::read_to_string(&path).unwrap();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let started = std::time::Instant::now();
-            let level = Level::from_json(&text, &pal).unwrap_or_else(|e| panic!("{name}: {e}"));
+            // a level's triggers name scripts in its `<stem>.scripts/` folder (as vox-convert reads them)
+            let scripts = path.with_file_name(format!("{}.scripts", path.file_stem().unwrap().to_string_lossy()));
+            let level = Level::from_json_in(&text, &pal, &scripts).unwrap_or_else(|e| panic!("{name}: {e}"));
             let dir = TempDir::new(&name);
             level.write_dir(&dir.0).unwrap_or_else(|e| panic!("{name}: {e}"));
             let back = Level::read_dir(&dir.0).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -704,7 +871,12 @@ mod tests {
             back.fill(&mut from_dir, &pal).unwrap();
             same_blocks(&direct, &from_dir);
 
-            assert_eq!(back.components(), json_level::entities(&text).unwrap(), "{name}: components");
+            // a trigger's script is the hash of its file, which `from_json_in` took the same way
+            let resolve = |stem: &str| -> Result<[u8; 16], String> {
+                let src = fs::read(scripts.join(format!("{stem}.luau"))).map_err(|e| e.to_string())?;
+                Ok(script::hash(&src).0)
+            };
+            assert_eq!(back.components(), json_level::entities_with(&text, &resolve).unwrap(), "{name}: components");
             // a converted level is not a planet, so its folder says nothing of one
             assert!(back.params.is_none() && back.file.generator.is_none() && back.file.places.is_empty(), "{name}: planet keys");
             assert_eq!(back.file.name, serde_json::from_str::<Value>(&text).unwrap()["name"].as_str().unwrap_or(""));
@@ -778,6 +950,7 @@ mod tests {
             },
             zones: vec![zone],
             params: None,
+            scripts: BTreeMap::new(),
         };
         let dir = TempDir::new("crafted-chunk");
         level.write_dir(&dir.0).unwrap();
@@ -808,6 +981,7 @@ mod tests {
             },
             zones: Vec::new(),
             params: None,
+            scripts: BTreeMap::new(),
         };
         level.write_dir(&dir.0).unwrap();
         let err = Level::read_dir(&dir.0).unwrap_err();
@@ -946,5 +1120,98 @@ mod tests {
         let level = home_copy_with(&dir, &format!("version: {now}"), &format!("version: {next}")).unwrap();
         let err = level.planet(&worlds_dir()).unwrap_err();
         assert!(err.0.contains(&format!("planet version {next}")), "{err}");
+    }
+
+    /// A level with one trigger that names the script `altar`, as scripting.md's example has it.
+    const ALTAR_LEVEL: &str = r#"{"name": "altar level", "world": {"triggers": [{"name": "altar",
+        "script": "altar", "fn": "on_enter", "watch": {"box": {"from": [-6, 0, -22], "to": [6, 6, -10]}},
+        "on": ["enter"], "params": {"message": "The altar hums."}}]}, "boxes": []}"#;
+    const ALTAR_SRC: &str = "function on_enter(who)\n\treturn who\nend\n";
+
+    /// The folder `altar.scripts/` beside the level `altar-level.json`, with `altar.luau` in it.
+    fn altar_scripts(dir: &TempDir) -> PathBuf {
+        let scripts = dir.0.join("altar-level.scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        fs::write(scripts.join("altar.luau"), ALTAR_SRC).unwrap();
+        scripts
+    }
+
+    #[test]
+    fn a_level_with_a_script_round_trips_through_its_folder() {
+        let pal = palette();
+        let dir = TempDir::new("level-script-round-trip");
+        let level = Level::from_json_in(ALTAR_LEVEL, &pal, &altar_scripts(&dir)).unwrap();
+        let hash = script::hash(ALTAR_SRC.as_bytes());
+        assert_eq!(level.scripts.len(), 1);
+        assert_eq!(level.scripts.get(&hash).map(String::as_str), Some(ALTAR_SRC));
+        assert!(level.file.entities.iter().any(|c| matches!(c, Component::Trigger(t) if t.script == hash.0)));
+
+        let out = TempDir::new("level-script-round-trip-out");
+        level.write_dir(&out.0).unwrap();
+        assert!(out.0.join(SCRIPTS_DIR).join(format!("{}.luau", hash.hex())).is_file());
+        assert_eq!(Level::read_dir(&out.0).unwrap(), level);
+    }
+
+    #[test]
+    fn writing_a_level_clears_stray_files_from_its_scripts_folder() {
+        let dir = TempDir::new("level-script-stray");
+        let level = Level::from_json_in(ALTAR_LEVEL, &palette(), &altar_scripts(&dir)).unwrap();
+        let out = TempDir::new("level-script-stray-out");
+        let scripts = out.0.join(SCRIPTS_DIR);
+        fs::create_dir_all(scripts.join("backup.d")).unwrap();
+        fs::write(scripts.join(".DS_Store"), "x").unwrap();
+        level.write_dir(&out.0).unwrap();
+        assert!(!scripts.join(".DS_Store").exists());
+        assert!(!scripts.join("backup.d").exists());
+        assert_eq!(Level::read_dir(&out.0).unwrap(), level);
+    }
+
+    #[test]
+    fn a_level_with_a_missing_script_names_it() {
+        let dir = TempDir::new("level-script-missing");
+        fs::create_dir_all(&dir.0).unwrap();
+        let err = Level::from_json_in(ALTAR_LEVEL, &palette(), &dir.0).unwrap_err();
+        assert!(err.0.contains("altar"), "{err}");
+    }
+
+    #[test]
+    fn a_tampered_script_is_refused_on_read() {
+        let dir = TempDir::new("level-script-tampered");
+        let level = Level::from_json_in(ALTAR_LEVEL, &palette(), &altar_scripts(&dir)).unwrap();
+        let out = TempDir::new("level-script-tampered-out");
+        level.write_dir(&out.0).unwrap();
+        let hex = script::hash(ALTAR_SRC.as_bytes()).hex();
+        let path = out.0.join(SCRIPTS_DIR).join(format!("{hex}.luau"));
+
+        // other source under the same name: the hash no longer matches
+        fs::write(&path, "function on_enter(who)\n\treturn 'changed'\nend\n").unwrap();
+        let err = Level::read_dir(&out.0).unwrap_err();
+        assert!(err.0.contains(&hex), "{err}");
+
+        // a control character is refused by the script check, before the hash
+        fs::write(&path, "bad\0").unwrap();
+        let err = Level::read_dir(&out.0).unwrap_err();
+        assert!(err.0.contains("control"), "{err}");
+
+        // a script no trigger names is refused, even a good one
+        fs::write(&path, ALTAR_SRC).unwrap();
+        let stray = "0".repeat(32);
+        fs::write(out.0.join(SCRIPTS_DIR).join(format!("{stray}.luau")), ALTAR_SRC).unwrap();
+        let err = Level::read_dir(&out.0).unwrap_err();
+        assert!(err.0.contains(&stray), "{err}");
+    }
+
+    #[test]
+    fn a_level_without_triggers_has_no_scripts() {
+        let text = r#"{"name": "plain", "boxes": [{ "block": "stone", "from": [0, 0, 0], "to": [2, 2, 2] }]}"#;
+        // no scripts folder is read when no trigger names one
+        let none = TempDir::new("level-no-scripts");
+        let level = Level::from_json_in(text, &palette(), &none.0).unwrap();
+        assert!(level.scripts.is_empty());
+        let dir = TempDir::new("level-no-triggers-out");
+        level.write_dir(&dir.0).unwrap();
+        assert!(!dir.0.join(SCRIPTS_DIR).exists());
+        assert_eq!(Level::read_dir(&dir.0).unwrap(), level);
+        assert_eq!(level, Level::from_json(text, &palette()).unwrap());
     }
 }

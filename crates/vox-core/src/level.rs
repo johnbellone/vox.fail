@@ -9,6 +9,7 @@
 //! [`Bounds::default`].
 
 use crate::entity::{Axis, Component, Dest, Objective, Portal, Settings};
+use crate::trigger::Trigger;
 use crate::world::{Bounds, Cell, World};
 use serde::Deserialize;
 use serde_json::Value;
@@ -52,8 +53,20 @@ pub fn settings(text: &str) -> String {
 /// painted biomes (`world.painted_biomes`: `{"at": [x, z], "size": [x, z], "biome": "forest"}`,
 /// in 4 m cells, oldest first), and the rest of its `world` object as settings. There is no spawn: the server works one out
 /// from the ground. Each component is tidied and then checked, so an error names the one that
-/// failed.
+/// failed. A level with triggers (`world.triggers`) needs its scripts: use [`entities_with`].
 pub fn entities(text: &str) -> Result<Vec<Component>, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    // triggers name scripts, which only the caller can read (vox-format's `from_json_in`)
+    if v.get("world").and_then(|w| w.get("triggers")).is_some() {
+        return Err("a level with triggers is converted with vox-convert".into());
+    }
+    entities_with(text, &|stem: &str| Err(format!("no script `{stem}` was given")))
+}
+
+/// As [`entities`], and a level's triggers (`world.triggers`, scripting.md, Level files) too:
+/// `resolve` gives the hash of the script a trigger names by file stem. A resolver error stops
+/// the level. A level without triggers never calls `resolve`.
+pub fn entities_with(text: &str, resolve: &dyn Fn(&str) -> Result<[u8; 16], String>) -> Result<Vec<Component>, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let world = v.get("world").filter(|w| w.is_object());
     let mut out = Vec::new();
@@ -118,10 +131,30 @@ pub fn entities(text: &str) -> Result<Vec<Component>, String> {
             }));
         }
     }
+    if let Some(list) = world.and_then(|w| w.get("triggers")) {
+        for lt in crate::trigger::parse_level(list)? {
+            let mut t = Trigger {
+                name: lt.name,
+                watch: lt.watch,
+                on: lt.on,
+                script: resolve(&lt.script)?,
+                func: lt.func,
+                params: lt.params,
+                // from a level file and unchanged: no editor owns it, and it starts enabled
+                owner: None,
+                enabled: true,
+                off: None,
+            };
+            t.tidy();
+            t.validate().map_err(|why| format!("trigger {}: {why}", t.name))?;
+            out.push(Component::Trigger(t));
+        }
+    }
     let mut json = world.and_then(|w| w.as_object()).cloned().unwrap_or_default();
     json.remove("portals");
     json.remove("objective");
     json.remove("painted_biomes");
+    json.remove("triggers");
     out.push(Component::Settings(Settings { json: serde_json::to_string(&json).map_err(|e| e.to_string())? }));
     for c in &mut out {
         c.tidy();
@@ -434,7 +467,8 @@ mod tests {
     fn entities_of(path: &str) -> Vec<Component> {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let text = std::fs::read_to_string(base.join(path)).unwrap();
-        entities(&text).unwrap_or_else(|e| panic!("{path}: {e}"))
+        // the Crypt's trigger names the script `altar`, which only the file system can hash
+        entities_with(&text, &resolve_altar).unwrap_or_else(|e| panic!("{path}: {e}"))
     }
 
     #[test]
@@ -469,15 +503,20 @@ mod tests {
     }
 
     #[test]
-    fn the_crypt_has_its_altar_and_a_doorway() {
+    fn the_crypt_has_its_altar_trigger_and_a_doorway() {
+        use crate::trigger::{On, Watch};
         let all = entities_of("data/levels/dungeons/crypt.json");
-        let objective = all.iter().find_map(|c| match c {
-            Component::Objective(o) => Some(o),
+        // the altar is a script now: the Crypt has no Objective entity
+        assert!(!all.iter().any(|c| matches!(c, Component::Objective(_))));
+        let trigger = all.iter().find_map(|c| match c {
+            Component::Trigger(t) => Some(t),
             _ => None,
         });
-        let objective = objective.expect("an objective");
-        assert_eq!(objective.name, "the altar");
-        assert_eq!(objective.radius, 6.0);
+        let trigger = trigger.expect("the altar trigger");
+        assert_eq!(trigger.name, "altar");
+        assert_eq!(trigger.func, "on_enter");
+        assert_eq!(trigger.watch, Watch::Box { min: [-6, 0, -22], max: [6, 6, -10] });
+        assert_eq!(trigger.on, vec![On::Enter]);
         assert!(all.iter().any(|c| matches!(c, Component::Portal(_))));
     }
 
@@ -532,7 +571,7 @@ mod tests {
                 let v: Value = serde_json::from_str(&text).unwrap();
                 let world = v.get("world").cloned().unwrap_or(Value::Null);
                 let doors = crate::portal::parse(&world);
-                let all = entities(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                let all = entities_with(&text, &resolve_altar).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 let portals: Vec<&Portal> = all
                     .iter()
                     .filter_map(|c| match c {
@@ -573,5 +612,115 @@ mod tests {
         assert_eq!(portals[0].name, "spun");
         assert_eq!(portals[0].yaw, 0.0);
         assert_eq!(portals[1].name, "near");
+    }
+
+    fn resolve_altar(stem: &str) -> Result<[u8; 16], String> {
+        match stem {
+            "altar" => Ok([7; 16]),
+            _ => Err(format!("no script `{stem}`")),
+        }
+    }
+
+    fn one_trigger(trigger: &str) -> String {
+        format!(r#"{{ "world": {{ "triggers": [{trigger}] }} }}"#)
+    }
+
+    const ALTAR: &str = r#"{"name": "altar", "script": "altar", "fn": "on_enter",
+        "watch": {"box": {"from": [-6, 0, -22], "to": [6, 6, -10]}}, "on": ["enter"],
+        "params": {"message": "The altar hums."}}"#;
+
+    #[test]
+    fn level_triggers_come_with_their_script_hash_and_keep_the_settings() {
+        use crate::trigger::{On, Watch};
+        let text = r#"{ "world": { "sky": "dusk", "triggers": [
+            {"name": "altar", "script": "altar", "fn": "on_enter",
+             "watch": {"box": {"from": [-6, 0, -22], "to": [6, 6, -10]}}, "on": ["enter"],
+             "params": {"message": "The altar hums."}}
+        ] } }"#;
+        let all = entities_with(text, &resolve_altar).unwrap();
+        let triggers: Vec<&Trigger> = all
+            .iter()
+            .filter_map(|c| match c {
+                Component::Trigger(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(triggers.len(), 1);
+        let t = triggers[0];
+        assert_eq!(t.name, "altar");
+        assert_eq!(t.script, [7; 16]);
+        assert_eq!(t.func, "on_enter");
+        assert_eq!(t.watch, Watch::Box { min: [-6, 0, -22], max: [6, 6, -10] });
+        assert_eq!(t.on, vec![On::Enter]);
+        assert_eq!(t.params, r#"{"message":"The altar hums."}"#);
+        assert_eq!((t.owner, t.enabled, t.off.as_deref()), (None, true, None));
+        // the settings keep the sky and lose the triggers
+        let json = all
+            .iter()
+            .find_map(|c| match c {
+                Component::Settings(s) => Some(s.json.clone()),
+                _ => None,
+            })
+            .expect("settings");
+        let json: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json.get("sky").and_then(Value::as_str), Some("dusk"));
+        assert!(json.get("triggers").is_none(), "{json}");
+    }
+
+    #[test]
+    fn level_triggers_need_their_scripts_for_entities() {
+        // `entities` cannot read the script, so a level with triggers is an error, not a silent drop
+        let err = entities(&one_trigger(ALTAR)).unwrap_err();
+        assert!(err.contains("vox-convert"), "{err}");
+        // a `triggers` key that is not a list is refused, not ignored
+        assert!(entities(r#"{"world": {"triggers": null}}"#).is_err());
+        assert!(entities_with(r#"{"world": {"triggers": null}}"#, &resolve_altar).is_err());
+    }
+
+    #[test]
+    fn level_trigger_resolver_error_stops_the_level() {
+        let text = one_trigger(r#"{"name": "nope", "script": "nope", "fn": "f", "watch": {"channel": 1}}"#);
+        let err = entities_with(&text, &resolve_altar).unwrap_err();
+        assert!(err.contains("no script `nope`"), "{err}");
+    }
+
+    #[test]
+    fn level_trigger_values_are_checked_and_named() {
+        let bad = [
+            // a function name that is not an identifier
+            ALTAR.replace("on_enter", "1bad"),
+            // a box 65 cells along x
+            ALTAR.replace("\"to\": [6, 6, -10]", "\"to\": [58, 6, -10]"),
+            // an event a box does not give
+            ALTAR.replace("[\"enter\"]", "[\"signal\"]"),
+            // a timer of no time, listening for a tick
+            r#"{"name": "altar", "script": "altar", "fn": "on_enter", "watch": {"timer": {"every_s": 0}}, "on": ["tick"]}"#.into(),
+        ];
+        for trigger in bad {
+            let err = entities_with(&one_trigger(&trigger), &resolve_altar).unwrap_err();
+            assert!(err.starts_with("trigger altar:"), "{err}");
+        }
+    }
+
+    #[test]
+    fn level_trigger_name_loses_control_characters_as_components_do() {
+        let text = one_trigger(&ALTAR.replace("\"altar\", \"script\"", "\"al\\u0007tar\", \"script\""));
+        let all = entities_with(&text, &resolve_altar).unwrap();
+        let name = all.iter().find_map(|c| match c {
+            Component::Trigger(t) => Some(t.name.clone()),
+            _ => None,
+        });
+        assert_eq!(name.as_deref(), Some("altar"));
+    }
+
+    #[test]
+    fn level_without_triggers_is_unchanged() {
+        let text = r#"{ "world": { "sky": "dusk",
+            "portals": [{"name": "door", "at": [0, 0, 5], "level": "yard", "url": ":7781", "arrive": [1, 0, 1]}],
+            "objective": {"name": "the altar", "at": [0, 0, 0], "radius": 6} } }"#;
+        // with no triggers the resolver is never asked
+        let never = |_: &str| -> Result<[u8; 16], String> { panic!("no script is asked for") };
+        assert_eq!(entities_with(text, &never).unwrap(), entities(text).unwrap());
+        assert_eq!(entities(text).unwrap().len(), 3);
     }
 }

@@ -394,21 +394,45 @@ pub(super) async fn editor_office(tx: mpsc::Sender<Event>, mut asks: mpsc::Recei
     while let Some(ask) = asks.recv().await {
         let (http, tx, url, secret, world) = (http.clone(), tx.clone(), url.clone(), secret.clone(), world.clone());
         tokio::spawn(async move {
-            // the account is a number the world holds, not text from a player
-            let got = http.get(format!("{url}/api/world/{world}/editor?account={}", ask.account)).bearer_auth(&secret).send().await;
-            let editor = match got {
-                Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok().and_then(|v| v["editor"].as_bool()),
-                Ok(r) => {
-                    eprintln!("the directory gave no editor answer ({})", r.status());
-                    None
-                }
-                Err(e) => {
-                    eprintln!("can't reach the directory for an editor check: {e}");
-                    None
-                }
-            };
+            let editor = ask_editor(&http, &url, &secret, &world, ask.account).await;
             let _ = tx.send(Event::Editor { conn: ask.conn, account: ask.account, editor }).await;
         });
+    }
+}
+
+/// Whether the directory says `account` is an editor of `world` (`None`: no answer in time, or an
+/// error). The account is a number the world holds, not text from a player.
+async fn ask_editor(http: &reqwest::Client, url: &str, secret: &str, world: &str, account: u64) -> Option<bool> {
+    let got = http.get(format!("{url}/api/world/{world}/editor?account={account}")).bearer_auth(secret).send().await;
+    match got {
+        Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok().and_then(|v| v["editor"].as_bool()),
+        Ok(r) => {
+            eprintln!("the directory gave no editor answer ({})", r.status());
+            None
+        }
+        Err(e) => {
+            eprintln!("can't reach the directory for an editor check: {e}");
+            None
+        }
+    }
+}
+
+/// Rechecking the editors who own Account triggers (scripting.md, Authority, B11b). The world sends
+/// a batch of owners a minute; each is asked on its own task, as `editor_office` asks, and the
+/// answer goes back as `Event::Owner` (None: no answer, which the world takes as no change).
+pub(super) async fn owner_office(tx: mpsc::Sender<Event>, mut asks: mpsc::Receiver<Vec<u64>>, url: String, secret: String, world: String) {
+    let http = match reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
+        Ok(h) => h,
+        Err(e) => return eprintln!("no link to the directory for owner checks: {e}"),
+    };
+    while let Some(owners) = asks.recv().await {
+        for account in owners {
+            let (http, tx, url, secret, world) = (http.clone(), tx.clone(), url.clone(), secret.clone(), world.clone());
+            tokio::spawn(async move {
+                let editor = ask_editor(&http, &url, &secret, &world, account).await;
+                let _ = tx.send(Event::Owner { account, editor }).await;
+            });
+        }
     }
 }
 

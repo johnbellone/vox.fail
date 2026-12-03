@@ -1,0 +1,11 @@
+{
+    "triggers": [
+        {
+            "name": "count-uses",
+            "script": "count",
+            "fn": "on_use",
+            "on": ["use"],
+            "watch": { "prop": "00000000000000000000000000000000" }
+        }
+    ]
+}

@@ -845,6 +845,12 @@ impl WorldClient {
         self.send(&ToServer::Respawn);
     }
 
+    /// Uses the prop you aim at (`ToServer::Use`, scripting.md): the world checks it is within reach
+    /// and raises its triggers' `use` events. The caller sends it once per press, never on a repeat.
+    pub fn use_prop(&self, prop: vox_core::entity::EntityId) {
+        self.send(&ToServer::Use { prop });
+    }
+
     fn send(&self, m: &ToServer) {
         if let Some(l) = &self.link {
             l.send(wire::encode(m));

@@ -392,7 +392,8 @@ player's folder (the rule Play uses for `VOX_HOME`). The page calls `get_game_se
 
 A pack is a folder, `packs/<blake3>/`, holding a `pack.json` (`id`, `version`, `kind`, `protocol`
 range, its files) and those files. It is named by the BLAKE3 hash of `pack.json`, as `vox-format`
-names zones. Packs never contain code.
+names zones. Packs hold no native code; a content pack may carry Luau scripts, which only the
+world server runs ([content-packs.md](content-packs.md), section l; [scripting.md](scripting.md)).
 
 ### pack.json (as built)
 

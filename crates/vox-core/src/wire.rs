@@ -43,8 +43,9 @@ use serde::{Deserialize, Serialize};
 /// (`ToClient::Packs`, `PackRef`, and a trailing `packs` list on `ToClient::Travel` and
 /// `ToClient::Prepare`, of `PackSource`s, which changes their encoding, so this is a hard bump;
 /// docs/design/content-packs.md section f); 16: respawning
-/// (`ToServer::Respawn`; ADR 0008).
-pub const PROTOCOL: u32 = 16;
+/// (`ToServer::Respawn`; ADR 0008); 17: Component::Trigger, ToServer::Use, EntityWhy::NoSuchScript;
+/// scripting, ADR 0003.
+pub const PROTOCOL: u32 = 17;
 
 /// The player number of the edits fire makes (a block burnt, a leaf gone to air). No real player
 /// has it, so a client never takes such an edit for its own confirmation; it is logged as "fire".
@@ -290,6 +291,10 @@ pub enum ToServer {
     /// the wait has passed); elsewhere, go to Limbo (ADR 0008). Added last, so older messages keep
     /// their numbers.
     Respawn,
+    /// Use the prop `prop` (protocol 17). The server checks the prop is within `edit::REACH` of
+    /// the sender and the sender's use rate, then raises a `use` event for each trigger on it
+    /// (docs/design/scripting.md, Wire). Added last, so older messages keep their numbers.
+    Use { prop: EntityId },
 }
 
 /// A player's view: see [`ToServer::View`].
@@ -548,6 +553,7 @@ mod tests {
             ToServer::Fill { id: 11, min: [0, 0, 0], max: [7, 3, 7], block: 4, mode: FillMode::Walls },
             ToServer::Fill { id: 12, min: [0, 0, 0], max: [7, 3, 7], block: 4, mode: FillMode::Replace { from: 2 } },
             ToServer::Respawn,
+            ToServer::Use { prop: EntityId(12) },
         ];
         for m in msgs {
             assert_eq!(decode::<ToServer>(&encode(&m)).unwrap(), m);
@@ -646,6 +652,7 @@ mod tests {
         assert_eq!(encode(&ToClient::FillDone { id: 0, seq: 0, changed: 0, left: 0 })[0], 22);
         assert_eq!(encode(&ToClient::Rights { editor: false, plots: vec![] })[0], 23);
         assert_eq!(encode(&ToServer::Respawn)[0], 13);
+        assert_eq!(encode(&ToServer::Use { prop: EntityId(0) })[0], 14);
         assert_eq!(encode(&ToClient::Packs { required: vec![] })[0], 24);
     }
 

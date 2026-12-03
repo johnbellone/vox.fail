@@ -33,6 +33,12 @@ mod packs;
 pub mod required;
 mod props;
 mod rescale;
+// the world's Luau VM (ADR 0003); a spike, not yet wired into the world
+mod script_host;
+mod scripting;
+// the event index of the scripts' triggers (scripting.md, How events are found); pure, not yet
+// wired into the world (B10b1)
+mod triggers;
 // the fire rules and the scheduler's core (docs/design/block-state.md §3 and §4), run by the world
 // thread (`world::sim_step`)
 mod sim;
@@ -97,6 +103,9 @@ const VOICE_BURST: f32 = 100.0;
 const HELLO_WITHIN: Duration = Duration::from_secs(10);
 /// Entity edits (`Put`, `Remove`) per second per player, and the burst allowed.
 const EDIT_RATE: f32 = 10.0;
+/// Uses of props (`ToServer::Use`) per second per player, and the burst allowed. A rate of its
+/// own, so a player spamming `Use` cannot drain their edit rate or flood the trigger queue.
+const USES_PER_SECOND: f32 = 4.0;
 /// Cells a player's box fills may touch per minute, on average (one full-size fill, 64 × 64 × 64,
 /// a minute); a small fill costs little of it and the bucket's burst is one full-size fill.
 pub(crate) const FILL_CELLS_PER_MINUTE: u32 = 262_144;
@@ -107,6 +116,9 @@ pub(crate) const FILL_CELLS_PER_MINUTE: u32 = 262_144;
 const EDITOR_CACHE: Duration = Duration::from_secs(5);
 /// Rights questions waiting for the directory at most; past this an edit is refused.
 const ASKS_QUEUED: usize = 256;
+/// Owner rechecks (one batch a minute) waiting for the directory at most; past this a batch is
+/// dropped and the next minute asks again.
+const OWNER_CHECKS_QUEUED: usize = 4;
 /// Player portal calls to the directory waiting at most; past this an edit is refused.
 const PORTAL_ASKS_QUEUED: usize = 256;
 
@@ -299,6 +311,9 @@ enum Event {
     /// the directory's answer on whether an account may make advanced edits (None: no answer,
     /// which refuses the edit)
     Editor { conn: u64, account: u64, editor: Option<bool> },
+    /// the directory's answer on whether the owner of Account triggers is still an editor (None:
+    /// no answer, which changes nothing; scripting.md, Authority)
+    Owner { account: u64, editor: Option<bool> },
     /// the directory's answer to a player's portal call (`status` None: no answer in time)
     Portal { conn: u64, account: u64, id: u32, call: PortalCall, status: Option<u16>, body: serde_json::Value },
     /// a far tile built off the world thread (`world.rs`, `start_far_build`); None if the build
@@ -503,15 +518,22 @@ impl Server {
         if cfg.editors_all && (cfg.directory_url.is_some() || cfg.directory.is_some()) {
             return Err("editors_all is for local play and tests; not with a directory".into());
         }
+        // a directory key without an address and secret: no owner check can be made, so Account
+        // triggers wait for ever (fail closed); say so once, as the answers never come
+        let keyed = cfg.directory.is_some();
         let gate = Arc::new(Gate { key: cfg.directory, guests: cfg.guests, world: cfg.name.clone(), used: Mutex::new(HashMap::new()) });
         let office = match (&cfg.directory_url, &cfg.world_secret) {
             (Some(u), Some(s)) => Some((u.trim_end_matches('/').to_string(), s.clone(), cfg.name.clone())),
             _ => None,
         };
+        if keyed && office.is_none() {
+            eprintln!("{}: a directory key but no directory address and world secret; Account triggers will not run", cfg.name);
+        }
         let (trip_tx, trip_rx) = mpsc::channel(TRIPS_QUEUED);
         let (goal_tx, goal_rx) = mpsc::channel(GOALS_QUEUED);
         let (ask_tx, ask_rx) = mpsc::channel(ASKS_QUEUED);
         let (portal_tx, portal_rx) = mpsc::channel(PORTAL_ASKS_QUEUED);
+        let (owner_tx, owner_rx) = mpsc::channel(OWNER_CHECKS_QUEUED);
         // woken when the directory has changed its portals, so the rules are fetched at once
         let rules_now = Arc::new(Notify::new());
         // the whole addresses on other hosts the doorways here lead to (see `WorldState::door_urls`)
@@ -540,6 +562,7 @@ impl Server {
             state.trips = Some(trip_tx);
             state.goals = Some(goal_tx);
             state.editors = Some(ask_tx);
+            state.owner_asks = Some(owner_tx);
             state.portals = Some(portal_tx);
             state.rules_now = Some(rules_now.clone());
             state.door_urls = Some(door_urls.clone());
@@ -569,6 +592,7 @@ impl Server {
             tokio::spawn(objective_reached(goal_rx, url.clone(), secret.clone(), world.clone()));
             tokio::spawn(editor_office(tx.clone(), ask_rx, url.clone(), secret.clone(), world.clone()));
             tokio::spawn(portal_office(tx.clone(), portal_rx, rules_now, url.clone(), secret.clone(), world.clone()));
+            tokio::spawn(connection::owner_office(tx.clone(), owner_rx, url.clone(), secret.clone(), world.clone()));
             tokio::spawn(ticket_office(tx.clone(), trip_rx, url, secret, world));
         }
         Ok(Server { tx, gate, thread: Arc::new(Mutex::new(Some(thread))), next_conn: Arc::new(AtomicU64::new(1)), links })
@@ -660,6 +684,8 @@ struct Player {
     edits: Bucket,
     /// cells of box fills they may still touch (`FILL_CELLS_PER_MINUTE`), a fill's cost in cells
     fill_cells: Bucket,
+    /// uses of props they may still make (`USES_PER_SECOND`)
+    uses: Bucket,
     /// the entity edit held while the directory answers on advanced rights (one at a time)
     pending: Option<Pending>,
     /// a box fill held while the directory answers on their rights (one at a time): its request
@@ -799,6 +825,8 @@ struct WorldState {
     goals: Option<mpsc::Sender<Vec<u64>>>,
     /// the world's entities (doorways, spawn, objective, settings), written with the blocks
     entities: entities::Entities,
+    /// the world's scripts and trigger states (scripting.md, Persistence), written with the entities
+    scripts: entities::ScriptStore,
     /// the props the world accepts, read when it opened (props.rs)
     props: props::PropLibrary,
     /// where questions on advanced rights go (to the directory); None: no directory to ask
@@ -829,6 +857,11 @@ struct WorldState {
     remote: Option<(Instant, HashMap<String, doors::Remote>)>,
     /// the directory's answers on advanced rights, by account, with when they came
     editor_cache: HashMap<u64, (Instant, bool)>,
+    /// where the owners of Account triggers go for a recheck with the directory, one batch a minute
+    /// (B11b; None: no directory to ask)
+    owner_asks: Option<mpsc::Sender<Vec<u64>>>,
+    /// what the directory has said about those owners (B11b)
+    owners: world::OwnerChecks,
     /// the settings the ground, climate and sun were last built from
     applied: serde_json::Value,
     /// the world's palette as a vox-art palette (one colour each, in block id order) and each
@@ -867,6 +900,51 @@ struct WorldState {
     /// the sim tick: one per `sim::TICK_MS`, kept in `meta` as `sim_tick` (the `Burning` states'
     /// end ticks are compared against it, so the two are saved together)
     sim_tick: u64,
+    /// the script tick, kept in `meta` as `script_tick` beside the sim tick; it advances only while
+    /// a trigger is enabled (world.rs `script_step`), so a world with none is not written for it
+    script_tick: u64,
+    /// the script tick as `flush` last wrote it (a tick that moved since is saved)
+    script_tick_saved: u64,
+    /// the world's Luau VM (scripting.md, The VMs): every trigger's instance is made in it
+    script_vm: scripting::Vm,
+    /// the event index of the triggers (triggers.rs), kept in step with the entities by `script_sync`
+    script_index: triggers::Index,
+    /// each trigger as the index holds it (enabled or not), by entity; what `script_sync` compares
+    script_mirror: std::collections::BTreeMap<vox_core::entity::EntityId, vox_core::trigger::Trigger>,
+    /// each trigger's instance, with the hash of the script it was made from
+    script_insts: std::collections::BTreeMap<vox_core::entity::EntityId, ([u8; 16], scripting::Instance)>,
+    /// events taken from the index but not called this tick (the deadline or the call cap); they
+    /// are called first next tick
+    script_carry: Vec<triggers::Event>,
+    /// the players as the last tick saw them: a player who has left still has a name and a place
+    /// for the `leave` event
+    script_seen: std::collections::BTreeMap<u32, script_host::PlayerInfo>,
+    /// the failures each trigger has had since the world opened (B11a turns them into switch-off)
+    script_failures: std::collections::BTreeMap<vox_core::entity::EntityId, u32>,
+    /// when refused script events were last logged (a line a minute)
+    script_log_at: Instant,
+    /// trigger states the store refused since the last log line (counted, logged a minute)
+    script_unsaved: u64,
+    /// the rate buckets the scripts' block cells and notices draw on (world.rs, `ScriptBuckets`)
+    script_buckets: std::cell::RefCell<world::ScriptBuckets>,
+    /// the `vox.after` calls waiting for their due tick (world.rs, `ScriptAfter`), and the sequence
+    /// number the next one is given
+    script_after: Vec<world::ScriptAfter>,
+    script_after_next: u64,
+    /// refused calls since the last log line (counted, logged a minute)
+    script_failed_calls: u64,
+    /// each trigger owner's strikes for calls that overran their tick badly (`world::overran`), by
+    /// the owner the call's trigger answers for (`world::owner`); a third switches it off
+    script_slow: std::collections::HashMap<vox_core::entity::EntityId, triggers::Strikes>,
+    /// the CPU time a script tick may spend (`world::SCRIPT_TICK_BUDGET`, 2 ms); a test may give
+    /// its own, so that it does not depend on how long a debug build takes to compile
+    script_budget: std::time::Duration,
+    /// pack trigger bindings refused since the last log line (counted, logged a minute): a prop
+    /// past its trigger's or the world's cap (`pack_sync_prop`)
+    pack_binds_refused: u64,
+    /// block ids by palette name (`WorldState::block_of`), built at open: packs and the palette do
+    /// not change after that (the only writes are in the constructor, `packs: required`)
+    block_ids: HashMap<String, u16>,
     /// when the next sim tick is due (`sim_step` advances it by one tick at a time)
     sim_at: Instant,
     /// the seed the fire's dice are rolled from: the world's name, as the weather's is

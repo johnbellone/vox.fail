@@ -14,6 +14,7 @@
 //! - [`portal`]: doorways to other places: where they are and where going through takes you.
 //! - [`tree64`]: the far field's 4 × 4 × 4 tree for the GPU, built from the octree near the camera.
 //! - [`entity`]: the things placed in a world beside its blocks (doorways, spawns, settings).
+//! - [`trigger`]: script triggers, the entities that say when a script runs (what it watches, what it is given).
 //! - [`rescale`]: converting a world saved at half-metre blocks to quarter-metre ones.
 //! - [`pack`]: content packs: the blocks a world's required packs add, their names and ids.
 //! - [`state`]: per-block state (fire's burning and char, snow, a plant's char), cleared with its block.
@@ -48,6 +49,7 @@ pub mod sweep;
 pub mod terrain;
 pub mod travel;
 pub mod tree64;
+pub mod trigger;
 pub mod weather;
 pub mod wire;
 pub mod world;

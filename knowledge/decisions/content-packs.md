@@ -1,15 +1,15 @@
 ---
 type: Decision
 title: "Content packs: never-reused id ranges, protocol 15, registry in the directory"
-description: "World-required content packs (blocks and props) get a never-reused 255-id range per pack at 256+255k, are announced with ToClient::Packs (protocol 15), fetched by BLAKE3 from the directory and checked; zips live in SQLite."
+description: "World-required content packs (blocks, props, and server-run Luau scripts with triggers.json) get a never-reused 255-id range per pack at 256+255k, are announced with ToClient::Packs (protocol 15+), fetched by BLAKE3 from the directory and checked; zips live in SQLite."
 tags: [decision, content-packs, mods, protocol, directory]
-generated: { by: agent/mcp, at: "2026-12-02T02:05:23Z" }
+generated: { by: agent/mcp, at: "2026-12-03T10:21:48Z" }
 status: stable
 ---
 
-## Decision (2026-12-01, oracle-reviewed)
+## Decision (2026-12-01, oracle-reviewed; scripts added 2026-12-02)
 
-- v1 packs hold blocks and props only; no code, no shaders; biomes later.
+- Packs hold blocks, props and (since 2026-12-02, no schema bump) **server-run Luau scripts**: `scripts/<stem>.luau` (64 KiB each, at most 32) and `triggers.json` (64 KiB, at most 64 triggers, prop watches only, names without '/'); a pack listing either needs `protocol.min >= 17`. Clients fetch and verify these files but never run them. No shaders; biomes later. See [Lua triggers](lua-triggers.md) and `docs/design/content-packs.md` section l.
 - Ids: base 1-255; pack range k at 256+255k (at most 64), recorded in the world's `packs` meta row, never reused; removing a pack keeps its range; `--drop-pack` turns a removed range to air (snapshot first).
 - Wire protocol 15: `ToClient::Packs` (PackRef id, version, blake3, offset, count; count 0 / offset 0 for props-only packs) after Welcome and before chunks; Travel/Prepare carry PackSource (id, version, blake3).
 - Registry: `/api/packs/*` in the directory; moderators review; pending packs only in the uploader's own unlisted worlds; the gate on world reports refuses the list, not the report.
@@ -27,3 +27,4 @@ status: stable
 
 # Related Concepts
 - [Desktop launcher](desktop-launcher.md): the launcher that installs resource packs
+- [Lua triggers](lua-triggers.md): scripts a content pack can carry

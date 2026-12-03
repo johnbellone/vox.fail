@@ -21,7 +21,7 @@
 //! catalogue restores it the next time the world opens.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::Read,
     ops::Range,
@@ -87,6 +87,14 @@ impl Footprint {
     }
 }
 
+/// Which sources define a prop hash: the world's own catalogue (`base`), and the content packs,
+/// by id, whose catalogues list it (content-packs.md, l).
+#[derive(Debug, Default)]
+struct Origins {
+    base: bool,
+    packs: BTreeSet<String>,
+}
+
 /// The accepted props, by their hash (the version their blob is named by), and the index of the
 /// colliding props placed in the world (see `PropIndex`). The index is kept in step by the world
 /// wherever an entity changes (`index_change`), and rebuilt when the entities are loaded
@@ -94,6 +102,8 @@ impl Footprint {
 #[derive(Debug, Default)]
 pub struct PropLibrary {
     defs: HashMap<[u8; 16], Footprint>,
+    /// Which sources define each accepted hash (`pack_only`).
+    origins: HashMap<[u8; 16], Origins>,
     index: PropIndex,
     /// Every prop placed in the world (colliding or not, orphans too), by the column its pivot
     /// stands in: a plot's prop cap counts these, not every entity in the world.
@@ -113,7 +123,7 @@ impl PropLibrary {
     pub fn load(dir: &Path) -> PropLibrary {
         let mut lib = PropLibrary::default();
         match read_capped(&dir.join("catalogue.json"), MAX_CATALOGUE) {
-            Ok(bytes) => lib.read_catalogue(dir, &bytes, ""),
+            Ok(bytes) => lib.read_catalogue(dir, &bytes, None),
             Err(e) => eprintln!("props: no props accepted: {e}"),
         }
         lib
@@ -130,14 +140,16 @@ impl PropLibrary {
             return;
         }
         match read_capped(&path, MAX_CATALOGUE) {
-            Ok(bytes) => self.read_catalogue(&dir, &bytes, &format!("{pack}:")),
+            Ok(bytes) => self.read_catalogue(&dir, &bytes, Some(pack)),
             Err(e) => eprintln!("props: pack {pack}: no props accepted: {e}"),
         }
     }
 
-    /// The catalogue's props, each blob read from `dir`. `prefix` (`<pack>:` for a pack's
-    /// props, empty for the world's own) names a prop in the log.
-    fn read_catalogue(&mut self, dir: &Path, bytes: &[u8], prefix: &str) {
+    /// The catalogue's props, each blob read from `dir`. `pack` is the pack the catalogue belongs
+    /// to (None for the world's own): its props are named `<pack>:<id>` in the log, and each
+    /// accepted hash records where it came from.
+    fn read_catalogue(&mut self, dir: &Path, bytes: &[u8], pack: Option<&str>) {
+        let prefix = pack.map(|p| format!("{p}:")).unwrap_or_default();
         let catalogue = match Catalogue::decode(bytes) {
             Ok(c) => c,
             Err(e) => {
@@ -146,11 +158,23 @@ impl PropLibrary {
             }
         };
         for (id, entry) in &catalogue.props {
+            // the base claims every hash its catalogue lists, even one whose blob fails to load,
+            // so a pack can never become the only source of a base prop
+            if pack.is_none() {
+                self.origins.entry(entry.hash.0).or_default().base = true;
+            }
             let path = dir.join(format!("{}.voxp", entry.hash.hex()));
             let blob = read_capped(&path, MAX_BLOB).and_then(|b| PropBlob::decode_named(&b, &entry.hash).map_err(|e| e.to_string()));
             match blob {
                 Ok(blob) => {
                     self.defs.insert(entry.hash.0, Footprint::of(&blob));
+                    let origins = self.origins.entry(entry.hash.0).or_default();
+                    match pack {
+                        None => origins.base = true,
+                        Some(p) => {
+                            origins.packs.insert(p.to_string());
+                        }
+                    }
                 }
                 Err(e) => eprintln!("props: {prefix}{id} left out: {e}"),
             }
@@ -160,6 +184,17 @@ impl PropLibrary {
     /// Does the world accept this prop (its version)?
     pub fn known(&self, hash: &[u8; 16]) -> bool {
         self.defs.contains_key(hash)
+    }
+
+    /// The one content pack that defines this hash, when the world's own catalogue does not and no
+    /// other pack does. None otherwise, and for a hash nothing defines. A pack's trigger may watch
+    /// only such a prop (content-packs.md, l).
+    pub fn pack_only(&self, hash: &[u8; 16]) -> Option<&str> {
+        let origins = self.origins.get(hash)?;
+        if origins.base || origins.packs.len() != 1 {
+            return None;
+        }
+        origins.packs.first().map(String::as_str)
     }
 
     /// The chunks a prop's cells fall in, when it collides and its hash is accepted: exactly the
@@ -426,24 +461,36 @@ mod tests {
         free(lib, p, others, |_| false)
     }
 
-    /// A pack folder with one prop `crate` (one cell, collides) in `props/`; returns its hash.
-    fn pack_folder(tag: &str) -> (std::path::PathBuf, [u8; 16]) {
-        let def: vox_art::prop::PropDef = serde_json::from_str(
-            r#"{ "id": "crate", "name": "Crate", "scale": "prop", "size": [4, 4, 4], "pivot": [1, 0, 1],
-                 "place": { "on": ["floor"], "footprint": [[0, 0]], "height": 2 }, "collide": "footprint", "palette_version": 1 }"#,
-        )
-        .unwrap();
-        let mut grid = vox_art::VoxelGrid::new(def.scale.scale(), def.size).unwrap();
-        grid.set([1, 0, 1], 1).unwrap();
-        let (bytes, hash) = vox_format::prop::PropBlob { def, grid }.encode().unwrap();
+    /// A folder under the temp dir with a `props/` holding one prop per `(id, height)`: a single
+    /// cell at the pivot, `height` blocks high, that collides. Returns the folder and each prop's
+    /// hash, in order. The same `(id, height)` gives the same hash under any tag.
+    fn props_folder(tag: &str, props: &[(&str, u8)]) -> (std::path::PathBuf, Vec<[u8; 16]>) {
         let folder = std::env::temp_dir().join(format!("vox-pack-props-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(folder.join("props")).unwrap();
-        fs::write(folder.join("props").join(format!("{}.voxp", hash.hex())), bytes).unwrap();
         let mut cat = Catalogue::default();
-        cat.props.insert("crate".into(), vox_format::prop::CatalogueEntry { hash, name: "Crate".into(), tags: vec![] });
+        let mut hashes = Vec::new();
+        for (id, height) in props {
+            let def: vox_art::prop::PropDef = serde_json::from_str(&format!(
+                r#"{{ "id": "{id}", "name": "{id}", "scale": "prop", "size": [4, 4, 4], "pivot": [1, 0, 1],
+                     "place": {{ "on": ["floor"], "footprint": [[0, 0]], "height": {height} }}, "collide": "footprint", "palette_version": 1 }}"#
+            ))
+            .unwrap();
+            let mut grid = vox_art::VoxelGrid::new(def.scale.scale(), def.size).unwrap();
+            grid.set([1, 0, 1], 1).unwrap();
+            let (bytes, hash) = vox_format::prop::PropBlob { def, grid }.encode().unwrap();
+            fs::write(folder.join("props").join(format!("{}.voxp", hash.hex())), bytes).unwrap();
+            cat.props.insert(id.to_string(), vox_format::prop::CatalogueEntry { hash, name: id.to_string(), tags: vec![] });
+            hashes.push(hash.0);
+        }
         fs::write(folder.join("props/catalogue.json"), cat.encode().unwrap()).unwrap();
-        (folder, hash.0)
+        (folder, hashes)
+    }
+
+    /// A pack folder with one prop `crate` (one cell, collides) in `props/`; returns its hash.
+    fn pack_folder(tag: &str) -> (std::path::PathBuf, [u8; 16]) {
+        let (folder, hashes) = props_folder(tag, &[("crate", 2)]);
+        (folder, hashes[0])
     }
 
     #[test]
@@ -464,6 +511,52 @@ mod tests {
         assert_eq!(lib.defs.len(), 1);
         let _ = fs::remove_dir_all(folder);
         let _ = fs::remove_dir_all(empty);
+    }
+
+    #[test]
+    fn props_origin_a_base_prop_is_not_a_pack_only_prop() {
+        let (base, hashes) = props_folder("origin-base", &[("crate", 2)]);
+        let lib = PropLibrary::load(&base.join("props"));
+        assert!(lib.known(&hashes[0]));
+        assert_eq!(lib.pack_only(&hashes[0]), None);
+        // a hash nothing defines has no origin either
+        assert_eq!(lib.pack_only(&[9; 16]), None);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn props_origin_a_hash_only_one_pack_defines_names_that_pack() {
+        let (folder, hashes) = props_folder("origin-one", &[("barrel", 3)]);
+        let mut lib = PropLibrary::load(Path::new("/no/such/props"));
+        lib.add_pack("cave-stone", &folder);
+        assert_eq!(lib.pack_only(&hashes[0]), Some("cave-stone"));
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn props_origin_a_hash_two_packs_define_is_not_pack_only() {
+        let (a, hashes) = props_folder("origin-two-a", &[("barrel", 3)]);
+        let (b, _) = props_folder("origin-two-b", &[("barrel", 3)]);
+        let mut lib = PropLibrary::load(Path::new("/no/such/props"));
+        lib.add_pack("cave-stone", &a);
+        lib.add_pack("sea-glass", &b);
+        assert!(lib.known(&hashes[0]));
+        assert_eq!(lib.pack_only(&hashes[0]), None);
+        let _ = fs::remove_dir_all(a);
+        let _ = fs::remove_dir_all(b);
+    }
+
+    #[test]
+    fn props_origin_a_pack_hash_equal_to_a_base_hash_is_not_pack_only() {
+        // the base's Crate, which a pack also lists: the world has it from the base too
+        let (base, hashes) = props_folder("origin-crate-base", &[("crate", 2)]);
+        let (pack, pack_hashes) = props_folder("origin-crate-pack", &[("crate", 2)]);
+        assert_eq!(hashes, pack_hashes);
+        let mut lib = PropLibrary::load(&base.join("props"));
+        lib.add_pack("cave-stone", &pack);
+        assert_eq!(lib.pack_only(&hashes[0]), None);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(pack);
     }
 
     #[test]

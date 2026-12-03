@@ -1,3 +1,9 @@
+## 2026-12-03
+* **Update** [2026-12-03T13:26:53Z]: Updated concept `decisions/lua-triggers.md`. — Budgets measured in thread CPU time; too-slow rule and the documented bounds (final security review).
+* **Update** [2026-12-03T10:21:57Z]: Updated concept `architecture/wire-protocol.md`. — Protocol 13-17 summarised; 17 adds Component::Trigger, ToServer::Use and EntityWhy::NoSuchScript.
+* **Update** [2026-12-03T10:21:48Z]: Updated concept `decisions/content-packs.md`. — Content packs may now carry Luau scripts and triggers (ADR 0003, scripting.md).
+* **Update** [2026-12-03T10:21:48Z]: Updated concept `decisions/lua-triggers.md`. — Accepted and built on branch feat/lua-scripting (epic vox-n4k); design in docs/design/scripting.md.
+
 ## 2026-12-02
 * **Update** [2026-12-02T11:46:49Z]: Updated concept `decisions/seamless-transitions.md`. — Built and playtested
 * **Update** [2026-12-02T11:46:49Z]: Updated concept `architecture/worlds-catalogue.md`. — Limbo, home and orbit as built

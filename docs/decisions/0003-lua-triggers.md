@@ -1,12 +1,13 @@
 # ADR 0003: Lua (Luau) triggers in the world format, run by the world server
 
-- **Status:** proposed
+- **Status:** accepted (2026-12-02; the open questions are settled below); built (2026-12-03)
 - **Date:** 2026-11-28
 - **Decider:** the owner
 - **Builds on:** [world-format.md](../design/world-format.md) (*Entities*, blobs);
   [world-editor.md](../design/world-editor.md) (Advanced mode);
   [ADR 0002](0002-bsn-scenes-rooms-and-openings.md) (rooms and openings)
 - **Beads:** epic `vox-n4k`
+- **Design:** [scripting.md](../design/scripting.md) (data model, runtime, host API, file map)
 
 ## Context
 
@@ -85,10 +86,64 @@ What the candidates offer (checked 2026-11-28):
    at first; that is a later decision, with tighter caps. Scripts can be shared with other
    worlds' owners the way structures are, through use and copy rights.
 6. **Levels declare them**: `world.triggers`, with scripts beside the level file. The Crypt's
-   altar door is the first, replacing the objective's special case once it can.
+   altar trigger is the first, doing what the objective's special case does (see "Settled").
+   **Content packs carry them too** (settled 2026-12-02, below): a content pack may hold
+   `scripts/*.luau` and `triggers.json`.
 7. **piccolo is the fall-back**, not the start. If browser-side scripts are ever needed (cosmetic
    effects running ahead of the server), or `mlua`'s C++ build becomes a burden, a pure-Rust VM
    with fuel is the way. The host API above is written so that it could be served by either.
+
+## Settled (2026-12-02)
+
+The owner accepted decisions 1 to 6 and answered the open questions. The design is in
+[scripting.md](../design/scripting.md); the answers in short:
+
+- **Scripts in content packs.** A content pack may carry `scripts/<name>.luau` and `triggers.json`.
+  This amends content-packs.md in place (schema 1; nothing was published, so there is no version
+  bump). Pack triggers are bound to props that **only that pack defines** (not the base's, not
+  another pack's) and run with a restricted authority in a VM of the pack's own: they may set the
+  state of their pack's props, show notices and keep state, and may not edit blocks, move
+  players, send them through doorways or end an objective. A world's own level scripts and its
+  editors' triggers have the world's rights.
+- **Sharing scripts (decision 5).** Content packs are the sharing path for scripts: a pack is a
+  reusable, hashed script library that any world owner may require, and an editor's trigger may
+  name a required pack's script (it then runs with the editor's rights). Copying a single script
+  between worlds by use and copy rights needs the script upload message, so it is **deferred
+  with the editor bead `vox-n4k.5`**.
+- **Rights follow the last person to choose them.** Changing a trigger in any way but pausing it
+  makes the editor who did it the owner, so re-enabling or retargeting a trigger cannot keep a
+  revoked owner's (or the world's) rights alive. Account triggers fail closed when the directory
+  cannot say whether the owner is still an editor.
+- **Memory.** The memory limit is per VM: 8 MiB for the world's own scripts and 4 MiB for each
+  pack with scripts, and a world loads scripts from at most 4 packs, so 24 MiB at worst (decision 4
+  said 16 MB per world to start; these numbers are proposals).
+- **Sandbox.** There is no `pcall` in v1 (a script's `pcall` would swallow memory and budget
+  errors). Every table a script can reach is frozen, each trigger has its own environment, and
+  block edits by World and Account scripts are not subject to the world's `build` switch.
+- **API names and types.** The `vox` table in scripting.md (Host API) and the typed definition
+  file `data/scripting/vox.d.luau`.
+- **Triggers on dungeon instances.** Copied with the template (an instance is seeded from the
+  dungeon's world folder, scripts included), each instance with its own state.
+- **How scripts report errors and prints.** There is no `print`. `vox.log` writes the server log.
+  A failed call's last error is kept per trigger in the world's `trigger_state` table, and a
+  switch-off sets `enabled: false` and a reason on the trigger entity, which a later editor panel
+  shows (clients receive triggers as ordinary entities).
+- **Builders.** No. Plot builders get no scripts. Writers of triggers today are levels, packs, and
+  a world's owner and editors putting ordinary entities in Advanced mode.
+- **Out of scope for now.** The editor's script panel and trigger tool (`vox-n4k.5`), and an upload
+  message for scripts: until then an editor's trigger can only use a script the world already
+  holds (a level's or a required pack's), and copying a script between worlds (above) waits for it.
+- **Wire.** Protocol 17: `Component::Trigger`, `ToServer::Use` (there is no way to use a prop
+  today) and `EntityWhy::NoSuchScript`.
+- **The Crypt.** The altar trigger completes the objective, tells the party and lights the
+  altar; no door, no seal. Its play does not change, and `crypt.json` gets no `build` setting.
+- **Rooms.** ADR 0002's `Room` is not in code; a trigger watches a box until it is.
+- **Spike (`vox-n4k.1`).** `mlua` 0.12.3 with `luau` and `send` (`mlua-sys` 0.14.0,
+  `luau0-src` 0.24.1+luau748). A clean debug rebuild of those crates and `vox-server` took 43.7 s,
+  31.6 s of it `mlua-sys` compiling Luau's C++; `mlua` itself 2.6 s. The release `vox-server`
+  with Luau linked in is 15.3 MB (an earlier release build without it, 2026-11-30, was 13.5 MB). The container's `rust` image
+  already has a C++ compiler. The interrupt stops an infinite loop (also under `pcall`) and the
+  memory limit stops a memory bomb without aborting the process (`bins/vox-server/src/scripting.rs`).
 
 ## Options considered
 
@@ -113,7 +168,7 @@ What the candidates offer (checked 2026-11-28):
   - Script errors become an owner-facing support surface.
   - The world thread now runs untrusted code: budgets and the switch-off rule must be tested
     hard, with infinite loops, memory bombs and actions flooding the world.
-- **Open:**
+- **Open** (all four are settled in "Settled" above):
   - The exact host API names and types (a typed Luau definition file for the editor).
   - Whether triggers on dungeon instances are copied with the template.
   - How a script reports to the editor (logs, prints).
@@ -128,7 +183,17 @@ What the candidates offer (checked 2026-11-28):
 3. `vox-n4k.3` The server's trigger runtime and host API, with budgets and the switch-off rule.
 4. `vox-n4k.4` Review of the three above, for security.
 5. `vox-n4k.5` Editor: the script panel and the trigger tool.
-6. `vox-n4k.6` The Crypt's altar door as the first scripted trigger.
+6. `vox-n4k.6` The Crypt's altar trigger as the first scripted trigger.
+
+## As built
+
+Built as decided, with the details in [scripting.md](../design/scripting.md), "As built" (where
+the code settles or differs from the design). The main files: `crates/vox-core/src/trigger.rs`
+(the component, level and pack trigger JSON, the action checks), `crates/vox-format/src/script.rs`
+(script blobs), and in `bins/vox-server/src/` `scripting.rs` (the Luau VM), `script_host.rs` (the
+host API), `triggers.rs` (the event index), `packs.rs` (pack scripts) and the script step in
+`world.rs`. The host API's types are `data/scripting/vox.d.luau`. The editor panel
+(`vox-n4k.5`) is not built.
 
 ## Sources
 
