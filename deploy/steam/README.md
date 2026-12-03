@@ -30,7 +30,8 @@ run that uploads nothing. The first upload is step 12, the `v*` tag.
 10. **The macOS secrets (only for a Mac build).** See [macOS](#macos).
 11. **A dry run, on your machine.** `tools/ci/steam_dry_run.sh` prints the upload script for three
     fake depots and stages the client, and uploads nothing. The stage needs GNU `cp` and
-    `realpath` (on macOS, GNU coreutils).
+    `realpath` (on macOS, GNU coreutils). `deploy/steam/fetch_packs.sh --dry-run` prints the
+    official packs' URLs and paths (see [The official signed packs](#the-official-signed-packs)).
 12. **Tag** a `v*` version, as for the release ([Releasing](#releasing)). `steam.yml` builds the
     three depots and uploads them to `beta`.
 13. **Check the build** in Steamworks (SteamPipe → Builds): it is on `beta`, with each depot.
@@ -102,9 +103,44 @@ the script's header in `tools/assets/build_materials.py` says how):
    from the list.
 3. `bash deploy/steam/stage.sh target/release/vox-client <folder>`: stages the folder with the rest.
 
-`steam.yml` does not see this folder. It checks out a clean tree on each runner, so a tag's depots
-ship without the packs until the packs are in the repository or the workflow fetches them. That is
-not done.
+`steam.yml` does not see this folder: it is not in git, and each runner checks out a clean tree.
+The official signed packs are a different thing, and the upload job fetches them: see
+[The official signed packs](#the-official-signed-packs).
+
+### The official signed packs
+
+`data/packs/vox.signed` and `data/packs/vox-textures.signed` are the official packs (the signed
+manifests in git). Their files are not in git: `vox-pack upload` puts them on vox.fail's `/packs/`,
+under their hashes. Before the upload, the `upload` job of `steam.yml` fetches them into each
+depot with [`fetch_packs.sh`](fetch_packs.sh):
+
+```
+<depot>/packs/<pack id>/<logical path>
+```
+
+- Each file is fetched from `https://vox.fail/packs/<its BLAKE3 hash>`, and each signed file from
+  `https://vox.fail/packs/<its pack id>` (the BLAKE3 of the signed bytes). Those are the two names
+  the edge Worker serves under `/packs/` (`apps/edge/src/worker.ts`).
+- The fetched signed file must equal the committed one. Each depot's folder is then checked with
+  `vox-pack verify --official`, so a wrong or damaged file fails the job.
+- A file the store does not have yet (HTTP 404) fails the job and names its URL. Upload the packs
+  first: `vox-pack upload <signed> <folder> --dry-run` prints the `wrangler` lines, and the owner
+  runs them. `vox-pack` uploads nothing itself.
+- The depot's layout is the one `vox-world` names its pack folders by (`pack_dir` in
+  `crates/vox-world/src/packs.rs`). Nothing in the client reads this copy before it has fetched the
+  pack over the network, so the folder is not yet used by play. Not checked: whether any path
+  reads it offline.
+
+A dry run prints each URL and each path it would write, and fetches nothing. It still reads the
+committed signed files and checks their signatures. It needs `cargo` (or `VOX_PACK`, the path to a
+built `vox-pack`):
+
+```
+deploy/steam/fetch_packs.sh --dry-run steam/windows steam/linux
+```
+
+`VOX_PACKS_BASE` changes the store (`https://vox.fail/packs` if unset); only `https://` is used,
+and a loopback `http://` address is accepted for tests against a local server.
 
 ## Setting it up (once)
 

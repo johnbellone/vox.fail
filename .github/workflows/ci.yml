@@ -6,8 +6,9 @@ name: CI
 #          manifests (data/packs/*.signed, resource-packs.md step R6.4)
 #   site   the site's typecheck, tests and build, and the edge Worker's tests, typecheck and build
 #   docs   markdown links, okf validate, the lint of the workflow files and shell scripts, the
-#          Steam upload's dry run (tools/ci/steam_dry_run.sh: no upload), and the release
-#          packaging's tests and dry run (tools/release/test_pack.py, tools/ci/release_dry_run.sh)
+#          Steam upload's dry run (tools/ci/steam_dry_run.sh: no upload), the release
+#          packaging's tests and dry run (tools/release/test_pack.py, tools/ci/release_dry_run.sh),
+#          and the block materials' tests and check of the committed data (tools/assets/)
 #   gate   passes only when rust, site and docs all passed; a repository owner requires this one
 # edge.yml, visual.yml and the release workflows keep their own triggers.
 
@@ -141,6 +142,14 @@ jobs:
         run: python3 tools/release/test_pack.py
       - name: Release packaging dry run (stage, pack twice alike, verify; signs nothing)
         run: bash tools/ci/release_dry_run.sh
+      - name: Python packages for the block materials tools (numpy, Pillow)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil
+      - name: Block materials tests (tools/assets/test_materials.py)
+        run: python3 tools/assets/test_materials.py
+      - name: Block materials check (committed data; build/ originals are optional, a note only)
+        run: python3 tools/assets/build_materials.py check
 
   gate:
     # The one check to require in branch protection: it covers the three jobs above.
