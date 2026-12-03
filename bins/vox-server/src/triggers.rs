@@ -356,6 +356,12 @@ impl Index {
         out
     }
 
+    /// The players the queued events are about. The world keeps a departed player's name while one
+    /// of these is still waiting, so their `leave` can be called after they have gone.
+    pub fn queued_players(&self) -> BTreeSet<u32> {
+        self.queue.iter().filter_map(|e| e.player).collect()
+    }
+
     /// The triggers whose raised events went past [`MAX_DEPTH`] since the last call, with how many
     /// each. The caller counts each as a failure of that trigger.
     pub fn take_failures(&mut self) -> Vec<(EntityId, u32)> {

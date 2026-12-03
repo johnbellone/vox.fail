@@ -875,8 +875,31 @@ struct WorldState {
     /// the sim tick: one per `sim::TICK_MS`, kept in `meta` as `sim_tick` (the `Burning` states'
     /// end ticks are compared against it, so the two are saved together)
     sim_tick: u64,
-    /// the script tick, kept in `meta` as `script_tick` beside the sim tick (no script runs yet)
+    /// the script tick, kept in `meta` as `script_tick` beside the sim tick; it advances only while
+    /// a trigger is enabled (world.rs `script_step`), so a world with none is not written for it
     script_tick: u64,
+    /// the script tick as `flush` last wrote it (a tick that moved since is saved)
+    script_tick_saved: u64,
+    /// the world's Luau VM (scripting.md, The VMs): every trigger's instance is made in it
+    script_vm: scripting::Vm,
+    /// the event index of the triggers (triggers.rs), kept in step with the entities by `script_sync`
+    script_index: triggers::Index,
+    /// each trigger as the index holds it (enabled or not), by entity; what `script_sync` compares
+    script_mirror: std::collections::BTreeMap<vox_core::entity::EntityId, vox_core::trigger::Trigger>,
+    /// each trigger's instance, with the hash of the script it was made from
+    script_insts: std::collections::BTreeMap<vox_core::entity::EntityId, ([u8; 16], scripting::Instance)>,
+    /// events taken from the index but not called this tick (the deadline or the call cap); they
+    /// are called first next tick
+    script_carry: Vec<triggers::Event>,
+    /// the players as the last tick saw them: a player who has left still has a name and a place
+    /// for the `leave` event
+    script_seen: std::collections::BTreeMap<u32, script_host::PlayerInfo>,
+    /// the failures each trigger has had since the world opened (B11a turns them into switch-off)
+    script_failures: std::collections::BTreeMap<vox_core::entity::EntityId, u32>,
+    /// when refused script events were last logged (a line a minute)
+    script_log_at: Instant,
+    /// trigger states the store refused since the last log line (counted, logged a minute)
+    script_unsaved: u64,
     /// when the next sim tick is due (`sim_step` advances it by one tick at a time)
     sim_at: Instant,
     /// the seed the fire's dice are rolled from: the world's name, as the weather's is

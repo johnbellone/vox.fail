@@ -837,6 +837,16 @@ impl WorldState {
             wet: wet::WetSweep::new(),
             wet_logged_at: 0,
             wet_refused: 0,
+            script_tick_saved: script_tick,
+            script_vm: crate::scripting::Vm::new(crate::scripting::WORLD_MEMORY).map_err(|e| format!("the world's script VM: {e}"))?,
+            script_index: crate::triggers::Index::default(),
+            script_mirror: std::collections::BTreeMap::new(),
+            script_insts: std::collections::BTreeMap::new(),
+            script_carry: Vec::new(),
+            script_seen: std::collections::BTreeMap::new(),
+            script_failures: std::collections::BTreeMap::new(),
+            script_log_at: Instant::now(),
+            script_unsaved: 0,
         };
         // the entities are the source of truth: where the stored settings differ from them, the
         // world takes the entities' (a change made while it was closed)
@@ -921,6 +931,7 @@ impl WorldState {
                     }
                     self.build_step();
                     self.sim_step();
+                    self.script_step();
                     self.broadcast_states();
                     self.stream_step();
                     self.limbo_step();
@@ -1031,7 +1042,7 @@ impl WorldState {
         // transaction (scripting.md, Persistence)
         self.scripts.prune(&self.entities);
         // a burning fire keeps the sim tick moving, so it is written too (the tick is in the meta rows)
-        if self.dirty.is_empty() && self.state_dirty.is_empty() && self.log.is_empty() && !self.entities.changed() && !self.scripts.changed() && !self.settings_unsaved && !self.clear_state_table && self.fire.is_empty() && self.seq > 0 {
+        if self.dirty.is_empty() && self.state_dirty.is_empty() && self.log.is_empty() && !self.entities.changed() && !self.scripts.changed() && !self.settings_unsaved && !self.clear_state_table && self.fire.is_empty() && self.script_tick == self.script_tick_saved && self.seq > 0 {
             return Ok(());
         }
         let e = |e: rusqlite::Error| e.to_string();
@@ -1109,6 +1120,7 @@ impl WorldState {
         self.log.clear();
         self.entities.written();
         self.scripts.written();
+        self.script_tick_saved = self.script_tick;
         self.settings_unsaved = false;
         Ok(())
     }
@@ -1175,6 +1187,7 @@ impl WorldState {
             let left = self.entities.map.get(&id).map(|(_, old)| entities::zone_key(old));
             if let Some(old) = self.entities.remove(seq, at, "directory".into(), None, id) {
                 self.props.index_change(id, Some(&old), None);
+                self.script_sync(id);
                 self.seq = seq;
                 // the zone it leaves is changed for the next snapshot
                 self.snap_changed.extend(left);
@@ -1193,6 +1206,7 @@ impl WorldState {
             // None only when the id counter is spent: this portal is then not placed
             if let Some(id) = self.entities.put(seq, at, "directory".into(), None, held, c.clone()) {
                 self.props.index_change(id, was.as_ref(), Some(&c));
+                self.script_sync(id);
                 self.seq = seq;
                 self.snap_changed.extend(left);
                 self.snap_changed.insert(entities::zone_key(&c));
@@ -1211,6 +1225,8 @@ impl WorldState {
     /// restarts the weather, a floor change moves the ground, and nothing else touches the
     /// running simulation.
     pub(super) fn refresh_from_entities(&mut self) {
+        // the triggers follow the entities too: a restore replaces them all at once
+        self.script_sync_all();
         // the plants follow the settings and the paints; snapshot restore comes here too, after the
         // blocks it replaced, which clears the plant cache with them
         build_flora(&mut self.flora, &self.entities, &self.cfg.name);
@@ -2089,6 +2105,8 @@ impl WorldState {
     }
 
     pub(super) fn leave(&mut self, conn: u64) {
+        // the player's inside-sets are not touched here: the next script step's box scan finds the
+        // player missing from `players` and raises `leave` for each box they were told is theirs
         self.watchers.remove(&conn);
         self.watcher_interest.remove(&conn);
         self.watcher_far.remove(&conn);
@@ -3445,6 +3463,7 @@ impl WorldState {
                     return false;
                 };
                 self.props.index_change(eid, old.as_ref(), Some(&component));
+                self.script_sync(eid);
                 if let Some(Component::Prop(q)) = &old {
                     vacated = self.props.cells(q);
                 }
@@ -3462,6 +3481,7 @@ impl WorldState {
                     return false;
                 };
                 self.props.index_change(entity, Some(&old), None);
+                self.script_sync(entity);
                 if let Component::Prop(q) = &old {
                     vacated = self.props.cells(q);
                 }
@@ -4145,6 +4165,9 @@ impl WorldState {
             Edit::Put { entity, expect, component } => {
                 // the values first: the zone and plot helpers below read the component's position
                 component.validate()?;
+                if let Component::Trigger(t) = component {
+                    self.check_trigger(*entity, component, t)?;
+                }
                 let old = match entity {
                     None => None,
                     Some(id) => Some(self.held(*id, *expect)?),
@@ -8368,6 +8391,633 @@ mod pack_tests {
         assert_eq!(s.world.kinds, 510);
         s.message(1, ToServer::Edit { id: 3, cell: [3, 2, 1], block: 257 });
         assert_eq!(s.world.get([3, 2, 1]), 257);
+    }
+}
+
+// The scripts' triggers (scripting.md, "How events are found" and "The call"; B10b1). The index
+// (`triggers.rs`) and the VM (`scripting.rs`) are fed here; actions are judged and applied later.
+
+/// Wall time the scripts may take in one tick, shared by all its calls (scripting.md, Budgets).
+const SCRIPT_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+/// Most triggers one zone holds, and most in the world (scripting.md, Where it lives).
+const MAX_TRIGGERS_PER_ZONE: usize = 64;
+const MAX_TRIGGERS_PER_WORLD: usize = 256;
+/// Most of the world's triggers that are timers (scripting.md, Budgets).
+const MAX_TIMERS_PER_WORLD: usize = 64;
+/// Most players or props one host read returns (scripting.md, Host API).
+const MAX_HOST_RESULTS: usize = 64;
+/// How often refused script events are logged.
+const SCRIPT_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The world as a script call reads it (scripting.md, Host API). Reads only: it borrows the
+/// world for one call, and the actions a call asks for are not in here.
+struct ScriptView<'a> {
+    world: &'a World,
+    palette: &'a [String],
+    players: &'a [(script_host::PlayerInfo, Option<[f32; 3]>)],
+    entities: &'a Entities,
+    tick: u64,
+    time: f64,
+    /// the box of the trigger being called, if it watches one
+    boxed: Option<([i32; 3], [i32; 3])>,
+}
+
+impl ScriptView<'_> {
+    /// The name of block `id`. Block 0 is air, and `palette[i]` is block `i + 1` (`palette_names`).
+    fn block_name(&self, id: u16) -> Option<&str> {
+        if id == 0 {
+            return Some("air");
+        }
+        self.palette.get(usize::from(id) - 1).map(String::as_str)
+    }
+}
+
+impl script_host::Host for ScriptView<'_> {
+    fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    fn time_of_day(&self) -> f64 {
+        self.time
+    }
+
+    fn block(&self, at: vox_core::world::Cell) -> Option<String> {
+        if !self.world.bounds.contains(at) {
+            return None;
+        }
+        self.block_name(self.world.get(at)).map(str::to_owned)
+    }
+
+    fn count(&self, min: vox_core::world::Cell, max: vox_core::world::Cell, name: &str) -> u64 {
+        let mut n = 0;
+        for x in min[0]..=max[0] {
+            for y in min[1]..=max[1] {
+                for z in min[2]..=max[2] {
+                    let c = [x, y, z];
+                    if self.world.bounds.contains(c) && self.block_name(self.world.get(c)) == Some(name) {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    fn players_inside(&self) -> Vec<script_host::PlayerInfo> {
+        let Some((min, max)) = self.boxed else { return Vec::new() };
+        self.players
+            .iter()
+            .filter(|(_, at)| at.is_some_and(|at| cell_in_box(at, min, max)))
+            .take(MAX_HOST_RESULTS)
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
+    fn players_near(&self, at: [f64; 3], radius: f64) -> script_host::Scan<script_host::PlayerInfo> {
+        let r2 = radius * radius;
+        let found = self
+            .players
+            .iter()
+            .filter(|(_, p)| p.is_some_and(|p| dist2(p.map(f64::from), at) <= r2))
+            .take(MAX_HOST_RESULTS)
+            .map(|(p, _)| p.clone())
+            .collect();
+        script_host::Scan { found, scanned: self.players.len() as u64 }
+    }
+
+    fn prop(&self, id: u32) -> Option<script_host::PropInfo> {
+        match self.entities.map.get(&vox_core::entity::EntityId(id)) {
+            Some((_, Component::Prop(p))) => Some(prop_info(id, p)),
+            _ => None,
+        }
+    }
+
+    fn props_find(&self, filter: &script_host::PropFilter) -> script_host::Scan<script_host::PropInfo> {
+        let found = self
+            .entities
+            .map
+            .iter()
+            .filter_map(|(id, (_, c))| match c {
+                Component::Prop(p) => Some(prop_info(id.0, p)),
+                _ => None,
+            })
+            .filter(|p| filter.channel.is_none_or(|ch| p.channel == Some(ch)))
+            .filter(|p| filter.near.is_none_or(|(c, r)| dist2(p.at, c) <= r * r))
+            .take(MAX_HOST_RESULTS)
+            .collect();
+        script_host::Scan { found, scanned: self.entities.map.len() as u64 }
+    }
+}
+
+/// A prop as a script sees it: its position in blocks (the entity keeps 5 cm units).
+fn prop_info(id: u32, p: &Prop) -> script_host::PropInfo {
+    let per = f64::from(vox_core::entity::PROP_UNITS_PER_BLOCK);
+    script_host::PropInfo { id, state: p.state, variant: p.variant, channel: p.channel, at: p.at.map(|c| f64::from(c) / per) }
+}
+
+/// Whether a player's checked position is inside `min..=max` in blocks (scripting.md: `min <=
+/// floor(at) <= max`). A position that is not finite is outside.
+fn cell_in_box(at: [f32; 3], min: [i32; 3], max: [i32; 3]) -> bool {
+    (0..3).all(|i| {
+        let a = f64::from(at[i]);
+        a.is_finite() && {
+            let f = a.floor();
+            f >= f64::from(min[i]) && f <= f64::from(max[i])
+        }
+    })
+}
+
+fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
+}
+
+/// The box a trigger watches, if it watches one.
+fn box_of(t: &vox_core::trigger::Trigger) -> Option<([i32; 3], [i32; 3])> {
+    match t.watch {
+        vox_core::trigger::Watch::Box { min, max } => Some((min, max)),
+        _ => None,
+    }
+}
+
+/// A failure a call did not get to run into: a load that could not start, or no script.
+fn script_failure(msg: &str) -> crate::scripting::Failure {
+    crate::scripting::Failure { kind: crate::scripting::FailureKind::Error(msg.to_owned()), gc: std::time::Duration::ZERO }
+}
+
+impl WorldState {
+    /// The players as scripts see them, by id, each with its checked position (None until one is
+    /// known).
+    fn script_players(&self) -> Vec<(script_host::PlayerInfo, Option<[f32; 3]>)> {
+        // a player with no known position yet is left out: a script would read it at the origin,
+        // and the box scan counts it outside anyway
+        let mut out: Vec<_> = self
+            .players
+            .values()
+            .filter_map(|p| {
+                let at = p.at?;
+                Some((script_host::PlayerInfo { id: p.id, name: p.name.clone(), at: at.map(f64::from) }, Some(at)))
+            })
+            .collect();
+        out.sort_by_key(|(p, _)| p.id);
+        out
+    }
+
+    /// The time of day the world's `time` setting gives (15 when it has none), as the sun reads it.
+    fn script_time(&self) -> f64 {
+        settings_of(&self.entities).get("time").and_then(|v| v.as_f64()).unwrap_or(15.0)
+    }
+
+    /// Keeps the index in step with trigger `id` as the entities hold it now: added, replaced or
+    /// removed. A trigger whose script changed loses its instance. Calls waiting for the trigger's
+    /// old version are dropped with it.
+    fn script_sync(&mut self, id: EntityId) {
+        let new = match self.entities.map.get(&id) {
+            Some((_, Component::Trigger(t))) => Some(t.clone()),
+            _ => None,
+        };
+        let old = self.script_mirror.get(&id).cloned();
+        if old == new {
+            return;
+        }
+        if old.as_ref().map(|t| t.script) != new.as_ref().map(|t| t.script) {
+            self.script_insts.remove(&id);
+        }
+        self.script_carry.retain(|e| e.trigger != id);
+        self.script_index.set_trigger(self.script_tick, id, new.as_ref());
+        match new {
+            Some(t) => {
+                self.script_mirror.insert(id, t);
+            }
+            None => {
+                // a removed trigger's failures go with it; a replaced one keeps its count
+                self.script_failures.remove(&id);
+                self.script_mirror.remove(&id);
+            }
+        }
+    }
+
+    /// Brings every trigger into step with the entities: at open, and after a restore or a bulk
+    /// change (`refresh_from_entities`). An instance whose script the world no longer holds is
+    /// dropped, so it is never called again.
+    fn script_sync_all(&mut self) {
+        let mut ids: std::collections::BTreeSet<EntityId> = self.script_mirror.keys().copied().collect();
+        ids.extend(
+            self.entities
+                .map
+                .iter()
+                .filter(|(_, (_, c))| matches!(c, Component::Trigger(_)))
+                .map(|(id, _)| *id),
+        );
+        for id in ids {
+            self.script_sync(id);
+        }
+        let scripts = &self.scripts;
+        self.script_insts.retain(|_, v| scripts.script(&v.0).is_some());
+    }
+
+    /// Checks a trigger's Put beyond its own values (scripting.md, Where it lives): its script is
+    /// one the world holds, and the caps on triggers per zone, per world and on timers hold. `own`
+    /// is the entity being replaced, which is not counted against itself.
+    fn check_trigger(&self, own: Option<EntityId>, component: &Component, t: &vox_core::trigger::Trigger) -> Result<(), EntityWhy> {
+        if self.scripts.script(&t.script).is_none() {
+            return Err(EntityWhy::NoSuchScript);
+        }
+        let others: Vec<(&vox_core::trigger::Trigger, vox_format::ZoneKey)> = self
+            .entities
+            .map
+            .iter()
+            .filter(|(id, _)| Some(**id) != own)
+            .filter_map(|(_, (_, c))| match c {
+                Component::Trigger(o) => Some((o, entities::zone_key(c))),
+                _ => None,
+            })
+            .collect();
+        if others.len() >= MAX_TRIGGERS_PER_WORLD {
+            return Err(EntityWhy::TooMany);
+        }
+        let zone = entities::zone_key(component);
+        if others.iter().filter(|(_, z)| *z == zone).count() >= MAX_TRIGGERS_PER_ZONE {
+            return Err(EntityWhy::TooMany);
+        }
+        let timers = |o: &vox_core::trigger::Trigger| matches!(o.watch, vox_core::trigger::Watch::Timer { .. });
+        if timers(t) && others.iter().filter(|(o, _)| timers(o)).count() >= MAX_TIMERS_PER_WORLD {
+            return Err(EntityWhy::TooMany);
+        }
+        Ok(())
+    }
+
+    /// Saves trigger `key`'s state: `data` when given (else the stored one) and `error` as its last
+    /// error when given (else the stored one). Nothing is written when nothing changed, so a trigger
+    /// that fails every tick does not dirty the store every tick.
+    fn script_save(&mut self, key: &str, data: Option<&str>, error: Option<&str>) {
+        let (old_data, old_error, off) = match self.scripts.state(key) {
+            Some(s) => (Some(s.data.clone()), s.last_error.clone(), s.off.clone()),
+            None => (None, None, None),
+        };
+        let data = data.map(str::to_owned).or(old_data).unwrap_or_else(|| "{}".to_owned());
+        let error = error.map(str::to_owned).or(old_error);
+        if self.scripts.state(key).is_some_and(|s| s.data == data && s.last_error == error) {
+            return;
+        }
+        // counted, not logged per call: a full store would otherwise log on every tick (see script_step)
+        if self.scripts.set_state(key, &data, error.as_deref(), off.as_deref()).is_err() {
+            self.script_unsaved = self.script_unsaved.saturating_add(1);
+        }
+    }
+
+    /// Makes trigger `id`'s instance from its script, and keeps it. The load runs under the tick's
+    /// deadline like a call does.
+    fn script_load(&mut self, id: EntityId, t: &vox_core::trigger::Trigger, deadline: Instant) -> Result<(), crate::scripting::Failure> {
+        let source = self.scripts.script(&t.script).ok_or_else(|| script_failure("no such script"))?;
+        let host = self.script_vm.lua().create_table().map_err(|e| script_failure(&e.to_string()))?;
+        let hash: String = t.script.iter().map(|b| format!("{b:02x}")).collect();
+        let (inst, _) = crate::scripting::Instance::load(&self.script_vm, &hash, source, crate::scripting::CALL_POINTS, deadline, &host)?;
+        self.script_insts.insert(id, (t.script, inst));
+        Ok(())
+    }
+
+    /// The event a call is made for, or None for a kind nothing raises yet (a use is B10b2, an
+    /// action's signal and state change are B10b4). A player who has left is named from the last
+    /// tick that saw them.
+    fn script_event(&self, ev: &crate::triggers::Event, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)]) -> Option<script_host::Event> {
+        let who = |id: u32| {
+            players
+                .iter()
+                .find(|(p, _)| p.id == id)
+                .map(|(p, _)| p.clone())
+                .or_else(|| self.script_seen.get(&id).cloned())
+        };
+        let (kind, player) = match ev.fire {
+            crate::triggers::Fire::Enter => (script_host::Kind::Enter, Some(who(ev.player?)?)),
+            crate::triggers::Fire::Leave => (script_host::Kind::Leave, Some(who(ev.player?)?)),
+            crate::triggers::Fire::Tick => (script_host::Kind::Tick, None),
+            crate::triggers::Fire::Use | crate::triggers::Fire::State { .. } | crate::triggers::Fire::Signal { .. } => return None,
+        };
+        Some(script_host::Event { kind, tick: self.script_tick, player, prop: None, state: None, channel: None, arg: None })
+    }
+
+    /// Calls the trigger of `ev` (scripting.md, The call). Returns None when nothing ran (the
+    /// trigger is off, or the event is one nothing raises yet), Some(true) when the tick's deadline
+    /// refused the call so it must be put back, and Some(false) when a script ran (even if it
+    /// failed). A refused call is not counted, since the deadline only defers it, unless it began
+    /// with the whole tick to itself (`whole`).
+    fn script_call(&mut self, ev: &crate::triggers::Event, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)], deadline: Instant, whole: bool) -> Option<bool> {
+        let id = ev.trigger;
+        let t = self.script_mirror.get(&id).filter(|t| t.enabled).cloned()?;
+        let key = format!("e{}", id.0);
+        let event = self.script_event(ev, players)?;
+        if self.scripts.script(&t.script).is_none() {
+            // a restore can drop a script a trigger still names: the trigger fails, and its instance goes
+            self.script_insts.remove(&id);
+            return Some(self.script_failed(id, &key, &t.name, script_failure("no such script"), whole));
+        }
+        if !self.script_insts.get(&id).is_some_and(|(hash, _)| *hash == t.script) {
+            self.script_insts.remove(&id);
+            if let Err(f) = self.script_load(id, &t, deadline) {
+                // a load is the first use of a script: if it ran out of the tick it is put back
+                // like a call, unless it began the tick (then it is a failure)
+                return Some(self.script_failed(id, &key, &t.name, f, whole));
+            }
+        }
+        let stored = self.scripts.state(&key).map_or_else(|| "{}".to_owned(), |s| s.data.clone());
+        let view = ScriptView {
+            world: &self.world,
+            palette: &self.cfg.palette,
+            players,
+            entities: &self.entities,
+            tick: self.script_tick,
+            time: self.script_time(),
+            boxed: box_of(&t),
+        };
+        let input = script_host::Input {
+            func: &t.func,
+            name: &t.name,
+            key: &key,
+            params: &t.params,
+            state: &stored,
+            event: &event,
+            sim_seed: self.sim_seed,
+            sequence: ev.seq,
+        };
+        let (_, inst) = self.script_insts.get(&id)?;
+        match script_host::call(inst, &self.script_vm, &view, &input, crate::scripting::CALL_POINTS, deadline) {
+            Ok((done, _)) => {
+                // judging and applying actions is B10b4; until then a judged batch is dropped, noted
+                if !done.actions.is_empty() {
+                    eprintln!("trigger {}: {} action(s) dropped (applying actions is not wired yet)", t.name, done.actions.len());
+                }
+                if done.state != stored {
+                    self.script_save(&key, Some(&done.state), None);
+                }
+                Some(false)
+            }
+            Err(f) => Some(self.script_failed(id, &key, &t.name, f, whole)),
+        }
+    }
+
+    /// Records a failed call (scripting.md, Failure and switch-off): counted per trigger (B11a
+    /// switches it off past the limit), its message kept as the trigger's last error, and logged.
+    /// Returns true when the call is put back (the deadline refused it, and it did not begin the tick).
+    fn script_failed(&mut self, id: EntityId, key: &str, name: &str, f: crate::scripting::Failure, whole: bool) -> bool {
+        if matches!(f.kind, crate::scripting::FailureKind::Deadline) && !whole {
+            return true;
+        }
+        let msg = f.to_string();
+        let n = self.script_failures.entry(id).or_insert(0);
+        *n = n.saturating_add(1);
+        eprintln!("trigger {name} failed: {msg}");
+        self.script_save(key, None, Some(&msg));
+        false
+    }
+
+    /// One script step, once per `Event::Tick` (scripting.md, How events are found). The players'
+    /// positions are scanned for boxes, then the events are called in order within the tick's 2 ms.
+    /// While no trigger is enabled nothing runs, the script tick stands still, and the players are
+    /// not even read.
+    pub(super) fn script_step(&mut self) {
+        if self.script_mirror.values().any(|t| t.enabled) {
+            let players = self.script_players();
+            self.script_run(&players);
+            self.script_remember(&players);
+        }
+        if self.script_log_at.elapsed() >= SCRIPT_LOG_EVERY {
+            self.script_log_at = Instant::now();
+            let dropped = self.script_index.take_dropped();
+            if dropped > 0 {
+                eprintln!("{dropped} script event(s) refused by a cap in the last minute");
+            }
+            let unsaved = std::mem::take(&mut self.script_unsaved);
+            if unsaved > 0 {
+                eprintln!("{unsaved} trigger state(s) not saved in the last minute: the state store refused them");
+            }
+        }
+    }
+
+    /// Keeps the players a `leave` can still be named by (`script_event`): everyone present now,
+    /// and each departed player a queued or carried event is about. A leave can wait behind the
+    /// call cap for several ticks, so its player's name waits with it.
+    fn script_remember(&mut self, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)]) {
+        let mut named = self.script_index.queued_players();
+        named.extend(self.script_carry.iter().filter_map(|e| e.player));
+        let mut seen: std::collections::BTreeMap<u32, script_host::PlayerInfo> = players.iter().map(|(p, _)| (p.id, p.clone())).collect();
+        for id in named {
+            if let Some(p) = self.script_seen.get(&id) {
+                seen.entry(id).or_insert_with(|| p.clone());
+            }
+        }
+        self.script_seen = seen;
+    }
+
+    /// The timers, the boxes and the calls of one script tick (`script_step`).
+    fn script_run(&mut self, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)]) {
+        self.script_tick += 1;
+        let now = self.script_tick;
+        self.script_vm.new_tick();
+        let deadline = Instant::now() + SCRIPT_TICK_BUDGET;
+        let at: Vec<(u32, Option<[f32; 3]>)> = players.iter().map(|(p, at)| (p.id, *at)).collect();
+        self.script_index.advance(now);
+        self.script_index.scan_boxes(now, &at);
+        // what the last tick put back is called first, then what the index holds; the index hands
+        // out no more than the call cap, so the carried list stays short
+        let mut queue = std::mem::take(&mut self.script_carry);
+        if queue.len() < crate::triggers::MAX_CALLS_PER_TICK {
+            queue.extend(self.script_index.drain(now));
+        }
+        let mut carry = Vec::new();
+        let mut calls = 0usize;
+        let mut stopped = false;
+        for ev in queue {
+            if stopped || calls >= crate::triggers::MAX_CALLS_PER_TICK || Instant::now() >= deadline {
+                stopped = true;
+                carry.push(ev);
+                continue;
+            }
+            // only a call that reaches a script counts against the cap and the budget: one that
+            // does not costs nothing, so the first call that does still began the tick whole
+            let whole = calls == 0;
+            match self.script_call(&ev, players, deadline, whole) {
+                None => {}
+                Some(true) => {
+                    stopped = true;
+                    carry.push(ev);
+                }
+                Some(false) => calls += 1,
+            }
+        }
+        self.script_carry = carry;
+        for (id, n) in self.script_index.take_failures() {
+            let total = self.script_failures.entry(id).or_insert(0);
+            *total = total.saturating_add(n);
+            self.script_save(&format!("e{}", id.0), None, Some("an event chain went too deep"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod script_index_tests {
+    //! The triggers run (scripting.md, "How events are found"): the index follows the entities, a
+    //! player who walks into a box runs the script and its state is saved, a player who leaves is
+    //! told so, and a Put that names no script is refused.
+
+    use super::*;
+    use vox_core::trigger::{On, Trigger, Watch};
+
+    /// One function for every event; it records the event's kind and counts the calls.
+    const EVENTS_SRC: &str = "function on_event(ev, ctx)\n  ctx.state.last = ev.kind\n  ctx.state.n = (ctx.state.n or 0) + 1\nend\n";
+
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-triggers-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    fn open(db: &str) -> WorldState {
+        let mut c = Config::new(db, vec!["grass".into(), "stone".into()]);
+        c.name = "unit".into();
+        WorldState::open(c).unwrap()
+    }
+
+    /// A box of one column from block 0 to 4 above the origin, watched on `on`.
+    fn trigger(script: [u8; 16], on: Vec<On>) -> Trigger {
+        Trigger {
+            name: "gate".into(),
+            watch: Watch::Box { min: [0, 0, 0], max: [1, 4, 1] },
+            on,
+            script,
+            func: "on_event".into(),
+            params: "{}".into(),
+            owner: None,
+            enabled: true,
+            off: None,
+        }
+    }
+
+    /// Puts a trigger entity and syncs the index, as an edit does.
+    fn put(s: &mut WorldState, t: Trigger) -> EntityId {
+        let id = s.entities.put(1, 0, "t".into(), None, None, Component::Trigger(t)).unwrap();
+        s.script_sync(id);
+        id
+    }
+
+    /// Joins a guest standing at `at`. The receiver is returned so the channel stays open.
+    fn join(s: &mut WorldState, conn: u64, at: [f32; 3]) -> mpsc::Receiver<Message> {
+        let (tx, rx) = mpsc::channel(16_384);
+        s.join(conn, tx, PROTOCOL, format!("P{conn}"), vec![], None, Some(at), None);
+        rx
+    }
+
+    fn state_of(s: &WorldState, id: EntityId) -> serde_json::Value {
+        let data = s.scripts.state(&format!("e{}", id.0)).map_or_else(|| "{}".to_owned(), |t| t.data.clone());
+        serde_json::from_str(&data).unwrap()
+    }
+
+    #[test]
+    fn walking_into_a_box_runs_the_script_and_saves_its_state() {
+        let path = db("walk-in");
+        let mut s = open(&path);
+        let hash = s.scripts.add_script(EVENTS_SRC.as_bytes()).unwrap();
+        let id = put(&mut s, trigger(hash, vec![On::Enter]));
+        let _rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        s.script_step();
+        assert_eq!(state_of(&s, id), serde_json::json!({"last": "enter", "n": 1}));
+        assert_eq!(s.script_failures.get(&id), None, "the call failed");
+        s.flush().unwrap();
+        drop(s);
+        assert_eq!(state_of(&open(&path), id), serde_json::json!({"last": "enter", "n": 1}), "the state did not survive a reopen");
+    }
+
+    #[test]
+    fn leaving_the_world_is_told_as_leave() {
+        let mut s = open(&db("leave"));
+        let hash = s.scripts.add_script(EVENTS_SRC.as_bytes()).unwrap();
+        let id = put(&mut s, trigger(hash, vec![On::Enter, On::Leave]));
+        let _rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        s.script_step();
+        assert_eq!(state_of(&s, id)["last"], "enter");
+        s.leave(1);
+        s.script_step();
+        assert_eq!(state_of(&s, id), serde_json::json!({"last": "leave", "n": 2}));
+    }
+
+    #[test]
+    fn a_put_naming_no_script_is_refused() {
+        let mut s = open(&db("no-script"));
+        let edit = |script| Edit::Put { entity: None, expect: None, component: Component::Trigger(trigger(script, vec![On::Enter])) };
+        assert!(matches!(s.judge(&edit([9; 16]), Role::Editor, None, None, None), Err(EntityWhy::NoSuchScript)));
+        let hash = s.scripts.add_script(EVENTS_SRC.as_bytes()).unwrap();
+        assert!(!matches!(s.judge(&edit(hash), Role::Editor, None, None, None), Err(EntityWhy::NoSuchScript)));
+    }
+
+    #[test]
+    fn script_tick_advances_with_a_trigger_and_persists() {
+        let path = db("tick");
+        let mut s = open(&path);
+        let hash = s.scripts.add_script(EVENTS_SRC.as_bytes()).unwrap();
+        put(&mut s, trigger(hash, vec![On::Enter]));
+        for _ in 0..3 {
+            s.script_step();
+        }
+        assert_eq!(s.script_tick, 3);
+        s.flush().unwrap();
+        drop(s);
+        assert_eq!(open(&path).script_tick, 3, "the script tick was not kept");
+    }
+
+    #[test]
+    fn a_deadline_that_passes_in_the_first_call_is_a_failure() {
+        // a call that began the tick with the whole budget cannot be put back for a later tick: the
+        // deadline failing it is a failure (scripting.md, Budgets), and so it is not carried forever.
+        // A later call, which began with less, is put back instead.
+        let mut s = open(&db("deadline-first"));
+        let hash = s.scripts.add_script(EVENTS_SRC.as_bytes()).unwrap();
+        let id = put(&mut s, trigger(hash, vec![On::Enter]));
+        let at = [0.5, 3.0, 0.5];
+        let _rx = join(&mut s, 1, at);
+        s.script_index.scan_boxes(1, &[(1, Some(at))]);
+        let evs = s.script_index.drain(1);
+        assert_eq!(evs.len(), 1, "the enter was not raised");
+        let players = s.script_players();
+        let passed = Instant::now();
+        assert_eq!(s.script_call(&evs[0], &players, passed, false), Some(true), "a later call is not put back");
+        assert_eq!(s.script_failures.get(&id), None, "a put-back call was counted");
+        assert_eq!(s.script_call(&evs[0], &players, passed, true), Some(false), "the first call did not run");
+        assert_eq!(s.script_failures.get(&id), Some(&1), "the tick's first call was not counted");
+        let why = s.scripts.state(&format!("e{}", id.0)).and_then(|t| t.last_error.clone());
+        assert!(why.is_some_and(|w| w.contains("deadline")), "the failure is not the deadline");
+    }
+
+    #[test]
+    fn a_leave_that_waits_past_a_tick_is_still_delivered() {
+        // 40 players enter together and are all called (the call cap is 32, so two ticks); then all
+        // 40 leave together, and the cap leaves 8 of the leaves queued in the index for a later
+        // tick, when their players have gone
+        let mut s = open(&db("waiting-leave"));
+        let hash = s.scripts.add_script(EVENTS_SRC.as_bytes()).unwrap();
+        let id = put(&mut s, trigger(hash, vec![On::Enter, On::Leave]));
+        let _rx: Vec<_> = (1..=40).map(|c| join(&mut s, c, [0.5, 3.0, 0.5])).collect();
+        for _ in 0..2 {
+            s.script_step();
+        }
+        for c in 1..=40 {
+            s.leave(c);
+        }
+        for _ in 0..4 {
+            s.script_step();
+        }
+        assert_eq!(state_of(&s, id), serde_json::json!({"last": "leave", "n": 80}), "an enter or leave was dropped");
+    }
+
+    #[test]
+    fn nothing_runs_when_the_world_has_no_triggers() {
+        let mut s = open(&db("no-triggers"));
+        let _rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        for _ in 0..3 {
+            s.script_step();
+        }
+        assert_eq!(s.script_tick, 0, "the script tick moved with no trigger");
+        assert!(s.script_insts.is_empty() && s.script_carry.is_empty());
     }
 }
 
