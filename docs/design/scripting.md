@@ -1,12 +1,77 @@
 # Design: server-side Luau scripting (triggers)
 
-- **Status:** proposed, 2026-12-02; revision 2 after the oracle's round 2 (see "Oracle review" at the end). For the project's oracle to review again before any code.
+- **Status:** built (2026-12-03). Proposed 2026-12-02 and revised after the oracle's three rounds (see "Oracle review" at the end). The text below is the design as reviewed; "As built" lists where the code settles or differs from it. Where they disagree, the code wins.
 - **Decides:** [ADR 0003](../decisions/0003-lua-triggers.md) (accepted with this note; the owner's
   decisions 1 to 6 stand and are not reopened here).
 - **Builds on:** [content-packs.md](content-packs.md) (packs now carry scripts),
   [world-format.md](world-format.md) (entities, blobs), [world-editor.md](world-editor.md),
   [ADR 0002](../decisions/0002-bsn-scenes-rooms-and-openings.md) (rooms; not built).
 - **Beads:** epic `vox-n4k`; the file map at the end is what the beads come from.
+- **For authors:** [help/scripting.md](../help/scripting.md).
+
+## As built
+
+The code is in `crates/vox-core/src/trigger.rs` (the component, level and pack trigger JSON, the
+action checks), `crates/vox-format/src/script.rs` (script blobs), and in `bins/vox-server/src/`:
+`scripting.rs` (the Luau VM), `script_host.rs` (the host API), `triggers.rs` (the event index),
+`packs.rs` (pack scripts and bindings) and the script step in `world.rs`. The host API's types are
+`data/scripting/vox.d.luau`. The protocol is 17. Where the built code settles or differs from the
+design:
+
+- **Levels with triggers.** `vox_format::level::from_json_in(text, palette, &Path)` reads each
+  script a trigger names from the level's `<stem>.scripts/` folder. It is native only (it has no
+  wasm32 build). `Level::from_json` refuses a level with triggers, as does
+  `vox_core::level::entities`; `entities_with` takes a resolver that gives each script's hash.
+- **The Crypt.** Because of that, the Crypt cannot be seeded from `data/levels/dungeons/crypt.json`
+  with `level::entities`. Its world folder (`data/worlds/dungeons/crypt`, made by `vox-convert`)
+  is used, and `vox-host` prefers `worlds/dungeons` to `levels/dungeons` when the folder exists.
+- **No `pcall` or `xpcall`.** They are not in the allow-list (`GLOBALS` in `scripting.rs`).
+- **`string`.** `string.find` takes plain text only (the fourth argument must be true). The pattern
+  functions are gone. `string.split` makes at most 4,096 pieces, and its pre-scan stops after
+  8 MiB of compares (`SPLIT_WORK`), refusing the split as if it had too many pieces.
+- **Known limits of the wrappers.**
+  - `table.clone`, `table.maxn` and `table.clear` are charged by the entries a `pairs` walk
+    finds (counted up to 4,096), but Luau scans every slot. A script can leave empty slots behind,
+    so the work can exceed the charge. The 2 ms deadline bounds it. (`table.find` is charged by
+    the sequence length from `init`.)
+  - `string.format` is checked after its result is built. The values it formats are already in
+    memory, so the memory limit bounds that step.
+  - `table.concat` counts each number as 32 bytes against the 64 KiB cap.
+- **The tick.** All calls of a tick share a 2 ms deadline (`SCRIPT_TICK_BUDGET` in `world.rs`),
+  read at every interrupt point. At most 32 calls run a tick. A call the deadline refuses goes
+  on a carry list and is called first on the next tick (the index adds its own events only while
+  the list is under 32). The first-call rule: a call that began the tick (no call before it had
+  reached a script) and still overran counts as a failure of its trigger; any other refused call
+  is only put back and counts for nothing. When the 2 ms ran out on 50 ticks in a
+  row, the trigger whose calls took the most time over them is switched off as "too slow"; a tick
+  that does not run out ends the streak.
+- **Owner recheck.** Every 60 seconds the world asks the directory whether the owners of its
+  enabled Account triggers (those with an `owner`) are still editors. A no switches their
+  triggers off ("owner is no longer an editor"). The check fails closed: an Account trigger runs
+  only while its owner's latest answer is yes and under 10 minutes old, so with no answer for
+  10 minutes the owner's triggers wait (paused, logged once, not switched off) until an answer
+  comes. A world with no directory (local play) runs them all.
+- **Pack triggers.** A pack trigger is not an entity. The world gives each (pack, trigger) a
+  virtual id from `0x4000_0000` and each binding of a trigger to a placed prop one from
+  `0x8000_0000` (`packs.rs`); entity ids are far below both. The index watches the binding ids.
+  A pack trigger's off state and failure window are per (pack, trigger), kept in `trigger_state`
+  under `p<pack>/<name>`; its state for one prop is the row `p<pack>/<name>/<prop>`. A `/` in a
+  pack trigger's name is refused when `triggers.json` is parsed, since it would make two keys
+  the same.
+- **State rows.** When a binding goes (its prop is removed, or no longer is a prop), its row
+  `p<pack>/<name>/<prop>` is deleted with it. `Entities::prune` also deletes the rows of a
+  prop that is gone, but only for packs the world requires now: a pack no longer required keeps its
+  rows. A row for a pack trigger that no longer exists in the pack is not deleted.
+- **Load-time errors.** An error in a script's top level (which runs once when its instance is
+  made) switches its trigger off at once as `would not compile (<message>)`, since it would fail
+  the same way on every call. Only a compile or top-level error does this. Errors inside a handler
+  count as failures (5 in 600 script ticks switch the trigger off).
+- **Names and accounts.** An applied block edit is logged under the name `script:<trigger name>`
+  with the owner's account (none for World triggers). It never counts toward the player's
+  Authority (`net.count` is not touched).
+- **The first scripted trigger.** The Crypt's `altar` and the example pack `source/packs/crate-counter`
+  are built as designed below (`data/levels/dungeons/crypt.scripts/altar.luau`; tests
+  `bins/vox-server/tests/crypt_altar.rs` and `pack_script.rs`).
 
 ## What it is for
 
@@ -27,8 +92,8 @@ The rules the owner fixed:
 
 What exists already (checked in the tree):
 
-- `mlua = { version = "0.12", features = ["luau", "send"] }` is a workspace dependency
-  (`Cargo.toml:43`) and `bins/vox-server/src/scripting.rs` holds the spike (bead `vox-n4k.1`): a
+- (Before the work.) `mlua = { version = "0.12", features = ["luau", "send"] }` is a workspace dependency
+  (`Cargo.toml:43`) and `bins/vox-server/src/scripting.rs` held the spike (bead `vox-n4k.1`): a
   sandboxed `Vm` with an interrupt budget and a memory limit, eight tests, called by nothing.
   `send` is what lets a `Lua` live in `WorldState`, which is built on one thread and moved to the
   world thread (`bins/vox-server/src/lib.rs:551-553`).
@@ -39,7 +104,7 @@ What exists already (checked in the tree):
 - There is **no `use` of a prop and no `switch` behaviour** on the server: a prop's `state` changes
   only by an entity `Put` (`docs/design/props.md:117`, behaviours "partly built"). A `use` event
   therefore needs a new message (protocol 17, below).
-- The wire protocol is **16** (`crates/vox-core/src/wire.rs:47`).
+- The wire protocol was **16** when this was written; it is **17** now (`PROTOCOL`, `crates/vox-core/src/wire.rs:48`).
 
 ## Decisions at a glance
 
@@ -735,7 +800,7 @@ Each row has a test in the bead that builds it (the file map says which).
 
 ## The Crypt's altar
 
-**What exists:** `data/levels/dungeons/crypt.json:42-50` has `world.objective { "name": "the altar",
+**What existed (before B14; the Crypt has no `Objective` entity now):** `data/levels/dungeons/crypt.json:42-50` had `world.objective { "name": "the altar",
 "at": [0, 0, -16], "radius": 6 }`; the first player within it makes the server call `reach`
 (`world.rs:4441`). The Crypt has **no door** and the prop catalogue has no door prop
 (`data/props/catalogue.json`: Barrel, Crate, Fastback, Fastback wheel, Stool).
@@ -773,7 +838,7 @@ setting.)
 
 ## Example content pack
 
-There is no example content pack in the repository today. The example is
+The example content pack is
 `source/packs/crate-counter/` (source files and a README) and tests that build it:
 
 ```text
@@ -853,7 +918,7 @@ Rounds 1 and 2's answers are applied (see "Oracle review"). What is still open:
 Each bead: read at most about eight files or ranges, change a few, one acceptance command. The
 **Needs** column is the dependency list for `bd create --deps`. `B1a`, `B1b` and `B1c` land
 together (the workspace does not compile between them; `cargo test -p vox-core trigger` does
-after B1a, because B1a adds the two plain `edit.rs` arms that the new `Component` variant needs). Line ranges are approximate, from the tree on 2026-12-02 and the oracle's check.
+after B1a, because B1a adds the two plain `edit.rs` arms that the new `Component` variant needs). Line ranges are from the tree on 2026-12-02 (before the beads), so many have moved: find the code by name, and read "As built" for what the beads settled.
 
 | Bead | Needs | Do | Read | Change | Acceptance |
 | --- | --- | --- | --- | --- | --- |

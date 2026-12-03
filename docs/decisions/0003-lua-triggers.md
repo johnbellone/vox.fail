@@ -1,6 +1,6 @@
 # ADR 0003: Lua (Luau) triggers in the world format, run by the world server
 
-- **Status:** accepted (2026-12-02; the open questions are settled below)
+- **Status:** accepted (2026-12-02; the open questions are settled below); built (2026-12-03)
 - **Date:** 2026-11-28
 - **Decider:** the owner
 - **Builds on:** [world-format.md](../design/world-format.md) (*Entities*, blobs);
@@ -184,6 +184,16 @@ The owner accepted decisions 1 to 6 and answered the open questions. The design 
 4. `vox-n4k.4` Review of the three above, for security.
 5. `vox-n4k.5` Editor: the script panel and the trigger tool.
 6. `vox-n4k.6` The Crypt's altar trigger as the first scripted trigger.
+
+## As built
+
+Built as decided, with the details in [scripting.md](../design/scripting.md), "As built" (where
+the code settles or differs from the design). The main files: `crates/vox-core/src/trigger.rs`
+(the component, level and pack trigger JSON, the action checks), `crates/vox-format/src/script.rs`
+(script blobs), and in `bins/vox-server/src/` `scripting.rs` (the Luau VM), `script_host.rs` (the
+host API), `triggers.rs` (the event index), `packs.rs` (pack scripts) and the script step in
+`world.rs`. The host API's types are `data/scripting/vox.d.luau`. The editor panel
+(`vox-n4k.5`) is not built.
 
 ## Sources
 

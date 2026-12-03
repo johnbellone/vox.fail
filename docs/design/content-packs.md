@@ -333,11 +333,13 @@ file (`launcher.md`, "pack.json"). A pack that lists either file must say `proto
     "watch": { "prop": "<32-hex hash of a prop only this pack defines>" }, "params": { "limit": 5 } } ] }
 ```
 
-- `name`: 1 to 32 characters. `script`: a file stem in `scripts/` (`count` for
-  `scripts/count.luau`, the same form a level's trigger uses). `fn`: a global function of the
-  script. `params`: a JSON object, at most 4 KiB. Names are unique within the pack (a trigger's
-  state and its switched-off flag are kept by pack id and name), and `on` is required (a prop
-  gives two events, so there is no single default).
+- `name`: 1 to 32 characters, no control characters and **no `/`** (the saved state is keyed by
+  it, `p<pack>/<name>/<prop>`, so a `/` could make two keys the same; `triggers.json` is refused).
+  `script`: a file stem in `scripts/` (`count` for `scripts/count.luau`: `[a-z0-9_]`, 1 to 32
+  characters, the same form a level's trigger uses). `fn`: a global function of the script.
+  `params`: a JSON object, at most 4 KiB. Names are unique within the pack (a trigger's state and
+  its switched-off flag are kept by pack id and name), and `on` is required, non-empty and
+  without repeats (a prop gives two events, so there is no single default).
 - `watch.prop`: the 32-hex hash of a prop **in this pack's own `props/catalogue.json`** that **no
   other source defines**: not the base catalogue (the base's Crate, `241fdaa00ada20a4caa7f179bcd42612`,
   is not allowed) and not another required pack. A world has one library of props with no record of
@@ -351,11 +353,16 @@ server reads `scripts/` and `triggers.json` from the pack's folder (as it reads 
 `PropLibrary::add_pack`), compiles the scripts, and binds each trigger to every prop the world
 holds whose hash is `watch.prop` (at most 64 props per trigger and 512 in the world), now and as props
 are placed or removed. These are **virtual triggers**: they are not entities, they are not saved in zones or snapshots, and clients do not
-receive them (a client that holds the pack has the files). Their saved state is a row in the world's
-`trigger_state` table keyed by `(pack id, trigger name, prop entity)`, kept while the prop exists
-and left alone if the pack is removed (re-adding it picks it up). Whether a trigger is switched off,
-and its window of failures, are per `(pack id, trigger name)`, not per prop.
-A pack's scripts run in **a VM of their own** (4 MiB), apart from the world's own scripts (a world loads scripts from at most 4 required packs, so at worst 24 MiB in all, with the world's own 8 MiB), and each
+receive them (a client that holds the pack has the files). Each binding has a virtual id
+(from `0x8000_0000`; a pack trigger itself has one from `0x4000_0000`) that the event index watches.
+Their saved state is a row in the world's `trigger_state` table keyed `p<pack id>/<trigger
+name>/<prop entity>`. The row is deleted when the prop goes or stops being a prop (a binding that
+goes takes its row with it; the open and each flush also prune such rows, but only for packs the
+world requires now). A pack the world no longer requires keeps its rows, so re-adding it picks them
+up. A row of a trigger that the pack no longer has is not deleted. Whether a trigger is switched
+off, and its window of failures, are per `(pack id, trigger name)`, not per prop; the switch-off and
+its reason are kept in the row `p<pack id>/<trigger name>`.
+A pack's scripts run in **a VM of their own** (4 MiB, `PACK_MEMORY`), apart from the world's own scripts. A world binds scripts from at most 4 required packs (`MAX_SCRIPT_PACKS`; a fifth pack's props load, its triggers are not bound and the log says so), so at worst 24 MiB in all, with the world's own 8 MiB, and each
 trigger has its own frozen environment, so a pack cannot starve or tamper with the world's scripts.
 Scripts of a required pack are also in the world's *known* set, so an editor's own `Trigger`
 entity may name one. **It then runs that source in the world's VM with that editor's rights, not
@@ -389,7 +396,7 @@ triggers have the world's rights (scripting.md, "Authority").
   `vox_format::script::check` rule (UTF-8, size, no control characters but `\n`, `\t`, `\r`).
 - **Luau is not compiled by the directory** (it has no Luau). A script that does not compile is
   found when a world starts: its triggers are switched off with the message in the log, and the
-  world still starts (unlike a bad block list, a script gives out no ids).
+  world still starts (unlike a bad block list, a script gives out no ids). A `triggers.json` that is too large or does not parse does stop the world (`load_scripts`, `bins/vox-server/src/packs.rs`).
 - The client's loader (`crates/vox-world/src/packs.rs`, `content_path_ok`, `:521`) accepts these
   two paths and **fetches and verifies them** like every file in the pack (size and SHA-256), so
   its store matches `pack.json`. It never runs them: a script runs only on a world server.
