@@ -46,7 +46,9 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
         "CREATE TABLE IF NOT EXISTS entities(id INTEGER PRIMARY KEY, zone_x INTEGER NOT NULL, zone_z INTEGER NOT NULL,
              name TEXT NOT NULL, version INTEGER NOT NULL, seq INTEGER NOT NULL, data BLOB NOT NULL);
          CREATE TABLE IF NOT EXISTS entity_edits(seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, player TEXT NOT NULL,
-             account INTEGER, entity INTEGER NOT NULL, old BLOB, new BLOB);",
+             account INTEGER, entity INTEGER NOT NULL, old BLOB, new BLOB);
+         CREATE TABLE IF NOT EXISTS scripts(hash BLOB PRIMARY KEY, source BLOB NOT NULL);
+         CREATE TABLE IF NOT EXISTS trigger_state(key TEXT PRIMARY KEY, data TEXT NOT NULL, last_error TEXT, off TEXT);",
     )
     .map_err(|e| e.to_string())?;
     ensure_account_column(db, "entity_edits")
@@ -307,6 +309,224 @@ impl Entities {
         self.log.clear();
         self.seeded_now = false;
     }
+}
+
+/// Most trigger state rows a world keeps (scripting.md, Persistence).
+pub(crate) const MAX_STATES: usize = 2_048;
+/// Most bytes of a trigger's state data (JSON), as scripting.md, Persistence.
+pub(crate) const MAX_STATE_DATA: usize = 4 * 1024;
+/// Most characters of a trigger's last error; a longer one is cut to this.
+pub(crate) const MAX_LAST_ERROR: usize = 200;
+/// Most scripts a world holds (scripting.md, Script blobs).
+pub(crate) const MAX_SCRIPTS: usize = 64;
+
+/// A trigger's saved state: its data as JSON, its last error, and why it is off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TriggerState {
+    pub data: String,
+    pub last_error: Option<String>,
+    pub off: Option<String>,
+}
+
+/// The world's scripts (by name, the hash of their source) and the trigger states (by key), with
+/// what is not yet written. Like `Entities`: loaded with every row checked, written in the flush's
+/// transaction, and forgotten only after the commit.
+pub(crate) struct ScriptStore {
+    scripts: BTreeMap<[u8; 16], String>,
+    /// scripts added since the last write
+    scripts_dirty: BTreeSet<[u8; 16]>,
+    states: BTreeMap<String, TriggerState>,
+    /// keys changed or removed since the last write; a key not in `states` is deleted
+    states_dirty: BTreeSet<String>,
+}
+
+// the scripts run nowhere yet (scripting.md, B10): until a bead calls these, only the tests do
+#[allow(dead_code)]
+impl ScriptStore {
+    pub(crate) fn new() -> ScriptStore {
+        ScriptStore { scripts: BTreeMap::new(), scripts_dirty: BTreeSet::new(), states: BTreeMap::new(), states_dirty: BTreeSet::new() }
+    }
+
+    /// Reads the scripts and the trigger states. A row that doesn't check is named on stderr and
+    /// left out; it stays in the table.
+    pub(crate) fn load(db: &Connection) -> Result<ScriptStore, String> {
+        let e = |e: rusqlite::Error| e.to_string();
+        let mut out = ScriptStore::new();
+        let mut q = db.prepare("SELECT hash, source FROM scripts").map_err(e)?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(e)?;
+        for row in rows {
+            // a row that doesn't read (a hand-edited database) is skipped, as state rows are
+            let (hash, source) = match row {
+                Ok(r) => r,
+                Err(why) => {
+                    eprintln!("a script row doesn't read ({why}): skipped");
+                    continue;
+                }
+            };
+            // the name is the hash of the source, so a source that doesn't match it is not the script
+            // the name was given to
+            let Ok(name) = <[u8; 16]>::try_from(hash.as_slice()) else {
+                eprintln!("a script's name is not 16 bytes: skipped");
+                continue;
+            };
+            if out.scripts.len() >= MAX_SCRIPTS {
+                eprintln!("the world has more than {MAX_SCRIPTS} scripts: the rest are left out");
+                break;
+            }
+            if let Err(why) = vox_format::script::check(&source) {
+                eprintln!("a script isn't valid ({why}): skipped");
+                continue;
+            }
+            if vox_format::script::hash(&source).0 != name {
+                eprintln!("a script's source doesn't match its name: skipped");
+                continue;
+            }
+            match String::from_utf8(source) {
+                Ok(text) => {
+                    out.scripts.insert(name, text);
+                }
+                Err(_) => eprintln!("a script isn't UTF-8: skipped"),
+            }
+        }
+        let mut q = db.prepare("SELECT key, data, last_error, off FROM trigger_state").map_err(e)?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+            })
+            .map_err(e)?;
+        for row in rows {
+            let (key, data, last_error, off) = match row {
+                Ok(r) => r,
+                Err(why) => {
+                    eprintln!("a trigger state can't be read ({why}): skipped");
+                    continue;
+                }
+            };
+            if let Err(why) = check_state(&data, last_error.as_deref(), off.as_deref()) {
+                eprintln!("trigger state {key} isn't valid ({why}): skipped");
+                continue;
+            }
+            if out.states.len() >= MAX_STATES {
+                eprintln!("the world has more than {MAX_STATES} trigger states: the rest are left out");
+                break;
+            }
+            out.states.insert(key, TriggerState { data, last_error, off });
+        }
+        Ok(out)
+    }
+
+    /// Checks a script and stores it under its name, which it returns. A script already held is
+    /// not stored twice. Refused when the source doesn't check or the world has `MAX_SCRIPTS`.
+    pub(crate) fn add_script(&mut self, source: &[u8]) -> Result<[u8; 16], String> {
+        vox_format::script::check(source).map_err(|e| e.to_string())?;
+        let name = vox_format::script::hash(source).0;
+        if self.scripts.contains_key(&name) {
+            return Ok(name);
+        }
+        if self.scripts.len() >= MAX_SCRIPTS {
+            return Err(format!("the world holds {MAX_SCRIPTS} scripts already"));
+        }
+        // `check` has accepted it, so it is UTF-8
+        let text = std::str::from_utf8(source).map_err(|e| e.to_string())?.to_owned();
+        self.scripts.insert(name, text);
+        self.scripts_dirty.insert(name);
+        Ok(name)
+    }
+
+    /// The source of script `name`, if the world holds it.
+    pub(crate) fn script(&self, name: &[u8; 16]) -> Option<&str> {
+        self.scripts.get(name).map(String::as_str)
+    }
+
+    /// Saves a trigger's state under `key`. Refused (and named on stderr) when the data or the
+    /// reason it is off is over its cap, or when the row would be one past `MAX_STATES`; a last
+    /// error over `MAX_LAST_ERROR` characters is cut to that length.
+    pub(crate) fn set_state(&mut self, key: &str, data: &str, last_error: Option<&str>, off: Option<&str>) -> Result<(), String> {
+        let last_error = last_error.map(|s| s.chars().take(MAX_LAST_ERROR).collect::<String>());
+        check_state(data, last_error.as_deref(), off)?;
+        if !self.states.contains_key(key) && self.states.len() >= MAX_STATES {
+            eprintln!("trigger state {key} not saved: the world keeps at most {MAX_STATES}");
+            return Err(format!("the world keeps at most {MAX_STATES} trigger states"));
+        }
+        self.states.insert(key.to_owned(), TriggerState { data: data.to_owned(), last_error, off: off.map(str::to_owned) });
+        self.states_dirty.insert(key.to_owned());
+        Ok(())
+    }
+
+    /// The saved state under `key`, if any.
+    pub(crate) fn state(&self, key: &str) -> Option<&TriggerState> {
+        self.states.get(key)
+    }
+
+    /// Drops the state of every entity trigger (`e<id>`) whose entity is gone or is no longer a
+    /// trigger. A pack's rows (`p...`) are left alone: a pack the world no longer requires keeps
+    /// its state for when it is required again.
+    pub(crate) fn prune(&mut self, ents: &Entities) {
+        let orphans: Vec<String> = self
+            .states
+            .keys()
+            .filter(|key| match key.strip_prefix('e') {
+                Some(n) => !matches!(n.parse::<u32>().ok().and_then(|id| ents.map.get(&EntityId(id))), Some((_, Component::Trigger(_)))),
+                None => false,
+            })
+            .cloned()
+            .collect();
+        for key in orphans {
+            self.states.remove(&key);
+            self.states_dirty.insert(key);
+        }
+    }
+
+    /// Whether anything is waiting to be written.
+    pub(crate) fn changed(&self) -> bool {
+        !self.scripts_dirty.is_empty() || !self.states_dirty.is_empty()
+    }
+
+    /// Writes the new scripts and the changed trigger states (deleting the removed ones), inside
+    /// the caller's transaction. Nothing is forgotten here: call `written` after the commit.
+    pub(crate) fn write(&self, tx: &Transaction) -> Result<(), String> {
+        let e = |e: rusqlite::Error| e.to_string();
+        for name in &self.scripts_dirty {
+            if let Some(text) = self.scripts.get(name) {
+                tx.execute("INSERT OR REPLACE INTO scripts(hash, source) VALUES (?1, ?2)", params![&name[..], text.as_bytes()]).map_err(e)?;
+            }
+        }
+        for key in &self.states_dirty {
+            match self.states.get(key) {
+                Some(s) => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO trigger_state(key, data, last_error, off) VALUES (?1, ?2, ?3, ?4)",
+                        params![key, s.data, s.last_error, s.off],
+                    )
+                    .map_err(e)?;
+                }
+                None => {
+                    tx.execute("DELETE FROM trigger_state WHERE key = ?1", params![key]).map_err(e)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Forgets what was written. Call only after the transaction committed.
+    pub(crate) fn written(&mut self) {
+        self.scripts_dirty.clear();
+        self.states_dirty.clear();
+    }
+}
+
+/// Whether a trigger state fits its caps. Used on load (a row over a cap is left out) and on save.
+fn check_state(data: &str, last_error: Option<&str>, off: Option<&str>) -> Result<(), String> {
+    if data.len() > MAX_STATE_DATA {
+        return Err(format!("{} bytes of state data, more than the {MAX_STATE_DATA} allowed", data.len()));
+    }
+    if last_error.is_some_and(|s| s.chars().count() > MAX_LAST_ERROR) {
+        return Err(format!("a last error over {MAX_LAST_ERROR} characters"));
+    }
+    if off.is_some_and(|s| s.chars().count() > vox_core::trigger::MAX_OFF) {
+        return Err(format!("an off reason over {} characters", vox_core::trigger::MAX_OFF));
+    }
+    Ok(())
 }
 
 /// Where an entity is, in blocks (feet). A settings entity has no place.

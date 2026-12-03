@@ -804,6 +804,8 @@ struct WorldState {
     goals: Option<mpsc::Sender<Vec<u64>>>,
     /// the world's entities (doorways, spawn, objective, settings), written with the blocks
     entities: entities::Entities,
+    /// the world's scripts and trigger states (scripting.md, Persistence), written with the entities
+    scripts: entities::ScriptStore,
     /// the props the world accepts, read when it opened (props.rs)
     props: props::PropLibrary,
     /// where questions on advanced rights go (to the directory); None: no directory to ask
@@ -872,6 +874,8 @@ struct WorldState {
     /// the sim tick: one per `sim::TICK_MS`, kept in `meta` as `sim_tick` (the `Burning` states'
     /// end ticks are compared against it, so the two are saved together)
     sim_tick: u64,
+    /// the script tick, kept in `meta` as `script_tick` beside the sim tick (no script runs yet)
+    script_tick: u64,
     /// when the next sim tick is due (`sim_step` advances it by one tick at a time)
     sim_at: Instant,
     /// the seed the fire's dice are rolled from: the world's name, as the weather's is
