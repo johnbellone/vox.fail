@@ -3,13 +3,13 @@
 //!
 //! `--directory-url` (with `VOX_WORLD_SECRET`), `--max-players`, `--max-watchers`,
 //! `--trust-moves`, `--voice-radius <blocks>`, `--directory-key <hex or file>` with `--guests`, `--no-snapshots`,
-//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, `--packs <folder>` (the packs' folder, by default `<db>.packs`), `--packs-official-key <hex>` (the official packs' key), and `--editors-all` (local play and tests
+//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, `--signed-packs <folder>` (the packs' folder, by default `<db>.packs`), `--signed-packs-official-key <hex>` (the official packs' key), and `--editors-all` (local play and tests
 //! only, refused with a directory: every signed-in player may make advanced edits, with no question to the
 //! directory), `--link-base <ws url>` (where this host answers, for links to neighbouring worlds; by default
 //! its `--listen`, see [`listening`]). Snapshots go next to the world's database (`<db>.snapshots/`) unless turned off or the world is in
 //! memory.
 //!
-//! `--packs-allow-loopback` (local play only: packs may be fetched from loopback; [`packs_allow_loopback`]).
+//! `--signed-packs-allow-loopback` (local play only: packs may be fetched from loopback; [`signed_packs_allow_loopback`]).
 //!
 //! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3), `--snow off|on`
 //! (snow, §2), `--wet off|on` (wetness, §4), `--circuits off|on` and `--circuit-cap <1 to 16384>` (circuits,
@@ -77,12 +77,12 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
         d.push(".snapshots");
         Some(PathBuf::from(d))
     };
-    // the pack folder (packs.rs): `--packs <dir>`, else `<db>.packs` beside the database; none in memory
-    let packs = arg("--packs");
-    if has("--packs") && packs.is_none() {
-        return Err("--packs takes a folder".into());
+    // the pack folder (packs.rs): `--signed-packs <dir>`, else `<db>.packs` beside the database; none in memory
+    let packs = arg("--signed-packs");
+    if has("--signed-packs") && packs.is_none() {
+        return Err("--signed-packs takes a folder".into());
     }
-    cfg.packs = match packs {
+    cfg.signed_packs = match packs {
         Some(dir) => Some(PathBuf::from(dir)),
         None if in_memory => None,
         None => {
@@ -93,12 +93,12 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
     };
     // the official key that signs the official packs (packs.rs). The built-in key is the default
     // (`Config::new`); this flag replaces it, for tests and local play with another key.
-    if has("--packs-official-key") {
-        let hex = arg("--packs-official-key").ok_or("--packs-official-key takes a key in hex")?;
-        cfg.official_key = Some(vox_core::pack::key_from_hex(&hex).map_err(|e| format!("--packs-official-key: {e}"))?);
+    if has("--signed-packs-official-key") {
+        let hex = arg("--signed-packs-official-key").ok_or("--signed-packs-official-key takes a key in hex")?;
+        cfg.official_key = Some(vox_core::signed_pack::key_from_hex(&hex).map_err(|e| format!("--signed-packs-official-key: {e}"))?);
     }
     // loopback for the packs' fetching (local play only; refused with a directory, see below)
-    cfg.packs_allow_loopback = packs_allow_loopback(args)?;
+    cfg.signed_packs_allow_loopback = signed_packs_allow_loopback(args)?;
     // Oxen: `--oxen` alone finds `oxen` on the PATH; `--oxen /path/to/oxen` names it
     let oxen_flag = args.iter().position(|a| a == "--oxen").map(|i| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned());
     cfg.snapshot_oxen = match (oxen_flag, std::env::var("VOX_OXEN").ok().filter(|v| !v.trim().is_empty())) {
@@ -165,19 +165,19 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `--packs-allow-loopback`: lets the packs' fetching reach loopback addresses (`127.0.0.1`, `::1`
+/// `--signed-packs-allow-loopback`: lets the packs' fetching reach loopback addresses (`127.0.0.1`, `::1`
 /// and their IPv4-mapped forms), for local play with a pack folder served on this machine
-/// (resource-packs.md section 10). Refused with a directory, as `--editors-all` is: a world under a
+/// (signed-packs.md section 10). Refused with a directory, as `--editors-all` is: a world under a
 /// directory must not fetch from its own machine. Off by default. [`apply`] sets
-/// `Config::packs_allow_loopback` from it, and the world's packs are fetched with that value.
-pub fn packs_allow_loopback(args: &[String]) -> Result<bool, String> {
-    let on = args.iter().any(|a| a == "--packs-allow-loopback");
+/// `Config::signed_packs_allow_loopback` from it, and the world's packs are fetched with that value.
+pub fn signed_packs_allow_loopback(args: &[String]) -> Result<bool, String> {
+    let on = args.iter().any(|a| a == "--signed-packs-allow-loopback");
     if on
         && args
             .iter()
             .any(|a| a == "--directory-url" || a == "--directory-key")
     {
-        return Err("--packs-allow-loopback is for local play; not with a directory".into());
+        return Err("--signed-packs-allow-loopback is for local play; not with a directory".into());
     }
     Ok(on)
 }
@@ -207,16 +207,16 @@ mod tests {
 
     #[test]
     fn packs_allow_loopback_is_for_local_play() {
-        assert!(!packs_allow_loopback(&args("x")).unwrap());
-        assert!(packs_allow_loopback(&args("x --packs-allow-loopback")).unwrap());
+        assert!(!signed_packs_allow_loopback(&args("x")).unwrap());
+        assert!(signed_packs_allow_loopback(&args("x --signed-packs-allow-loopback")).unwrap());
         assert!(
-            packs_allow_loopback(&args(
-                "x --packs-allow-loopback --directory-url https://vox.fail"
+            signed_packs_allow_loopback(&args(
+                "x --signed-packs-allow-loopback --directory-url https://vox.fail"
             ))
             .is_err()
         );
         assert!(
-            packs_allow_loopback(&args("x --packs-allow-loopback --directory-key k.hex")).is_err()
+            signed_packs_allow_loopback(&args("x --signed-packs-allow-loopback --directory-key k.hex")).is_err()
         );
     }
 
@@ -235,19 +235,19 @@ mod tests {
         assert!(apply(&mut c, &args("x --voice-radius 0")).is_err());
         assert!(apply(&mut c, &args("x --voice-radius NaN")).is_err());
         assert_eq!(c.snapshots, Some(PathBuf::from("/var/lib/vox/yard.db.snapshots")));
-        assert_eq!(c.packs, Some(PathBuf::from("/var/lib/vox/yard.db.packs")));
+        assert_eq!(c.signed_packs, Some(PathBuf::from("/var/lib/vox/yard.db.packs")));
         assert!(c.directory.is_none());
 
         let mut c = Config::new(":memory:", vec![]);
         apply(&mut c, &args("x")).unwrap();
         assert_eq!(c.snapshots, None);
-        assert_eq!(c.packs, None);
-        apply(&mut c, &args("x --packs /srv/packs")).unwrap();
-        assert_eq!(c.packs, Some(PathBuf::from("/srv/packs")));
-        assert!(apply(&mut c, &args("x --packs")).is_err());
-        assert!(!c.packs_allow_loopback);
-        apply(&mut c, &args("x --packs-allow-loopback")).unwrap();
-        assert!(c.packs_allow_loopback);
+        assert_eq!(c.signed_packs, None);
+        apply(&mut c, &args("x --signed-packs /srv/packs")).unwrap();
+        assert_eq!(c.signed_packs, Some(PathBuf::from("/srv/packs")));
+        assert!(apply(&mut c, &args("x --signed-packs")).is_err());
+        assert!(!c.signed_packs_allow_loopback);
+        apply(&mut c, &args("x --signed-packs-allow-loopback")).unwrap();
+        assert!(c.signed_packs_allow_loopback);
         let mut c = Config::new("a.db", vec![]);
         apply(&mut c, &args("x --no-snapshots")).unwrap();
         assert_eq!(c.snapshots, None);

@@ -10,11 +10,11 @@
 use bevy::asset::AssetId;
 use bevy::prelude::*;
 use bevy::text::{FontSource, TextFont};
-use vox_core::pack::{Kind, Manifest};
+use vox_core::signed_pack::{Kind, Manifest};
 
 use crate::files;
 use crate::input::hints::HintStyle;
-use crate::packs::{PackDriver, WorldPacks};
+use crate::signed_packs::{PackDriver, WorldPacks};
 
 /// The most a font file may be, in bytes. A UI face is far smaller; a bigger file is not used.
 pub const SIZE_CAP: usize = 4 << 20;

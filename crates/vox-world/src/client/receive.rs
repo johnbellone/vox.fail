@@ -114,7 +114,7 @@ pub fn receive(
     mut state_note_at: Local<f64>,
     mut fire_dirty: ResMut<crate::fire_draw::FireDirty>,
     // optional: a client without the pack driver (block_avatar) has no resource for it
-    mut worlds: Option<ResMut<crate::packs::WorldPacks>>,
+    mut worlds: Option<ResMut<crate::signed_packs::WorldPacks>>,
     // optional: the working blocks' sounds are a client thing (works_sound.rs), not block_avatar's
     mut works: Option<ResMut<crate::works_sound::WorksSounds>>,
     // optional: the steam of a fire put out in water, or of ice a reaction melts (fire_draw.rs); nothing on the wire

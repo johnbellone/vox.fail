@@ -37,7 +37,7 @@ browser ──► Worker vox-edge (vox.fail/*, apps/edge)
    - the zone settings and rules (below);
    - the DNS records;
    - the R2 bucket `vox-data` and its token;
-   - the R2 buckets `vox-packs` and `vox-originals` (see "Resource packs" below);
+   - the R2 buckets `vox-packs` and `vox-originals` (see "Signed packs" below);
    - the Worker's secrets:
      - `VOX_DIRECTORY_KEY`, the signing key: never change it once set, or everyone is signed out;
      - `VOX_WORLD_SECRET`;
@@ -135,9 +135,9 @@ files on it and not as a draft, and still says `windows.yml` runs on the same ta
 `steam.yml` stops at "already published" unless that release is made the draft-then-publish way
 too. Settle that in the branch before it lands.
 
-### Resource packs
+### Signed packs
 
-The game's art packs (docs/design/resource-packs.md) live in two R2 buckets:
+The game's art packs (docs/design/signed-packs.md) live in two R2 buckets:
 
 - **`vox-packs`** holds what players download: each file under its hash, each signed manifest
   under its pack id, and the latest-version pointer under `heads/<publisher>/<name>`. The edge

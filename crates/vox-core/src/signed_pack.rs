@@ -1,4 +1,4 @@
-//! Resource packs: the manifest that lists a pack's files, and the one byte form it is signed in.
+//! Signed packs: the manifest that lists a pack's files, and the one byte form it is signed in.
 //!
 //! A pack is a set of data-only files (block definitions, textures, models, sounds) that a world
 //! names and any host can serve. Its manifest says what the pack is (name, version, the
@@ -11,7 +11,7 @@
 //! The signed file is the body, then a 64-byte Ed25519 signature over [`PACK_DOMAIN`] and the
 //! body ([`sign`], [`verify`]). Its [`PackId`] is BLAKE3 over those bytes. A file the pack names
 //! is checked by length, then BLAKE3, whole or in pieces ([`check_file`], [`FileCheck`]). See
-//! docs/design/resource-packs.md, sections 2 and 3.
+//! docs/design/signed-packs.md, sections 2 and 3.
 //!
 //! The publisher list (section 5) says which keys may publish, which are revoked, and which
 //! key succeeds which. It is signed by the official key, offline, in the same shape as a pack
@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 /// signing domain, so an old reader refuses it rather than misreading it.
 pub const FORMAT: u8 = 1;
 
-// The caps below are the proposals of resource-packs.md section 3 ("all proposed"); this step
+// The caps below are the proposals of signed-packs.md section 3 ("all proposed"); this step
 // fixes them in code, and the document follows the code.
 
 /// The most bytes a manifest body may take. The signed file adds 64 signature bytes after it;
@@ -533,7 +533,7 @@ fn check_list(l: &PublisherList, official: &[u8; 32]) -> Result<(), String> {
     }
     // A list cannot revoke the official key: with no list the official key is trusted, and a
     // list that revoked it would switch every official pack off. Rotating it needs a new client
-    // build (resource-packs.md section 5).
+    // build (signed-packs.md section 5).
     if l.revoked.contains(official) {
         return Err("the official key cannot be revoked by a list; rotating it needs a client build".into());
     }
@@ -707,7 +707,7 @@ impl Trust {
     }
 }
 
-/// The most packs a world loads, `vox` included (resource-packs.md section 6, proposed).
+/// The most packs a world loads, `vox` included (signed-packs.md section 6, proposed).
 pub const MAX_WORLD_PACKS: usize = 16;
 /// The most `urls` one reference lists (section 6, proposed).
 pub const MAX_REF_URLS: usize = 4;
@@ -722,7 +722,7 @@ pub const MAX_MARK_BYTES: usize = 1 << 19;
 pub const MAX_MARKS: usize = 4096;
 
 /// A pack a world names: the key that publishes it, its name, the oldest version it accepts, an
-/// optional pin to one exact signed file, and where to fetch it (resource-packs.md section 6).
+/// optional pin to one exact signed file, and where to fetch it (signed-packs.md section 6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackRef {
     pub name: String,
@@ -770,7 +770,7 @@ pub fn refs_from_settings(json: &str, official: &[u8; 32]) -> Result<Vec<PackRef
     let v: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("the world's settings are not JSON: {e}"))?;
     let obj = v.as_object().ok_or("the world's settings are not a JSON object")?;
-    let Some(packs) = obj.get("packs") else {
+    let Some(packs) = obj.get("signed_packs") else {
         return Ok(vec![official_ref("vox", official), official_ref("vox-textures", official)]);
     };
     let items = packs.as_array().ok_or("the world's packs must be a list")?;
@@ -839,7 +839,7 @@ fn check_ref_url(url: &str) -> Result<(), String> {
 }
 
 /// A pack as a world's `Welcome` names it: the version and file the server resolved, and where to
-/// fetch it (resource-packs.md section 6). Keys and the id are hex, as a level writes them, so one
+/// fetch it (signed-packs.md section 6). Keys and the id are hex, as a level writes them, so one
 /// key or id is one string everywhere. The client checks what it fetched against this (step R4.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackUse {
@@ -918,7 +918,7 @@ pub fn accepts(r: &PackRef, v: &Verified, trust: &Trust) -> Result<(), String> {
 }
 
 /// The highest version of each `(publisher, name)` this process has verified and accepted
-/// (resource-packs.md section 4). It defends a world with no `packs` key, which takes the official
+/// (signed-packs.md section 4). It defends a world with no `packs` key, which takes the official
 /// packs at any version: a host cannot roll a client back to an older signed manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HighWater {
@@ -1662,7 +1662,7 @@ mod refs {
     }
 
     fn settings(packs: serde_json::Value) -> String {
-        serde_json::json!({ "packs": packs }).to_string()
+        serde_json::json!({ "signed_packs": packs }).to_string()
     }
 
     fn acme_entry(name: &str) -> serde_json::Value {

@@ -26,7 +26,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension},
 };
 use serde::Deserialize;
-use vox_core::pack::{Kind as PackKind, Manifest, key_hex};
+use vox_core::signed_pack::{Kind as PackKind, Manifest, key_hex};
 
 /// The most material slots one array holds: wgpu's default `max_texture_array_layers`.
 pub const MAX_ROWS: usize = 256;
@@ -270,10 +270,10 @@ fn effective_px_on(px: u32, fmt: PackFormat, browser: bool) -> u32 {
 const MAX_PACKS: usize = 3 * SIZES.len() * 3;
 
 /// The largest pack file: the pack format's own limit for this build (256 MiB native, 128 MiB in the
-/// browser, `vox_core::pack::max_file_bytes`). Packs are read whole, so a list that names a bigger one
+/// browser, `vox_core::signed_pack::max_file_bytes`). Packs are read whole, so a list that names a bigger one
 /// is refused. A 1024 px array of all 79 layers is about 90 MB on disk (zstd), so a lower limit
 /// here refused the desktop's whole list.
-const MAX_PACK_BYTES: u64 = vox_core::pack::max_file_bytes();
+const MAX_PACK_BYTES: u64 = vox_core::signed_pack::max_file_bytes();
 
 /// The map a pack holds, as `packs.json` names it. Colour is read as sRGB; the other two are data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -432,7 +432,7 @@ pub fn load_packs(
     decode_set(list, &set, [bytes[0].as_slice(), bytes[1].as_slice(), bytes[2].as_slice()], size, supported, materials)
 }
 
-/// The pack the world's network packs carry the block textures in (`resource-packs.md`, section 8;
+/// The pack the world's network packs carry the block textures in (`signed-packs.md`, section 8;
 /// built by `tools/assets/pack_materials.sh`).
 pub const NETWORK_PACK: &str = "vox-textures";
 
@@ -451,7 +451,7 @@ pub fn network_set(
     read: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<[Image; 3], String> {
     let size = effective_px(px, fmt);
-    let found = crate::packs::texture_entries(m, px, fmt);
+    let found = crate::signed_packs::texture_entries(m, px, fmt);
     let materials = local.layers();
     let mut set = Vec::with_capacity(3);
     for (name, map) in [("colour", PackMap::Colour), ("normal", PackMap::Normal), ("data", PackMap::Data)] {
@@ -638,7 +638,7 @@ pub fn swap_packs(
     blocks: Option<Res<crate::blocks::Blocks>>,
     detail: Option<Res<crate::detail::Detail>>,
     support: Option<Res<CompressedImageFormatSupport>>,
-    driver: Option<NonSendMut<crate::packs::PackDriver>>,
+    driver: Option<NonSendMut<crate::signed_packs::PackDriver>>,
     mut images: ResMut<Assets<Image>>,
     mut block_mats: ResMut<Assets<crate::blocks::BlockMaterial>>,
 ) {
@@ -1651,7 +1651,7 @@ mod tests {
         let mut files = std::collections::HashMap::new();
         let mut entries = Vec::new();
         let mut add = |path: String, kind: PackKind, format: &str, px: u16, bytes: Vec<u8>| {
-            entries.push(vox_core::pack::Entry {
+            entries.push(vox_core::signed_pack::Entry {
                 path: path.clone(),
                 kind,
                 format: format.into(),
@@ -1668,7 +1668,7 @@ mod tests {
         add("materials.json".into(), PackKind::Materials, "json", 0, FIXTURE.as_bytes().to_vec());
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         let m = Manifest {
-            format: vox_core::pack::FORMAT,
+            format: vox_core::signed_pack::FORMAT,
             name: NETWORK_PACK.into(),
             version: 1,
             publisher: [7; 32],
@@ -1681,7 +1681,7 @@ mod tests {
 
     #[test]
     fn network_set_takes_the_three_entries_for_this_size_and_format() {
-        let dir = "packs/0a0a0a/";
+        let dir = "signed-packs/0a0a0a/";
         let (m, files) = network_pack(dir);
         let local = MaterialIndex::parse(FIXTURE).expect("fixture index");
         let asked = std::cell::RefCell::new(Vec::new());
@@ -1710,7 +1710,7 @@ mod tests {
 
     #[test]
     fn network_set_keeps_the_fallback_on_a_corrupt_file() {
-        let dir = "packs/0b0b0b/";
+        let dir = "signed-packs/0b0b0b/";
         let (m, mut files) = network_pack(dir);
         let local = MaterialIndex::parse(FIXTURE).expect("fixture index");
         let key = format!("{dir}textures/colour.128.raw.ktx2");
@@ -1724,7 +1724,7 @@ mod tests {
 
     #[test]
     fn network_set_refuses_a_materials_json_that_differs() {
-        let dir = "packs/0c0c0c/";
+        let dir = "signed-packs/0c0c0c/";
         let (m, files) = network_pack(dir);
         // the local index has one metallic value changed, so its rows are not the pack's rows
         let local = MaterialIndex::parse(&FIXTURE.replacen("\"metallic\": 0.1", "\"metallic\": 0.2", 1)).expect("index");
@@ -1736,7 +1736,7 @@ mod tests {
 
     #[test]
     fn network_set_has_no_set_at_a_size_it_does_not_hold() {
-        let dir = "packs/0d0d0d/";
+        let dir = "signed-packs/0d0d0d/";
         let (m, files) = network_pack(dir);
         let local = MaterialIndex::parse(FIXTURE).expect("fixture index");
         let Err(err) = network_set(&m, dir, 256, PackFormat::Bc, &local, CompressedImageFormats::NONE, |p: &str| files.get(p).cloned()) else {
@@ -1748,7 +1748,7 @@ mod tests {
     #[test]
     fn network_set_reads_the_pack_folder() {
         // the fetch keeps a ready pack's files under packs/<id>/ in crate::files
-        let dir = format!("packs/{}/", "7e".repeat(32));
+        let dir = format!("signed-packs/{}/", "7e".repeat(32));
         let (m, files) = network_pack(&dir);
         for (path, bytes) in &files {
             crate::files::put(path, bytes.clone());

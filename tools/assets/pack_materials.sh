@@ -10,7 +10,7 @@
 #
 # Writes build/packs/vox-textures/ (recreated each run) and build/packs/vox-textures.manifest.
 # Steps: build_materials.py pack (or the fixture) makes build/materials/packs/<blake3>.ktx2 and packs.json;
-# each array becomes textures/<map>.<px>.<format>.ktx2 (the path rule in docs/design/resource-packs.md, section 8).
+# each array becomes textures/<map>.<px>.<format>.ktx2 (the path rule in docs/design/signed-packs.md, section 8).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -115,7 +115,7 @@ echo "textures: $count arrays in $OUT/textures/"
 
 cp -- "$MATERIALS_JSON" "$OUT/materials.json"
 if [[ -f "$CREDITS" ]]; then
-  # pack paths are lower case (resource-packs.md section 2)
+  # pack paths are lower case (signed-packs.md section 2)
   cp -- "$CREDITS" "$OUT/credits.md"
 else
   echo "note: no CREDITS.md at $CREDITS; the pack has none" >&2

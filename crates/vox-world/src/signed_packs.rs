@@ -2,7 +2,7 @@
 //! this texture size and GPU format draws, and only the kinds the client has a decoder for), and
 //! fetching them: a state machine per pack that asks a [`Fetcher`] for the signed manifest and
 //! then for each wanted file, checks what comes back, keeps it in a [`Cache`] and hands it to
-//! [`crate::files`] (docs/design/resource-packs.md, sections 4 and 9).
+//! [`crate::files`] (docs/design/signed-packs.md, sections 4 and 9).
 //!
 //! The state machine does no I/O of its own and never blocks: the network is behind [`Fetcher`]
 //! and the disk behind [`Cache`], and the caller drives it by calling [`PackFetch::poll`].
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats};
 use bevy::prelude::{DetectChanges, NonSendMut, Res, Resource};
-use vox_core::pack::{
+use vox_core::signed_pack::{
     Entry, HighWater, Kind, Manifest, PackId, PackRef, PackUse, Trust, Verified, accepts, check_file, check_uses,
     key_from_hex, key_hex, official_key, verify, verify_list, MAX_BODY_BYTES, MAX_LIST_BYTES, MAX_MARK_BYTES,
 };
@@ -25,7 +25,7 @@ use crate::files;
 use crate::materials::{PackFormat, effective_px, pick_format};
 
 /// The kinds this client reads from a pack. `shapes` and `reactions` are not built yet
-/// (resource-packs.md, section 2), so no decoder for them exists and no entry of those kinds is
+/// (signed-packs.md, section 2), so no decoder for them exists and no entry of those kinds is
 /// fetched. `materials` is the texture pack's index: it is fetched so that `materials::network_set`
 /// can check its slots against `data/materials.json`.
 pub const USED_KINDS: [Kind; 9] = [
@@ -69,8 +69,8 @@ pub fn texture_entries(m: &Manifest, px: u32, fmt: PackFormat) -> Vec<&Entry> {
     select(m, Kind::Texture, Some(effective_px(px, fmt)), Some(fmt.as_str()))
 }
 
-/// The address the official packs are served from, before any other (resource-packs.md, section 4).
-/// The server keeps the same string (`bins/vox-server/src/packs.rs`).
+/// The address the official packs are served from, before any other (signed-packs.md, section 4).
+/// The server keeps the same string (`bins/vox-server/src/signed_packs.rs`).
 pub const OFFICIAL_HOST: &str = "https://vox.fail/packs";
 
 /// The most a signed manifest may take: the body cap and its 64-byte signature, plus one byte so
@@ -142,7 +142,7 @@ pub trait Cache {
     fn forget(&mut self);
 }
 
-/// Where one pack is in its fetch (resource-packs.md, section 4).
+/// Where one pack is in its fetch (signed-packs.md, section 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackState {
     /// listed by the world; nothing asked yet
@@ -520,7 +520,7 @@ impl PackFetch {
     }
 }
 
-/// The most bytes one world's packs may take together. A first guess to measure (resource-packs.md,
+/// The most bytes one world's packs may take together. A first guess to measure (signed-packs.md,
 /// section 9). The browser holds every byte in memory, so it gets less.
 #[cfg(target_arch = "wasm32")]
 const BUDGET: u64 = 256 << 20;
@@ -544,7 +544,7 @@ fn wanted_for(px: u32, fmt: PackFormat) -> impl Fn(&Manifest) -> Vec<Entry> + 's
 
 /// The high-water marks from `path`. A missing file gives none, as on a first run or in a new cache
 /// folder. A file that is damaged or cannot be read is an error: a version below a mark the client
-/// cannot read could then come back, so the caller fetches nothing (resource-packs.md, section 4).
+/// cannot read could then come back, so the caller fetches nothing (signed-packs.md, section 4).
 fn load_high(path: Option<&Path>) -> Result<HighWater, String> {
     let Some(path) = path else { return Ok(HighWater::default()) };
     let file = match std::fs::File::open(path) {
@@ -564,7 +564,7 @@ fn load_high(path: Option<&Path>) -> Result<HighWater, String> {
 /// in use. It is a non-send resource, since the browser's fetcher holds `Rc`s. [`drive_packs`] feeds
 /// it the list and polls it each frame.
 pub struct PackDriver {
-    /// the built-in official key (`vox_core::pack::official_key`), or None in a test with no official key
+    /// the built-in official key (`vox_core::signed_pack::official_key`), or None in a test with no official key
     official: Option<[u8; 32]>,
     fetcher: Box<dyn Fetcher>,
     cache: Box<dyn Cache>,
@@ -592,7 +592,7 @@ impl PackDriver {
         PackDriver { official, fetcher, cache, high_path, fetch: None, reported: false, directory: None, list_cache: None, pending: None }
     }
 
-    /// Asks the directory at `base` (`https://vox.fail`) for the publisher list (resource-packs.md,
+    /// Asks the directory at `base` (`https://vox.fail`) for the publisher list (signed-packs.md,
     /// section 5) before a world's packs are fetched. Without it only the cached list is used.
     pub fn with_directory(mut self, base: &str) -> PackDriver {
         self.directory = Some(base.to_string());
@@ -604,9 +604,9 @@ impl PackDriver {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn desktop(fetcher: Box<dyn Fetcher>) -> PackDriver {
         let root = files::user_dir().join("cache");
-        let cache = DiskCache::new(root.join("packs"));
+        let cache = DiskCache::new(root.join("signed-packs"));
         let mut d = PackDriver::new(Some(official_key()), fetcher, Box::new(cache), Some(root.join("high-water.txt")));
-        d.list_cache = Some(root.join("packs").join("publishers"));
+        d.list_cache = Some(root.join("signed-packs").join("publishers"));
         d
     }
 
@@ -730,7 +730,7 @@ struct Pending {
     asked: bool,
 }
 
-/// The trust a pack fetch is checked against (resource-packs.md, section 5): the official key, and
+/// The trust a pack fetch is checked against (signed-packs.md, section 5): the official key, and
 /// the publisher list if one is held. `fetched` is the directory's answer (None: none was asked for).
 /// An answer that verifies with the official key and is not lower in serial than the cached list is
 /// taken, and written to `cache`. Otherwise the cached list is used; with none, only the official key
@@ -766,9 +766,9 @@ fn publisher_trust(official: [u8; 32], cache: Option<&Path>, fetched: Option<Res
     trust
 }
 
-/// The publisher list's address on the directory (resource-packs.md, section 5).
+/// The publisher list's address on the directory (signed-packs.md, section 5).
 fn list_url(base: &str) -> String {
-    format!("{}/api/packs/publishers", base.trim_end_matches('/'))
+    format!("{}/api/signed-packs/publishers", base.trim_end_matches('/'))
 }
 
 /// The cached publisher list's bytes, at most the list's cap (one byte more is read, so a longer file
@@ -805,7 +805,7 @@ pub fn drive_packs(
 
 /// The desktop's cache: one file per hash in `dir`. Reads run on a thread (as the fetcher's do), and
 /// what comes back is not hashed here: the caller's `check_file` does that once, and a copy that
-/// fails it is fetched again and written over (resource-packs.md, section 9).
+/// fails it is fetched again and written over (signed-packs.md, section 9).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct DiskCache {
     dir: PathBuf,
@@ -906,9 +906,9 @@ fn write_now(_path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether packs may not be fetched from `ip` (resource-packs.md, section 10): loopback, private,
+/// Whether packs may not be fetched from `ip` (signed-packs.md, section 10): loopback, private,
 /// link-local, unique-local, carrier-grade NAT, unspecified, multicast and broadcast, also in their
-/// IPv4-mapped, NAT64, 6to4 and Teredo forms. A copy of the rules in `bins/vox-server/src/packs.rs`;
+/// IPv4-mapped, NAT64, 6to4 and Teredo forms. A copy of the rules in `bins/vox-server/src/signed_packs.rs`;
 /// the two are kept in step by hand, since the server's are not in a shared crate.
 pub fn forbidden(ip: IpAddr) -> bool {
     match ip {
@@ -952,7 +952,7 @@ fn packs_of(uses: Vec<PackUse>) -> Result<Vec<Pack>, String> {
 
 /// The folder a pack's files live in under [`crate::files`]: its id, not its name.
 fn pack_dir(id: PackId) -> String {
-    format!("packs/{}/", id.to_hex())
+    format!("signed-packs/{}/", id.to_hex())
 }
 
 /// The addresses a pack is asked at, in order (section 4): the official host for a pack the official
@@ -989,7 +989,7 @@ mod select {
         entries.push(entry("materials/index.json", Kind::Materials, "json", 0));
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         Manifest {
-            format: vox_core::pack::FORMAT,
+            format: vox_core::signed_pack::FORMAT,
             name: "vox-textures".into(),
             version: 1,
             publisher: [7; 32],
@@ -1059,7 +1059,7 @@ mod state {
     use std::path::Path;
 
     use vox_core::auth::key_from_seed;
-    use vox_core::pack::{FORMAT, Publisher, PublisherList, pack_id, sign};
+    use vox_core::signed_pack::{FORMAT, Publisher, PublisherList, pack_id, sign};
 
     const A: &str = "https://a.example/packs";
     const B: &str = "https://b.example/packs";
@@ -1226,7 +1226,7 @@ mod state {
 
     /// A file of pack `p` as `files::read` gives it back.
     fn read_back(p: &Published, path: &str) -> Option<Vec<u8>> {
-        files::read(Path::new(&format!("packs/{}/{path}", p.id.to_hex())))
+        files::read(Path::new(&format!("signed-packs/{}/{path}", p.id.to_hex())))
     }
 
     #[test]
@@ -1655,7 +1655,7 @@ mod addresses {
     }
 }
 
-/// The publisher list a client holds (`publisher_trust`, resource-packs.md section 5): a list the
+/// The publisher list a client holds (`publisher_trust`, signed-packs.md section 5): a list the
 /// directory gives is checked with the official key and cached, a lower serial is refused, and a list
 /// that fails leaves the cached one or the official key alone. Named `packs::list` so that
 /// `cargo test -p vox-world packs::list` runs them.
@@ -1663,10 +1663,10 @@ mod addresses {
 mod list {
     use super::*;
     use vox_core::auth::{SigningKey, key_from_seed};
-    use vox_core::pack::{Publisher, PublisherList, sign_list};
+    use vox_core::signed_pack::{Publisher, PublisherList, sign_list};
 
     const BASE: &str = "https://dir.test/";
-    const URL: &str = "https://dir.test/api/packs/publishers";
+    const URL: &str = "https://dir.test/api/signed-packs/publishers";
 
     fn official() -> SigningKey {
         key_from_seed([60; 32])

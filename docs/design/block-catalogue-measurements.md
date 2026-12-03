@@ -26,7 +26,7 @@ Downloads are the sums of `bytes` in `build/materials/packs/packs.json` and
 The largest single file is the 1024 px ASTC data array, 90,284,975 bytes. The local pack list's
 size limit was 64 MiB, which refused the desktop's whole list (every size fell back to the atlas).
 It now uses the pack format's own limit, 256 MiB natively and 128 MiB in the browser
-(`vox_core::pack::max_file_bytes`). That file is also over Cloudflare's 25 MiB Workers asset
+(`vox_core::signed_pack::max_file_bytes`). That file is also over Cloudflare's 25 MiB Workers asset
 limit, which does not apply: packs are served from R2.
 
 ## Frame time

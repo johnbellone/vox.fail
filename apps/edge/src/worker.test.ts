@@ -163,7 +163,7 @@ const downBucket: Env["PACKS"] = {
   },
 };
 
-describe("/packs/: the resource packs", () => {
+describe("/packs/: the signed packs", () => {
   const HASH = "ab".repeat(32); // a file or a signed manifest: 64 lower-case hex
   const PUB = "cd".repeat(32); // a publisher's key
 

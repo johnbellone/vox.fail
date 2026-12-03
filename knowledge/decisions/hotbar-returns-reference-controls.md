@@ -2,7 +2,7 @@
 type: Decision
 title: "Decision: The Hotbar Returns; Controls Follow the Reference Game"
 description: "The owner's 2026-12-02 decision: a nine-slot hotbar (no borders, translucent slots) replaces the block wheel, which is off for now; default keyboard and controller bindings follow the reference block game's; clearer GTA-like UI fonts (Barlow Semi Condensed, Bebas Neue) and Material Symbols icons ship in the official pack."
-tags: [decision, controls, hud, gamepad, fonts, icons, resource-packs]
+tags: [decision, controls, hud, gamepad, fonts, icons, signed-packs]
 generated: { by: agent/mcp, at: "2026-12-03T04:53:07Z" }
 status: stable
 ---

@@ -227,12 +227,12 @@ impl Directory {
         self.0.worlds.iter().map(|w| w.id.as_str()).collect::<Vec<_>>().join(", ")
     }
 
-    /// Serve the signed publisher list `bytes` (the file as written) at `GET /api/packs/publishers`.
+    /// Serve the signed publisher list `bytes` (the file as written) at `GET /api/signed-packs/publishers`.
     /// It is checked here with the official key, so a bad file stops the directory starting rather
     /// than being served. Without an official key there is nothing to check it with: refuse.
     pub fn load_publishers(&self, bytes: Vec<u8>, official: Option<[u8; 32]>) -> Result<(), String> {
         let official = official.ok_or("--publishers needs the official key (the list is signed by it)")?;
-        vox_core::pack::verify_list(&bytes, &official).map_err(|e| format!("--publishers: {e}"))?;
+        vox_core::signed_pack::verify_list(&bytes, &official).map_err(|e| format!("--publishers: {e}"))?;
         self.0.publishers.set(bytes).map_err(|_| "the publisher list is already loaded".to_string())
     }
 
@@ -255,7 +255,7 @@ impl Directory {
             .route("/api/steam/ticket", post(tickets::steam_ticket))
             .route("/api/worlds", get(worlds))
             .route("/api/key", get(key))
-            .route("/api/packs/publishers", get(publishers))
+            .route("/api/signed-packs/publishers", get(publishers))
             .route("/api/report", post(reports::report))
             .route("/api/wallet", get(game::wallet))
             .route("/api/send", post(game::send))
@@ -405,7 +405,7 @@ impl Directory {
     }
 }
 
-/// GET /api/packs/publishers: the signed list as it was loaded. A short cache, so a changed list
+/// GET /api/signed-packs/publishers: the signed list as it was loaded. A short cache, so a changed list
 /// is picked up within minutes; no list loaded is a 404.
 pub(super) async fn publishers(State(d): State<Directory>) -> Response {
     match d.0.publishers.get() {

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use vox_core::auth;
-use vox_core::pack::{Publisher, PublisherList, sign_list};
+use vox_core::signed_pack::{Publisher, PublisherList, sign_list};
 use vox_directory::{Config, Directory, WorldInfo};
 
 fn root() -> PathBuf {
@@ -63,7 +63,7 @@ async fn packs_served_bytes_equal_the_file() {
     let d = open();
     d.load_publishers(bytes.clone(), Some(official.verifying_key().to_bytes())).unwrap();
     let base = serve(&d).await;
-    let r = reqwest::get(format!("{base}/api/packs/publishers")).await.unwrap();
+    let r = reqwest::get(format!("{base}/api/signed-packs/publishers")).await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.headers()["content-type"], "application/octet-stream");
     assert_eq!(r.headers()["cache-control"], "public, max-age=300");
@@ -86,14 +86,14 @@ async fn packs_a_bad_signature_refuses_to_start() {
     assert!(d.load_publishers(list(&official), None).is_err());
     // none of these was loaded, so none is served
     let base = serve(&d).await;
-    assert_eq!(reqwest::get(format!("{base}/api/packs/publishers")).await.unwrap().status().as_u16(), 404);
+    assert_eq!(reqwest::get(format!("{base}/api/signed-packs/publishers")).await.unwrap().status().as_u16(), 404);
 }
 
 #[tokio::test]
 async fn packs_no_list_is_404_and_only_get() {
     let d = open();
     let base = serve(&d).await;
-    let url = format!("{base}/api/packs/publishers");
+    let url = format!("{base}/api/signed-packs/publishers");
     assert_eq!(reqwest::get(&url).await.unwrap().status().as_u16(), 404);
     assert_eq!(reqwest::Client::new().post(&url).body("x").send().await.unwrap().status().as_u16(), 405);
 }

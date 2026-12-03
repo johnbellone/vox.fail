@@ -173,7 +173,7 @@ impl Rules {
     }
 
     /// As [`Rules::from_palette`], with the block definitions of the packs a world opened: each
-    /// is named `<pack>:<name>` (resource-packs.md section 7; `packs::Resolved::blocks`). They are
+    /// is named `<pack>:<name>` (signed-packs.md section 7; `packs::Resolved::blocks`). They are
     /// read after the base file, so a base name keeps its own rules.
     pub fn from_palette_with(palette: &[String], blocks_json: Option<&str>, packs: &[serde_json::Value]) -> Rules {
         let parsed: Option<serde_json::Value> = blocks_json.and_then(|t| serde_json::from_str(t).ok());

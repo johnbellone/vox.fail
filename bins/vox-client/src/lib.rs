@@ -71,7 +71,7 @@ pub struct Start {
     #[serde(default)]
     pub intro: bool,
     /// the directory (`https://vox.fail`), where the signed publisher list is read
-    /// (resource-packs.md section 5). The desktop sets it from `--directory`; the browser leaves it
+    /// (signed-packs.md section 5). The desktop sets it from `--directory`; the browser leaves it
     /// out and uses the page's own origin, which is the directory
     #[serde(default)]
     pub directory: Option<String>,
@@ -214,7 +214,7 @@ pub fn app(start: Start, assets: String) -> App {
 
     .init_resource::<outdoors::Outdoors>()
     // the packs the world names, and the driver that fetches them (packs.rs, R4.5)
-    .init_resource::<vox_world::packs::WorldPacks>()
+    .init_resource::<vox_world::signed_packs::WorldPacks>()
     .insert_non_send(pack_driver)
     .init_resource::<portals::Portals>()
     .init_resource::<vox_world::entities::WorldEntities>()
@@ -222,7 +222,7 @@ pub fn app(start: Start, assets: String) -> App {
     .init_resource::<world::FarStats>()
     .add_systems(Startup, (blocks::setup, setup, spawn_fps.run_if(playing)))
     // the block packs for this device replace the fallback arrays once they are read (P2.9)
-    .add_systems(Update, (materials::swap_packs, vox_world::packs::drive_packs, vox_world::ui_fonts::swap_faces))
+    .add_systems(Update, (materials::swap_packs, vox_world::signed_packs::drive_packs, vox_world::ui_fonts::swap_faces))
     .add_systems(
         Update,
         (load_me, walk, world::receive, world::attach, world::controls, world::remesh, world::far_rings, world::hide_far_chunks, world::hud).chain(),
@@ -631,23 +631,23 @@ fn queue_admits(count: usize, bytes: usize, size: usize) -> bool {
 
 /// The official vox pack: the id of `data/packs/vox.signed` (BLAKE3 of the signed file, 64 lower-case
 /// hex digits). The test `the_official_pack_is_the_committed_signed_file` checks it against that file,
-/// so a new signed file (resource-packs.md, R6.2) changes this with it.
+/// so a new signed file (signed-packs.md, R6.2) changes this with it.
 #[cfg(any(target_arch = "wasm32", test))]
 const OFFICIAL_VOX_PACK: &str = "7c703a87e8e7b44f8063d82afcc9ef856480d3533747beb1a5f43c926010ebe7";
 
 /// The entry of the manifest `m` for `path`, if the pack holds that file. Its hash names where the
 /// file is fetched from.
 #[cfg(any(target_arch = "wasm32", test))]
-fn entry_for<'a>(m: &'a vox_core::pack::Manifest, path: &str) -> Option<&'a vox_core::pack::Entry> {
+fn entry_for<'a>(m: &'a vox_core::signed_pack::Manifest, path: &str) -> Option<&'a vox_core::signed_pack::Entry> {
     m.entries.iter().find(|e| e.path == path)
 }
 
-/// The pack driver for this target, with its fetcher (packs.rs; resource-packs.md, step R4.5).
-fn pack_driver(directory: Option<String>) -> vox_world::packs::PackDriver {
+/// The pack driver for this target, with its fetcher (packs.rs; signed-packs.md, step R4.5).
+fn pack_driver(directory: Option<String>) -> vox_world::signed_packs::PackDriver {
     #[cfg(not(target_arch = "wasm32"))]
-    let driver = vox_world::packs::PackDriver::desktop(Box::new(native_packs::NativeFetcher::default()));
+    let driver = vox_world::signed_packs::PackDriver::desktop(Box::new(native_packs::NativeFetcher::default()));
     #[cfg(target_arch = "wasm32")]
-    let driver = vox_world::packs::PackDriver::browser(Box::new(web::WebFetcher::default()));
+    let driver = vox_world::signed_packs::PackDriver::browser(Box::new(web::WebFetcher::default()));
     // the page's origin is the directory in the browser
     #[cfg(target_arch = "wasm32")]
     let directory = directory.or_else(|| web_sys::window().and_then(|w| w.location().origin().ok()));
@@ -659,7 +659,7 @@ fn pack_driver(directory: Option<String>) -> vox_world::packs::PackDriver {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_packs {
-    //! The desktop's pack fetcher (resource-packs.md, section 10): one thread per request, https
+    //! The desktop's pack fetcher (signed-packs.md, section 10): one thread per request, https
     //! only, redirects followed here (three at most, each checked), and every address a host
     //! resolves to checked before the connection is made.
 
@@ -672,7 +672,7 @@ mod native_packs {
     use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
     use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
     use ureq::Agent;
-    use vox_world::packs::{Fetcher, Mailbox, forbidden};
+    use vox_world::signed_packs::{Fetcher, Mailbox, forbidden};
 
     /// Redirects followed by hand, each under the same address and scheme rules.
     const MAX_REDIRECTS: u32 = 3;
@@ -783,8 +783,8 @@ mod web {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
-    use vox_core::pack::{Entry, Manifest, MAX_BODY_BYTES, check_file, key_hex, official_key, pack_id, verify};
-    use vox_world::packs::{Fetcher, Mailbox, OFFICIAL_HOST};
+    use vox_core::signed_pack::{Entry, Manifest, MAX_BODY_BYTES, check_file, key_hex, official_key, pack_id, verify};
+    use vox_world::signed_packs::{Fetcher, Mailbox, OFFICIAL_HOST};
     use super::{OFFICIAL_VOX_PACK, entry_for};
 
     use bevy::prelude::ResMut;
@@ -811,7 +811,7 @@ mod web {
 
     /// Fetches the official pack's signed manifest, checked against its id and the built-in official
     /// key, and keeps it for `get`. When it can't be had nothing is kept, and every file comes from
-    /// the site as it did before the pack (resource-packs.md, R6.3).
+    /// the site as it did before the pack (signed-packs.md, R6.3).
     pub async fn fetch_official() {
         let url = format!("{OFFICIAL_HOST}/{OFFICIAL_VOX_PACK}");
         // the body cap and the 64 signature bytes, plus one so that a longer file reaches verify
@@ -838,7 +838,7 @@ mod web {
         let url = format!("{OFFICIAL_HOST}/{}", key_hex(&entry.hash));
         // one byte past the entry's length, so a longer file is refused by check_file; the wasm cap
         // applies whatever the entry says (as in WebFetcher)
-        let max = entry.len.saturating_add(1).min(vox_core::pack::max_file_bytes());
+        let max = entry.len.saturating_add(1).min(vox_core::signed_pack::max_file_bytes());
         let bytes = get_capped(&url, max).await?;
         check_file(entry, &bytes)?;
         Ok(bytes)
@@ -878,7 +878,7 @@ mod web {
 
     /// The browser's pack fetcher: each request is a task on the page's queue (no threads), and its
     /// answer waits in a map that the frame reads. The browser checks the origin and the CORS
-    /// headers itself; the address rules of resource-packs.md section 10 are the server's job.
+    /// headers itself; the address rules of signed-packs.md section 10 are the server's job.
     #[derive(Default)]
     pub struct WebFetcher {
         answers: Rc<RefCell<Mailbox<String, Result<Vec<u8>, String>>>>,
@@ -889,7 +889,7 @@ mod web {
             let answers = self.answers.clone();
             let url = url.to_string();
             // the browser holds every byte in memory, so the cap is the wasm one whatever the entry says
-            let cap = max_bytes.min(vox_core::pack::max_file_bytes());
+            let cap = max_bytes.min(vox_core::signed_pack::max_file_bytes());
             // the epoch is noted now: an answer to a list that has changed since is dropped
             let epoch = answers.borrow().epoch();
             spawn_local(async move {
@@ -1146,7 +1146,7 @@ mod tests {
 
     #[test]
     fn a_path_maps_to_its_entrys_hash() {
-        use vox_core::pack::{Entry, Kind, Manifest, FORMAT};
+        use vox_core::signed_pack::{Entry, Kind, Manifest, FORMAT};
         let entry = |path: &str, hash: u8| Entry { path: path.into(), kind: Kind::Data, format: "json".into(), px: 0, len: 1, hash: [hash; 32] };
         let m = Manifest {
             format: FORMAT,
@@ -1166,7 +1166,7 @@ mod tests {
 
     #[test]
     fn the_official_pack_is_the_committed_signed_file() {
-        use vox_core::pack::{check_file, official_key, pack_id, verify};
+        use vox_core::signed_pack::{check_file, official_key, pack_id, verify};
         // the id names the committed file, and the file verifies with the built-in official key
         let signed: &[u8] = include_bytes!("../../../data/packs/vox.signed");
         assert_eq!(pack_id(signed).to_hex(), OFFICIAL_VOX_PACK);

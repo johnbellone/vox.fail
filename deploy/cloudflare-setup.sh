@@ -2,7 +2,7 @@
 # Sets up vox.fail's Cloudflare side with the cf command line (signed in with `cf auth login`), for
 # the servers in a Cloudflare Container behind the edge Worker (docs/design/cloudflare-hosting.md):
 # the zone settings, the cache and www redirect rules, the DNS records, the R2 buckets (the one the
-# databases are streamed to, and the two for resource packs), and the Worker's secrets. It also
+# databases are streamed to, and the two for signed packs), and the Worker's secrets. It also
 # takes away the old tunnel "vox".
 # Safe to run again: each step checks what's there first, a secret already set is left as it is
 # (a new directory key would sign everyone out), and it stops rather than replace a DNS record it
@@ -21,7 +21,7 @@ ZONE_NAME=vox.fail
 TUNNEL_NAME=vox # retired: deleted if it's still there
 WORKER=vox-edge
 BUCKET=vox-data
-# resource packs (docs/design/resource-packs.md, R7): the packs are served by the edge Worker, whose
+# signed packs (docs/design/signed-packs.md, R7): the packs are served by the edge Worker, whose
 # PACKS binding in apps/edge/wrangler.jsonc names the same bucket; the originals are never served.
 PACKS_BUCKET="${VOX_PACKS_BUCKET:-vox-packs}"
 ORIGINALS_BUCKET="${VOX_ORIGINALS_BUCKET:-vox-originals}"

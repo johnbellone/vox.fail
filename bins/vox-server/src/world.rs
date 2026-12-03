@@ -201,20 +201,20 @@ impl WorldState {
             ents.seed(seed);
         }
         // the packs the settings name are opened here, before the world runs: a fetch may take
-        // seconds, and a pack that cannot be loaded stops the world (resource-packs.md section 6)
+        // seconds, and a pack that cannot be loaded stops the world (signed-packs.md section 6)
         let opened_settings = settings_of(&ents);
-        let packs = crate::packs::open_world(
-            cfg.packs.as_deref(),
+        let packs = crate::signed_packs::open_world(
+            cfg.signed_packs.as_deref(),
             cfg.official_key.as_ref(),
             cfg.directory_url.as_deref(),
             &opened_settings.to_string(),
             &cfg.name,
-            &crate::packs::HttpsFetcher { allow_loopback: cfg.packs_allow_loopback },
+            &crate::signed_packs::HttpsFetcher { allow_loopback: cfg.signed_packs_allow_loopback },
         )?;
         // a pack's blocks join the palette at its end, after every id the world has, so no older id
-        // moves (resource-packs.md section 7; block-catalogue P4.9). The world's block count follows,
+        // moves (signed-packs.md section 7; block-catalogue P4.9). The world's block count follows,
         // and the far field's classes, which are indexed by id, are read again for the longer palette.
-        let added = crate::packs::add_block_names(&mut cfg.palette, &packs)?;
+        let added = crate::signed_packs::add_block_names(&mut cfg.palette, &packs)?;
         world.kinds = cfg.palette.len() as u16;
         if added > 0
             && let Some(text) = cfg.blocks_json.as_deref()
@@ -364,7 +364,7 @@ impl WorldState {
             circuit_noted: false,
             presses,
             button_timers: std::collections::BTreeMap::new(),
-            packs,
+            signed_packs: packs,
             opened_settings,
         };
         // the entities are the source of truth: where the stored settings differ from them, the
@@ -785,7 +785,7 @@ impl WorldState {
                 name: name.to_string(),
                 // the world's resolved packs, as the client checks what it fetched against them
                 // (packs.rs `to_use`; the list was checked when the world opened)
-                packs: self.packs.iter().map(crate::packs::to_use).collect(),
+                packs: self.signed_packs.iter().map(crate::signed_packs::to_use).collect(),
             },
         );
         let keys = match interest {
@@ -3164,12 +3164,12 @@ impl WorldState {
             Edit::Put { entity, expect, component } => {
                 // the values first: the zone and plot helpers below read the component's position
                 component.validate()?;
-                // the packs are fixed until the world's next open (resource-packs.md section 6): a
+                // the packs are fixed until the world's next open (signed-packs.md section 6): a
                 // Settings Put that names other packs is refused, whoever sends it. Refused as the
                 // level's own settings are ("that's not yours"): packs are changed in the level file.
                 if let Component::Settings(s) = component {
                     let new: serde_json::Value = serde_json::from_str(&s.json).unwrap_or_default();
-                    if crate::packs::packs_changed(&self.opened_settings, &new) {
+                    if crate::signed_packs::packs_changed(&self.opened_settings, &new) {
                         return Err(EntityWhy::NotYours);
                     }
                 }

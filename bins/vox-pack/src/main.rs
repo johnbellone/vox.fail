@@ -1,13 +1,13 @@
-//! `vox-pack`: builds, lists and verifies resource packs (docs/design/resource-packs.md, section 8).
+//! `vox-pack`: builds, lists and verifies signed packs (docs/design/signed-packs.md, section 8).
 //!
 //! `build` turns a folder into an unsigned manifest (the body only). `list` and `verify` read a
 //! manifest and, given the folder, check every file's length and hash. `upload --dry-run` checks a
 //! signed manifest and its folder, then prints the commands that put them in R2; it runs none. The rules are in
-//! `vox_core::pack`; this tool reads files and prints. `sign` signs a manifest with a key file, and `keygen` makes
+//! `vox_core::signed_pack`; this tool reads files and prints. `sign` signs a manifest with a key file, and `keygen` makes
 //! one; a key file never belongs in the repository. `publishers sign` builds and signs the publisher
-//! list (resource-packs.md section 5).
+//! list (signed-packs.md section 5).
 //!
-//! How `build` picks a file's kind (resource-packs.md section 2). The first matching row wins;
+//! How `build` picks a file's kind (signed-packs.md section 2). The first matching row wins;
 //! a file that matches no row is refused, so the list of kinds stays closed.
 //!
 //! | Path or extension | Kind | Format tag |
@@ -38,7 +38,7 @@ use std::{
 
 use vox_core::{
     auth,
-    pack::{self, Entry, FileCheck, Kind, Manifest, PackId},
+    signed_pack::{self, Entry, FileCheck, Kind, Manifest, PackId},
 };
 
 const USAGE: &str = "usage:
@@ -54,8 +54,8 @@ const USAGE: &str = "usage:
 const BUF: usize = 1 << 16;
 
 /// The most bytes read from a manifest file: the body's cap plus the 64-byte Ed25519 signature
-/// (the cap `pack::verify` uses). A longer file is refused before it is read.
-const MANIFEST_READ_CAP: u64 = pack::MAX_BODY_BYTES as u64 + 64;
+/// (the cap `signed_pack::verify` uses). A longer file is refused before it is read.
+const MANIFEST_READ_CAP: u64 = signed_pack::MAX_BODY_BYTES as u64 + 64;
 
 /// The most bytes read from a key file: 64 hex digits and one newline. A longer file is refused
 /// before its text is kept.
@@ -185,7 +185,7 @@ fn build_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
         .ok_or_else(|| usage("build needs --version"))?
         .parse()
         .map_err(|_| usage("--version is a whole number"))?;
-    let publisher = pack::key_from_hex(&o.publisher.ok_or_else(|| usage("build needs --publisher"))?)
+    let publisher = signed_pack::key_from_hex(&o.publisher.ok_or_else(|| usage("build needs --publisher"))?)
         .map_err(|e| usage(&e))?;
     let (written, entries) = build(dir, &name, version, publisher, o.out.as_deref())?;
     println!("wrote {} ({entries} entries, unsigned)", written.display());
@@ -208,8 +208,8 @@ fn verify_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
     reject_unless(&o, "verify", &["--unsigned", "--official", "--official-key"])?;
     // --official checks against the built-in official key; --official-key replaces it (a test key)
     let official = match (o.official, &o.official_key) {
-        (true, Some(hex)) => Some(pack::key_from_hex(hex).map_err(|e| usage(&e))?),
-        (true, None) => Some(pack::official_key()),
+        (true, Some(hex)) => Some(signed_pack::key_from_hex(hex).map_err(|e| usage(&e))?),
+        (true, None) => Some(signed_pack::official_key()),
         (false, Some(_)) => return Err(usage("--official-key needs --official")),
         (false, None) => None,
     };
@@ -236,7 +236,7 @@ fn verify_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
 
 /// Reads a manifest file. A file longer than a signed manifest can be is refused before it is read,
 /// and reading stops one byte past that, so a file that grows meanwhile cannot fill memory.
-/// `pack::verify` and `pack::decode` refuse anything over their own caps.
+/// `signed_pack::verify` and `signed_pack::decode` refuse anything over their own caps.
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     read_capped(path, MANIFEST_READ_CAP)
 }
@@ -267,32 +267,32 @@ struct Loaded {
     id: Option<PackId>,
 }
 
-/// Reads a manifest. A signed file is checked with `pack::verify`, trusting only the official key
+/// Reads a manifest. A signed file is checked with `signed_pack::verify`, trusting only the official key
 /// when one is given. An unsigned one (what `build` writes) is decoded and, with a key, its
 /// publisher is compared with it.
 fn load(bytes: &[u8], unsigned: bool, official: Option<[u8; 32]>) -> Result<Loaded, String> {
     if unsigned {
-        let manifest = pack::decode(bytes)?;
+        let manifest = signed_pack::decode(bytes)?;
         if official.is_some_and(|key| key != manifest.publisher) {
             return Err("this pack's publisher is not the official key".into());
         }
         return Ok(Loaded { manifest, id: None });
     }
-    let verified = pack::verify(bytes, |key| official.is_none_or(|o| o == *key))?;
+    let verified = signed_pack::verify(bytes, |key| official.is_none_or(|o| o == *key))?;
     Ok(Loaded { manifest: verified.manifest, id: Some(verified.id) })
 }
 
 /// The text `list` prints: the header, the dependencies, then one line per entry.
 fn list_text(l: &Loaded) -> String {
     let m = &l.manifest;
-    let mut out = format!("pack {} version {}\npublisher {}\n", m.name, m.version, pack::key_hex(&m.publisher));
+    let mut out = format!("pack {} version {}\npublisher {}\n", m.name, m.version, signed_pack::key_hex(&m.publisher));
     match l.id {
         Some(id) => out += &format!("id {}\n", id.to_hex()),
         None => out += "unsigned\n",
     }
     out += &format!("depends {}\n", m.depends.len());
     for d in &m.depends {
-        out += &format!("  {} min {} by {}\n", d.name, d.min_version, pack::key_hex(&d.publisher));
+        out += &format!("  {} min {} by {}\n", d.name, d.min_version, signed_pack::key_hex(&d.publisher));
     }
     out += &format!("entries {}\n", m.entries.len());
     for e in &m.entries {
@@ -303,7 +303,7 @@ fn list_text(l: &Loaded) -> String {
             e.format,
             e.px,
             e.len,
-            pack::key_hex(&e.hash)
+            signed_pack::key_hex(&e.hash)
         );
     }
     out
@@ -334,7 +334,7 @@ fn build(
     publisher: [u8; 32],
     out: Option<&Path>,
 ) -> Result<(PathBuf, usize), String> {
-    pack::check_name(name)?;
+    signed_pack::check_name(name)?;
     if !fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?.file_type().is_dir() {
         return Err(format!("{} is not a plain folder (a link is refused)", dir.display()));
     }
@@ -348,7 +348,7 @@ fn build(
     paths.sort();
     let mut entries = Vec::with_capacity(paths.len());
     for path in paths {
-        pack::check_path(&path).map_err(|e| format!("{path}: {e}"))?;
+        signed_pack::check_path(&path).map_err(|e| format!("{path}: {e}"))?;
         let (kind, format, px) = classify(&path)?;
         let (len, hash) = hash_file(&dir.join(&path))?;
         entries.push(Entry { path, kind, format, px, len, hash });
@@ -357,7 +357,7 @@ fn build(
         return Err(format!("{} has no files to pack", dir.display()));
     }
     let manifest = Manifest {
-        format: pack::FORMAT,
+        format: signed_pack::FORMAT,
         name: name.to_string(),
         version,
         publisher,
@@ -365,9 +365,9 @@ fn build(
         entries,
         mirrors: Vec::new(),
     };
-    let body = pack::encode(&manifest);
+    let body = signed_pack::encode(&manifest);
     // the checks `verify` makes, so a folder that would fail is refused here
-    pack::decode(&body).map_err(|e| format!("{}: {e}", dir.display()))?;
+    signed_pack::decode(&body).map_err(|e| format!("{}: {e}", dir.display()))?;
     fs::write(&path, &body).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((path, manifest.entries.len()))
 }
@@ -477,7 +477,7 @@ fn hash_file(path: &Path) -> Result<(u64, [u8; 32]), String> {
     if !meta.is_file() {
         return Err(format!("{at}: not a plain file"));
     }
-    let max = pack::max_file_bytes();
+    let max = signed_pack::max_file_bytes();
     if meta.len() > max {
         return Err(format!("{at}: {} bytes; the largest file is {max} bytes", meta.len()));
     }
@@ -545,7 +545,7 @@ fn verify_folder(m: &Manifest, dir: &Path) -> Result<(), String> {
 }
 
 /// The bucket the packs go to unless `--bucket` names another. The owner picks the real name for
-/// the packs bucket (resource-packs.md R7.1); until then uploads go to this one.
+/// the packs bucket (signed-packs.md R7.1); until then uploads go to this one.
 const DEFAULT_PACK_BUCKET: &str = "vox-packs";
 
 /// Cache-Control for a file or a manifest: its name is its hash, so it never changes (section 4).
@@ -596,10 +596,10 @@ fn upload_plan(signed: &Path, dir: &Path, bucket: &str) -> Result<String, String
     let mut out = String::new();
     for e in &m.entries {
         let local = dir.join(&e.path);
-        out += &put_line(bucket, &pack::key_hex(&e.hash), path_text(&local)?, IMMUTABLE_CACHE);
+        out += &put_line(bucket, &signed_pack::key_hex(&e.hash), path_text(&local)?, IMMUTABLE_CACHE);
     }
     out += &put_line(bucket, &id.to_hex(), signed_text, IMMUTABLE_CACHE);
-    let head = format!("heads/{}/{}", pack::key_hex(&m.publisher), m.name);
+    let head = format!("heads/{}/{}", signed_pack::key_hex(&m.publisher), m.name);
     out += &put_line(bucket, &head, signed_text, HEAD_CACHE);
     Ok(out)
 }
@@ -655,7 +655,7 @@ fn keygen_cmd(args: impl Iterator<Item = String>) -> Result<(), Stop> {
 }
 
 /// `publishers sign --key <file> <list.txt> [--previous <signed list>] [--out <file>]`: builds the
-/// publisher list from its text and signs it with the official key (resource-packs.md section 5).
+/// publisher list from its text and signs it with the official key (signed-packs.md section 5).
 fn publishers_cmd(mut args: impl Iterator<Item = String>) -> Result<(), Stop> {
     match args.next().as_deref() {
         Some("sign") => {}
@@ -683,13 +683,13 @@ fn publishers_cmd(mut args: impl Iterator<Item = String>) -> Result<(), Stop> {
 /// Builds the list in `list_file`, signs it with the official key in `key_file` and writes it to
 /// `out` (default: `<list>.signed`). The serial is one more than `previous`'s, which must verify
 /// with the same official key; without `previous` the serial is 1. The signed bytes are checked
-/// with `pack::verify_list` before they are written.
+/// with `signed_pack::verify_list` before they are written.
 fn sign_list_file(
     list_file: &Path,
     key_file: &Path,
     previous: Option<&Path>,
     out: Option<&Path>,
-) -> Result<(PathBuf, pack::PublisherList), String> {
+) -> Result<(PathBuf, signed_pack::PublisherList), String> {
     refuse_in_work_tree(key_file)?;
     let mut seed = read_key(key_file)?;
     let key = auth::key_from_seed(seed);
@@ -697,23 +697,23 @@ fn sign_list_file(
     let official = key.verifying_key().to_bytes();
     let serial = match previous {
         Some(path) => {
-            let bytes = read_capped(path, pack::MAX_LIST_BYTES as u64)?;
-            let old = pack::verify_list(&bytes, &official).map_err(|e| format!("{}: {e}", path.display()))?;
+            let bytes = read_capped(path, signed_pack::MAX_LIST_BYTES as u64)?;
+            let old = signed_pack::verify_list(&bytes, &official).map_err(|e| format!("{}: {e}", path.display()))?;
             old.serial.checked_add(1).ok_or_else(|| format!("{}: the serial cannot go any higher", path.display()))?
         }
         None => 1,
     };
     let name = list_file.display().to_string();
-    let text = String::from_utf8(read_capped(list_file, pack::MAX_LIST_BYTES as u64)?)
+    let text = String::from_utf8(read_capped(list_file, signed_pack::MAX_LIST_BYTES as u64)?)
         .map_err(|_| format!("{name}: not UTF-8 text"))?;
     let (publishers, revoked, successions) = parse_list_text(&name, &text)?;
     let issued = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "the clock is set before 1970".to_string())?
         .as_secs();
-    let list = pack::PublisherList { serial, issued, publishers, revoked, successions };
-    let signed = pack::sign_list(&list, &key)?;
-    let verified = pack::verify_list(&signed, &official)?;
+    let list = signed_pack::PublisherList { serial, issued, publishers, revoked, successions };
+    let signed = signed_pack::sign_list(&list, &key)?;
+    let verified = signed_pack::verify_list(&signed, &official)?;
     let out = match out {
         Some(path) => path.to_path_buf(),
         None => {
@@ -727,7 +727,7 @@ fn sign_list_file(
 }
 
 /// The parts of a publisher list that come from its text (the serial and the time are set later).
-type ListParts = (Vec<pack::Publisher>, Vec<[u8; 32]>, Vec<pack::Succession>);
+type ListParts = (Vec<signed_pack::Publisher>, Vec<[u8; 32]>, Vec<signed_pack::Succession>);
 
 /// The list's text, one item per line. `publisher <name> <key> <prefix>` adds an approved publisher,
 /// `revoke <key>` revokes a key, and `succeed <old> <new> <old key file>` makes `new` the successor
@@ -747,13 +747,13 @@ fn parse_list_text(name: &str, text: &str) -> Result<ListParts, String> {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["publisher", who, key, prefix] => {
-                let key = pack::key_from_hex(key).map_err(|e| at(&e))?;
-                publishers.push(pack::Publisher { name: who.to_string(), key, prefix: prefix.to_string() });
+                let key = signed_pack::key_from_hex(key).map_err(|e| at(&e))?;
+                publishers.push(signed_pack::Publisher { name: who.to_string(), key, prefix: prefix.to_string() });
             }
-            ["revoke", key] => revoked.push(pack::key_from_hex(key).map_err(|e| at(&e))?),
+            ["revoke", key] => revoked.push(signed_pack::key_from_hex(key).map_err(|e| at(&e))?),
             ["succeed", old, new, key_file] => {
-                let old = pack::key_from_hex(old).map_err(|e| at(&e))?;
-                let new = pack::key_from_hex(new).map_err(|e| at(&e))?;
+                let old = signed_pack::key_from_hex(old).map_err(|e| at(&e))?;
+                let new = signed_pack::key_from_hex(new).map_err(|e| at(&e))?;
                 let path = Path::new(key_file);
                 refuse_in_work_tree(path).map_err(|e| at(&e))?;
                 let mut seed = read_key(path).map_err(|e| at(&e))?;
@@ -762,7 +762,7 @@ fn parse_list_text(name: &str, text: &str) -> Result<ListParts, String> {
                 if signer.verifying_key().to_bytes() != old {
                     return Err(at(&format!("{key_file} is not the old key's file")));
                 }
-                successions.push(pack::succession(&signer, &new));
+                successions.push(signed_pack::succession(&signer, &new));
             }
             ["publisher" | "revoke" | "succeed", ..] => return Err(at("wrong number of words for this line")),
             _ => return Err(at("unknown line; the lines are publisher, revoke and succeed")),
@@ -773,28 +773,28 @@ fn parse_list_text(name: &str, text: &str) -> Result<ListParts, String> {
 
 /// Signs the unsigned manifest at `manifest` with the seed in `key_path`, and writes the signed
 /// file to `<manifest>.signed`. The key must be the manifest's publisher. The signed file is
-/// checked with `pack::verify` before it is written.
+/// checked with `signed_pack::verify` before it is written.
 fn sign_file(manifest: &Path, key_path: &Path) -> Result<(PathBuf, PackId), String> {
     refuse_in_work_tree(key_path)?;
     let mut seed = read_key(key_path)?;
     let key = auth::key_from_seed(seed);
     seed.fill(0);
     let bytes = read(manifest)?;
-    let m = pack::decode(&bytes).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let m = signed_pack::decode(&bytes).map_err(|e| format!("{}: {e}", manifest.display()))?;
     // the signature covers the body as `encode` writes it, so anything else would not verify
-    if pack::encode(&m) != bytes {
+    if signed_pack::encode(&m) != bytes {
         return Err(format!("{}: not in canonical form; `build` writes it", manifest.display()));
     }
     let public = key.verifying_key().to_bytes();
     if public != m.publisher {
         return Err(format!(
             "this key is for publisher {}, but the manifest's publisher is {}",
-            pack::key_hex(&public),
-            pack::key_hex(&m.publisher)
+            signed_pack::key_hex(&public),
+            signed_pack::key_hex(&m.publisher)
         ));
     }
-    let signed = pack::sign(&m, &key);
-    let verified = pack::verify(&signed, |k| *k == m.publisher)?;
+    let signed = signed_pack::sign(&m, &key);
+    let verified = signed_pack::verify(&signed, |k| *k == m.publisher)?;
     let mut out = manifest.as_os_str().to_os_string();
     out.push(".signed");
     let out = PathBuf::from(out);
@@ -816,7 +816,7 @@ fn read_key(path: &Path) -> Result<[u8; 32], String> {
         None
     } else {
         let body = text.strip_suffix(b"\n").unwrap_or(text.as_slice());
-        std::str::from_utf8(body).ok().and_then(|s| pack::key_from_hex(s).ok())
+        std::str::from_utf8(body).ok().and_then(|s| signed_pack::key_from_hex(s).ok())
     };
     text.fill(0);
     seed.ok_or_else(|| format!("{at}: a key file is 64 lower-case hex digits and an optional newline, nothing else"))
@@ -863,7 +863,7 @@ fn keygen_file(out: &Path) -> Result<String, String> {
 /// Creates `out` new (mode 0600 on Unix) holding the seed as hex and a newline.
 fn write_key(out: &Path, seed: &[u8; 32]) -> Result<String, String> {
     let key = auth::key_from_seed(*seed);
-    let mut text = pack::key_hex(seed).into_bytes();
+    let mut text = signed_pack::key_hex(seed).into_bytes();
     text.push(b'\n');
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -882,7 +882,7 @@ fn write_key(out: &Path, seed: &[u8; 32]) -> Result<String, String> {
         let _ = fs::remove_file(out);
         return Err(format!("{}: {e}", out.display()));
     }
-    Ok(pack::key_hex(&key.verifying_key().to_bytes()))
+    Ok(signed_pack::key_hex(&key.verifying_key().to_bytes()))
 }
 
 /// Mode 0600 on Unix: only the owner may read the seed. On Windows the file takes its folder's
@@ -917,7 +917,7 @@ mod sign {
     /// Makes a key at `path` with `keygen` and returns its public key.
     fn key_at(path: &Path) -> [u8; 32] {
         let public = keygen_file(path).expect("keygen");
-        pack::key_from_hex(&public).expect("public key hex")
+        signed_pack::key_from_hex(&public).expect("public key hex")
     }
 
     #[test]
@@ -929,8 +929,8 @@ mod sign {
         let (signed, id) = sign_file(&manifest, &key).expect("sign");
         assert_eq!(signed, root.join("pack.manifest.signed"));
         let bytes = fs::read(&signed).expect("signed file");
-        assert_eq!(id, pack::pack_id(&bytes));
-        let verified = pack::verify(&bytes, |k| *k == publisher).expect("the signed file verifies");
+        assert_eq!(id, signed_pack::pack_id(&bytes));
+        let verified = signed_pack::verify(&bytes, |k| *k == publisher).expect("the signed file verifies");
         assert_eq!(verified.id, id);
         verify_folder(&verified.manifest, &pack_dir).expect("the files match the signed manifest");
         // Ed25519 signing is deterministic: signing again writes the same bytes
@@ -985,7 +985,7 @@ mod sign {
         let text = fs::read_to_string(&key).expect("text");
         assert_eq!(text.len(), 65, "64 hex digits and a newline");
         assert!(text.ends_with('\n'));
-        pack::key_from_hex(text.trim_end_matches('\n')).expect("64 lower-case hex digits");
+        signed_pack::key_from_hex(text.trim_end_matches('\n')).expect("64 lower-case hex digits");
     }
 
     #[test]
@@ -1234,7 +1234,7 @@ mod tests {
         // a sparse file one byte past the largest allowed is refused before it is read
         let big = dir.join("big.json");
         let f = fs::File::create(&big).expect("file");
-        f.set_len(pack::max_file_bytes() + 1).expect("sparse length");
+        f.set_len(signed_pack::max_file_bytes() + 1).expect("sparse length");
         assert!(hash_file(&big).unwrap_err().contains("bytes"));
     }
 
@@ -1279,7 +1279,7 @@ mod upload {
         fs::write(dir.join("blocks.json"), b"[]").expect("file");
         fs::write(dir.join("textures/colour.256.bc.ktx2"), b"ktx2 bytes").expect("file");
         let key = root.join("key.txt");
-        let publisher = pack::key_from_hex(&keygen_file(&key).expect("keygen")).expect("public key hex");
+        let publisher = signed_pack::key_from_hex(&keygen_file(&key).expect("keygen")).expect("public key hex");
         let out = root.join("pack.manifest");
         build(&dir, "vox-test", 1, publisher, Some(out.as_path())).expect("build");
         let (signed, _) = sign_file(&out, &key).expect("sign");
@@ -1299,12 +1299,12 @@ mod upload {
         let loaded = load(&read(&signed).expect("signed"), false, None).expect("verifies");
         let m = &loaded.manifest;
         for (line, e) in lines.iter().zip(&m.entries) {
-            assert!(line.contains(&format!("'vox-packs/{}'", pack::key_hex(&e.hash))), "{line}");
+            assert!(line.contains(&format!("'vox-packs/{}'", signed_pack::key_hex(&e.hash))), "{line}");
             assert!(line.contains("--cache-control 'public, max-age=31536000, immutable'"), "{line}");
         }
         let id = loaded.id.expect("signed file has an id").to_hex();
         assert!(lines[2].contains(&format!("'vox-packs/{id}'")), "manifest by pack id: {}", lines[2]);
-        let head = format!("'vox-packs/heads/{}/vox-test'", pack::key_hex(&m.publisher));
+        let head = format!("'vox-packs/heads/{}/vox-test'", signed_pack::key_hex(&m.publisher));
         assert!(lines[3].contains(&head), "head pointer last: {}", lines[3]);
         assert!(lines.iter().all(|l| l.starts_with("npx wrangler r2 object put ") && l.contains(" --remote ")));
     }
@@ -1391,7 +1391,7 @@ mod publishers {
         let (signed, parsed) = sign_list_file(&list, &official_file, None, None).expect("sign");
         assert_eq!(signed, root.join("list.txt.signed"));
         let bytes = fs::read(&signed).expect("signed list");
-        let verified = pack::verify_list(&bytes, &pack::key_from_hex(&official).expect("hex")).expect("verifies");
+        let verified = signed_pack::verify_list(&bytes, &signed_pack::key_from_hex(&official).expect("hex")).expect("verifies");
         assert_eq!(verified, parsed);
         assert_eq!(verified.serial, 1, "no previous list: serial 1");
         assert_eq!(verified.publishers.len(), 1);
@@ -1418,7 +1418,7 @@ mod publishers {
         assert_eq!(list.serial, 2);
         assert_eq!(list.publishers.len(), 2);
         let bytes = fs::read(&out).expect("signed list");
-        let verified = pack::verify_list(&bytes, &pack::key_from_hex(&official).expect("hex")).expect("verifies");
+        let verified = signed_pack::verify_list(&bytes, &signed_pack::key_from_hex(&official).expect("hex")).expect("verifies");
         assert_eq!(verified.serial, 2);
 
         // a previous list signed by another official key cannot be the base
@@ -1462,11 +1462,11 @@ mod publishers {
         );
         let (signed, parsed) = sign_list_file(&list, &official_file, None, None).expect("sign");
         let bytes = fs::read(&signed).expect("signed list");
-        let verified = pack::verify_list(&bytes, &pack::key_from_hex(&official).expect("hex")).expect("verifies");
+        let verified = signed_pack::verify_list(&bytes, &signed_pack::key_from_hex(&official).expect("hex")).expect("verifies");
         assert_eq!(verified, parsed);
         assert_eq!(verified.successions.len(), 1);
-        assert_eq!(pack::key_hex(&verified.successions[0].old), old);
-        assert_eq!(pack::key_hex(&verified.successions[0].new), new);
+        assert_eq!(signed_pack::key_hex(&verified.successions[0].old), old);
+        assert_eq!(signed_pack::key_hex(&verified.successions[0].new), new);
 
         // another key's file cannot make the succession: it must be the old key's
         let list = write_list(

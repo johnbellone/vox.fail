@@ -215,7 +215,7 @@ struct Inner {
     atlases: Vec<(String, [i32; 2])>,
     reports: Option<Reports>,
     /// the signed publisher list, as the file was given (checked by `load_publishers`); set once
-    /// at start, read by `GET /api/packs/publishers`
+    /// at start, read by `GET /api/signed-packs/publishers`
     publishers: std::sync::OnceLock<Vec<u8>>,
     /// reports sent lately, by who sent them (see `reports::Limiter`)
     sent: Mutex<reports::Limiter>,

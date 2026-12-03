@@ -2,7 +2,7 @@
 name = "vox-pack"
 version.workspace = true
 edition.workspace = true
-description = "Builds, lists and verifies resource packs (docs/design/resource-packs.md, section 8): a folder into an unsigned manifest, and a manifest checked against its files."
+description = "Builds, lists and verifies signed packs (docs/design/signed-packs.md, section 8): a folder into an unsigned manifest, and a manifest checked against its files."
 
 [dependencies]
 vox-core.workspace = true

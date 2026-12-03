@@ -101,7 +101,7 @@ DEVICE = re.compile(r"(con|prn|aux|nul|com[1-9]|lpt[1-9])")
 
 
 def pack_path_problem(p):
-    # The rules of resource-packs.md section 2, as vox-pack's verifier states them.
+    # The rules of signed-packs.md section 2, as vox-pack's verifier states them.
     if not 1 <= len(p.encode("utf-8")) <= 128:
         return "length must be 1 to 128 bytes"
     if not re.fullmatch(r"[a-z0-9._/-]+", p):

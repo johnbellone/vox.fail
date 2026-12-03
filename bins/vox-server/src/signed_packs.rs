@@ -1,9 +1,9 @@
-//! The pack folder a server reads its packs from (resource-packs.md sections 4 and 6): files named
+//! The pack folder a server reads its packs from (signed-packs.md sections 4 and 6): files named
 //! by their BLAKE3 hash (`<hash>`), signed manifests named by their pack id, head pointers at
 //! `heads/<publisher hex>/<name>`, and the high-water marks in `highwater`. A reference is
 //! resolved to one manifest, which is verified, accepted and checked against the mark before any
 //! of its files is opened; the mark moves up only after all of that passes. What the folder lacks
-//! is fetched by [`PackStore::fetch`] over `https` (resource-packs.md sections 4 and 10), through
+//! is fetched by [`PackStore::fetch`] over `https` (signed-packs.md sections 4 and 10), through
 //! the [`Fetcher`] trait so tests use a fake; nothing is stored until it passes the same checks.
 //! The marks are read again under a process-wide lock on every write, so any number of stores on
 //! one folder in one process agree: a store opened earlier cannot write an older mark over a newer.
@@ -22,12 +22,12 @@ use std::{
 
 use reqwest::{Url, header::LOCATION, redirect::Policy};
 
-use vox_core::pack::{
+use vox_core::signed_pack::{
     self, FileCheck, HighWater, MAX_BODY_BYTES, MAX_LIST_BYTES, MAX_MARK_BYTES, PackRef, PackUse, Trust,
     Verified, check_name, key_hex, verify_list,
 };
 
-/// The Ed25519 signature at the end of a signed manifest. `vox_core::pack` keeps its own copy
+/// The Ed25519 signature at the end of a signed manifest. `vox_core::signed_pack` keeps its own copy
 /// private, so the folder reader states it again for the read cap.
 const SIG_BYTES: u64 = 64;
 
@@ -38,10 +38,10 @@ const HIGHWATER: &str = "highwater";
 const PUBLISHERS: &str = "publishers";
 
 /// A publisher list more than this many seconds past its `issued` is not trusted for anyone but the
-/// official key (resource-packs.md section 5: 30 days, proposed there).
+/// official key (signed-packs.md section 5: 30 days, proposed there).
 const LIST_MAX_AGE: u64 = 30 * 24 * 60 * 60;
 
-/// The built-in official host (resource-packs.md section 4 names it). Official packs' head pointers
+/// The built-in official host (signed-packs.md section 4 names it). Official packs' head pointers
 /// come only from here, and their files are tried here first.
 pub const OFFICIAL_HOST: &str = "https://vox.fail/packs";
 
@@ -101,8 +101,8 @@ impl PackStore {
         let manifest_path = self.manifest_path(r);
         let bytes = read_capped(&manifest_path, MAX_BODY_BYTES as u64 + SIG_BYTES)
             .map_err(|e| format!("{}: no manifest in the pack folder ({e})", r.name))?;
-        let v = pack::verify(&bytes, |k| trust.trusts(k))?;
-        pack::accepts(r, &v, trust)?;
+        let v = signed_pack::verify(&bytes, |k| trust.trusts(k))?;
+        signed_pack::accepts(r, &v, trust)?;
         // a cheap refusal before any file is read; the same check runs again under the lock below
         read_marks(&self.dir)?.check(&v)?;
         for e in &v.manifest.entries {
@@ -121,7 +121,7 @@ impl PackStore {
         })
     }
 
-    /// Loads the pack a reference names, fetching what the folder lacks first (resource-packs.md
+    /// Loads the pack a reference names, fetching what the folder lacks first (signed-packs.md
     /// section 4). The manifest comes from the first base whose bytes verify and are accepted: for
     /// a pin, the official host (official packs only), then the reference's `urls`; for a head, the
     /// official host (official packs) or the reference's `urls`. A head is asked for on every call,
@@ -237,8 +237,8 @@ impl PackStore {
         trust: &Trust,
         bytes: &[u8],
     ) -> Result<Verified, String> {
-        let v = pack::verify(bytes, |k| trust.trusts(k))?;
-        pack::accepts(r, &v, trust)?;
+        let v = signed_pack::verify(bytes, |k| trust.trusts(k))?;
+        signed_pack::accepts(r, &v, trust)?;
         read_marks(&self.dir)?.check(&v)?;
         Ok(v)
     }
@@ -275,7 +275,7 @@ impl PackStore {
                         continue;
                     }
                 };
-                match pack::check_file(e, &bytes) {
+                match signed_pack::check_file(e, &bytes) {
                     Ok(()) => {
                         got = Some(bytes);
                         break;
@@ -310,7 +310,7 @@ impl PackStore {
 
     /// Streams one entry's file through its length and hash check. The file is read in pieces, so
     /// a file longer than its entry says is refused as soon as it passes that length.
-    fn check_entry(&self, e: &pack::Entry) -> Result<(), String> {
+    fn check_entry(&self, e: &signed_pack::Entry) -> Result<(), String> {
         let hex = key_hex(&e.hash);
         let mut f = File::open(self.dir.join(&hex)).map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
@@ -367,7 +367,7 @@ impl Loaded {
         // the entry's length is capped when the manifest is decoded, so this read is bounded
         let bytes =
             read_capped(&self.dir.join(&hex), e.len).map_err(|err| format!("{path}: {err}"))?;
-        pack::check_file(e, &bytes).map_err(|err| format!("{path}: {err}"))?;
+        signed_pack::check_file(e, &bytes).map_err(|err| format!("{path}: {err}"))?;
         Ok(bytes)
     }
 }
@@ -422,7 +422,7 @@ pub trait Fetcher: Sync {
     fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String>;
 }
 
-/// The network fetcher (section 10). `allow_loopback` is `--packs-allow-loopback`, for local play:
+/// The network fetcher (section 10). `allow_loopback` is `--signed-packs-allow-loopback`, for local play:
 /// with it, loopback addresses may be fetched from, over http as well. It blocks while it fetches,
 /// `open_world` calls it from a plain thread, so the caller may be async.
 pub struct HttpsFetcher {
@@ -616,7 +616,7 @@ fn is_loopback(ip: IpAddr) -> bool {
     }
 }
 
-/// Whether packs may not be fetched from `ip` (resource-packs.md section 10): loopback, private,
+/// Whether packs may not be fetched from `ip` (signed-packs.md section 10): loopback, private,
 /// link-local, unique-local, carrier-grade NAT (100.64.0.0/10), unspecified, multicast and
 /// broadcast. Also refused: their IPv4 forms written as IPv6 (`::ffff:a.b.c.d`, the old compatible
 /// `::a.b.c.d`, and NAT64's `64:ff9b::/96`), the local-use NAT64 prefix `64:ff9b:1::/48`, and the
@@ -788,7 +788,7 @@ fn sync_dir(_dir: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-/// A pack a world opened with, as the world keeps it (resource-packs.md section 6; `Welcome` sends
+/// A pack a world opened with, as the world keeps it (signed-packs.md section 6; `Welcome` sends
 /// this list in R4.2). Hex strings, as the wire carries them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
@@ -826,7 +826,7 @@ const BASE_PACK: &str = "vox";
 /// at that size would cost the server far more memory than its blocks need.
 const MAX_BLOCKS_FILE_BYTES: u64 = 1 << 20;
 
-/// The block definitions a loaded pack adds to the palette (resource-packs.md section 7): every
+/// The block definitions a loaded pack adds to the palette (signed-packs.md section 7): every
 /// `blocks` file's `blocks` list, each named `<pack>:<name>`. The base pack adds none. A file that
 /// does not read as `{"blocks": [...]}` refuses the pack.
 pub fn pack_block_defs(got: &Loaded) -> Result<Vec<serde_json::Value>, String> {
@@ -835,7 +835,7 @@ pub fn pack_block_defs(got: &Loaded) -> Result<Vec<serde_json::Value>, String> {
         return Ok(Vec::new());
     }
     let mut defs = Vec::new();
-    for e in m.entries.iter().filter(|e| e.kind == pack::Kind::Blocks) {
+    for e in m.entries.iter().filter(|e| e.kind == signed_pack::Kind::Blocks) {
         // refused from the manifest's length, before the file is read or parsed
         if e.len > MAX_BLOCKS_FILE_BYTES {
             return Err(format!("{}: a blocks file is larger than {MAX_BLOCKS_FILE_BYTES} bytes", e.path));
@@ -901,18 +901,18 @@ pub fn add_block_names(palette: &mut Vec<String>, packs: &[Resolved]) -> Result<
 
 /// Whether a world's Settings JSON has a `packs` key.
 fn names_packs(json: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v.get("packs").is_some())
+    serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v.get("signed_packs").is_some())
 }
 
 /// Whether a Settings change would change the world's packs: its `packs` key (or its absence)
 /// differs from the one the world holds. The editor cannot change packs live: changing them is a
 /// level edit and a restart, because a live change would let an editor pick the addresses the
-/// server fetches from (resource-packs.md section 6).
+/// server fetches from (signed-packs.md section 6).
 pub fn packs_changed(stored: &serde_json::Value, new: &serde_json::Value) -> bool {
-    stored.get("packs") != new.get("packs")
+    stored.get("signed_packs") != new.get("signed_packs")
 }
 
-/// Opens a world's packs when the world opens (resource-packs.md section 6). `folder` is the pack
+/// Opens a world's packs when the world opens (signed-packs.md section 6). `folder` is the pack
 /// folder (`Config::packs`), `official` the official key (`Config::official_key`), `directory` the
 /// directory's address (`Config::directory_url`) for the publisher list, `settings` the
 /// world's Settings JSON, and `world` its name for the log.
@@ -947,8 +947,8 @@ pub fn open_world(
     })
 }
 
-/// The publisher list (resource-packs.md section 5) and the trust it gives. The list is fetched from
-/// `<dir_url>/api/packs/publishers` (none when `dir_url` is None), checked with the official key, and
+/// The publisher list (signed-packs.md section 5) and the trust it gives. The list is fetched from
+/// `<dir_url>/api/signed-packs/publishers` (none when `dir_url` is None), checked with the official key, and
 /// taken when its serial is not lower than the cached one's; then it is written to `cache`. When the
 /// fetch or the check fails, the cached list is used, and with no list only the official key is
 /// trusted. A list more than [`LIST_MAX_AGE`] past its `issued` is dropped as well. The list is read
@@ -975,7 +975,7 @@ pub fn publisher_list(
         }
     }
     if let Some(base) = dir_url {
-        let url = join_url(base, "api/packs/publishers");
+        let url = join_url(base, "api/signed-packs/publishers");
         // a little past the list cap, so an oversized body is read far enough for `verify_list` to
         // see it and refuse it, rather than being cut to a size that might pass
         match fetcher.get(&url, MAX_LIST_BYTES as u64 + 64) {
@@ -1023,7 +1023,7 @@ fn open_here(
         eprintln!("{world}: no official key is set; the default packs vox and vox-textures are not loaded");
         return Ok(Vec::new());
     };
-    let refs = pack::refs_from_settings(settings, official)?;
+    let refs = signed_pack::refs_from_settings(settings, official)?;
     let Some(dir) = folder else {
         if explicit {
             return Err(format!("{world}: the world names packs, but it has no pack folder"));
@@ -1092,7 +1092,7 @@ fn open_here(
         });
         verified.push(v);
     }
-    if let Err(e) = pack::check_deps(&verified) {
+    if let Err(e) = signed_pack::check_deps(&verified) {
         if explicit {
             return Err(format!("{world}: {e}"));
         }
@@ -1104,7 +1104,7 @@ fn open_here(
     // the list is what a Welcome will carry: one that fails the checks a received list gets is a
     // bug in the resolution above, so the world does not open with it
     let uses: Vec<PackUse> = resolved.iter().map(to_use).collect();
-    pack::check_uses(&uses).map_err(|e| format!("{world}: the packs do not check: {e}"))?;
+    signed_pack::check_uses(&uses).map_err(|e| format!("{world}: the packs do not check: {e}"))?;
     let names: Vec<String> = resolved.iter().map(|p| format!("{} {}", p.name, p.version)).collect();
     eprintln!("{world}: packs {}", if names.is_empty() { "none".into() } else { names.join(", ") });
     Ok(resolved)
@@ -1114,7 +1114,7 @@ fn open_here(
 mod tests {
     use super::*;
     use vox_core::auth::{SigningKey, key_from_seed};
-    use vox_core::pack::{Entry, FORMAT, Kind, Manifest, PackId, pack_id, sign};
+    use vox_core::signed_pack::{Entry, FORMAT, Kind, Manifest, PackId, pack_id, sign};
 
     /// A folder for one test, emptied first. Each test has its own tag, so they can run together.
     pub(super) fn scratch(tag: &str) -> PathBuf {
@@ -1442,7 +1442,7 @@ mod fetch {
     use super::*;
     use std::{cell::RefCell, collections::HashMap, sync::Mutex};
     use vox_core::auth::{SigningKey, key_from_seed};
-    use vox_core::pack::{Publisher, PublisherList, pack_id};
+    use vox_core::signed_pack::{Publisher, PublisherList, pack_id};
 
     const MIRROR: &str = "https://mirror.test/packs";
     const OTHER: &str = "https://packs.other.test/p";
@@ -2024,7 +2024,7 @@ mod world {
         let dir = with_defaults("world-missing");
         let other = key_from_seed([9; 32]);
         let settings = format!(
-            r#"{{"packs":[{{"name":"acme-castle","publisher":"{}"}}]}}"#,
+            r#"{{"signed_packs":[{{"name":"acme-castle","publisher":"{}"}}]}}"#,
             key_hex(&other.verifying_key().to_bytes())
         );
         let err = open_world(Some(&dir), Some(&official_bytes()), None, &settings, "test", &Offline).unwrap_err();
@@ -2035,7 +2035,7 @@ mod world {
     fn a_world_naming_its_packs_opens_with_them_and_vox_first() {
         let dir = with_defaults("world-named");
         let key = key_hex(&official_bytes());
-        let settings = format!(r#"{{"packs":[{{"name":"vox-textures","publisher":"{key}"}}]}}"#);
+        let settings = format!(r#"{{"signed_packs":[{{"name":"vox-textures","publisher":"{key}"}}]}}"#);
         let got = open_world(Some(&dir), Some(&official_bytes()), None, &settings, "test", &Offline).unwrap();
         let names: Vec<&str> = got.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["vox", "vox-textures"]);
@@ -2063,25 +2063,25 @@ mod world {
     #[test]
     fn without_an_official_key_the_defaults_are_skipped_and_a_list_is_refused() {
         assert!(open_world(None, None, None, "{}", "test", &Offline).unwrap().is_empty());
-        assert!(open_world(None, None, None, r#"{"packs":[]}"#, "test", &Offline).is_err());
+        assert!(open_world(None, None, None, r#"{"signed_packs":[]}"#, "test", &Offline).is_err());
     }
 
     #[test]
     fn a_settings_change_to_packs_is_detected_and_one_that_keeps_them_is_not() {
         let none: serde_json::Value = serde_json::json!({"sky": "earth"});
-        let listed: serde_json::Value = serde_json::json!({"packs": []});
+        let listed: serde_json::Value = serde_json::json!({"signed_packs": []});
         assert!(packs_changed(&none, &listed));
         assert!(packs_changed(&listed, &none));
         assert!(!packs_changed(&none, &serde_json::json!({"sky": "none"})));
-        assert!(!packs_changed(&listed, &serde_json::json!({"packs": [], "sky": "none"})));
+        assert!(!packs_changed(&listed, &serde_json::json!({"signed_packs": [], "sky": "none"})));
     }
 
     #[test]
     fn packs_are_compared_by_value_so_key_order_and_other_keys_do_not_count() {
-        let stored = serde_json::json!({"packs": [{"name": "x", "publisher": "00", "urls": []}], "sky": "earth"});
-        let reordered = serde_json::json!({"sky": "none", "packs": [{"urls": [], "publisher": "00", "name": "x"}]});
+        let stored = serde_json::json!({"signed_packs": [{"name": "x", "publisher": "00", "urls": []}], "sky": "earth"});
+        let reordered = serde_json::json!({"sky": "none", "signed_packs": [{"urls": [], "publisher": "00", "name": "x"}]});
         assert!(!packs_changed(&stored, &reordered));
-        let longer = serde_json::json!({"packs": [{"name": "x", "publisher": "00", "urls": []}, {"name": "y", "publisher": "00", "urls": []}]});
+        let longer = serde_json::json!({"signed_packs": [{"name": "x", "publisher": "00", "urls": []}, {"name": "y", "publisher": "00", "urls": []}]});
         assert!(packs_changed(&stored, &longer));
     }
 
@@ -2103,7 +2103,7 @@ mod world {
         let dir = scratch("world-runtime");
         let other = key_from_seed([9; 32]);
         let settings = format!(
-            r#"{{"packs":[{{"name":"acme-castle","publisher":"{}","urls":["https://packs.test/p"]}}]}}"#,
+            r#"{{"signed_packs":[{{"name":"acme-castle","publisher":"{}","urls":["https://packs.test/p"]}}]}}"#,
             key_hex(&other.verifying_key().to_bytes())
         );
         let net = OnRuntime::default();
@@ -2116,7 +2116,7 @@ mod world {
 
     #[test]
     fn a_default_that_needs_a_missing_one_is_not_used_and_the_world_still_opens() {
-        use vox_core::pack::{Depend, Entry, FORMAT, Kind, Manifest, pack_id, sign};
+        use vox_core::signed_pack::{Depend, Entry, FORMAT, Kind, Manifest, pack_id, sign};
         // vox-textures depends on vox, and the folder holds only vox-textures
         let dir = scratch("world-dep");
         let key = official();
@@ -2169,8 +2169,8 @@ mod world {
             component: Component::Settings(Settings { json: json.into() }),
         };
         let judged = |json: &str| s.judge(&put_settings(json), Role::Editor, None, None, None);
-        assert_eq!(judged(r#"{"packs":[]}"#), Err(EntityWhy::NotYours));
-        assert_eq!(judged(r#"{"packs":[{"name":"x","publisher":"00"}]}"#), Err(EntityWhy::NotYours));
+        assert_eq!(judged(r#"{"signed_packs":[]}"#), Err(EntityWhy::NotYours));
+        assert_eq!(judged(r#"{"signed_packs":[{"name":"x","publisher":"00"}]}"#), Err(EntityWhy::NotYours));
     }
 }
 
@@ -2208,11 +2208,11 @@ mod welcome {
         let dir = with_defaults("welcome");
         let mut c = Config::new(dir.with_extension("db"), vec!["grass".into()]);
         c.name = "welcome".into();
-        c.packs = Some(dir.clone());
+        c.signed_packs = Some(dir.clone());
         c.official_key = Some(official_bytes());
         let s = WorldState::open(c).unwrap();
         // the list the world keeps, as a Welcome must carry it: the defaults, in their order
-        let expected: Vec<PackUse> = s.packs.iter().map(to_use).collect();
+        let expected: Vec<PackUse> = s.signed_packs.iter().map(to_use).collect();
         let names: Vec<&str> = expected.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["vox", "vox-textures"]);
         let (tx, mut rx) = mpsc::channel::<Message>(64);
@@ -2229,7 +2229,7 @@ mod welcome {
     }
 }
 
-/// The publisher list a world opens with (`publisher_list`, resource-packs.md section 5): a list the
+/// The publisher list a world opens with (`publisher_list`, signed-packs.md section 5): a list the
 /// directory serves is checked and cached, a lower serial is refused, and a list that fails or is
 /// stale leaves the cache, or the official key alone. Named `packs::list` so that
 /// `cargo test -p vox-server packs::list` runs them.
@@ -2238,7 +2238,7 @@ mod list {
     use super::tests::{build, files, official, put, scratch, set_head};
     use super::*;
     use vox_core::auth::{SigningKey, key_from_seed};
-    use vox_core::pack::{Publisher, PublisherList, sign_list};
+    use vox_core::signed_pack::{Publisher, PublisherList, sign_list};
 
     const BASE: &str = "https://dir.test";
     const NOW: u64 = 1_800_000_000;
@@ -2250,7 +2250,7 @@ mod list {
     impl Fetcher for Serves {
         fn get(&self, url: &str, _max_bytes: u64) -> Result<Vec<u8>, String> {
             match &self.0 {
-                Some(b) if url == "https://dir.test/api/packs/publishers" => Ok(b.clone()),
+                Some(b) if url == "https://dir.test/api/signed-packs/publishers" => Ok(b.clone()),
                 _ => Err(format!("{url}: not served")),
             }
         }
@@ -2416,7 +2416,7 @@ mod list {
         put(&dir, &f, &pack, id);
         set_head(&dir, &key, "acme-castle", &pack);
         let settings = format!(
-            r#"{{"packs":[{{"name":"acme-castle","publisher":"{}"}}]}}"#,
+            r#"{{"signed_packs":[{{"name":"acme-castle","publisher":"{}"}}]}}"#,
             key_hex(&acme())
         );
         // the first open's list approves acme; the second open's list (serial 2) revokes it
@@ -2442,7 +2442,7 @@ mod palette {
     use super::*;
     use crate::{Config, WorldState};
     use vox_core::auth::SigningKey;
-    use vox_core::pack::{Entry, FORMAT, Kind, Manifest, pack_id, sign};
+    use vox_core::signed_pack::{Entry, FORMAT, Kind, Manifest, pack_id, sign};
 
     /// The `blocks` list of a `{"blocks": [...]}` file, as a pack's file holds it.
     fn defs(json: &str) -> Vec<serde_json::Value> {
@@ -2576,7 +2576,7 @@ mod palette {
     fn open_with(packs: &Path, db: &Path) -> WorldState {
         let mut c = Config::new(db.to_str().unwrap(), base());
         c.name = "palette".into();
-        c.packs = Some(packs.to_path_buf());
+        c.signed_packs = Some(packs.to_path_buf());
         c.official_key = Some(official().verifying_key().to_bytes());
         WorldState::open(c).unwrap()
     }

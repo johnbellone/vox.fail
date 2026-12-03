@@ -1,6 +1,6 @@
 // vox.fail's front door on Cloudflare (docs/design/cloudflare-hosting.md). The Worker serves the
 // site itself: the pages, the browser client (/pkg/), /assets/ and /data/, from its static files,
-// with the headers the directory used to set, and /packs/ (the resource packs) from the vox-packs
+// with the headers the directory used to set, and /packs/ (the signed packs) from the vox-packs
 // bucket. Only /api/, /auth/ and /w/ go on to the servers, which run in a container behind the Durable Object SERVERS (src/container.ts). When they can't
 // be started, the API answers a JSON 503 that the site turns into the offline page, and a page
 // request gets that page.
@@ -17,7 +17,7 @@ export interface Env {
       isRunning(): Promise<boolean>;
     };
   };
-  /** The resource packs, the vox-packs R2 bucket (wrangler.jsonc's PACKS binding), at /packs/. */
+  /** The signed packs, the vox-packs R2 bucket (wrangler.jsonc's PACKS binding), at /packs/. */
   PACKS: PackBucket;
   /** The Worker's cache for the world list; production uses `caches.default`, tests a stand-in. */
   CACHE?: WorldsCache;
@@ -290,7 +290,7 @@ function worldsAnswer(body: string, type: string | null, cacheControl: string): 
 }
 
 /**
- * /packs/: the resource packs (resource-packs.md section 4). A file and a signed manifest are named
+ * /packs/: the signed packs (signed-packs.md section 4). A file and a signed manifest are named
  * by their hash, so they never change and are kept a year; a head (the latest version under
  * heads/<publisher>/<name>) moves, so it is kept a minute. Only those two name forms are read; any
  * other name under /packs/ is a 404, and nothing lists. The path is matched as the URL gives it,

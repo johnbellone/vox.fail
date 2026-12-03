@@ -17,7 +17,7 @@ a new kind), [block-scale.md](block-scale.md) (the quarter-metre block),
 [ground-relief.md](ground-relief.md) (what `block.wesl` already does on tops),
 [props.md](props.md) (props are a different thing: their own finer voxels),
 [cloudflare-hosting.md](cloudflare-hosting.md) (the edge and R2),
-[resource-packs.md](resource-packs.md) (signed resource packs: how the texture files are
+[signed-packs.md](signed-packs.md) (signed signed packs: how the texture files are
 published, fetched and checked).
 
 ## Summary
@@ -30,7 +30,7 @@ CC0 sources. It also makes blocks react to each other (fire and water, heat and 
 metal) on the server's sim tick, deterministically, as fire does today.
 
 Four pieces, built in this order: a texture pipeline and the block texture pack on the signed
-resource packs of [resource-packs.md](resource-packs.md) (P1 to P3); retexturing the 25
+signed packs of [signed-packs.md](signed-packs.md) (P1 to P3); retexturing the 25
 (P4); the new full cubes (P5); then shapes (P6), working blocks and circuits (P7) and reactions
 (P8).
 
@@ -488,13 +488,13 @@ material slots instead.
 
 ## 6. The block texture pack (P3)
 
-Hosting no longer has a design of its own here. Every asset set is a signed **resource pack**
-([resource-packs.md](resource-packs.md)): a manifest of files named by hash, signed by a
+Hosting no longer has a design of its own here. Every asset set is a signed **signed pack**
+([signed-packs.md](signed-packs.md)): a manifest of files named by hash, signed by a
 publisher the directory approves, hosted anywhere, checked by the client file by file. The
 block textures are one such pack. This section says what is particular to them.
 
 **Words.** In section 4 and P1.7, a "pack" is a built texture array file (one size, one format,
-one map). In the resource-pack design that file is an **entry** of a resource pack. P1.7's
+one map). In the signed-pack design that file is an **entry** of a signed pack. P1.7's
 `packs.json` stays a list the build writes; it is not shipped, because the signed manifest
 replaces it.
 
@@ -505,9 +505,9 @@ The array files are named like `textures/colour.256.bc.ktx2`, which is what `pac
 format)` (P2.3) gives. The index and the arrays belong to one pack so that a layer number always
 means the same material. Block definitions in the base pack `vox` name materials; the client
 finds the slot in the index of the texture pack the world lists. A world with no `packs` key lists
-`vox` and `vox-textures` by default (resource-packs.md, section 6); a world with its own list
+`vox` and `vox-textures` by default (signed-packs.md, section 6); a world with its own list
 that leaves `vox-textures` out draws the 128 fallback. How several texture packs combine is left
-open (resource-packs.md, section 12). In an entry, the format tag is `ktx2-` and the format name
+open (signed-packs.md, section 12). In an entry, the format tag is `ktx2-` and the format name
 of section 4 (`ktx2-bc`), while the file name carries the bare name (`colour.256.bc.ktx2`).
 
 **Hosting, from the research, as decided:**
@@ -516,13 +516,13 @@ of section 4 (`ktx2-bc`), while the file name carries the bare name (`colour.256
 - **R2, private bucket:** the originals (about 115 to 270 MB per 4K ambientCG zip; the owner
   uploads).
 - **R2, served by the Worker:** the signed manifest and the files, named by hash at
-  `/packs/<hash>`, with `Cache-Control: public, max-age=31536000, immutable` (resource-packs.md,
+  `/packs/<hash>`, with `Cache-Control: public, max-age=31536000, immutable` (signed-packs.md,
   sections 4 and 9; steps R7.1 and R7.2). **Recommendation**, kept from before: the edge Worker
   serves them from an R2 binding, so there is one origin and no CORS to set up. The alternative
   is a public bucket on its own subdomain; the owner decides. Because the client checks every
   file's hash, any host or mirror may serve the same names.
 - **Steam depot:** the desktop sizes (512 and 1024, the `bc` format and the `raw` fallback) ship in
-  the depot in the cache layout (resource-packs.md, step R8.1), so a desktop player downloads
+  the depot in the cache layout (signed-packs.md, step R8.1), so a desktop player downloads
   nothing at run time. Browser players fetch the entries for their device and size.
 - **Who does what:** an agent writes `vox-pack`, the Worker route and the client fetch. **The
   owner builds, signs and uploads** the pack with the offline key and creates the buckets; those
@@ -531,13 +531,13 @@ of section 4 (`ktx2-bc`), while the file name carries the bare name (`colour.256
 
 **Browser download:** the signed manifest of `vox-textures`, then the three arrays for the chosen
 size and format, and nothing else from the pack. They arrive after the world starts; until then
-the 128 fallback draws. The client's pack fetch is its own streamed path (resource-packs.md,
+the 128 fallback draws. The client's pack fetch is its own streamed path (signed-packs.md,
 steps R4.4 and R4.5), so the world is not held up. The verified bytes are given to `files::put`
-under `packs/<id hex>/` (the pack id, not its name; resource-packs.md, section 9), and
+under `packs/<id hex>/` (the pack id, not its name; signed-packs.md, section 9), and
 `load_pack` (P2.5) reads them from there.
 
 **Protocol.** The list of packs in `Welcome` is part of protocol 15, the same bump as `Use` and
-`Charged` (section 8). Step R4.1 of the resource-pack design owns the bump; P7.1 adds to it.
+`Charged` (section 8). Step R4.1 of the signed-pack design owns the bump; P7.1 adds to it.
 
 ## 7. Shapes (P6)
 
@@ -813,10 +813,10 @@ fire's on-switch. A refused change is dropped, and its cell stays awake while it
 sequence give identical `ChunkStates` and block bytes after 600 ticks; a restart continues
 identically.
 
-**Protocol 15.** One bump, owned by step R4.1 of the resource-pack design (`Welcome` carries the
+**Protocol 15.** One bump, owned by step R4.1 of the signed-pack design (`Welcome` carries the
 world's packs). Step P7.1 adds `Use`, `Kind::Charged` and the new reserved player ids under 15
 and does not bump again; it depends on R4.1. If a release is cut between the two, P7.1 bumps to
-16 (resource-packs.md, section 6). The doc comment on `PROTOCOL` in `wire.rs` lists each version;
+16 (signed-packs.md, section 6). The doc comment on `PROTOCOL` in `wire.rs` lists each version;
 R4.1 writes the line for 15 and P7.1 extends it: the block catalogue (`ToServer::Use`,
 `Kind::Charged`, shapes in the palette). Older readers skip an unknown
 kind (`Kind::from_u8`), but the protocol check refuses an older protocol anyway, so the server,
@@ -1043,7 +1043,7 @@ merge it when P4.6 has been looked at.
 
 ### P3: the block texture pack
 
-P3 builds the texture pack on the pack system of [resource-packs.md](resource-packs.md). Its
+P3 builds the texture pack on the pack system of [signed-packs.md](signed-packs.md). Its
 steps depend on that document's R steps (R1 and R2 for the pack code and the tool, R4 for the
 client's fetch). The buckets and the Worker route that the old P3 held are steps R7.1 and R7.2
 there, and the upload script is `vox-pack upload --dry-run` (R2.3).
@@ -1051,19 +1051,19 @@ there, and the upload script is `vox-pack upload --dry-run` (R2.3).
 1. **P3.1 Lay out the texture pack.**
    Depends on: P1.7, R2.1.
    Read: section 6; `tools/assets/build_materials.py` (the `pack` command's output names);
-   `crates/vox-world/testdata/materials/` if P1.9 has landed; resource-packs.md, sections 2 and 8.
+   `crates/vox-world/testdata/materials/` if P1.9 has landed; signed-packs.md, sections 2 and 8.
    Change: **new** `tools/assets/pack_materials.sh` (`--fixture` uses the P1.9 fixture; otherwise
    `build/materials/`. It copies the array files to `textures/<map>.<px>.<format>.ktx2` in
    `build/packs/vox-textures/`, adds `materials.json` and the credits file, then runs `vox-pack
    build` with the name `vox-textures` (it writes the unsigned `build/packs/vox-textures.manifest`)
    and `verify --unsigned` with the folder. It never signs: the owner does. A `textures/` file
-   gets kind `texture`, its `px` and the tag `ktx2-<format>`: resource-packs.md, section 8).
+   gets kind `texture`, its `px` and the tag `ktx2-<format>`: signed-packs.md, section 8).
    Acceptance: `bash -n tools/assets/pack_materials.sh && bash tools/assets/pack_materials.sh
    --fixture && cargo run -q -p vox-pack -- list --unsigned build/packs/vox-textures.manifest` ->
    exit 0 and a list with the fixture's `texture` entries and a `materials` entry.
 2. **P3.2 Fetch the entries for this device, then swap.**
    Depends on: P2.5, P2.9, R4.5, P3.1.
-   Read: `bins/vox-client/src/lib.rs` lines 770-830; `crates/vox-world/src/packs.rs` (R4.3 and
+   Read: `bins/vox-client/src/lib.rs` lines 770-830; `crates/vox-world/src/signed_packs.rs` (R4.3 and
    R4.4); `crates/vox-world/src/materials.rs`; `crates/vox-world/src/detail.rs`; section 6.
    Change: `crates/vox-world/src/materials.rs` (once the world's `Welcome` lists `vox-textures`,
    ask `packs::select` for the entries of the chosen `px` and format, and the `materials` entry;

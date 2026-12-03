@@ -115,7 +115,7 @@ under their hashes. Before the upload, the `upload` job of `steam.yml` fetches t
 depot with [`fetch_packs.sh`](fetch_packs.sh):
 
 ```
-<depot>/packs/<pack id>/<logical path>
+<depot>/signed-packs/<pack id>/<logical path>
 ```
 
 - Each file is fetched from `https://vox.fail/packs/<its BLAKE3 hash>`, and each signed file from
@@ -127,7 +127,7 @@ depot with [`fetch_packs.sh`](fetch_packs.sh):
   first: `vox-pack upload <signed> <folder> --dry-run` prints the `wrangler` lines, and the owner
   runs them. `vox-pack` uploads nothing itself.
 - The depot's layout is the one `vox-world` names its pack folders by (`pack_dir` in
-  `crates/vox-world/src/packs.rs`). Nothing in the client reads this copy before it has fetched the
+  `crates/vox-world/src/signed_packs.rs`). Nothing in the client reads this copy before it has fetched the
   pack over the network, so the folder is not yet used by play. Not checked: whether any path
   reads it offline.
 

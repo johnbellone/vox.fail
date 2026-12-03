@@ -21,7 +21,7 @@ The browser client's `.wasm` is bigger than a Worker's 25 MiB file limit. So `bu
 out any file that big when its `.br` and `.gz` copies are there (`tools/dev/build_web.sh` makes
 them), and the Worker sends a copy with its `Content-Encoding`.
 
-`/packs/` serves the resource packs from the `vox-packs` R2 bucket (the `PACKS` binding in
+`/packs/` serves the signed packs from the `vox-packs` R2 bucket (the `PACKS` binding in
 `wrangler.jsonc`; `deploy/cloudflare-setup.sh` makes the bucket). Only two names are read:
 `/packs/<64 hex>`, a file or a signed manifest by its hash, kept a year, and
 `/packs/heads/<64 hex>/<name>`, the latest version, kept a minute. Any other name under `/packs/`

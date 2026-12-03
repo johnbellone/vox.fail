@@ -23,7 +23,7 @@
 //! answered with [`ToClient::EntityDone`] to its sender only.
 
 use crate::entity::{Component, EntityId, EntityWhy};
-use crate::pack::PackUse;
+use crate::signed_pack::PackUse;
 use crate::travel::{DoorState, Frame, Motion};
 use crate::state::StateChange;
 use crate::world::{Bounds, Cell, ChunkKey, Why};
@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 /// per-block state (`ToClient::ChunkState`, `ToClient::State`, `Keyframe::snow`;
 /// docs/design/block-state.md); 14: box fills and rights (`ToServer::Fill`, `ToClient::FillDone`,
 /// `ToClient::Rights`; docs/design/editor-camera-and-volumes.md); 15: Welcome carries the
-/// world's packs (`ToClient::Welcome`'s `packs`; docs/design/resource-packs.md section 6), and
+/// world's packs (`ToClient::Welcome`'s `packs`; docs/design/signed-packs.md section 6), and
 /// `ToServer::Use` (a lever, door or button used; docs/design/block-catalogue.md section 8), the
 /// reserved players [`CIRCUIT_PLAYER`] and [`REACTION_PLAYER`], and `state::Kind::Charged`.
 pub const PROTOCOL: u32 = 15;
@@ -89,10 +89,10 @@ pub fn sane_rights(plots: &[PlotRect]) -> bool {
     plots.len() <= MAX_RIGHTS_PLOTS && plots.iter().all(|p| p.x0 <= p.x1 && p.z0 <= p.z1)
 }
 
-/// Whether a [`ToClient::Welcome`]'s packs are ones to use: at most [`crate::pack::MAX_WORLD_PACKS`]
+/// Whether a [`ToClient::Welcome`]'s packs are ones to use: at most [`crate::signed_pack::MAX_WORLD_PACKS`]
 /// and each one passing [`PackUse::check`] (the receivers' cap; a list that fails is refused whole).
 pub fn sane_packs(packs: &[PackUse]) -> bool {
-    crate::pack::check_uses(packs).is_ok()
+    crate::signed_pack::check_uses(packs).is_ok()
 }
 
 /// The most chunks of full detail a client may ask for round it, before the world's own limit
@@ -257,7 +257,7 @@ pub enum ToClient {
         /// the name you go by here (from your sign-in, when the world checks it)
         name: String,
         /// the world's packs, resolved by the server: the versions and files every player uses.
-        /// At most [`crate::pack::MAX_WORLD_PACKS`]; see [`sane_packs`]. Added last, so older
+        /// At most [`crate::signed_pack::MAX_WORLD_PACKS`]; see [`sane_packs`]. Added last, so older
         /// messages keep their numbers.
         packs: Vec<PackUse>,
     },
@@ -606,8 +606,8 @@ mod tests {
         };
         assert!(sane_packs(&[]));
         let many = |n: usize| -> Vec<PackUse> { (0..n).map(|i| PackUse { name: format!("vox-p{i}"), ..pack.clone() }).collect() };
-        assert!(sane_packs(&many(crate::pack::MAX_WORLD_PACKS)));
-        assert!(!sane_packs(&many(crate::pack::MAX_WORLD_PACKS + 1)));
+        assert!(sane_packs(&many(crate::signed_pack::MAX_WORLD_PACKS)));
+        assert!(!sane_packs(&many(crate::signed_pack::MAX_WORLD_PACKS + 1)));
         assert!(!sane_packs(&[pack.clone(), pack.clone()]), "a name twice is refused");
         assert!(!sane_packs(&[PackUse { urls: vec!["http://example.org/packs".into()], ..pack.clone() }]), "http is refused");
         assert!(!sane_packs(&[PackUse { publisher: "AB".repeat(32), ..pack.clone() }]), "keys are lower-case hex");
@@ -616,7 +616,7 @@ mod tests {
         assert!(!sane_packs(&[PackUse { urls: vec![format!("https://a.org/{}", "x".repeat(300))], ..pack.clone() }]), "urls are capped in length");
         // the largest list a server may send stays a frame
         let url = format!("https://{}", "a".repeat(248));
-        let big = PackUse { urls: vec![url; crate::pack::MAX_REF_URLS], ..pack.clone() };
+        let big = PackUse { urls: vec![url; crate::signed_pack::MAX_REF_URLS], ..pack.clone() };
         let welcome = ToClient::Welcome {
             you: 0,
             world: String::new(),
@@ -626,7 +626,7 @@ mod tests {
             spawn: [0.0; 3],
             settings: String::new(),
             name: String::new(),
-            packs: vec![big; crate::pack::MAX_WORLD_PACKS],
+            packs: vec![big; crate::signed_pack::MAX_WORLD_PACKS],
         };
         let bytes = encode(&welcome);
         assert!(bytes.len() < MAX_MESSAGE, "a full Welcome is {} bytes", bytes.len());

@@ -145,8 +145,8 @@ If a port is taken by a leftover server, `pkill vox-server`.
 
 | Folder | What |
 | --- | --- |
-| `crates/vox-core` | The rules every part shares, with no game engine: blocks and chunks, edits, raycasts, walking, levels, the messages between game and server, sign-in tokens, weather, block shapes, circuits, reactions between blocks, signed resource packs, generated ground and its kinds of land, the far view's data |
-| `crates/vox-world` | A world on screen (Bevy): drawing blocks near and far (photo materials), sky, doorways, resource packs, the link to the server, input, the on-screen display, menus, voice, the editor's in-world side |
+| `crates/vox-core` | The rules every part shares, with no game engine: blocks and chunks, edits, raycasts, walking, levels, the messages between game and server, sign-in tokens, weather, block shapes, circuits, reactions between blocks, signed signed packs, generated ground and its kinds of land, the far view's data |
+| `crates/vox-world` | A world on screen (Bevy): drawing blocks near and far (photo materials), sky, doorways, signed packs, the link to the server, input, the on-screen display, menus, voice, the editor's in-world side |
 | `crates/vox-format` | How a world is saved: compressed pieces named by their contents, grouped into areas; snapshots kept a week, in a folder or in Oxen |
 | `crates/vox-art`, `crates/vox-graph` | Building things from recipes with no game engine: props, plants and structures; a world laid out as a graph of parts that expand into blocks |
 | `crates/vox-voice`, `crates/avatar-voice` | Voice chat's sound coding and packets; Block Avatar's voice analysis (lip sync, laughter, singing) |
@@ -157,7 +157,7 @@ If a port is taken by a leftover server, `pkill vox-server`.
 | `bins/vox-directory` | Accounts, characters, the economy, and what the web pages ask for |
 | `bins/vox-relay` | Passes network shows along for the avatar app |
 | `bins/vox-props` | Builds the accepted props from their recipes |
-| `bins/vox-pack` | Builds, signs and checks resource packs; prints the upload commands (it never uploads) |
+| `bins/vox-pack` | Builds, signs and checks signed packs; prints the upload commands (it never uploads) |
 | `bins/block-avatar` | The streaming avatar app |
 | `apps/site` | The vox.fail pages (React, Mantine, Bun), including the editor |
 | `apps/edge` | vox.fail's front door on Cloudflare: serves the pages and wakes the servers when someone needs them |

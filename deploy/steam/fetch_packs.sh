@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fetches the official signed packs (data/packs/vox.signed and data/packs/vox-textures.signed) from
 # vox.fail's /packs/ and lays them out in each depot folder the way the client reads them:
-# <depot>/packs/<pack id hex>/<logical path>, the logical paths being the manifest's entries
+# <depot>/signed-packs/<pack id hex>/<logical path>, the logical paths being the manifest's entries
 # (vox-world's pack_dir, packs.rs).
 #
 # The store names a file by its BLAKE3 hash and a signed manifest by its pack id (the BLAKE3 of the
@@ -106,14 +106,14 @@ for signed in "${signed_files[@]}"; do
     total_files=$((total_files + 1))
     if (( dry )); then
       echo "  fetch $base/$hash ($len bytes) for $path"
-      for depot in "${depots[@]}"; do echo "    write $depot/packs/$id/$path"; done
+      for depot in "${depots[@]}"; do echo "    write $depot/signed-packs/$id/$path"; done
     elif [[ ! -f "$work/blobs/$hash" ]]; then
       fetch_to "$base/$hash" "$work/blobs/$hash" "$((len + 65536))"
     fi
   done <<< "$rows"
 
   for depot in "${depots[@]}"; do
-    dest="$depot/packs/$id"
+    dest="$depot/signed-packs/$id"
     # a dry run printed each file's path above
     if (( dry )); then continue; fi
     # a fresh folder for this pack, so nothing from an older stage rides along

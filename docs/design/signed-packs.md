@@ -1,11 +1,11 @@
-# Design: signed resource packs
+# Design: signed signed packs
 
-Status: **built** · 2026-12-01, built on the branch released as 0.4.0 · `vox_core::pack`, the
+Status: **built** · 2026-12-01, built on the branch released as 0.4.0 · `vox_core::signed_pack`, the
 `vox-pack` tool, packs in the world server and the client (protocol 15), the signed official packs
 (`data/packs/vox.signed` and `data/packs/vox-textures.signed`, version 2), the edge's `/packs/<hash>`
 and the Steam depots are in. What is left out: the 128 px PNG tiles of the browser's fallback are not
 moved onto the pack; a pack's blocks get no circuit or reaction rows; uploading a signed pack to R2 is
-the owner's step (`deploy/README.md`, "Resource packs"); one texture index per world (section 12). The
+the owner's step (`deploy/README.md`, "Signed packs"); one texture index per world (section 12). The
 text below is the design as it was written, with its phases. A lead turns each step into a bead for
 `vox-writer` (see [AGENTS.md](../../AGENTS.md), "Models and subagents"). Every step below is sized
 as one bead: at most eight files to read, a few to change, one acceptance command.
@@ -23,7 +23,7 @@ Today a world's art and data are whatever is in the client build and on the site
 `data/blocks.json`, props, models, sounds, fonts. A world cannot name different art, and a new
 block texture set would have to ship in a release.
 
-A **resource pack** is a bundle of data files with a signed manifest. Every asset set is a pack:
+A **signed pack** is a bundle of data files with a signed manifest. Every asset set is a pack:
 block textures and block definitions, shapes, reaction rows, props, characters and models,
 sounds, fonts and UI images. A world lists the packs it uses, apart from the packs themselves. The
 files can be hosted anywhere, because the client checks every file against a hash in the signed
@@ -216,7 +216,7 @@ publisher key (step R2.4), is trusted by every client and server. Its private ha
 on the owner's machine. `vox-pack sign --key <file>` reads it; `vox-pack keygen` makes it and
 refuses to write inside a git work tree. CI runs `vox-pack verify` and never has the key.
 
-**Approved publishers.** The directory serves one signed list at `GET /api/packs/publishers`:
+**Approved publishers.** The directory serves one signed list at `GET /api/signed-packs/publishers`:
 
 ```text
 PublisherList {
@@ -259,10 +259,10 @@ with a new built-in key. This is a known limit.
 ## 6. How a world names packs
 
 **In the level.** The world's settings (`vox_core::entity::Settings`, the level's `world` object)
-gain a `packs` key:
+gain a `signed_packs` key (`packs` is the content packs' key, docs/design/content-packs.md):
 
 ```json
-"packs": [
+"signed_packs": [
   { "name": "vox", "publisher": "<64 hex>", "min_version": 3, "urls": ["https://vox.fail/packs"] },
   { "name": "acme-castle", "publisher": "<64 hex>", "pin": "<64 hex>",
     "urls": ["https://example.org/packs", "https://github.com/…/releases/download/…"] }
@@ -289,13 +289,13 @@ opening, with a `crate::problem!` line. It does not re-resolve while running; a 
 change it (the server refuses an edit that does, judged against the Settings the world opened with): an editor could otherwise make the server
 fetch from an address of their choosing. The list changes in the level file, at the next open.
 
-**Loading rules.** The official key is built in (`vox_core::pack::official_key`, step R2.4);
-`--packs-official-key <hex>` replaces it for tests and local play. A world with no `packs` key gets its defaults `vox` and `vox-textures` when the pack folder
+**Loading rules.** The official key is built in (`vox_core::signed_pack::official_key`, step R2.4);
+`--signed-packs-official-key <hex>` replaces it for tests and local play. A world with no `packs` key gets its defaults `vox` and `vox-textures` when the pack folder
 holds them, and any it lacks or cannot verify (a bad signature, a revoked key, a damaged file) is skipped with a note, so the world runs on its built-in data. The defaults that load are used together: if one needs another that did not load, the world uses its built-in data for both. A
 world with a `packs` key must get each listed pack: one that cannot be fetched or verified stops the
 world opening, with the name in the error, and so does a world that lists packs when there is no
 official key (its list always includes `vox`). Fetching happens in the open, before the world runs,
-never in the tick loop. With the publisher list (R5.3, section 5) a listed pack by an approved publisher opens; with no list only the official key is trusted, so a world can name only packs the official key signs (such as `vox` and `vox-textures`). `--packs-allow-loopback` (local play, refused with a directory) lets the pack fetch reach loopback; the list fetch from `--directory-url` is not held to that flag.
+never in the tick loop. With the publisher list (R5.3, section 5) a listed pack by an approved publisher opens; with no list only the official key is trusted, so a world can name only packs the official key signs (such as `vox` and `vox-textures`). `--signed-packs-allow-loopback` (local play, refused with a directory) lets the pack fetch reach loopback; the list fetch from `--directory-url` is not held to that flag.
 
 **On the wire.** `ToClient::Welcome` gets a `packs` field: the **resolved** list, one
 `{ name, publisher, version, id, urls }` for each pack, so every player in a world uses exactly
@@ -335,7 +335,7 @@ pack's, `acme-castle:models/fox.glb` is another's. Rules:
 ## 8. The tool: `vox-pack`
 
 A new native program, `bins/vox-pack` (the workspace already takes `bins/*`). It uses
-`vox_core::pack` and nothing else of ours; no Bevy.
+`vox_core::signed_pack` and nothing else of ours; no Bevy.
 
 | Command | Does |
 | --- | --- |
@@ -355,12 +355,12 @@ credentials, which never go in the repository.
 - **Browser:** files are fetched with their hash name, and the Worker sends
   `Cache-Control: public, max-age=31536000, immutable` for them, so the browser's own cache
   keeps them. The same URL later costs nothing. Verified bytes go into `files::put` under
-  `packs/<id hex>/<path>`, where `<id hex>` is the pack id and not its name: `files::read` does
+  `signed-packs/<id hex>/<path>`, where `<id hex>` is the pack id and not its name: `files::read` does
   no hash check (`crates/vox-world/src/files.rs`), so the key is the guard, and two packs of one
   name from different publishers or versions never share an entry. When a world's list changes
   (a `Travel`), the entries of ids the new list does not hold are removed (step R4.4 adds
   `files::forget`).
-- **Desktop:** a cache directory of files by hash (`<cache>/packs/<hash>`; where it sits is
+- **Desktop:** a cache directory of files by hash (`<cache>/signed-packs/<hash>`; where it sits is
   **to check** against `files::user_dir`), checked again when first read in a run, so a damaged
   file is deleted and fetched again; the high-water marks (section 4) sit beside it. A size limit with least-recent removal is wanted, at a
   number to measure (not set here).
@@ -425,7 +425,7 @@ of 0.
    Depends on: nothing.
    Read: `crates/vox-core/src/auth.rs`; `crates/vox-core/src/lib.rs` (the `mod` list);
    `crates/vox-core/Cargo.toml`; this document sections 2 and 3.
-   Change: **new** `crates/vox-core/src/pack.rs` (`//!` doc; `Manifest`, `Entry`, `Kind`,
+   Change: **new** `crates/vox-core/src/signed_pack.rs` (`//!` doc; `Manifest`, `Entry`, `Kind`,
    `Depend`; the caps as constants; `encode`; `decode`, which re-encodes and compares; path and
    name checks), `crates/vox-core/src/lib.rs` (one `mod` line).
    Acceptance: `cargo test -p vox-core pack::manifest` -> ok (tests: a round trip; an unsorted,
@@ -436,8 +436,8 @@ of 0.
 2. **R1.2 Sign and verify.**
    Depends on: R1.1.
    Read: `crates/vox-core/src/auth.rs` lines 1-30 and 95-160 (the ticket's domain, `key_from_seed`,
-   `public_hex`); `crates/vox-core/src/pack.rs`; section 3.
-   Change: `crates/vox-core/src/pack.rs` (`PACK_DOMAIN = b"vox-pack-v1\0"`; `sign(&Manifest,
+   `public_hex`); `crates/vox-core/src/signed_pack.rs`; section 3.
+   Change: `crates/vox-core/src/signed_pack.rs` (`PACK_DOMAIN = b"vox-pack-v1\0"`; `sign(&Manifest,
    &SigningKey) -> Vec<u8>`; `verify(&[u8], trusted: impl Fn(&[u8; 32]) -> bool) ->
    Result<Verified, String>` with the manifest and its `PackId`, in the order of section 3 and with
    `verify_strict`; `PackId` and key hex in and out, lower case only; `check_file(&Entry, &[u8])`:
@@ -450,8 +450,8 @@ of 0.
    byte). The tests sit in `mod sign`.
 3. **R1.3 Publisher list, revocation and succession.**
    Depends on: R1.2.
-   Read: `crates/vox-core/src/pack.rs`; `crates/vox-core/src/auth.rs` (key helpers); section 5.
-   Change: `crates/vox-core/src/pack.rs` (`PublisherList` with `issued` and each publisher's
+   Read: `crates/vox-core/src/signed_pack.rs`; `crates/vox-core/src/auth.rs` (key helpers); section 5.
+   Change: `crates/vox-core/src/signed_pack.rs` (`PublisherList` with `issued` and each publisher's
    `prefix`, `Succession`, their domains; `sign_list`, `verify_list(bytes, official)`; `Trust {
    official, list }` with `trusts(key)`, `speaks_for(old, new)`, `name_ok(publisher, name)` for
    the prefix rule of section 7 and `fresh(now, max_age)`).
@@ -464,9 +464,9 @@ of 0.
    `vox-textures` is official only; a listed prefix `vox` or `vox-x` is refused; an old list fails `fresh`). The tests sit in `mod trust`.
 4. **R1.4 References, resolution and a world's list.**
    Depends on: R1.3.
-   Read: `crates/vox-core/src/pack.rs`; `crates/vox-core/src/entity.rs` lines 112-125
+   Read: `crates/vox-core/src/signed_pack.rs`; `crates/vox-core/src/entity.rs` lines 112-125
    (`Settings`); section 6.
-   Change: `crates/vox-core/src/pack.rs` (`PackRef` { name, publisher, min_version, pin, urls };
+   Change: `crates/vox-core/src/signed_pack.rs` (`PackRef` { name, publisher, min_version, pin, urls };
    `refs_from_settings(&str)` with the caps of section 6; `accepts(&PackRef, &Verified, &Trust)`:
    publisher or successor, name (and `name_ok`), `version >= min_version`, pin equals the id;
    `HighWater`: `check(&Verified)`, `note(&Verified)` and a text form to write to disk and read
@@ -483,7 +483,7 @@ of 0.
 
 1. **R2.1 Build, list and verify.**
    Depends on: R1.2.
-   Read: `crates/vox-core/src/pack.rs`; `bins/vox-props/Cargo.toml` (a small native bin's
+   Read: `crates/vox-core/src/signed_pack.rs`; `bins/vox-props/Cargo.toml` (a small native bin's
    manifest); `bins/vox-props/src/main.rs` (its argument style: read the first 40 lines); section 8.
    Change: **new** `bins/vox-pack/Cargo.toml`, **new** `bins/vox-pack/src/main.rs` (`//!` doc;
    the `build`, `list` and `verify` commands with `--out`, `--unsigned` and `--official`; the
@@ -515,8 +515,8 @@ of 0.
 4. **R2.4 The official key in the code.**
    Depends on: R1.3, R2.2, and the owner: the owner runs `vox-pack keygen --out <file outside
    the repo>` and gives the lead the public key in hex, which the task message then carries.
-   Read: `crates/vox-core/src/pack.rs`; `crates/vox-core/src/auth.rs` lines 140-160.
-   Change: `crates/vox-core/src/pack.rs` (`OFFICIAL_KEY_HEX` and `official_key()`; a test that
+   Read: `crates/vox-core/src/signed_pack.rs`; `crates/vox-core/src/auth.rs` lines 140-160.
+   Change: `crates/vox-core/src/signed_pack.rs` (`OFFICIAL_KEY_HEX` and `official_key()`; a test that
    it parses; a doc comment saying the private half is offline).
    Acceptance: `cargo test -p vox-core pack::official` -> ok.
    Done: the built-in key is `OFFICIAL_KEY_HEX` in `vox-core`; the server, the directory, `vox-pack` and CI use it by default (the flags remain as overrides).
@@ -525,21 +525,21 @@ of 0.
 
 1. **R3.1 A pack folder and verified loading.**
    Depends on: R1.4, R2.4.
-   Read: `bins/vox-server/src/flags.rs`; `bins/vox-server/src/lib.rs`; `crates/vox-core/src/pack.rs`;
+   Read: `bins/vox-server/src/flags.rs`; `bins/vox-server/src/lib.rs`; `crates/vox-core/src/signed_pack.rs`;
    sections 4 and 6.
-   Change: **new** `bins/vox-server/src/packs.rs` (`//!` doc; `PackStore` over a folder of
+   Change: **new** `bins/vox-server/src/signed_packs.rs` (`//!` doc; `PackStore` over a folder of
    `<hash>` files and a `highwater` file: `load(&PackRef, &Trust) -> Result<Loaded, String>` reads
    the head or the pinned manifest, verifies it, refuses a version below the high-water mark,
    checks every file it opens with `check_file`, and moves the mark up after it accepts),
-   `bins/vox-server/src/flags.rs` (`--packs <dir>`), `bins/vox-server/src/lib.rs` (`mod packs`).
+   `bins/vox-server/src/flags.rs` (`--signed-packs <dir>`), `bins/vox-server/src/lib.rs` (`mod packs`).
    Acceptance: `cargo test -p vox-server packs::` -> ok (tests: a good pack loads; a missing
    file, a changed file and a manifest below the minimum are refused; a version below the mark
    is refused after a restart of the store).
 2. **R3.2 Fetch what the folder lacks.**
    Depends on: R3.1.
-   Read: `bins/vox-server/src/packs.rs`; `bins/vox-server/Cargo.toml` (it already has `reqwest`);
+   Read: `bins/vox-server/src/signed_packs.rs`; `bins/vox-server/Cargo.toml` (it already has `reqwest`);
    sections 4 and 10.
-   Change: `bins/vox-server/src/packs.rs` (fetch in the order of section 4, reading at most
+   Change: `bins/vox-server/src/signed_packs.rs` (fetch in the order of section 4, reading at most
    `len + 1` bytes, store by hash only after the check; head pointers of official packs only from
    the built-in host; the address rules of section 10: refuse loopback, private, link-local,
    unique-local, carrier-grade NAT, unspecified and multicast addresses, also IPv4-mapped and NAT64
@@ -553,7 +553,7 @@ of 0.
 3. **R3.3 A world opens with its packs, or does not.**
    Depends on: R3.1.
    Read: `bins/vox-server/src/world.rs` lines 71-135 (`open`) and 700-730 (`Welcome`);
-   `bins/vox-server/src/packs.rs`; `crates/vox-core/src/pack.rs`.
+   `bins/vox-server/src/signed_packs.rs`; `crates/vox-core/src/signed_pack.rs`.
    Change: `bins/vox-server/src/world.rs` (resolve the level's `packs` when opening; keep the
    resolved list; a pack that cannot be loaded stops the world with `crate::problem!`; an editor's
    `Put` of `Settings` that changes `packs` is refused; where the server checks a `Settings` `Put`
@@ -565,7 +565,7 @@ of 0.
    Depends on: R3.3.
    Read: `bins/vox-server/src/world.rs` lines 71-135; `crates/vox-core/src/lib.rs`
    (`palette_names`); `crates/vox-world/src/blocks.rs` lines 39-135 (`BlockDef`); section 7.
-   Change: `bins/vox-server/src/world.rs` and `bins/vox-server/src/packs.rs` (a pack's `blocks`
+   Change: `bins/vox-server/src/world.rs` and `bins/vox-server/src/signed_packs.rs` (a pack's `blocks`
    entries add `<pack>:<name>` blocks at the end of the world's stored palette, as P4.9 of the
    block catalogue pins; the server's rules tables read them). Where the server reads its block
    rules (burn, soak) is **to check**; split the step if it needs more than a few files.
@@ -577,36 +577,36 @@ of 0.
 1. **R4.1 Protocol 15: `Welcome` carries packs.**
    Depends on: R1.4.
    Read: `crates/vox-core/src/wire.rs` lines 30-60, 220-260 and its tests that pin message
-   numbers; `crates/vox-core/src/pack.rs`; section 6.
+   numbers; `crates/vox-core/src/signed_pack.rs`; section 6.
    Change: `crates/vox-core/src/wire.rs` (`PROTOCOL` 15 and the doc line; `Welcome` gets
    `packs: Vec<PackUse>`; `PackUse` { name, publisher, version, id, urls } in `pack.rs` with the
-   caps), `crates/vox-core/src/pack.rs` (`PackUse`), and every place that builds or matches
+   caps), `crates/vox-core/src/signed_pack.rs` (`PackUse`), and every place that builds or matches
    `Welcome` so the workspace compiles (`grep -rn "Welcome {"`: `bins/vox-server/src/world.rs`,
    `crates/vox-world/src/client/mod.rs`, tests). This step owns the bump (section 6).
    Acceptance: `cargo test -p vox-core wire:: && cargo check --workspace` -> ok (a round trip
    of `Welcome` with two packs; `PROTOCOL` is 15).
 2. **R4.2 The server sends the resolved list.**
    Depends on: R3.3, R4.1.
-   Read: `bins/vox-server/src/world.rs` lines 700-730; `bins/vox-server/src/packs.rs`.
+   Read: `bins/vox-server/src/world.rs` lines 700-730; `bins/vox-server/src/signed_packs.rs`.
    Change: `bins/vox-server/src/world.rs` (the resolved list into `Welcome`).
    Acceptance: `cargo test -p vox-server packs::welcome` -> ok.
 3. **R4.3 Choosing entries.**
    Depends on: R1.2.
-   Read: `crates/vox-core/src/pack.rs`; `crates/vox-world/src/detail.rs` (the `Detail` profile);
+   Read: `crates/vox-core/src/signed_pack.rs`; `crates/vox-world/src/detail.rs` (the `Detail` profile);
    `crates/vox-world/src/materials.rs` if P2.3 has landed (else section 9 of this document).
-   Change: **new** `crates/vox-world/src/packs.rs` (`//!` doc; `select(&Manifest, kind, px,
+   Change: **new** `crates/vox-world/src/signed_packs.rs` (`//!` doc; `select(&Manifest, kind, px,
    format) -> Vec<&Entry>`; the entries a client uses and no others), `crates/vox-world/src/lib.rs`
    (one `mod` line).
    Acceptance: `cargo test -p vox-world packs::select` -> ok (a manifest with 4 sizes and 4
    formats: asking for 256 `bc` gives only those; a kind the client has no use for gives none).
 4. **R4.4 The fetch state machine and the desktop cache.**
    Depends on: R4.3, R1.4.
-   Read: `crates/vox-world/src/packs.rs`; `crates/vox-world/src/files.rs`;
+   Read: `crates/vox-world/src/signed_packs.rs`; `crates/vox-world/src/files.rs`;
    `crates/vox-world/Cargo.toml`; sections 4 and 9.
-   Change: `crates/vox-world/src/packs.rs` (per pack: needed, fetching, verified, ready,
+   Change: `crates/vox-world/src/signed_packs.rs` (per pack: needed, fetching, verified, ready,
    missing; a `Fetcher` trait so tests need no network; the cache folder by hash with a check on
    read; the high-water file beside it, refusing a lower version; `files::put` of verified bytes
-   under `packs/<id hex>/<path>`; a per-world byte budget; the entries of ids a new world's list
+   under `signed-packs/<id hex>/<path>`; a per-world byte budget; the entries of ids a new world's list
    does not hold are forgotten), `crates/vox-world/src/files.rs` (`forget(prefix)`, removing the
    fetched entries under a path prefix).
    Which HTTP client the native client uses is **to check** (`reqwest` is a workspace dependency
@@ -618,13 +618,13 @@ of 0.
 5. **R4.5 Native and browser fetch.**
    Depends on: R4.4, R4.1.
    Read: `bins/vox-client/src/lib.rs` lines 620-665 (the browser `fetch` and `get`) and 798-828;
-   `crates/vox-world/src/packs.rs`; `crates/vox-world/src/files.rs`;
+   `crates/vox-world/src/signed_packs.rs`; `crates/vox-world/src/files.rs`;
    `crates/vox-world/src/client/mod.rs` (where `Welcome` is handled: `grep -n Welcome`).
    Change: `bins/vox-client/src/lib.rs` (a `Fetcher` for the browser over `fetch_with_str`,
    streaming with a byte limit of the entry's `len` and, on wasm32, the 128 MiB file cap, and
    feeding `FileCheck` as the pieces arrive so the hash needs no second copy),
    `crates/vox-world/src/client/mod.rs` (keep `Welcome.packs` in a `WorldPacks` resource, cleared
-   on `Travel`), `crates/vox-world/src/packs.rs` (a native `Fetcher` with the address rules of
+   on `Travel`), `crates/vox-world/src/signed_packs.rs` (a native `Fetcher` with the address rules of
    section 10, when the check in R4.4 says which client; the list from `WorldPacks` handed to the
    state machine).
    Acceptance: `cargo check -p vox-client --target wasm32-unknown-unknown --lib && cargo check
@@ -634,7 +634,7 @@ of 0.
 
 1. **R5.1 Build and sign the list.**
    Depends on: R1.3, R2.2.
-   Read: `bins/vox-pack/src/main.rs`; `crates/vox-core/src/pack.rs`; section 5.
+   Read: `bins/vox-pack/src/main.rs`; `crates/vox-core/src/signed_pack.rs`; section 5.
    Change: `bins/vox-pack/src/main.rs` (`publishers sign --key <file> <list.txt>`: one line per
    approved key (`publisher <name> <hex> <prefix>`), `revoke <hex>`, `succeed <old> <new> <old key file>` signed
    with the old key's file; serial from the previous list plus one; `issued` from the clock; the
@@ -643,16 +643,16 @@ of 0.
 2. **R5.2 The directory serves the list.**
    Depends on: R5.1.
    Read: `bins/vox-directory/src/state.rs` lines 230-245 (where routes are added);
-   `bins/vox-directory/src/main.rs` (the flags); `crates/vox-core/src/pack.rs`.
+   `bins/vox-directory/src/main.rs` (the flags); `crates/vox-core/src/signed_pack.rs`.
    Change: `bins/vox-directory/src/state.rs`, `bins/vox-directory/src/main.rs` (`--publishers
-   <file>`; `GET /api/packs/publishers` returns the file's bytes, `Cache-Control` short; the
+   <file>`; `GET /api/signed-packs/publishers` returns the file's bytes, `Cache-Control` short; the
    directory checks the signature on load with the built-in official key and refuses a bad file).
    Acceptance: `cargo test -p vox-directory packs` -> ok.
 3. **R5.3 Client and server keep the list.**
    Depends on: R5.2, R4.4, R3.1.
-   Read: `crates/vox-world/src/packs.rs`; `bins/vox-server/src/packs.rs`;
-   `crates/vox-core/src/pack.rs`.
-   Change: `crates/vox-world/src/packs.rs`, `bins/vox-server/src/packs.rs` (fetch the list with
+   Read: `crates/vox-world/src/signed_packs.rs`; `bins/vox-server/src/signed_packs.rs`;
+   `crates/vox-core/src/signed_pack.rs`.
+   Change: `crates/vox-world/src/signed_packs.rs`, `bins/vox-server/src/signed_packs.rs` (fetch the list with
    the directory's address, verify, cache, refuse a lower serial; on failure use the cached
    list, or only the official key). The server fetches it each time a world opens, through
    `DirectoryFetcher`: plain http or https, no proxy, no redirect, 10 s to connect and 30 s in all,
@@ -686,7 +686,7 @@ of 0.
    the edge answers 200.
 3. **R6.3 The browser fetches the official pack.**
    Depends on: R4.5, R6.2.
-   Read: `bins/vox-client/src/lib.rs` lines 620-665 and 798-828; `crates/vox-world/src/packs.rs`;
+   Read: `bins/vox-client/src/lib.rs` lines 620-665 and 798-828; `crates/vox-world/src/signed_packs.rs`;
    `crates/vox-world/src/files.rs`.
    Change: `bins/vox-client/src/lib.rs` (`start`: fetch the manifest, then the entries
    `files::want` names, in place of the one-by-one list; `fetch_wanted` maps a path to its entry's

@@ -3,7 +3,7 @@ name: CI
 # The pull request gate. Every pull request, and every push to main, runs:
 #   rust   cargo test and check (native, and the browser client for wasm32), clippy warnings
 #          on the lines a pull request adds (tools/ci/clippy_new.sh), and the signed pack
-#          manifests (data/packs/*.signed, resource-packs.md step R6.4)
+#          manifests (data/packs/*.signed, signed-packs.md step R6.4)
 #   site   the site's typecheck, tests and build, and the edge Worker's tests, typecheck and build
 #   docs   markdown links, okf validate, the lint of the workflow files and shell scripts, the
 #          Steam upload's dry run (tools/ci/steam_dry_run.sh: no upload), the release
@@ -58,7 +58,7 @@ jobs:
       - name: Check the browser client (wasm32)
         run: cargo check -p vox-client --target wasm32-unknown-unknown --locked
       - name: Verify signed pack manifests
-        # The official public key is built into vox-core (resource-packs.md step R2.4). CI only
+        # The official public key is built into vox-core (signed-packs.md step R2.4). CI only
         # verifies; no private key belongs in CI. With no .signed file the loop does nothing and passes.
         run: |
           shopt -s nullglob
