@@ -219,9 +219,11 @@ impl WorldState {
         };
         let weather = weather_from(climate, &set, name_seed(&cfg.name));
         let build_palette = vox_graph::entity::build_palette(&cfg.palette);
-        let rules = sim::Rules::from_palette(&cfg.palette, cfg.blocks_json.as_deref());
+        let mut rules = sim::Rules::from_palette(&cfg.palette, cfg.blocks_json.as_deref());
         let (circuit_rules, circuit_scan) = circuit_rules_for(&cfg);
         let reaction_table = reaction_table_for(&cfg, &rules);
+        // fire's wet thresholds come from the table's fire rows (`sim::WET_OUT_ROW`), else the constants
+        rules.take_wet_thresholds(&reaction_table);
         let mut reactions = reactions::Reactions::default();
         let presses = works::Presses::from_palette(&cfg.palette);
         let sim_seed = name_seed(&cfg.name);
@@ -372,6 +374,7 @@ impl WorldState {
             s.snap_prev = latest;
             s.snaps = Some(snaps);
         }
+        s.rebuild_reactions();
         Ok(s)
     }
 
@@ -1357,6 +1360,18 @@ impl WorldState {
         }
     }
 
+    /// The awake set from the world as it is now, for a world that has just been opened or restored:
+    /// neither keeps one, so the reactions waiting on their rolls would otherwise stop (see
+    /// `Reactions::rebuild`). With reactions off nothing runs, so the set stays empty.
+    pub(super) fn rebuild_reactions(&mut self) {
+        if !self.cfg.reactions {
+            self.reactions = reactions::Reactions::default();
+            return;
+        }
+        let view = reactions::View { world: &self.world, palette: &self.cfg.palette, rules: &self.rules, table: &self.reaction_table };
+        self.reactions.rebuild(&view);
+    }
+
     /// The reactions' tick (docs/design/block-catalogue.md §9), after the circuits. `Reactions::step`
     /// decides the awake cells from the world as it is now; the changes are applied here. A block
     /// change is an ordinary edit under `REACTION_PLAYER` (logged as "reaction"), as fire's and the
@@ -1848,7 +1863,7 @@ impl WorldState {
                 self.flora.plant_at_anchor(anchor, &self.world, &self.cfg.palette, &skips).and_then(|p| sim::plant_burn(p.species))
             };
             let Some(burn) = burn else { continue };
-            let Some(sim::Change::Burning { cell: at, value }) = self.fire.ignite_plant(anchor, account, &self.world, burn, self.sim_tick, self.sim_seed) else {
+            let Some(sim::Change::Burning { cell: at, value }) = self.fire.ignite_plant(anchor, account, &self.world, &self.rules, burn, self.sim_tick, self.sim_seed) else {
                 continue;
             };
             if !self.kindle(at, value) {
@@ -5415,7 +5430,7 @@ mod fire_tests {
         assert!(burning > 0, "no plant in the area");
         for &(anchor, species) in found.iter().filter(|(_, sp)| sim::plant_burn(*sp).is_some()).take(burning) {
             let burn = sim::plant_burn(species).unwrap();
-            let Some(sim::Change::Burning { cell, value }) = s.fire.ignite_plant(anchor, None, &s.world, burn, s.sim_tick, s.sim_seed) else {
+            let Some(sim::Change::Burning { cell, value }) = s.fire.ignite_plant(anchor, None, &s.world, &s.rules, burn, s.sim_tick, s.sim_seed) else {
                 panic!("the plant at {anchor:?} did not light");
             };
             assert!(s.set_cell_state(cell, Kind::Burning, value), "{cell:?} refused");

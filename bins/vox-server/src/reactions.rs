@@ -9,6 +9,9 @@
 //! conditions holding. A row whose conditions hold but whose roll fails keeps its cell awake, so a
 //! melt with a chance of 64 gets its turns on later ticks instead of sleeping after one miss.
 //!
+//! Fire's two wet rows (`sim::owns_row`) are skipped here: fire goes out in wet and refuses to catch
+//! on its own tick, and running the rows as well would apply each change twice.
+//!
 //! Determinism: every decision reads the world as it was at the start of the tick, the rows are
 //! tried in file order, and the rolls are `sim::roll`, so the same seed and world give the same
 //! changes. A cell whose target another change of the same tick already touched waits for a later
@@ -19,7 +22,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use vox_core::reaction::{On, Outcome, Pred, Row, Table, Where, matches};
 use vox_core::state::Kind;
-use vox_core::world::{Cell, World};
+use vox_core::world::{CHUNK, Cell, ChunkKey, World};
 
 use crate::sim::{self, Fire, Rules};
 
@@ -87,6 +90,56 @@ impl Reactions {
         }
     }
 
+    /// Rebuild the awake set from the world. Open and a snapshot restore need this: neither keeps an
+    /// awake set, so a cell that was waiting on its roll would otherwise never be examined again.
+    /// Every cell whose block or states match the `when` of a row the engine runs joins the set
+    /// (`sim::owns_row` rows are skipped, as in `step`). A cell with no row's conditions holding
+    /// leaves the set on its first examination, so the rebuilt set examines the cells a live run
+    /// examines, and the same ones change. Past `MAX_AWAKE` the largest cells are dropped, as `wake`.
+    pub fn rebuild(&mut self, view: &View) {
+        self.awake.clear();
+        self.window = None;
+        let rows: Vec<&Row> = view.table.rows.iter().filter(|r| !sim::owns_row(&r.id)).collect();
+        // the block ids a row's block (or tag) names: a cell of any other block can match only through a state
+        let candidate: Vec<bool> = (0..=view.palette.len())
+            .map(|i| {
+                let Ok(id) = u16::try_from(i) else { return false };
+                let (name, tags) = (block_name(view.palette, id), view.rules.tags(id));
+                rows.iter().any(|r| r.when.block.is_some() && matches(&Pred { block: r.when.block.clone(), state: None }, name, tags, |_| 0))
+            })
+            .collect();
+        // a chunk holding none of the state kinds the rows' `when` name can match on its blocks alone
+        let kinds: Vec<Kind> = rows.iter().filter_map(|r| r.when.state.map(|s| s.kind)).collect();
+        // chunks with blocks, and chunks with states (a state can sit on air); a chunk with neither is air
+        let mut keys: Vec<ChunkKey> = view.world.keys();
+        keys.extend(view.world.state_chunks());
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            let chunk = view.world.chunk(key);
+            let stated = view.world.states(key).is_some_and(|s| s.iter().any(|(_, k, _)| kinds.contains(&k)));
+            let origin = key.origin();
+            for x in 0..CHUNK {
+                for y in 0..CHUNK {
+                    for z in 0..CHUNK {
+                        let cell = offset(origin, [x, y, z]);
+                        let id = chunk.map_or(0, |c| c.get(cell));
+                        // an id the palette does not know is not skipped: the full check decides
+                        if !stated && !candidate.get(usize::from(id)).copied().unwrap_or(true) {
+                            continue;
+                        }
+                        if rows.iter().any(|r| pred_holds(view, &r.when, cell)) {
+                            self.awake.insert(cell);
+                            while self.awake.len() > MAX_AWAKE {
+                                self.awake.pop_last();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The next `cap` awake cells in cell order, after the last window's end and wrapping to the
     /// start. Every awake cell is returned within `len / cap` windows if the set does not change.
     fn next_window(&mut self, cap: usize) -> Vec<Cell> {
@@ -124,6 +177,10 @@ impl Reactions {
         for cell in cells {
             let mut held = false;
             for row in &view.table.rows {
+                // fire owns its wet rows: it puts out and refuses fire itself (`sim::owns_row`)
+                if sim::owns_row(&row.id) {
+                    continue;
+                }
                 let Some(matched) = near_matched(view, row, cell) else { continue };
                 held = true;
                 if sim::roll(seed, tick, cell, row.salt) >= row.chance {
@@ -265,8 +322,14 @@ mod tests {
     /// A world with the real palette, burn rules and reaction rows, and fire, snow, wet and
     /// circuits as the defaults have them.
     fn open(name: &str) -> WorldState {
+        open_at(&db(name))
+    }
+
+    /// The world at `path`, opened as it is (a reopen keeps what was saved). Every test world has
+    /// the name "unit", so they all have one seed.
+    fn open_at(path: &str) -> WorldState {
         let palette = vox_core::palette_names(BLOCKS).unwrap();
-        let mut c = Config::new(db(name), palette);
+        let mut c = Config::new(path.to_string(), palette);
         c.name = "unit".into();
         c.blocks_json = Some(BLOCKS.into());
         c.reactions_json = Some(REACTIONS.into());
@@ -449,6 +512,137 @@ mod tests {
         s.sim_run(200);
         assert_eq!(s.world.state(planks, Kind::Burning), 0, "a reaction lit a claimed plot");
         assert!(!s.fire.contains(planks));
+    }
+
+    /// Magma under water, and snow over ground beside a hearth (`fire`, which never burns): rows
+    /// that melt or change over several ticks, on cells the test places.
+    fn melts(s: &mut WorldState) {
+        place(s, [4, 10, 4], "magma");
+        place(s, [4, 11, 4], "water");
+        place(s, [8, 10, 0], "ice");
+        place(s, [8, 10, 1], "fire");
+        place(s, [0, 9, 9], "stone");
+        place(s, [0, 10, 9], "snow");
+        place(s, [0, 10, 10], "fire");
+    }
+
+    /// The blocks of the box the tests place their cells in, in cell order.
+    fn box_blocks(s: &WorldState) -> Vec<u16> {
+        let mut out = Vec::new();
+        for x in -1..12 {
+            for y in 8..13 {
+                for z in -1..12 {
+                    out.push(s.world.get([x, y, z]));
+                }
+            }
+        }
+        out
+    }
+
+    /// Every chunk's states, encoded, in chunk order.
+    fn state_bytes(s: &WorldState) -> Vec<(vox_core::world::ChunkKey, Vec<u8>)> {
+        let mut keys = s.world.state_chunks();
+        keys.sort();
+        keys.into_iter().map(|k| (k, s.world.states(k).unwrap().encode())).collect()
+    }
+
+    #[test]
+    fn reactions_600_ticks_same_seed_give_the_same_states_and_blocks() {
+        let mut a = open("det_600_a");
+        let mut b = open("det_600_b");
+        for s in [&mut a, &mut b] {
+            melts(s);
+            place(s, [12, 10, 4], "wire");
+            place(s, [13, 10, 4], "planks");
+            s.set_cell_state([12, 10, 4], Kind::Charged, 5);
+        }
+        a.sim_run(600);
+        b.sim_run(600);
+        assert_eq!(a.world.get([8, 10, 0]), id(&a, "water"), "the ice did not melt in 600 ticks");
+        assert_eq!(a.world.get([4, 10, 4]), id(&a, "obsidian"), "the magma did not harden in 600 ticks");
+        assert_eq!(box_blocks(&a), box_blocks(&b), "the blocks differ");
+        assert_eq!(state_bytes(&a), state_bytes(&b), "the states differ");
+    }
+
+    /// Save and reopen at tick 300, with the blocks, states and sim tick kept. This restarts after
+    /// the melts have settled; `reactions_restart_at_tick_one_continues_identically` restarts while
+    /// they are still waiting on their rolls.
+    #[test]
+    fn reactions_restart_in_the_middle_continues_identically() {
+        let mut straight = open("restart_straight");
+        melts(&mut straight);
+        straight.sim_run(600);
+
+        let path = db("restart_reopened");
+        let mut first = open_at(&path);
+        melts(&mut first);
+        first.sim_run(300);
+        first.dirty.extend(first.world.keys());
+        first.flush().unwrap();
+        drop(first);
+        let mut second = open_at(&path);
+        second.sim_run(300);
+
+        assert_eq!(box_blocks(&straight), box_blocks(&second), "the blocks differ after a restart");
+        assert_eq!(state_bytes(&straight), state_bytes(&second), "the states differ after a restart");
+    }
+
+    /// Save and reopen at tick 1, while the ice and the snow are still waiting on their 64/255 rolls
+    /// (the magma's row rolls 255, so it has acted by then). The reopened world rebuilds its awake
+    /// set at open, and continues as the straight run does. A charged wire is left out: `Charged` is
+    /// cleared on open by design, and the test world has no circuits to solve it again.
+    #[test]
+    fn reactions_restart_at_tick_one_continues_identically() {
+        let mut straight = open("restart1_straight");
+        melts(&mut straight);
+        straight.sim_run(600);
+
+        let path = db("restart1_reopened");
+        let mut first = open_at(&path);
+        melts(&mut first);
+        first.sim_run(1);
+        first.dirty.extend(first.world.keys());
+        first.flush().unwrap();
+        drop(first);
+        let mut second = open_at(&path);
+        for (cell, name) in [([8, 10, 0], "ice"), ([0, 10, 9], "snow")] {
+            if second.world.get(cell) == id(&second, name) {
+                assert!(second.reactions.awake.contains(&cell), "the {name} at {cell:?} was not woken at open");
+            }
+        }
+        second.sim_run(599);
+
+        assert_eq!(box_blocks(&straight), box_blocks(&second), "the blocks differ after a restart at tick 1");
+        assert_eq!(state_bytes(&straight), state_bytes(&second), "the states differ after a restart at tick 1");
+    }
+
+    #[test]
+    fn reactions_open_wakes_only_the_cells_a_row_matches() {
+        let path = db("open_matches");
+        let mut first = open_at(&path);
+        place(&mut first, [4, 10, 4], "magma");
+        place(&mut first, [5, 10, 4], "stone");
+        first.dirty.extend(first.world.keys());
+        first.flush().unwrap();
+        drop(first);
+        let second = open_at(&path);
+        let awake: Vec<Cell> = second.reactions.awake.iter().copied().collect();
+        assert_eq!(awake, vec![[4, 10, 4]], "the open woke other cells than the magma");
+    }
+
+    #[test]
+    fn reactions_open_with_no_candidate_blocks_wakes_nothing() {
+        let path = db("open_no_candidates");
+        let mut first = open_at(&path);
+        place(&mut first, [4, 10, 4], "stone");
+        place(&mut first, [5, 10, 4], "planks");
+        place(&mut first, [6, 10, 4], "water");
+        place(&mut first, [7, 10, 4], "fire");
+        first.dirty.extend(first.world.keys());
+        first.flush().unwrap();
+        drop(first);
+        let second = open_at(&path);
+        assert!(second.reactions.is_empty(), "a world with no candidate block woke a cell at open");
     }
 
     #[test]

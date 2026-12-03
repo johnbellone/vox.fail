@@ -251,6 +251,8 @@ impl WorldState {
         // and the table is emptied in the flush below, in the same transaction as the blocks: a
         // row whose blob didn't read at open was never in memory, and the flag clears only once the
         // flush has committed
+        // the awake set is rebuilt from the restored blocks (no states survive a restore)
+        self.rebuild_reactions();
         self.clear_state_table = true;
         self.flush()?;
         self.snapshot()?;

@@ -756,6 +756,27 @@ server maps an outcome to its own `Change`. A row looks like:
 | magma meets water | `magma` | `water` neighbour | set `obsidian` when the water is above, `basalt` when beside (**recommendation**; the owner said "obsidian or basalt") |
 | charge ignites | `Charged` | `burnable` neighbour | `ignite` (the solver alone spreads charge: section 8) |
 
+**As built (P8.5, P8.9).** The fire rows are `water_puts_out_fire` (salt 107) and `wet_blocks_fire`
+(salt 108). Fire owns both: `reactions.rs` skips them (`sim::owns_row`), so each change is applied
+once, by fire. `Rules` reads the thresholds from their `near` `wet` minimums (`take_wet_thresholds`,
+called when the world opens); with no such row the constants `WET_OUT` (8) and `WET_NO_CATCH` (4)
+apply. The schema has no "prevent", so `wet_blocks_fire` is a threshold carrier: its `then` (clear
+`burning`) is valid but never run, and the "no burning neighbour" part is fire's own check. The
+schema also cannot test two `near` checks, so the faces-burning check stays in `sim.rs`.
+The determinism test (600 ticks, one seed) passes. The restart tests pass: a save at tick 1, with
+ice and snow still waiting on their 64/255 rolls, and a save at tick 300 both continue as the
+straight run does. The awake set is not saved; it is rebuilt from the world when the world opens and
+after a snapshot restore (`Reactions::rebuild`): every cell whose block or states match the `when` of
+a row the engine runs joins it (fire's two wet rows are skipped, `sim::owns_row`). A cell whose
+conditions hold no longer is dropped on its first examination, so a live run and a restarted one
+examine the same cells that can change. No database format changed. **Not exact past the cap:** while
+the awake set is larger than `--reaction-cap` per tick, the rotating window starts again at the
+first cell after a reopen, so a change can come on a different tick, though each roll is the same.
+Open scans every loaded block once when reactions are on (no palette skip yet: `Chunk` has no
+palette accessor). **Charged is not covered:** it is cleared on open by design (section 8), so a
+charged wire pending at a restart resumes only once circuits solve it again; the restart test leaves
+it out.
+
 **Caps and cost.** Only an **awake set** is examined: a cell joins it when it or a neighbour
 changes (block or state), the same idea as fire's `Fire::wake`. `--reaction-cap N` bounds the cells
 examined per tick (a rotating window, as `--fire-cap`); `MAX_AWAKE` bounds the set (a number to
