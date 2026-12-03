@@ -48,6 +48,7 @@ pub mod portals;
 pub mod pose;
 pub mod props;
 pub mod proto;
+pub mod ui_fonts;
 pub mod voice;
 pub mod wheel;
 

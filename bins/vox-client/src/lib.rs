@@ -222,7 +222,7 @@ pub fn app(start: Start, assets: String) -> App {
     .init_resource::<world::FarStats>()
     .add_systems(Startup, (blocks::setup, setup, spawn_fps.run_if(playing)))
     // the block packs for this device replace the fallback arrays once they are read (P2.9)
-    .add_systems(Update, (materials::swap_packs, vox_world::packs::drive_packs))
+    .add_systems(Update, (materials::swap_packs, vox_world::packs::drive_packs, vox_world::ui_fonts::swap_faces))
     .add_systems(
         Update,
         (load_me, walk, world::receive, world::attach, world::controls, world::remesh, world::far_rings, world::hide_far_chunks, world::hud).chain(),

@@ -1,5 +1,5 @@
 //! The emote wheel (docs/design/controls-and-hud.md, "Wheels instead of a hotbar"): held open by
-//! the right bumper (or G), eight emotes round it, chosen with the right stick or the mouse.
+//! B (or the left d-pad, on a pad), eight emotes round it, chosen with the right stick or the mouse.
 //! Targets work as aiming does in a third-person action game: the left stick looks round (on the
 //! keyboard, the view stays where it was), the player, prop or doorway nearest the middle of
 //! the view within [`TARGET_M`] is aimed at, and the left trigger (right click) locks on to it;
