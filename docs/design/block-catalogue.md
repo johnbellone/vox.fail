@@ -654,8 +654,7 @@ sensors) and are pure rules in `vox-core::circuit`:
   order, so a replay agrees. Circuits and reactions do not wait for fire: `sim_one` runs only when
   something burns, but `circuit_one` runs when the world has a source or a charged cell, and
   `reaction_one` when the awake set is not empty. `sim_step` returns early only when fire, snow,
-  wet, circuits and reactions are all off (today's guard names the first three; P7.5 and P8.4
-  add the other two).
+  wet, circuits and reactions are all off (`sim_step`'s guard names all five).
 - **Deterministic.** The solve is double-buffered like fire: it reads the world as it is at the
   start of the tick and writes after, in cell order. No wall clock, no random numbers without
   `sim::roll`, no floats.
@@ -720,7 +719,7 @@ see the server's `Change` type, so `reaction.rs` defines its own row and outcome
 server maps an outcome to its own `Change`. A row looks like:
 
 ```json
-{ "id": "water_puts_out_fire", "salt": 100, "chance": 255,
+{ "id": "water_puts_out_fire", "salt": 107, "chance": 255,
   "when":   { "state": "burning" },
   "near":   { "where": "self", "state": "wet", "min": 8 },
   "then":   [ { "clear": "burning" }, { "set_state": "char", "value": 128 } ] }
@@ -736,10 +735,10 @@ server maps an outcome to its own `Change`. A row looks like:
 - `then`: actions on the cell or, with `on: "near"`, on the neighbours that matched, or with `on: "below"`, on the cell below the cell (a snow block's ground; P8.6): `set_block`,
   `set_state`, `clear`, `ignite` (calls fire's `ignite`). No action sets `Charged`: reactions read
   it and never write it (section 8).
-- `chance` is out of 255 and is compared with `sim::roll(seed, tick, cell, salt)`; `salt` is
-  unique per row (the loader refuses duplicates) and lies in 100 to 255. Salts below 100 belong to
-  fire, snow and wet (`sim.rs` rolls with 1, 2, 3 to 12, 13 and 20 to 25; `snow.rs` has its own),
-  and the loader refuses a row whose salt is lower than 100, because a collision would correlate
+- `chance` is out of 256: the row fires when `sim::roll(seed, tick, cell, salt)`, a byte of 0 to
+  255, is below it. `salt` is unique per row (the loader refuses duplicates) and lies in 100 to
+  255. Salts below 100 belong to fire, snow and wet (`sim.rs` rolls with 1, 2, 3 to 12, 13 and 20
+  to 25; `snow.rs` with 40 to 42; `wet.rs` with 50 and 51), and the loader refuses a row whose salt is lower than 100, because a collision would correlate
   two rolls without any error.
 - **Rows are tried in file order and the first match for a cell wins in a tick.** A cell is
   decided from the world at the start of the tick and the changes are applied after, as fire
@@ -752,7 +751,7 @@ server maps an outcome to its own `Change`. A row looks like:
 | fire out in wet | `Burning` | `Wet` at 8 or more on the cell itself | clear `Burning`, `Char` 128; the client draws steam (new: derived on the client when a `Burning` state disappears while the cell is `Wet`; the client has no such puff today; no new message, step P8.8) |
 | wet blocks fire | burnable, not burning | `Burning` neighbour and cell `Wet` at 4 or more | no ignition. (Today's `WET_NO_CATCH` and `WET_OUT` constants in `sim.rs` move into the table in P8.5 with the same numbers, behind golden tests) |
 | snow melts | block `snow` | a `heat` neighbour (fire block, `Burning`, magma) | set air, set the block below `Wet` |
-| ice melts | `ice`, `dense_ice` (tag `cold`) | a `heat` neighbour | set `water` |
+| ice melts | `ice` (row `ice_melts`), `dense_ice` (row `dense_ice_melts`); both tagged `cold` | a `heat` neighbour | set `water` |
 | magma meets water | `magma` | `water` neighbour | set `obsidian` when the water is above, `basalt` when beside (**recommendation**; the owner said "obsidian or basalt") |
 | charge ignites | `Charged` | `burnable` neighbour | `ignite` (the solver alone spreads charge: section 8) |
 | dirt turns to mud | `dirt` | `Wet` at 10 (dirt's soak, 0.6 times 16) on the cell itself | set `sodden_dirt` (a hidden block, off the block wheel, that looks like `mud`; its `Wet` stays on the cell) |
@@ -769,28 +768,34 @@ apply. The schema has no "prevent", so `wet_blocks_fire` is a threshold carrier:
 `burning`) is valid but never run, and the "no burning neighbour" part is fire's own check. The
 schema also cannot test two `near` checks, so the faces-burning check stays in `sim.rs`.
 The determinism test (600 ticks, one seed) passes. The restart tests pass: a save at tick 1, with
-ice and snow still waiting on their 64/255 rolls, and a save at tick 300 both continue as the
+ice and snow still waiting on their 64/256 rolls, and a save at tick 300 both continue as the
 straight run does. The awake set is not saved; it is rebuilt from the world when the world opens and
-after a snapshot restore (`Reactions::rebuild`): every cell whose block or states match the `when` of
-a row the engine runs joins it (fire's two wet rows are skipped, `sim::owns_row`). A cell whose
-conditions hold no longer is dropped on its first examination, so a live run and a restarted one
-examine the same cells that can change. No database format changed. **Not exact past the cap:** while
+after a snapshot restore (`Reactions::rebuild`): every cell where some row's `when` and `near` both
+hold joins it, the check a tick makes without the roll (fire's two wet rows are skipped,
+`sim::owns_row`). So a dry dirt top does not wake at open. A cell whose conditions hold no longer is
+dropped on its first examination, so a live run and a restarted one examine the same cells that can
+change. No database format changed. **Not exact past the cap:** while
 the awake set is larger than `--reaction-cap` per tick, the rotating window starts again at the
 first cell after a reopen, so a change can come on a different tick, though each roll is the same.
-Open scans every loaded block once when reactions are on (no palette skip yet: `Chunk` has no
-palette accessor). **Charged is not covered:** it is cleared on open by design (section 8), so a
+Open reads every loaded block once when reactions are on, skipping empty chunks, and returns at once
+when no row runs (no palette skip yet: `Chunk` has no palette accessor). **Charged is not covered:** it is cleared on open by design (section 8), so a
 charged wire pending at a restart resumes only once circuits solve it again; the restart test leaves
 it out.
 
-**Caps and cost.** Only an **awake set** is examined: a cell joins it when it or a neighbour
-changes (block or state), the same idea as fire's `Fire::wake`. `--reaction-cap N` bounds the cells
-examined per tick (a rotating window, as `--fire-cap`); `MAX_AWAKE` bounds the set (a number to
-decide in step P8.4); `--reactions off|on` (default on). A world with `weather: none` still runs
+**Caps and cost.** Only an **awake set** is examined: a cell joins it when it or a cell one of its
+checks reads changes (block or state): the six faces and the four `ten` diagonals, both ways
+(`Reactions::wake`). The same idea as fire's `Fire::wake`. `--reaction-cap N` bounds the cells
+examined per tick (a rotating window, as `--fire-cap`); `MAX_AWAKE` (65,536) bounds the set;
+`--reactions off|on` (default on). A world with `weather: none` still runs
 reactions. Reactions that make a block change are ordinary edits under a reserved player id
 (`wire::REACTION_PLAYER`, logged as "reaction") and a snapshot restore undoes them like fire's.
-A reaction never changes a cell the player's plot rules forbid it to change: it uses the same
-`may_burn(cell, igniter)`-style check as fire, with the igniter taken from the cell that
-started the chain (to check how fire records the igniter, `bins/vox-server/src/sim.rs`).
+A reaction never changes a **block** inside a claimed plot. Each `set_block` outcome (a melt, a
+turn to mud, a snow melt) goes through the plot rule with no igniter, `may_burn` in
+`bins/vox-server/src/world.rs`, without fire's on-switch; an `ignite` goes through the same check with
+fire's on-switch. A refused change is dropped, and its cell stays awake while its condition holds
+(bounded by the cap). Each action is checked on its own, so in a row with `set_block air` and
+`set_state wet` below, the air can be refused while the wetness goes on. State changes (`set_state`,
+`clear`) are allowed everywhere.
 
 **Determinism test.** As in block-state.md section 6: the same seed and the same injected `Env`
 sequence give identical `ChunkStates` and block bytes after 600 ticks; a restart continues

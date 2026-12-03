@@ -117,7 +117,7 @@ pub fn receive(
     mut worlds: Option<ResMut<crate::packs::WorldPacks>>,
     // optional: the working blocks' sounds are a client thing (works_sound.rs), not block_avatar's
     mut works: Option<ResMut<crate::works_sound::WorksSounds>>,
-    // optional: the steam of a fire put out in water, or of ice that melts (fire_draw.rs); nothing on the wire
+    // optional: the steam of a fire put out in water, or of ice a reaction melts (fire_draw.rs); nothing on the wire
     mut steam: Option<ResMut<crate::fire_draw::Steam>>,
 ) {
     // how far this device sees (its profile can change: the page picks one for a phone)
@@ -321,7 +321,7 @@ pub fn receive(
                                 fire_dirty.bump();
                                 if let Some(s) = steam.as_mut() {
                                     let (was, is) = (crate::fire_draw::name_of(local, before), crate::fire_draw::name_of(local, a.block));
-                                    if crate::fire_draw::melts(was, is) {
+                                    if crate::fire_draw::melt_steam(a.player, was, is) {
                                         s.note(a.cell);
                                     }
                                 }

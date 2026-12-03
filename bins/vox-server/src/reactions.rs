@@ -4,9 +4,9 @@
 //! applies fire's and the circuit's. The design is docs/design/block-catalogue.md, section 9 and
 //! steps P8.3 to P8.7.
 //!
-//! The awake set: a cell is examined only while it is awake. A cell wakes when it or one of its
-//! six neighbours changes (a block or a state), and it sleeps once it is examined with no row's
-//! conditions holding. A row whose conditions hold but whose roll fails keeps its cell awake, so a
+//! The awake set: a cell is examined only while it is awake. A cell wakes when it or a cell one of
+//! its checks reads changes (a block or a state; the `ten` cells, read both ways), and it sleeps
+//! once it is examined with no row's conditions holding. A row whose conditions hold but whose roll fails keeps its cell awake, so a
 //! melt with a chance of 64 gets its turns on later ticks instead of sleeping after one miss.
 //!
 //! Fire's two wet rows (`sim::owns_row`) are skipped here: fire goes out in wet and refuses to catch
@@ -22,7 +22,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use vox_core::reaction::{On, Outcome, Pred, Row, Table, Where, matches};
 use vox_core::state::Kind;
-use vox_core::world::{CHUNK, Cell, ChunkKey, World};
+use vox_core::world::{CHUNK, Cell, Chunk, ChunkKey, World};
 
 use crate::sim::{self, Fire, Rules};
 
@@ -65,6 +65,14 @@ pub enum Change {
     Ignite { cell: Cell, value: u16 },
 }
 
+/// The plot rules a change must pass, asked of `world.rs` (which owns the plots). An ignite needs
+/// `ignite` (fire is on and the plot allows it). A block change needs `change` (the plot allows it,
+/// fire on or off). A state change needs neither: a state is not something a player built.
+pub struct Gate<'a> {
+    pub ignite: &'a dyn Fn(Cell) -> bool,
+    pub change: &'a dyn Fn(Cell) -> bool,
+}
+
 /// The awake set and the rotating window over it.
 #[derive(Clone, Debug, Default)]
 pub struct Reactions {
@@ -79,11 +87,15 @@ impl Reactions {
         self.awake.is_empty()
     }
 
-    /// Wake `cell` and its six neighbours. Past `MAX_AWAKE` the largest cells are dropped.
+    /// Wake `cell` and every cell whose checks can read it. A `near` check reads `TEN` from the
+    /// checking cell, so a cell `c` reads `cell` when `cell - c` is a `TEN` offset: the checking
+    /// cells are `cell` plus the negation of each offset, and `cell` plus each offset is added too
+    /// (the faces are in both). Past `MAX_AWAKE` the largest cells are dropped.
     pub fn wake(&mut self, cell: Cell) {
         self.awake.insert(cell);
-        for d in FACES {
+        for d in TEN {
             self.awake.insert(offset(cell, d));
+            self.awake.insert(offset(cell, [-d[0], -d[1], -d[2]]));
         }
         while self.awake.len() > MAX_AWAKE {
             self.awake.pop_last();
@@ -92,24 +104,27 @@ impl Reactions {
 
     /// Rebuild the awake set from the world. Open and a snapshot restore need this: neither keeps an
     /// awake set, so a cell that was waiting on its roll would otherwise never be examined again.
-    /// Every cell whose block or states match the `when` of a row the engine runs joins the set
-    /// (`sim::owns_row` rows are skipped, as in `step`). A cell with no row's conditions holding
-    /// leaves the set on its first examination, so the rebuilt set examines the cells a live run
-    /// examines, and the same ones change. Past `MAX_AWAKE` the largest cells are dropped, as `wake`.
+    /// A cell joins the set when some row's `when` and `near` both hold: the check `step` makes,
+    /// without the roll. So a dry dirt top does not wake at open, and a saturated one does. Rows
+    /// `sim::owns_row` names are skipped, as in `step`. Past `MAX_AWAKE` the largest cells are
+    /// dropped, as `wake`.
     pub fn rebuild(&mut self, view: &View) {
         self.awake.clear();
         self.window = None;
         let rows: Vec<&Row> = view.table.rows.iter().filter(|r| !sim::owns_row(&r.id)).collect();
-        // the block ids a row's block (or tag) names: a cell of any other block can match only through a state
+        // no row to run (an empty table, or fire's rows alone): no cell can change, so none waits
+        if rows.is_empty() {
+            return;
+        }
+        // the block ids a row's `when` can match. A row with no block name matches any block, so
+        // only a cell of a block no row names is skipped; its states cannot make it match.
         let candidate: Vec<bool> = (0..=view.palette.len())
             .map(|i| {
                 let Ok(id) = u16::try_from(i) else { return false };
                 let (name, tags) = (block_name(view.palette, id), view.rules.tags(id));
-                rows.iter().any(|r| r.when.block.is_some() && matches(&Pred { block: r.when.block.clone(), state: None }, name, tags, |_| 0))
+                rows.iter().any(|r| matches(&Pred { block: r.when.block.clone(), state: None }, name, tags, |_| 0))
             })
             .collect();
-        // a chunk holding none of the state kinds the rows' `when` name can match on its blocks alone
-        let kinds: Vec<Kind> = rows.iter().filter_map(|r| r.when.state.map(|s| s.kind)).collect();
         // chunks with blocks, and chunks with states (a state can sit on air); a chunk with neither is air
         let mut keys: Vec<ChunkKey> = view.world.keys();
         keys.extend(view.world.state_chunks());
@@ -117,7 +132,10 @@ impl Reactions {
         keys.dedup();
         for key in keys {
             let chunk = view.world.chunk(key);
-            let stated = view.world.states(key).is_some_and(|s| s.iter().any(|(_, k, _)| kinds.contains(&k)));
+            // an empty chunk is all air: it is read only when a row's `when` can match air
+            if chunk.is_none_or(Chunk::is_empty) && !candidate.first().copied().unwrap_or(false) {
+                continue;
+            }
             let origin = key.origin();
             for x in 0..CHUNK {
                 for y in 0..CHUNK {
@@ -125,10 +143,10 @@ impl Reactions {
                         let cell = offset(origin, [x, y, z]);
                         let id = chunk.map_or(0, |c| c.get(cell));
                         // an id the palette does not know is not skipped: the full check decides
-                        if !stated && !candidate.get(usize::from(id)).copied().unwrap_or(true) {
+                        if !candidate.get(usize::from(id)).copied().unwrap_or(true) {
                             continue;
                         }
-                        if rows.iter().any(|r| pred_holds(view, &r.when, cell)) {
+                        if rows.iter().any(|r| near_matched(view, r, cell).is_some()) {
                             self.awake.insert(cell);
                             while self.awake.len() > MAX_AWAKE {
                                 self.awake.pop_last();
@@ -160,8 +178,7 @@ impl Reactions {
     }
 
     /// One tick: examine the window's cells and return their changes. A cell whose conditions held
-    /// for no row leaves the awake set. `may(cell, igniter)` is the plot rule for an ignite; a
-    /// reaction has no igniter (`None`), so it never lights a cell in a claimed plot.
+    /// for no row leaves the awake set. `gate` holds the plot rules (see [`Gate`]).
     pub fn step(
         &mut self,
         view: &View,
@@ -169,7 +186,7 @@ impl Reactions {
         tick: u64,
         seed: u32,
         cap: usize,
-        may: &dyn Fn(Cell, Option<u64>) -> bool,
+        gate: &Gate,
     ) -> Vec<Change> {
         let cells = self.next_window(cap);
         let mut changes = Vec::new();
@@ -182,6 +199,9 @@ impl Reactions {
                     continue;
                 }
                 let Some(matched) = near_matched(view, row, cell) else { continue };
+                // a row whose conditions hold keeps the cell awake even when its actions would change
+                // nothing (a charged wire beside charred planks: `ignite` returns None). The cost is
+                // examinations, bounded by the cap and `MAX_AWAKE`; the cell sleeps once its conditions stop.
                 held = true;
                 if sim::roll(seed, tick, cell, row.salt) >= row.chance {
                     continue;
@@ -192,7 +212,7 @@ impl Reactions {
                 if !all.iter().any(|c| touched.contains(c)) {
                     for (action, cells) in row.then.iter().zip(&targets) {
                         for &target in cells {
-                            if let Some(change) = act(view, fire, &action.outcome, target, tick, seed, may) {
+                            if let Some(change) = act(view, fire, &action.outcome, target, tick, seed, gate) {
                                 changes.push(change);
                             }
                         }
@@ -245,11 +265,15 @@ fn act(
     cell: Cell,
     tick: u64,
     seed: u32,
-    may: &dyn Fn(Cell, Option<u64>) -> bool,
+    gate: &Gate,
 ) -> Option<Change> {
     match outcome {
         Outcome::SetBlock(name) => {
             let block = block_id(view.palette, name)?;
+            // a block in a claimed plot is the player's: a reaction may not change it
+            if !(gate.change)(cell) {
+                return None;
+            }
             (view.world.get(cell) != block).then_some(Change::Block { cell, block })
         }
         Outcome::SetState(kind, value) => {
@@ -263,7 +287,7 @@ fn act(
             (view.world.state(cell, *kind) != 0).then_some(Change::State { cell, kind: *kind, value: 0 })
         }
         Outcome::Ignite => {
-            if !may(cell, None) {
+            if !(gate.ignite)(cell) {
                 return None;
             }
             match fire.ignite(cell, None, view.world, view.rules, tick, seed) {
@@ -474,11 +498,12 @@ mod tests {
 
     #[test]
     fn reactions_same_seed_same_result() {
-        // two worlds with the same name (so the same seed) and the same ice and fire layout
+        // two worlds with the same name (so the same seed) and the same ice and fire layout; each
+        // fire block is face-adjacent to its ice, so the ice melts on its rolls
         let layout = |s: &mut WorldState| {
             for x in 0..8 {
                 place(s, [x, 10, 0], "ice");
-                place(s, [x, 11, 1], "fire");
+                place(s, [x, 10, 1], "fire");
             }
         };
         let mut a = open("seed_a");
@@ -487,9 +512,36 @@ mod tests {
         layout(&mut b);
         a.sim_run(30);
         b.sim_run(30);
+        assert!((0..8).any(|x| a.world.get([x, 10, 0]) == id(&a, "water")), "no ice melted in 30 ticks");
         for x in 0..8 {
             let cell = [x, 10, 0];
             assert_eq!(a.world.get(cell), b.world.get(cell), "cell {cell:?} differs");
+        }
+    }
+
+    #[test]
+    fn reactions_ice_by_fire_in_a_claimed_plot_does_not_melt() {
+        let mut s = open("ice_plot");
+        s.plots = vec![Plot { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![7] }];
+        let (inside, outside) = ([4, 10, 4], [20, 10, 20]);
+        place(&mut s, inside, "ice");
+        place(&mut s, [4, 10, 5], "fire");
+        place(&mut s, outside, "ice");
+        place(&mut s, [20, 10, 21], "fire");
+        s.sim_run(60);
+        assert_eq!(s.world.get(inside), id(&s, "ice"), "a reaction melted ice in a claimed plot");
+        assert_eq!(s.world.get(outside), id(&s, "water"), "ice outside a plot did not melt");
+    }
+
+    #[test]
+    fn reactions_wake_reaches_the_cells_a_ten_check_reads() {
+        // a `ten` check at c reads c + d for each TEN offset d, so a change at x must wake c = x - d
+        let mut r = Reactions::default();
+        let x = [10, 10, 10];
+        r.wake(x);
+        for d in TEN {
+            let reader = offset(x, [-d[0], -d[1], -d[2]]);
+            assert!(r.awake.contains(&reader), "a ten check at {reader:?} reads {x:?} (offset {d:?}) and was not woken");
         }
     }
 
@@ -679,7 +731,7 @@ mod tests {
         assert_eq!(state_bytes(&straight), state_bytes(&second), "the states differ after a restart");
     }
 
-    /// Save and reopen at tick 1, while the ice and the snow are still waiting on their 64/255 rolls
+    /// Save and reopen at tick 1, while the ice and the snow are still waiting on their 64/256 rolls
     /// (the magma's row rolls 255, so it has acted by then). The reopened world rebuilds its awake
     /// set at open, and continues as the straight run does. A charged wire is left out: `Charged` is
     /// cleared on open by design, and the test world has no circuits to solve it again.
@@ -713,6 +765,7 @@ mod tests {
         let path = db("open_matches");
         let mut first = open_at(&path);
         place(&mut first, [4, 10, 4], "magma");
+        place(&mut first, [4, 11, 4], "water");
         place(&mut first, [5, 10, 4], "stone");
         first.dirty.extend(first.world.keys());
         first.flush().unwrap();
@@ -720,6 +773,36 @@ mod tests {
         let second = open_at(&path);
         let awake: Vec<Cell> = second.reactions.awake.iter().copied().collect();
         assert_eq!(awake, vec![[4, 10, 4]], "the open woke other cells than the magma");
+    }
+
+    #[test]
+    fn reactions_open_wakes_a_saturated_dirt_top_and_no_dry_dirt() {
+        let path = db("open_dirt");
+        let mut first = open_at(&path);
+        let sat = [4, 10, 4];
+        for x in 0..8 {
+            for z in 0..8 {
+                place(&mut first, [x, 10, z], "dirt");
+            }
+        }
+        first.set_cell_state(sat, Kind::Wet, 10);
+        first.dirty.extend(first.world.keys());
+        first.flush().unwrap();
+        drop(first);
+        let second = open_at(&path);
+        assert_eq!(second.reactions.awake.iter().copied().collect::<Vec<Cell>>(), vec![sat], "open woke other than the saturated dirt top");
+    }
+
+    #[test]
+    fn reactions_rebuild_with_no_rows_wakes_nothing() {
+        let mut s = open("rebuild_no_rows");
+        place(&mut s, [4, 10, 4], "magma");
+        place(&mut s, [4, 11, 4], "water");
+        let empty = vox_core::reaction::Table { rows: Vec::new() };
+        let view = View { world: &s.world, palette: &s.cfg.palette, rules: &s.rules, table: &empty };
+        let mut r = Reactions::default();
+        r.rebuild(&view);
+        assert!(r.is_empty(), "an empty table woke a cell at open");
     }
 
     #[test]

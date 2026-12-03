@@ -5,8 +5,8 @@
 //! rebuilt when the chunk's flames change and is kept apart from the chunk's solid mesh, so a fire
 //! never remeshes the blocks (`docs/design/block-state.md`, section 5). Burning plants are not
 //! drawn here: the client does not yet know which plant a ground cell roots (block-state.md, spike A).
-//! Steam is drawn the same way, below: a fire put out in water, and ice or snow that melts
-//! (block-catalogue.md, section 9, step P8.8). The server sends none; the client works it out.
+//! Steam is drawn the same way, below: a fire put out in water, and ice or snow that a reaction
+//! melts (block-catalogue.md, section 9, step P8.8). The server sends none; the client works it out.
 
 use std::collections::{HashMap, HashSet};
 
@@ -217,6 +217,12 @@ pub fn burnt_out_wet(applied: &[(Cell, Kind, u16, u16)], wet: impl Fn(Cell) -> u
 /// ice or snow into water or air.
 pub fn melts(before: &str, after: &str) -> bool {
     matches!(before, "ice" | "dense_ice" | "snow") && matches!(after, "water" | "air")
+}
+
+/// Whether an applied edit by `player` makes steam: a melt that a reaction made. A player who mines
+/// ice or snow melts nothing (the block is only taken away), so makes no steam.
+pub fn melt_steam(player: u32, before: &str, after: &str) -> bool {
+    player == vox_core::wire::REACTION_PLAYER && melts(before, after)
 }
 
 /// The name of block `id` (0 is air).
@@ -430,8 +436,11 @@ mod tests {
         assert!(melts("snow", "air"));
         assert!(!melts("stone", "air"));
         assert!(!melts("water", "ice"));
+        assert!(melt_steam(vox_core::wire::REACTION_PLAYER, "ice", "water"), "a reaction's melt makes steam");
+        assert!(!melt_steam(7, "ice", "water"), "a player mining ice made steam");
+        assert!(!melt_steam(vox_core::wire::FIRE_PLAYER, "snow", "air"), "fire's edit made steam");
         let mut s = Steam::default();
-        if melts("ice", "water") {
+        if melt_steam(vox_core::wire::REACTION_PLAYER, "ice", "water") {
             s.note([4, 4, 4]);
         }
         assert_eq!(s.queue, vec![[4, 4, 4]]);

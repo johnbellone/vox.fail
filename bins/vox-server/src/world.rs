@@ -1375,9 +1375,10 @@ impl WorldState {
     /// The reactions' tick (docs/design/block-catalogue.md §9), after the circuits. `Reactions::step`
     /// decides the awake cells from the world as it is now; the changes are applied here. A block
     /// change is an ordinary edit under `REACTION_PLAYER` (logged as "reaction"), as fire's and the
-    /// circuit's are; a state is set as a state. A reaction lights a cell only when `--fire` is on
-    /// (fire is off, nothing burns) and the plot rule allows it, with no igniter. A world with no
-    /// awake cell does no work.
+    /// circuit's are; a state is set as a state. A block change is refused inside a claimed plot, and
+    /// a reaction lights a cell only when `--fire` is on and the plot allows it; both use the plot
+    /// rule with no igniter (`may_burn`). A state change is not gated. A world with no awake cell
+    /// does no work.
     fn reaction_one(&mut self, tick: u64) {
         if self.reactions.is_empty() {
             return;
@@ -1386,8 +1387,10 @@ impl WorldState {
         let changes = {
             let view = reactions::View { world: &self.world, palette: &self.cfg.palette, rules: &self.rules, table: &self.reaction_table };
             let plots = &self.plots;
-            let may = |c: [i32; 3], account: Option<u64>| fire_on && may_burn(plots, c, account);
-            self.reactions.step(&view, &mut self.fire, tick, self.sim_seed, self.cfg.reaction_cap, &may)
+            let ignite = |c: [i32; 3]| fire_on && may_burn(plots, c, None);
+            let change = |c: [i32; 3]| may_burn(plots, c, None);
+            let gate = reactions::Gate { ignite: &ignite, change: &change };
+            self.reactions.step(&view, &mut self.fire, tick, self.sim_seed, self.cfg.reaction_cap, &gate)
         };
         let mut applied = Vec::new();
         let mut burnt = Vec::new();
