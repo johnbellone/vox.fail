@@ -629,6 +629,19 @@ fn queue_admits(count: usize, bytes: usize, size: usize) -> bool {
     count < MAX_QUEUED && bytes.saturating_add(size) <= MAX_QUEUED_BYTES
 }
 
+/// The official vox pack: the id of `data/packs/vox.signed` (BLAKE3 of the signed file, 64 lower-case
+/// hex digits). The test `the_official_pack_is_the_committed_signed_file` checks it against that file,
+/// so a new signed file (resource-packs.md, R6.2) changes this with it.
+#[cfg(any(target_arch = "wasm32", test))]
+const OFFICIAL_VOX_PACK: &str = "0c48829eda128b3df68b36a97bead60a0bc2d625f32cadeaf51ffc28e7010eda";
+
+/// The entry of the manifest `m` for `path`, if the pack holds that file. Its hash names where the
+/// file is fetched from.
+#[cfg(any(target_arch = "wasm32", test))]
+fn entry_for<'a>(m: &'a vox_core::pack::Manifest, path: &str) -> Option<&'a vox_core::pack::Entry> {
+    m.entries.iter().find(|e| e.path == path)
+}
+
 /// The pack driver for this target, with its fetcher (packs.rs; resource-packs.md, step R4.5).
 fn pack_driver(directory: Option<String>) -> vox_world::packs::PackDriver {
     #[cfg(not(target_arch = "wasm32"))]
@@ -770,7 +783,9 @@ mod web {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
-    use vox_world::packs::{Fetcher, Mailbox};
+    use vox_core::pack::{Entry, Manifest, MAX_BODY_BYTES, check_file, key_hex, official_key, pack_id, verify};
+    use vox_world::packs::{Fetcher, Mailbox, OFFICIAL_HOST};
+    use super::{OFFICIAL_VOX_PACK, entry_for};
 
     use bevy::prelude::ResMut;
     use super::queue_admits;
@@ -789,8 +804,58 @@ mod web {
         Some(js_sys::Uint8Array::new(&buf).to_vec())
     }
 
-    /// Fetch `path` into vox-world's files.
+    thread_local! {
+        /// The official pack's manifest, once it has verified. `get` fetches the files it names by hash.
+        static OFFICIAL: RefCell<Option<Manifest>> = const { RefCell::new(None) };
+    }
+
+    /// Fetches the official pack's signed manifest, checked against its id and the built-in official
+    /// key, and keeps it for `get`. When it can't be had nothing is kept, and every file comes from
+    /// the site as it did before the pack (resource-packs.md, R6.3).
+    pub async fn fetch_official() {
+        let url = format!("{OFFICIAL_HOST}/{OFFICIAL_VOX_PACK}");
+        // the body cap and the 64 signature bytes, plus one so that a longer file reaches verify
+        let bytes = match get_capped(&url, MAX_BODY_BYTES as u64 + 64 + 1).await {
+            Ok(b) => b,
+            Err(e) => {
+                vox_world::note!("the official pack can't be had ({e}); files come from the site");
+                return;
+            }
+        };
+        if pack_id(&bytes).to_hex() != OFFICIAL_VOX_PACK {
+            vox_world::note!("the official pack is not the file its id names; files come from the site");
+            return;
+        }
+        let key = official_key();
+        match verify(&bytes, |k| *k == key) {
+            Ok(v) => OFFICIAL.with(|o| *o.borrow_mut() = Some(v.manifest)),
+            Err(e) => vox_world::note!("the official pack's manifest is refused ({e}); files come from the site"),
+        }
+    }
+
+    /// A file of the official pack, fetched by its hash and checked against its entry.
+    async fn fetch_by_hash(entry: &Entry) -> Result<Vec<u8>, String> {
+        let url = format!("{OFFICIAL_HOST}/{}", key_hex(&entry.hash));
+        // one byte past the entry's length, so a longer file is refused by check_file; the wasm cap
+        // applies whatever the entry says (as in WebFetcher)
+        let max = entry.len.saturating_add(1).min(vox_core::pack::max_file_bytes());
+        let bytes = get_capped(&url, max).await?;
+        check_file(entry, &bytes)?;
+        Ok(bytes)
+    }
+
+    /// Fetch `path` into vox-world's files. A file the official pack holds comes by its hash; any
+    /// other, or one the pack can't give, comes from the site as before.
     pub async fn get(path: &str) -> bool {
+        if let Some(entry) = OFFICIAL.with(|o| o.borrow().as_ref().and_then(|m| entry_for(m, path).cloned())) {
+            match fetch_by_hash(&entry).await {
+                Ok(b) => {
+                    vox_world::files::put(path, b);
+                    return true;
+                }
+                Err(e) => vox_world::note!("{path}: {e}; fetching it from the site"),
+            }
+        }
         match fetch(path).await {
             Some(b) => {
                 vox_world::files::put(path, b);
@@ -1020,6 +1085,8 @@ mod web {
         EDITING.with(|e| e.set(start.edit));
         spawn_local(async move {
             tell("Fetching the world's blocks…");
+            // the official manifest first: the files it names below come by their hashes
+            fetch_official().await;
             let _ = get("data/blocks.json").await;
             // the shape variants (Palette::load reads them beside blocks.json); a missing file is none
             let _ = get("data/shapes.json").await;
@@ -1076,6 +1143,40 @@ mod web {
 mod tests {
     use super::*;
     use vox_core::auth::{self, Character, Claims};
+
+    #[test]
+    fn a_path_maps_to_its_entrys_hash() {
+        use vox_core::pack::{Entry, Kind, Manifest, FORMAT};
+        let entry = |path: &str, hash: u8| Entry { path: path.into(), kind: Kind::Data, format: "json".into(), px: 0, len: 1, hash: [hash; 32] };
+        let m = Manifest {
+            format: FORMAT,
+            name: "vox".into(),
+            version: 1,
+            publisher: [7; 32],
+            depends: Vec::new(),
+            entries: vec![entry("data/blocks.json", 1), entry("data/props/a.voxp", 2)],
+            mirrors: Vec::new(),
+        };
+        assert_eq!(entry_for(&m, "data/props/a.voxp").map(|e| e.hash), Some([2; 32]));
+        assert_eq!(entry_for(&m, "data/blocks.json").map(|e| e.hash), Some([1; 32]));
+        // a file the pack does not hold is fetched from the site, so no entry is found
+        assert!(entry_for(&m, "data/shapes.json").is_none());
+        assert!(entry_for(&m, "data/blocks").is_none());
+    }
+
+    #[test]
+    fn the_official_pack_is_the_committed_signed_file() {
+        use vox_core::pack::{official_key, pack_id, verify};
+        // the id names the committed file, and the file verifies with the built-in official key
+        let signed: &[u8] = include_bytes!("../../../data/packs/vox.signed");
+        assert_eq!(pack_id(signed).to_hex(), OFFICIAL_VOX_PACK);
+        let key = official_key();
+        let v = verify(signed, |k| *k == key).expect("the committed manifest verifies");
+        // the files the browser names at start-up are in it, so they come by hash
+        for p in ["data/blocks.json", "data/materials.json", "data/head_fit.json", "data/bare_heads.json", "data/wardrobe.json"] {
+            assert!(entry_for(&v.manifest, p).is_some(), "{p} is in the official pack");
+        }
+    }
 
     #[test]
     fn position_for_reports() {
