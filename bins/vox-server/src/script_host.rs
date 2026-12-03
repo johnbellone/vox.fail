@@ -1228,7 +1228,7 @@ fn read_state(state: &Table) -> mlua::Result<String> {
 mod tests {
     use super::*;
     use crate::scripting::{FailureKind, WORLD_MEMORY};
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::time::Duration;
     use vox_core::trigger::{ActionCtx, PropSpot, check_batch};
     use vox_core::world::Bounds;
@@ -2414,5 +2414,101 @@ mod tests {
             "function f(ev, ctx) ctx.state[string.rep('k', 33)] = 1 end",
         );
         assert!(fails(&vm, &inst, &host, "f", "{}").contains("Luau name"));
+    }
+
+    /// The function paths a definition file declares under `declare vox`, as `group.name` (a
+    /// function at the top is just `name`). Read line by line: `name: (` is a function, `name: {`
+    /// opens a table, and braces are counted, so a type inside a signature closes nothing early.
+    fn declared_paths(src: &str) -> Result<BTreeSet<String>, String> {
+        let mut out = BTreeSet::new();
+        let mut groups: Vec<String> = Vec::new();
+        let mut depth: i64 = 0;
+        let mut started = false;
+        for raw in src.lines() {
+            // A `--` comment ends a line; no declaration has `--` in it.
+            let line = raw.split("--").next().unwrap_or("").trim();
+            if !started {
+                if line.starts_with("declare vox:") {
+                    started = true;
+                } else {
+                    continue;
+                }
+            }
+            if let Some((name, rest)) = line.split_once(':') {
+                let name = name.trim();
+                let rest = rest.trim();
+                let plain = !name.is_empty()
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if plain {
+                    if rest.starts_with('(') {
+                        let mut path = groups.join(".");
+                        if !groups.is_empty() {
+                            path.push('.');
+                        }
+                        path.push_str(name);
+                        out.insert(path);
+                    } else if rest.starts_with('{') {
+                        groups.push(name.to_owned());
+                    }
+                }
+            }
+            depth += line.matches('{').count() as i64 - line.matches('}').count() as i64;
+            // A table's group ends when its brace closes.
+            while !groups.is_empty() && groups.len() as i64 >= depth {
+                groups.pop();
+            }
+            if started && depth == 0 {
+                break;
+            }
+        }
+        if !started || depth != 0 {
+            return Err("no closed `declare vox` table".to_owned());
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn script_host_definition_file_matches() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/scripting/vox.d.luau");
+        let src = std::fs::read_to_string(path).expect("the definition file is read");
+        let declared = declared_paths(&src).expect("the definition file parses");
+        assert!(declared.contains("blocks.set") && declared.contains("log"));
+
+        // A script walks the `vox` table with pairs during a call and writes each entry to its
+        // state as "path:type", under keys p1, p2, ... (names the state accepts).
+        let vm = fake_vm();
+        let inst = load(
+            &vm,
+            "function walk(ev, ctx)\n\
+             local n = 0\n\
+             for group, entry in pairs(vox) do\n\
+             if type(entry) == 'table' then\n\
+             for name, f in pairs(entry) do\n\
+             n = n + 1\n\
+             ctx.state['p' .. n] = group .. '.' .. name .. ':' .. type(f)\n\
+             end\n\
+             else\n\
+             n = n + 1\n\
+             ctx.state['p' .. n] = group .. ':' .. type(entry)\n\
+             end\n\
+             end\n\
+             end",
+        );
+        let done = ok(&vm, &inst, &FakeHost::default(), "walk", "{}");
+        let state = state_of(&done);
+        let mut registered = BTreeSet::new();
+        for entry in state.as_object().expect("a state object").values() {
+            let text = entry.as_str().expect("a string");
+            let (name, kind) = text.split_once(':').expect("path:type");
+            assert_eq!(kind, "function", "vox.{name} is not a function");
+            registered.insert(name.to_owned());
+        }
+        assert!(registered.contains("blocks.set") && registered.contains("log"));
+        let only_declared: Vec<&String> = declared.difference(&registered).collect();
+        let only_registered: Vec<&String> = registered.difference(&declared).collect();
+        assert!(
+            only_declared.is_empty() && only_registered.is_empty(),
+            "declared but not registered: {only_declared:?}; registered but not declared: {only_registered:?}"
+        );
     }
 }
