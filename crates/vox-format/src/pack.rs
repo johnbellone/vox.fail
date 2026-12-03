@@ -20,11 +20,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use vox_core::trigger::{PackTriggers, is_stem};
 use vox_dist::pack::{PackKind, PackManifest, check_dir, resource_path_ok};
 use vox_dist::path;
 use zip::ZipArchive;
 
-use crate::Error;
+use crate::{Error, script};
 
 /// The whole zip, compressed, in bytes.
 pub const ZIP_MAX: usize = 16 * 1024 * 1024;
@@ -54,11 +55,19 @@ pub const THUMB_PX: u32 = 256;
 /// 400 KiB and 120 KiB; these leave room without letting one file fill the zip.
 pub const AMBIENCE_MAX: u64 = 8 * 1024 * 1024;
 pub const FONT_MAX: u64 = 4 * 1024 * 1024;
+/// One `scripts/<stem>.luau` of a content pack, in bytes (the script module's cap), and how many
+/// a pack may hold; `triggers.json`, in bytes (the trigger module's file cap).
+pub const SCRIPT_MAX: u64 = script::MAX_SCRIPT as u64;
+pub const SCRIPTS_MAX: usize = 32;
+pub const TRIGGERS_MAX: u64 = vox_core::trigger::MAX_PACK_TRIGGERS_FILE as u64;
 
 const PACK_JSON: &str = "pack.json";
 const BLOCKS_JSON: &str = "blocks.json";
 const CATALOGUE: &str = "props/catalogue.json";
 const PALETTE: &str = "props/palette.json";
+const TRIGGERS_JSON: &str = "triggers.json";
+/// The first wire protocol that has triggers; a pack with scripts or triggers must say so.
+const SCRIPTS_PROTOCOL: u32 = 17;
 /// The first eight bytes of every PNG file.
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -172,6 +181,7 @@ fn scan(
     let mut lower = HashSet::new();
     let mut declared: u64 = 0;
     let mut packed: u64 = 0;
+    let mut scripts = 0usize;
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     for index in 0..zip.len() {
         // the raw entry: its header only, nothing decompressed yet
@@ -249,6 +259,12 @@ fn scan(
                 ),
             });
         };
+        if name.starts_with("scripts/") {
+            scripts += 1;
+            if scripts > SCRIPTS_MAX {
+                return refuse(format!("a pack holds at most {SCRIPTS_MAX} scripts"));
+            }
+        }
         if size > cap {
             return refuse(format!("{name:?} is {size} bytes, the limit is {cap}"));
         }
@@ -306,7 +322,9 @@ fn cap_of(kind: PackKind, name: &str) -> Option<u64> {
         PACK_JSON => Some(PACK_JSON_MAX),
         BLOCKS_JSON => Some(BLOCKS_JSON_MAX),
         CATALOGUE | PALETTE => Some(CATALOGUE_MAX),
+        TRIGGERS_JSON => Some(TRIGGERS_MAX),
         _ if name.starts_with("blocks/tiles/") => resource_path_ok(name).then_some(TILE_MAX),
+        _ if name.starts_with("scripts/") => script_path_ok(name).then_some(SCRIPT_MAX),
         _ => {
             // props/<32 lowercase hex>.voxp and props/<32 lowercase hex>.png
             let (stem, ext) = name.strip_prefix("props/")?.rsplit_once('.')?;
@@ -427,7 +445,73 @@ fn stage(
         write_file(staging, &e.name, &bytes)?;
     }
     check_dir(staging, &m).map_err(|e| Error(format!("the unpacked pack: {e}")))?;
+    check_extras(staging, &m)?;
     Ok((hash, m, pack_json))
+}
+
+/// `scripts/<stem>.luau`, with the stem rule the triggers use.
+fn script_path_ok(name: &str) -> bool {
+    name.strip_prefix("scripts/")
+        .and_then(|r| r.strip_suffix(".luau"))
+        .is_some_and(is_stem)
+}
+
+/// The rules on a pack's scripts and triggers, checked on a folder that [`check_dir`] has just
+/// passed (or kept): each script is read and checked by [`script::check`], never run; the
+/// `triggers.json` is parsed by [`PackTriggers::parse`], and each trigger's script must be one the
+/// pack lists, and each `watch.prop` a hash in its `props/catalogue.json` (the server binds a
+/// trigger to that prop, and the catalogue is the only place the pack names one). A pack with
+/// either file must say its `protocol.min` is 17 or more, since triggers
+/// exist from that protocol.
+fn check_extras(dir: &Path, m: &PackManifest) -> Result<(), Error> {
+    let listed = |p: &str| m.files.iter().any(|f| f.path == p);
+    let scripts: Vec<&str> = m
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .filter(|p| p.starts_with("scripts/"))
+        .collect();
+    if (listed(TRIGGERS_JSON) || !scripts.is_empty()) && m.protocol.min < SCRIPTS_PROTOCOL {
+        return refuse(format!(
+            "a pack with scripts or {TRIGGERS_JSON} needs protocol.min {SCRIPTS_PROTOCOL} or more, this one says {}",
+            m.protocol.min
+        ));
+    }
+    for name in &scripts {
+        let bytes = fs::read(dir.join(name))?;
+        script::check(&bytes).map_err(|e| Error(format!("{name:?}: {e}")))?;
+    }
+    if listed(TRIGGERS_JSON) {
+        let bytes = fs::read(dir.join(TRIGGERS_JSON))?;
+        let triggers =
+            PackTriggers::parse(&bytes).map_err(|e| Error(format!("{TRIGGERS_JSON}: {e}")))?;
+        let props: Vec<[u8; 16]> = if listed(CATALOGUE) {
+            let bytes = fs::read(dir.join(CATALOGUE))?;
+            crate::prop::Catalogue::decode(&bytes)?
+                .props
+                .values()
+                .map(|e| e.hash.0)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for t in &triggers.triggers {
+            let want = format!("scripts/{}.luau", t.script);
+            if !scripts.contains(&want.as_str()) {
+                return refuse(format!(
+                    "trigger {:?} names script {:?}, which the pack does not list in scripts/",
+                    t.name, t.script
+                ));
+            }
+            if !props.contains(&t.prop) {
+                return refuse(format!(
+                    "trigger {:?} watches a prop that the pack's catalogue does not list",
+                    t.name
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Move a checked staging folder to `dest_parent/<hash>`. A folder already there is kept if it
@@ -443,7 +527,7 @@ fn place(
     let target = dest_parent.join(hash);
     if fs::symlink_metadata(&target).is_ok() {
         let same = fs::read(target.join(PACK_JSON)).is_ok_and(|b| b == pack_json);
-        if same && check_dir(&target, m).is_ok() {
+        if same && check_dir(&target, m).is_ok() && check_extras(&target, m).is_ok() {
             fs::remove_dir_all(staging)?;
             return Ok((hash.to_owned(), target));
         }
@@ -664,6 +748,16 @@ mod tests {
 
     /// A zip holding `pack.json` (pinning `listed` by SHA-256 and size, of `kind`) and `zipped`.
     fn zip_pack(kind: &str, listed: &[(&str, &[u8])], zipped: &[(&str, &[u8])]) -> Vec<u8> {
+        zip_pack_proto(kind, (14, 15), listed, zipped)
+    }
+
+    /// [`zip_pack`] with the wire protocol range `proto` (min, max) in its `pack.json`.
+    fn zip_pack_proto(
+        kind: &str,
+        proto: (u32, u32),
+        listed: &[(&str, &[u8])],
+        zipped: &[(&str, &[u8])],
+    ) -> Vec<u8> {
         let pinned: Vec<serde_json::Value> = listed
             .iter()
             .map(|(p, b)| {
@@ -680,7 +774,7 @@ mod tests {
             "version": "1",
             "kind": kind,
             "name": "Cave stone",
-            "protocol": { "min": 14, "max": 15 },
+            "protocol": { "min": proto.0, "max": proto.1 },
             "files": pinned,
         }))
         .unwrap();
@@ -752,6 +846,126 @@ mod tests {
             (hash.as_str(), path.as_path())
         );
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A small Luau script, valid source.
+    const COUNT_LUA: &[u8] = b"function on_use(n)\n\treturn n + 1\nend\n";
+
+    /// A `triggers.json` with one trigger calling `on_use` in the script stem `script`.
+    fn triggers_for(script: &str) -> Vec<u8> {
+        format!(
+            r#"{{"triggers":[{{"name":"count-uses","script":"{script}","fn":"on_use","watch":{{"prop":"{HEX}"}},"on":["use"]}}]}}"#
+        )
+        .into_bytes()
+    }
+
+    /// A catalogue holding the one prop `triggers_for` watches: its hash is the bytes of [`HEX`].
+    fn watched_catalogue() -> Vec<u8> {
+        let mut cat = crate::prop::Catalogue::default();
+        let hash = crate::Hash([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ]);
+        let entry = crate::prop::CatalogueEntry {
+            hash,
+            name: "Crate".into(),
+            tags: vec![],
+        };
+        cat.props.insert("crate".into(), entry);
+        cat.encode().unwrap()
+    }
+
+    /// The good pack plus one script, a catalogue and a `triggers.json`, with `protocol.min` `min`.
+    fn scripted(script_name: &str, script: &[u8], triggers: &[u8], min: u32) -> Vec<u8> {
+        let f = good_files();
+        let cat = watched_catalogue();
+        let mut all: Vec<(&str, &[u8])> = refs(&f);
+        all.push((CATALOGUE, cat.as_slice()));
+        all.push((script_name, script));
+        all.push(("triggers.json", triggers));
+        zip_pack_proto("content", (min, min + 1), &all, &all)
+    }
+
+    #[test]
+    fn pack_scripts_and_triggers_unpack_at_protocol_17() {
+        let z = scripted("scripts/count.luau", COUNT_LUA, &triggers_for("count"), 17);
+        let d = scratch("scripts-ok");
+        let (_, path) = unpack(&z, &d).unwrap();
+        assert_eq!(
+            fs::read(path.join("scripts/count.luau")).unwrap(),
+            COUNT_LUA
+        );
+        assert!(path.join("triggers.json").is_file());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn pack_trigger_script_must_be_listed_refused() {
+        // the trigger names `count`, but the pack holds `scripts/other.luau`
+        let z = scripted("scripts/other.luau", COUNT_LUA, &triggers_for("count"), 17);
+        refused("missing-stem", &z, "names script \"count\"");
+    }
+
+    #[test]
+    fn pack_trigger_prop_must_be_in_catalogue_refused() {
+        // the trigger watches a prop the catalogue does not list
+        let t = format!(
+            r#"{{"triggers":[{{"name":"count-uses","script":"count","fn":"on_use","watch":{{"prop":"{}"}},"on":["use"]}}]}}"#,
+            "f".repeat(32)
+        );
+        let z = scripted("scripts/count.luau", COUNT_LUA, t.as_bytes(), 17);
+        refused("prop-not-in-catalogue", &z, "catalogue does not list");
+    }
+
+    #[test]
+    fn pack_script_over_its_cap_refused() {
+        let big = vec![b'-'; script::MAX_SCRIPT + 1];
+        let z = scripted("scripts/count.luau", &big, &triggers_for("count"), 17);
+        refused("big-script", &z, "the limit is 65536");
+    }
+
+    #[test]
+    fn pack_at_most_32_scripts() {
+        let names: Vec<String> = (0..33).map(|i| format!("scripts/s{i}.luau")).collect();
+        let f = good_files();
+        let mut all: Vec<(&str, &[u8])> = refs(&f);
+        for n in &names[..SCRIPTS_MAX] {
+            all.push((n.as_str(), COUNT_LUA));
+        }
+        let d = scratch("32-scripts");
+        unpack(&zip_pack_proto("content", (17, 18), &all, &all), &d).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        all.push((names[SCRIPTS_MAX].as_str(), COUNT_LUA));
+        refused(
+            "33-scripts",
+            &zip_pack_proto("content", (17, 18), &all, &all),
+            "at most 32 scripts",
+        );
+    }
+
+    #[test]
+    fn pack_scripts_need_protocol_17_refused() {
+        let z = scripted("scripts/count.luau", COUNT_LUA, &triggers_for("count"), 16);
+        refused("protocol-16", &z, "protocol.min 17");
+    }
+
+    #[test]
+    fn pack_bad_triggers_json_refused() {
+        let z = scripted(
+            "scripts/count.luau",
+            COUNT_LUA,
+            br#"{"triggers":[{"name":"x"}]}"#,
+            17,
+        );
+        refused("bad-triggers", &z, "trigger 1");
+        let z = scripted("scripts/count.luau", COUNT_LUA, b"not json", 17);
+        refused("triggers-not-json", &z, "not JSON");
+    }
+
+    #[test]
+    fn pack_script_name_must_be_a_stem_refused() {
+        let z = scripted("scripts/Count.luau", COUNT_LUA, &triggers_for("count"), 17);
+        refused("script-name", &z, "is not a file a content pack may hold");
     }
 
     #[test]

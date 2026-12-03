@@ -35,6 +35,10 @@ const TOTAL_MAX: u64 = 64 * 1024 * 1024;
 const FILE_MAX: u64 = 1024 * 1024;
 /// One block tile PNG.
 const TILE_MAX: u64 = 96 * 1024;
+/// One `scripts/<stem>.luau` and `triggers.json`: the caps the server checks them against
+/// (content-packs.md, l). The client never runs them, but it refuses a pack that is over them.
+const SCRIPT_MAX: u64 = vox_format::script::MAX_SCRIPT as u64;
+const TRIGGERS_MAX: u64 = vox_core::trigger::MAX_PACK_TRIGGERS_FILE as u64;
 /// The pixels a block tile is square (`blocks::TILE`).
 const TILE_PX: u32 = 128;
 /// Requests in flight at once.
@@ -431,7 +435,12 @@ impl Loader {
             if !content_path_ok(&f.path) {
                 return Err(format!("{} is not a file a content pack may hold", f.path));
             }
-            let cap = if f.path.starts_with("blocks/tiles/") { TILE_MAX } else { FILE_MAX };
+            let cap = match f.path.as_str() {
+                p if p.starts_with("blocks/tiles/") => TILE_MAX,
+                "triggers.json" => TRIGGERS_MAX,
+                p if p.starts_with("scripts/") => SCRIPT_MAX,
+                _ => FILE_MAX,
+            };
             if f.size > cap {
                 return Err(format!("{} is over the size limit", f.path));
             }
@@ -516,10 +525,17 @@ impl Loader {
 
 /// The paths a content pack may hold (content-packs.md, i): `pack.json`, `blocks.json`,
 /// `blocks/tiles/<n>.png` (also `.height.png` and `.glow.png`), `props/catalogue.json`,
-/// `props/palette.json`, and `props/<32 hex>.voxp` or `.png`. A tile's `<n>` is 1 to 64 of
-/// `a-z`, `0-9` and `_`. Nothing else reaches a URL or a path here.
+/// `props/palette.json`, `props/<32 hex>.voxp` or `.png`, `triggers.json`, and `scripts/<stem>.luau`.
+/// A tile's `<n>` is 1 to 64 of `a-z`, `0-9` and `_`. Nothing else reaches a URL or a path here.
+///
+/// A script and `triggers.json` are fetched and checked like every other file, and never parsed or
+/// run here: the server reads them when a world starts (content-packs.md, l), and a client only
+/// needs to hold the same bytes the pack pins.
 fn content_path_ok(p: &str) -> bool {
     let name = |s: &str| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if let Some(stem) = p.strip_prefix("scripts/").and_then(|r| r.strip_suffix(".luau")) {
+        return vox_core::trigger::is_stem(stem);
+    }
     if let Some(stem) = p.strip_prefix("blocks/tiles/").and_then(|r| r.strip_suffix(".png")) {
         return name(stem.strip_suffix(".height").or_else(|| stem.strip_suffix(".glow")).unwrap_or(stem));
     }
@@ -527,7 +543,7 @@ fn content_path_ok(p: &str) -> bool {
         let hex = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         return matches!(rest, "catalogue.json" | "palette.json") || rest.strip_suffix(".voxp").is_some_and(hex) || rest.strip_suffix(".png").is_some_and(hex);
     }
-    matches!(p, "pack.json" | "blocks.json")
+    matches!(p, "pack.json" | "blocks.json" | "triggers.json")
 }
 
 /// Whether `bytes` are the file the manifest pins: its size, its SHA-256, and for a block tile
@@ -628,7 +644,7 @@ pub(crate) mod tests {
         files.extend(tiles.into_iter().map(|(n, b)| (format!("blocks/tiles/{n}.png"), b)));
         let listed: Vec<String> = files.iter().map(|(p, b)| format!(r#"{{"path":"{p}","sha256":"{}","size":{}}}"#, sha256_hex(b), b.len())).collect();
         let pack_json = format!(
-            r#"{{"schema":1,"id":"cave-stone","version":"1.0.0","kind":"content","name":"Cave stone","protocol":{{"min":15,"max":16}},"files":[{}]}}"#,
+            r#"{{"schema":1,"id":"cave-stone","version":"1.0.0","kind":"content","name":"Cave stone","protocol":{{"min":16,"max":17}},"files":[{}]}}"#,
             listed.join(",")
         )
         .into_bytes();
@@ -805,7 +821,8 @@ pub(crate) mod tests {
             assert!(content_path_ok(ok), "{ok}");
         }
         assert!(content_path_ok(&format!("props/{hex}.voxp")) && content_path_ok(&format!("props/{hex}.png")));
-        for bad in ["shaders/x.wgsl", "blocks/tiles/Rock.png", "blocks/tiles/a?b.png", "blocks/tiles/a#b.png", "blocks/tiles/a%2e.png", "blocks/tiles/.png", "props/abc.voxp", "other.json", "blocks/tiles/x.jpg"] {
+        assert!(content_path_ok("scripts/x.luau") && content_path_ok("triggers.json"));
+        for bad in ["scripts/../x.luau", "scripts/X.luau", "scripts/x.lua", "scripts/a/b.luau", "shaders/x.wgsl", "blocks/tiles/Rock.png", "blocks/tiles/a?b.png", "blocks/tiles/a#b.png", "blocks/tiles/a%2e.png", "blocks/tiles/.png", "props/abc.voxp", "other.json", "blocks/tiles/x.jpg"] {
             assert!(!content_path_ok(bad), "{bad}");
         }
     }
@@ -822,10 +839,37 @@ pub(crate) mod tests {
             let h = vox_dist::pack::pack_hash(&j);
             (Loader::new(vec![want(&h, None)], "https://dir".into(), 0.0).unwrap(), j)
         };
-        let (l, j) = other(r#""min":15,"max":16"#, r#""min":17,"max":17"#);
+        let (l, j) = other(r#""min":16,"max":17"#, r#""min":18,"max":18"#);
         assert!(l.manifest(0, &j).unwrap_err().contains("version of the game"));
         let (l, j) = other("blocks/tiles/rock.png", "shaders/rock.wgsl");
         assert!(l.manifest(0, &j).unwrap_err().contains("not a file"));
+    }
+
+    #[test]
+    fn a_pack_script_or_triggers_file_over_its_cap_is_refused_by_the_client() {
+        let (hash, served) = cave_stone();
+        let json = served[&format!("https://dir/api/packs/{hash}/files/pack.json")].clone();
+        let sha = sha256_hex(b"x");
+        for (path, cap) in [
+            ("scripts/x.luau", SCRIPT_MAX),
+            ("triggers.json", TRIGGERS_MAX),
+        ] {
+            // the pack lists the file at `size`; the client checks the size before it fetches anything
+            let with_size = |size: u64| {
+                let entry = format!(r#"{{"path":"{path}","sha256":"{sha}","size":{size}}}"#);
+                let j = String::from_utf8(json.clone())
+                    .unwrap()
+                    .replace("}]}", &format!("}},{entry}]}}"))
+                    .into_bytes();
+                let l = Loader::new(vec![want(&pack_hash(&j), None)], "https://dir".into(), 0.0)
+                    .unwrap();
+                (l, j)
+            };
+            let (l, j) = with_size(cap);
+            assert!(l.manifest(0, &j).is_ok(), "{path} at its cap");
+            let (l, j) = with_size(cap + 1);
+            assert!(l.manifest(0, &j).unwrap_err().contains("over the size limit"), "{path}");
+        }
     }
 
     /// Pack `props-only` 1.0.0: no blocks, a catalogue with one prop (hash `[0xEE; 16]`) and a palette.
@@ -839,7 +883,7 @@ pub(crate) mod tests {
         ];
         let listed: Vec<String> = files.iter().map(|(p, b)| format!(r#"{{"path":"{p}","sha256":"{}","size":{}}}"#, sha256_hex(b), b.len())).collect();
         let pack_json = format!(
-            r#"{{"schema":1,"id":"props-only","version":"1.0.0","kind":"content","name":"Props","protocol":{{"min":15,"max":16}},"files":[{}]}}"#,
+            r#"{{"schema":1,"id":"props-only","version":"1.0.0","kind":"content","name":"Props","protocol":{{"min":16,"max":17}},"files":[{}]}}"#,
             listed.join(",")
         )
         .into_bytes();
