@@ -335,7 +335,9 @@ file (`launcher.md`, "pack.json"). A pack that lists either file must say `proto
 
 - `name`: 1 to 32 characters. `script`: a file stem in `scripts/` (`count` for
   `scripts/count.luau`, the same form a level's trigger uses). `fn`: a global function of the
-  script. `params`: a JSON object, at most 4 KiB.
+  script. `params`: a JSON object, at most 4 KiB. Names are unique within the pack (a trigger's
+  state and its switched-off flag are kept by pack id and name), and `on` is required (a prop
+  gives two events, so there is no single default).
 - `watch.prop`: the 32-hex hash of a prop **in this pack's own `props/catalogue.json`** that **no
   other source defines**: not the base catalogue (the base's Crate, `241fdaa00ada20a4caa7f179bcd42612`,
   is not allowed) and not another required pack. A world has one library of props with no record of

@@ -754,6 +754,147 @@ fn cell(v: Option<&serde_json::Value>, what: &str) -> Result<[i32; 3], String> {
     Ok([int(&a[0], what)?, int(&a[1], what)?, int(&a[2], what)?])
 }
 
+/// Largest `triggers.json` a content pack may carry, in bytes (content-packs.md, l). Checked
+/// before the file is parsed, so a huge file costs nothing to refuse.
+pub const MAX_PACK_TRIGGERS_FILE: usize = 64 * 1024;
+
+/// Most triggers a content pack's `triggers.json` may declare (content-packs.md, l).
+pub const MAX_PACK_TRIGGERS: usize = 64;
+
+/// A content pack's `triggers.json` (content-packs.md, l; scripting.md, "Example content pack").
+/// A pack trigger is bound by the world to the props of the pack's own catalogue, so it watches a
+/// prop by hash and nothing else: a pack knows no coordinates and no channels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackTriggers {
+    pub triggers: Vec<PackTrigger>,
+}
+
+/// One trigger of a content pack.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackTrigger {
+    /// 1 to [`MAX_NAME`] characters, no control characters; unique in the pack, since the
+    /// saved state is kept per (pack, name)
+    pub name: String,
+    /// the 16-byte hash of a prop in the pack's own catalogue (32 hex digits in the file)
+    pub prop: [u8; 16],
+    /// `Use`, `State` or both: what a prop watch may listen to
+    pub on: Vec<On>,
+    /// a file stem, `[a-z0-9_]{1,32}`, naming `scripts/<stem>.luau` in the pack
+    pub script: String,
+    /// the global function of the script to call
+    pub func: String,
+    /// a JSON object as text, at most [`MAX_PARAMS`] bytes (`{}` when the file gives none)
+    pub params: String,
+}
+
+impl PackTriggers {
+    /// Parses a pack's `triggers.json`: an object whose only key is `triggers`, a list of at most
+    /// [`MAX_PACK_TRIGGERS`] triggers, in a file of at most [`MAX_PACK_TRIGGERS_FILE`] bytes.
+    /// Each trigger has `name`, `script` (a stem), `fn`, `watch` (exactly `{"prop": hash}`), `on`
+    /// (a non-empty, duplicate-free list of `use` and `state`) and optionally `params`. Any other
+    /// key is an error. The file is untrusted: it is checked here, before it is used.
+    pub fn parse(bytes: &[u8]) -> Result<PackTriggers, String> {
+        if bytes.len() > MAX_PACK_TRIGGERS_FILE {
+            return Err(format!("triggers.json is larger than {MAX_PACK_TRIGGERS_FILE} bytes"));
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| format!("triggers.json is not JSON: {e}"))?;
+        let serde_json::Value::Object(map) = &value else {
+            return Err("triggers.json must be an object with a triggers list".into());
+        };
+        only_keys(map, &["triggers"], "triggers.json")?;
+        let Some(serde_json::Value::Array(items)) = map.get("triggers") else {
+            return Err("triggers.json needs a triggers list".into());
+        };
+        if items.len() > MAX_PACK_TRIGGERS {
+            return Err(format!("a pack has at most {MAX_PACK_TRIGGERS} triggers"));
+        }
+        let triggers = items
+            .iter()
+            .enumerate()
+            .map(|(i, t)| parse_pack_one(t).map_err(|why| format!("trigger {}: {why}", i + 1)))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (i, t) in triggers.iter().enumerate() {
+            if triggers[..i].iter().any(|earlier| earlier.name == t.name) {
+                return Err(format!("trigger {}: its name is used by an earlier trigger", i + 1));
+            }
+        }
+        Ok(PackTriggers { triggers })
+    }
+}
+
+fn parse_pack_one(t: &serde_json::Value) -> Result<PackTrigger, String> {
+    use serde_json::Value;
+    let Value::Object(map) = t else {
+        return Err("it must be an object".into());
+    };
+    only_keys(map, &["name", "script", "fn", "watch", "on", "params"], "a trigger")?;
+    let name = map.get("name").and_then(Value::as_str).ok_or("it needs a name, as text")?;
+    if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return Err(format!("name must be 1 to {MAX_NAME} characters, with no control characters"));
+    }
+    let script = map.get("script").and_then(Value::as_str).ok_or("it needs a script, a file stem")?;
+    if !is_stem(script) {
+        return Err("script must be a file stem ([a-z0-9_], 1 to 32 characters)".into());
+    }
+    let func = map.get("fn").and_then(Value::as_str).ok_or("it needs fn, the script's function, as text")?;
+    if func.len() > MAX_FUNC || !is_func(func) {
+        return Err(format!("fn must be a Luau name ([A-Za-z_][A-Za-z0-9_]*, at most {MAX_FUNC} characters)"));
+    }
+    let prop = parse_pack_watch(map.get("watch").ok_or("it needs a watch")?)?;
+    let on = match map.get("on") {
+        None => return Err("it needs on: [\"use\"], [\"state\"] or both".into()),
+        Some(Value::Array(list)) if list.is_empty() => return Err("on must name at least one event".into()),
+        Some(Value::Array(list)) => list.iter().map(parse_pack_on).collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("on must be a list of event names".into()),
+    };
+    if on.iter().enumerate().any(|(i, o)| on[..i].contains(o)) {
+        return Err("on names an event twice".into());
+    }
+    let params = match map.get("params") {
+        None => "{}".to_string(),
+        Some(v @ Value::Object(_)) => v.to_string(),
+        Some(_) => return Err("params must be an object".into()),
+    };
+    check_params(&params).map_err(|_| {
+        format!("params must be a JSON object of at most {MAX_PARAMS} bytes, nested at most {MAX_PARAMS_DEPTH} deep")
+    })?;
+    Ok(PackTrigger { name: name.into(), prop, on, script: script.into(), func: func.into(), params })
+}
+
+/// The watch of a pack trigger: exactly `{"prop": "<32 hex digits>"}`. Nothing else may be
+/// watched (content-packs.md, l).
+fn parse_pack_watch(w: &serde_json::Value) -> Result<[u8; 16], String> {
+    use serde_json::Value;
+    let Value::Object(map) = w else {
+        return Err("watch must be an object with prop".into());
+    };
+    only_keys(map, &["prop"], "watch (a pack may only watch a prop)")?;
+    let hash = map.get("prop").and_then(Value::as_str).ok_or("watch needs prop, the hash of a prop")?;
+    hash16(hash).ok_or_else(|| "watch.prop must be 32 hex digits".into())
+}
+
+fn parse_pack_on(v: &serde_json::Value) -> Result<On, String> {
+    match v.as_str() {
+        Some("use") => Ok(On::Use),
+        Some("state") => Ok(On::State),
+        _ => Err("on takes use or state for a prop watch".into()),
+    }
+}
+
+/// Sixteen bytes from exactly 32 hex digits (either case), else `None`. Only ASCII hex is
+/// accepted, as `vox_dist` does: `from_str_radix` alone would take a leading `+`.
+fn hash16(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1352,5 +1493,239 @@ mod tests {
         assert_eq!(batch(&Authority::World, &moves), Err((MAX_PER_CALL, Denied::TooBig)));
         let throughs: Vec<Action> = (0..=MAX_PER_CALL).map(|_| Action::Through { player: 1, portal: "door".into() }).collect();
         assert_eq!(batch(&Authority::World, &throughs), Err((MAX_PER_CALL, Denied::TooBig)));
+    }
+
+    const HASH: &str = "241fdaa00ada20a4caa7f179bcd42612";
+
+    /// One pack trigger as the file gives it, with `extra` added to its object.
+    fn pack_one(extra: &str) -> String {
+        format!(r#"{{"name": "count-uses", "script": "count", "fn": "on_use", "on": ["use"], "watch": {{"prop": "{HASH}"}}{extra}}}"#)
+    }
+
+    fn pack(list: &str) -> Result<PackTriggers, String> {
+        PackTriggers::parse(format!(r#"{{"triggers": [{list}]}}"#).as_bytes())
+    }
+
+    /// An object nested `depth` deep: `{}` is 1, `{"a": {}}` is 2.
+    fn nested(depth: usize) -> String {
+        let mut s = "{}".to_string();
+        for _ in 1..depth {
+            s = format!(r#"{{"a": {s}}}"#);
+        }
+        s
+    }
+
+    #[test]
+    fn trigger_pack_parses_the_design_example() {
+        let got = PackTriggers::parse(
+            format!(
+                r#"{{ "triggers": [
+                  {{ "name": "count-uses", "script": "count", "fn": "on_use", "on": ["use"],
+                    "watch": {{ "prop": "{HASH}" }}, "params": {{ "limit": 5 }} }} ] }}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut prop = [0u8; 16];
+        for (i, b) in prop.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&HASH[2 * i..2 * i + 2], 16).unwrap();
+        }
+        assert_eq!(
+            got.triggers,
+            vec![PackTrigger {
+                name: "count-uses".into(),
+                prop,
+                on: vec![On::Use],
+                script: "count".into(),
+                func: "on_use".into(),
+                params: r#"{"limit":5}"#.into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn trigger_pack_both_events_and_default_params() {
+        let got = pack(r#"{"name": "a", "script": "a", "fn": "f", "on": ["state", "use"], "watch": {"prop": "00000000000000000000000000000001"}}"#).unwrap();
+        assert_eq!(got.triggers[0].on, vec![On::State, On::Use]);
+        assert_eq!(got.triggers[0].params, "{}");
+        assert_eq!(got.triggers[0].prop[15], 1);
+        // an empty list is no triggers
+        assert_eq!(pack("").unwrap().triggers, Vec::new());
+        assert_eq!(PackTriggers::parse(br#"{"triggers": []}"#).unwrap().triggers.len(), 0);
+    }
+
+    #[test]
+    fn trigger_pack_refuses_bad_top_level() {
+        let bad: [&[u8]; 6] = [
+            b"not json",
+            b"[]",
+            b"{}",
+            br#"{"triggers": 1}"#,
+            br#"{"triggers": [], "extra": 1}"#,
+            &[0xff, 0xfe, b'{', b'}'],
+        ];
+        for text in bad {
+            assert!(PackTriggers::parse(text).is_err(), "should refuse {text:?}");
+        }
+    }
+
+    #[test]
+    fn trigger_pack_refuses_unknown_keys() {
+        assert!(pack(&pack_one("")).is_ok());
+        assert!(pack(&pack_one(r#", "enabled": true"#)).unwrap_err().contains("unknown key `enabled`"));
+        let watch_extra = format!(r#"{{"name": "a", "script": "a", "fn": "f", "on": ["use"], "watch": {{"prop": "{HASH}", "radius": 3}}}}"#);
+        assert!(pack(&watch_extra).is_err());
+    }
+
+    #[test]
+    fn trigger_pack_watches_a_prop_only() {
+        let other = [
+            r#"{"box": {"from": [0, 0, 0], "to": [1, 1, 1]}}"#,
+            r#"{"channel": 3}"#,
+            r#"{"timer": {"every_s": 5}}"#,
+            r#"{"prop": "241fdaa00ada20a4caa7f179bcd42612", "channel": 3}"#,
+            r#"{}"#,
+            r#"[]"#,
+            r#""241fdaa00ada20a4caa7f179bcd42612""#,
+        ];
+        for watch in other {
+            let text = format!(r#"{{"name": "a", "script": "a", "fn": "f", "on": ["use"], "watch": {watch}}}"#);
+            assert!(pack(&text).is_err(), "should refuse watch {watch}");
+        }
+    }
+
+    #[test]
+    fn trigger_pack_prop_hash_is_32_hex_digits() {
+        let with = |h: &str| format!(r#"{{"name": "a", "script": "a", "fn": "f", "on": ["use"], "watch": {{"prop": "{h}"}}}}"#);
+        assert!(pack(&with(HASH)).is_ok());
+        assert!(pack(&with(&HASH.to_uppercase())).is_ok());
+        let short = HASH[1..].to_string();
+        let long = format!("{HASH}0");
+        let plus = format!("+{}", &HASH[1..]);
+        let not_hex = HASH.replace('2', "g");
+        for h in [String::new(), "241fdaa0".to_string(), short, long, plus, not_hex] {
+            assert!(pack(&with(&h)).is_err(), "should refuse hash {h:?}");
+        }
+    }
+
+    #[test]
+    fn trigger_pack_on_is_use_or_state() {
+        let with = |on: &str| format!(r#"{{"name": "a", "script": "a", "fn": "f", "watch": {{"prop": "{HASH}"}}{on}}}"#);
+        assert!(pack(&with(r#", "on": ["use"]"#)).is_ok());
+        assert!(pack(&with(r#", "on": ["state"]"#)).is_ok());
+        assert!(pack(&with(r#", "on": ["use", "state"]"#)).is_ok());
+        let bad = [
+            "",
+            r#", "on": []"#,
+            r#", "on": "use""#,
+            r#", "on": ["enter"]"#,
+            r#", "on": ["signal"]"#,
+            r#", "on": ["tick"]"#,
+            r#", "on": ["use", "use"]"#,
+            r#", "on": ["use", 1]"#,
+        ];
+        for on in bad {
+            assert!(pack(&with(on)).is_err(), "should refuse {on}");
+        }
+    }
+
+    #[test]
+    fn trigger_pack_refuses_bad_trigger_shapes() {
+        let bad = [
+            r#"1"#,
+            r#"{"script": "a", "fn": "f", "on": ["use"], "watch": {"prop": "241fdaa00ada20a4caa7f179bcd42612"}}"#,
+            r#"{"name": "a", "fn": "f", "on": ["use"], "watch": {"prop": "241fdaa00ada20a4caa7f179bcd42612"}}"#,
+            r#"{"name": "a", "script": "a", "on": ["use"], "watch": {"prop": "241fdaa00ada20a4caa7f179bcd42612"}}"#,
+            r#"{"name": "a", "script": "a", "fn": "f", "on": ["use"]}"#,
+            r#"{"name": "a", "script": "a", "fn": "f", "watch": {"prop": "241fdaa00ada20a4caa7f179bcd42612"}}"#,
+            r#"{"name": "a", "script": "a", "fn": "f", "on": ["use"], "watch": {"prop": "241fdaa00ada20a4caa7f179bcd42612"}, "params": [1]}"#,
+        ];
+        for t in bad {
+            assert!(pack(t).is_err(), "should refuse {t}");
+        }
+    }
+
+    #[test]
+    fn trigger_pack_script_and_fn_rules() {
+        let with = |script: &str, func: &str| format!(r#"{{"name": "a", "script": "{script}", "fn": "{func}", "on": ["use"], "watch": {{"prop": "{HASH}"}}}}"#);
+        assert!(pack(&with("count", "on_use")).is_ok());
+        assert!(pack(&with("Count", "on_use")).is_err());
+        assert!(pack(&with("count.luau", "on_use")).is_err());
+        assert!(pack(&with("scripts/count", "on_use")).is_err());
+        assert!(pack(&with("", "on_use")).is_err());
+        assert!(pack(&with(&"a".repeat(33), "on_use")).is_err());
+        assert!(pack(&with("count", "1st")).is_err());
+        assert!(pack(&with("count", "on-use")).is_err());
+        assert!(pack(&with("count", "")).is_err());
+        assert!(pack(&with("count", &"f".repeat(33))).is_err());
+        assert!(pack(&with(&"a".repeat(32), &"f".repeat(32))).is_ok());
+    }
+
+    #[test]
+    fn trigger_pack_name_rules() {
+        let with = |name: &str| format!(r#"{{"name": "{name}", "script": "a", "fn": "f", "on": ["use"], "watch": {{"prop": "{HASH}"}}}}"#);
+        assert!(pack(&with(&"n".repeat(32))).is_ok());
+        assert!(pack(&with(&"n".repeat(33))).is_err());
+        assert!(pack(&with("")).is_err());
+        assert!(pack(&with("a\\nb")).is_err());
+        assert!(pack(&with("a\\u0007b")).is_err());
+        // 32 characters of two bytes each are still 32 characters
+        assert!(pack(&with(&"é".repeat(32))).is_ok());
+        assert!(pack(&with(&"é".repeat(33))).is_err());
+        // two triggers may not share a name: their saved state is kept per name
+        let twice = format!("{}, {}", with("same"), with("same"));
+        assert!(pack(&twice).unwrap_err().starts_with("trigger 2:"));
+        let distinct = format!("{}, {}", with("one"), with("two"));
+        assert_eq!(pack(&distinct).unwrap().triggers.len(), 2);
+    }
+
+    #[test]
+    fn trigger_pack_params_are_an_object_within_the_cap() {
+        let with = |params: &str| format!(r#"{{"name": "a", "script": "a", "fn": "f", "on": ["use"], "watch": {{"prop": "{HASH}"}}, "params": {params}}}"#);
+        assert!(pack(&with("[1]")).is_err());
+        assert!(pack(&with("5")).is_err());
+        assert!(pack(&with("null")).is_err());
+        // the stored text is compact JSON, so the cap is on that: 4096 bytes is in, 4097 is out
+        let at_cap = format!(r#"{{"s":"{}"}}"#, "a".repeat(MAX_PARAMS - 8));
+        assert_eq!(at_cap.len(), MAX_PARAMS);
+        assert_eq!(pack(&with(&at_cap)).unwrap().triggers[0].params.len(), MAX_PARAMS);
+        let over = format!(r#"{{"s":"{}"}}"#, "a".repeat(MAX_PARAMS - 7));
+        assert!(pack(&with(&over)).is_err());
+        // nesting 8 deep is in, 9 is out
+        assert!(pack(&with(&nested(MAX_PARAMS_DEPTH))).is_ok());
+        assert!(pack(&with(&nested(MAX_PARAMS_DEPTH + 1))).is_err());
+    }
+
+    #[test]
+    fn trigger_pack_caps_at_the_boundary() {
+        // distinct names, so only the count is tested
+        let named = |n: usize| {
+            (0..n).map(|i| pack_one("").replace("count-uses", &format!("t{i}"))).collect::<Vec<_>>().join(",")
+        };
+        assert_eq!(pack(&named(MAX_PACK_TRIGGERS)).unwrap().triggers.len(), MAX_PACK_TRIGGERS);
+        let err = pack(&named(MAX_PACK_TRIGGERS + 1)).unwrap_err();
+        assert!(err.contains("at most 64"), "{err}");
+        // the same name twice is refused
+        assert!(pack(&format!("{}, {}", pack_one(""), pack_one(""))).is_err());
+    }
+
+    #[test]
+    fn trigger_pack_file_cap_at_the_boundary() {
+        let head = br#"{"triggers": []}"#;
+        let mut at_cap = head.to_vec();
+        at_cap.resize(MAX_PACK_TRIGGERS_FILE, b' ');
+        assert_eq!(PackTriggers::parse(&at_cap).unwrap().triggers.len(), 0);
+        let mut over = head.to_vec();
+        over.resize(MAX_PACK_TRIGGERS_FILE + 1, b' ');
+        assert!(PackTriggers::parse(&over).unwrap_err().contains("larger than"));
+        // refused on size before any parsing: this is not JSON at all
+        let junk = vec![b'x'; MAX_PACK_TRIGGERS_FILE + 1];
+        assert!(PackTriggers::parse(&junk).unwrap_err().contains("larger than"));
+    }
+
+    #[test]
+    fn trigger_pack_error_names_the_trigger() {
+        let err = pack(&format!("{}, {{\"name\": \"b\"}}", pack_one(""))).unwrap_err();
+        assert!(err.starts_with("trigger 2:"), "{err}");
     }
 }
