@@ -12,7 +12,9 @@
 //! levels folder, subfolders kept: `dungeons/crypt.json` becomes `dungeons/crypt/`.
 //! `data/levels/blocks.json` is a level too (a block showcase), so it is converted with the
 //! rest. Paths default to the repository's `data/`. A level's block names are looked up in
-//! `data/blocks.json`, and the folder keeps that list, so its ids match the JSON's.
+//! `data/blocks.json`, and the folder keeps that list, so its ids match the JSON's. A level's
+//! scripts are in `<stem>.scripts/` beside its JSON (`dungeons/crypt.scripts/` for
+//! `dungeons/crypt.json`); a trigger's `script` names one file in it.
 
 use std::{
     fs,
@@ -193,7 +195,8 @@ fn palette(blocks: &Path) -> Result<Vec<String>, String> {
 fn convert(json: &Path, out: &Path, palette: &[String]) -> Result<Summary, String> {
     let fail = |what: &str, e: &dyn std::fmt::Display| format!("{}: {what}: {e}", json.display());
     let text = fs::read_to_string(json).map_err(|e| fail("read", &e))?;
-    let level = Level::from_json(&text, palette).map_err(|e| fail("convert", &e))?;
+    let scripts = scripts_dir(json)?;
+    let level = Level::from_json_in(&text, palette, &scripts).map_err(|e| fail("convert", &e))?;
     level.write_dir(out).map_err(|e| fail("write", &e))?;
     let back = Level::read_dir(out).map_err(|e| fail("read back", &e))?;
     if canonical(&back) != canonical(&level) {
@@ -208,6 +211,17 @@ fn convert(json: &Path, out: &Path, palette: &[String]) -> Result<Summary, Strin
         blocks: count_blocks(&level).map_err(|e| fail("count", &e))?,
         bytes: dir_bytes(out).map_err(|e| fail("size", &e))?,
     })
+}
+
+/// The folder of a level's scripts: `<stem>.scripts/` beside `<stem>.json`. It need not exist
+/// when the level has no triggers. A stem that isn't UTF-8 is refused rather than turned into a
+/// different folder's name.
+fn scripts_dir(json: &Path) -> Result<PathBuf, String> {
+    let stem = json
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("{}: the file name isn't UTF-8", json.display()))?;
+    Ok(json.with_file_name(format!("{stem}.scripts")))
 }
 
 /// The level with each zone's chunks in key order. `Level::from_json` and `read_dir` both keep
@@ -327,6 +341,35 @@ mod tests {
             canonical(&Level::read_dir(&temp.0).unwrap()),
             canonical(&level)
         );
+    }
+
+    /// A level with a trigger and its script beside it converts to a folder with `scripts/`, and
+    /// the folder reads back with the trigger's script in it.
+    #[test]
+    fn a_level_converts_with_its_scripts() {
+        let root = repo_root();
+        let palette = palette(&root.join("data/blocks.json")).unwrap();
+        let temp = TempDir(std::env::temp_dir().join(format!("vox-convert-{}-scripts", std::process::id())));
+        let _ = fs::remove_dir_all(&temp.0);
+        let levels = temp.0.join("levels");
+        fs::create_dir_all(levels.join("altar.scripts")).unwrap();
+        let src = "function on_enter(who)\n\treturn who\nend\n";
+        fs::write(levels.join("altar.scripts").join("altar.luau"), src).unwrap();
+        let json = levels.join("altar.json");
+        fs::write(
+            &json,
+            r#"{"name": "Altar", "world": {"triggers": [{"name": "altar", "script": "altar", "fn": "on_enter",
+                "watch": {"box": {"from": [-6, 0, -22], "to": [6, 6, -10]}}, "on": ["enter"]}]}}"#,
+        )
+        .unwrap();
+
+        let out = temp.0.join("out");
+        let s = convert(&json, &out, &palette).unwrap();
+        assert_eq!(s.name, "Altar");
+        let hash = vox_format::script::hash(src.as_bytes());
+        let back = Level::read_dir(&out).unwrap();
+        assert_eq!(back.scripts.get(&hash).map(String::as_str), Some(src));
+        assert!(out.join("scripts").join(format!("{}.luau", hash.hex())).is_file());
     }
 
     #[test]
