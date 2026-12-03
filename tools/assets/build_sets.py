@@ -185,7 +185,7 @@ def write_set(name, vox, glb_path, pal_img):
     buf = io.BytesIO()
     pal.img.save(buf, "PNG")
     iv = out.view(buf.getvalue())
-    j = {"asset": {"version": "2.0", "generator": "block-avatar build_sets.py"}, "scene": 0, "scenes": [{"nodes": [0]}],
+    j = {"asset": {"version": "2.0", "generator": "vox-avatar build_sets.py"}, "scene": 0, "scenes": [{"nodes": [0]}],
          "nodes": [{"name": name, "mesh": 0, "scale": [2.0, 2.0, 2.0]}], "meshes": [{"name": name, "primitives": prims}],
          "materials": [{"name": "Voxel", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0, "roughnessFactor": 0.9}}],
          "textures": [{"sampler": 0, "source": 0}], "samplers": [{"magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071}],

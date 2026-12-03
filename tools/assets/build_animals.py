@@ -1597,7 +1597,7 @@ def build(spec, j0, bin0, pal_img):
     while len(out.bin) % 4:
         out.bin.append(0)
     j["buffers"] = [{"byteLength": len(out.bin)}]
-    j["asset"] = {"version": "2.0", "generator": "block-avatar build_animals.py"}
+    j["asset"] = {"version": "2.0", "generator": "vox-avatar build_animals.py"}
     j["scenes"][0]["name"] = spec["label"]
     js = json.dumps(j, separators=(",", ":")).encode()
     while len(js) % 4:

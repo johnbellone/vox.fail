@@ -16,7 +16,7 @@
 # the pack's paths only (their repository names are unchanged). Other markdown files are not packed,
 # and each one is named in the output.
 #
-# Left out on purpose: data/levels/ (world data, not assets) and assets/sets/ (Block Avatar only).
+# Left out on purpose: data/levels/ (world data, not assets) and assets/sets/ (Vox Avatar only).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

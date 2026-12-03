@@ -39,7 +39,7 @@
 //! start only and not saved (the desktop launcher passes its codes this way). An expired code is
 //! ignored and the next source is tried.
 
-// a release build on Windows opens no console window beside the game (as block_avatar)
+// a release build on Windows opens no console window beside the game (as vox_avatar)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod applog;

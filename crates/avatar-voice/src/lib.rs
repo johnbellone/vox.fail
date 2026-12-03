@@ -1,4 +1,4 @@
-//! avatar-voice: what Block Avatar hears in a voice, with no engine in it.
+//! avatar-voice: what Vox Avatar hears in a voice, with no engine in it.
 //!
 //! - [`lipsync`]: the microphone's analysis frames and the lip-sync styles (mouth shapes).
 //! - [`voice`]: pitch (for body language) and the first two formants (for vowels).

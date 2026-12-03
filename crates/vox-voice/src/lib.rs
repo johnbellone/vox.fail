@@ -1,4 +1,4 @@
-//! vox-voice: the voice codecs shared by the world's voice chat and Block Avatar, with no engine in it.
+//! vox-voice: the voice codecs shared by the world's voice chat and Vox Avatar, with no engine in it.
 //!
 //! - [`adpcm`]: IMA ADPCM, 4 bits a sample, decoded from data the network sent (so it never panics).
 //! - [`resample`]: a linear resampler to the wire rate.

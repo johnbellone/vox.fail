@@ -1,4 +1,4 @@
-//! vox-world: a Vox world on screen, shared by the desktop app (`block_avatar --world`)
+//! vox-world: a Vox world on screen, shared by the desktop app (`vox_avatar --world`)
 //! and the player client (`vox-client`, on the desktop and in the browser).
 //!
 //! - [`ambience`]: the biome's sound round you (loops of real recordings, blended).

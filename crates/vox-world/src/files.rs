@@ -20,6 +20,13 @@ static LOGGER: OnceLock<fn(&str)> = OnceLock::new();
 static FETCHED: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
 static WANTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
+/// An environment variable under its current name, else under the name it had before a rename
+/// (the avatar app's `VOX_AVATAR_*` were `BLOCK_AVATAR_*`), so setups that use the old name still
+/// work.
+pub fn env_var_renamed(name: &str, old: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).or_else(|| std::env::var_os(old))
+}
+
 /// Where `data/` and `assets/` are (set by the host app; the working directory otherwise).
 pub fn base() -> PathBuf {
     BASE.get_or_init(|| {

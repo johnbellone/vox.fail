@@ -497,7 +497,7 @@ def write_prop(pr, glb_path, vox_path, pal_img):
     buf = io.BytesIO()
     pal.img.save(buf, "PNG")
     iv = out.view(buf.getvalue())
-    j = {"asset": {"version": "2.0", "generator": "block-avatar build_roasted.py"}, "scene": 0, "scenes": [{"nodes": [0]}],
+    j = {"asset": {"version": "2.0", "generator": "vox-avatar build_roasted.py"}, "scene": 0, "scenes": [{"nodes": [0]}],
          "nodes": [{"name": pr["name"], "mesh": 0}], "meshes": [{"name": pr["name"], "primitives": prims}],
          "materials": [{"name": "Voxel", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0, "roughnessFactor": 0.85}},
                        {"name": "VoxelTranslucent", "alphaMode": "BLEND", "doubleSided": True,

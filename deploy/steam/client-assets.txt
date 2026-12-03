@@ -44,7 +44,7 @@ assets/fonts/BebasNeue-Regular.ttf
 assets/fonts/BebasNeue-OFL.txt
 assets/fonts/MaterialSymbolsRounded-Filled.ttf
 assets/fonts/MaterialSymbols-LICENSE.txt
-# The pixel font, Block Avatar's (bins/block-avatar), with its licence.
+# The pixel font, Vox Avatar's (bins/vox-avatar), with its licence.
 assets/fonts/PressStart2P-Regular.ttf
 assets/fonts/PressStart2P-OFL.txt
 
@@ -82,13 +82,13 @@ assets/props/
 # assets/models/variants/ (9.3 MB): the lead without props and the stepped-timing twins. Only
 #   tools/assets/build_animals.py reads one (as its rig template); no game code does.
 # assets/models/early/ (1.4 MB): the first voxel versions of the lead, before the rig.
-# assets/sets/ (1.6 MB): Block Avatar's studio sets (bins/block-avatar/src/app/startup.rs,
+# assets/sets/ (1.6 MB): Vox Avatar's studio sets (bins/vox-avatar/src/app/startup.rs,
 #   data/surfaces.json).
-# assets/portraits/ (0.3 MB): the pictures for Block Avatar's audience picker and the site.
-# assets/ui/ (0.1 MB): Block Avatar's speech bubbles (bins/block-avatar/src/scene/bubbles.rs).
+# assets/portraits/ (0.3 MB): the pictures for Vox Avatar's audience picker and the site.
+# assets/ui/ (0.1 MB): Vox Avatar's speech bubbles (bins/vox-avatar/src/scene/bubbles.rs).
 #   The client's emote wheel draws no pictures (crates/vox-world/src/emote.rs: icon: None).
-# assets/icon.png, assets/icon.ico: the site's page icon and Block Avatar's program icon
-#   (bins/block-avatar/build.rs). The client has no icon file.
-# assets/sounds/*.wav (the six one-shot effects): Block Avatar's sound effects, and
+# assets/icon.png, assets/icon.ico: the site's page icon and Vox Avatar's program icon
+#   (bins/vox-avatar/build.rs). The client has no icon file.
+# assets/sounds/*.wav (the six one-shot effects): Vox Avatar's sound effects, and
 #   thud.wav is the client's pressure plate too (below). The client plays the ambience loops above
 #   and the working blocks' sounds below.

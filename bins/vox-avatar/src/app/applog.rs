@@ -2,8 +2,9 @@
 //!
 //! Your settings, questions, clips, gags and sounds live in one folder:
 //! - next to the program when that folder is writable (a portable copy, or running from source);
-//! - otherwise (an installed copy in Program Files) in `%APPDATA%\Block Avatar` on Windows,
-//!   `~/.local/share/block-avatar` elsewhere. `BLOCK_AVATAR_HOME` overrides both.
+//! - otherwise (an installed copy in Program Files) in the old `%APPDATA%\Block Avatar` folder on
+//!   Windows, or `~/.local/share/block-avatar` elsewhere (both kept from before the rename, so
+//!   existing files stay put). `VOX_AVATAR_HOME` overrides both; the old `BLOCK_AVATAR_HOME` still works.
 //!
 //! Everything the app reports goes to `avatar.log` there (the previous run's is kept as
 //! `avatar.prev.log`), so the windowless Windows build still has a record; the latest problems
@@ -17,7 +18,7 @@ use std::{
 };
 
 fn writable(dir: &std::path::Path) -> bool {
-    let probe = dir.join(".block-avatar-write-test");
+    let probe = dir.join(".vox-avatar-write-test");
     let ok = std::fs::write(&probe, b"ok").is_ok();
     let _ = std::fs::remove_file(probe);
     ok
@@ -27,7 +28,7 @@ fn writable(dir: &std::path::Path) -> bool {
 pub fn user_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        if let Some(h) = std::env::var_os("BLOCK_AVATAR_HOME") {
+        if let Some(h) = vox_world::files::env_var_renamed("VOX_AVATAR_HOME", "BLOCK_AVATAR_HOME") {
             let p = PathBuf::from(h);
             let _ = std::fs::create_dir_all(&p);
             return p;
@@ -37,12 +38,12 @@ pub fn user_dir() -> PathBuf {
             return base;
         }
         let p = if cfg!(windows) {
-            std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Block Avatar"))
+            std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Block Avatar")) // from before the rename
         } else {
             std::env::var_os("XDG_DATA_HOME")
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-                .map(|d| d.join("block-avatar"))
+                .map(|d| d.join("block-avatar")) // from before the rename
         }
         .unwrap_or(base);
         let _ = std::fs::create_dir_all(&p);

@@ -1,9 +1,9 @@
 name: vox-avatar
 
-# vox-avatar, the streaming avatar app (the block_avatar crate), for its own tag prefix avatar-v*
+# vox-avatar, the streaming avatar app (the vox_avatar crate), for its own tag prefix avatar-v*
 # (`git tag avatar-v0.1.0`), so its release is never made by the Vox workflows on v* (release.yml,
 # steam.yml, servers.yml). It builds:
-#   - Windows: the program, the installer (bins/block-avatar/installer/block-avatar.nsi) and the
+#   - Windows: the program, the installer (bins/vox-avatar/installer/vox-avatar.nsi) and the
 #     staged folder (tools/release/stage.sh avatar);
 #   - Linux: the program, built in the Steam Linux Runtime 3.0 SDK as the game is (steam.yml), so
 #     it runs on old and new distributions alike (glibc 2.31 and up).
@@ -42,19 +42,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: cargo test --release --locked -p block_avatar
+        run: cargo test --release --locked -p vox_avatar
       - name: Build
-        run: cargo build --release --locked -p block_avatar
+        run: cargo build --release --locked -p vox_avatar
       - name: Installer
         shell: pwsh
         run: |
           choco install nsis -y --no-progress
           $ver = if ($env:GITHUB_REF -like 'refs/tags/avatar-v*') { $env:GITHUB_REF_NAME.Substring('avatar-v'.Length) } else { '0.1.0' }
-          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /DVERSION=$ver bins\block-avatar\installer\block-avatar.nsi
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /DVERSION=$ver bins\vox-avatar\installer\vox-avatar.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stage the download
         shell: bash
-        run: bash tools/release/stage.sh avatar target/release/block_avatar.exe stage/windows
+        run: bash tools/release/stage.sh avatar target/release/vox_avatar.exe stage/windows
       - uses: actions/upload-artifact@v4
         with:
           name: vox-avatar-windows
@@ -64,7 +64,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: vox-avatar-installer
-          path: bins/block-avatar/installer/vox-avatar-*-setup.exe
+          path: bins/vox-avatar/installer/vox-avatar-*-setup.exe
           if-no-files-found: error
           retention-days: 90
 
@@ -90,9 +90,9 @@ jobs:
               # the libraries the app links (cpal: ALSA; gilrs: udev; winit: Wayland) come from the runtime
               pkg-config --exists alsa libudev wayland-client || { echo "the SDK image lacks the ALSA, udev or Wayland headers"; exit 1; }
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-              "$CARGO_HOME/bin/cargo" build --release --locked -p block_avatar
-              { objdump -T target/release/block_avatar | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1; } || echo "(could not read the glibc versions)"
-              bash tools/release/stage.sh avatar target/release/block_avatar stage/linux
+              "$CARGO_HOME/bin/cargo" build --release --locked -p vox_avatar
+              { objdump -T target/release/vox_avatar | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1; } || echo "(could not read the glibc versions)"
+              bash tools/release/stage.sh avatar target/release/vox_avatar stage/linux
               chown -R "$(stat -c %u:%g /src)" stage target .steam-build
             '
       # artifacts don't keep file modes, so the program goes up as a tar to stay executable

@@ -80,7 +80,7 @@ pub(super) fn parse_args() -> Option<Args> {
         ask_port: get("--ask-port").and_then(|p| p.parse().ok()),
         cohost_wav: get("--cohost-wav"),
         no_browser: a.iter().any(|x| x == "--no-browser")
-            || std::env::var_os("BLOCK_AVATAR_NO_BROWSER").is_some(),
+            || vox_world::files::env_var_renamed("VOX_AVATAR_NO_BROWSER", "BLOCK_AVATAR_NO_BROWSER").is_some(),
         webcam_dump: get("--webcam-dump"),
         snapshot: get("--snapshot").map(|p| (p, get("--snapshot-set"), get("--snapshot-fx"))),
         snapshot_do: get("--snapshot-do"),

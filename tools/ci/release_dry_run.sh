@@ -17,10 +17,10 @@ pack() { python3 tools/release/pack.py "$@"; }
 
 # fake programs and a fake built site
 mkdir -p "$tmp/bins" "$tmp/site"
-for p in vox-directory vox-server vox-host vox-relay block_avatar vox-client; do echo "fake $p" > "$tmp/bins/$p"; done
+for p in vox-directory vox-server vox-host vox-relay vox_avatar vox-client; do echo "fake $p" > "$tmp/bins/$p"; done
 echo "<!doctype html>" > "$tmp/site/index.html"
 
-tools/release/stage.sh avatar "$tmp/bins/block_avatar" "$tmp/stage/avatar" >/dev/null
+tools/release/stage.sh avatar "$tmp/bins/vox_avatar" "$tmp/stage/avatar" >/dev/null
 tools/release/stage.sh server "$tmp/bins" "$tmp/site" "$tmp/stage/server" >/dev/null
 bash deploy/steam/stage.sh "$tmp/bins/vox-client" "$tmp/stage/client" >/dev/null
 [[ -x "$tmp/stage/avatar/vox-avatar" ]] || fail "the avatar stage has no vox-avatar program"

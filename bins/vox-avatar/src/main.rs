@@ -1,7 +1,7 @@
 #![recursion_limit = "256"]
 // The Windows release build is a windowed app: no console window behind the avatar.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! Block Avatar: drive the block-style characters from your microphone, for streaming (OBS).
+//! Vox Avatar: drive the block-style characters from your microphone, for streaming (OBS).
 //!
 //! The mic moves the mouth (five lip-sync styles, see lipsync.rs), the eyes blink on their own,
 //! the head nods with your voice, and the body switches between Idle and Talk as you speak.

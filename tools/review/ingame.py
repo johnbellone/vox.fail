@@ -3,9 +3,9 @@
 on a stage set, standing and in each of its own poses with their props.
 
     python3 tools/review/ingame.py capybara                       # writes docs/avatar/capybara-ingame.png
-    python3 tools/review/ingame.py capybara --exe target/debug/block_avatar --set diner --out sheet.png
+    python3 tools/review/ingame.py capybara --exe target/debug/vox_avatar --set diner --out sheet.png
 
-Needs a built block_avatar (release by default; a debug build works and takes less disk) and a
+Needs a built vox_avatar (release by default; a debug build works and takes less disk) and a
 display. On a Linux machine without one, with Mesa's software Vulkan:
 
     VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \\
@@ -34,7 +34,7 @@ def shot(exe, cid, out, set_, clip=None, at=0.0):
     try:
         # full body (framing 2), whatever the machine's own settings say
         (home / "avatar_settings.txt").write_text("framing=2\n")
-        env = dict(os.environ, BLOCK_AVATAR_HOME=str(home), BLOCK_AVATAR_NO_BROWSER="1")
+        env = dict(os.environ, VOX_AVATAR_HOME=str(home), VOX_AVATAR_NO_BROWSER="1")
         args = [str(exe), "--no-browser", "--port", "7790", "--ask-port", "7791", "--model", f"models/{cid}.glb",
                 "--snapshot", str(out), "--snapshot-set", set_]
         if clip:
@@ -62,11 +62,11 @@ def main():
         sys.exit(__doc__)
     cid = a[0]
     opt = lambda k, d: a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else d
-    exe = Path(opt("--exe", ROOT / "target/release/block_avatar"))
+    exe = Path(opt("--exe", ROOT / "target/release/vox_avatar"))
     set_ = opt("--set", "diner")
     out = Path(opt("--out", ROOT / "docs/avatar" / f"{cid}-ingame.png"))
     if not exe.exists():
-        sys.exit(f"build the app first: cargo build --release -p block_avatar ({exe} is missing)")
+        sys.exit(f"build the app first: cargo build --release -p vox_avatar ({exe} is missing)")
     own = info(cid)["own"]
     shots = [("Standing", None, 0.0)] + [(c["name"], c["name"], round(c["seconds"] * 0.55, 2)) for c in own]
     tmp = Path(tempfile.mkdtemp(prefix="avatar-shots-"))
