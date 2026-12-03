@@ -6,6 +6,7 @@ import gettingStarted from "../../../../../docs/help/getting-started.md" with { 
 import controls from "../../../../../docs/help/controls.md" with { type: "text" };
 import voice from "../../../../../docs/help/voice.md" with { type: "text" };
 import building from "../../../../../docs/help/building.md" with { type: "text" };
+import blocksAndCircuits from "../../../../../docs/help/blocks-and-circuits.md" with { type: "text" };
 import worlds from "../../../../../docs/help/worlds.md" with { type: "text" };
 import accounts from "../../../../../docs/help/accounts.md" with { type: "text" };
 import avatar from "../../../../../docs/help/avatar.md" with { type: "text" };
@@ -38,6 +39,7 @@ export const pages: HelpDoc[] = [
   doc("controls.md", "controls", controls),
   doc("voice.md", "voice", voice),
   doc("building.md", "building", building),
+  doc("blocks-and-circuits.md", "blocks-and-circuits", blocksAndCircuits),
   doc("worlds.md", "worlds", worlds),
   doc("accounts.md", "accounts", accounts),
   doc("avatar.md", "avatar", avatar),
