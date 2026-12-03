@@ -359,6 +359,9 @@ Proposals live in `docs/design/`. Read the relevant one before large changes:
 - [signed-packs.md](docs/design/signed-packs.md) (built, release 0.4.0): every asset set as a signed,
   data-only pack (Ed25519, `vox-pack-v1`, BLAKE3-addressed files) that worlds name and any host
   serves; directory-listed publishers, the official key offline; the `vox-pack` tool; phases R1-R8.
+- [support-bundles.md](docs/design/support-bundles.md) (proposed): a small zip a player can save or send after a crash
+  (build, machine, GPU, backtrace, scrubbed log tails), for the desktop client, the browser, the launcher and
+  the servers; private storage, never in the public issue; symbols; phases S1-S6.
 
 Decisions that are hard to undo are in [docs/decisions](docs/decisions/README.md) (ADRs 0001-0008; 0003 is accepted and built, 0004 and 0008 built:
 simulation in the octree, BSN scenes, Lua triggers, seamless transitions, traversing servers,
