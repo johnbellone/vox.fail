@@ -36,7 +36,21 @@
 # only, since the yard's eaves are two blocks thick and vox-core::icicle hangs icicles only under
 # a single block with open sky above it; the camera looks up from the ground), wet (Wet 16 on the
 # burnt scene's 5 by 5 grass patch at x 6 to 10, and Wet 8 on the patch beside it at x 11 to 15:
-# the wet look on the tops, level 3 and level 2, with the dry grass next to them).
+# the wet look on the tops, level 3 and level 2, with the dry grass next to them), shapes (no
+# weather and no states: one of each shaped block kind on the grass at x 16 to 29, z -4 to -1,
+# a few blocks south-east of the camera at x 15, z -9, which looks south-east over the patch (the
+# metal box at x 10 to 13 is west of its line of sight). Stairs run from z -1 up to z -4,
+# facing south so their high side is north (a stair's front is its low side, shape.rs), on
+# stone bricks; then bottom and top slabs, a glass pane row, a fence row of four posts two tall,
+# a cobblestone wall row, a red carpet patch, a double door (x 23 hinged low, x 24 high) two
+# tall, a trapdoor, a gate, and a 3-long dirt path. The scene fails if the client or server log names
+# a block the palette does not have, so a name typo in the layout shows up here), charged (no weather
+# and no states: a stone block on the grass at x 18, z -2 with a lever ON on its top
+# (`lever_lever_u_on`), four wires east of it, and a switch lamp at x 23; a generator at x 18, z -4
+# with a switch lamp beside it at x 19. Nothing is stored: the server solves the circuit on its
+# ticks, and the picture is taken 5 s after the world is drawn (VOX_SCREENSHOT_AFTER), so the lamps
+# have charged. Like the
+# shapes scene, it fails on an unknown block name in either log).
 #
 # Ground snow: the weather keeps a cover per column (vox-core::weather, snowpack: cold rain adds
 # to it, air above 0.5 C melts it). The shader (assets/shaders/block.wesl) whitens every
@@ -65,6 +79,8 @@ shots=(
   "snow|none|snow|1800|8|time:12;fly;goto:-10:9:-8;camera:first;look:-6:-8"
   "icicles|none|snow|1800|8|time:12;fly;goto:33:0:-12;camera:first;look:-24.5:19"
   "wet|wet|off|120|3|time:12;goto:8:0:-9;camera:first;look:180:-50"
+  "shapes|none|off|120|3|time:12;goto:15:0:-9;camera:first;look:-131:-35"
+  "charged|none|off|120|5|time:12;goto:15:0:-8;camera:first;look:-132:-30"
 )
 
 # SHOTS (one shot a line, in the same form) replaces the list: for trying out views
@@ -246,6 +262,38 @@ if weather != "off":
 if scene == "icicles":
     # a one-block shelf to hang icicles from (see the scenes above)
     d["boxes"].append({"block": "planks", "from": [34, 9, -19], "to": [37, 9, -16]})
+if scene == "shapes":
+    # the shaped blocks on the grass (its top is y -1), at y 0 and up, x 16 to 29, z -4 to -1.
+    # Names are the palette's variant names (shape.rs variant_name). The stairs climb north from
+    # z -1: step k (z = -1 - k) sits at y k, with stone bricks under it.
+    cells = []
+    for k in range(4):
+        z = -1 - k
+        cells += [[16, y, z, "stone_bricks"] for y in range(k)]
+        cells.append([16, k, z, "stone_bricks_stairs_s_bottom"])
+    cells += [[18, 0, -1, "planks_slab_bottom"], [19, 0, -1, "planks_slab_bottom"], [20, 0, -1, "planks_slab_top"]]
+    cells += [[x, 0, -2, "glass_pane"] for x in range(18, 21)]
+    cells += [[x, y, -3, "planks_fence"] for x in range(18, 22) for y in range(2)]
+    cells += [[x, 0, -4, "cobblestone_wall"] for x in range(18, 21)]
+    cells += [[x, 0, z, "cloth_red_carpet"] for x in range(23, 26) for z in (-2, -1)]
+    for y in range(4):
+        cells.append([23, y, -4, "planks_door_n_shut_low"])
+        cells.append([24, y, -4, "planks_door_n_shut_high"])
+    cells.append([26, 0, -2, "planks_trapdoor_n_bottom_shut"])
+    cells.append([26, 0, -4, "planks_gate_n_shut"])
+    cells += [[x, 0, -1, "dirt_path"] for x in range(27, 30)]
+    d.setdefault("blocks", []).extend(cells)
+if scene == "charged":
+    # a circuit on the grass (its top is y -1), in the open at x 18 to 23, z -4 to -2. The lever is ON
+    # and stands on the stone under it, so its variant is `u` (the top of the block below, shape.rs).
+    d.setdefault("blocks", []).extend([
+        [18, 0, -2, "stone"],
+        [18, 1, -2, "lever_lever_u_on"],
+        *[[x, 1, -2, "wire_wire"] for x in range(19, 23)],
+        [23, 1, -2, "switch_lamp"],
+        [18, 0, -4, "generator"],
+        [19, 0, -4, "switch_lamp"],
+    ])
 json.dump(d, open(dst, "w"))
 PY
 }
@@ -300,6 +348,10 @@ run_scene() {
   problems="$(grep -ci 'problem\|panic\|error' "$scratch/$name.client.log" || true)"
   echo "  client log lines with problem, panic or error: $problems (copied to $out/state_$name.client.log)"
   cp "$scratch/$name.client.log" "$out/state_$name.client.log"
+  if [[ "$name" == shapes || "$name" == charged ]] && grep -qi 'unknown block\|no block called\|no such block' "$scratch/$name.client.log" "$scratch/$name.server.log"; then
+    echo "  $name: a log names a block the palette does not have" >&2
+    return 1
+  fi
   grep -i 'bad state\|left out\|problem\|panic\|error' "$scratch/$name.server.log" | head -n 5 >&2 || true
 }
 

@@ -1463,4 +1463,39 @@ mod tests {
         assert!(field.is_empty_tile([1, 0, 0]), "premise: back to air");
         assert!(i.take_paced(100.0, 10.0, &mut field).iter().all(|(k, _, _)| *k != [1, 0, 0]), "never sent, so not sent empty");
     }
+
+    /// A shape variant counts as its base in a far tile (block-catalogue.md, section 7): a stair
+    /// in a cube of planks makes the same tile as planks, and a cube of panes is a cube of glass
+    /// (clear). The classes are the palette's, with its variants.
+    #[test]
+    fn a_variant_is_its_base_in_a_far_tile() {
+        let blocks = include_str!("../../../data/blocks.json");
+        let names = vox_core::palette_names_with(blocks, include_str!("../../../data/shapes.json")).unwrap();
+        let classes = Classes::from_palette(&names, blocks).unwrap();
+        let id = |n: &str| names.iter().position(|m| m == n).unwrap() as u16 + 1;
+        let (planks, stairs, glass, pane) = (id("planks"), id("planks_stairs_n_bottom"), id("glass"), id("glass_pane"));
+        // a 32 block cube of `block` at the tile's corner, with `one` in its middle
+        let tile_of_cube = |block: u16, one: Option<u16>| {
+            let mut w = World::new(BOUNDS, names.len() as u16);
+            for x in 100..132 {
+                for y in 0..32 {
+                    for z in 100..132 {
+                        w.set([x, y, z], block);
+                    }
+                }
+            }
+            if let Some(b) = one {
+                w.set([115, 10, 115], b);
+            }
+            let mut field = FarField::default();
+            field.ensure([0, 0, 0], |k| w.chunk(k), ys(), &classes, 1);
+            field.tiles.remove(&[0, 0, 0]).unwrap().tile
+        };
+        let stair = tile_of_cube(planks, Some(stairs));
+        assert_eq!(stair.lookup([115, 10, 115]), planks, "a stair reads as its planks");
+        assert_eq!(stair.encode(9), tile_of_cube(planks, None).encode(9), "the same tile as planks");
+        assert!(classes.is_clear(pane), "a pane stays clear");
+        assert_eq!(tile_of_cube(pane, None).lookup([115, 10, 115]), glass, "a pane cube is glass in the far field");
+        assert_eq!(tile_of_cube(pane, None).encode(9), tile_of_cube(glass, None).encode(9));
+    }
 }

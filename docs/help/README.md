@@ -6,6 +6,7 @@ Player help for Vox: how to get in, play, build and get out of trouble.
 - [Controls](controls.md): moving, building, the block and emote wheels, and the menus.
 - [Voice](voice.md): talking and hearing others, nearby or in your raid party.
 - [Building](building.md): placing and breaking blocks together with others.
+- [Blocks and circuits](blocks-and-circuits.md): block families, shapes, doors and levers, charge, and what reacts.
 - [The editor](editor.md): changing a world in place, with portals, props and undo.
 - [Worlds](worlds.md): Limbo, the yard, the islands, the Dark Sea, orbit and the Crypt, and the
   doorways between them.

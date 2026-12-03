@@ -1,9 +1,9 @@
 ---
 type: Architecture
 title: World Wire Protocol (PROTOCOL = 17)
-description: "The message set between a world server and its players, how it is encoded, and what each protocol version added (12: streaming by view; 15: content packs; 17: triggers and ToServer::Use)."
+description: "The message set between a world server and its players, how it is encoded, and what each protocol version added (12: streaming by view; 15: content packs; 17: triggers, ToServer::Use, ToServer::UseBlock, signed packs in Welcome, Charged)."
 tags: [architecture, protocol, networking, postcard]
-generated: { by: agent/mcp, at: "2026-12-03T10:21:57Z" }
+generated: { by: agent/mcp, at: "2026-12-03T15:16:27Z" }
 status: stable
 governance: constraint
 code_refs: [crates/vox-core/src/wire.rs, crates/vox-world/src/proto.rs]
@@ -96,7 +96,7 @@ From the history comment on `PROTOCOL` in `wire.rs`:
 - **14**: box fills and rights (`ToServer::Fill`, `ToClient::FillDone`, `ToClient::Rights`).
 - **15**: content packs (`ToClient::Packs`, `PackRef`, a trailing `packs` list on `Travel` and `Prepare`; a hard bump).
 - **16**: respawning (`ToServer::Respawn`).
-- **17**: scripting (ADR 0003): `Component::Trigger` (clients store triggers but never run them), `ToServer::Use { prop }` (sent once per press on a prop within reach; the server checks reach and a 4-a-second use bucket and raises `use` events), `EntityWhy::NoSuchScript`.
+- **17**: scripting (ADR 0003): `Component::Trigger` (clients store triggers but never run them), `ToServer::Use { prop }` (sent once per press on a prop within reach; the server checks reach and a 4-a-second use bucket and raises `use` events), `EntityWhy::NoSuchScript`. Also under 17 (unreleased together, owner 2026-12-03): the block catalogue and signed packs: `ToClient::Welcome` gains a trailing `signed_packs` list (`PackUse`, checked by `sane_signed_packs`), `ToServer::UseBlock { id, cell }` (index 15, after `Use`: a lever, door, gate, trapdoor or button used; the server checks reach, rights and the edit rate), `state::Kind::Charged` (6), and the reserved players `CIRCUIT_PLAYER` (u32::MAX - 2), `REACTION_PLAYER` (u32::MAX - 3) and `SCRIPT_PLAYER` (u32::MAX - 4).
 
 # Related Concepts
 - [Decision: The World Editor](../decisions/world-editor.md): why the entity messages exist

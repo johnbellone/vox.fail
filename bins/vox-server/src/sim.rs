@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use vox_art::grow::Species;
+use vox_core::reaction::{Table, Where};
 use vox_core::state::Kind;
 use vox_core::world::{Cell, ChunkKey, World};
 
@@ -26,10 +27,17 @@ pub const MAX_BURNING: usize = 16_384;
 /// A whole block's depth of snow, in 1/16 of a block: the most any block holds (`snow_hold`).
 const SNOW_LAYER: u8 = 16;
 /// A cell whose `Wet` is at least this (a quarter of a block) cannot catch fire, from a spread or a
-/// lit match (docs/design/block-state.md §4).
+/// lit match (docs/design/block-state.md §4). The default: `Rules` reads the shipped table's row.
 pub const WET_NO_CATCH: u16 = 4;
-/// A burning cell whose `Wet` reaches this (half a block) goes out, as if rain had put it out.
+/// A burning cell whose `Wet` reaches this (half a block) goes out, as if rain had put it out. The
+/// default: `Rules` reads the shipped table's row.
 pub const WET_OUT: u16 = 8;
+/// The row of `data/reactions.json` that carries `WET_OUT` (`near` `self` `wet` minimum). Fire owns
+/// the row: the reactions engine skips it (`reactions.rs`), and fire does the going out itself.
+pub const WET_OUT_ROW: &str = "water_puts_out_fire";
+/// The row that carries `WET_NO_CATCH`. The schema cannot say "prevent", so the row is a threshold
+/// carrier: fire reads its `wet` minimum, the engine skips it, and its `then` is never run.
+pub const WET_NO_CATCH_ROW: &str = "wet_blocks_fire";
 
 /// The six faces, then the four above-diagonals: the cells fire can reach from a burning cell.
 const REACH: [[i32; 3]; 10] = [
@@ -146,22 +154,37 @@ pub struct Rules {
     snow: Vec<u8>,
     /// index = block id: how wet the block's top gets, in 1/16 of a block (`soak` times 16; 0: none)
     soak: Vec<u8>,
+    /// index = block id: its tags from `data/blocks.json` (see `tags`); read by the reactions engine
+    tags: Vec<Vec<String>>,
+    /// fire's `Wet` thresholds: the constants, or the shipped table's values (`take_wet_thresholds`)
+    wet_no_catch: u16,
+    wet_out: u16,
 }
 
 impl Rules {
     /// The rules for a palette (`palette[i]` is block `i + 1`). `blocks_json` is `data/blocks.json`;
     /// when it is missing or doesn't parse, the built-in defaults are used (leaves, logs and planks
     /// burn; water is the block named "water").
+    // the server builds its rules with `from_palette_with` (the packs' blocks are in them); this form
+    // is the one the tests use, with no packs
+    #[cfg(test)]
     pub fn from_palette(palette: &[String], blocks_json: Option<&str>) -> Rules {
+        Rules::from_palette_with(palette, blocks_json, &[])
+    }
+
+    /// As [`Rules::from_palette`], with the block definitions of the packs a world opened: each
+    /// is named `<pack>:<name>` (signed-packs.md section 7; `packs::Resolved::blocks`). They are
+    /// read after the base file, so a base name keeps its own rules.
+    pub fn from_palette_with(palette: &[String], blocks_json: Option<&str>, packs: &[serde_json::Value]) -> Rules {
         let parsed: Option<serde_json::Value> = blocks_json.and_then(|t| serde_json::from_str(t).ok());
-        let blocks: &[serde_json::Value] = parsed
+        let base: &[serde_json::Value] = parsed
             .as_ref()
             .and_then(|v| v.get("blocks"))
             .and_then(|b| b.as_array())
             .map_or(&[], |a| a.as_slice());
         // the first entry with a name wins, as the palette's own reader takes it
         let mut by_name: HashMap<&str, &serde_json::Value> = HashMap::new();
-        for b in blocks {
+        for b in base.iter().chain(packs) {
             if let Some(name) = b.get("name").and_then(|n| n.as_str()) {
                 by_name.entry(name).or_insert(b);
             }
@@ -172,17 +195,27 @@ impl Rules {
         let mut fire_block = 0;
         let mut snow = vec![0u8; palette.len() + 1];
         let mut soak = vec![0u8; palette.len() + 1];
+        let mut tags: Vec<Vec<String>> = vec![Vec::new(); palette.len() + 1];
+        // the base names, for a variant's base (`shape::base_of_any`)
+        let bases: Vec<String> = by_name.keys().map(|k| (*k).to_string()).collect();
         for (i, name) in palette.iter().enumerate() {
             let id = i + 1;
-            let entry = by_name.get(name.as_str()).copied();
+            // a variant of a shape family (`planks_stairs_n_bottom`) takes its base's rules, so
+            // it burns, soaks and holds snow as its base does; a name in blocks.json is its own base
+            let base = if by_name.contains_key(name.as_str()) {
+                name.as_str()
+            } else {
+                vox_core::shape::base_of_any(name, &bases).unwrap_or(name.as_str())
+            };
+            let entry = by_name.get(base).copied();
             burn[id] = match entry.and_then(|e| e.get("burn")) {
                 // a `burn` entry that doesn't read is no burn at all, not the default
                 Some(b) => parse_burn(b),
-                None => default_burn(name),
+                None => default_burn(base),
             };
             water[id] = match entry {
                 Some(e) => e.get("liquid").and_then(|l| l.as_bool()).unwrap_or(false),
-                None => name == "water",
+                None => base == "water",
             };
             // flame is read as the clients read it (`flame` in blocks.json), so the server and the
             // clients place the same plants
@@ -190,12 +223,45 @@ impl Rules {
             skip_root[id] = water[id] || flame;
             snow[id] = entry.and_then(|e| e.get("snow_hold")).and_then(parse_snow_hold).unwrap_or(0);
             soak[id] = entry.and_then(|e| e.get("soak")).and_then(parse_soak).unwrap_or(0);
+            // the tags the file gives; `burnable` is implied by a burn (the file lists it too, but a
+            // burn alone must make a block burnable, so a rule reading tags never misses one)
+            let mut block_tags: Vec<String> = entry
+                .and_then(|e| e.get("tags"))
+                .and_then(|t| t.as_array())
+                .map(|a| a.iter().filter_map(|t| t.as_str()).map(str::to_string).collect())
+                .unwrap_or_default();
+            if burn[id].is_some() && !block_tags.iter().any(|t| t == "burnable") {
+                block_tags.push("burnable".to_string());
+            }
+            tags[id] = block_tags;
             if name == "fire" {
                 fire_block = id as u16;
                 burn[id] = None;
             }
         }
-        Rules { burn, water, skip_root, fire_block, snow, soak }
+        Rules { burn, water, skip_root, fire_block, snow, soak, tags, wet_no_catch: WET_NO_CATCH, wet_out: WET_OUT }
+    }
+
+    /// Fire's `Wet` at which a cell cannot catch fire (`WET_NO_CATCH` unless the table says otherwise).
+    pub fn wet_no_catch(&self) -> u16 {
+        self.wet_no_catch
+    }
+
+    /// Fire's `Wet` at which a burning cell goes out (`WET_OUT` unless the table says otherwise).
+    pub fn wet_out(&self) -> u16 {
+        self.wet_out
+    }
+
+    /// Take the two thresholds from the fire rows of the reaction table. A row that is missing, or
+    /// that does not check `self` for `wet`, keeps its constant, so a world with no such rows runs
+    /// as before.
+    pub fn take_wet_thresholds(&mut self, table: &Table) {
+        if let Some(v) = wet_min(table, WET_OUT_ROW) {
+            self.wet_out = v;
+        }
+        if let Some(v) = wet_min(table, WET_NO_CATCH_ROW) {
+            self.wet_no_catch = v;
+        }
     }
 
     /// How block `block` burns; `None` when it doesn't (air, stone, the hearth, anything unknown).
@@ -218,6 +284,16 @@ impl Rules {
     /// `data/blocks.json` times 16, rounded. 0 for none (air, and blocks with no `soak`).
     pub fn soak_hold(&self, block: u16) -> u8 {
         self.soak.get(usize::from(block)).copied().unwrap_or(0)
+    }
+
+    /// The tags of block `block`: the file's `tags`, read by the base name, so a variant has its
+    /// base's. `burnable` is added for any block with a burn. Empty for air and for a block the
+    /// file does not name.
+    pub fn tags(&self, block: u16) -> &[String] {
+        match self.tags.get(usize::from(block)) {
+            Some(t) => t.as_slice(),
+            None => &[],
+        }
     }
 
     /// The blocks a plant's root scan passes over: liquid and flame, as the clients' `top_root`
@@ -333,10 +409,23 @@ fn ignition_value(tick: u64, burn: Burn, seed: u32, cell: Cell) -> u16 {
 /// The burn of the block at `cell` when fire can take it: a burnable block that is not burnt
 /// out. A block with `Char` above 0 (a log or plank fire has gone through) does not catch again.
 fn burnable(world: &World, rules: &Rules, cell: Cell) -> Option<Burn> {
-    if world.state(cell, Kind::Char) > 0 || world.state(cell, Kind::Wet) >= WET_NO_CATCH {
+    if world.state(cell, Kind::Char) > 0 || world.state(cell, Kind::Wet) >= rules.wet_no_catch() {
         return None;
     }
     rules.burn(world.get(cell))
+}
+
+/// The `wet` minimum of row `id`'s `near` check, when the row checks `self` for `wet`; `None`
+/// otherwise (no such row, or another check).
+pub fn wet_min(table: &Table, id: &str) -> Option<u16> {
+    let row = table.rows.iter().find(|r| r.id == id)?;
+    let s = row.near.pred.state?;
+    (s.kind == Kind::Wet && row.near.at == Where::SelfCell).then_some(s.min)
+}
+
+/// Is `id` a row that fire owns (its `WET_*` rows)? The reactions engine skips these.
+pub fn owns_row(id: &str) -> bool {
+    id == WET_OUT_ROW || id == WET_NO_CATCH_ROW
 }
 
 /// The cell at `c` moved by `d`.
@@ -543,7 +632,7 @@ impl Fire {
 
                 // wet enough goes out without a roll; otherwise the column scan happens only when it
                 // rains, so dry weather never asks `exposed`
-                let soaked = world.state(cell, Kind::Wet) >= WET_OUT;
+                let soaked = world.state(cell, Kind::Wet) >= rules.wet_out();
                 if soaked || (e.rain_tenths >= 5 && exposed(cell) && roll(seed, tick, cell, 2) < 80) {
                     rained.push(cell);
                     rain_changes.push(Change::Clear { cell });
@@ -557,7 +646,7 @@ impl Fire {
                 let e = *env_cache.entry(key).or_insert_with(|| env(key));
 
                 // rain reaches the root, the cell above the anchor; a soaked anchor goes out as well
-                let soaked = world.state(anchor, Kind::Wet) >= WET_OUT;
+                let soaked = world.state(anchor, Kind::Wet) >= rules.wet_out();
                 if soaked || (e.rain_tenths >= 5 && exposed(offset(anchor, [0, 1, 0])) && roll(seed, tick, anchor, 2) < 80) {
                     rained_plants.push(anchor);
                     rain_changes.push(Change::Clear { cell: anchor });
@@ -658,7 +747,7 @@ impl Fire {
                         || kindled.plants.contains_key(&anchor)
                         || dice.world.state(anchor, Kind::Burning) != 0
                         || dice.world.state(anchor, Kind::PlantChar) != 0
-                        || dice.world.state(anchor, Kind::Wet) >= WET_NO_CATCH
+                        || dice.world.state(anchor, Kind::Wet) >= dice.rules.wet_no_catch()
                     {
                         continue;
                     }
@@ -677,13 +766,16 @@ impl Fire {
     /// Light the grown plant whose anchor is `anchor`, lit by `account`, as a fire that burns for
     /// `burn` (see [`plant_burn`]). Returns the change to apply. Refused when it is already
     /// burning, charred (`PlantChar` above 0), or the set is full.
-    pub fn ignite_plant(&mut self, anchor: Cell, account: Option<u64>, world: &World, burn: Burn, tick: u64, seed: u32) -> Option<Change> {
+    // Why: the callers sit in world.rs, outside this file, and `Fire` keeps neither the tick nor the
+    // seed, so a struct for them would change those callers too. Eight arguments read clearly here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ignite_plant(&mut self, anchor: Cell, account: Option<u64>, world: &World, rules: &Rules, burn: Burn, tick: u64, seed: u32) -> Option<Change> {
         if self.plants.contains_key(&anchor)
             || self.total() >= MAX_BURNING
             || world.get(anchor) == 0
             || world.state(anchor, Kind::PlantChar) != 0
             || world.state(anchor, Kind::Burning) != 0
-            || world.state(anchor, Kind::Wet) >= WET_NO_CATCH
+            || world.state(anchor, Kind::Wet) >= rules.wet_no_catch()
         {
             return None;
         }
@@ -778,6 +870,48 @@ mod tests {
 
     fn rules() -> Rules {
         Rules::from_palette(&palette(), Some(BLOCKS))
+    }
+
+    #[test]
+    fn tags_come_from_the_file_and_variants_inherit_them() {
+        let names = vox_core::palette_names_with(BLOCKS, SHAPES).unwrap();
+        let at = |n: &str| (names.iter().position(|x| x == n).unwrap() + 1) as u16;
+        let r = Rules::from_palette(&names, Some(BLOCKS));
+        let has = |b: u16, t: &str| r.tags(b).iter().any(|x| x == t);
+        assert!(has(at("planks"), "burnable"));
+        assert!(has(at("planks_stairs_n_bottom"), "burnable"), "a stair takes its base's tags");
+        assert!(!has(at("stone"), "burnable"), "stone does not burn");
+        assert!(has(at("magma"), "heat"));
+        assert!(has(at("water"), "liquid") && has(at("water"), "conducts"));
+        assert!(has(at("snow"), "cold") && has(at("ice"), "cold") && has(at("dense_ice"), "cold"));
+        assert!(has(at("iron_block"), "metal") && has(at("wire"), "conducts"));
+        assert!(r.tags(0).is_empty(), "air has no tags");
+    }
+
+    #[test]
+    fn burn_implies_burnable_without_the_tag() {
+        let json = r#"{"blocks":[{"name":"x","top":"x","burn":{"ticks":30,"spread":50,"leaves":"char"}}]}"#;
+        let r = Rules::from_palette(&["x".to_string()], Some(json));
+        assert_eq!(r.tags(1), &["burnable".to_string()][..]);
+    }
+
+    const SHAPES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/shapes.json"));
+
+    #[test]
+    fn a_planks_stair_burns_as_planks_does() {
+        // the palette a world uses: the bases, then their shape variants (block-catalogue.md, section 7)
+        let names = vox_core::palette_names_with(BLOCKS, SHAPES).unwrap();
+        let at = |n: &str| (names.iter().position(|x| x == n).unwrap() + 1) as u16;
+        let r = Rules::from_palette(&names, Some(BLOCKS));
+        let planks = r.burn(at("planks"));
+        assert!(planks.is_some(), "planks burn");
+        assert_eq!(r.burn(at("planks_stairs_n_bottom")), planks);
+        assert_eq!(r.burn(at("planks_slab_top")), planks);
+        assert_eq!(r.burn(at("stone_stairs_e_top")), None, "stone does not burn");
+        // holds and soaks come from the base too
+        assert!(r.soak_hold(at("stone")) > 0, "stone soaks in blocks.json");
+        assert_eq!(r.soak_hold(at("stone_slab_bottom")), r.soak_hold(at("stone")));
+        assert_eq!(r.snow_hold(at("birch_planks_slab_bottom")), r.snow_hold(at("birch_planks")));
     }
 
     fn new_world() -> World {
@@ -1168,10 +1302,10 @@ mod tests {
         world.set(anchor, id("dirt"));
         let burn = plant_burn(Species::Oak).unwrap();
         world.set_state(anchor, Kind::Wet, WET_NO_CATCH).unwrap();
-        assert!(Fire::new().ignite_plant(anchor, None, &world, burn, 0, SEED).is_none(), "a wet anchor lit");
+        assert!(Fire::new().ignite_plant(anchor, None, &world, &rules, burn, 0, SEED).is_none(), "a wet anchor lit");
         world.set_state(anchor, Kind::Wet, 0).unwrap();
         let mut fire = Fire::new();
-        let lit = fire.ignite_plant(anchor, None, &world, burn, 0, SEED).unwrap();
+        let lit = fire.ignite_plant(anchor, None, &world, &rules, burn, 0, SEED).unwrap();
         apply(&mut world, &[lit]);
         world.set_state(anchor, Kind::Wet, WET_OUT).unwrap();
         let changes = tick_once(&mut world, &mut fire, &rules, 1, SEED, Env::dry(), &|_: Cell| true, &allow);
@@ -1365,6 +1499,32 @@ mod tests {
         }
         let charred = fake.plants.iter().filter(|(a, _, _)| world.state(*a, Kind::PlantChar) > 0).count();
         (encode_world(&world), changed, refused, charred)
+    }
+
+    #[test]
+    fn wet_thresholds_come_from_the_shipped_table() {
+        const REACTIONS: &str = include_str!("../../../data/reactions.json");
+        let mut names = vox_core::palette_names(BLOCKS).unwrap();
+        names.push("air".to_string());
+        let tags: Vec<String> = ["burnable", "heat", "cold", "liquid", "metal", "conducts"].iter().map(|s| s.to_string()).collect();
+        let table = Table::parse(REACTIONS, &names, &tags).unwrap();
+        assert_eq!(wet_min(&table, WET_OUT_ROW), Some(WET_OUT), "the shipped water row is not WET_OUT");
+        assert_eq!(wet_min(&table, WET_NO_CATCH_ROW), Some(WET_NO_CATCH), "the shipped wet row is not WET_NO_CATCH");
+        let mut r = rules();
+        r.take_wet_thresholds(&table);
+        assert_eq!((r.wet_out(), r.wet_no_catch()), (WET_OUT, WET_NO_CATCH));
+        // a table without the rows keeps the constants
+        let mut none = rules();
+        none.take_wet_thresholds(&Table { rows: Vec::new() });
+        assert_eq!((none.wet_out(), none.wet_no_catch()), (WET_OUT, WET_NO_CATCH));
+        // the value in the table is the one fire reads
+        let moved = REACTIONS.replace("\"min\": 8", "\"min\": 9");
+        assert_ne!(moved, REACTIONS, "the test's edit did not apply");
+        let table = Table::parse(&moved, &names, &tags).unwrap();
+        let mut r = rules();
+        r.take_wet_thresholds(&table);
+        assert_eq!(r.wet_out(), 9, "fire does not read the table's threshold");
+        assert_eq!(r.wet_no_catch(), WET_NO_CATCH);
     }
 
     #[test]
@@ -1643,7 +1803,7 @@ mod tests {
         // a's crown is at x 2 and b's at x 4: one air cell between them, within a block of both
         let fake = Fake { plants: vec![(a, Some(oak()), column_above(a, 3)), (b, Some(oak()), vec![[4, 10, 0], [4, 11, 0], [4, 12, 0]])] };
         let mut fire = Fire::new();
-        let lit = fire.ignite_plant(a, None, &world, oak(), 0, SEED).unwrap();
+        let lit = fire.ignite_plant(a, None, &world, &rules, oak(), 0, SEED).unwrap();
         apply(&mut world, &[lit]);
         let mut reached = None;
         for tick in 1..=120 {
@@ -1664,7 +1824,7 @@ mod tests {
         ground(&mut world, anchor);
         let fake = Fake { plants: vec![(anchor, Some(oak()), column_above(anchor, 3))] };
         let mut fire = Fire::new();
-        let lit = fire.ignite_plant(anchor, None, &world, oak(), 0, SEED).unwrap();
+        let lit = fire.ignite_plant(anchor, None, &world, &rules, oak(), 0, SEED).unwrap();
         apply(&mut world, &[lit]);
         let mut out_at = None;
         for tick in 1..=200 {
@@ -1691,7 +1851,7 @@ mod tests {
             ground(&mut world, anchor);
             let fake = Fake { plants: vec![(anchor, Some(oak()), column_above(anchor, 3))] };
             let mut fire = Fire::new();
-            let lit = fire.ignite_plant(anchor, None, &world, oak(), 0, SEED).unwrap();
+            let lit = fire.ignite_plant(anchor, None, &world, &rules, oak(), 0, SEED).unwrap();
             apply(&mut world, &[lit]);
             let mut out = false;
             for tick in 1..=60 {
@@ -1741,7 +1901,7 @@ mod tests {
         world.set_state(anchor, Kind::PlantChar, 255).unwrap();
         let fake = Fake { plants: vec![(anchor, Some(oak()), column_above(anchor, 3))] };
         let mut fire = Fire::new();
-        assert!(fire.ignite_plant(anchor, None, &world, oak(), 0, SEED).is_none(), "lit by ignite_plant");
+        assert!(fire.ignite_plant(anchor, None, &world, &rules, oak(), 0, SEED).is_none(), "lit by ignite_plant");
         world.set([0, 10, 0], id("log"));
         let lit = fire.ignite([0, 10, 0], None, &world, &rules, 0, SEED).unwrap();
         apply(&mut world, &[lit]);

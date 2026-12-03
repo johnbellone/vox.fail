@@ -6,8 +6,10 @@
 //!   whether it's see-through (glass) or glows (lamp).
 //! - **Tiles** (`assets/blocks/tiles/`): a 128 x 128 colour PNG per tile, a `.height.png` for its
 //!   bumps and, for lamps, a `.glow.png`. `tools/assets/build_blocks.py` draws the built-in ones; any
-//!   tile can be repainted (keep it wrapping). At start they're packed into one atlas, with the
-//!   bumps turned into a normal map and the roughness into a roughness map.
+//!   tile can be repainted (keep it wrapping). At start the ones a face still names (glass, water
+//!   and fire) are packed into one atlas, with the bumps turned into a normal map and the roughness
+//!   into a roughness map. A face named as a material (`data/materials.json`) is drawn from the
+//!   material arrays and needs no tile.
 //! - **Levels** (`data/levels/<name>.json`, or `levels/` in your files folder): boxes of blocks.
 //!   A level is a set like the built-in ones: `set:yard`.
 //!
@@ -26,6 +28,8 @@ use bevy::{
 };
 use serde::Deserialize;
 
+use crate::materials::MaterialIndex;
+
 /// Tile size in pixels, and the wrapped border around each tile in the atlas (so mipmaps and
 /// filtering don't pick up the neighbouring tile).
 pub const TILE: usize = 128;
@@ -34,6 +38,18 @@ const CELL: usize = TILE + 2 * PAD;
 const COLS: usize = 8;
 /// mip levels: down to 8 x 8 per tile, where the border is still half a pixel
 const MIPS: u32 = 5;
+
+/// A variant of a working block (`with_variants`): the base it is a variant of, its family, and the
+/// sound a toggle into it plays (`works_sound.rs`).
+#[derive(Clone, Debug)]
+pub struct Work {
+    /// the base block's name in data/blocks.json
+    pub base: String,
+    /// the family: door, trapdoor, gate, lever, button or plate
+    pub family: String,
+    /// under assets/; None for a state that is silent (a button or plate coming back up)
+    pub sound: Option<&'static str>,
+}
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct BlockDef {
@@ -72,6 +88,98 @@ pub struct BlockDef {
     /// how much rain it drinks, 0-1: what it doesn't stands in puddles in its dips
     #[serde(default)]
     pub soak: f32,
+    /// the material's name in the material index (`materials::MaterialIndex`): the slot of every
+    /// face whose own name (`top`, `side`, ...) is not itself a material
+    #[serde(default)]
+    pub material: Option<String>,
+    /// a colour (rgb) multiplied into the material's colour, so one photo can serve several
+    /// blocks; nothing reads it yet
+    #[serde(default)]
+    pub tint: Option<[f32; 3]>,
+    /// labels the server's rules read (`sim::Rules::tags`); a variant has its base's
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// the block wheel's group (`natural`, `stone`, `wood`, ...): its pages hold only blocks of
+    /// one group, and a block without one comes first
+    #[serde(default)]
+    pub group: Option<String>,
+    /// not on the block wheel (`wheel::all_pages`): a block the rules make and a player does not
+    /// pick, such as the wet dirt a reaction turns a dirt top into. It can still be placed by id.
+    #[serde(default)]
+    pub hidden: bool,
+    /// a shape variant's shape (`vox_core::shape`); None for a base block, and for a variant the
+    /// built-in shapes do not give one (gate). Not in the file: `Palette::load` sets it.
+    #[serde(skip)]
+    pub shape: Option<vox_core::shape::Shape>,
+    /// the connecting family of a variant (fence, wall, pane, stairs), whose shape depends on its
+    /// four neighbours (`vox_core::shape::connect`); None for everything else. Not in the file:
+    /// `with_variants` sets it.
+    #[serde(skip)]
+    pub connect: Option<vox_core::shape::Connect>,
+    /// a gate (a door in a fence): fences beside it reach out to it, though its own shape does not
+    /// change. Not in the file: `with_variants` sets it
+    #[serde(skip)]
+    pub gate: bool,
+    /// a block a player can use (`ToServer::Use`): a door, trapdoor or gate variant, or a name
+    /// `data/works.json` lists as a toggle. Not in the file: `with_variants` and `Palette::load`
+    /// set it.
+    #[serde(skip)]
+    pub usable: bool,
+    /// a working block's variant: its base and family, and the sound a toggle into it plays. None
+    /// for other blocks. Not in the file: `with_variants` sets it.
+    #[serde(skip)]
+    pub work: Option<Work>,
+}
+
+/// Appends the shape variants to the bases, in the order `vox_core::palette_names_with` gives
+/// them: each is a copy of its base's definition under the variant's name, with its shape. The
+/// base names are the ones `vox_core` checks the file against, so the ids agree with the server's.
+fn with_variants(bases: Vec<BlockDef>, shapes: &str) -> Result<Vec<BlockDef>, String> {
+    let names: Vec<String> = bases.iter().map(|d| d.name.clone()).collect();
+    let families = vox_core::shape::Families::parse(shapes, &names)?;
+    let all = vox_core::shape::expand(&names, &families);
+    let mut defs = bases;
+    for name in all.iter().skip(names.len()) {
+        let v = vox_core::shape::variant_of(name, &families, &names).ok_or_else(|| format!("{name}: not a variant"))?;
+        // a base's index in `names` is its index in `defs`: both are in data/blocks.json order
+        let at = names.iter().position(|n| n == v.base).ok_or_else(|| format!("{name}: no base {}", v.base))?;
+        let mut def = defs[at].clone();
+        def.name = name.clone();
+        def.shape = vox_core::shape::shape_of_variant(v.family, &v.key);
+        def.connect = vox_core::shape::Connect::of_variant(v.family, &v.key);
+        def.gate = v.family == "gate";
+        // reset from the base, which is never usable itself
+        def.usable = v.family == "door" || v.family == "trapdoor" || v.family == "gate";
+        // a toggle into a door, gate, trapdoor or lever is heard on either state; a button or plate
+        // only when it goes down, not when it comes back up
+        let family = v.family.to_string();
+        let sound = match family.as_str() {
+            "door" | "trapdoor" | "gate" => Some("sounds/door_creak.wav"),
+            "lever" => Some("sounds/lever_click.wav"),
+            "button" => v.key.ends_with("pressed").then_some("sounds/button_click.wav"),
+            "plate" => v.key.ends_with("pressed").then_some("sounds/thud.wav"),
+            _ => None,
+        };
+        def.work = Some(Work { base: v.base.to_string(), family, sound });
+        defs.push(def);
+    }
+    Ok(defs)
+}
+
+/// Marks the blocks `data/works.json` lists as toggles usable. The file is
+/// `{"version":1,"toggles":[["a","b"]]}`: each pair is the two states of one block. A name the
+/// palette lacks is an error, so the two files cannot drift apart without saying so.
+fn mark_toggles(defs: &mut [BlockDef], text: &str) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Works {
+        toggles: Vec<[String; 2]>,
+    }
+    let w: Works = serde_json::from_str(text).map_err(|e| format!("works.json: {e}"))?;
+    for name in w.toggles.iter().flatten() {
+        let d = defs.iter_mut().find(|d| &d.name == name).ok_or_else(|| format!("works.json: {name} is not a block"))?;
+        d.usable = true;
+    }
+    Ok(())
 }
 
 fn rough() -> f32 {
@@ -103,22 +211,10 @@ pub const MISSING_NAME: &str = "(missing)";
 
 /// A def that draws the missing block's tile on every face.
 fn missing_def(name: &str) -> BlockDef {
-    BlockDef {
-        name: name.to_string(),
-        top: MISSING_TILE.to_string(),
-        side: None,
-        bottom: None,
-        side_covered: None,
-        roughness: rough(),
-        metallic: 0.0,
-        bump: one(),
-        glass: false,
-        liquid: false,
-        flame: false,
-        glow: 0.0,
-        relief: 0.0,
-        soak: 0.0,
-    }
+    // through serde, so every other field takes the default a block file gives it
+    let mut def: BlockDef = serde_json::from_value(serde_json::json!({ "name": "", "top": MISSING_TILE })).expect("a name and a top make a block");
+    def.name = name.to_string();
+    def
 }
 
 /// The block types, by index (0 is "air").
@@ -130,24 +226,53 @@ pub struct Palette {
 impl Palette {
     pub fn load(path: &Path) -> Result<Palette, String> {
         let text = crate::files::read_string(path).ok_or_else(|| format!("{}: can't read it", path.display()))?;
-        let f: BlocksFile = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        // data/shapes.json and data/works.json beside blocks.json, when they are there
+        let shapes = crate::files::read_string(&path.with_file_name("shapes.json"));
+        let works = crate::files::read_string(&path.with_file_name("works.json"));
+        Palette::from_texts(&text, shapes.as_deref(), works.as_deref()).map_err(|e| format!("{}: {e}", path.display()))
+    }
+    /// The palette from the texts of `blocks.json`, and of `shapes.json` (the variants after the
+    /// bases) and `works.json` (the toggles) when given: what [`Palette::load`] reads from the files
+    /// beside `blocks.json`.
+    pub fn from_texts(text: &str, shapes: Option<&str>, works: Option<&str>) -> Result<Palette, String> {
+        let f: BlocksFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
         // every size measured in blocks is worked out for vox_core::BLOCK_M
-        let size = vox_core::block_size(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let size = vox_core::block_size(text)?;
         debug_assert_eq!(size, f.block_size);
-        Ok(Palette { size, defs: f.blocks })
+        let mut defs = f.blocks;
+        if let Some(shapes) = shapes {
+            defs = with_variants(defs, shapes)?;
+        }
+        if let Some(works) = works {
+            mark_toggles(&mut defs, works)?;
+        }
+        Ok(Palette { size, defs })
     }
     /// The palette of a world's merged blocks (`vox_core::pack::merge`): one def for every id, so
-    /// a def's index is its id. A hole (a `""` name: an id in no required pack's range) becomes a
-    /// def that draws the missing block. Pack tiles are named `<pack>:<tile>` here, so two packs
-    /// (or a pack and the base) can each have a `brick`. A merged list that has a hole or a pack
-    /// block also gets one last def, [`MISSING_NAME`], which [`Palette::missing`] finds; a base-only
-    /// list stays exactly the base palette.
+    /// a def's index is its id. A base name (the expanded palette, bases and shape variants) takes
+    /// its def from [`Palette::load`] of `data/blocks.json` beside the game's files, so a variant
+    /// keeps its shape, toggle and work as the client's own palette has them. A hole (a `""` name:
+    /// an id in no required pack's range) becomes a def that draws the missing block. A pack's block
+    /// reads its own entry, and its tiles are named `<pack>:<tile>` here, so two packs (or a pack and
+    /// the base) can each have a `brick`. A merged list that has a hole or a pack block also gets
+    /// one last def, [`MISSING_NAME`], which [`Palette::missing`] finds; a base-only list stays
+    /// exactly the base palette.
     pub fn merged(merged: &vox_core::pack::Merged) -> Result<Palette, String> {
         let size = vox_core::block_size(&merged.blocks_json)?;
+        let base = Palette::load(&crate::files::base().join("data/blocks.json"))?;
+        let mut by_name: HashMap<&str, &BlockDef> = HashMap::with_capacity(base.defs.len());
+        for d in &base.defs {
+            by_name.entry(d.name.as_str()).or_insert(d);
+        }
         let top: serde_json::Value = serde_json::from_str(&merged.blocks_json).map_err(|e| format!("the merged blocks: {e}"))?;
         let list = top.get("blocks").and_then(|b| b.as_array()).ok_or("the merged blocks have no blocks array")?;
         let mut defs = Vec::with_capacity(list.len() + 1);
-        for entry in list {
+        for (i, entry) in list.iter().enumerate() {
+            // the names and the entries are in id order (`merged.names[i]` is id `i + 1`)
+            if let Some(d) = merged.names.get(i).and_then(|n| by_name.get(n.as_str())) {
+                defs.push((*d).clone());
+                continue;
+            }
             let mut def: BlockDef = serde_json::from_value(entry.clone()).or_else(|e| {
                 // a hole is `{ "name": "" }`: no tiles to name
                 if entry.get("name").and_then(|n| n.as_str()) == Some("") { Ok(missing_def("")) } else { Err(format!("the merged blocks: {e}")) }
@@ -186,6 +311,48 @@ impl Palette {
     }
     pub fn def(&self, id: u16) -> Option<&BlockDef> {
         self.defs.get((id as usize).checked_sub(1)?)
+    }
+    /// The shape of a variant. None for a base block, and for a variant with no shape (see
+    /// [`BlockDef::shape`]).
+    pub fn shape(&self, id: u16) -> Option<&vox_core::shape::Shape> {
+        self.def(id)?.shape.as_ref()
+    }
+    /// The connecting kind of a variant (see [`BlockDef::connect`]); None for other blocks.
+    pub fn connect(&self, id: u16) -> Option<vox_core::shape::Connect> {
+        self.def(id)?.connect
+    }
+    /// What a block counts as beside a connecting one (`vox_core::shape::Neighbour`): a connecting
+    /// block, a full solid cube, or None for air, see-through and liquid blocks, and any other
+    /// shape. A glass pane is a connecting block, so it is checked before the see-through test.
+    pub fn neighbour(&self, id: u16) -> Option<vox_core::shape::Neighbour> {
+        let d = self.def(id)?;
+        if let Some(c) = d.connect {
+            return Some(vox_core::shape::Neighbour::Block(c));
+        }
+        // a fence reaches a gate as it reaches another fence (a gate is a door in a fence)
+        if d.gate {
+            return Some(vox_core::shape::Neighbour::Block(vox_core::shape::Connect::Fence));
+        }
+        if d.glass || d.liquid || d.flame {
+            return None;
+        }
+        match &d.shape {
+            Some(s) if !s.is_full() => None,
+            _ => Some(vox_core::shape::Neighbour::Cube),
+        }
+    }
+    /// The shape of block `id` in a cell whose four horizontal neighbours have the ids `around`
+    /// (north, east, south, west: `vox_core::shape::Facing::ALL`). A connecting block takes its arms
+    /// and corners from them; any other block has its own shape ([`Palette::shape`]). `around` is
+    /// only called for a connecting block, so the caller reads the world only where it must.
+    pub fn shape_around(&self, id: u16, around: impl FnOnce() -> [u16; 4]) -> Option<&vox_core::shape::Shape> {
+        match self.connect(id) {
+            Some(kind) => {
+                let nb = around().map(|n| self.neighbour(n));
+                Some(vox_core::shape::connect(kind, nb))
+            }
+            None => self.shape(id),
+        }
     }
     /// Every tile name used, in a fixed order.
     pub fn tiles(&self) -> Vec<String> {
@@ -305,9 +472,10 @@ impl TileSources {
 /// come to about 140 MB; more would also pass what a browser's GPU takes.
 pub const MAX_TILES: usize = 256;
 
-/// A palette's atlas from its tile sources, tiles in `Palette::tiles` order.
-pub fn atlas_of(pal: &Palette, sources: &TileSources) -> Result<Atlas, String> {
-    let names = pal.tiles();
+/// A palette's atlas from its tile sources, tiles in `Palette::tiles` order. A face that names a
+/// material (`materials`) is drawn from the material arrays and has no tile here.
+pub fn atlas_of(pal: &Palette, sources: &TileSources, materials: &MaterialIndex) -> Result<Atlas, String> {
+    let names: Vec<String> = pal.tiles().into_iter().filter(|t| materials.slot(t).is_none()).collect();
     if names.len() > MAX_TILES {
         return Err(format!("{} tiles; the atlas holds at most {MAX_TILES}", names.len()));
     }
@@ -324,9 +492,9 @@ pub struct Built {
 /// Builds a world's palette and atlas from its merged names and blocks (the Welcome's base names
 /// and each required pack's at its offset) and the tile folders. This is the part of
 /// [`Blocks::rebuild`] that needs no GPU, and what its tests feed.
-pub fn build_world(merged: &vox_core::pack::Merged, sources: &TileSources) -> Result<Built, String> {
+pub fn build_world(merged: &vox_core::pack::Merged, sources: &TileSources, materials: &MaterialIndex) -> Result<Built, String> {
     let palette = Palette::merged(merged)?;
-    let atlas = atlas_of(&palette, sources)?;
+    let atlas = atlas_of(&palette, sources, materials)?;
     Ok(Built { palette, atlas })
 }
 
@@ -348,6 +516,34 @@ pub struct Atlas {
 /// Which block a tile belongs to first (for its roughness, metal and bump depth).
 fn owner<'a>(pal: &'a Palette, tile: &str) -> Option<&'a BlockDef> {
     pal.defs.iter().find(|d| d.top == tile || d.side() == tile || d.bottom() == tile)
+}
+
+/// The material index, from `data/materials.json` under `base`. Empty (and noted) when the file is
+/// missing or does not read: the material arrays then fall back to one dummy layer.
+pub fn read_index(base: &Path) -> MaterialIndex {
+    match crate::files::read_string(&base.join("data/materials.json")) {
+        Some(text) => MaterialIndex::parse(&text).unwrap_or_else(|e| {
+            crate::note!("[blocks] {e}");
+            MaterialIndex::empty()
+        }),
+        None => MaterialIndex::empty(),
+    }
+}
+
+/// The palette and its atlas, from `base`, as `setup` builds them. A tile is read only when its name
+/// is not a material: a material's face is drawn from the material arrays, so it needs no tile.
+/// What is left (glass, water and fire, and any legacy name) goes into the atlas.
+pub fn load_palette_atlas(base: &Path, index: &MaterialIndex) -> Result<(Palette, Atlas), String> {
+    let pal = Palette::load(&base.join("data/blocks.json"))?;
+    let dir = base.join("assets/blocks/tiles");
+    let tiles = pal
+        .tiles()
+        .into_iter()
+        .filter(|t| index.slot(t).is_none())
+        .map(|t| load_tile(&dir, &t).map(|px| (t, px)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let atlas = build_atlas(&pal, &tiles);
+    Ok((pal, atlas))
 }
 
 pub fn build_atlas(pal: &Palette, tiles: &[(String, TilePixels)]) -> Atlas {
@@ -464,9 +660,13 @@ pub fn tile_average(px: &TilePixels) -> [f32; 3] {
 }
 
 /// The far field's colour table, indexed by this palette's id: `[2 * id]` is the block's top
-/// colour, `[2 * id + 1]` its side colour (linear rgb, from `tile_average`). Alpha is the glow:
-/// the block's own `glow` strength (the near meshes' emissive is `glow` times the glow map). Id 0 (air) is zero, and so is any
-/// tile that can't be read (its error is noted).
+/// colour, `[2 * id + 1]` its side colour (linear rgb). Alpha is the glow: the block's own `glow`
+/// strength (the near meshes' emissive is `glow` times the glow map). Id 0 (air) is zero.
+///
+/// A face named as a material takes the material's `average` from the index (the faces the arrays
+/// draw). A name that is not a material is a legacy tile (glass, water and fire, whose meshes still
+/// draw the atlas): its tile's average, from its PNG. A tile that can't be read is zero (its error
+/// is noted). This reads the index from the game's data; `block_colours_with` takes it as given.
 pub fn block_colours(pal: &Palette, dir: &Path) -> Vec<[f32; 4]> {
     block_colours_from(pal, &TileSources { base: dir.to_path_buf(), packs: vec![] })
 }
@@ -474,9 +674,17 @@ pub fn block_colours(pal: &Palette, dir: &Path) -> Vec<[f32; 4]> {
 /// [`block_colours`] with a world's pack tile folders too. A hole's id, and ids past the palette,
 /// have the missing tile's colours or none; the far field never draws a hole by name.
 pub fn block_colours_from(pal: &Palette, sources: &TileSources) -> Vec<[f32; 4]> {
+    block_colours_with(pal, sources, &read_index(&crate::files::base()))
+}
+
+/// [`block_colours_from`] with the material index given.
+pub fn block_colours_with(pal: &Palette, sources: &TileSources, materials: &MaterialIndex) -> Vec<[f32; 4]> {
     let mut out = vec![[0.0f32; 4]; 2 * (pal.defs.len() + 1)];
     let mut seen: HashMap<String, Option<[f32; 3]>> = HashMap::new();
     let mut colour = |name: &str| -> Option<[f32; 3]> {
+        if let Some(row) = materials.slot(name).and_then(|s| materials.row(s)) {
+            return Some(row.average);
+        }
         if let Some(c) = seen.get(name) {
             return *c;
         }
@@ -590,17 +798,20 @@ const FACES: [(IVec3, Vec3, Vec3); 6] = [
 ];
 
 /// World chunks' packed vertex (20 bytes instead of 64): the position as usual (shadows and
-/// culling use it), the corner of the face's tile in the atlas as two 16-bit fractions, and one
-/// number holding the face (which of the six, so the shader can rebuild the normal and
-/// tangent), the corner's shading, and where the vertex is across the face in blocks (a merged
-/// face spans several; the fragment shader repeats the tile across it). See
-/// `shaders/block_vertex.wesl` and `shaders/block.wesl`.
-pub const ATTRIBUTE_BLOCK_UV: bevy::mesh::MeshVertexAttribute =
-    bevy::mesh::MeshVertexAttribute::new("BlockUv", 0x766f_7801, bevy::mesh::VertexFormat::Unorm16x2);
+/// culling use it), the face's material slot (its row in the material index, see
+/// `materials::MaterialIndex`; the shader reads the row's array layer from the table) as one u32,
+/// and one number holding the face (which of the six, so
+/// the shader can rebuild the normal and tangent), the corner's shading, and where the vertex is
+/// across the face (in blocks, or in sixteenths of a block on a shaped face: bit 5 of
+/// `ATTRIBUTE_BLOCK_FACE`; a merged face spans several blocks). See `shaders/block_vertex.wesl` and
+/// `shaders/block.wesl`. Its own id, so a mesh built the old way (`BlockUv`) never binds here.
+pub const ATTRIBUTE_BLOCK_SLOT: bevy::mesh::MeshVertexAttribute =
+    bevy::mesh::MeshVertexAttribute::new("BlockSlot", 0x766f_7803, bevy::mesh::VertexFormat::Uint32);
 /// Bits 0-2: the face (the order of `FACES`); bits 3-4: the wet level (0 dry, 1 to 3); bits
 /// 8-15: shading, 255 = full light; bits 16-21 and 22-27: the vertex's place across the face
-/// along u and v, in blocks; bits 28-31: the mood ([`with_mood`]): the char level in 28-29, a
-/// sky-exposed top in 30, snow in 31.
+/// along u and v, in blocks, or in sixteenths when bit 5 is set; bit 5: set for a shaped block's
+/// face, whose place is in sixteenths of a block; bit 6: charged (a lit face, [`CHARGED_BIT`]); bits
+/// 28-31: the mood ([`with_mood`]): the char level in 28-29, a sky-exposed top in 30, snow in 31.
 pub const ATTRIBUTE_BLOCK_FACE: bevy::mesh::MeshVertexAttribute =
     bevy::mesh::MeshVertexAttribute::new("BlockFace", 0x766f_7802, bevy::mesh::VertexFormat::Uint32);
 
@@ -624,11 +835,19 @@ pub fn pack_face(normal: [f32; 3], shade: f32) -> u32 {
 /// The face bits that hold the wet level (see [`with_mood`]).
 const WET_BITS: u32 = 0b11 << 3;
 
-/// `face` (from [`pack_face`]) with its mood set. The mood is six bits: bits 0-3 go to bits
-/// 28-31 (char in 0-1, a sky-exposed top in 2, snow in 3) and bits 4-5 (the wet level, 0 to 3)
-/// to face bits 3-4. The rest of the word is left alone.
+/// The face bit that means "charged": a lit face (`block.wesl` adds the glow). Bit 5 is the
+/// shaped flag, bits 6-7 are free; bit 6 is the one used.
+pub const CHARGED_BIT: u32 = 1 << 6;
+
+/// `face` (from [`pack_face`]) with its mood set. The mood is seven bits: bits 0-3 go to bits
+/// 28-31 (char in 0-1, a sky-exposed top in 2, snow in 3), bits 4-5 (the wet level, 0 to 3) to
+/// face bits 3-4, and bit 6 (charged) to face bit 6. Bit 7 is ignored. The rest of the word is
+/// left alone.
 pub fn with_mood(face: u32, mood: u8) -> u32 {
-    (face & 0x0FFF_FFFF & !WET_BITS) | u32::from(mood & 15) << 28 | u32::from((mood >> 4) & 3) << 3
+    (face & 0x0FFF_FFFF & !WET_BITS & !CHARGED_BIT)
+        | u32::from(mood & 15) << 28
+        | u32::from((mood >> 4) & 3) << 3
+        | u32::from((mood >> 6) & 1) << 6
 }
 
 #[derive(Default)]
@@ -640,9 +859,12 @@ pub struct MeshData {
     pub col: Vec<[f32; 4]>,
     pub idx: Vec<u32>,
     /// for the packed form: where the vertex is across the face, in blocks (0 to 32: a merged
-    /// face spans several), and the corner of its tile in the atlas
+    /// face spans several), and the face's material slot (see [`ATTRIBUTE_BLOCK_SLOT`])
     pub local: Vec<[u8; 2]>,
-    pub tile: Vec<[f32; 2]>,
+    pub slot: Vec<u32>,
+    /// for the packed form: whether the vertex's face is a shaped block's ([`Place::Cells`]), so
+    /// its `local` is in sixteenths of a block, not blocks
+    pub sub: Vec<bool>,
     /// for the packed form: the mood bits of each vertex's face (six bits, see [`with_mood`]);
     /// glass and water keep 0
     pub mood: Vec<u8>,
@@ -686,11 +908,9 @@ impl MeshData {
             .with_inserted_indices(Indices::U32(self.idx))
     }
 
-    /// The packed form for the world's solid blocks ([`ATTRIBUTE_BLOCK_UV`],
+    /// The packed form for the world's solid blocks ([`ATTRIBUTE_BLOCK_SLOT`],
     /// [`ATTRIBUTE_BLOCK_FACE`]), drawn with [`BlockMaterial`]. Only for axis-aligned block faces.
     pub fn into_packed_mesh(self) -> Mesh {
-        let tile: Vec<[u16; 2]> =
-            self.tile.iter().map(|[u, v]| [(u.clamp(0.0, 1.0) * 65535.0).round() as u16, (v.clamp(0.0, 1.0) * 65535.0).round() as u16]).collect();
         debug_assert_eq!(self.mood.len(), self.nrm.len(), "every face quad sets its mood");
         let face: Vec<u32> = self
             .nrm
@@ -699,7 +919,8 @@ impl MeshData {
             .zip(&self.local)
             .enumerate()
             .map(|(i, ((n, c), l))| {
-                let face = pack_face(*n, c[0]) | (l[0].min(63) as u32) << 16 | (l[1].min(63) as u32) << 22;
+                let sub = u32::from(self.sub.get(i).copied().unwrap_or(false));
+                let face = pack_face(*n, c[0]) | (l[0].min(63) as u32) << 16 | (l[1].min(63) as u32) << 22 | sub << 5;
                 with_mood(face, self.mood.get(i).copied().unwrap_or(0))
             })
             .collect();
@@ -707,7 +928,7 @@ impl MeshData {
         // its bounds, see `bounds`)
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
-            .with_inserted_attribute(ATTRIBUTE_BLOCK_UV, bevy::mesh::VertexAttributeValues::Unorm16x2(tile))
+            .with_inserted_attribute(ATTRIBUTE_BLOCK_SLOT, bevy::mesh::VertexAttributeValues::Uint32(self.slot))
             .with_inserted_attribute(ATTRIBUTE_BLOCK_FACE, face)
             .with_inserted_indices(Indices::U32(self.idx))
     }
@@ -764,17 +985,17 @@ pub struct Meshes {
     pub flame: MeshData,
 }
 
-pub fn mesh_level(cells: &HashMap<IVec3, u16>, pal: &Palette, rects: &HashMap<String, [f32; 4]>) -> Meshes {
+pub fn mesh_level(cells: &HashMap<IVec3, u16>, pal: &Palette, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> Meshes {
     let mut keys: Vec<(IVec3, u16)> = cells.iter().map(|(p, b)| (*p, *b)).collect();
     keys.sort_by_key(|(p, _)| (p.y, p.z, p.x));
-    mesh_cells(keys, |p| cells.get(&p).copied().unwrap_or(0), |_| 0, pal, rects, false)
+    mesh_cells(keys, |p| cells.get(&p).copied().unwrap_or(0), |_| 0, pal, rects, materials, false)
 }
 
 /// [`mesh_level`] for a level held as chunks ([`load_level_world`]). Faces come chunk by chunk
 /// (each in y, z, x order), not in one order over the whole level as `mesh_level`'s do: the
 /// same faces, listed differently. Every cell of a non-empty chunk is looked at, which costs
 /// more than a map of solid blocks for a thin level, but holds no map.
-pub fn mesh_world(world: &vox_core::World, pal: &Palette, rects: &HashMap<String, [f32; 4]>) -> Meshes {
+pub fn mesh_world(world: &vox_core::World, pal: &Palette, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> Meshes {
     let mut keys = world.keys();
     keys.sort_by_key(|k| (k.0[1], k.0[2], k.0[0]));
     let n = vox_core::CHUNK;
@@ -785,27 +1006,27 @@ pub fn mesh_world(world: &vox_core::World, pal: &Palette, rects: &HashMap<String
                 id => Some((IVec3::from(p), id)),
             })
     });
-    mesh_cells(cells, |p| world.get(p.to_array()), |_| 0, pal, rects, false)
+    mesh_cells(cells, |p| world.get(p.to_array()), |_| 0, pal, rects, materials, false)
 }
 
 /// [`mesh_level`] for some of a bigger world's blocks (a chunk): `cells` are the blocks to
 /// draw, `get` reads any block (0 = air), so faces and corner shading at the edges see the
 /// neighbours. With `merge`, neighbouring solid faces with the same tile and even light
-/// become one bigger face (for [`MeshData::into_packed_mesh`] and [`BlockMaterial`], whose
-/// shader repeats the tile across it); without, every face is its own (for the standard
-/// material).
+/// become one bigger face (for [`MeshData::into_packed_mesh`] and [`BlockMaterial`], which draws
+/// the slot's layer across it); without, every face is its own (for the standard material).
 pub fn mesh_cells(
     cells: impl IntoIterator<Item = (IVec3, u16)>,
     get: impl Fn(IVec3) -> u16,
-    // the mood of a block (its char, snow and wet level, see `with_mood`); only opaque faces read
+    // the mood of a block (its char, snow, wet and charged levels, see `with_mood`); only opaque faces read
     // it. A
     // top face also gets its sky-exposure bit here, from `get`.
     mood: impl Fn(IVec3) -> u8,
     pal: &Palette,
     rects: &HashMap<String, [f32; 4]>,
+    materials: &MaterialIndex,
     merge: bool,
 ) -> Meshes {
-    mesh_cells_with_tables(cells, get, mood, &MeshTables::new(pal, rects), merge)
+    mesh_cells_with_tables(cells, get, mood, &MeshTables::new(pal, rects, materials), merge)
 }
 
 /// [`mesh_cells`] with the palette's tables already built (see [`MeshTables`]): the same faces,
@@ -823,16 +1044,18 @@ pub fn mesh_cells_with_tables(
 /// [`mesh_cells_roofs`] from a palette and an atlas, building the tables (the reference test's
 /// form).
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn mesh_cells_with(
     cells: impl IntoIterator<Item = (IVec3, u16)>,
     get: impl Fn(IVec3) -> u16,
     mood: impl Fn(IVec3) -> u8,
     pal: &Palette,
     rects: &HashMap<String, [f32; 4]>,
+    materials: &MaterialIndex,
     merge: bool,
     roofs: bool,
 ) -> Meshes {
-    mesh_cells_roofs(cells, get, mood, &MeshTables::new(pal, rects), merge, roofs)
+    mesh_cells_roofs(cells, get, mood, &MeshTables::new(pal, rects, materials), merge, roofs)
 }
 
 /// [`mesh_cells_with_tables`], with `roofs` saying whether top faces get their sky-exposure bit.
@@ -847,11 +1070,23 @@ fn mesh_cells_roofs(
     roofs: bool,
 ) -> Meshes {
     // the neighbour checks read one byte a block (`flags`); the tiles are read per drawn face
-    let (flags, tiles) = (&tables.flags, &tables.tiles);
+    let (flags, tiles, shapes) = (&tables.flags, &tables.tiles, &tables.shapes);
+    let (connects, nbs) = (&tables.connects, &tables.nbs);
     let flag = |id: u16, bit: u8| flags.get(id as usize).is_some_and(|f| f & bit != 0);
     // see-through: glass and water
     let clear = |id: u16| flag(id, CLEAR);
     let liquid = |id: u16| flag(id, LIQUID);
+    // a side is covered when the block's shape covers it (`Shape::covers`); an id with no shape
+    // is a full cube, which covers all six
+    // a connecting block's shape depends on its neighbours, which this check does not read, so it
+    // covers no side here: its faces are still drawn box by box, and a neighbour's face it hides is
+    // drawn too (a stair's corner can leave its back open)
+    let covers = |id: u16, side: vox_core::shape::Side| {
+        if connects.get(id as usize).is_some_and(Option::is_some) {
+            return false;
+        }
+        shapes.get(id as usize).and_then(Option::as_ref).is_none_or(|s| s.covers(side))
+    };
     let solid_at = |p: IVec3| {
         let b = get(p);
         b != 0 && !clear(b)
@@ -873,14 +1108,26 @@ fn mesh_cells_roofs(
             continue;
         }
         let t = tiles[id as usize];
+        // a connecting block's shape is built from its four horizontal neighbours, read once here
+        let shape = match connects.get(id as usize).copied().flatten() {
+            Some(kind) => {
+                let around = [IVec3::NEG_Z, IVec3::X, IVec3::Z, IVec3::NEG_X].map(|d| nbs.get(get(p + d) as usize).copied().flatten());
+                Some(vox_core::shape::connect(kind, around))
+            }
+            None => shapes.get(id as usize).and_then(Option::as_ref),
+        };
         for (fi, (dir, udir, vdir)) in FACES.into_iter().enumerate() {
             let n = p + dir;
-            // hidden behind a solid block, or glass next to the same glass
-            match get(n) {
-                0 => {}
-                nb if !clear(nb) => continue,
-                nb if nb == id => continue,
-                _ => {}
+            // hidden behind a solid block that covers the side facing this one (the opposite face
+            // of `FACES` is `fi ^ 1`, and `Side::ALL` is in the same order), or glass next to the
+            // same glass. A shaped block's own faces are checked box by box, below.
+            let hidden = match get(n) {
+                0 => false,
+                nb if !clear(nb) => covers(nb, vox_core::shape::Side::ALL[fi ^ 1]),
+                nb => nb == id,
+            };
+            if hidden && shape.is_none() {
+                continue;
             }
             let tile = match dir {
                 IVec3::Y => t.top,
@@ -911,18 +1158,12 @@ fn mesh_cells_roofs(
                 0
             } else {
                 let open = dir == IVec3::Y && roofs && sky(p);
-                (mood(p) & 0b11_1011) | if open { 0b100 } else { 0 }
+                (mood(p) & 0b111_1011) | if open { 0b100 } else { 0 }
             };
             // only a top is wet (the shader darkens tops alone): a side keeps no wet level, so
             // sides of wet and dry blocks still merge
             if dir != IVec3::Y {
                 md &= !0b11_0000;
-            }
-            if merge && plain && ao.iter().all(|a| *a == ao[0]) {
-                // a candidate for merging: by its slice, and where it is across the face
-                let (u, v) = (p.as_vec3().dot(udir).round() as i32, p.as_vec3().dot(vdir).round() as i32);
-                patches.set(fi, p.as_vec3().dot(nrm).round() as i32, u, v, (r, ao[0], md));
-                continue;
             }
             let out = if f & LIQUID != 0 {
                 &mut m.water
@@ -931,6 +1172,36 @@ fn mesh_cells_roofs(
             } else {
                 &mut m.opaque
             };
+            if let Some(shape) = shape {
+                // a shaped block's faces never merge (they are few): each box gives its face toward
+                // `dir`, unless the face lies on this cell's edge and the neighbour covers that side.
+                // The corner shading is the full face's, from the cell in front (`ao`).
+                let origin = Vec3::from_array(std::array::from_fn(|a| if udir[a] < 0.0 || vdir[a] < 0.0 { 1.0 } else { 0.0 }));
+                let positive = dir.element_sum() > 0;
+                for b in shape.boxes() {
+                    let lo = Vec3::from_array(b.min().map(|v| f32::from(v) / 16.0));
+                    let hi = Vec3::from_array(b.max().map(|v| f32::from(v) / 16.0));
+                    let on_edge = if positive { nrm.dot(hi) == 1.0 } else { nrm.dot(lo) == 0.0 };
+                    if on_edge && hidden {
+                        continue;
+                    }
+                    let local = CORNERS.map(|c| box_corner(lo, hi, dir, udir, vdir, c));
+                    // each corner's place across the face, in sixteenths from the origin corner
+                    let place = local.map(|c| {
+                        let d = c - origin;
+                        [(d.dot(udir) * 16.0).round().clamp(0.0, 16.0) as u8, (d.dot(vdir) * 16.0).round().clamp(0.0, 16.0) as u8]
+                    });
+                    let corners = local.map(|c| (p.as_vec3() + c) * s);
+                    quad(out, corners, (dir, udir, vdir), r, Place::Cells(place), ao, md);
+                }
+                continue;
+            }
+            if merge && plain && ao.iter().all(|a| *a == ao[0]) {
+                // a candidate for merging: by its slice, and where it is across the face
+                let (u, v) = (p.as_vec3().dot(udir).round() as i32, p.as_vec3().dot(vdir).round() as i32);
+                patches.set(fi, p.as_vec3().dot(nrm).round() as i32, u, v, (r, ao[0], md));
+                continue;
+            }
             let top = (p.y as f32 + 1.0) * s;
             let centre = (p.as_vec3() + Vec3::splat(0.5) + nrm * 0.5) * s;
             let corners = CORNERS.map(|(cu, cv)| {
@@ -940,7 +1211,7 @@ fn mesh_cells_roofs(
                 }
                 c
             });
-            quad(out, corners, (dir, udir, vdir), r, [1, 1], ao, md);
+            quad(out, corners, (dir, udir, vdir), r, Place::Blocks([1, 1]), ao, md);
         }
     }
     // merge: the greedy way, row by row, each face as wide and then as tall as it can go. The
@@ -952,7 +1223,10 @@ fn mesh_cells_roofs(
         let Some((r, shade, md)) = patches.get(fi, slice, u0, v0) else { continue };
         let (dir, udir, vdir) = FACES[fi];
         let nrm = dir.as_vec3();
-        // faces merge only when tile, shade and mood (char, sky, snow, wet) all match
+        // faces merge only when slot, atlas rectangle, shade and mood (char, sky, snow, wet) all
+        // match: the rectangle decides the UVs of the standard mesh (the avatar's `into_mesh`, and
+        // glass), which stay on the atlas until P4.7, so a slot alone would join faces that draw
+        // differently
         let same = |u: i32, v: i32| patches.get(fi, slice, u, v).is_some_and(|(r2, s2, m2)| r2 == r && s2 == shade && m2 == md);
         let mut w = 1;
         while w < 32 && same(u0 + w, v0) {
@@ -982,17 +1256,42 @@ fn mesh_cells_roofs(
             corner(block(u1, v1), 1.0, 1.0),
             corner(block(u0, v1), -1.0, 1.0),
         ];
-        quad(&mut m.opaque, corners, (dir, udir, vdir), r, [w as u8, h as u8], [shade; 4], md);
+        quad(&mut m.opaque, corners, (dir, udir, vdir), r, Place::Blocks([w as u8, h as u8]), [shade; 4], md);
     }
     m
+}
+
+/// The corner of a box's face in cell units (0 to 1 on each axis) for `(cu, cv)` in [`CORNERS`]:
+/// along the normal it is the face's plane, across it the box's low or high end.
+fn box_corner(lo: Vec3, hi: Vec3, dir: IVec3, udir: Vec3, vdir: Vec3, (cu, cv): (f32, f32)) -> Vec3 {
+    let w = udir * cu + vdir * cv;
+    Vec3::from_array(std::array::from_fn(|a| {
+        if dir[a] > 0 {
+            hi[a]
+        } else if dir[a] < 0 || w[a] < 0.0 {
+            lo[a]
+        } else {
+            hi[a]
+        }
+    }))
 }
 
 /// A face's corners, as (u, v) signs: they go round the face in this order.
 const CORNERS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
 
-/// One face (`size` blocks across along u and v) into `out`: its corners in [`CORNERS`] order,
+/// Where a face's four vertices sit across it, for the packed mesh (see [`MeshData::local`]).
+#[derive(Clone, Copy)]
+enum Place {
+    /// a face `size` blocks across along u and v, from its low corner (a merged face spans several)
+    Blocks([u8; 2]),
+    /// a shaped block's face: each corner's place in sixteenths of a block, from the origin corner
+    /// of the face's texture (a whole block's corner, so every vertex agrees on it)
+    Cells([[u8; 2]; 4]),
+}
+
+/// One face (`place` across along u and v) into `out`: its corners in [`CORNERS`] order,
 /// counter-clockwise seen from outside, split along the brighter diagonal.
-fn quad(out: &mut MeshData, corners: [Vec3; 4], (dir, udir, vdir): (IVec3, Vec3, Vec3), r: [f32; 4], size: [u8; 2], ao: [f32; 4], mood: u8) {
+fn quad(out: &mut MeshData, corners: [Vec3; 4], (dir, udir, vdir): (IVec3, Vec3, Vec3), r: Tile, place: Place, ao: [f32; 4], mood: u8) {
     let nrm = dir.as_vec3();
     let base = out.pos.len() as u32;
     let w = if nrm.cross(udir).dot(vdir) >= 0.0 { 1.0 } else { -1.0 };
@@ -1000,10 +1299,15 @@ fn quad(out: &mut MeshData, corners: [Vec3; 4], (dir, udir, vdir): (IVec3, Vec3,
         out.pos.push(corners[k].to_array());
         out.nrm.push(nrm.to_array());
         out.tan.push([udir.x, udir.y, udir.z, w]);
-        out.uv.push([if cu < 0.0 { r[0] } else { r[2] }, if cv < 0.0 { r[1] } else { r[3] }]);
+        out.uv.push([if cu < 0.0 { r.rect[0] } else { r.rect[2] }, if cv < 0.0 { r.rect[1] } else { r.rect[3] }]);
         out.col.push([ao[k], ao[k], ao[k], 1.0]);
-        out.local.push([if cu < 0.0 { 0 } else { size[0] }, if cv < 0.0 { 0 } else { size[1] }]);
-        out.tile.push([r[0], r[1]]);
+        let local = match place {
+            Place::Blocks(size) => [if cu < 0.0 { 0 } else { size[0] }, if cv < 0.0 { 0 } else { size[1] }],
+            Place::Cells(c) => c[k],
+        };
+        out.local.push(local);
+        out.sub.push(matches!(place, Place::Cells(_)));
+        out.slot.push(r.slot);
         out.mood.push(mood);
     }
     // split the square along the brighter diagonal, so the shading doesn't zigzag
@@ -1054,9 +1358,9 @@ fn flags(pal: &Palette) -> Vec<u8> {
     out
 }
 
-/// What [`mesh_cells`] reads from a palette and its atlas: each id's flags and tiles, and the
-/// block size. Building them looks up four names for every block definition, so a caller that
-/// meshes many chunks builds them once (the app's [`Blocks`] holds them) and calls
+/// What [`mesh_cells`] reads from a palette, its atlas and its material index: each id's flags
+/// and tiles, and the block size. Building them looks up names for every block definition, so a
+/// caller that meshes many chunks builds them once (the app's [`Blocks`] holds them) and calls
 /// [`mesh_cells_with_tables`].
 pub struct MeshTables {
     size: f32,
@@ -1064,42 +1368,77 @@ pub struct MeshTables {
     flags: Vec<u8>,
     /// the [`tiles`], by id
     tiles: Vec<Tiles>,
+    /// each id's shape ([`Palette::shape`]); None is a full cube, and air has none
+    shapes: Vec<Option<vox_core::shape::Shape>>,
+    /// each id's connecting kind ([`Palette::connect`]); a connecting block's shape is built from
+    /// its neighbours in the mesher, not read from `shapes`
+    connects: Vec<Option<vox_core::shape::Connect>>,
+    /// each id as a neighbour of a connecting block ([`Palette::neighbour`])
+    nbs: Vec<Option<vox_core::shape::Neighbour>>,
 }
 
 impl MeshTables {
-    pub fn new(pal: &Palette, rects: &HashMap<String, [f32; 4]>) -> MeshTables {
-        MeshTables { size: pal.size, flags: flags(pal), tiles: tiles(pal, rects) }
+    pub fn new(pal: &Palette, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> MeshTables {
+        let shapes = std::iter::once(None).chain((1..=pal.defs.len()).map(|id| pal.shape(id as u16).cloned())).collect();
+        let connects = std::iter::once(None).chain((1..=pal.defs.len()).map(|id| pal.connect(id as u16))).collect();
+        let nbs = std::iter::once(None).chain((1..=pal.defs.len()).map(|id| pal.neighbour(id as u16))).collect();
+        MeshTables { size: pal.size, flags: flags(pal), tiles: tiles(pal, rects, materials), shapes, connects, nbs }
     }
 }
 
-/// The atlas rectangles of one block's tiles (see [`tiles`]).
+/// One face's tile: its material slot (its row in the material index, which the packed mesh draws) and its rectangle
+/// in the atlas. The rectangle stays because the glass, water and flame meshes are still drawn
+/// with the atlas (their UVs are its corners).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Tile {
+    slot: u32,
+    rect: [f32; 4],
+}
+
+/// The [`Tile`]s of one block (see [`tiles`]).
 #[derive(Clone, Copy, Default)]
 struct Tiles {
     /// `None` where the atlas has no such tile (the face is not drawn)
-    top: Option<[f32; 4]>,
-    bottom: Option<[f32; 4]>,
-    side: Option<[f32; 4]>,
+    top: Option<Tile>,
+    bottom: Option<Tile>,
+    side: Option<Tile>,
     /// the sides under a solid block (`side_covered`); `None` when the block has none
-    covered: Option<Option<[f32; 4]>>,
+    covered: Option<Option<Tile>>,
 }
 
-/// The [`Tiles`] of every id, in the same index as [`flags`]: air's are empty.
-fn tiles(pal: &Palette, rects: &HashMap<String, [f32; 4]>) -> Vec<Tiles> {
-    let rect = |t: &str| rects.get(t).copied();
+/// The [`Tiles`] of every id, in the same index as [`flags`]: air's are empty. A face takes the
+/// slot of its face name when that name is a material in the index (grass: a grass top, dirt
+/// sides); otherwise the block's `material` slot; otherwise slot 0. A face is drawn when the
+/// atlas has its tile or its name is a material; a material with no atlas tile has a zero rect.
+/// The glass, water and flame meshes read the rect (they are drawn from the atlas). The solid
+/// meshes are packed for [`BlockMaterial`] and read only the slot, so a material's zero rect never
+/// reaches them. `setup` builds the atlas from the face names that are not materials, so glass,
+/// water and fire, which keep their tiles, never meet a zero rect; a hand-built `rects` could.
+fn tiles(pal: &Palette, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> Vec<Tiles> {
     let mut out = vec![Tiles::default()];
     for d in &pal.defs {
+        let block_slot = d.material.as_deref().and_then(|m| materials.slot(m)).unwrap_or(0);
+        let tile = |t: &str| {
+            let named = materials.slot(t);
+            let slot = named.unwrap_or(block_slot);
+            match (rects.get(t), named) {
+                (Some(&rect), _) => Some(Tile { slot, rect }),
+                (None, Some(_)) => Some(Tile { slot, rect: [0.0; 4] }),
+                (None, None) => None,
+            }
+        };
         out.push(Tiles {
-            top: rect(d.top.as_str()),
-            bottom: rect(d.bottom()),
-            side: rect(d.side()),
-            covered: d.side_covered.as_deref().map(rect),
+            top: tile(d.top.as_str()),
+            bottom: tile(d.bottom()),
+            side: tile(d.side()),
+            covered: d.side_covered.as_deref().map(tile),
         });
     }
     out
 }
 
-/// The faces waiting to be merged: per (face, slice, patch of u and v) a dense grid of (tile
-/// rectangle, shade), `None` where there is no face. Patches exist only where faces do, so an
+/// The faces waiting to be merged: per (face, slice, patch of u and v) a dense grid of (tile,
+/// shade, mood), `None` where there is no face. Patches exist only where faces do, so an
 /// unbounded level (`mesh_level`) costs what its faces cost.
 #[derive(Default)]
 struct Patches {
@@ -1113,8 +1452,8 @@ struct Patches {
 }
 
 type PatchKey = (usize, i32, i32, i32);
-/// A face waiting to be merged: its tile rectangle, its shade and its mood.
-type Face = ([f32; 4], f32, u8);
+/// A face waiting to be merged: its tile, its shade and its mood.
+type Face = (Tile, f32, u8);
 
 impl Patches {
     /// The key of the patch holding (u, v), and the cell within it.
@@ -1196,7 +1535,13 @@ impl Drop for Patches {
 pub struct Blocks {
     pub palette: Option<Palette>,
     pub rects: HashMap<String, [f32; 4]>,
-    /// the [`MeshTables`] of `palette` and `rects`, built with them (`rebuild` rebuilds both)
+    /// the material index (`data/materials.json`; empty when it is missing), which names each
+    /// block's slot
+    pub materials: MaterialIndex,
+    /// the material arrays every rebuild draws with (built once at start from the index)
+    pub arrays: Arrays,
+    /// the [`MeshTables`] of `palette`, `rects` and `materials`, built with them (`rebuild`
+    /// rebuilds them)
     pub tables: Option<MeshTables>,
     pub solid: Handle<StandardMaterial>,
     pub glass: Handle<StandardMaterial>,
@@ -1219,10 +1564,20 @@ struct Drawing {
     water: Handle<WaterMaterial>,
 }
 
-/// The five GPU images of an atlas and the materials that use them.
+/// The material arrays the world's blocks draw with (`BlockExt`), made once at start.
+#[derive(Clone, Default)]
+pub struct Arrays {
+    pub colour: Handle<Image>,
+    pub normal: Handle<Image>,
+    pub data: Handle<Image>,
+    pub table: Handle<Image>,
+}
+
+/// The GPU images of an atlas, and the materials that use them and the material arrays.
 fn draw_with(
     pal: &Palette,
     a: Atlas,
+    arrays: &Arrays,
     images: &mut Assets<Image>,
     mats: &mut Assets<StandardMaterial>,
     block_mats: &mut Assets<BlockMaterial>,
@@ -1233,7 +1588,6 @@ fn draw_with(
     let normal = images.add(image(a.normal, w, h, TextureFormat::Rgba8Unorm));
     let rough = images.add(image(a.rough, w, h, TextureFormat::Rgba8Unorm));
     let glow = images.add(image(a.glow, w, h, TextureFormat::Rgba8UnormSrgb));
-    let height = images.add(image(a.heights, w, h, TextureFormat::Rgba8Unorm));
     let glow_k = pal.defs.iter().map(|d| d.glow).fold(0.0, f32::max).max(1.0);
     let solid = mats.add(StandardMaterial {
         base_color_texture: Some(colour.clone()),
@@ -1245,18 +1599,29 @@ fn draw_with(
         emissive: LinearRgba::rgb(glow_k, glow_k, glow_k),
         ..default()
     });
+    // no textures in the standard material: the arrays (`BlockExt`) carry them, and a texture
+    // here would be sampled with the world UVs by Bevy's own path. block.wesl's arrays path takes
+    // each block's glow from the table (texel (1, slot), alpha) and ignores the emissive below,
+    // which is only the palette's largest glow.
     let world_solid = block_mats.add(BlockMaterial {
-        base: mats.get(&solid).cloned().unwrap_or_default(),
+        base: StandardMaterial {
+            perceptual_roughness: 1.0,
+            metallic: 1.0,
+            emissive: LinearRgba::rgb(glow_k, glow_k, glow_k),
+            ..default()
+        },
         extension: BlockExt {
             // crevices up to 7% of a block deep, 12 steps
             params: Vec4::new(0.09, 14.0, TILE as f32, 0.0),
-            atlas: Vec4::new(w as f32, h as f32, CELL as f32, PAD as f32),
-            height,
             // none until a world asks for it (`outdoors::relief_to_blocks`)
             relief: Vec4::new(0.0, pal.size, f32::INFINITY, 0.0),
             relief_at: UVec4::ZERO,
             water: Vec4::ZERO,
             snow: 0.0,
+            colour_array: arrays.colour.clone(),
+            normal_array: arrays.normal.clone(),
+            data_array: arrays.data.clone(),
+            table: arrays.table.clone(),
         },
     });
     let water = water_mats.add(WaterMaterial {
@@ -1306,9 +1671,9 @@ impl Blocks {
         block_mats: &mut Assets<BlockMaterial>,
         water_mats: &mut Assets<WaterMaterial>,
     ) -> Result<(), String> {
-        let Built { palette, atlas } = build_world(merged, &sources)?;
-        let (d, rects) = draw_with(&palette, atlas, images, mats, block_mats, water_mats);
-        self.tables = Some(MeshTables::new(&palette, &rects));
+        let Built { palette, atlas } = build_world(merged, &sources, &self.materials)?;
+        let (d, rects) = draw_with(&palette, atlas, &self.arrays, images, mats, block_mats, water_mats);
+        self.tables = Some(MeshTables::new(&palette, &rects, &self.materials));
         self.status = format!("{} blocks", merged.names.iter().filter(|n| !n.is_empty()).count());
         self.palette = Some(palette);
         self.rects = rects;
@@ -1342,25 +1707,45 @@ pub fn setup(
 ) {
     let base = crate::files::base();
     let sources = TileSources::base_only();
-    let made = (|| -> Result<(Palette, Atlas), String> {
-        let pal = Palette::load(&base.join("data/blocks.json"))?;
-        let atlas = atlas_of(&pal, &sources)?;
-        Ok((pal, atlas))
-    })();
-    let (palette, rects, solid, glass, world_solid, water, status) = match made {
+    // the material index, read first: a face may name a material instead of an atlas tile
+    // (block-catalogue.md P4), and such a face needs no tile PNG
+    let index = read_index(&base);
+    // the material arrays from the fallback PNGs (P2). Without the index or a PNG: one dummy
+    // layer, and a note says why. They stay for every rebuild: a world's packs add atlas tiles.
+    let built = crate::materials::build_fallback_arrays(&index, &base.join("assets/blocks/materials")).unwrap_or_else(|e| {
+        crate::note!("[blocks] {e}");
+        crate::materials::dummy_arrays()
+    });
+    let arrays = Arrays {
+        colour: images.add(built.colour),
+        normal: images.add(built.normal),
+        data: images.add(built.data),
+        table: images.add(built.table),
+    };
+    let made = load_palette_atlas(&base, &index);
+    let (palette, rects, solid, glass, world_solid, water, status, materials) = match made {
         Ok((pal, a)) => {
-            let (d, rects) = draw_with(&pal, a, &mut images, &mut mats, &mut block_mats, &mut water_mats);
+            let (d, rects) = draw_with(&pal, a, &arrays, &mut images, &mut mats, &mut block_mats, &mut water_mats);
             let n = pal.defs.len();
-            (Some(pal), rects, d.solid, d.glass, d.world_solid, d.water, format!("{n} blocks"))
+            (Some(pal), rects, d.solid, d.glass, d.world_solid, d.water, format!("{n} blocks"), index)
         }
         Err(e) => {
             crate::note!("[blocks] {e}");
-            (None, HashMap::new(), Handle::default(), Handle::default(), Handle::default(), Handle::default(), format!("Blocks unavailable: {e}"))
+            (
+                None,
+                HashMap::new(),
+                Handle::default(),
+                Handle::default(),
+                Handle::default(),
+                Handle::default(),
+                format!("Blocks unavailable: {e}"),
+                MaterialIndex::empty(),
+            )
         }
     };
     let flame = flame_mats.add(FlameMaterial { params: Vec4::new(3.2, 0.0, 0.0, 0.0) });
-    let tables = palette.as_ref().map(|p| MeshTables::new(p, &rects));
-    commands.insert_resource(Blocks { palette, rects, tables, solid, glass, world_solid, water, flame, status, sources, generation: 0 });
+    let tables = palette.as_ref().map(|p| MeshTables::new(p, &rects, &materials));
+    commands.insert_resource(Blocks { palette, rects, materials, arrays, tables, solid, glass, world_solid, water, flame, status, sources, generation: 0 });
 }
 
 // ------------------------------------------------------------------------------------------
@@ -1373,15 +1758,9 @@ pub type BlockMaterial = bevy::pbr::ExtendedMaterial<StandardMaterial, BlockExt>
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 pub struct BlockExt {
-    /// depth (fraction of a block face), steps, tile size in pixels
+    /// depth (fraction of a block face), steps; z and w unused
     #[uniform(100)]
     pub params: Vec4,
-    /// atlas width and height, cell and border size, in pixels
-    #[uniform(101)]
-    pub atlas: Vec4,
-    #[texture(102)]
-    #[sampler(103)]
-    pub height: Handle<Image>,
     /// ground relief (`vox_core::relief`): x the deepest dip in blocks (0: none in this world),
     /// y the block size in metres; z the editor's layer slice in metres, faces above it cut away
     /// (`f32::INFINITY` when off, the default; set by `editor::slice::apply_slice`). The slice
@@ -1400,6 +1779,19 @@ pub struct BlockExt {
     /// `outdoors::relief_to_blocks`
     #[uniform(107)]
     pub snow: f32,
+    /// the material arrays (P2, `materials::build_fallback_arrays`): one layer per base material,
+    /// colour (sRGB), normal (RG) and data (R height, G roughness, B glow). One sampler (109) serves
+    /// the normal and data arrays too: WebGPU allows 16 samplers a stage.
+    #[texture(108, dimension = "2d_array")]
+    #[sampler(109)]
+    pub colour_array: Handle<Image>,
+    #[texture(110, dimension = "2d_array")]
+    pub normal_array: Handle<Image>,
+    #[texture(111, dimension = "2d_array")]
+    pub data_array: Handle<Image>,
+    /// the material table (`materials::table_texels`), read with `textureLoad`, so no sampler
+    #[texture(112, sample_type = "float", filterable = false)]
+    pub table: Handle<Image>,
 }
 
 impl bevy::pbr::MaterialExtension for BlockExt {
@@ -1426,7 +1818,7 @@ impl bevy::pbr::MaterialExtension for BlockExt {
         }
         let vertex = layout.0.get_layout(&[
             Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
-            ATTRIBUTE_BLOCK_UV.at_shader_location(1),
+            ATTRIBUTE_BLOCK_SLOT.at_shader_location(1),
             ATTRIBUTE_BLOCK_FACE.at_shader_location(2),
         ])?;
         descriptor.vertex.buffers = vec![vertex];
@@ -1515,9 +1907,49 @@ pub fn sky_mesh() -> Mesh {
         .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]))
 }
 
+/// The palette, the material index and the atlas as `setup` builds them, from the repo's data
+/// (tests only). A test that meshes real faces needs the index too: a face named as a material has
+/// no tile, so meshing with an empty index draws nothing for it.
+#[cfg(test)]
+pub(crate) fn test_tables() -> (Palette, MaterialIndex, Atlas) {
+    let base = crate::files::base();
+    let index = read_index(&base);
+    let (pal, atlas) = load_palette_atlas(&base, &index).expect("data/blocks.json and its tiles");
+    (pal, index, atlas)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_def_reads_material_tint_and_tags() {
+        let f: BlocksFile = serde_json::from_str(include_str!("../../../data/blocks.json")).expect("data/blocks.json parses");
+        assert!(f.blocks.iter().any(|b| b.name == "grass"));
+        let b: BlockDef = serde_json::from_str(
+            r#"{"name": "cloth_red", "top": "cloth", "material": "cloth", "tint": [0.5, 0.25, 1.0], "tags": ["metal"]}"#,
+        )
+        .expect("parses");
+        assert_eq!(b.material.as_deref(), Some("cloth"));
+        assert_eq!(b.tint, Some([0.5, 0.25, 1.0]));
+        assert_eq!(b.tags, vec!["metal".to_string()]);
+        let plain: BlockDef = serde_json::from_str(r#"{"name": "x", "top": "x"}"#).expect("parses");
+        assert!(plain.material.is_none() && plain.tint.is_none() && plain.tags.is_empty());
+    }
+
+    #[test]
+    fn block_def_hidden_flag_and_sodden_dirt_looks_like_mud() {
+        let f: BlocksFile = serde_json::from_str(include_str!("../../../data/blocks.json")).expect("data/blocks.json parses");
+        let find = |n: &str| f.blocks.iter().find(|b| b.name == n).expect("block in blocks.json");
+        let (sodden, mud) = (find("sodden_dirt"), find("mud"));
+        assert!(sodden.hidden, "sodden_dirt is not on the wheel");
+        assert!(!mud.hidden && !find("dirt").hidden, "mud and dirt stay on the wheel");
+        assert_eq!(sodden.material, mud.material);
+        assert_eq!((sodden.roughness, sodden.bump, sodden.relief), (mud.roughness, mud.bump, mud.relief));
+        assert!(sodden.group.is_none() && sodden.tags.is_empty());
+        let plain: BlockDef = serde_json::from_str(r#"{"name": "x", "top": "x"}"#).expect("parses");
+        assert!(!plain.hidden);
+    }
 
     #[test]
     fn tile_average_is_linear_light() {
@@ -1545,18 +1977,90 @@ mod tests {
         assert!(cols[2 * lamp][3] > 0.0, "a lamp glows");
         let glow_k = pal.defs.iter().map(|d| d.glow).fold(0.0, f32::max);
         assert!(cols[2 * lamp][3] <= glow_k, "the glow is the block's own strength, as the near emissive uses it");
-        // grass: its top and its side are different tiles
+        // grass: its top and its side are different materials
         let grass = pal.id("grass").unwrap() as usize;
         assert_ne!(cols[2 * grass], cols[2 * grass + 1]);
+        // a material's colour is its index average; glass, a legacy tile, is its PNG's average
+        let index = read_index(&crate::files::base());
+        let avg = |n: &str| index.row(index.slot(n).unwrap()).unwrap().average;
+        assert_eq!(cols[2 * grass][..3], avg("grass_meadow")[..]);
+        assert_eq!(cols[2 * grass + 1][..3], avg("dirt_earth")[..]);
+        let glass = pal.id("glass").unwrap() as usize;
+        assert!(cols[2 * glass][..3].iter().any(|&c| c > 0.0), "glass has a colour from its tile");
     }
 
     fn palette() -> Palette {
         Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json")
     }
 
+    /// A door and a trapdoor are usable, stone is not.
+    #[test]
+    fn use_block_doors_are_usable_and_stone_is_not() {
+        let pal = palette();
+        let door = pal.defs.iter().find(|d| d.name.starts_with("planks_door_")).expect("a planks door");
+        assert!(door.usable);
+        let trap = pal.defs.iter().find(|d| d.name.starts_with("planks_trapdoor_")).expect("a planks trapdoor");
+        assert!(trap.usable);
+        assert!(!pal.def(pal.id("stone").unwrap()).unwrap().usable);
+    }
+
+    /// The toggles in works.json are usable; a name the palette lacks is an error.
+    #[test]
+    fn use_block_toggles_come_from_works_json() {
+        let def = |name: &str| -> BlockDef { serde_json::from_str(&format!(r#"{{"name":"{name}","top":"stone"}}"#)).expect("block def") };
+        let mut defs = vec![def("lever_off"), def("lever_on"), def("stone")];
+        mark_toggles(&mut defs, r#"{"version":1,"toggles":[["lever_off","lever_on"]]}"#).expect("two names");
+        assert!(defs[0].usable && defs[1].usable);
+        assert!(!defs[2].usable, "a block not listed stays as it was");
+        assert!(mark_toggles(&mut defs, r#"{"version":1,"toggles":[["lever_off","nope"]]}"#).is_err());
+    }
+
+    /// A fence beside a gate reaches out to it, as to another fence.
+    #[test]
+    fn a_gate_is_a_fence_to_its_fence_neighbours() {
+        let pal = palette();
+        let gate = pal.id("planks_gate_n_shut").expect("a planks gate");
+        assert_eq!(pal.neighbour(gate), Some(vox_core::shape::Neighbour::Block(vox_core::shape::Connect::Fence)));
+        let stone = pal.id("stone").expect("stone");
+        assert_eq!(pal.neighbour(stone), Some(vox_core::shape::Neighbour::Cube));
+    }
+
+    /// The palette's names are the expanded palette the server and the host use, id for id.
+    #[test]
+    fn palette_names_are_the_expanded_palette() {
+        const BLOCKS: &str = include_str!("../../../data/blocks.json");
+        const SHAPES: &str = include_str!("../../../data/shapes.json");
+        let want = vox_core::palette_names_with(BLOCKS, SHAPES).expect("the palette");
+        let pal = palette();
+        let got: Vec<String> = pal.defs.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(got, want);
+        assert!(pal.defs.len() > 13, "the variants come after the bases");
+    }
+
+    /// A planks stair is a planks block in every way but its name and its shape.
+    #[test]
+    fn palette_planks_stair_has_planks_material_and_a_stairs_shape() {
+        let pal = palette();
+        let planks = pal.def(pal.id("planks").unwrap()).unwrap();
+        let id = pal.id("planks_stairs_n_bottom").expect("a planks stair");
+        let stair = pal.def(id).unwrap();
+        assert_eq!(stair.name, "planks_stairs_n_bottom");
+        assert_eq!(stair.material, planks.material);
+        assert_eq!(stair.top, planks.top);
+        assert_eq!(pal.shape(id), Some(&vox_core::shape::Shape::stairs(vox_core::shape::Facing::North, false)));
+        assert_eq!(pal.shape(pal.id("planks").unwrap()), None, "a base block has no shape");
+    }
+
     // ---- a world's merged palette (content packs) ----
 
     const BASE: &str = include_str!("../../../data/blocks.json");
+    const SHAPES: &str = include_str!("../../../data/shapes.json");
+
+    /// The base palette's names as a world has them: the bases, then every shape variant. Packs
+    /// take ids from `2048` on (`vox_core::pack`).
+    fn expanded() -> Vec<String> {
+        vox_core::palette_names_with(BASE, SHAPES).expect("the expanded palette")
+    }
 
     /// A folder with the tiles a pack carries: flat red `rock` and flat blue `vein`.
     fn pack_tiles(name: &str) -> PathBuf {
@@ -1572,12 +2076,12 @@ mod tests {
         dir
     }
 
-    /// The base plus pack `cave-stone` (two blocks) in its range at id 256.
+    /// The base plus pack `cave-stone` (two blocks) in its range at id 2048.
     fn merged_with_pack() -> vox_core::pack::Merged {
         use vox_core::pack::{PackBlocks, RangeTable, merge};
         let table = RangeTable::default().with_required(&["cave-stone"]).unwrap();
         let pack = PackBlocks::parse("cave-stone", r#"{"blocks":[{"name":"rock","top":"rock"},{"name":"vein","top":"rock","side":"vein"}]}"#).unwrap();
-        merge(BASE, &table, &[pack]).unwrap()
+        merge(BASE, &expanded(), &table, &[pack]).unwrap()
     }
 
     fn sources(dir: &Path) -> TileSources {
@@ -1586,14 +2090,16 @@ mod tests {
 
     #[test]
     fn a_base_only_merge_builds_exactly_the_base_set() {
-        let merged = vox_core::pack::merge(BASE, &vox_core::pack::RangeTable::default(), &[]).unwrap();
-        let built = build_world(&merged, &TileSources::base_only()).unwrap();
+        let merged = vox_core::pack::merge(BASE, &expanded(), &vox_core::pack::RangeTable::default(), &[]).unwrap();
+        let built = build_world(&merged, &TileSources::base_only(), &read_index(&crate::files::base())).unwrap();
         let today = palette();
         assert_eq!(built.palette.defs.iter().map(|d| &d.name).collect::<Vec<_>>(), today.defs.iter().map(|d| &d.name).collect::<Vec<_>>());
         assert_eq!(built.palette.tiles(), today.tiles(), "the same tiles in the same order");
         assert_eq!(built.palette.missing(), None, "no missing block in the base set");
         let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = today.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
+        // a material's face comes from the material arrays, so it is no tile file (as `atlas_of` does)
+        let index = read_index(&crate::files::base());
+        let tiles: Vec<_> = today.tiles().into_iter().filter(|t| index.slot(t).is_none()).map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
         let a = build_atlas(&today, &tiles);
         assert_eq!((built.atlas.width, built.atlas.height), (a.width, a.height), "the same atlas size");
         assert_eq!(built.atlas.rects, a.rects, "every tile in the same place");
@@ -1603,42 +2109,44 @@ mod tests {
     #[test]
     fn rebuilding_with_a_pack_folder_adds_its_tiles() {
         let dir = pack_tiles("adds");
-        let built = build_world(&merged_with_pack(), &sources(&dir)).unwrap();
+        let built = build_world(&merged_with_pack(), &sources(&dir), &read_index(&crate::files::base())).unwrap();
         let (pal, a) = (&built.palette, &built.atlas);
         let base = palette();
         assert_eq!(&pal.tiles()[..base.tiles().len()], &base.tiles()[..], "the base's tiles keep their places");
         for t in ["cave-stone:rock", "cave-stone:vein", MISSING_TILE] {
             assert!(a.rects.contains_key(t), "{t}");
         }
-        assert_eq!(pal.id("cave-stone:rock"), Some(256), "a pack's block is at its range's start");
-        assert_eq!(pal.id("cave-stone:vein"), Some(257));
-        assert_eq!(pal.def(257).unwrap().side(), "cave-stone:vein");
+        assert_eq!(pal.id("cave-stone:rock"), Some(2048), "a pack's block is at its range's start");
+        assert_eq!(pal.id("cave-stone:vein"), Some(2049));
+        assert_eq!(pal.def(2049).unwrap().side(), "cave-stone:vein");
         assert_eq!(pal.tiles().len(), base.tiles().len() + 3, "the pack's two tiles and the missing one");
         // the far field's colours read the pack's folder too: a red top, a blue side, a hole's magenta
+        let hole = expanded().len() + 1; // the first id past the base is a hole
         let cols = block_colours_from(pal, &sources(&dir));
-        assert!(cols[2 * 256][0] > 0.9 && cols[2 * 256][1] == 0.0 && cols[2 * 256][2] == 0.0, "{:?}", cols[2 * 256]);
-        assert!(cols[2 * 257 + 1][2] > 0.9, "the vein side is blue: {:?}", cols[2 * 257 + 1]);
-        assert!(cols[2 * 100][0] > 0.4 && cols[2 * 100][1] == 0.0 && cols[2 * 100][2] > 0.4, "a hole is magenta and black");
+        assert!(cols[2 * 2048][0] > 0.9 && cols[2 * 2048][1] == 0.0 && cols[2 * 2048][2] == 0.0, "{:?}", cols[2 * 2048]);
+        assert!(cols[2 * 2049 + 1][2] > 0.9, "the vein side is blue: {:?}", cols[2 * 2049 + 1]);
+        assert!(cols[2 * hole][0] > 0.4 && cols[2 * hole][1] == 0.0 && cols[2 * hole][2] > 0.4, "a hole is magenta and black");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_hole_and_an_unknown_id_draw_the_missing_tile() {
         let dir = pack_tiles("missing");
-        let built = build_world(&merged_with_pack(), &sources(&dir)).unwrap();
+        let built = build_world(&merged_with_pack(), &sources(&dir), &read_index(&crate::files::base())).unwrap();
         let (pal, rects) = (&built.palette, &built.atlas.rects);
         let missing = pal.missing().expect("a world with packs has a missing block");
         assert_eq!(missing as usize, pal.defs.len(), "it is the last def");
-        let at = tiles(pal, rects);
-        let want = Some(rects[MISSING_TILE]);
-        // id 100 is a hole (no pack's range, and past the base's 25)
-        for id in [100u16, missing] {
+        let at = tiles(pal, rects, &read_index(&crate::files::base()));
+        let want = Some(Tile { slot: 0, rect: rects[MISSING_TILE] });
+        // the first id past the base is a hole (no pack's range, and past the expanded base)
+        let hole = (expanded().len() + 1) as u16;
+        for id in [hole, missing] {
             let t = at[id as usize];
             assert_eq!((t.top, t.side, t.bottom), (want, want, want), "id {id}");
         }
-        assert_ne!(at[256].top, want, "a pack's block keeps its own tile");
+        assert_ne!(at[2048].top, want, "a pack's block keeps its own tile");
         let one = HashMap::from([(IVec3::ZERO, 100u16)]);
-        assert_eq!(mesh_level(&one, pal, rects).opaque.faces(), 6, "a hole is drawn, not skipped");
+        assert_eq!(mesh_level(&one, pal, rects, &read_index(&crate::files::base())).opaque.faces(), 6, "a hole is drawn, not skipped");
         let tile = missing_tile();
         assert_eq!(tile.rgba[0], [255, 0, 255, 255]);
         assert_eq!(tile.rgba[16], [0, 0, 0, 255]);
@@ -1651,7 +2159,7 @@ mod tests {
         let dir = pack_tiles("badtile");
         let table = RangeTable::default().with_required(&["cave-stone"]).unwrap();
         let pack = PackBlocks::parse("cave-stone", r#"{"blocks":[{"name":"gone","top":"nothing_here"}]}"#).unwrap();
-        let built = build_world(&merge(BASE, &table, &[pack]).unwrap(), &sources(&dir)).unwrap();
+        let built = build_world(&merge(BASE, &expanded(), &table, &[pack]).unwrap(), &sources(&dir), &read_index(&crate::files::base())).unwrap();
         assert!(built.atlas.rects.contains_key("cave-stone:nothing_here"), "the tile has a place, drawn as the missing tile");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1675,7 +2183,7 @@ mod tests {
     fn too_many_tiles_are_refused() {
         let def = |i: usize| BlockDef { top: format!("t{i}"), ..missing_def(&format!("b{i}")) };
         let big = Palette { size: 0.25, defs: (0..=MAX_TILES).map(def).collect() };
-        assert!(atlas_of(&big, &TileSources::base_only()).err().is_some_and(|e| e.contains("at most")));
+        assert!(atlas_of(&big, &TileSources::base_only(), &MaterialIndex::empty()).err().is_some_and(|e| e.contains("at most")));
     }
 
     #[test]
@@ -1694,6 +2202,8 @@ mod tests {
         let mut blocks = Blocks {
             palette: None,
             rects: HashMap::new(),
+            materials: read_index(&crate::files::base()),
+            arrays: Arrays::default(),
             tables: None,
             solid: Handle::default(),
             glass: Handle::default(),
@@ -1709,11 +2219,11 @@ mod tests {
         assert_eq!(blocks.generation, 1);
         assert!(blocks.tables.is_some());
         assert!(blocks.rects.contains_key("cave-stone:rock"));
-        assert_eq!(blocks.palette.as_ref().unwrap().id("cave-stone:rock"), Some(256));
-        assert_eq!(blocks.status, "27 blocks", "25 base blocks and the pack's two, not the holes");
-        assert_eq!(images.len(), 5, "the atlas's five images");
+        assert_eq!(blocks.palette.as_ref().unwrap().id("cave-stone:rock"), Some(2048));
+        assert_eq!(blocks.status, format!("{} blocks", expanded().len() + 2), "the expanded base and the pack's two, not the holes");
+        assert_eq!(images.len(), 4, "the atlas's four images (colour, normal, roughness, glow; heights are in the material arrays)");
         // and back to the base set
-        let base = vox_core::pack::merge(BASE, &vox_core::pack::RangeTable::default(), &[]).unwrap();
+        let base = vox_core::pack::merge(BASE, &expanded(), &vox_core::pack::RangeTable::default(), &[]).unwrap();
         blocks.rebuild(&base, TileSources::base_only(), &mut images, &mut mats, &mut block_mats, &mut water_mats).unwrap();
         assert_eq!(blocks.generation, 2);
         assert_eq!(blocks.palette.as_ref().unwrap().missing(), None);
@@ -1725,8 +2235,13 @@ mod tests {
     fn every_block_has_its_tiles() {
         let pal = palette();
         assert!(pal.defs.len() >= 16);
+        let index = read_index(&crate::files::base());
         let dir = crate::files::base().join("assets/blocks/tiles");
         for t in pal.tiles() {
+            // a material is drawn from the arrays, so it has no tile to read here
+            if index.slot(&t).is_some() {
+                continue;
+            }
             let px = load_tile(&dir, &t).unwrap();
             assert_eq!(px.rgba.len(), TILE * TILE);
             let hmin = px.height.iter().copied().fold(1.0, f32::min);
@@ -1735,16 +2250,22 @@ mod tests {
         }
         assert!(pal.def(pal.id("glass").unwrap()).unwrap().glass);
         assert!(pal.def(pal.id("lamp").unwrap()).unwrap().glow > 0.0);
-        assert_eq!(pal.def(pal.id("grass").unwrap()).unwrap().bottom(), "dirt");
-        assert_eq!(pal.def(pal.id("grass").unwrap()).unwrap().side_covered.as_deref(), Some("dirt"));
+        assert_eq!(pal.def(pal.id("grass").unwrap()).unwrap().bottom(), "dirt_earth");
+        assert_eq!(pal.def(pal.id("grass").unwrap()).unwrap().side_covered.as_deref(), Some("dirt_earth"));
+        // only the glass-like blocks' legacy tiles (glass, the tinted glass and ice, water, fire) still
+        // name atlas tiles; every other face is a material
+        let mut legacy: Vec<String> = pal.tiles().into_iter().filter(|t| index.slot(t).is_none()).collect();
+        legacy.sort();
+        assert_eq!(legacy, vec!["fire", "glass", "glass_black", "glass_blue", "glass_brown", "glass_cyan", "glass_green", "glass_grey", "glass_light_blue", "glass_light_grey", "glass_lime", "glass_magenta", "glass_orange", "glass_pink", "glass_purple", "glass_red", "glass_white", "glass_yellow", "ice", "water"]);
     }
 
     #[test]
     fn atlas_layout() {
-        let pal = palette();
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let a = build_atlas(&pal, &tiles);
+        let (_, _, a) = test_tables();
+        // the atlas holds only the tiles of face names that are not materials
+        let mut names: Vec<String> = a.rects.keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, vec!["fire", "glass", "glass_black", "glass_blue", "glass_brown", "glass_cyan", "glass_green", "glass_grey", "glass_light_blue", "glass_light_grey", "glass_lime", "glass_magenta", "glass_orange", "glass_pink", "glass_purple", "glass_red", "glass_white", "glass_yellow", "ice", "water"]);
         let bytes: usize = (0..MIPS).map(|m| (a.width >> m) * (a.height >> m) * 4).sum();
         assert_eq!(a.colour.len(), bytes);
         assert_eq!(a.normal.len(), bytes);
@@ -1768,16 +2289,15 @@ mod tests {
         let cells = load_level(lvl, &pal).unwrap();
         assert_eq!(cells.len(), 5, "air took one out");
         assert!(load_level(r#"{"boxes":[{"block":"unobtainium","from":[0,0,0],"to":[0,0,0]}]}"#, &pal).is_err());
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let rects = build_atlas(&pal, &tiles).rects;
+        let (_, mats, atlas) = test_tables();
+        let rects = atlas.rects;
         // a lone block: six faces; two touching: ten
         let one: HashMap<_, _> = [(IVec3::ZERO, pal.id("bricks").unwrap())].into();
-        assert_eq!(mesh_level(&one, &pal, &rects).opaque.faces(), 6);
+        assert_eq!(mesh_level(&one, &pal, &rects, &mats).opaque.faces(), 6);
         let two: HashMap<_, _> = [(IVec3::ZERO, 2), (IVec3::X, 2)].into();
-        assert_eq!(mesh_level(&two, &pal, &rects).opaque.faces(), 10);
+        assert_eq!(mesh_level(&two, &pal, &rects, &mats).opaque.faces(), 10);
         // glass, glass, stone in a row: the glass pane shows no inner face, stone shows the face behind the glass
-        let Meshes { opaque: o, glass: g, .. } = mesh_level(&cells, &pal, &rects);
+        let Meshes { opaque: o, glass: g, .. } = mesh_level(&cells, &pal, &rects, &mats);
         assert_eq!(g.faces(), 9, "two panes: 12 faces, less the 2 between them and the 1 against the stone");
         assert!(o.faces() >= 6 + 6 + 6);
         // every face: tangent square to the normal, counter-clockwise outward, uv inside its tile
@@ -1790,19 +2310,20 @@ mod tests {
                 assert!(Vec3::from(*n).dot(Vec3::new(tg[0], tg[1], tg[2])).abs() < 1e-6);
             }
         }
-        // grass under grass: the lower block's sides are dirt, the top one's keep the grass edge
+        // grass under grass: the lower block's sides are its side_covered material, the top one's are
+        // its side material. The data names dirt_earth for both, so sand stands in for the covered
+        // sides here, to see which of the two is drawn.
+        let mut pal = pal;
         let g = pal.id("grass").unwrap();
+        pal.defs[g as usize - 1].side_covered = Some("sand_beach".to_string());
         let stack: HashMap<_, _> = [(IVec3::ZERO, g), (IVec3::Y, g)].into();
-        let m = mesh_level(&stack, &pal, &rects).opaque;
-        let in_tile = |uv: [f32; 2], t: &str| {
-            let r = rects[t];
-            uv[0] >= r[0] - 1e-6 && uv[0] <= r[2] + 1e-6 && uv[1] >= r[1] - 1e-6 && uv[1] <= r[3] + 1e-6
-        };
+        let m = mesh_level(&stack, &pal, &rects, &mats).opaque;
+        let slot = |name: &str| mats.slot(name).expect("a material");
         // positions are in metres: look near the foot of the lower block and of the upper one
         let b = vox_core::BLOCK_M;
-        let side_tiles = |y: f32, t: &str| m.pos.iter().zip(&m.uv).zip(&m.nrm).filter(|((p, uv), n)| n[1] == 0.0 && (p[1] - y).abs() < 0.6 * b && in_tile(**uv, t)).count();
-        assert!(side_tiles(0.25 * b, "dirt") > 0 && side_tiles(0.25 * b, "grass_side") == 0, "lower block: dirt sides");
-        assert!(side_tiles(1.25 * b, "grass_side") > 0, "upper block: grass sides");
+        let side_slots = |y: f32, s: u32| m.pos.iter().zip(&m.slot).zip(&m.nrm).filter(|((p, sl), n)| n[1] == 0.0 && (p[1] - y).abs() < 0.6 * b && **sl == s).count();
+        assert!(side_slots(0.25 * b, slot("sand_beach")) > 0 && side_slots(0.25 * b, slot("dirt_earth")) == 0, "lower block: covered sides");
+        assert!(side_slots(1.25 * b, slot("dirt_earth")) > 0, "upper block: side");
         // corner shading: a block on a floor is darker where it meets the floor
         let mut floor: HashMap<IVec3, u16> = HashMap::new();
         for x in -1..=1 {
@@ -1811,7 +2332,7 @@ mod tests {
             }
         }
         floor.insert(IVec3::new(0, 1, 0), 2);
-        let m = mesh_level(&floor, &pal, &rects).opaque;
+        let m = mesh_level(&floor, &pal, &rects, &mats).opaque;
         let dark = m.col.iter().filter(|c| c[0] < 1.0).count();
         assert!(dark >= 8, "the floor darkens round the block's foot");
     }
@@ -1819,22 +2340,21 @@ mod tests {
     #[test]
     fn fire_is_flames() {
         let pal = palette();
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let rects = build_atlas(&pal, &tiles).rects;
+        let (_, mats, atlas) = test_tables();
+        let rects = atlas.rects;
         let fire = pal.id("fire").unwrap();
         assert!(pal.def(fire).unwrap().flame);
         // a fire beside a stone: the fire is four quads (two crossed, each both ways round) and
         // hides none of the stone's faces
         let cells: HashMap<_, _> = [(IVec3::ZERO, fire), (IVec3::X, pal.id("stone").unwrap())].into();
-        let m = mesh_level(&cells, &pal, &rects);
+        let m = mesh_level(&cells, &pal, &rects, &mats);
         assert_eq!(m.flame.faces(), 4);
         assert_eq!(m.opaque.faces(), 6);
         assert!(m.flame.uv.iter().all(|uv| (0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1])));
         // water: its surface sits below the block's top, and the stone beside it shows its face
         let water = pal.id("water").unwrap();
         let cells: HashMap<_, _> = [(IVec3::ZERO, water), (IVec3::X, pal.id("stone").unwrap())].into();
-        let m = mesh_level(&cells, &pal, &rects);
+        let m = mesh_level(&cells, &pal, &rects, &mats);
         assert_eq!(m.opaque.faces(), 6);
         assert_eq!(m.water.faces(), 5, "no face against the stone");
         let top = m.water.pos.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
@@ -1844,9 +2364,8 @@ mod tests {
     #[test]
     fn a_lake_keeps_one_face_per_side_and_its_bounds_cover_it() {
         let pal = palette();
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let rects = build_atlas(&pal, &tiles).rects;
+        let (_, mats, atlas) = test_tables();
+        let rects = atlas.rects;
         let (water, stone) = (pal.id("water").unwrap(), pal.id("stone").unwrap());
         // a 24 x 4 x 24 lake on a stone floor: water is not merged (its uv is one atlas tile per
         // face), so the count is the faces it shows: 24 x 24 tops and 4 x 4 x 24 sides
@@ -1859,7 +2378,7 @@ mod tests {
                 }
             }
         }
-        let m = mesh_level(&cells, &pal, &rects);
+        let m = mesh_level(&cells, &pal, &rects, &mats);
         assert_eq!(m.water.faces(), 24 * 24 + 4 * 4 * 24);
         // the bounds box every vertex, the top of the pool included (it sits below the block's top)
         let aabb = m.water.bounds().expect("a lake has vertices");
@@ -1880,6 +2399,8 @@ mod tests {
     fn a_level_held_as_chunks_meshes_as_the_map_does() {
         let pal = palette();
         let rects = HashMap::from([("stone".to_string(), [0.0, 0.0, 1.0, 1.0]), ("glass".to_string(), [0.0, 0.0, 1.0, 1.0])]);
+        // the real index: stone's top is the material stone_grey, drawn from the arrays
+        let mats = read_index(&crate::files::base());
         let level = r#"{"boxes": [
             {"block": "stone", "from": [-40, -1, -3], "to": [40, -1, 3]},
             {"block": "stone", "from": [28, 0, -2], "to": [36, 6, 2], "hollow": true},
@@ -1888,7 +2409,7 @@ mod tests {
         let map = load_level(level, &pal).unwrap();
         let world = load_level_world(level, &pal, None).unwrap();
         assert_eq!(world.count(), map.len());
-        let (a, b) = (mesh_level(&map, &pal, &rects), mesh_world(&world, &pal, &rects));
+        let (a, b) = (mesh_level(&map, &pal, &rects, &mats), mesh_world(&world, &pal, &rects, &mats));
         assert_eq!((a.opaque.faces(), a.glass.faces()), (b.opaque.faces(), b.glass.faces()));
         assert!(a.opaque.faces() > 0);
         // only a region: the floor's middle, nothing of the hut at x = 28 and beyond
@@ -1952,23 +2473,25 @@ mod packed_tests {
 
     #[test]
     fn the_packed_mesh_has_the_three_attributes_and_nothing_else() {
-        let mut m = MeshData::default();
-        m.pos = vec![[0.0; 3]; 4];
-        m.nrm = vec![[1.0, 0.0, 0.0]; 4];
-        m.uv = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.25, 0.5]];
-        m.tan = vec![[0.0, 0.0, -1.0, -1.0]; 4];
-        m.col = vec![[0.82, 0.82, 0.82, 1.0]; 4];
-        m.idx = vec![0, 1, 2, 0, 2, 3];
-        // a face three blocks wide and two high, its tile's corner at (0.25, 0.5)
-        m.local = vec![[0, 0], [3, 0], [3, 2], [0, 2]];
-        m.tile = vec![[0.25, 0.5]; 4];
-        m.mood = vec![0; 4];
+        // a face three blocks wide and two high, of material slot 5
+        let m = MeshData {
+            pos: vec![[0.0; 3]; 4],
+            nrm: vec![[1.0, 0.0, 0.0]; 4],
+            uv: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.25, 0.5]],
+            tan: vec![[0.0, 0.0, -1.0, -1.0]; 4],
+            col: vec![[0.82, 0.82, 0.82, 1.0]; 4],
+            idx: vec![0, 1, 2, 0, 2, 3],
+            local: vec![[0, 0], [3, 0], [3, 2], [0, 2]],
+            slot: vec![5; 4],
+            mood: vec![0; 4],
+            ..Default::default()
+        };
         let mesh = m.into_packed_mesh();
         let ids: Vec<_> = mesh.attributes().map(|(a, _)| a.id).collect();
         assert_eq!(ids.len(), 3);
         assert!(mesh.attribute(Mesh::ATTRIBUTE_POSITION).is_some());
-        let Some(bevy::mesh::VertexAttributeValues::Unorm16x2(tile)) = mesh.attribute(ATTRIBUTE_BLOCK_UV) else { panic!("tile") };
-        assert_eq!(tile[2], [16384, 32768]);
+        let Some(bevy::mesh::VertexAttributeValues::Uint32(slot)) = mesh.attribute(ATTRIBUTE_BLOCK_SLOT) else { panic!("slot") };
+        assert_eq!(slot[2], 5);
         let Some(bevy::mesh::VertexAttributeValues::Uint32(f)) = mesh.attribute(ATTRIBUTE_BLOCK_FACE) else { panic!("face") };
         // +X face, shading 209, 3 blocks along u and 2 along v at the far corner
         assert_eq!(f[2], 209 << 8 | 3 << 16 | 2 << 22);
@@ -1994,10 +2517,52 @@ mod packed_tests {
             .collect()
     }
 
-    fn stone_rects(pal: &Palette) -> HashMap<String, [f32; 4]> {
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        build_atlas(pal, &tiles).rects
+    /// The atlas's rectangles and the material index, as `setup` builds them.
+    fn index_and_rects() -> (HashMap<String, [f32; 4]>, MaterialIndex) {
+        let (_, mats, atlas) = test_tables();
+        (atlas.rects, mats)
+    }
+
+    /// A one-block level with a block made from `json` (a `BlockDef`), meshed without merging.
+    fn lone_block_mesh(json: &str, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> MeshData {
+        let def: BlockDef = serde_json::from_str(json).expect("block def");
+        let pal = Palette { size: 0.25, defs: vec![def] };
+        let cells: HashMap<IVec3, u16> = [(IVec3::ZERO, 1)].into();
+        mesh_level(&cells, &pal, rects, materials).opaque
+    }
+
+    /// The slot of every vertex whose normal is `n` (four per face).
+    fn slot_of_normal(m: &MeshData, n: [f32; 3]) -> Vec<u32> {
+        m.nrm.iter().zip(&m.slot).filter(|(nn, _)| **nn == n).map(|(_, s)| *s).collect()
+    }
+
+    #[test]
+    fn face_names_pick_their_material_slot() {
+        let mats = MaterialIndex::parse(r#"{"version": 1, "materials": [{"name": "mat_a", "layer": 0}, {"name": "mat_b", "layer": 1}, {"name": "mat_c", "layer": 2}]}"#).expect("index");
+        // the top names mat_a and the sides mat_b; the block's own material (mat_c) is the fallback
+        let m = lone_block_mesh(r#"{"name": "turf", "top": "mat_a", "side": "mat_b", "material": "mat_c"}"#, &HashMap::new(), &mats);
+        assert_eq!(m.faces(), 6, "every face is named as a material");
+        assert!(slot_of_normal(&m, [0.0, 1.0, 0.0]).iter().all(|s| *s == 0), "top: mat_a");
+        for n in [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+            let s = slot_of_normal(&m, n);
+            assert_eq!(s.len(), 4, "a side is one face");
+            assert!(s.iter().all(|s| *s == 1), "side: mat_b");
+        }
+    }
+
+    #[test]
+    fn a_block_with_only_a_material_takes_it_on_every_face() {
+        let mats = MaterialIndex::parse(r#"{"version": 1, "materials": [{"name": "mat_c", "layer": 0}]}"#).expect("index");
+        let rects = HashMap::from([("stone".to_string(), [0.0, 0.0, 1.0, 1.0])]);
+        let m = lone_block_mesh(r#"{"name": "rock", "top": "stone", "material": "mat_c"}"#, &rects, &mats);
+        assert_eq!(m.faces(), 6);
+        assert!(m.slot.iter().all(|s| *s == 0), "the face names are not materials, so every face takes mat_c");
+    }
+
+    #[test]
+    fn a_face_named_neither_in_the_atlas_nor_the_index_is_not_drawn() {
+        let m = lone_block_mesh(r#"{"name": "ghost", "top": "nothing_here"}"#, &HashMap::new(), &MaterialIndex::empty());
+        assert_eq!(m.faces(), 0);
     }
 
     #[test]
@@ -2006,7 +2571,7 @@ mod packed_tests {
         for mood in 0..=255u8 {
             let f = with_mood(base, mood);
             assert_eq!(f >> 28, u32::from(mood & 15), "mood {mood}");
-            assert_eq!(f & 0x0FFF_FFFF & !WET_BITS, base, "mood {mood}: the face, shade and place are untouched");
+            assert_eq!(f & 0x0FFF_FFFF & !WET_BITS & !CHARGED_BIT, base, "mood {mood}: the face, shade and place are untouched");
             assert_eq!((f >> 3) & 3, u32::from((mood >> 4) & 3), "mood {mood}: the wet level");
         }
         // char in bits 28-29, the sky-exposed top in 30, snow in 31
@@ -2045,15 +2610,49 @@ mod packed_tests {
     }
 
     #[test]
+    fn the_charged_bit_is_face_bit_6_and_with_mood_sets_and_clears_it() {
+        let base = pack_face([0.0, 1.0, 0.0], 0.5) | 3 << 16 | 2 << 22;
+        assert_eq!(CHARGED_BIT, 1 << 6, "bit 6 is free (5 is the shaped flag, 7 is unused)");
+        let lit = with_mood(base, 0b100_0000);
+        assert_eq!(lit & CHARGED_BIT, CHARGED_BIT, "a charged mood sets the bit");
+        assert_eq!(with_mood(0, 0b100_0000), CHARGED_BIT, "and nothing else");
+        // the other moods keep it out, and a later mood that is charged sets it again
+        assert_eq!(with_mood(lit, 0) & CHARGED_BIT, 0, "a mood without charge clears it");
+        assert_eq!(with_mood(lit, 0b100_1011) & CHARGED_BIT, CHARGED_BIT, "it survives a mood that keeps it");
+        assert_eq!(with_mood(lit, 0b100_1011), with_mood(base, 0b100_1011), "the same mood gives the same word, whatever was set before");
+        assert_eq!(with_mood(0, 0x80), 0, "bit 7 of the mood is not used");
+    }
+
+    #[test]
+    fn a_charged_block_sets_its_faces_bit_and_only_its_faces() {
+        let pal = palette();
+        let (rects, mats) = index_and_rects();
+        let stone = pal.id("stone").unwrap();
+        // a 3 x 3 floor, its middle block charged (mood bit 6): its top and bottom are lit, its
+        // sides are hidden by the floor's other blocks, and no other block's face is
+        let at = |p: IVec3| if (0..3).contains(&p.x) && (0..3).contains(&p.z) && p.y == 0 { stone } else { 0 };
+        let cells: Vec<_> = (0..3).flat_map(|z| (0..3).map(move |x| (IVec3::new(x, 0, z), stone))).collect();
+        let mood = |p: IVec3| if p == IVec3::new(1, 0, 1) { 0b100_0000 } else { 0 };
+        let mesh = mesh_cells(cells, at, mood, &pal, &rects, &mats, true).opaque.into_packed_mesh();
+        let Some(bevy::mesh::VertexAttributeValues::Uint32(f)) = mesh.attribute(ATTRIBUTE_BLOCK_FACE) else { panic!("face") };
+        let quads: Vec<&[u32]> = f.chunks(4).collect();
+        let lit: Vec<_> = quads.iter().filter(|q| q[0] & CHARGED_BIT != 0).collect();
+        assert!(lit.iter().all(|q| q.iter().all(|v| v & CHARGED_BIT != 0)), "a quad's four vertices agree");
+        let lit_tops = lit.iter().filter(|q| q[0] & 7 == 4).count();
+        assert_eq!(lit_tops, 1, "the charged block's top is lit");
+        assert!(lit.len() < quads.len(), "and most faces are not");
+    }
+
+    #[test]
     fn a_charred_top_does_not_merge_and_the_mood_is_packed() {
         let pal = palette();
-        let rects = stone_rects(&pal);
+        let (rects, mats) = index_and_rects();
         let stone = pal.id("stone").unwrap();
         // a 3 x 3 floor, its middle block charred (char 3 is the mood's bits 0-1)
         let at = |p: IVec3| if (0..3).contains(&p.x) && (0..3).contains(&p.z) && p.y == 0 { stone } else { 0 };
         let cells: Vec<_> = (0..3).flat_map(|z| (0..3).map(move |x| (IVec3::new(x, 0, z), stone))).collect();
         let mood = |p: IVec3| if p == IVec3::new(1, 0, 1) { 3 } else { 0 };
-        let mesh = mesh_cells(cells, at, mood, &pal, &rects, true).opaque.into_packed_mesh();
+        let mesh = mesh_cells(cells, at, mood, &pal, &rects, &mats, true).opaque.into_packed_mesh();
         let tops = top_faces(&mesh);
         let charred: Vec<_> = tops.iter().filter(|t| t.0 == 3).collect();
         assert_eq!(charred.len(), 1, "the charred block's top is its own face");
@@ -2067,7 +2666,7 @@ mod packed_tests {
     #[test]
     fn a_wet_top_does_not_merge_with_dry_ones_but_a_level_does_merge() {
         let pal = palette();
-        let rects = stone_rects(&pal);
+        let (rects, mats) = index_and_rects();
         let stone = pal.id("stone").unwrap();
         let at = |p: IVec3| if (0..3).contains(&p.x) && (0..3).contains(&p.z) && p.y == 0 { stone } else { 0 };
         let cells = || (0..3).flat_map(|z| (0..3).map(move |x| (IVec3::new(x, 0, z), stone)));
@@ -2093,7 +2692,7 @@ mod packed_tests {
             [0, 0, 0] => 1 << 4,
             _ => 0,
         };
-        let mesh = mesh_cells(cells(), at, mood, &pal, &rects, true).opaque.into_packed_mesh();
+        let mesh = mesh_cells(cells(), at, mood, &pal, &rects, &mats, true).opaque.into_packed_mesh();
         let tops = wet_tops(&mesh);
         assert!(tops.contains(&(3, 1)), "the level 3 top is one block: {tops:?}");
         assert!(tops.contains(&(1, 1)), "the level 1 top is one block: {tops:?}");
@@ -2102,7 +2701,7 @@ mod packed_tests {
         assert!(dry.len() < 7, "and they still merge: {} faces", dry.len());
         // the same level everywhere: one top over the whole floor
         let same = |_: IVec3| 2 << 4;
-        let tops = wet_tops(&mesh_cells(cells(), at, same, &pal, &rects, true).opaque.into_packed_mesh());
+        let tops = wet_tops(&mesh_cells(cells(), at, same, &pal, &rects, &mats, true).opaque.into_packed_mesh());
         assert_eq!(tops, vec![(2, 9)], "one face for a level");
         // and the sides of the wet blocks carry no wet level (the first vertex of each quad)
         let Some(bevy::mesh::VertexAttributeValues::Uint32(f)) = mesh.attribute(ATTRIBUTE_BLOCK_FACE) else { panic!("face") };
@@ -2113,14 +2712,14 @@ mod packed_tests {
     #[test]
     fn a_top_under_a_roof_is_not_open_to_the_sky() {
         let pal = palette();
-        let rects = stone_rects(&pal);
+        let (rects, mats) = index_and_rects();
         let stone = pal.id("stone").unwrap();
         let mut cells: Vec<(IVec3, u16)> = (0..3).flat_map(|z| (0..3).map(move |x| (IVec3::new(x, 0, z), stone))).collect();
         // a roof over the middle block only, five blocks up
         cells.push((IVec3::new(1, 5, 1), stone));
         let solid = cells.clone();
         let at = move |p: IVec3| if solid.iter().any(|(q, _)| *q == p) { stone } else { 0 };
-        let mesh = mesh_cells(cells, at, |_| 0, &pal, &rects, true).opaque.into_packed_mesh();
+        let mesh = mesh_cells(cells, at, |_| 0, &pal, &rects, &mats, true).opaque.into_packed_mesh();
         let tops = top_faces(&mesh);
         let under: u32 = tops.iter().filter(|t| t.1 == 0).map(|t| t.2).sum();
         let open: u32 = tops.iter().filter(|t| t.1 == 1).map(|t| t.2).sum();
@@ -2133,14 +2732,12 @@ mod packed_tests {
 mod merge_tests {
     use super::*;
 
-    fn level(name: &str) -> (Palette, HashMap<String, [f32; 4]>, HashMap<IVec3, u16>) {
+    fn level(name: &str) -> (Palette, MaterialIndex, HashMap<String, [f32; 4]>, HashMap<IVec3, u16>) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let pal = Palette::load(&root.join("data/blocks.json")).unwrap();
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| load_tile(&root.join("assets/blocks/tiles"), &t).map(|px| (t, px)).unwrap()).collect();
-        let atlas = build_atlas(&pal, &tiles);
+        let (pal, mats, atlas) = test_tables();
         let text = std::fs::read_to_string(root.join(format!("data/levels/{name}.json"))).unwrap();
         let cells = load_level(&text, &pal).unwrap();
-        (pal, atlas.rects, cells)
+        (pal, mats, atlas.rects, cells)
     }
 
     #[test]
@@ -2148,12 +2745,12 @@ mod merge_tests {
         // the yard is flat and built (most faces merge); the islands are crags, where shaded
         // corners keep faces apart so the shading stays right
         for (name, at_least) in [("yard", 0.6), ("islands", 0.2)] {
-            let (pal, rects, cells) = level(name);
+            let (pal, mats, rects, cells) = level(name);
             let mut keys: Vec<(IVec3, u16)> = cells.iter().map(|(p, b)| (*p, *b)).collect();
             keys.sort_by_key(|(p, _)| (p.y, p.z, p.x));
             let get = |p: IVec3| cells.get(&p).copied().unwrap_or(0);
-            let each = mesh_cells(keys.clone(), get, |_| 0, &pal, &rects, false);
-            let merged = mesh_cells(keys, get, |_| 0, &pal, &rects, true);
+            let each = mesh_cells(keys.clone(), get, |_| 0, &pal, &rects, &mats, false);
+            let merged = mesh_cells(keys, get, |_| 0, &pal, &rects, &mats, true);
             // the same area of solid surface, in blocks
             let area = |m: &MeshData| -> f32 {
                 m.idx.chunks(3).map(|t| {
@@ -2175,6 +2772,160 @@ mod merge_tests {
     }
 }
 
+/// Shaped blocks in the mesher: their boxes' faces, the covered-side culls and the packed place.
+#[cfg(test)]
+mod shape_mesh_tests {
+    use super::*;
+    use vox_core::shape::{Facing, Shape};
+
+    /// Cube (id 1), bottom slab (id 2) and north stairs (id 3), all with the material `mat_a`.
+    fn palette() -> (Palette, HashMap<String, [f32; 4]>, MaterialIndex) {
+        let mats = MaterialIndex::parse(r#"{"version": 1, "materials": [{"name": "mat_a", "layer": 0}]}"#).expect("index");
+        let def = |shape: Option<Shape>| {
+            let mut d: BlockDef = serde_json::from_str(r#"{"name": "b", "top": "mat_a", "side": "mat_a", "bottom": "mat_a", "material": "mat_a"}"#).expect("block def");
+            d.shape = shape;
+            d
+        };
+        let defs = vec![def(None), def(Some(Shape::slab(false))), def(Some(Shape::stairs(Facing::North, false)))];
+        (Palette { size: 0.25, defs }, HashMap::new(), mats)
+    }
+
+    /// The opaque mesh of `cells`, merged or not.
+    fn mesh(cells: &[(IVec3, u16)], merge: bool) -> MeshData {
+        let (pal, rects, mats) = palette();
+        let map: HashMap<IVec3, u16> = cells.iter().copied().collect();
+        mesh_cells(cells.iter().copied(), |p| map.get(&p).copied().unwrap_or(0), |_| 0, &pal, &rects, &mats, merge).opaque
+    }
+
+    /// The quads whose normal is `n`, and whose four corners all sit at height `y` (metres) when given.
+    fn quads(m: &MeshData, n: [f32; 3], y: Option<f32>) -> usize {
+        m.nrm.chunks(4).zip(m.pos.chunks(4)).filter(|(ns, ps)| ns[0] == n && y.is_none_or(|y| ps.iter().all(|p| p[1] == y))).count()
+    }
+
+    const UP: [f32; 3] = [0.0, 1.0, 0.0];
+    const DOWN: [f32; 3] = [0.0, -1.0, 0.0];
+
+    #[test]
+    fn a_cube_above_a_bottom_slab_keeps_its_bottom_and_the_slab_keeps_its_top() {
+        let m = mesh(&[(IVec3::ZERO, 2), (IVec3::Y, 1)], false);
+        assert_eq!(m.faces(), 12, "six faces for the slab and six for the cube: none is hidden");
+        assert_eq!(quads(&m, DOWN, Some(0.25)), 1, "the cube's bottom faces the slab's top, which the slab does not cover");
+        assert_eq!(quads(&m, UP, Some(0.125)), 1, "the slab's top is drawn");
+    }
+
+    #[test]
+    fn a_slab_under_a_slab_keeps_its_top() {
+        let m = mesh(&[(IVec3::ZERO, 2), (IVec3::Y, 2)], false);
+        assert_eq!(m.faces(), 12);
+        assert_eq!(quads(&m, UP, Some(0.125)), 1, "the lower slab's top is 8 sixteenths up, inside its cell: drawn");
+        assert_eq!(quads(&m, DOWN, Some(0.25)), 1, "the upper slab's bottom is on the lower cell's edge, and a slab covers only its own bottom");
+    }
+
+    #[test]
+    fn two_slabs_side_by_side_do_not_merge() {
+        let m = mesh(&[(IVec3::ZERO, 2), (IVec3::X, 2)], true);
+        assert_eq!(quads(&m, UP, Some(0.125)), 2, "two tops, one per slab");
+        // the control: two cubes side by side make one merged top
+        let c = mesh(&[(IVec3::ZERO, 1), (IVec3::X, 1)], true);
+        assert_eq!(quads(&c, UP, None), 1);
+    }
+
+    #[test]
+    fn stairs_draw_both_boxes_faces() {
+        let (pal, _, _) = palette();
+        assert_eq!(pal.shape(3).expect("stairs").boxes().len(), 2);
+        assert_eq!(mesh(&[(IVec3::ZERO, 3)], false).faces(), 12, "six faces for each of the two boxes");
+    }
+
+    /// The palette of [`palette`] plus a fence (id 4) and a glass pane (id 5), which connect.
+    fn connecting_palette() -> (Palette, HashMap<String, [f32; 4]>, MaterialIndex) {
+        let (mut pal, rects, mats) = palette();
+        let block = |json: &str| -> BlockDef { serde_json::from_str(json).expect("block def") };
+        let mut fence = block(r#"{"name": "fence", "top": "mat_a", "side": "mat_a", "bottom": "mat_a", "material": "mat_a"}"#);
+        fence.shape = Some(Shape::fence_post());
+        fence.connect = Some(vox_core::shape::Connect::Fence);
+        let mut pane = block(r#"{"name": "pane", "top": "mat_a", "side": "mat_a", "bottom": "mat_a", "material": "mat_a", "glass": true}"#);
+        pane.shape = Some(Shape::pane_center());
+        pane.connect = Some(vox_core::shape::Connect::Pane);
+        pal.defs.push(fence);
+        pal.defs.push(pane);
+        (pal, rects, mats)
+    }
+
+    /// The quads of `m` whose four corners all lie in the plane x = `x` (metres).
+    fn quads_in_plane_x(m: &MeshData, x: f32) -> usize {
+        m.pos.chunks(4).filter(|ps| ps.iter().all(|p| (p[0] - x).abs() < 1e-6)).count()
+    }
+
+    #[test]
+    fn a_fence_row_meshes_rails_across_the_seam_and_a_lone_fence_none() {
+        let (pal, rects, mats) = connecting_palette();
+        let seam = pal.size; // the edge between cell 0 and cell 1 along x
+        let cells = [(IVec3::ZERO, 4), (IVec3::X, 4)];
+        let map: HashMap<IVec3, u16> = cells.iter().copied().collect();
+        let row = mesh_cells(cells.iter().copied(), |p| map.get(&p).copied().unwrap_or(0), |_| 0, &pal, &rects, &mats, false).opaque;
+        // two rails (heights 6 to 9 and 12 to 15) end at the seam on each fence: four end faces
+        assert_eq!(quads_in_plane_x(&row, seam), 4, "the rails of both fences meet at the seam");
+        let lone = mesh_cells([(IVec3::ZERO, 4)], |p| if p == IVec3::ZERO { 4 } else { 0 }, |_| 0, &pal, &rects, &mats, false).opaque;
+        assert_eq!(quads_in_plane_x(&lone, seam), 0, "a lone fence is a post with no rails");
+        assert!(!lone.pos.is_empty(), "the post is drawn");
+    }
+
+    #[test]
+    fn a_glass_pane_meshes_into_the_glass_mesh() {
+        let (pal, rects, mats) = connecting_palette();
+        let m = mesh_cells([(IVec3::ZERO, 5)], |p| if p == IVec3::ZERO { 5 } else { 0 }, |_| 0, &pal, &rects, &mats, false);
+        assert!(!m.glass.pos.is_empty(), "the pane is drawn with the glass");
+        assert!(m.opaque.pos.is_empty(), "and not with the opaque blocks");
+    }
+
+    /// A full cube's mesh does not depend on the shape table: the same cells with every shape
+    /// cleared are identical, field for field, merged and not.
+    #[test]
+    fn full_cubes_mesh_the_same_with_or_without_shapes() {
+        let (pal, rects, mats) = palette();
+        let cells: Vec<(IVec3, u16)> = (0..3).flat_map(|x| (0..2).flat_map(move |y| (0..3).map(move |z| (IVec3::new(x, y, z), 1)))).collect();
+        let map: HashMap<IVec3, u16> = cells.iter().copied().collect();
+        let get = |p: IVec3| map.get(&p).copied().unwrap_or(0);
+        let with = MeshTables::new(&pal, &rects, &mats);
+        let mut without = MeshTables::new(&pal, &rects, &mats);
+        without.shapes = vec![None; without.shapes.len()];
+        for merge in [false, true] {
+            let a = mesh_cells_with_tables(cells.iter().copied(), get, |_| 0, &with, merge).opaque;
+            let b = mesh_cells_with_tables(cells.iter().copied(), get, |_| 0, &without, merge).opaque;
+            assert!(a.faces() > 0);
+            assert_eq!(a.pos, b.pos, "merge {merge}: pos");
+            assert_eq!(a.nrm, b.nrm, "merge {merge}: nrm");
+            assert_eq!(a.uv, b.uv, "merge {merge}: uv");
+            assert_eq!(a.tan, b.tan, "merge {merge}: tan");
+            assert_eq!(a.col, b.col, "merge {merge}: col");
+            assert_eq!(a.idx, b.idx, "merge {merge}: idx");
+            assert_eq!(a.local, b.local, "merge {merge}: local");
+            assert_eq!(a.slot, b.slot, "merge {merge}: slot");
+            assert_eq!(a.mood, b.mood, "merge {merge}: mood");
+            assert!(a.sub.iter().all(|s| !s), "merge {merge}: no cube is a shaped face");
+        }
+    }
+
+    /// A slab on a block edge that crosses a metre (block 3 runs 0.75 to 1.0 m): every vertex of
+    /// its top gives the same origin in the shader's terms (`pos - place`), so the texture is
+    /// continuous across the face.
+    #[test]
+    fn a_shaped_face_places_its_vertices_from_one_whole_block_corner() {
+        let m = mesh(&[(IVec3::new(3, 0, 0), 2)], false);
+        let tops: Vec<usize> = m.nrm.iter().enumerate().filter(|(_, n)| **n == UP).map(|(i, _)| i).collect();
+        assert_eq!(tops.len(), 4);
+        for &i in &tops {
+            assert!(m.sub[i], "a shaped face is flagged");
+            // the shader's `place * BLOCK_M / 16`, subtracted from the position
+            let origin_x = m.pos[i][0] - f32::from(m.local[i][0]) * 0.25 / 16.0;
+            let origin_z = m.pos[i][2] - f32::from(m.local[i][1]) * 0.25 / 16.0;
+            assert_eq!(origin_x, 0.75, "vertex {i}");
+            assert_eq!(origin_z, 0.0, "vertex {i}");
+        }
+    }
+}
+
 /// The mesher as it was before the patch grids and the kind table, kept as the reference the
 /// new one must equal. One change: the merge visits its (face, slice) groups in sorted order;
 /// the old `HashMap` order differed from run to run, so there was no one order to match.
@@ -2188,6 +2939,7 @@ mod mesh_equality_tests {
         get: impl Fn(IVec3) -> u16,
         pal: &Palette,
         rects: &HashMap<String, [f32; 4]>,
+        materials: &MaterialIndex,
         merge: bool,
     ) -> Meshes {
         // see-through: glass and water
@@ -2200,7 +2952,7 @@ mod mesh_equality_tests {
         let mut m = Meshes::default();
         let s = pal.size;
         // faces waiting to be merged: (face, slice) -> (u, v) across it -> (tile, shade)
-        type Flat = HashMap<(usize, i32), HashMap<(i32, i32), ([f32; 4], f32)>>;
+        type Flat = HashMap<(usize, i32), HashMap<(i32, i32), (Tile, f32)>>;
         let mut flat: Flat = HashMap::new();
         for (p, id) in cells {
             let Some(def) = pal.def(id) else { continue };
@@ -2225,7 +2977,16 @@ mod mesh_equality_tests {
                         _ => def.side(),
                     },
                 };
-                let Some(r) = rects.get(tile).copied() else { continue };
+                // the rule of `tiles()`: a face named as a material takes its slot (else the block's
+                // material, else 0) and is drawn with a zero rect; any other name needs its atlas rect
+                let named = materials.slot(tile);
+                let slot = named.unwrap_or_else(|| def.material.as_deref().and_then(|m| materials.slot(m)).unwrap_or(0));
+                let rect = match (rects.get(tile).copied(), named) {
+                    (Some(rect), _) => rect,
+                    (None, Some(_)) => [0.0; 4],
+                    (None, None) => continue,
+                };
+                let r = Tile { slot, rect };
                 // the top of a pool sits a little below the block's top
                 let surface = def.liquid && !liquid(get(p + IVec3::Y));
                 let nrm = dir.as_vec3();
@@ -2262,7 +3023,7 @@ mod mesh_equality_tests {
                     }
                     c
                 });
-                quad(out, corners, (dir, udir, vdir), r, [1, 1], ao, 0);
+                quad(out, corners, (dir, udir, vdir), r, Place::Blocks([1, 1]), ao, 0);
             }
         }
         // merge: the greedy way, row by row, each face as wide and then as tall as it can go
@@ -2275,7 +3036,7 @@ mod mesh_equality_tests {
             keys.sort_by_key(|(u, v)| (*v, *u));
             for (u0, v0) in keys {
                 let Some(&(r, shade)) = faces.get(&(u0, v0)) else { continue };
-                let same = |f: Option<&([f32; 4], f32)>| f.is_some_and(|(r2, s2)| *r2 == r && *s2 == shade);
+                let same = |f: Option<&(Tile, f32)>| f.is_some_and(|(r2, s2)| *r2 == r && *s2 == shade);
                 let mut w = 1;
                 while w < 32 && same(faces.get(&(u0 + w, v0))) {
                     w += 1;
@@ -2304,7 +3065,7 @@ mod mesh_equality_tests {
                     corner(block(u1, v1), 1.0, 1.0),
                     corner(block(u0, v1), -1.0, 1.0),
                 ];
-                quad(&mut m.opaque, corners, (dir, udir, vdir), r, [w as u8, h as u8], [shade; 4], 0);
+                quad(&mut m.opaque, corners, (dir, udir, vdir), r, Place::Blocks([w as u8, h as u8]), [shade; 4], 0);
             }
         }
         m
@@ -2318,7 +3079,7 @@ mod mesh_equality_tests {
         assert_eq!(a.tan, b.tan, "{what}: tan");
         assert_eq!(a.col, b.col, "{what}: col");
         assert_eq!(a.local, b.local, "{what}: local");
-        assert_eq!(a.tile, b.tile, "{what}: tile");
+        assert_eq!(a.slot, b.slot, "{what}: slot");
     }
 
     fn same_meshes(a: &Meshes, b: &Meshes, merge: bool) {
@@ -2330,10 +3091,10 @@ mod mesh_equality_tests {
 
     #[test]
     fn patch_mesher_equals_the_reference() {
-        let pal = Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json");
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let rects = build_atlas(&pal, &tiles).rects;
+        // the real palette and index: grass tops, dirt sides and stone tops are different layers, so
+        // the merge keeps grass and stone apart; glass, water and fire keep their legacy tiles
+        let (pal, mats, atlas) = test_tables();
+        let rects = atlas.rects;
         let (stone, grass, glass, water, fire) = (
             pal.id("stone").unwrap(),
             pal.id("grass").unwrap(),
@@ -2386,9 +3147,10 @@ mod mesh_equality_tests {
             }
         }
         for merge in [true, false] {
-            let new = mesh_cells_with(cells.clone(), at, |_| 0, &pal, &rects, merge, false);
-            let old = mesh_cells_reference(cells.clone(), at, &pal, &rects, merge);
+            let new = mesh_cells_with(cells.clone(), at, |_| 0, &pal, &rects, &mats, merge, false);
+            let old = mesh_cells_reference(cells.clone(), at, &pal, &rects, &mats, merge);
             assert!(new.opaque.faces() > 1000 && new.glass.faces() > 0 && new.water.faces() > 0 && new.flame.faces() > 0);
+            assert!(new.opaque.slot.contains(&0) && new.opaque.slot.contains(&1), "both slots are drawn");
             same_meshes(&new, &old, merge);
         }
     }
@@ -2398,11 +3160,9 @@ mod mesh_equality_tests {
     #[test]
     fn cached_tables_equal_the_wrapper_on_yard_and_sea() {
         let base = crate::files::base();
-        let pal = Palette::load(&base.join("data/blocks.json")).expect("data/blocks.json");
-        let dir = base.join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        let rects = build_atlas(&pal, &tiles).rects;
-        let tables = MeshTables::new(&pal, &rects);
+        let (pal, mats, atlas) = test_tables();
+        let rects = atlas.rects;
+        let tables = MeshTables::new(&pal, &rects, &mats);
         // a mood that changes from place to place, so the mood and roof bits are in the check
         let mood = |p: IVec3| (p.x.rem_euclid(16) as u8) | ((p.z.rem_euclid(2) as u8) << 3);
 
@@ -2411,7 +3171,7 @@ mod mesh_equality_tests {
         keys.sort_by_key(|(p, _)| (p.y, p.z, p.x));
         let get = |p: IVec3| yard.get(&p).copied().unwrap_or(0);
         for merge in [true, false] {
-            let wrapper = mesh_cells(keys.clone(), get, mood, &pal, &rects, merge);
+            let wrapper = mesh_cells(keys.clone(), get, mood, &pal, &rects, &mats, merge);
             let cached = mesh_cells_with_tables(keys.clone(), get, mood, &tables, merge);
             same_meshes(&cached, &wrapper, merge);
         }
@@ -2440,7 +3200,7 @@ mod mesh_equality_tests {
             }
             let get = |p: IVec3| sea.get(p.to_array());
             for merge in [true, false] {
-                let wrapper = mesh_cells(cells.clone(), get, mood, &pal, &rects, merge);
+                let wrapper = mesh_cells(cells.clone(), get, mood, &pal, &rects, &mats, merge);
                 let cached = mesh_cells_with_tables(cells.clone(), get, mood, &tables, merge);
                 same_meshes(&cached, &wrapper, merge);
                 if merge {

@@ -1,7 +1,7 @@
 // vox.fail's front door on Cloudflare (docs/design/cloudflare-hosting.md). The Worker serves the
 // site itself: the pages, the browser client (/pkg/), /assets/ and /data/, from its static files,
-// with the headers the directory used to set. Only /api/, /auth/ and /w/ go on to the servers,
-// which run in a container behind the Durable Object SERVERS (src/container.ts). When they can't
+// with the headers the directory used to set, and /packs/ (the signed packs) from the vox-packs
+// bucket. Only /api/, /auth/ and /w/ go on to the servers, which run in a container behind the Durable Object SERVERS (src/container.ts). When they can't
 // be started, the API answers a JSON 503 that the site turns into the offline page, and a page
 // request gets that page.
 
@@ -17,6 +17,8 @@ export interface Env {
       isRunning(): Promise<boolean>;
     };
   };
+  /** The signed packs, the vox-packs R2 bucket (wrangler.jsonc's PACKS binding), at /packs/. */
+  PACKS: PackBucket;
   /** The Worker's cache for the world list; production uses `caches.default`, tests a stand-in. */
   CACHE?: WorldsCache;
   /** The R2 bucket vox-dl (under /dl/): the launcher's downloads. Read only. */
@@ -34,6 +36,15 @@ export interface DlObject {
 export interface DlBucket {
   get(key: string): Promise<DlObject | null>;
   head(key: string): Promise<DlObject | null>;
+}
+
+/**
+ * The part of an R2 bucket that /packs/ uses: a get by key, with the body streamed (never buffered).
+ * With `onlyIf` (R2's conditional read), a condition that fails gives the object's details with no
+ * body, as R2 does for a matching If-None-Match.
+ */
+export interface PackBucket {
+  get(key: string, opts?: { onlyIf: Headers }): Promise<{ body?: ReadableStream; size: number; httpEtag: string } | null>;
 }
 
 /** The part of the Cache API the world list uses (`caches.default` in production). */
@@ -293,6 +304,61 @@ function worldsAnswer(body: string, type: string | null, cacheControl: string): 
   });
 }
 
+/**
+ * /packs/: the signed packs (signed-packs.md section 4). A file and a signed manifest are named
+ * by their hash, so they never change and are kept a year; a head (the latest version under
+ * heads/<publisher>/<name>) moves, so it is kept a minute. Only those two name forms are read; any
+ * other name under /packs/ is a 404, and nothing lists. The path is matched as the URL gives it,
+ * never decoded: an escape such as %2F stays in the name and fails to match. (The URL parser
+ * resolves a segment that is only %2e%2e before the Worker sees it, so no such name arrives here.)
+ */
+const PACK_FILE = /^\/packs\/[0-9a-f]{64}$/;
+// the same name rule as vox-core's pack::check_name: 1 to 32 of a-z, 0-9 and -, not at either end a -
+const PACK_HEAD = /^\/packs\/heads\/[0-9a-f]{64}\/[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/;
+const PACK_HEADERS = { ...SECURITY, "access-control-allow-origin": "*" };
+
+async function pack(req: Request, env: Env, path: string): Promise<Response> {
+  const head = PACK_HEAD.test(path);
+  if (!head && !PACK_FILE.test(path)) {
+    return new Response("not found", { status: 404, headers: { ...PACK_HEADERS, "cache-control": "no-store" } });
+  }
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response("method not allowed", { status: 405, headers: { ...PACK_HEADERS, allow: "GET, HEAD" } });
+  }
+  // the key is the name without /packs/: a file's hash, or heads/<publisher>/<name>
+  // only If-None-Match goes to R2: a client that revalidates gets a 304 without the body being read
+  const inm = req.headers.get("if-none-match");
+  const onlyIf = inm ? new Headers({ "if-none-match": inm }) : undefined;
+  let obj;
+  try {
+    obj = await env.PACKS.get(path.slice("/packs/".length), onlyIf ? { onlyIf } : undefined);
+  } catch {
+    // the bucket can't be read now: say so, and keep the answer from being cached
+    return new Response("the pack store is down; try again later", {
+      status: 503,
+      headers: { ...PACK_HEADERS, "cache-control": "no-store" },
+    });
+  }
+  // no-store: a file uploaded later must not be hidden behind a cached miss
+  if (!obj) return new Response("not found", { status: 404, headers: { ...PACK_HEADERS, "cache-control": "no-store" } });
+  const cacheControl = head ? "public, max-age=60" : "public, max-age=31536000, immutable";
+  if (!obj.body) {
+    return new Response(null, { status: 304, headers: { ...PACK_HEADERS, etag: obj.httpEtag, "cache-control": cacheControl } });
+  }
+  // a HEAD gets the headers only; the body is dropped, not read
+  if (req.method === "HEAD") obj.body.cancel().catch(() => {});
+  return new Response(req.method === "HEAD" ? null : obj.body, {
+    status: 200,
+    headers: {
+      ...PACK_HEADERS,
+      "content-type": "application/octet-stream",
+      "content-length": String(obj.size),
+      etag: obj.httpEtag,
+      "cache-control": cacheControl,
+    },
+  });
+}
+
 // /dl/: the launcher's downloads, from the R2 bucket DL (docs/design/launcher.md, "Formats (as
 // built)"), and the content packs' files (docs/design/content-packs.md, section h). Read only, and
 // never sent to the servers. A key must match one of these in full, so nothing else in the bucket
@@ -425,6 +491,8 @@ export default {
     if (internal(path)) {
       return Response.json({ error: "not found" }, { status: 404, headers: { ...SECURITY, "cache-control": "no-store" } });
     }
+    // ahead of the servers and the site's files: nothing under /packs/ goes anywhere else
+    if (path === "/packs" || path.startsWith("/packs/")) return pack(req, env, path);
     if (path.startsWith(DL_PATH)) return download(req, env, path);
     const wanted = DOWNLOAD_PATH.exec(path);
     if (wanted?.[1]) return installer(req, env, wanted[1]);

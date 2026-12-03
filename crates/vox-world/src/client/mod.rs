@@ -1677,16 +1677,17 @@ impl WorldClient {
         self.others.insert(player, Other { name: name.into(), entity: None, stream: Stream::default(), places: VecDeque::new() });
     }
 
-    /// A test's world with the base blocks and pack `cave-stone`'s two (`rock` and `vein`, ids 256
-    /// and 257), its names merged as a `Packs` would leave them: ids 26 to 255 are holes. Also
-    /// the palette rebuilt for them.
+    /// A test's world with the expanded base blocks and pack `cave-stone`'s two (`rock` and `vein`,
+    /// ids 2048 and 2049), its names merged as a `Packs` would leave them: the ids after the base's
+    /// names and before 2048 are holes. Also the palette rebuilt for them.
     #[cfg(test)]
     pub(crate) fn merged_for_test() -> (WorldClient, crate::blocks::Palette) {
         use vox_core::pack::{PackBlocks, RangeTable, merge};
         let base = include_str!("../../../../data/blocks.json");
+        let names = vox_core::palette_names_with(base, include_str!("../../../../data/shapes.json")).unwrap();
         let table = RangeTable::default().with_required(&["cave-stone"]).unwrap();
         let pack = PackBlocks::parse("cave-stone", r#"{"blocks":[{"name":"rock","top":"rock"},{"name":"vein","top":"rock"}]}"#).unwrap();
-        let merged = merge(base, &table, &[pack]).unwrap();
+        let merged = merge(base, &names, &table, &[pack]).unwrap();
         let local = crate::blocks::Palette::merged(&merged).unwrap();
         let mut w = WorldClient::new(None, "me".into());
         w.use_merged_names(merged.names, &local);
@@ -1716,15 +1717,24 @@ impl WorldClient {
         self.body.blocked(&|c| (0..3).all(|i| c[i] >= min[i] && c[i] <= max[i]), self.body.pos)
     }
 
+    /// Whether `cell` is within reach of your eye. If not, says so and returns false.
+    fn reach_ok(&mut self, cell: [i32; 3]) -> bool {
+        let eye = [self.body.pos[0], self.body.pos[1] + EYES, self.body.pos[2]];
+        let d2: f32 = (0..3).map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2)).sum();
+        if d2 > (REACH + vox_core::in_blocks(0.25)).powi(2) {
+            self.notice(Why::TooFar.to_string());
+            return false;
+        }
+        true
+    }
+
     /// Make an edit: shown now, sent to the server.
     fn edit(&mut self, cell: [i32; 3], block: u16) {
         if block != 0 && self.body.blocked(&|c| c == cell, self.body.pos) {
             return self.notice("You're standing there");
         }
-        let eye = [self.body.pos[0], self.body.pos[1] + EYES, self.body.pos[2]];
-        let d2: f32 = (0..3).map(|i| (cell[i] as f32 + 0.5 - eye[i]).powi(2)).sum();
-        if d2 > (REACH + vox_core::in_blocks(0.25)).powi(2) {
-            return self.notice(Why::TooFar.to_string());
+        if !self.reach_ok(cell) {
+            return;
         }
         match self.view.edit(cell, block) {
             Ok(id) => {
@@ -1733,6 +1743,24 @@ impl WorldClient {
                 self.edits += 1;
             }
             Err(why) => self.notice(why.to_string()),
+        }
+    }
+
+    /// The message that uses the block at `cell`: the server's id for the block there. None when
+    /// it is out of reach (said, as an edit is) or there is no block.
+    fn use_message(&mut self, cell: [i32; 3]) -> Option<ToServer> {
+        if !self.reach_ok(cell) {
+            return None;
+        }
+        let id = self.view.get(cell);
+        (id != 0).then_some(ToServer::UseBlock { id, cell })
+    }
+
+    /// Use the block at `cell` (a door, a lever): sent to the server, which checks the rest.
+    /// Nothing is shown here; the server's edits and states say what changed.
+    pub fn use_block(&mut self, cell: [i32; 3]) {
+        if let Some(m) = self.use_message(cell) {
+            self.send(&m);
         }
     }
 
@@ -1960,9 +1988,28 @@ fn away_from_doorway(portals: &[crate::portals::PortalDef], pos: Vec3, facing: f
     Some((-out.x).atan2(-out.z))
 }
 
+/// The world's palette ids as this app's ids, by name, with air (0) first. A name this app does
+/// not have becomes stone, so the block shows up instead of vanishing.
+#[cfg(test)]
+pub(crate) fn remap_palette(local: &crate::blocks::Palette, names: &[String]) -> Vec<u16> {
+    remap_of(names, local)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remap_palette_by_name() {
+        let local = crate::blocks::Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json");
+        // a Welcome palette in another order, with a name this app does not have
+        let names: Vec<String> = ["dirt", "no-such-block", "stone", "grass"].iter().map(|s| s.to_string()).collect();
+        let remap = remap_palette(&local, &names);
+        let stone = local.id("stone").unwrap();
+        assert_eq!(remap, vec![0, local.id("dirt").unwrap(), stone, stone, local.id("grass").unwrap()]);
+        // air stays air, whatever the palette says
+        assert_eq!(remap[0], 0);
+    }
 
     #[test]
     fn respawn_limbo_wait_reads_its_settings_with_defaults() {
@@ -2090,20 +2137,35 @@ mod tests {
     }
 
     #[test]
+    fn use_block_sends_the_server_id_in_reach_only() {
+        let mut w = WorldClient::new(Some("ws://x".into()), "me".into());
+        w.names = vec!["planks_door_n_shut_l".into(), "stone".into()];
+        w.remap = vec![0, 1, 2];
+        w.view = View::new(vox_core::World::new(vox_core::Bounds::default(), 2));
+        w.view.confirmed.set([2, 0, 0], 2);
+        w.view.confirmed.set([60, 0, 0], 1);
+        assert_eq!(w.use_message([60, 0, 0]), None, "too far sends nothing");
+        assert_eq!(w.use_message([2, 0, 0]), Some(ToServer::UseBlock { id: 2, cell: [2, 0, 0] }), "the server's id");
+        assert_eq!(w.use_message([0, 5, 0]), None, "air is not used");
+    }
+
+    #[test]
     fn merged_names_with_a_hole_list_only_defined_ids() {
         let (w, local) = WorldClient::merged_for_test();
+        let base = vox_core::palette_names_with(include_str!("../../../../data/blocks.json"), include_str!("../../../../data/shapes.json")).unwrap();
+        let n = base.len() as u16;
         let ids: Vec<u16> = w.block_ids().collect();
-        assert_eq!(ids.len(), 27, "25 base blocks and the pack's two");
-        assert!(ids.contains(&1) && ids.contains(&25) && ids.contains(&256) && ids.contains(&257));
-        assert!(!ids.contains(&26) && !ids.contains(&255) && !ids.contains(&258), "holes are not blocks");
-        assert_eq!(w.block_span(), 510, "the span runs to the end of the pack's range");
-        assert_eq!(w.view.confirmed.kinds, 510, "the world's kinds follow the merged names");
-        assert_eq!(w.block_name(256), "cave-stone:rock");
+        assert_eq!(ids.len(), base.len() + 2, "the expanded base and the pack's two");
+        assert!(ids.contains(&1) && ids.contains(&n) && ids.contains(&2048) && ids.contains(&2049));
+        assert!(!ids.contains(&(n + 1)) && !ids.contains(&2047) && !ids.contains(&2050), "holes are not blocks");
+        assert_eq!(w.block_span(), 2302, "the span runs to the end of the pack's range");
+        assert_eq!(w.view.confirmed.kinds, 2302, "the world's kinds follow the merged names");
+        assert_eq!(w.block_name(2048), "cave-stone:rock");
         // the map to this app's ids: a pack block to its own def, a hole and an id in no range
         // to the missing block
         let missing = local.missing().unwrap();
-        assert_eq!(w.local(256), local.id("cave-stone:rock").unwrap());
-        assert_eq!(w.local(100), missing);
+        assert_eq!(w.local(2048), local.id("cave-stone:rock").unwrap());
+        assert_eq!(w.local(n + 1), missing);
         assert_eq!(w.local(9999), missing);
         assert_eq!(w.local(0), 0);
     }

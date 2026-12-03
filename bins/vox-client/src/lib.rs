@@ -20,7 +20,7 @@ use bevy::{
 };
 use serde::Deserialize;
 use vox_world::{
-    KeyLight, Level, LocalAvatar, WorldCamera, WorldRender, blocks, client as world, outdoors, portals, pose,
+    KeyLight, Level, LocalAvatar, WorldCamera, WorldRender, blocks, client as world, materials, outdoors, portals, pose,
 };
 
 /// The studio intro: the one the desktop game plays at its start (`intro::ink_drop`), and the lab
@@ -114,6 +114,11 @@ pub struct Start {
     /// `--no-intro` (or `VOX_NO_INTRO`) or `--watch`; the browser never plays it
     #[serde(default)]
     pub intro: bool,
+    /// the directory (`https://vox.fail`), where the signed publisher list is read
+    /// (signed-packs.md section 5). The desktop sets it from `--directory`; the browser leaves it
+    /// out and uses the page's own origin, which is the directory
+    #[serde(default)]
+    pub directory: Option<String>,
 }
 
 impl Start {
@@ -174,6 +179,8 @@ struct Me {
 
 /// The app, ready to run.
 pub fn app(start: Start, assets: String) -> App {
+    // taken before `start` moves into the app
+    let pack_driver = pack_driver(start.directory.clone());
     // a world's content packs are fetched from the directory the player signed in with
     // (`--directory`, as `main` reads it for Steam); the browser fetches from its own origin
     #[cfg(not(target_arch = "wasm32"))]
@@ -240,7 +247,7 @@ pub fn app(start: Start, assets: String) -> App {
         MaterialPlugin::<outdoors::RainMaterial>::default(),
         MaterialPlugin::<portals::PortalMaterial>::default(),
     ))
-    .add_plugins((vox_world::far_march::FarMarchPlugin, FrameTimeDiagnosticsPlugin::default(), vox_world::input::InputPlugin, vox_world::voice::plugin::VoicePlugin, vox_world::hud::HudPlugin, vox_world::wheel::WheelPlugin, vox_world::menu::MenuPlugin, vox_world::props::PropPlugin, vox_world::fluid::FluidPlugin, vox_world::biomes::BiomePlugin, vox_world::plants::PlantsPlugin, vox_world::fire_draw::FirePlugin, vox_world::icicles::IciclesPlugin, vox_world::ambience::AmbiencePlugin))
+    .add_plugins((vox_world::far_march::FarMarchPlugin, FrameTimeDiagnosticsPlugin::default(), vox_world::input::InputPlugin, vox_world::voice::plugin::VoicePlugin, vox_world::hud::HudPlugin, vox_world::wheel::WheelPlugin, vox_world::menu::MenuPlugin, vox_world::props::PropPlugin, vox_world::fluid::FluidPlugin, vox_world::biomes::BiomePlugin, vox_world::plants::PlantsPlugin, vox_world::fire_draw::FirePlugin, vox_world::icicles::IciclesPlugin, vox_world::ambience::AmbiencePlugin, vox_world::works_sound::WorksSoundPlugin))
     .insert_resource(ClearColor(Color::srgb(0.93, 0.94, 0.96)))
     .insert_resource(steam_env)
     .insert_resource({
@@ -265,11 +272,16 @@ pub fn app(start: Start, assets: String) -> App {
     .insert_resource(start)
 
     .init_resource::<outdoors::Outdoors>()
+    // the packs the world names, and the driver that fetches them (packs.rs, R4.5)
+    .init_resource::<vox_world::signed_packs::WorldPacks>()
+    .insert_non_send(pack_driver)
     .init_resource::<portals::Portals>()
     .init_resource::<vox_world::entities::WorldEntities>()
     .init_resource::<world::FarDraw>()
     .init_resource::<world::FarStats>()
     .add_systems(Startup, (blocks::setup, setup, spawn_fps.run_if(playing)))
+    // the block packs for this device replace the fallback arrays once they are read (P2.9)
+    .add_systems(Update, (materials::swap_packs, vox_world::signed_packs::drive_packs, vox_world::ui_fonts::swap_faces))
     .add_systems(
         Update,
         (load_me, walk, world::receive, world::attach, world::controls, world::remesh, world::far_rings, world::hide_far_chunks, world::hud).chain(),
@@ -620,12 +632,12 @@ fn dress(
         commands.spawn((WorldAssetRoot(scene), Transform::from_translation(at).with_scale(Vec3::splat(scale)), ChildOf(p)));
     }
     // under a hat, the capped head gives way to the bare one
-    if start.wear.iter().any(|id| items.iter().any(|i| i.get("id").and_then(|v| v.as_str()) == Some(id) && i.get("slot").and_then(|v| v.as_str()) == Some("hat"))) && bare_head.is_some() && bare.get(&file).is_some() {
-        if let Some(h) = head {
-            for e in children.iter_descendants(h) {
-                if names.get(e).is_ok_and(|n| n.as_str() == "Head_mesh" || n.as_str() == "Head_mesh.Voxel") {
-                    commands.entity(e).insert(Visibility::Hidden);
-                }
+    if start.wear.iter().any(|id| items.iter().any(|i| i.get("id").and_then(|v| v.as_str()) == Some(id) && i.get("slot").and_then(|v| v.as_str()) == Some("hat"))) && bare_head.is_some() && bare.get(&file).is_some()
+        && let Some(h) = head
+    {
+        for e in children.iter_descendants(h) {
+            if names.get(e).is_ok_and(|n| n.as_str() == "Head_mesh" || n.as_str() == "Head_mesh.Voxel") {
+                commands.entity(e).insert(Visibility::Hidden);
             }
         }
     }
@@ -678,12 +690,163 @@ fn queue_admits(count: usize, bytes: usize, size: usize) -> bool {
     count < MAX_QUEUED && bytes.saturating_add(size) <= MAX_QUEUED_BYTES
 }
 
+/// The official vox pack: the id of `data/packs/vox.signed` (BLAKE3 of the signed file, 64 lower-case
+/// hex digits). The test `the_official_pack_is_the_committed_signed_file` checks it against that file,
+/// so a new signed file (signed-packs.md, R6.2) changes this with it.
+#[cfg(any(target_arch = "wasm32", test))]
+const OFFICIAL_VOX_PACK: &str = "e379913dc1da8a2c3e87f4dffd0b49b7e7759ae95b66cd8530a74a16d72720d3";
+
+/// The entry of the manifest `m` for `path`, if the pack holds that file. Its hash names where the
+/// file is fetched from.
+#[cfg(any(target_arch = "wasm32", test))]
+fn entry_for<'a>(m: &'a vox_core::signed_pack::Manifest, path: &str) -> Option<&'a vox_core::signed_pack::Entry> {
+    m.entries.iter().find(|e| e.path == path)
+}
+
+/// The pack driver for this target, with its fetcher (packs.rs; signed-packs.md, step R4.5).
+fn pack_driver(directory: Option<String>) -> vox_world::signed_packs::PackDriver {
+    #[cfg(not(target_arch = "wasm32"))]
+    let driver = vox_world::signed_packs::PackDriver::desktop(Box::new(native_packs::NativeFetcher::default()));
+    #[cfg(target_arch = "wasm32")]
+    let driver = vox_world::signed_packs::PackDriver::browser(Box::new(web::WebFetcher::default()));
+    // the page's origin is the directory in the browser
+    #[cfg(target_arch = "wasm32")]
+    let directory = directory.or_else(|| web_sys::window().and_then(|w| w.location().origin().ok()));
+    match directory.filter(|d| !d.trim().is_empty()) {
+        Some(d) => driver.with_directory(d.trim_end_matches('/')),
+        None => driver,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_packs {
+    //! The desktop's pack fetcher (signed-packs.md, section 10): one thread per request, https
+    //! only, redirects followed here (three at most, each checked), and every address a host
+    //! resolves to checked before the connection is made.
+
+    use std::io::{self, Read};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use ureq::config::Config;
+    use ureq::http::Uri;
+    use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+    use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+    use ureq::Agent;
+    use vox_world::signed_packs::{Fetcher, Mailbox, forbidden};
+
+    /// Redirects followed by hand, each under the same address and scheme rules.
+    const MAX_REDIRECTS: u32 = 3;
+
+    /// Ten minutes for the whole fetch, redirects included (the server's rule too).
+    const WHOLE: Duration = Duration::from_secs(600);
+
+    type Answers = Arc<Mutex<Mailbox<String, Result<Vec<u8>, String>>>>;
+
+    /// Starts each request on its own thread and keeps the answer until [`Fetcher::take`] asks.
+    #[derive(Default)]
+    pub struct NativeFetcher {
+        answers: Answers,
+    }
+
+    impl Fetcher for NativeFetcher {
+        fn request(&mut self, url: &str, max_bytes: u64) {
+            let answers = self.answers.clone();
+            let url = url.to_string();
+            // the epoch is noted now: an answer to a list that has changed since is dropped
+            let epoch = answers.lock().unwrap_or_else(|e| e.into_inner()).epoch();
+            std::thread::spawn(move || {
+                let answer = get(&url, max_bytes);
+                answers.lock().unwrap_or_else(|e| e.into_inner()).put(epoch, url, answer);
+            });
+        }
+
+        fn take(&mut self, url: &str) -> Option<Result<Vec<u8>, String>> {
+            self.answers.lock().unwrap_or_else(|e| e.into_inner()).take(&url.to_string())
+        }
+
+        fn forget(&mut self) {
+            self.answers.lock().unwrap_or_else(|e| e.into_inner()).forget();
+        }
+    }
+
+    /// The default resolver, with every address it finds checked. One refused address refuses the
+    /// host, and the connection then goes to the addresses that were checked.
+    struct Checked(DefaultResolver);
+
+    impl std::fmt::Debug for Checked {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Checked")
+        }
+    }
+
+    impl Resolver for Checked {
+        fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let addrs = self.0.resolve(uri, config, timeout)?;
+            if addrs.iter().any(|a| forbidden(a.ip())) {
+                return Err(ureq::Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, "the host's address is not allowed for packs")));
+            }
+            Ok(addrs)
+        }
+    }
+
+    /// A GET of `url`, reading at most `max_bytes`. 10 seconds to connect, ten minutes in all.
+    fn get(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+        let started = Instant::now();
+        let mut url = url.to_string();
+        for _ in 0..=MAX_REDIRECTS {
+            // what is left of the ten minutes, so the redirects share them rather than each taking ten
+            let left = WHOLE.checked_sub(started.elapsed()).ok_or_else(|| format!("{url} took too long"))?;
+            let agent = agent(left);
+            let mut r = agent.get(url.as_str()).call().map_err(|e| format!("can't reach {url} ({e})"))?;
+            let status = r.status().as_u16();
+            if (300..400).contains(&status) {
+                // only an absolute https address is followed; it is checked like the first one
+                let to = r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                if !to.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+                    return Err(format!("{url} redirects to an address that is not https"));
+                }
+                url = to;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(format!("{url} answered {status}"));
+            }
+            let mut bytes = Vec::new();
+            r.body_mut().as_reader().take(max_bytes).read_to_end(&mut bytes).map_err(|e| format!("can't read {url} ({e})"))?;
+            return Ok(bytes);
+        }
+        Err(format!("too many redirects from {url}"))
+    }
+
+    /// An agent for one hop, with `timeout` left for it. The environment's proxy is switched off: a
+    /// proxy would connect to the name itself, so the addresses checked by `Checked` would not be the
+    /// ones connected to (the same rule as the server's `no_proxy`, packs.rs in vox-server).
+    fn agent(timeout: Duration) -> Agent {
+        let config = Agent::config_builder()
+            .proxy(None)
+            .https_only(true)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(10).min(timeout)))
+            .timeout_global(Some(timeout))
+            .build();
+        Agent::with_parts(config, DefaultConnector::default(), Checked(DefaultResolver::default()))
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web {
     //! The browser: fetch the game's files before starting, and others as they're wanted.
 
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    use vox_core::signed_pack::{Entry, Manifest, MAX_BODY_BYTES, check_file, key_hex, official_key, pack_id, verify};
+    use vox_world::signed_packs::{Fetcher, Mailbox, OFFICIAL_HOST};
+    use super::{OFFICIAL_VOX_PACK, entry_for};
 
     use bevy::prelude::ResMut;
     use super::queue_admits;
@@ -702,8 +865,58 @@ mod web {
         Some(js_sys::Uint8Array::new(&buf).to_vec())
     }
 
-    /// Fetch `path` into vox-world's files.
+    thread_local! {
+        /// The official pack's manifest, once it has verified. `get` fetches the files it names by hash.
+        static OFFICIAL: RefCell<Option<Manifest>> = const { RefCell::new(None) };
+    }
+
+    /// Fetches the official pack's signed manifest, checked against its id and the built-in official
+    /// key, and keeps it for `get`. When it can't be had nothing is kept, and every file comes from
+    /// the site as it did before the pack (signed-packs.md, R6.3).
+    pub async fn fetch_official() {
+        let url = format!("{OFFICIAL_HOST}/{OFFICIAL_VOX_PACK}");
+        // the body cap and the 64 signature bytes, plus one so that a longer file reaches verify
+        let bytes = match get_capped(&url, MAX_BODY_BYTES as u64 + 64 + 1).await {
+            Ok(b) => b,
+            Err(e) => {
+                vox_world::note!("the official pack can't be had ({e}); files come from the site");
+                return;
+            }
+        };
+        if pack_id(&bytes).to_hex() != OFFICIAL_VOX_PACK {
+            vox_world::note!("the official pack is not the file its id names; files come from the site");
+            return;
+        }
+        let key = official_key();
+        match verify(&bytes, |k| *k == key) {
+            Ok(v) => OFFICIAL.with(|o| *o.borrow_mut() = Some(v.manifest)),
+            Err(e) => vox_world::note!("the official pack's manifest is refused ({e}); files come from the site"),
+        }
+    }
+
+    /// A file of the official pack, fetched by its hash and checked against its entry.
+    async fn fetch_by_hash(entry: &Entry) -> Result<Vec<u8>, String> {
+        let url = format!("{OFFICIAL_HOST}/{}", key_hex(&entry.hash));
+        // one byte past the entry's length, so a longer file is refused by check_file; the wasm cap
+        // applies whatever the entry says (as in WebFetcher)
+        let max = entry.len.saturating_add(1).min(vox_core::signed_pack::max_file_bytes());
+        let bytes = get_capped(&url, max).await?;
+        check_file(entry, &bytes)?;
+        Ok(bytes)
+    }
+
+    /// Fetch `path` into vox-world's files. A file the official pack holds comes by its hash; any
+    /// other, or one the pack can't give, comes from the site as before.
     pub async fn get(path: &str) -> bool {
+        if let Some(entry) = OFFICIAL.with(|o| o.borrow().as_ref().and_then(|m| entry_for(m, path).cloned())) {
+            match fetch_by_hash(&entry).await {
+                Ok(b) => {
+                    vox_world::files::put(path, b);
+                    return true;
+                }
+                Err(e) => vox_world::note!("{path}: {e}; fetching it from the site"),
+            }
+        }
         match fetch(path).await {
             Some(b) => {
                 vox_world::files::put(path, b);
@@ -722,6 +935,74 @@ mod web {
                 }
             });
         }
+    }
+
+    /// The browser's pack fetcher: each request is a task on the page's queue (no threads), and its
+    /// answer waits in a map that the frame reads. The browser checks the origin and the CORS
+    /// headers itself; the address rules of signed-packs.md section 10 are the server's job.
+    #[derive(Default)]
+    pub struct WebFetcher {
+        answers: Rc<RefCell<Mailbox<String, Result<Vec<u8>, String>>>>,
+    }
+
+    impl Fetcher for WebFetcher {
+        fn request(&mut self, url: &str, max_bytes: u64) {
+            let answers = self.answers.clone();
+            let url = url.to_string();
+            // the browser holds every byte in memory, so the cap is the wasm one whatever the entry says
+            let cap = max_bytes.min(vox_core::signed_pack::max_file_bytes());
+            // the epoch is noted now: an answer to a list that has changed since is dropped
+            let epoch = answers.borrow().epoch();
+            spawn_local(async move {
+                let answer = get_capped(&url, cap).await;
+                answers.borrow_mut().put(epoch, url, answer);
+            });
+        }
+
+        fn take(&mut self, url: &str) -> Option<Result<Vec<u8>, String>> {
+            self.answers.borrow_mut().take(&url.to_string())
+        }
+
+        fn forget(&mut self) {
+            self.answers.borrow_mut().forget();
+        }
+    }
+
+    /// Reads `url` in pieces from its stream, and stops as soon as the bytes would pass `max`.
+    async fn get_capped(url: &str, max: u64) -> Result<Vec<u8>, String> {
+        let win = web_sys::window().ok_or("no window")?;
+        let resp: web_sys::Response = JsFuture::from(win.fetch_with_str(url))
+            .await
+            .map_err(|_| format!("can't reach {url}"))?
+            .dyn_into()
+            .map_err(|_| format!("no response from {url}"))?;
+        if !resp.ok() {
+            return Err(format!("{url} answered {}", resp.status()));
+        }
+        let body = resp.body().ok_or_else(|| format!("{url} sent no body"))?;
+        let reader: web_sys::ReadableStreamDefaultReader = body.get_reader().dyn_into().map_err(|_| "no reader".to_string())?;
+        // the length the server states, when it does, so the buffer is not grown (and copied) piece by
+        // piece up to twice the cap; a longer body is still stopped at the cap below
+        let stated = resp.headers().get("content-length").ok().flatten().and_then(|v| v.trim().parse::<u64>().ok());
+        let mut out: Vec<u8> = Vec::with_capacity(stated.unwrap_or(0).min(max) as usize);
+        loop {
+            let step = JsFuture::from(reader.read()).await.map_err(|_| format!("can't read {url}"))?;
+            let done = js_sys::Reflect::get(&step, &JsValue::from_str("done")).ok().and_then(|v| v.as_bool()).unwrap_or(true);
+            if done {
+                break;
+            }
+            let value = js_sys::Reflect::get(&step, &JsValue::from_str("value")).map_err(|_| format!("can't read {url}"))?;
+            let piece = js_sys::Uint8Array::new(&value);
+            let len = piece.length() as usize;
+            if (out.len() as u64).saturating_add(len as u64) > max {
+                let _ = reader.cancel();
+                return Err(format!("{url} is longer than its entry says"));
+            }
+            let at = out.len();
+            out.resize(at + len, 0);
+            piece.copy_to(&mut out[at..]);
+        }
+        Ok(out)
     }
 
     /// `GET url` (a path on this page's origin), or why not.
@@ -888,14 +1169,47 @@ mod web {
         EDITING.with(|e| e.set(start.edit));
         spawn_local(async move {
             tell("Fetching the world's blocks…");
+            // the official manifest first: the files it names below come by their hashes
+            fetch_official().await;
             let _ = get("data/blocks.json").await;
+            // the shape variants (Palette::load reads them beside blocks.json); a missing file is none
+            let _ = get("data/shapes.json").await;
             for f in ["data/head_fit.json", "data/bare_heads.json", "data/wardrobe.json"] {
                 let _ = get(f).await;
             }
-            let tiles = vox_world::blocks::Palette::load(std::path::Path::new("data/blocks.json")).map(|p| p.tiles()).unwrap_or_default();
+            // the fallback material arrays (blocks::setup) read the same PNGs per row of the index as
+            // the desktop does, so the index is fetched first to name them; a face that names a
+            // material needs no atlas tile, so only the other names (glass, water, fire) fetch tiles
+            let _ = get("data/materials.json").await;
+            let index = vox_world::files::read_string(std::path::Path::new("data/materials.json"))
+                .and_then(|t| vox_world::materials::MaterialIndex::parse(&t).ok())
+                .unwrap_or_else(vox_world::materials::MaterialIndex::empty);
+            // one PNG set per array layer: a variant shares its base's layer and has no PNGs of its own,
+            // so only the first row of each layer (the base) names files
+            let mut seen_layers = std::collections::HashSet::new();
+            let rows = index
+                .rows()
+                .iter()
+                .filter(|r| seen_layers.insert(r.layer))
+                .map(|r| (r.name.clone(), r.glow > 0.0))
+                .collect::<Vec<_>>();
+            let tiles: Vec<String> = vox_world::blocks::Palette::load(std::path::Path::new("data/blocks.json"))
+                .map(|p| p.tiles())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| index.slot(t).is_none())
+                .collect();
             let jobs: Vec<_> = tiles
                 .iter()
-                .flat_map(|t| [format!("assets/blocks/tiles/{t}.png"), format!("assets/blocks/tiles/{t}.height.png")])
+                // a legacy tile's glow (fire's, say) is optional, like the desktop's: a tile with none
+                // answers 404, which `get` ignores
+                .flat_map(|t| [format!("assets/blocks/tiles/{t}.png"), format!("assets/blocks/tiles/{t}.height.png"), format!("assets/blocks/tiles/{t}.glow.png")])
+                .chain(rows.iter().flat_map(|(m, glows)| {
+                    // the glow PNG only where the index says the material glows (as on the desktop,
+                    // where it is optional)
+                    let kinds: &[&str] = if *glows { &["colour", "normal", "height", "rough", "glow"] } else { &["colour", "normal", "height", "rough"] };
+                    kinds.iter().map(move |k| format!("assets/blocks/materials/{m}.{k}.png")).collect::<Vec<_>>()
+                }))
                 .collect();
             for chunk in jobs.chunks(16) {
                 let fs: Vec<_> = chunk.iter().map(|p| get(p)).collect();
@@ -913,6 +1227,64 @@ mod web {
 mod tests {
     use super::*;
     use vox_core::auth::{self, Character, Claims};
+
+    #[test]
+    fn a_path_maps_to_its_entrys_hash() {
+        use vox_core::signed_pack::{Entry, Kind, Manifest, FORMAT};
+        let entry = |path: &str, hash: u8| Entry { path: path.into(), kind: Kind::Data, format: "json".into(), px: 0, len: 1, hash: [hash; 32] };
+        let m = Manifest {
+            format: FORMAT,
+            name: "vox".into(),
+            version: 1,
+            publisher: [7; 32],
+            depends: Vec::new(),
+            entries: vec![entry("data/blocks.json", 1), entry("data/props/a.voxp", 2)],
+            mirrors: Vec::new(),
+        };
+        assert_eq!(entry_for(&m, "data/props/a.voxp").map(|e| e.hash), Some([2; 32]));
+        assert_eq!(entry_for(&m, "data/blocks.json").map(|e| e.hash), Some([1; 32]));
+        // a file the pack does not hold is fetched from the site, so no entry is found
+        assert!(entry_for(&m, "data/shapes.json").is_none());
+        assert!(entry_for(&m, "data/blocks").is_none());
+    }
+
+    #[test]
+    fn the_official_pack_is_the_committed_signed_file() {
+        use vox_core::signed_pack::{check_file, official_key, pack_id, verify};
+        // the id names the committed file, and the file verifies with the built-in official key
+        let signed: &[u8] = include_bytes!("../../../data/packs/vox.signed");
+        assert_eq!(pack_id(signed).to_hex(), OFFICIAL_VOX_PACK);
+        let key = official_key();
+        let v = verify(signed, |k| *k == key).expect("the committed manifest verifies");
+        // the files the browser names at start-up are in it, so they come by hash
+        for p in ["data/blocks.json", "data/materials.json", "data/head_fit.json", "data/bare_heads.json", "data/wardrobe.json"] {
+            assert!(entry_for(&v.manifest, p).is_some(), "{p} is in the official pack");
+        }
+        // and what it holds is what the repository holds: the browser takes these files from the
+        // pack, so a data or font edit that was not re-signed (tools/assets/pack_official.sh, then
+        // vox-pack sign) would leave it on the old file. Fonts are lower-cased in the pack.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fonts: Vec<std::path::PathBuf> = std::fs::read_dir(root.join("assets/fonts"))
+            .expect("assets/fonts")
+            .map(|e| e.expect("a font entry").path())
+            .collect();
+        for e in &v.manifest.entries {
+            let file = if e.path.starts_with("data/") && !e.path.ends_with("readme.md") {
+                root.join(&e.path)
+            } else if let Some(name) = e.path.strip_prefix("fonts/") {
+                let found = fonts.iter().find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_lowercase() == name));
+                found.unwrap_or_else(|| panic!("{} has no file in assets/fonts", e.path)).clone()
+            } else {
+                continue;
+            };
+            let bytes = std::fs::read(&file).unwrap_or_else(|_| panic!("{} is in the pack but not at {}", e.path, file.display()));
+            assert!(
+                check_file(e, &bytes).is_ok(),
+                "{} differs from the signed pack: rebuild it (tools/assets/pack_official.sh) and sign it",
+                e.path
+            );
+        }
+    }
 
     #[test]
     fn position_for_reports() {

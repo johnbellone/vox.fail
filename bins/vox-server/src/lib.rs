@@ -29,9 +29,14 @@ mod flora;
 mod far;
 mod interest;
 mod neighbours;
+// content packs: a world's required packs from --packs (docs/design/content-packs.md)
 mod packs;
 pub mod required;
+// the folder of signed packs and verified loading (signed-packs.md sections 4 and 6). A world
+// opens its signed packs with it (`signed_packs::open_world`) and sends the resolved list in `Welcome`
+mod signed_packs;
 mod props;
+mod reactions;
 mod rescale;
 // the world's Luau VM (ADR 0003); a spike, not yet wired into the world
 mod script_host;
@@ -45,6 +50,7 @@ mod sim;
 // snow on the tops of blocks and plants (docs/design/block-state.md §2), read by the world's sim tick
 mod snow;
 mod wet;
+mod works;
 mod snapshot;
 mod world;
 #[allow(unused_imports)]
@@ -52,6 +58,8 @@ pub use connection::*;
 #[allow(unused_imports)]
 pub use world::*;
 pub use neighbours::Neighbour;
+// the toggle table a Config holds; the binaries read data/works.json into it (see works.rs)
+pub use works::Works;
 pub use snapshot::{Restore, SnapStore, list_snapshots, restore};
 // the world format, so a host reads world folders with the same version this server writes them
 pub use vox_format;
@@ -178,6 +186,17 @@ pub struct Config {
     pub rules_every: Duration,
     /// the folder of accepted props: `catalogue.json` and each prop's `<hash>.voxp` (see props.rs)
     pub props: PathBuf,
+    /// the folder of signed packs a world's references load from (signed_packs.rs). None: no folder (an
+    /// in-memory world). Set by `flags::apply`: `--signed-packs <dir>`, else `<db>.signed-packs` beside the database.
+    pub signed_packs: Option<PathBuf>,
+    /// the official key that signs the official packs (`vox`, `vox-textures`): the built-in key
+    /// (`vox_core::signed_pack::official_key`) by default. None skips the defaults, and a world that lists
+    /// packs does not open. `flags::apply` overrides it with `--signed-packs-official-key <hex>` (tests and
+    /// local play with another key).
+    pub official_key: Option<[u8; 32]>,
+    /// `--signed-packs-allow-loopback`: the packs' fetching may reach loopback addresses, over http too
+    /// (local play; packs.rs, signed-packs.md section 10). Set by `flags::apply`.
+    pub signed_packs_allow_loopback: bool,
     /// every signed-in player is an editor (advanced edits), with no question to the directory,
     /// and so is every guest (judged as a local account, see `world::guest_account`). For local
     /// play and tests only: a live world asks the directory who may edit, and a world with a
@@ -212,8 +231,26 @@ pub struct Config {
     /// wetness (docs/design/block-state.md §4): rain wets exposed tops, dry air dries them, and wet
     /// ground does not catch fire. Off: no wetness is made or dried. A world with no weather has none.
     pub wet: bool,
+    /// circuits (docs/design/block-catalogue.md §8): charge runs from the sources through the
+    /// conductors and sinks take it, a door panel opening while it is charged. Off: no circuit is
+    /// solved. A world with no circuit part in its palette has nothing to solve.
+    pub circuits: bool,
+    /// most `Charged` states one circuit tick sets (`--circuit-cap`); the rest are set on a later
+    /// tick, in cell order, as the solver's charge is the same then
+    pub circuit_cap: usize,
+    /// the text of `data/circuits.json`; None reads as a file with no parts
+    pub circuits_json: Option<String>,
+    /// reactions (docs/design/block-catalogue.md §9): the rows of `data/reactions.json` run after the
+    /// circuits on the awake cells. Off: no reaction runs. A world with no awake cell does no work.
+    pub reactions: bool,
+    /// most awake cells one tick examines (`--reaction-cap`); the rest wait their turn, in a rotating window
+    pub reaction_cap: usize,
+    /// the text of `data/reactions.json`; None reads as a table with no rows
+    pub reactions_json: Option<String>,
     /// `data/blocks.json`'s text, for the burn rules (`sim::Rules`). None: the built-in defaults.
     pub blocks_json: Option<String>,
+    /// the toggle pairs and free bases a `Use` acts on (`data/works.json`, see `works.rs`)
+    pub works: works::Works,
     /// Limbo's url (`:7780`), where a player goes to respawn from any other world and where a fall
     /// out of the world sends them (ADR 0008). None: no Limbo; a fall puts you back where you last stood, a Respawn at the spawn.
     pub limbo: Option<String>,
@@ -257,6 +294,9 @@ impl Config {
             rules_every: Duration::from_secs(30),
             editors_all: false,
             props: PathBuf::from("data/props"),
+            signed_packs: None,
+            official_key: Some(vox_core::signed_pack::official_key()),
+            signed_packs_allow_loopback: false,
             ways: None,
             view_radius_m: 128.0,
             view_rings: 3,
@@ -267,7 +307,14 @@ impl Config {
             fire_cap: 256,
             snow: true,
             wet: true,
+            circuits: true,
+            circuit_cap: 4096,
+            circuits_json: None,
+            reactions: true,
+            reaction_cap: 4096,
+            reactions_json: None,
             blocks_json: None,
+            works: works::Works::builtin(),
             limbo: None,
             places: Vec::new(),
             packs: None,
@@ -743,6 +790,11 @@ struct Held {
 type BlockEdit = (u64, u64, String, Option<u64>, [i32; 3], u16, u16);
 
 struct WorldState {
+    /// the packs this world opened with, in load order (`vox` first), sent in `Welcome`
+    signed_packs: Vec<signed_packs::Resolved>,
+    /// the world's Settings as they were when it opened. `signed_packs` is compared against these, not the
+    /// live Settings, so a Settings entity removed while the world runs cannot change the packs.
+    opened_settings: serde_json::Value,
     cfg: Config,
     db: Connection,
     world: World,
@@ -965,6 +1017,25 @@ struct WorldState {
     wet_logged_at: u64,
     /// the wetness changes refused in all (a full chunk), for the tests and the log
     wet_refused: usize,
+    /// the circuit's rules (block-catalogue.md §8), read at open against the palette
+    circuit_rules: vox_core::circuit::Rules,
+    /// the palette ids the circuit tick scans for; empty: the palette has no circuit part, so no tick runs
+    circuit_scan: Vec<u16>,
+    /// the reaction rows (block-catalogue.md §9), checked at open against the palette and its tags
+    reaction_table: vox_core::reaction::Table,
+    /// the awake cells the reactions examine (`reactions.rs`)
+    reactions: reactions::Reactions,
+    /// the solver's memory between ticks: the pending logic outputs and the last solve's charge
+    circuit_timers: vox_core::circuit::Timers,
+    /// the charges refused in all (a full chunk), for the tests
+    circuit_refused: usize,
+    /// whether a refused charge has been logged (once per world)
+    circuit_noted: bool,
+    /// the palette ids of plates and buttons, read once at open (`works.rs`)
+    presses: works::Presses,
+    /// pressed buttons waiting to be released: cell -> the sim tick they go up. In memory only: a
+    /// reopened world releases them (block-catalogue.md §8, "Persistence")
+    button_timers: std::collections::BTreeMap<[i32; 3], u64>,
 }
 
 /// A place in a world to reach: a dungeon's objective.

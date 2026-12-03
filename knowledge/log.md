@@ -1,4 +1,11 @@
 ## 2026-12-03
+* **Update** [2026-12-03T15:16:27Z]: Updated concept `architecture/wire-protocol.md`. — Protocol 17 also carries the block catalogue's UseBlock, signed packs and the reserved players
+* **Update** [2026-12-03T14:46:17Z]: Updated concept `decisions/content-packs.md`. — Merged with the block catalogue (owner, 2026-12-03): base ids 1-2047, ranges from 2048; scripts kept
+* **Update** [2026-12-03T13:42:42Z]: Updated concept `decisions/block-catalogue-and-resource-packs.md`. — Merged with main: protocol 17, signed packs renamed
+* **Update** [2026-12-03T13:41:59Z]: Updated concept `decisions/content-packs.md`. — Merged with the block catalogue (owner, 2026-12-03): base ids 1-2047, ranges from 2048
+* **Update** [2026-12-03T04:53:10Z]: Updated concept `decisions/wheels-replace-hotbar.md`. — Partly superseded by decisions/hotbar-returns-reference-controls
+* **Creation** [2026-12-03T04:53:07Z]: Documented concept `decisions/hotbar-returns-reference-controls.md` (Decision: The Hotbar Returns; Controls Follow the Reference Game). — Owner request during the block catalogue branch
+* **Update** [2026-12-03T04:53:07Z]: Updated concept `decisions/block-catalogue-and-resource-packs.md`. — Built on branch feat-hires-block-textures (release 0.4.0): what was built and decided while building
 * **Update** [2026-12-03T13:26:53Z]: Updated concept `decisions/lua-triggers.md`. — Budgets measured in thread CPU time; too-slow rule and the documented bounds (final security review).
 * **Update** [2026-12-03T10:21:57Z]: Updated concept `architecture/wire-protocol.md`. — Protocol 13-17 summarised; 17 adds Component::Trigger, ToServer::Use and EntityWhy::NoSuchScript.
 * **Update** [2026-12-03T10:21:48Z]: Updated concept `decisions/content-packs.md`. — Content packs may now carry Luau scripts and triggers (ADR 0003, scripting.md).
@@ -12,6 +19,7 @@
 * **Update** [2026-12-02T01:54:56Z]: Updated concept `decisions/the-planet-and-limbo.md`. — Limbo phase built
 * **Creation** [2026-12-02T02:05:23Z]: Documented concept `decisions/content-packs.md` (Content packs: never-reused id ranges, protocol 15, registry in the directory). — Content packs designed (oracle-reviewed) and built
 * **Update** [2026-12-02T02:05:23Z]: Updated concept `decisions/desktop-launcher.md`. — Launcher phases 1-7 built on branch tauri-desktop-launcher-updater
+* **Creation** [2026-12-02T01:18:32Z]: Documented concept `decisions/block-catalogue-and-resource-packs.md` (Decision: Photo-Textured Block Catalogue and Signed Resource Packs). — Owner decisions and design for goal mx5e3fxa-93k535
 
 ## 2026-12-01
 * **Update** [2026-12-01T21:23:16Z]: Updated concept `architecture/worlds-catalogue.md`. — Planned changes from ADR 0008

@@ -19,7 +19,9 @@ name: Steam
 # published when both are on it. A manual run keeps the builds as artifacts only.
 #
 # The upload job runs only when the repository variable STEAM_APP_ID is set, so the builds can
-# run (and their artifacts be tried) before the Steamworks app exists. The variables
+# run (and their artifacts be tried) before the Steamworks app exists. Before it uploads, it puts
+# the official signed packs (data/packs, served from vox.fail/packs) in each depot under
+# packs/<id>/: deploy/steam/fetch_packs.sh. The release files are the builds without them. The variables
 # (STEAM_APP_ID, STEAM_DEPOT_WINDOWS, STEAM_DEPOT_LINUX, optional STEAM_DEPOT_MACOS and
 # STEAM_BRANCH) are the repository's: a job's `if` can't see an environment's. The macOS depot is
 # uploaded only when STEAM_DEPOT_MACOS is set. The secrets (STEAM_USERNAME, STEAM_CONFIG_VDF) are
@@ -262,6 +264,19 @@ jobs:
           test -f steam/windows/vox-client.exe && test -f steam/windows/data/blocks.json
           tar -C steam -xf vox-client-macos.tar
           test -x steam/macos/Vox.app/Contents/MacOS/vox-client && test -f steam/macos/data/blocks.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build vox-pack (checks the official packs)
+        run: cargo build --release --locked -p vox-pack
+      - name: Fetch the official packs into the depots
+        # a file the store does not have yet fails this step, with its URL (fetch_packs.sh)
+        env:
+          VOX_PACK: target/release/vox-pack
+          DEPOT_MACOS: ${{ vars.STEAM_DEPOT_MACOS }}
+        run: |
+          folders=(steam/windows steam/linux)
+          # the macOS depot is uploaded only when its id is set (see Upload to Steam below)
+          if [ -n "$DEPOT_MACOS" ]; then folders+=(steam/macos); fi
+          deploy/steam/fetch_packs.sh "${folders[@]}"
       - name: Install steamcmd
         run: |
           sudo apt-get update

@@ -16,22 +16,21 @@ them in the controls menu (press Esc to open the menu).
 | Pick block (put the block you aim at in your hand) | Middle mouse button |
 | Quick block | 1 to 9 |
 | Next or previous quick block | Mouse wheel |
-| Block wheel (hold, point with the mouse, let go to take a block or prop) | Tab |
-| Emote wheel (hold, point with the mouse, let go to play the emote) | G |
+| Emote wheel (hold, point with the mouse, let go to play the emote) | B |
 | Lock on, in the emote wheel | Right mouse button |
 | Fly | F |
 | Inventory | E |
-| Change view (first person, behind the shoulder, from above) | F5 or V |
+| Change view (first person, behind the shoulder, from above) | F5 |
 | Menu (pause; also backs out of a menu) | Esc |
-| Push to talk (hold to send voice) | B |
+| Push to talk (hold to send voice) | V |
 | Voice channel (switch between nearby and party) | N |
 
 You start in first person: look around with the mouse (the first click captures it). The mouse
-wheel cycles the quick blocks. There is no hotbar: what is in your hand shows bottom right.
+wheel cycles the quick blocks. The hotbar at the bottom centre shows the nine of them; the lit slot is the block in your hand.
 
 ### From above
 
-Press V or F5 to change the view: first person, behind the shoulder, then from above. From
+Press F5 to change the view: first person, behind the shoulder, then from above. From
 above, the mouse is a pointer instead:
 
 - Left click walks to the point under the pointer.
@@ -50,25 +49,27 @@ Nintendo (B, A, Y, X; L, R, ZL, ZR), and Steam (A, B, X, Y). Other pads use the 
 | Walk | Left stick |
 | Look and turn the camera | Right stick |
 | Jump (fly up while flying) | South (bottom face button) |
-| Sneak (fly down while flying) | Right stick click |
+| Sneak (fly down while flying) | East (right face button) |
 | Sprint | Left stick click |
 | Break the block you aim at (hold) | Right trigger (RT) |
 | Place the block in your hand, or use what you aim at | Left trigger (LT) |
 | Pick block | West (left face button) |
-| Block wheel (hold, point with the right stick, let go to take a block or prop) | Left bumper (LB) |
-| Emote wheel (hold, point with the right stick, let go to play the emote) | Right bumper (RB) |
+| Next quick block (wraps round) | Right bumper (RB) |
+| Previous quick block (wraps round) | Left bumper (LB) |
+| Emote wheel (hold, point with the right stick, let go to play the emote) | D-pad left |
 | Lock on, in the emote wheel (the left stick looks) | Left trigger (LT) |
 | Fly | D-pad down |
 | Change view | D-pad up |
 | Inventory | North (top face button) |
 | Menu (pause) | Start |
-| Push to talk (hold to send voice) | D-pad right |
-| Voice channel (switch between nearby and party) | D-pad left |
+| Chat | D-pad right |
+| Push to talk (hold to send voice) | Right stick click |
+| Voice channel (switch between nearby and party) | Select |
 
 While a wheel is open you stand still: the sticks and the mouse work the wheel. See
-[Building](building.md) for the block wheel and [Emotes](#emotes) below.
+[Emotes](#emotes) below.
 
-Controls saved before the wheels came in are moved over once: the bumpers become the two wheels.
+Controls saved under an older layout are moved to these defaults once (the layout of 2026-12).
 A button you had changed yourself stays as you set it.
 
 In menus, the face button South confirms, East backs out, and the bumpers switch tabs.
@@ -79,8 +80,7 @@ swap: South and East, West and North. Then the right-hand button confirms and th
 ## Steam Deck
 
 On a Steam Deck (or any window of 1280 x 800 or less) the HUD and menus are drawn a quarter larger.
-Every action is on a button except the next and previous block steps of the hotbar; the block wheel
-(left bumper) takes any block or prop instead. Steam's on-screen keyboard is not wired in yet.
+Every action is on a button. The block wheel is off for now, so it has no button. Steam's on-screen keyboard is not wired in yet.
 
 ## Menus
 
@@ -94,7 +94,7 @@ Every action is on a button except the next and previous block steps of the hotb
 
 ## Emotes
 
-Hold the right bumper (or **G**) for the emote wheel: eight emotes in a circle.
+Hold the D-pad left (or **B**) for the emote wheel: eight emotes in a circle.
 
 1. Point at an emote with the right stick or the mouse.
 2. To face someone or something, aim and lock on, as in a third-person action game:

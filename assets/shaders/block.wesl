@@ -1,16 +1,17 @@
-// The world's block faces: parallax occlusion mapping on the texture atlas.
+// The world's block faces: parallax occlusion mapping on the material arrays (P2).
 //
-// A face may span several blocks (the mesher merges neighbours with the same tile and light):
-// the tile repeats across it, so the coordinates are wrapped into the tile here, and every
-// texture is sampled with how fast the unwrapped coordinates change on screen. (Sampled with
-// the wrapped ones, the jump where the tile repeats would pick the wrong detail level and draw
-// a seam along every block's edge.)
+// Each face's textures come from the arrays by its material slot's array layer (the table's row
+// for the slot says which: a variant shares its base's layer), at world UVs:
+// one texture per metre, so a texture covers 4 x 4 blocks and a face that spans several blocks
+// (the mesher merges neighbours with the same slot and light) continues across them. The UVs are
+// not wrapped, and the arrays sample with repeat addressing, so there are no tile borders and no
+// seams. Derivatives are taken from the unwrapped UVs, so the detail level is right everywhere.
 //
-// Each face's texture is moved along the view direction by its height map, marched in steps
-// and refined between the last two, so mortar, cracks and the gaps between planks look sunken
-// and hide behind the raised parts at a slant. The shifted coordinates stay inside the face's
-// own tile in the atlas. Everything else (normal map, roughness, glow, lights, shadows, fog,
-// reflections) is Bevy's standard material, sampled at the shifted point.
+// Each face's texture is moved along the view direction by its height (the data array's red),
+// marched in steps and refined between the last two, so mortar, cracks and the gaps between
+// planks look sunken and hide behind the raised parts at a slant. Everything else (normal map,
+// roughness, glow, lights, shadows, fog, reflections) is Bevy's standard lighting, fed with the
+// values read here.
 //
 // Where the world has ground relief (docs/design/ground-relief.md), the tops of natural blocks
 // dip a few centimetres: the dips come from the world's seed and the place alone (a copy of
@@ -35,12 +36,18 @@ import bevy_pbr::render::{
 @if(!BINDLESS)
 import bevy_pbr::render::pbr_bindings;
 
-// x: depth as a fraction of a block face, y: steps, z: tile size in pixels
+// x: depth as a fraction of a block face, y: steps (z and w are unused)
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> params: vec4<f32>;
-// atlas width, height, cell size and border, in pixels
-@group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> atlas: vec4<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(102) var height_tex: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(103) var height_smp: sampler;
+// the material arrays (`materials::build_fallback_arrays`): one layer per base material. The
+// colour is sRGB (alpha for glass); the normal's RG (z is rebuilt here); the data's R height, G
+// roughness, B glow mask. One sampler serves all three (repeat addressing). The table
+// (`materials::table_texels`) is read in `fragment` with `textureLoad`.
+@group(constants::MATERIAL_BIND_GROUP) @binding(108) var colour_array: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(109) var array_smp: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(110) var normal_array: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(111) var data_array: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(112) var table: texture_2d<f32>;
+
 // ground relief: x the deepest dip in blocks (0: none in this world), y the block size (m); z the
 // editor's layer slice, the height (m) above which faces are cut, infinite when it is off (in this
 // vector rather than a binding of its own: WebGPU allows 12 uniform buffers a stage, all in use)
@@ -125,19 +132,14 @@ fn relief_depth(p: vec2<f32>) -> f32 {
     return t * t;
 }
 
-fn depth_at(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> f32 {
-    return 1.0 - textureSampleGrad(height_tex, height_smp, uv, ddx, ddy).r;
+fn depth_at(uv: vec2<f32>, layer: i32, ddx: vec2<f32>, ddy: vec2<f32>) -> f32 {
+    return 1.0 - textureSampleGrad(data_array, array_smp, uv, layer, ddx, ddy).r;
 }
 
-fn parallax(in: VertexOutput, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec2<f32> {
+// The place on the texture the eye sees through this point (uv, unwrapped). Repeat addressing
+// makes any uv valid, so the march has no rectangle to stay in.
+fn parallax(in: VertexOutput, uv: vec2<f32>, layer: i32, ddx: vec2<f32>, ddy: vec2<f32>, bump: f32) -> vec2<f32> {
     @if(VERTEX_TANGENTS) {
-    let size = atlas.xy;
-    // which tile this face shows, and its rectangle in the atlas
-    let cell = floor(uv * size / atlas.z);
-    let lo = (cell * atlas.z + atlas.w + 0.5) / size;
-    let hi = (cell * atlas.z + atlas.w + params.z - 0.5) / size;
-    let face = hi - lo;
-
     let n = normalize(in.world_normal);
     let t = normalize(in.world_tangent.xyz);
     let b = cross(n, t) * in.world_tangent.w;
@@ -146,17 +148,16 @@ fn parallax(in: VertexOutput, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> 
     if vt.z <= 0.02 {
         return uv;
     }
-    // how deep this tile goes (its bump; fine-grained tiles like ash barely move)
-    let tile_depth = textureSampleGrad(height_tex, height_smp, uv, ddx, ddy).g;
     // how far the texture slides for the full depth (shallow angles are capped so the
-    // texture doesn't smear across the face)
-    let shift = -vt.xy / max(vt.z, 0.3) * params.x * tile_depth * face;
+    // texture doesn't smear across the face). params.x is a fraction of a block face, and a
+    // block face is a quarter of a texture (1 m, 4 blocks), so the shift is scaled by 0.25.
+    let shift = -vt.xy / max(vt.z, 0.3) * params.x * bump * 0.25;
     // fewer steps looking straight on, more at a slant
     let steps = mix(params.y, params.y * 0.4, vt.z);
     let step = 1.0 / steps;
     var depth = 0.0;
     var at = uv;
-    var d = depth_at(at, ddx, ddy);
+    var d = depth_at(at, layer, ddx, ddy);
     var prev_at = uv;
     var prev_gap = d;
     for (var i = 0; i < 32; i++) {
@@ -166,13 +167,13 @@ fn parallax(in: VertexOutput, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> 
         prev_at = at;
         prev_gap = d - depth;
         depth += step;
-        at = clamp(uv + shift * depth, lo, hi);
-        d = depth_at(at, ddx, ddy);
+        at = uv + shift * depth;
+        d = depth_at(at, layer, ddx, ddy);
     }
     // between the last step above the surface and the first below it
     let gap = d - depth;
     let w = clamp(gap / (gap - prev_gap + 1e-5), 0.0, 1.0);
-    return clamp(mix(at, prev_at, w), lo, hi);
+    return mix(at, prev_at, w);
     } @else {
     return uv;
     }
@@ -199,23 +200,47 @@ fn snow_edge(amount: f32, n: f32) -> f32 {
     return smoothstep(0.0, 0.25, amount * 1.2 - n * 0.4);
 }
 
+// How much of a photo normal map's slope is kept (see the normal in the fragment): judged on the
+// GPU against the yard's grass, gravel and cobblestones (block-catalogue.md P4.6).
+const NORMAL_STRENGTH: f32 = 0.5;
+
+// how much a charged face glows, in the glow's own units (the emissive; a lamp's is about 1 to 3).
+// It is added on top of the block's glow, and the char darkening dims it (block.wesl, below).
+const CHARGED_GLOW: f32 = 3.0;
+// how much a charged face without a glow mask warms its own colour (see the fragment)
+const CHARGED_WARM: f32 = 0.6;
+
 @fragment
 fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var in = vertex_output;
     // how much ground one pixel covers (taken here, while every pixel is still in step)
     let foot = max(length(dpdx(vertex_output.world_position.xyz)), length(dpdy(vertex_output.world_position.xyz)));
-    // how fast the unwrapped place changes on screen (set below when the face has a tile)
+    // how fast the UV changes on screen, for every sample below (taken here, before any branch,
+    // while every pixel of the quad is still in step: WebGPU insists)
     var ddx = vec2<f32>(0.0);
     var ddy = vec2<f32>(0.0);
+    // the material slot: the table row this face names (a variant has its own row)
+    var slot = 0i;
+    // the array layer that row reads (a variant shares its base's layer, so its photo)
+    var layer = 0i;
+    // the table's three texels for this slot (`materials::table_texels`): (0, slot) is [tint r, g, b,
+    // bump], (1, slot) is [relief, soak, metal, glow], (2, slot) is [layer, 0, 0, 0]. Set below, once
+    // the slot is known.
+    var t0 = vec4<f32>(0.0);
+    var t1 = vec4<f32>(0.0);
     @if(VERTEX_UVS_B) {
-    // where in the tile: the place across the face (in blocks) wrapped, inside the tile's
-    // rectangle; and how fast the unwrapped place changes, for every sample below (derivatives
-    // first, while every pixel of the quad is still here: WebGPU insists)
-    let ext = (params.z - 1.0) / atlas.xy;
-    ddx = dpdx(vertex_output.uv) * ext;
-    ddy = dpdy(vertex_output.uv) * ext;
-    let wrapped = vertex_output.uv_b + fract(vertex_output.uv) * ext;
-    in.uv = parallax(vertex_output, wrapped, ddx, ddy);
+    ddx = dpdx(vertex_output.uv);
+    ddy = dpdy(vertex_output.uv);
+    slot = i32(round(vertex_output.uv_b.x));
+    // clamped to the table's rows. textureLoad takes no derivatives, so its place here is free.
+    let row = clamp(slot, 0, i32(textureDimensions(table).y) - 1);
+    t0 = textureLoad(table, vec2<i32>(0, row), 0);
+    t1 = textureLoad(table, vec2<i32>(1, row), 0);
+    // the layer is a float in texel 2 (exact for any layer below 256); the arrays are sampled at it
+    layer = i32(textureLoad(table, vec2<i32>(2, row), 0).r + 0.5);
+    // the bump scales the parallax depth. The old atlas's height was bump / 1.5 (blocks.rs), so the
+    // table's bump is divided by 1.5 the same way.
+    in.uv = parallax(vertex_output, vertex_output.uv, layer, ddx, ddy, clamp(t0.a / 1.5, 0.0, 1.0));
     }
     // cut by the editor's layer slice (after the parallax, whose derivatives need every pixel of
     // the quad; before any lighting or texture sampling that the cut pixels would waste)
@@ -224,42 +249,70 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
         discard;
     }
     var pbr_input = pbr_input_from_standard_material(in, is_front);
-    @if(VERTEX_UVS_B && !BINDLESS) {
-    // sampled again with the smooth rates (the standard material used the wrapped ones)
-    let m = pbr_bindings::material;
+    // Not gated on !BINDLESS: natively Bevy may bind the standard material bindlessly, and then
+    // `pbr_bindings::material` does not exist. The arrays are ours, and the material's own numbers
+    // (base colour, roughness, metal, emissive) are already in `pbr_input.material`, filled by
+    // `pbr_input_from_standard_material` in either mode, so they are scaled in place.
+    @if(VERTEX_UVS_B) {
+    // the arrays, at the shifted UV with the smooth rates (the parallax used the same rates)
     let flags = pbr_input.material.flags;
     let uv = in.uv;
-    if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
-        // the shading is in red only: green is the char and wet levels, blue and alpha the snow flags
-        pbr_input.material.base_color = m.base_color * vec4(in.color.rrr, 1.0)
-            * textureSampleGrad(pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, uv, ddx, ddy);
+    // the colour: the shading is in red only (green is the char and wet levels, blue the sky and
+    // charged flags, alpha the snow flag)
+    let colour = textureSampleGrad(colour_array, array_smp, uv, layer, ddx, ddy);
+    // (set, not scaled: with VERTEX_COLORS on, Bevy has put the vertex colour, our packed flags,
+    // into base_color; the world material's own base colour is white, so nothing is lost)
+    // the table's tint multiplies it (alpha stays the colour's: glass)
+    pbr_input.material.base_color = vec4(in.color.rrr, 1.0) * colour * vec4(t0.rgb, 1.0);
+    // roughness from the data's green; the metal is the table's (texel (1, slot), blue)
+    let data = textureSampleGrad(data_array, array_smp, uv, layer, ddx, ddy);
+    pbr_input.material.perceptual_roughness = pbr_input.material.perceptual_roughness * data.g;
+    pbr_input.material.metallic = t1.b;
+    // the glow: the table's glow (texel (1, slot), alpha) in the colour, where the data's blue (the
+    // glow mask) is. Not the material's emissive: blocks.rs sets that to the palette's largest glow
+    // for every block, and each material has its own glow here.
+    let own_glow = pbr_input.material.emissive;
+    pbr_input.material.emissive = vec4(colour.rgb * data.b * t1.a, own_glow.a);
+    // a charged face (blue's second flag, see block_vertex.wesl) lights up. A material with a glow
+    // mask (a lamp) lights where its mask is, at CHARGED_GLOW; anything else (wire, stone, a
+    // gate) only warms its own colour by CHARGED_WARM, so its texture still reads. Judged on the
+    // GPU with tools/dev/state_shots.sh's charged scene: a flat warm light over every face washed
+    // the texture out to cream.
+    let blue_bits = u32(floor(in.color.b * 3.0 + 0.5));
+    if (blue_bits & 2u) == 2u {
+        let has_mask = data.b > 0.05;
+        let lit = select(colour.rgb * vec3(1.0, 0.8, 0.55), colour.rgb, has_mask);
+        let strength = select(CHARGED_WARM, CHARGED_GLOW * data.b, has_mask);
+        let em_now = pbr_input.material.emissive;
+        pbr_input.material.emissive = vec4(em_now.rgb + lit * strength, em_now.a);
     }
-    if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_EMISSIVE_TEXTURE_BIT) != 0u {
-        let glow = textureSampleGrad(pbr_bindings::emissive_texture, pbr_bindings::emissive_sampler, uv, ddx, ddy);
-        pbr_input.material.emissive = vec4(m.emissive.rgb * glow.rgb, m.emissive.a);
-    }
-    if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_METALLIC_ROUGHNESS_TEXTURE_BIT) != 0u {
-        let mr = textureSampleGrad(pbr_bindings::metallic_roughness_texture, pbr_bindings::metallic_roughness_sampler, uv, ddx, ddy);
-        pbr_input.material.metallic = m.metallic * mr.b;
-        pbr_input.material.perceptual_roughness = m.perceptual_roughness * mr.g;
-    }
+    // the normal: x and y from the array, z rebuilt (the normal points out of the surface). Our
+    // packs are GL (green up the image), but the tangent frame's +y (the bitangent) runs down the
+    // image, along +v (`FACES` in blocks.rs), so green is negated here. Without that every normal
+    // map would look inverted top to bottom. It is handed to apply_normal_mapping as a
+    // three-channel texel (0 to 1 each), as the atlas's was.
+    let nxy = textureSampleGrad(normal_array, array_smp, uv, layer, ddx, ddy).rg;
+    // The photo normal maps are much steeper than the old height-derived ones, and full strength
+    // made fine detail (grass blades, gravel) sparkle in the sun: the slope is scaled by the
+    // material's bump (bump / 1.5, as its parallax depth is) and by NORMAL_STRENGTH.
+    let xy = vec2(nxy.x * 2.0 - 1.0, -(nxy.y * 2.0 - 1.0)) * clamp(t0.a / 1.5, 0.0, 1.0) * NORMAL_STRENGTH;
+    let z = sqrt(max(0.0, 1.0 - dot(xy, xy)));
+    let nt = vec3(xy * 0.5 + 0.5, z * 0.5 + 0.5);
     let tbn = calculate_tbn_mikktspace(pbr_input.world_normal, in.world_tangent);
-    let nt = textureSampleGrad(pbr_bindings::normal_map_texture, pbr_bindings::normal_map_sampler, uv, ddx, ddy).rgb;
     let double_sided = (flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
     pbr_input.N = apply_normal_mapping(flags, tbn, double_sided, is_front, nt);
     }
     @if(VERTEX_UVS_B) {
-    let tile = textureSampleGrad(height_tex, height_smp, in.uv, ddx, ddy);
     let top = vertex_output.world_normal.y > 0.5;
     // wet tops darken (porous ground, which drinks the rain, the most) and shine
     if top && water.y > 0.0 {
-        let soak = tile.a;
+        let soak = t1.g;
         let bc = pbr_input.material.base_color;
         pbr_input.material.base_color = vec4(bc.rgb * (1.0 - water.y * (0.12 + 0.25 * soak)), bc.a);
         pbr_input.material.perceptual_roughness *= 1.0 - water.y * (0.65 - 0.3 * soak);
     }
-    // ground relief, on the tops of blocks that have it (the tile data's blue)
-    let dip = relief.x * tile.b;
+    // ground relief, on the tops of blocks that have it (the table's relief, texel (1, slot), red)
+    let dip = relief.x * t1.r;
     if dip > 0.0 && top {
         let size = max(relief.y, 1e-3);
         // gone where a pixel covers more than about a quarter of a block (it would shimmer),
@@ -270,8 +323,8 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
         let pin = smoothstep(0.82, 1.0, vertex_output.color.r);
         let k = dip * fade * pin;
         // how much of the dips hold water on this ground: what the rain left, less what the
-        // ground drinks (the tile data's alpha)
-        let standing = water.x * (1.0 - tile.a);
+        // ground drinks (the table's soak, texel (1, slot), green)
+        let standing = water.x * (1.0 - t1.g);
         let wet_dips = standing > 0.001 && pin * far > 0.0;
         if k > 1e-4 || wet_dips {
             let p = in.world_position.xz / size;
@@ -338,7 +391,9 @@ fn fragment(vertex_output: VertexOutput, @builtin(front_facing) is_front: bool) 
     if in.color.a > 0.5 && up > -0.3 {
         cover = snow_edge(select(0.25, 0.85, up > 0.3), cell);
     }
-    if snow > 0.0 && up > 0.7 && in.color.b > 0.5 {
+    // the sky flag: blue's first bit (see block_vertex.wesl)
+    let sky_open = (u32(floor(in.color.b * 3.0 + 0.5)) & 1u) == 1u;
+    if snow > 0.0 && up > 0.7 && sky_open {
         cover = max(cover, snow_edge(snow, cell));
     }
     if cover > 0.0 {

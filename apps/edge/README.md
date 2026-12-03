@@ -21,6 +21,16 @@ The browser client's `.wasm` is bigger than a Worker's 25 MiB file limit. So `bu
 out any file that big when its `.br` and `.gz` copies are there (`tools/dev/build_web.sh` makes
 them), and the Worker sends a copy with its `Content-Encoding`.
 
+`/packs/` serves the signed packs from the `vox-packs` R2 bucket (the `PACKS` binding in
+`wrangler.jsonc`; `deploy/cloudflare-setup.sh` makes the bucket). Only two names are read:
+`/packs/<64 hex>`, a file or a signed manifest by its hash, kept a year, and
+`/packs/heads/<64 hex>/<name>`, the latest version, kept a minute. Any other name under `/packs/`
+is a `404`, and nothing lists. Only GET and HEAD are answered, with `Access-Control-Allow-Origin: *`.
+The body is streamed from the bucket, not buffered; a missing object is a `404` that is not kept.
+A GET whose `If-None-Match` matches the object's ETag is a `304` (the bucket's conditional read; no
+body is read). If the bucket can't be read, the answer is a `503` that is not kept. A head name is
+1 to 32 of `a-z`, `0-9` and `-`, not starting or ending with `-` (the rule `vox-core`'s `pack::check_name` uses).
+
 ```bash
 (cd ../site && bun run build)   # the site first
 bun test                        # the Worker against stand-in files and servers

@@ -100,9 +100,11 @@ pub fn read_seed(path: &std::path::Path) -> Result<Seed, String> {
 /// `--max-watchers`, ...) go through here, so they reach every world the host makes. `db` is the
 /// world's file (`:memory:` for none); call with the blocks file's text and the host's listen address.
 pub fn hosted_config(db: impl Into<PathBuf>, palette: Vec<String>, blocks: &str, args: &[String], listen: &str) -> Result<Config, String> {
+    // the far field's classes read the palette, so they are made before the palette moves into the config
+    let far_classes = vox_core::octree::Classes::from_palette(&palette, blocks).unwrap_or_default();
     let mut cfg = Config::new(db, palette);
     cfg.block_size = vox_core::block_size(blocks)?;
-    cfg.far_classes = vox_core::octree::Classes::from_blocks_json(blocks).unwrap_or_default();
+    cfg.far_classes = far_classes;
     cfg.blocks_json = Some(blocks.to_string());
     vox_server::flags::apply(&mut cfg, args)?;
     vox_server::flags::listening(&mut cfg, listen, true);
@@ -824,9 +826,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn shared_caps_reach_every_world() {
         const BLOCKS: &str = include_str!("../../../data/blocks.json");
+        const SHAPES: &str = include_str!("../../../data/shapes.json");
         const LEVEL: &str = r#"{ "world": { "sky": "void" }, "boxes": [ { "block": "grass", "from": [-4, -1, -4], "to": [4, -1, 4] } ] }"#;
         let args: Vec<String> = ["vox-host", "--max-players", "24", "--max-watchers", "20"].map(String::from).to_vec();
-        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let palette = vox_core::palette_names_with(BLOCKS, SHAPES).unwrap();
         let listen = "127.0.0.1:7790";
         let dir = std::env::temp_dir().join(format!("vox-host-caps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

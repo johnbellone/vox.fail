@@ -177,8 +177,11 @@ impl WorldClient {
         water_mats: &mut Assets<crate::blocks::WaterMaterial>,
     ) -> Result<(), String> {
         let base = crate::files::read_string(&crate::files::base().join("data/blocks.json")).ok_or("The game's own blocks can't be read")?;
+        // the base is the expanded palette, as the server's is: the bases, then every shape variant
+        let shapes = crate::files::read_string(&crate::files::base().join("data/shapes.json")).ok_or("The game's own shapes can't be read")?;
+        let base_names = vox_core::palette_names_with(&base, &shapes).map_err(|e| format!("The game's own blocks can't be read: {e}"))?;
         let fail = |e: String| format!("This world's packs don't fit together: {e}");
-        let (merged, sources) = crate::packs::merge_loaded(&base, refs, loaded).map_err(fail)?;
+        let (merged, sources) = crate::packs::merge_loaded(&base, &base_names, refs, loaded).map_err(fail)?;
         blocks.rebuild(&merged, sources, images, mats, block_mats, water_mats).map_err(|e| format!("This world's blocks can't be built: {e}"))?;
         let palette = blocks.palette.as_ref().ok_or("This world's blocks can't be built")?;
         // the server's ids are the Welcome's (base) names then its packs'; only this client's own
@@ -352,14 +355,14 @@ fn burns_in(applied: &[(vox_core::world::Cell, vox_core::state::Kind, u16, u16)]
 }
 
 /// What a chunk's arriving states mean: its burning cells (the fire lights) and whether its mesh
-/// must show them (any char, snow or wet).
+/// must show them (any char, snow, wet or charged).
 fn arrival_marks(s: &vox_core::state::ChunkStates, key: ChunkKey) -> (Vec<vox_core::world::Cell>, bool) {
     let mut fire = Vec::new();
     let mut remesh = false;
     for (idx, kind, value) in s.iter() {
         match kind {
             vox_core::state::Kind::Burning if value > 0 => fire.push(crate::fire_draw::cell_of(key, idx)),
-            vox_core::state::Kind::Char | vox_core::state::Kind::Snow | vox_core::state::Kind::Wet if value > 0 => remesh = true,
+            vox_core::state::Kind::Char | vox_core::state::Kind::Snow | vox_core::state::Kind::Wet | vox_core::state::Kind::Charged if value > 0 => remesh = true,
             _ => {}
         }
     }
@@ -382,8 +385,15 @@ pub fn receive(
     mut far_note_at: Local<f64>,
     mut state_note_at: Local<f64>,
     mut fire_dirty: ResMut<crate::fire_draw::FireDirty>,
+    // optional: a client without the pack driver (block_avatar) has no resource for it
+    mut worlds: Option<ResMut<crate::signed_packs::WorldPacks>>,
+    // optional, and one parameter (a system takes at most 16): the working blocks' sounds
+    // (works_sound.rs) and the steam of a fire put out in water or of ice a reaction melts
+    // (fire_draw.rs) are a client thing, not block_avatar's; nothing on the wire
+    client_fx: (Option<ResMut<crate::works_sound::WorksSounds>>, Option<ResMut<crate::fire_draw::Steam>>),
     mut chunk_t: Query<&mut Transform, With<ChunkMesh>>,
 ) {
+    let (mut works, mut steam) = client_fx;
     // how far this device sees (its profile can change: the page picks one for a phone)
     let d = crate::detail::Detail::of(detail.as_deref());
     let radius = super::stream_radius(d.view_m);
@@ -500,8 +510,17 @@ pub fn receive(
                     break;
                 }
                 match msg {
-                    ToClient::Welcome { you, world, palette, block_size, bounds, spawn, settings, name } => {
+                    // the packs are held to the rules here, so a Welcome with a list the client
+                    // would refuse is dropped like any bad message; then they go to WorldPacks
+                    ToClient::Welcome { you, world, palette, block_size, bounds, spawn, settings, name, signed_packs } => {
+                        if !wire::sane_signed_packs(&signed_packs) {
+                            continue;
+                        }
                         w.name = name;
+                        // the signed packs this world names: the driver fetches them (signed_packs.rs, R4.5)
+                        if let Some(wp) = worlds.as_mut() {
+                            wp.0 = signed_packs;
+                        }
                         // the editor (edit mode only) hears the world it is in, and its palette
                         // and what it told the page of the last world no longer holds. A rejoin of
                         // the same world keeps the author's build undo (the server restores it)
@@ -601,6 +620,8 @@ pub fn receive(
                     ToClient::Edits(list) => {
                         let me = w.you.unwrap_or(u32::MAX);
                         for a in list {
+                            // the confirmed block before this edit: a toggle is one variant to another
+                            let before = w.view.confirmed.get(a.cell);
                             match w.light_kind(a.block) {
                                 Some(k) => {
                                     w.lights.insert(a.cell, k);
@@ -616,6 +637,15 @@ pub fn receive(
                                 w.dirty.insert(ChunkKey::of([c[0], c[1] - 1, c[2]]));
                                 w.dirty.insert(ChunkKey::of([c[0], c[1] - 24, c[2]]));
                                 fire_dirty.bump();
+                                if let Some(s) = steam.as_mut() {
+                                    let (was, is) = (crate::fire_draw::name_of(local, before), crate::fire_draw::name_of(local, a.block));
+                                    if crate::fire_draw::melt_steam(a.player, was, is) {
+                                        s.note(a.cell);
+                                    }
+                                }
+                            }
+                            if let Some(q) = works.as_mut() {
+                                q.note(local, a.cell, before, a.block);
                             }
                         }
                     }
@@ -701,6 +731,8 @@ pub fn receive(
                         w.status = if w.travel.is_some() { format!("Can't reach the world: {why}") } else { why };
                         w.ready = false;
                     }
+                    // the signed packs' list stays until the new world's Welcome replaces it: a
+                    // trip that fails and goes back to the old world is Welcomed again with it
                     ToClient::Travel { url, ticket, arrive, motion, frame, packs } => {
                         for act in w.travelled(local, &url, ticket, arrive, motion, frame, packs) {
                             match act {
@@ -765,6 +797,12 @@ pub fn receive(
                     ToClient::State(changes) => {
                         if vox_core::wire::sane_changes(&changes) {
                             let applied = apply_state_changes(&mut w.view, &changes);
+                            // read after the whole message, so a wet change in it counts
+                            if let Some(s) = steam.as_mut() {
+                                for cell in crate::fire_draw::burnt_out_wet(&applied, |p| w.view.confirmed.state(p, vox_core::state::Kind::Wet)) {
+                                    s.note(cell);
+                                }
+                            }
                             if w.states_changed(&applied) {
                                 fire_dirty.bump();
                             }
@@ -930,6 +968,9 @@ mod tests {
         let mut wet = ChunkStates::new();
         wet.set(7, Kind::Wet, 2).unwrap();
         assert_eq!(arrival_marks(&wet, key), (Vec::new(), true), "a wet top is drawn by the mesh");
+        let mut charged = ChunkStates::new();
+        charged.set(7, Kind::Charged, 1).unwrap();
+        assert_eq!(arrival_marks(&charged, key), (Vec::new(), true), "a charged face is lit by the mesh");
         // a burnt plant is drawn by the plant: neither a fire nor a remesh
         let mut plant = ChunkStates::new();
         plant.set(7, Kind::PlantChar, 200).unwrap();
@@ -982,6 +1023,9 @@ mod pack_tests {
         let blocks = crate::blocks::Blocks {
             palette: None,
             rects: HashMap::new(),
+            // the game's own material index, as `setup` reads it: a material's face is no tile file
+            materials: crate::blocks::read_index(&crate::files::base()),
+            arrays: crate::blocks::Arrays::default(),
             tables: None,
             solid: Handle::default(),
             glass: Handle::default(),
@@ -1023,7 +1067,7 @@ mod pack_tests {
     }
 
     fn refs(hash: &str) -> Vec<PackRef> {
-        vec![PackRef { id: "cave-stone".into(), version: "1.0.0".into(), blake3: hash.into(), offset: 256, count: 2 }]
+        vec![PackRef { id: "cave-stone".into(), version: "1.0.0".into(), blake3: hash.into(), offset: 2048, count: 2 }]
     }
 
     fn join(r: &mut Rig, hash: &str) {
@@ -1047,9 +1091,9 @@ mod pack_tests {
         }
         assert!(!r.w.packs_wait());
         assert_eq!(r.blocks.generation, 1, "the blocks were rebuilt once");
-        assert_eq!(r.blocks.palette.as_ref().unwrap().id("cave-stone:rock"), Some(256));
-        assert_eq!(r.w.block_name(256), "cave-stone:rock");
-        assert_eq!(r.w.block_span(), 255 + 255);
+        assert_eq!(r.blocks.palette.as_ref().unwrap().id("cave-stone:rock"), Some(2048));
+        assert_eq!(r.w.block_name(2048), "cave-stone:rock");
+        assert_eq!(r.w.block_span(), 2302);
         assert!(r.w.pack_active.is_some());
         assert!(r.store.0.join(&hash).join("blocks/tiles/rock.png").exists(), "kept for next time");
         // leaving for a world with no packs: the base set comes back
@@ -1147,7 +1191,7 @@ mod pack_tests {
     /// Two packs that name one hash: the list is sane (ids and offsets differ), the loader refuses it.
     fn same_hash_twice(hash: &str) -> Vec<PackRef> {
         let mut two = refs(hash);
-        two.push(PackRef { id: "other-stone".into(), offset: 511, ..two[0].clone() });
+        two.push(PackRef { id: "other-stone".into(), offset: 2303, ..two[0].clone() });
         two
     }
 

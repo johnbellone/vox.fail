@@ -20,7 +20,9 @@ axum = { workspace = true, features = ["ws"] }
 futures-util.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
-reqwest.workspace = true
+# blocking: the pack fetcher (packs.rs) runs on the world's plain thread, not in async code;
+# the blocking client adds no crates the lock lacks
+reqwest = { workspace = true, features = ["blocking"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 
 # the script budgets read the world thread's CPU clock (scripting.rs, cpu_now)

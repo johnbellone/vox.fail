@@ -561,14 +561,15 @@ fn tile_header_ok(b: &[u8]) -> bool {
 }
 
 /// The world's merged palette for `refs` and the tile folders its packs are read from. `base_json`
-/// is `data/blocks.json`. Each pack's range is the one its `offset` says (`256 + 255 * k`).
+/// is `data/blocks.json` and `base_names` the expanded palette (`vox_core::palette_names_with`).
+/// Each pack's range is the one its `offset` says (`2048 + 255 * k`).
 ///
 /// A pack the world gave no blocks (`count` 0, `offset` 0: a pack of props alone) has no range and
 /// adds nothing here. The props of every loaded pack are made known to `crate::props` once the
 /// merge has worked; no packs at all (the base set) clears them, so leaving a pack world drops its
 /// props.
-pub fn merge_loaded(base_json: &str, refs: &[PackRef], loaded: &[Loaded]) -> Result<(vox_core::pack::Merged, TileSources), String> {
-    // `offset` 0 is only a props-only pack's, and `offset - 256` would underflow for it
+pub fn merge_loaded(base_json: &str, base_names: &[String], refs: &[PackRef], loaded: &[Loaded]) -> Result<(vox_core::pack::Merged, TileSources), String> {
+    // `offset` 0 is only a props-only pack's, and `offset - offset(0)` would underflow for it
     let ks: serde_json::Map<String, serde_json::Value> = refs
         .iter()
         .filter(|r| r.count > 0)
@@ -577,7 +578,7 @@ pub fn merge_loaded(base_json: &str, refs: &[PackRef], loaded: &[Loaded]) -> Res
     let table: RangeTable = serde_json::from_value(serde_json::Value::Object(ks.clone())).map_err(|e| e.to_string())?;
     let with_blocks: Vec<&Loaded> = loaded.iter().filter(|l| ks.contains_key(&l.id)).collect();
     let blocks: Vec<PackBlocks> = with_blocks.iter().filter_map(|l| l.blocks.clone()).collect();
-    let merged = merge(base_json, &table, &blocks)?;
+    let merged = merge(base_json, base_names, &table, &blocks)?;
     let mut sources = TileSources::base_only();
     sources.packs = with_blocks.iter().filter(|l| l.blocks.is_some()).map(|l| (l.id.clone(), l.root.join("blocks").join("tiles"))).collect();
     crate::props::use_packs(loaded);
@@ -695,11 +696,13 @@ pub(crate) mod tests {
         let mut net = FakeNet { files: served, ..Default::default() };
         let mut l = Loader::new(vec![want(&hash, Some(2))], "https://dir".into(), 0.0).unwrap();
         let Poll::Done(loaded) = run(&mut l, &mut net, &mut MemStore::default()) else { panic!() };
-        let r = PackRef { id: "cave-stone".into(), version: "1.0.0".into(), blake3: hash, offset: 256, count: 2 };
-        let (merged, sources) = merge_loaded(include_str!("../../../data/blocks.json"), &[r], &loaded).unwrap();
-        assert_eq!(merged.names[255], "cave-stone:rock");
-        assert_eq!(merged.names[256], "cave-stone:vein");
-        assert!(merged.names[100].is_empty(), "a hole between the base and the range");
+        let r = PackRef { id: "cave-stone".into(), version: "1.0.0".into(), blake3: hash, offset: 2048, count: 2 };
+        let base = include_str!("../../../data/blocks.json");
+        let names = vox_core::palette_names_with(base, include_str!("../../../data/shapes.json")).unwrap();
+        let (merged, sources) = merge_loaded(base, &names, &[r], &loaded).unwrap();
+        assert_eq!(merged.names[2047], "cave-stone:rock"); // id 2048
+        assert_eq!(merged.names[2048], "cave-stone:vein"); // id 2049
+        assert!(merged.names[names.len()].is_empty(), "a hole between the base and the range");
         assert_eq!(sources.packs[0].0, "cave-stone");
     }
 
@@ -912,8 +915,9 @@ pub(crate) mod tests {
         // the server announces it with no range; merging it adds no block and does not underflow
         let r = PackRef { id: "props-only".into(), version: "1.0.0".into(), blake3: hash.clone(), offset: 0, count: 0 };
         let base = include_str!("../../../data/blocks.json");
-        let (merged, sources) = merge_loaded(base, &[r], &loaded).unwrap();
-        let (plain, _) = merge_loaded(base, &[], &[]).unwrap();
+        let names = vox_core::palette_names_with(base, include_str!("../../../data/shapes.json")).unwrap();
+        let (merged, sources) = merge_loaded(base, &names, &[r], &loaded).unwrap();
+        let (plain, _) = merge_loaded(base, &names, &[], &[]).unwrap();
         assert_eq!(merged.names, plain.names);
         assert!(sources.packs.is_empty());
         // a world that counts on blocks from a pack that has none is refused

@@ -8,8 +8,9 @@
 #        to the repository root, the way the workflow gives them)
 #   e.g. deploy/steam/stage.sh target/release/vox-client /tmp/stage
 #
-# Fails if a listed path matches nothing (the list and the tree disagree: fix the list), or if the
-# staged tree lacks data/blocks.json or assets/shaders, which the client cannot start without.
+# Fails if a listed path matches nothing (the list and the tree disagree: fix the list), unless the
+# line starts with ? (an optional path, such as the owner's block packs, which are not in git): then
+# it is skipped with a notice. Fails if the staged tree lacks data/blocks.json or assets/shaders, which the client cannot start without.
 # Refuses an out folder that is the repository, holds it, or has a .. in its path: the folder is
 # wiped first.
 set -euo pipefail
@@ -49,6 +50,9 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   line="${line%"${line##*[![:space:]]}"}"
   # a case, not &&: an && that fails as a loop's last command would end the script
   case "$line" in ''|\#*) continue ;; esac
+  # a leading ? makes the line optional: a path that is not there is skipped, not a failure
+  optional=0
+  case "$line" in '?'*) optional=1; line="${line#?}" ;; esac
   found=0
   for f in $line; do
     f="${f%/}"
@@ -57,7 +61,13 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     found=$((found + 1))
     count=$((count + 1))
   done
-  (( found > 0 )) || fail "'$line' in $list matches nothing"
+  if (( found == 0 )); then
+    if (( optional )); then
+      echo "stage: notice: optional '$line' is not there; not staged"
+      continue
+    fi
+    fail "'$line' in $list matches nothing"
+  fi
 done < "$list"
 
 [[ -f "$out/data/blocks.json" ]] || fail "the staged tree has no data/blocks.json"

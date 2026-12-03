@@ -32,10 +32,16 @@ pub fn build(
                 continue;
             }
         };
-        let Meshes { opaque, glass: clear, water, flame } = mesh_world(&cells, pal, &blocks.rects);
+        let Meshes { opaque, glass: clear, water, flame } = mesh_world(&cells, pal, &blocks.rects, &blocks.materials);
         crate::note!("[blocks] level {}: {} blocks, {} faces", root.0, cells.count(), opaque.faces() + clear.faces() + water.faces());
         commands.entity(e).with_children(|c| {
-            c.spawn((Mesh3d(meshes.add(opaque.into_mesh())), MeshMaterial3d(blocks.solid.clone()), crate::bevel::NoBevel, Name::new("level")));
+            // solid blocks are drawn with the material arrays (`world_solid`), so they take the
+            // packed form; that copy lives only on the GPU, hence the bounds set by hand
+            let aabb = opaque.bounds();
+            let mut solid = c.spawn((Mesh3d(meshes.add(opaque.into_packed_mesh())), MeshMaterial3d(blocks.world_solid.clone()), crate::bevel::NoBevel, Name::new("level")));
+            if let Some(b) = aabb {
+                solid.insert(b);
+            }
             if clear.faces() > 0 {
                 c.spawn((Mesh3d(meshes.add(clear.into_mesh())), MeshMaterial3d(blocks.glass.clone()), crate::bevel::NoBevel, Name::new("level glass")));
             }

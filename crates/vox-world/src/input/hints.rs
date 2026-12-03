@@ -35,19 +35,30 @@ impl Hint {
     }
 }
 
-/// What hints draw with: the pixel font and the PlayStation shapes.
+/// What hints draw with: the UI faces (see `assets/fonts/README.md`), and the PlayStation shapes.
 #[derive(Resource, Clone)]
 pub struct HintStyle {
+    /// body text: the HUD, menus and hints (Barlow Semi Condensed SemiBold)
     pub font: Handle<Font>,
+    /// titles and the block name over the hotbar (Bebas Neue)
+    pub title: Handle<Font>,
+    /// where a line needs emphasis (Barlow Semi Condensed Bold)
+    pub bold: Handle<Font>,
+    /// icons, by codepoint (Material Symbols Rounded; `crate::icons`)
+    pub icons: Handle<Font>,
     shapes: [Handle<Image>; 4],
 }
 
 impl FromWorld for HintStyle {
     fn from_world(world: &mut World) -> Self {
-        let font = world.resource::<AssetServer>().load("fonts/PressStart2P-Regular.ttf");
+        let assets = world.resource::<AssetServer>();
+        let font = assets.load("fonts/BarlowSemiCondensed-SemiBold.ttf");
+        let title = assets.load("fonts/BebasNeue-Regular.ttf");
+        let bold = assets.load("fonts/BarlowSemiCondensed-Bold.ttf");
+        let icons = assets.load("fonts/MaterialSymbolsRounded-Filled.ttf");
         let mut images = world.resource_mut::<Assets<Image>>();
         let shapes = [CROSS, CIRCLE, SQUARE, TRIANGLE].map(|art| images.add(pixel_image(art)));
-        HintStyle { font, shapes }
+        HintStyle { font, title, bold, icons, shapes }
     }
 }
 
@@ -140,7 +151,7 @@ pub fn spawn_cap(parent: &mut ChildSpawnerCommands, cap: Cap, style: &HintStyle,
         } else {
             p.spawn((
                 Text::new(cap.text),
-                TextFont { font: style.font.clone().into(), font_size: bevy::text::FontSize::Px((size * 0.42).round()), ..default() },
+                TextFont { font: style.bold.clone().into(), font_size: bevy::text::FontSize::Px((size * 0.5).round()), ..default() },
                 TextColor(ink),
             ));
         }
@@ -173,7 +184,7 @@ pub fn update_hints(
             if let Some(label) = &hint.label {
                 p.spawn((
                     Text::new(label.clone()),
-                    TextFont { font: style.font.clone().into(), font_size: bevy::text::FontSize::Px(10.0), ..default() },
+                    TextFont { font: style.font.clone().into(), font_size: bevy::text::FontSize::Px(16.0), ..default() },
                     TextColor(Color::srgb(0.96, 0.96, 0.98)),
                     crate::input::hints::pixel_shadow(),
                 ));

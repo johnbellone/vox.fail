@@ -6,13 +6,16 @@ use super::*;
 use crate::entities::{self, Entities};
 use crate::flora;
 use crate::neighbours;
+use crate::reactions;
 use crate::props;
 use crate::sim;
 use crate::snow;
 use crate::wet;
+use crate::works;
 use vox_core::edit::{self, Ctx, EYES, PlotArea, REACH, Role};
 use vox_core::entity::{Axis, Component, Dest, EntityWhy, Portal, Prop, Settings, Spawn, prop_cell};
 use vox_core::portal::Door;
+use vox_core::circuit;
 use vox_core::state::{ChunkStates, Kind, StateChange};
 use vox_core::travel::{DoorState, Frame, Motion};
 use crate::scripting::{Deadline, cpu_now};
@@ -645,6 +648,9 @@ impl WorldState {
         // the world keeps the palette it was made with (ids are stored in its chunks); new
         // blocks are added at the end
         let fresh = meta("palette").is_none();
+        // the palette this code makes, before a saved one (below) takes its place: packs merge with
+        // it, so a saved palette that is not its prefix is refused (`active.merged.names` check)
+        let code_palette = cfg.palette.clone();
         if let Some(stored) = meta("palette") {
             let mut names: Vec<String> = serde_json::from_str(&stored).map_err(|e| e.to_string())?;
             for n in &cfg.palette {
@@ -653,6 +659,14 @@ impl WorldState {
                 }
             }
             cfg.palette = names;
+            // the far field's classes are indexed by id, so they follow the palette the world keeps,
+            // not the one the code lists now (main and host built them from the latter). Without a
+            // blocks file (tests) the classes the caller set stay.
+            if let Some(text) = cfg.blocks_json.as_deref()
+                && let Ok(classes) = vox_core::octree::Classes::from_palette(&cfg.palette, text)
+            {
+                cfg.far_classes = classes;
+            }
         }
         let mut seq: u64 = meta("seq").and_then(|s| s.parse().ok()).unwrap_or(0);
         let sim_tick: u64 = meta("sim_tick").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -687,16 +701,28 @@ impl WorldState {
         } else {
             packs::required(&settings)
         }
-        .and_then(|r| packs::resolve(cfg.blocks_json.as_deref(), saved_packs.as_deref(), &r, cfg.packs.as_deref()))
+        .and_then(|r| packs::resolve(cfg.blocks_json.as_deref(), &code_palette, saved_packs.as_deref(), &r, cfg.packs.as_deref()))
         .map_err(|why| format!("{}: can't start: {why}", cfg.name))?;
         if let Some(active) = &required {
+            // a signed pack's block saved by an earlier open is `<pack>:<name>` and is not in the
+            // content merge (the saved palette holds the base and signed names only): this world
+            // already used both kinds, so it gets the same refusal as a fresh open below, not the
+            // palette mismatch that follows
+            let merged: HashSet<&str> = active.merged.names.iter().map(String::as_str).collect();
+            if cfg.palette.iter().any(|n| n.contains(':') && !merged.contains(n.as_str())) {
+                return Err(format!("{}: can't start: a world can't use content packs and signed packs that add blocks together", cfg.name));
+            }
             // pack ids sit after the base's, so the world's saved base names must be the base the
             // merge was made from (a stale name would take a pack's id)
             if !active.merged.names.starts_with(&cfg.palette) {
                 return Err(format!("{}: can't start: the saved palette does not match blocks.json, so packs can't be merged", cfg.name));
             }
             // the far tiles' light classes cover pack blocks too (a placeholder is inert)
-            cfg.far_classes = vox_core::octree::Classes::from_blocks_json(&active.merged.blocks_json).unwrap_or_else(|why| {
+            // by name: a shape variant takes its base's class, and the names are the merged palette's
+            // (the classes read the base file plus the packs' own entries: in the merged JSON a
+            // variant's slot is a copy named for the variant, which would count as a base of its own)
+            let classes_json = far_classes_json(cfg.blocks_json.as_deref(), &active.merged.blocks_json);
+            cfg.far_classes = vox_core::octree::Classes::from_palette(&active.merged.names, &classes_json).unwrap_or_else(|why| {
                 eprintln!("{}: the far field's block classes do not read ({why}): every block is solid there", cfg.name);
                 vox_core::octree::Classes::default()
             });
@@ -814,6 +840,35 @@ impl WorldState {
                 }
             }
         }
+        // the packs the settings name are opened here, before the world runs: a fetch may take
+        // seconds, and a pack that cannot be loaded stops the world (signed-packs.md section 6)
+        let opened_settings = settings_of(&ents);
+        let packs = crate::signed_packs::open_world(
+            cfg.signed_packs.as_deref(),
+            cfg.official_key.as_ref(),
+            cfg.directory_url.as_deref(),
+            &opened_settings.to_string(),
+            &cfg.name,
+            &crate::signed_packs::HttpsFetcher { allow_loopback: cfg.signed_packs_allow_loopback },
+        )?;
+        // a pack's blocks join the palette at its end, after every id the world has, so no older id
+        // moves (signed-packs.md section 7; block-catalogue P4.9). The world's block count follows,
+        // and the far field's classes, which are indexed by id, are read again for the longer palette.
+        let added = crate::signed_packs::add_block_names(&mut cfg.palette, &packs)?;
+        // content packs take their ids above the base (vox_core::pack); signed packs' blocks take the
+        // ids after the palette. One world can't have both yet: they would claim the same ids.
+        if added > 0 && required.is_some() {
+            return Err(format!("{}: can't start: a world can't use content packs and signed packs that add blocks together", cfg.name));
+        }
+        if added > 0 {
+            world.kinds = cfg.palette.len() as u16;
+        }
+        if added > 0
+            && let Some(text) = cfg.blocks_json.as_deref()
+            && let Ok(classes) = vox_core::octree::Classes::from_palette(&cfg.palette, text)
+        {
+            cfg.far_classes = classes;
+        }
         scripts.prune(&ents, &required.as_ref().map_or_else(Vec::new, |a| a.required_ids()));
         let mut props = props::PropLibrary::load(&cfg.props);
         // a required pack's props are accepted too, under the pack's name; a pack not required has none
@@ -828,16 +883,30 @@ impl WorldState {
         let mut weather = weather_from(climate, &set, name_seed(&cfg.name), cfg.tile.as_ref());
         catch_up_planet(&mut weather, cfg.tile.as_ref(), meta("saved_at").and_then(|s| s.parse::<u64>().ok()), now);
         // a Build names blocks of the world's palette; only defined blocks go in (no placeholder
-        // reaches vox-art), and a palette vox-art refuses (over 255 blocks, say) refuses every Build
+        // reaches vox-art), and only blocks a Build can lay: the base blocks and the signed packs'
+        // (not the shape variants: the palette has hundreds of them, and vox-art takes at most 255)
         let build_palette = match &required {
-            Some(a) => vox_graph::entity::build_palette(&packs::defined_blocks(&a.merged)),
-            None => vox_graph::entity::build_palette(&cfg.palette),
+            Some(a) => vox_graph::entity::build_palette(&build_blocks(packs::defined_blocks(&a.merged), cfg.blocks_json.as_deref())),
+            None => {
+                let named: Vec<(String, u16)> = cfg.palette.iter().enumerate().filter_map(|(i, n)| Some((n.clone(), u16::try_from(i + 1).ok()?))).collect();
+                vox_graph::entity::build_palette(&build_blocks(named, cfg.blocks_json.as_deref()))
+            }
         };
         if build_palette.is_none() {
             eprintln!("{}: Build is refused: vox-art does not take this world's block names (at most 255 blocks)", cfg.name);
         }
+        // the names by id (the merged palette, holes "", for a world with content packs) and their rules
+        let names: &[String] = required.as_ref().map_or(&cfg.palette, |a| &a.merged.names);
         let block_ids = block_ids_of(names);
-        let rules = sim::Rules::from_palette(names, required.as_ref().map_or(cfg.blocks_json.as_deref(), |a| Some(a.merged.blocks_json.as_str())));
+        let rules_json = required.as_ref().map_or(cfg.blocks_json.as_deref(), |a| Some(a.merged.blocks_json.as_str()));
+        let pack_defs: Vec<serde_json::Value> = packs.iter().flat_map(|p| p.blocks.iter().cloned()).collect();
+        let mut rules = sim::Rules::from_palette_with(names, rules_json, &pack_defs);
+        let (circuit_rules, circuit_scan) = circuit_rules_for(&cfg);
+        let reaction_table = reaction_table_for(&cfg, &rules);
+        // fire's wet thresholds come from the table's fire rows (`sim::WET_OUT_ROW`), else the constants
+        rules.take_wet_thresholds(&reaction_table);
+        let mut reactions = reactions::Reactions::default();
+        let presses = works::Presses::from_palette(&cfg.palette);
         let sim_seed = name_seed(&cfg.name);
         // a fire that was burning when the world closed goes on: its states are woken here (the
         // end ticks are compared with the saved sim tick, so they still read right). A woken fire
@@ -845,11 +914,14 @@ impl WorldState {
         // plot's cells: the conservative choice. With fire off nothing burns: the saved fires are
         // put out here, and the chunks are saved with the next flush.
         let mut burning = Vec::new();
+        let mut charged = Vec::new();
         for k in world.state_chunks() {
             let Some(states) = world.states(k) else { continue };
             for (idx, kind, value) in states.iter() {
                 if kind == Kind::Burning && value != 0 {
                     burning.push(cell_at(k, idx));
+                } else if kind == Kind::Charged && value != 0 {
+                    charged.push(cell_at(k, idx));
                 }
             }
         }
@@ -861,6 +933,8 @@ impl WorldState {
             // (a block scope: the closure borrows `rules`, which moves into the state below)
             let skips = rules.root_skips();
             for cell in burning {
+                // a woken fire's neighbours may now react (snow under it melts, ice beside it melts)
+                reactions.wake(cell);
                 // a block that burns wakes as a block; a Burning state on a plant's anchor (the ground
                 // under its root, which has no burn rule) wakes as a plant. Anything else is stale.
                 if cfg.fire && rules.burn(world.get(cell)).is_some() {
@@ -868,6 +942,14 @@ impl WorldState {
                 } else if cfg.fire && flora.plant_at_anchor(cell, &world, &cfg.palette, &skips).is_some() {
                     fire.wake_plant(cell, None);
                 } else if world.set_state(cell, Kind::Burning, 0).is_ok() {
+                    state_dirty.insert(ChunkKey::of(cell));
+                }
+            }
+            // `Charged` is derived: a stored charge is cleared here, and the first circuit tick solves
+            // from the sources again (block-catalogue.md, section 8, "Persistence"). The clear is
+            // saved by the flush in `open`, so a charge does not come back on the next open either.
+            for cell in charged {
+                if world.set_state(cell, Kind::Charged, 0).is_ok() {
                     state_dirty.insert(ChunkKey::of(cell));
                 }
             }
@@ -958,6 +1040,17 @@ impl WorldState {
             wet: wet::WetSweep::new(),
             wet_logged_at: 0,
             wet_refused: 0,
+            circuit_rules,
+            circuit_scan,
+            reaction_table,
+            reactions,
+            circuit_timers: circuit::Timers::default(),
+            circuit_refused: 0,
+            circuit_noted: false,
+            presses,
+            button_timers: std::collections::BTreeMap::new(),
+            signed_packs: packs,
+            opened_settings,
             script_tick_saved: script_tick,
             script_vm: crate::scripting::Vm::new(crate::scripting::WORLD_MEMORY).map_err(|e| format!("the world's script VM: {e}"))?,
             script_index: crate::triggers::Index::default(),
@@ -1004,6 +1097,7 @@ impl WorldState {
             s.snap_prev = latest;
             s.snaps = Some(snaps);
         }
+        s.rebuild_reactions();
         Ok(s)
     }
 
@@ -1446,6 +1540,9 @@ impl WorldState {
                 spawn: self.spawn,
                 settings,
                 name: name.to_string(),
+                // the world's resolved packs, as the client checks what it fetched against them
+                // (packs.rs `to_use`; the list was checked when the world opened)
+                signed_packs: self.signed_packs.iter().map(crate::signed_packs::to_use).collect(),
             },
         );
         // the packs' id ranges come before any chunk, so a client knows what a pack id is before it
@@ -2348,6 +2445,82 @@ impl WorldState {
     /// Edits to everyone who sees them: everything to those who don't stream by view, and to
     /// those who do, the edits in chunks within their view (not in one still queued, which will
     /// carry them).
+    /// The palette name of the block at `c`: `None` for air, or for an id the palette does not have.
+    fn block_name(&self, c: [i32; 3]) -> Option<&str> {
+        let b = self.world.get(c);
+        if b == 0 {
+            return None;
+        }
+        self.cfg.palette.get(usize::from(b) - 1).map(String::as_str)
+    }
+
+    /// A `UseBlock` (protocol 17). Reach comes first, as an edit's (`Why::TooFar`). A block that is not
+    /// usable (`works.rs`) does nothing and says nothing. A lever needs the build rights an edit
+    /// needs; doors, gates and trapdoors do not (the lead's decision, P7.2). A door panel opens or
+    /// shuts its whole grid of panels, each set to the used panel's new state. The changes are
+    /// applied here as edits under `CIRCUIT_PLAYER` and returned for the broadcast.
+    fn use_block(&mut self, account: Option<u64>, at: Option<[f32; 3]>, cell: [i32; 3]) -> Result<Vec<Applied>, Why> {
+        if !self.cfg.bounds.contains(cell) {
+            return Err(Why::Outside);
+        }
+        if !within_reach(at, cell) {
+            return Err(Why::TooFar);
+        }
+        // A plate is never toggled by hand (the tick presses it). A button is pressed by a `Use`
+        // only while circuits run, since only the circuit tick lets it up again; and a pressed one
+        // is left to come up, so a second `Use` does not cancel another player's press.
+        let block = self.world.get(cell);
+        let button = self.presses.button(block);
+        if self.presses.plate(block).is_some() || button.is_some_and(|(pressed, _)| pressed || !self.cfg.circuits) {
+            return Ok(Vec::new());
+        }
+        let Some(name) = self.block_name(cell).map(str::to_string) else {
+            return Ok(Vec::new());
+        };
+        let Some(target) = self.cfg.works.toggle_of(&name) else {
+            return Ok(Vec::new());
+        };
+        if !self.cfg.works.usable_without_rights(&name) {
+            let claimed = self.plots.iter().any(|pl| pl.holds(cell) && !account.is_some_and(|a| pl.builders.contains(&a)));
+            if claimed {
+                return Err(Why::Claimed);
+            }
+        }
+        // a palette name's id: 1-based, 0 is air
+        let id_of = |n: &str| self.cfg.palette.iter().position(|p| p == n).and_then(|i| u16::try_from(i + 1).ok());
+        let changes: Vec<([i32; 3], u16)> = match works::panel_open(&target) {
+            Some(open) => works::door_grid(cell, |c| self.block_name(c))
+                .into_iter()
+                .filter_map(|c| {
+                    let to = works::set_open(self.block_name(c)?, open)?;
+                    let id = id_of(&to)?;
+                    (id != self.world.get(c)).then_some((c, id))
+                })
+                .collect(),
+            None => id_of(&target).map(|id| vec![(cell, id)]).unwrap_or_default(),
+        };
+        let mut applied = Vec::new();
+        for (c, block) in changes {
+            let Ok(old) = self.world.edit(c, block) else {
+                continue;
+            };
+            self.flora.invalidate_column(c[0], c[2]);
+            self.seq += 1;
+            self.log.push((self.seq, now_unix(), "circuit".into(), None, c, old, block));
+            self.reactions.wake(c);
+            self.dirty.insert(ChunkKey::of(c));
+            let now_secs = self.started.elapsed().as_secs_f64();
+            self.far.edit(c, |k| self.world.get(k), &self.cfg.far_classes, now_secs);
+            self.snap_changed.insert(vox_format::zone_of(ChunkKey::of(c)));
+            applied.push(Applied { seq: self.seq, player: wire::CIRCUIT_PLAYER, id: 0, cell: c, block });
+            // a pressed button goes up again by itself (`circuit_one` releases it when this is due)
+            if self.presses.button_up(block).is_some() {
+                self.button_timers.insert(c, self.sim_tick + works::BUTTON_TICKS);
+            }
+        }
+        Ok(applied)
+    }
+
     fn broadcast_edits(&mut self, applied: Vec<Applied>) {
         let everyone = self.players.values().all(|p| p.interest.is_none()) && self.watcher_interest.is_empty();
         if everyone {
@@ -2394,6 +2567,8 @@ impl WorldState {
         self.state_dirty.insert(ChunkKey::of(c));
         // a key queued twice stays one key: the tick sends the value the state has then
         self.pending_states.insert((c, kind as u8));
+        // a state change can start a reaction here or next to it (block-catalogue.md §9)
+        self.reactions.wake(c);
         true
     }
 
@@ -2407,7 +2582,7 @@ impl WorldState {
     /// is that the rules give the same changes for the same Env sequence (`sim::tests`), and two
     /// servers agree while they see the same weather.
     pub(super) fn sim_step(&mut self) {
-        if !self.cfg.fire && !self.cfg.snow && !self.cfg.wet {
+        if !self.cfg.fire && !self.cfg.snow && !self.cfg.wet && !self.cfg.circuits && !self.cfg.reactions {
             return;
         }
         let tick = Duration::from_millis(sim::TICK_MS);
@@ -2421,7 +2596,7 @@ impl WorldState {
     }
 
     /// `ticks` sim ticks, without the clock: `sim_step` calls this, and the tests drive it.
-    fn sim_run(&mut self, ticks: u32) {
+    pub(super) fn sim_run(&mut self, ticks: u32) {
         for _ in 0..ticks {
             self.sim_tick += 1;
             let tick = self.sim_tick;
@@ -2439,6 +2614,101 @@ impl WorldState {
             if self.cfg.wet {
                 self.wet_one(tick);
             }
+            if self.cfg.circuits {
+                self.circuit_one(tick);
+            }
+            // after the circuits, so a charge set this tick can light a cell in the same tick
+            if self.cfg.reactions {
+                self.reaction_one(tick);
+            }
+        }
+    }
+
+    /// The awake set from the world as it is now, for a world that has just been opened or restored:
+    /// neither keeps one, so the reactions waiting on their rolls would otherwise stop (see
+    /// `Reactions::rebuild`). With reactions off nothing runs, so the set stays empty.
+    pub(super) fn rebuild_reactions(&mut self) {
+        if !self.cfg.reactions {
+            self.reactions = reactions::Reactions::default();
+            return;
+        }
+        let view = reactions::View { world: &self.world, palette: &self.cfg.palette, rules: &self.rules, table: &self.reaction_table };
+        self.reactions.rebuild(&view);
+    }
+
+    /// The reactions' tick (docs/design/block-catalogue.md §9), after the circuits. `Reactions::step`
+    /// decides the awake cells from the world as it is now; the changes are applied here. A block
+    /// change is an ordinary edit under `REACTION_PLAYER` (logged as "reaction"), as fire's and the
+    /// circuit's are; a state is set as a state. A block change is refused inside a claimed plot, and
+    /// a reaction lights a cell only when `--fire` is on and the plot allows it; both use the plot
+    /// rule with no igniter (`may_burn`). A state change is not gated. A world with no awake cell
+    /// does no work.
+    fn reaction_one(&mut self, tick: u64) {
+        if self.reactions.is_empty() {
+            return;
+        }
+        let fire_on = self.cfg.fire;
+        let changes = {
+            let view = reactions::View { world: &self.world, palette: &self.cfg.palette, rules: &self.rules, table: &self.reaction_table };
+            let plots = &self.plots;
+            let ignite = |c: [i32; 3]| fire_on && may_burn(plots, c, None);
+            let change = |c: [i32; 3]| may_burn(plots, c, None);
+            let gate = reactions::Gate { ignite: &ignite, change: &change };
+            self.reactions.step(&view, &mut self.fire, tick, self.sim_seed, self.cfg.reaction_cap, &gate)
+        };
+        let mut applied = Vec::new();
+        let mut burnt = Vec::new();
+        // block changes per chunk: a chunk changed by more than BULK_CHUNK goes out whole, below
+        let mut per_chunk: HashMap<ChunkKey, usize> = HashMap::new();
+        for change in changes {
+            match change {
+                reactions::Change::Block { cell, block } => {
+                    let key = ChunkKey::of(cell);
+                    // a block change clears the cell's states (`World::set`); wetness goes on with the
+                    // block when the new one can hold it, so a dirt top that turns to mud stays wet
+                    let wet = self.world.state(cell, Kind::Wet);
+                    let Ok(old) = self.world.edit(cell, block) else { continue };
+                    if wet > 0 && block != 0 && self.rules.soak_hold(block) > 0 {
+                        self.set_cell_state(cell, Kind::Wet, wet);
+                    }
+                    self.flora.invalidate_column(cell[0], cell[2]);
+                    self.seq += 1;
+                    self.log.push((self.seq, now_unix(), "reaction".into(), None, cell, old, block));
+                    self.dirty.insert(key);
+                    let now_secs = self.started.elapsed().as_secs_f64();
+                    self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
+                    self.snap_changed.insert(vox_format::zone_of(key));
+                    self.reactions.wake(cell);
+                    *per_chunk.entry(key).or_default() += 1;
+                    // a block that became air may have been holding a prop up, as a burnt one may
+                    if block == 0 && old != 0 {
+                        burnt.push(cell);
+                    }
+                    applied.push(Applied { seq: self.seq, player: wire::REACTION_PLAYER, id: 0, cell, block });
+                }
+                // a refused state (a full chunk) is not lost: its cell stays awake while its condition holds
+                reactions::Change::State { cell, kind, value } => {
+                    self.set_cell_state(cell, kind, value);
+                }
+                reactions::Change::Ignite { cell, value } => {
+                    if !self.kindle(cell, value) {
+                        self.fire.forget(cell);
+                    }
+                }
+            }
+        }
+        let bulk: HashSet<ChunkKey> = per_chunk.iter().filter(|(_, n)| **n > BULK_CHUNK).map(|(k, _)| *k).collect();
+        let applied: Vec<Applied> = applied.into_iter().filter(|a| !bulk.contains(&ChunkKey::of(a.cell))).collect();
+        for part in applied.chunks(FIRE_EDITS_PER_MESSAGE) {
+            self.broadcast_edits(part.to_vec());
+        }
+        let mut whole: Vec<ChunkKey> = bulk.into_iter().collect();
+        whole.sort();
+        for key in whole {
+            self.broadcast_chunk(key);
+        }
+        if !burnt.is_empty() {
+            self.drop_unsupported("reaction", None, burnt);
         }
     }
 
@@ -2530,6 +2800,7 @@ impl WorldState {
                     self.flora.invalidate_column(cell[0], cell[2]);
                     self.seq += 1;
                     self.log.push((self.seq, now_unix(), "fire".into(), None, cell, old, block));
+                    self.reactions.wake(cell);
                     self.mark_dirty(key);
                     let now_secs = self.started.elapsed().as_secs_f64();
                     self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
@@ -2596,6 +2867,196 @@ impl WorldState {
             self.wet_logged_at = tick;
             eprintln!("{}: wet: {refused} change(s) refused at tick {tick} (a full chunk)", self.cfg.name);
         }
+    }
+
+    /// The circuit's tick (docs/design/block-catalogue.md §8), after wetness. The solver reads the
+    /// blocks, their wetness and their charge as they are now, and its changes are applied as
+    /// `Charged` states. A sink that is a door panel opens while its grid holds charge and shuts
+    /// when it does not, by edits under `CIRCUIT_PLAYER`. A world with no circuit part in its
+    /// palette has nothing to solve.
+    ///
+    /// Before the solve, the parts that read the world are settled, so a change counts in the same
+    /// tick: a pressed button that is due goes up, a plate goes down while a player's feet are on it
+    /// (`works::stands_on`) and up when none are, and a sensor is listed while a player is within
+    /// `works::near_sensor`. Everything depends on the players' last poses and the tick only.
+    fn circuit_one(&mut self, tick: u64) {
+        if self.circuit_scan.is_empty() {
+            return;
+        }
+        let CircuitScan { mut sources, sinks, plates, buttons, sensors } = self.circuit_parts();
+        let mut applied = Vec::new();
+        let mut released: HashSet<[i32; 3]> = HashSet::new();
+        // a timer is kept only while its button is still pressed; a pressed button with none (a
+        // world just opened) is released next tick
+        self.button_timers.retain(|c, _| buttons.binary_search_by_key(c, |b| b.0).is_ok());
+        for &(c, up) in &buttons {
+            let due = *self.button_timers.entry(c).or_insert(tick + works::BUTTON_TICKS - 1);
+            if due > tick {
+                continue;
+            }
+            self.button_timers.remove(&c);
+            if let Some(a) = self.circuit_swap(c, up) {
+                applied.push(a);
+                released.insert(c);
+            }
+        }
+        let feet: Vec<[f32; 3]> = self.players.values().filter_map(|p| p.at).collect();
+        for &(c, pressed, other) in &plates {
+            let down = feet.iter().any(|f| works::stands_on(*f, c));
+            if down == pressed {
+                continue;
+            }
+            if let Some(a) = self.circuit_swap(c, other) {
+                applied.push(a);
+                if down {
+                    sources.push(c);
+                } else {
+                    released.insert(c);
+                }
+            }
+        }
+        if !released.is_empty() {
+            sources.retain(|c| !released.contains(c));
+        }
+        sources.extend(sensors.into_iter().filter(|c| feet.iter().any(|f| works::near_sensor(*f, *c))));
+        let changes = circuit::solve(&CircuitView { world: &self.world }, &self.circuit_rules, &sources, tick, &mut self.circuit_timers);
+        // The cap bounds the charges set this tick; clears always go, so no charge outlives its
+        // source. A charge over the cap stays in the solver's reach, so the next tick sets it.
+        let cap = self.cfg.circuit_cap;
+        let mut charges = 0usize;
+        let mut refused = 0usize;
+        for change in changes {
+            match change {
+                circuit::Change::Charge { cell, strength } => {
+                    if charges == cap {
+                        continue;
+                    }
+                    charges += 1;
+                    // a full chunk refuses the state: this cell stays uncharged (cells past it in another
+                    // chunk can still charge); the solver offers it again
+                    if !self.set_cell_state(cell, Kind::Charged, strength) {
+                        refused += 1;
+                    }
+                }
+                circuit::Change::Clear { cell } => {
+                    self.set_cell_state(cell, Kind::Charged, 0);
+                }
+            }
+        }
+        if refused > 0 {
+            self.circuit_refused += refused;
+            if !self.circuit_noted {
+                self.circuit_noted = true;
+                eprintln!("{}: circuits: a charge was refused at tick {tick} (a full chunk); further refusals are not logged", self.cfg.name);
+            }
+        }
+        // A door is one grid: it is open while any sink in it is charged. Each grid is done once.
+        let mut done: HashSet<[i32; 3]> = HashSet::new();
+        for &sink in &sinks {
+            if done.contains(&sink) {
+                continue;
+            }
+            let grid = works::door_grid(sink, |c| self.block_name(c));
+            let open = sinks.iter().any(|s| grid.contains(s) && self.world.state(*s, Kind::Charged) > 0);
+            for c in grid {
+                done.insert(c);
+                let Some(to) = self.block_name(c).and_then(|n| works::set_open(n, open)) else {
+                    continue;
+                };
+                let Some(id) = self.cfg.palette.iter().position(|p| *p == to).and_then(|i| u16::try_from(i + 1).ok()) else {
+                    continue;
+                };
+                if id == self.world.get(c) {
+                    continue;
+                }
+                // the swap clears the cell's states; its charge is the solver's, so it is set again
+                let charged = self.world.state(c, Kind::Charged);
+                if let Some(a) = self.circuit_swap(c, id) {
+                    applied.push(a);
+                    if charged > 0 {
+                        self.set_cell_state(c, Kind::Charged, charged);
+                    }
+                }
+            }
+        }
+        if !applied.is_empty() {
+            self.broadcast_edits(applied);
+        }
+    }
+
+    /// One block swap the circuit makes (a door panel), as a player's edit is made: logged as
+    /// "circuit", sent as `CIRCUIT_PLAYER`. None when the world refuses it.
+    fn circuit_swap(&mut self, c: [i32; 3], block: u16) -> Option<Applied> {
+        let old = self.world.edit(c, block).ok()?;
+        self.flora.invalidate_column(c[0], c[2]);
+        self.seq += 1;
+        self.log.push((self.seq, now_unix(), "circuit".into(), None, c, old, block));
+        self.reactions.wake(c);
+        self.dirty.insert(ChunkKey::of(c));
+        let now_secs = self.started.elapsed().as_secs_f64();
+        self.far.edit(c, |k| self.world.get(k), &self.cfg.far_classes, now_secs);
+        self.snap_changed.insert(vox_format::zone_of(ChunkKey::of(c)));
+        Some(Applied { seq: self.seq, player: wire::CIRCUIT_PLAYER, id: 0, cell: c, block })
+    }
+
+    /// The cells the circuit tick lists: sources and generators (on while their block is their
+    /// part), the logic parts (a clock of inverters runs with no source), the sinks that are door
+    /// panels, the plates and pressed buttons (with the id they swap to), and the sensors (listed
+    /// by the caller only while a player is near). Every list is sorted, so the solve does not
+    /// depend on the order of the chunks.
+    fn circuit_parts(&self) -> CircuitScan {
+        let mut sources = Vec::new();
+        let mut sinks = Vec::new();
+        let mut plates = Vec::new();
+        let mut buttons = Vec::new();
+        let mut sensors = Vec::new();
+        let size = vox_core::world::CHUNK;
+        for key in self.world.chunk_keys() {
+            let Some(chunk) = self.world.chunk(key) else {
+                continue;
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            let origin = key.origin();
+            for dy in 0..size {
+                for dz in 0..size {
+                    for dx in 0..size {
+                        let c = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
+                        let block = chunk.get(c);
+                        if let Some((pressed, other)) = self.presses.plate(block) {
+                            plates.push((c, pressed, other));
+                        }
+                        if let Some(up) = self.presses.button_up(block) {
+                            buttons.push((c, up));
+                        }
+                        let Some(part) = self.circuit_rules.part(block) else {
+                            continue;
+                        };
+                        match part.kind {
+                            circuit::PartKind::Sink => {
+                                let door = usize::from(block)
+                                    .checked_sub(1)
+                                    .and_then(|i| self.cfg.palette.get(i))
+                                    .is_some_and(|n| works::panel_open(n).is_some());
+                                if door {
+                                    sinks.push(c);
+                                }
+                            }
+                            circuit::PartKind::Sensor => sensors.push(c),
+                            circuit::PartKind::Conductor => {}
+                            _ => sources.push(c),
+                        }
+                    }
+                }
+            }
+        }
+        sources.sort_unstable();
+        sinks.sort_unstable();
+        plates.sort_unstable_by_key(|p| p.0);
+        buttons.sort_unstable_by_key(|b| b.0);
+        sensors.sort_unstable();
+        CircuitScan { sources, sinks, plates, buttons, sensors }
     }
 
     /// Light `cell` (a block, or a plant's anchor) with `value` as its `Burning` state. The snow on
@@ -2675,7 +3136,7 @@ impl WorldState {
                 self.flora.plant_at_anchor(anchor, &self.world, &self.cfg.palette, &skips).and_then(|p| sim::plant_burn(p.species))
             };
             let Some(burn) = burn else { continue };
-            let Some(sim::Change::Burning { cell: at, value }) = self.fire.ignite_plant(anchor, account, &self.world, burn, self.sim_tick, self.sim_seed) else {
+            let Some(sim::Change::Burning { cell: at, value }) = self.fire.ignite_plant(anchor, account, &self.world, &self.rules, burn, self.sim_tick, self.sim_seed) else {
                 continue;
             };
             if !self.kindle(at, value) {
@@ -4241,6 +4702,7 @@ impl WorldState {
             }
             self.seq += 1;
             self.log.push((self.seq, now_unix(), job.name.clone(), job.account, cell, old, block));
+            self.reactions.wake(cell);
             let key = ChunkKey::of(cell);
             self.mark_dirty(key);
             let now_secs = self.started.elapsed().as_secs_f64();
@@ -4325,7 +4787,7 @@ impl WorldState {
     /// destinations, place, caps), then the world's own: the old place is in reach too (so a
     /// far entity cannot be dragged), and at most one Objective and one Settings. Reach is the
     /// player's streamed view when they have one, else 8 m from their eyes.
-    fn judge(&self, edit: &Edit, role: Role, account: Option<u64>, at: Option<[f32; 3]>, view: Option<&Interest>) -> Result<(), EntityWhy> {
+    pub(super) fn judge(&self, edit: &Edit, role: Role, account: Option<u64>, at: Option<[f32; 3]>, view: Option<&Interest>) -> Result<(), EntityWhy> {
         let plots: Vec<PlotArea> = self.plots.iter().map(Plot::area).collect();
         let ground = |c: [i32; 3]| self.world.get(c) != 0;
         let spawns = self.entities.map.values().filter(|(_, c)| matches!(c, Component::Spawn(_))).count();
@@ -4340,6 +4802,15 @@ impl WorldState {
             Edit::Put { entity, expect, component } => {
                 // the values first: the zone and plot helpers below read the component's position
                 component.validate()?;
+                // the packs are fixed until the world's next open (signed-packs.md section 6): a
+                // Settings Put that names other packs is refused, whoever sends it. Refused as the
+                // level's own settings are ("that's not yours"): packs are changed in the level file.
+                if let Component::Settings(s) = component {
+                    let new: serde_json::Value = serde_json::from_str(&s.json).unwrap_or_default();
+                    if crate::signed_packs::packs_changed(&self.opened_settings, &new) {
+                        return Err(EntityWhy::NotYours);
+                    }
+                }
                 let old = match entity {
                     None => None,
                     Some(id) => Some(self.held(*id, *expect)?),
@@ -4492,6 +4963,8 @@ impl WorldState {
         self.seq += 1;
         let a = Applied { seq: self.seq, player: by.player, id: by.request, cell, block };
         self.log.push((self.seq, now_unix(), by.name.clone(), by.account, cell, old, block));
+        // the cell and its neighbours may react now (a player's or a script's edit alike)
+        self.reactions.wake(cell);
         // `mark_dirty`, inlined: a method would borrow all of self while the player is held
         let k = ChunkKey::of(cell);
         self.dirty.insert(k);
@@ -4517,6 +4990,25 @@ impl WorldState {
         let mut lit_by: Option<([i32; 3], Option<u64>)> = None;
         match msg {
             ToServer::Hello { .. } | ToServer::Watch { .. } => {}
+            ToServer::UseBlock { id, cell } => {
+                // a use takes the same rate budget as an edit
+                let took = p.bucket.take(now);
+                let (account, at) = (p.account, p.at);
+                let done = if took { self.use_block(account, at, cell) } else { Err(Why::TooFast) };
+                match done {
+                    Err(why) => {
+                        let sent = match self.players.get(&conn) {
+                            Some(p) => Self::send_to(&p.tx, &ToClient::Refused { id: u32::from(id), why }),
+                            None => true,
+                        };
+                        if !sent {
+                            self.leave(conn);
+                        }
+                    }
+                    Ok(applied) if !applied.is_empty() => self.broadcast_edits(applied),
+                    Ok(_) => {}
+                }
+            }
             // a player uses a prop they aim at (protocol 17). It must be within reach of where the
             // player stands, as checked, and the player's own use rate must allow it; a refused Use
             // is dropped with no reply, as there is nothing for the client to fix. Reach is judged
@@ -4786,6 +5278,52 @@ impl WorldState {
             self.ignite_around(cell, account);
         }
     }
+}
+
+/// The solver's view of a world: each block, its wetness and its charge, as the states hold them.
+struct CircuitView<'a> {
+    world: &'a vox_core::world::World,
+}
+
+impl circuit::Grid for CircuitView<'_> {
+    fn block(&self, c: [i32; 3]) -> u16 {
+        self.world.get(c)
+    }
+    fn wet(&self, c: [i32; 3]) -> u16 {
+        self.world.state(c, Kind::Wet)
+    }
+    fn charged(&self, c: [i32; 3]) -> u16 {
+        self.world.state(c, Kind::Charged)
+    }
+}
+
+/// What one scan of the world finds for the circuit tick (`circuit_parts`), every list in cell order.
+struct CircuitScan {
+    sources: Vec<[i32; 3]>,
+    sinks: Vec<[i32; 3]>,
+    /// plate cells: (cell, whether it is pressed, the id of its other state)
+    plates: Vec<([i32; 3], bool, u16)>,
+    /// pressed button cells: (cell, the id of its released state)
+    buttons: Vec<([i32; 3], u16)>,
+    sensors: Vec<[i32; 3]>,
+}
+
+/// The circuit's rules for a world, read from `cfg.circuits_json` against the palette, and the
+/// palette ids the tick scans for (every part but conductors, which nothing lists). A
+/// file that does not read is logged and the world runs with no parts, so a bad file cannot stop
+/// it. `data/blocks.json` names no conducting blocks, so none is passed.
+fn circuit_rules_for(cfg: &Config) -> (circuit::Rules, Vec<u16>) {
+    const EMPTY: &str = r#"{"version": 1, "conducts_tag": "conducts", "parts": []}"#;
+    let text = cfg.circuits_json.as_deref().unwrap_or(EMPTY);
+    let rules = circuit::Rules::from_json(text, &cfg.palette, &[]).unwrap_or_else(|why| {
+        eprintln!("{}: circuits: {why}; the world runs with no circuit parts", cfg.name);
+        circuit::Rules::from_json(EMPTY, &[], &[]).expect("the empty circuits file reads")
+    });
+    let scan = (1..=cfg.palette.len())
+        .filter_map(|i| u16::try_from(i).ok())
+        .filter(|&id| rules.part(id).is_some_and(|p| !matches!(p.kind, circuit::PartKind::Conductor)))
+        .collect();
+    (rules, scan)
 }
 
 /// Who makes a block edit, as the block step needs them: the log keeps `name` and `account`; the
@@ -6653,6 +7191,57 @@ fn env_at(weather: Option<&Weather>, over: Option<sim::Env>, k: ChunkKey, block_
     sim::Env::from_air(a.temperature, a.humidity, a.wind, a.rain)
 }
 
+/// The blocks JSON the far classes of a world with content packs read: the base file's blocks
+/// (bases only, so a variant finds its base by name) and the merged list's pack blocks
+/// (`<pack>:<name>`). Without a base file, the merged JSON as it is.
+fn far_classes_json(base: Option<&str>, merged: &str) -> String {
+    let parse = |t: &str| serde_json::from_str::<serde_json::Value>(t).ok();
+    let (Some(mut b), Some(m)) = (base.and_then(parse), parse(merged)) else { return merged.to_string() };
+    let packs: Vec<serde_json::Value> = m
+        .get("blocks")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter(|e| e.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.contains(':'))).cloned().collect())
+        .unwrap_or_default();
+    if let Some(list) = b.get_mut("blocks").and_then(|v| v.as_array_mut()) {
+        list.extend(packs);
+    }
+    b.to_string()
+}
+
+/// The blocks a Build may lay, from `(name, id)` pairs: the base blocks of `blocks_json` (by name)
+/// and pack blocks (`<pack>:<name>`). Shape variants are left out: a Build lays whole blocks, and
+/// vox-art takes at most 255 names. Without a blocks file (tests) every name is kept.
+fn build_blocks(named: Vec<(String, u16)>, blocks_json: Option<&str>) -> Vec<(String, u16)> {
+    let Some(bases) = blocks_json.and_then(|t| vox_core::palette_names(t).ok()) else { return named };
+    named.into_iter().filter(|(n, _)| n.contains(':') || bases.iter().any(|b| b == n)).collect()
+}
+
+/// The reaction rows the config's `reactions_json` gives, checked against the palette (with `air`)
+/// and the tags its blocks have. A file that does not check leaves the world with no reactions, and
+/// the reason is noted once at open, as the circuits do.
+fn reaction_table_for(cfg: &Config, rules: &sim::Rules) -> vox_core::reaction::Table {
+    let empty = vox_core::reaction::Table { rows: Vec::new() };
+    let Some(text) = cfg.reactions_json.as_deref() else { return empty };
+    let mut names = cfg.palette.clone();
+    names.push("air".to_string());
+    let mut tags: Vec<String> = Vec::new();
+    for i in 0..cfg.palette.len() {
+        let Ok(id) = u16::try_from(i + 1) else { break };
+        for t in rules.tags(id) {
+            if !tags.contains(t) {
+                tags.push(t.clone());
+            }
+        }
+    }
+    match vox_core::reaction::Table::parse(text, &names, &tags) {
+        Ok(table) => table,
+        Err(e) => {
+            eprintln!("{}: reactions: {e}; the world runs with no reactions", cfg.name);
+            empty
+        }
+    }
+}
+
 /// Lightning is rolled once a second of sim time (`sim::TICK_MS` is half a second, so every other tick).
 const LIGHTNING_EVERY: u64 = 1000 / sim::TICK_MS;
 /// Most strikes a second on a tile, so a storm cannot flood one tile's fire.
@@ -7433,7 +8022,7 @@ mod fire_tests {
         assert!(burning > 0, "no plant in the area");
         for &(anchor, species) in found.iter().filter(|(_, sp)| sim::plant_burn(*sp).is_some()).take(burning) {
             let burn = sim::plant_burn(species).unwrap();
-            let Some(sim::Change::Burning { cell, value }) = s.fire.ignite_plant(anchor, None, &s.world, burn, s.sim_tick, s.sim_seed) else {
+            let Some(sim::Change::Burning { cell, value }) = s.fire.ignite_plant(anchor, None, &s.world, &s.rules, burn, s.sim_tick, s.sim_seed) else {
                 panic!("the plant at {anchor:?} did not light");
             };
             assert!(s.set_cell_state(cell, Kind::Burning, value), "{cell:?} refused");
@@ -8077,9 +8666,423 @@ mod wet_tests {
 }
 
 #[cfg(test)]
+mod palette_tests {
+    //! A saved world keeps its ids. The chunks store palette ids, so the palette a world was made
+    //! with is the one it reopens with: a name a later palette lists in another place does not
+    //! move the ids the world already has, and new names are added at the end.
+
+    use super::*;
+
+    /// A database file of its own for one test.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-palette-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    fn open(db: &str, palette: &[&str]) -> WorldState {
+        let mut c = Config::new(db, palette.iter().map(|n| n.to_string()).collect());
+        c.name = "unit".into();
+        WorldState::open(c).unwrap()
+    }
+
+    #[test]
+    fn palette_keeps_stored_order() {
+        let path = db("palette-order");
+        let cell = [1, -1, 1];
+        {
+            let mut s = open(&path, &["stone", "dirt"]);
+            s.world.set(cell, 1);
+            s.dirty.insert(ChunkKey::of(cell));
+            s.flush().unwrap();
+        }
+        // the code now lists the names in another order, with a new one at the end
+        let s = open(&path, &["dirt", "stone", "glass"]);
+        assert_eq!(s.cfg.palette, ["stone", "dirt", "glass"]);
+        assert_eq!(s.world.get(cell), 1);
+        assert_eq!(s.cfg.palette[usize::from(s.world.get(cell)) - 1], "stone");
+    }
+
+    #[test]
+    fn far_classes_follow_the_stored_palette() {
+        const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+        const SHAPES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/shapes.json"));
+        let fresh = vox_core::palette_names_with(BLOCKS, SHAPES).unwrap();
+        let bases = vox_core::palette_names(BLOCKS).unwrap();
+        // the first planks variant the code lists (a slab), which the old world had and planks did not
+        let variant = fresh
+            .iter()
+            .find(|n| vox_core::shape::base_of_any(n, &bases) == Some("planks"))
+            .unwrap()
+            .clone();
+        let path = db("palette-far");
+        {
+            let mut s = open(&path, &["stone", variant.as_str()]);
+            let cell = [1, -1, 1];
+            s.world.set(cell, 1);
+            s.dirty.insert(ChunkKey::of(cell));
+            s.flush().unwrap();
+        }
+        // the open the server does: the classes come from the fresh palette, as main builds them
+        let mut c = Config::new(&path, fresh.clone());
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        c.far_classes = vox_core::octree::Classes::from_palette(&fresh, BLOCKS).unwrap();
+        let s = WorldState::open(c).unwrap();
+        assert_eq!(s.cfg.palette[1], variant, "the stored order holds");
+        let at = |name: &str| s.cfg.palette.iter().position(|n| n == name).unwrap() as u16 + 1;
+        let fresh_at = fresh.iter().position(|n| n == "planks").unwrap() as u16 + 1;
+        assert_ne!(at("planks"), fresh_at, "the two palettes must put planks at different ids");
+        assert_eq!(s.cfg.far_classes.base(2), at("planks"), "the variant counts as its base in this world");
+    }
+}
+
+#[cfg(test)]
+mod circuit_tests {
+    //! The circuit's tick without a socket (block-catalogue.md §8): a generator, conductors and a
+    //! sink charge in one tick; a door panel sink opens while it is charged and shuts when it is not;
+    //! the circuit runs with fire, snow and wetness off; a source that goes clears what it charged,
+    //! through wet cells too; the cap bounds the charges a tick sets; and 600 ticks with one seed give
+    //! the same states twice. Each world gets its own rules, from `PARTS`.
+
+    use super::*;
+    use vox_core::state::Kind;
+
+    /// The test palette: the parts, a plain block (`stone`, which conducts only when wet), and both
+    /// states of an oak door panel facing north.
+    const PALETTE: [&str; 8] = ["gen", "wire", "lamp", "stone", "oak_door_n_shut_low", "oak_door_n_open_low", "relay", "inverter"];
+
+    /// The test rules: a generator, a conductor, a sink lamp, the two door panels (both sinks, so a
+    /// door stays on the list whichever way it swings), and a relay that passes on after two ticks.
+    const PARTS: &str = r#"{"version": 1, "conducts_tag": "conducts", "parts": [
+        {"name": "gen", "kind": "generator"},
+        {"name": "wire", "kind": "conductor"},
+        {"name": "lamp", "kind": "sink"},
+        {"name": "oak_door_n_shut_low", "kind": "sink"},
+        {"name": "oak_door_n_open_low", "kind": "sink"},
+        {"name": "relay", "kind": "relay", "delay": 2, "facing": "+x"},
+        {"name": "inverter", "kind": "inverter", "facing": "+x"}
+    ]}"#;
+
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-circuit-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    /// A world with the test rules; `live` sets `--fire`, `--snow` and `--wet` together.
+    fn open_with(name: &str, live: bool) -> WorldState {
+        open_path(&db(name), live)
+    }
+
+    /// The world at `path` with the test rules, opened as it is (a reopen keeps what was saved).
+    fn open_path(path: &str, live: bool) -> WorldState {
+        let mut c = Config::new(path.to_string(), PALETTE.iter().map(|n| n.to_string()).collect());
+        c.name = "unit".into();
+        c.circuits_json = Some(PARTS.into());
+        c.fire = live;
+        c.snow = live;
+        c.wet = live;
+        WorldState::open(c).unwrap()
+    }
+
+    /// Everything waiting in a player's channel, decoded.
+    fn drain(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                out.push(wire::decode(&b).unwrap());
+            }
+        }
+        out
+    }
+
+    /// The state changes in some messages; other kinds of message are skipped.
+    fn sent_states(msgs: &[ToClient]) -> Vec<StateChange> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ToClient::State(v) => Some(v.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn id(s: &WorldState, name: &str) -> u16 {
+        (s.cfg.palette.iter().position(|n| n == name).unwrap() + 1) as u16
+    }
+
+    fn put(s: &mut WorldState, c: [i32; 3], name: &str) {
+        let b = id(s, name);
+        s.world.set(c, b);
+    }
+
+    fn charged(s: &WorldState, c: [i32; 3]) -> u16 {
+        s.world.state(c, Kind::Charged)
+    }
+
+    /// A generator at `(0, 0, z)`, three wires along x, and a lamp at the end; returns the lamp.
+    fn lamp_row(s: &mut WorldState, z: i32) -> [i32; 3] {
+        put(s, [0, 0, z], "gen");
+        for x in 1..=3 {
+            put(s, [x, 0, z], "wire");
+        }
+        put(s, [4, 0, z], "lamp");
+        [4, 0, z]
+    }
+
+    #[test]
+    fn circuit_generator_wires_and_a_sink_charge_in_one_tick() {
+        let mut s = open_with("charge", true);
+        let lamp = lamp_row(&mut s, 0);
+        s.sim_run(1);
+        assert_eq!(charged(&s, [1, 0, 0]), 14, "the first wire is one less than the generator");
+        assert_eq!(charged(&s, [3, 0, 0]), 12);
+        assert_eq!(charged(&s, lamp), 11, "the lamp is charged after one tick");
+    }
+
+    #[test]
+    fn circuit_door_sink_opens_when_charged_and_stays_open() {
+        let mut s = open_with("door", true);
+        put(&mut s, [0, 0, 10], "gen");
+        put(&mut s, [1, 0, 10], "wire");
+        put(&mut s, [2, 0, 10], "oak_door_n_shut_low");
+        let door = [2, 0, 10];
+        let (shut, open) = (id(&s, "oak_door_n_shut_low"), id(&s, "oak_door_n_open_low"));
+        s.sim_run(1);
+        assert_eq!(s.world.get(door), open, "a charged door opens");
+        assert_eq!(charged(&s, door), 13, "the door keeps its charge through the swap");
+        assert!(s.log.iter().any(|e| e.2 == "circuit"), "the swap is logged as a circuit edit");
+        s.sim_run(5);
+        assert_eq!(s.world.get(door), open, "the door stays open while it is charged");
+        s.world.set([0, 0, 10], 0);
+        s.sim_run(1);
+        assert_eq!(s.world.get(door), shut, "the door shuts once its charge is gone");
+        assert_eq!(charged(&s, door), 0);
+    }
+
+    #[test]
+    fn circuit_runs_with_fire_snow_and_wet_off() {
+        let mut s = open_with("alone", false);
+        let lamp = lamp_row(&mut s, 0);
+        s.sim_run(1);
+        assert_eq!(charged(&s, lamp), 11, "the circuit ran with fire, snow and wetness off");
+    }
+
+    #[test]
+    fn circuit_source_removed_clears_every_charge_through_wet_cells() {
+        let mut s = open_with("clear", false);
+        put(&mut s, [0, 0, 20], "gen");
+        put(&mut s, [1, 0, 20], "wire");
+        for x in [2, 3] {
+            put(&mut s, [x, 0, 20], "stone");
+            s.world.set_state([x, 0, 20], Kind::Wet, 4).unwrap();
+        }
+        put(&mut s, [4, 0, 20], "lamp");
+        s.sim_run(1);
+        assert_eq!(charged(&s, [4, 0, 20]), 11, "the charge goes through the wet stone");
+        s.world.set([0, 0, 20], 0);
+        s.sim_run(1);
+        for x in 1..=4 {
+            assert_eq!(charged(&s, [x, 0, 20]), 0, "the cell at x={x} keeps its charge after the source went");
+        }
+    }
+
+    #[test]
+    fn circuit_cap_sets_at_most_cap_charges_a_tick() {
+        let mut s = open_with("cap", false);
+        s.cfg.circuit_cap = 2;
+        put(&mut s, [0, 0, 30], "gen");
+        for x in 1..=5 {
+            put(&mut s, [x, 0, 30], "wire");
+        }
+        let cells: Vec<[i32; 3]> = (0..=5).map(|x| [x, 0, 30]).collect();
+        let lit = |s: &WorldState| cells.iter().filter(|c| charged(s, **c) > 0).count();
+        s.sim_run(1);
+        assert_eq!(lit(&s), 2, "two charges a tick, in cell order");
+        s.sim_run(10);
+        assert_eq!(lit(&s), 6, "the rest are set on later ticks");
+    }
+
+    /// A generator, a wire, a relay, a wire and a lamp in a row, with fire, snow and wetness on.
+    fn busy(name: &str) -> WorldState {
+        let mut s = open_with(name, true);
+        put(&mut s, [0, 0, 50], "gen");
+        put(&mut s, [1, 0, 50], "wire");
+        put(&mut s, [2, 0, 50], "relay");
+        put(&mut s, [3, 0, 50], "wire");
+        put(&mut s, [4, 0, 50], "lamp");
+        s
+    }
+
+    /// Every chunk's states, encoded, in chunk order.
+    fn state_bytes(s: &WorldState) -> Vec<(ChunkKey, Vec<u8>)> {
+        let mut keys = s.world.state_chunks();
+        keys.sort();
+        keys.into_iter().map(|k| (k, s.world.states(k).unwrap().encode())).collect()
+    }
+
+    #[test]
+    fn circuit_600_ticks_with_one_seed_give_the_same_states() {
+        let mut a = busy("det-a");
+        let mut b = busy("det-b");
+        a.sim_run(600);
+        b.sim_run(600);
+        assert!(charged(&a, [4, 0, 50]) > 0, "the lamp is lit after 600 ticks");
+        assert_eq!(state_bytes(&a), state_bytes(&b));
+    }
+
+    #[test]
+    fn circuit_reopen_clears_the_charge_until_the_first_tick() {
+        let path = db("reopen-charge");
+        let lamp = {
+            let mut s = open_path(&path, false);
+            let lamp = lamp_row(&mut s, 0);
+            s.sim_run(1);
+            assert_eq!(charged(&s, lamp), 11);
+            s.dirty.extend(s.world.keys());
+            s.flush().unwrap();
+            let stored: i64 = s.db.query_row("SELECT COUNT(*) FROM chunk_state", [], |r| r.get(0)).unwrap();
+            assert!(stored > 0, "the charge was saved with the world");
+            lamp
+        };
+        let mut s = open_path(&path, false);
+        assert_eq!(charged(&s, lamp), 0, "no charge before the first tick");
+        assert_eq!(charged(&s, [1, 0, 0]), 0);
+        s.sim_run(1);
+        assert_eq!(charged(&s, lamp), 11, "the first tick solves from the generator again");
+        assert_eq!(charged(&s, [1, 0, 0]), 14);
+    }
+
+    #[test]
+    fn circuit_clock_of_inverters_runs_again_after_a_reopen() {
+        let path = db("reopen-clock");
+        // an inverter facing +x, its output wire looping round to its input: a clock
+        let build = |s: &mut WorldState| {
+            put(s, [0, 0, 0], "inverter");
+            for c in [[1, 0, 0], [1, 0, 1], [0, 0, 1], [-1, 0, 1], [-1, 0, 0]] {
+                put(s, c, "wire");
+            }
+        };
+        // over six ticks: whether the front wire was charged at some tick, and whether it was not
+        let front = [1, 0, 0];
+        let swings = |s: &mut WorldState| -> (bool, bool) {
+            let (mut on, mut off) = (false, false);
+            for _ in 0..6 {
+                s.sim_run(1);
+                if charged(s, front) > 0 {
+                    on = true;
+                } else {
+                    off = true;
+                }
+            }
+            (on, off)
+        };
+        {
+            let mut s = open_path(&path, false);
+            build(&mut s);
+            assert_eq!(swings(&mut s), (true, true), "the clock runs");
+            s.dirty.extend(s.world.keys());
+            s.flush().unwrap();
+        }
+        let mut s = open_path(&path, false);
+        assert_eq!(charged(&s, front), 0);
+        assert_eq!(swings(&mut s), (true, true), "the clock runs again after the reopen");
+    }
+
+    #[test]
+    fn state_per_tick_a_big_charge_arrives_over_several_ticks() {
+        let mut s = open_with("state_per_tick", false);
+        let (tx, mut rx) = mpsc::channel(4096);
+        s.join(1, tx, PROTOCOL, "All".into(), vec![], None, None, None);
+        drain(&mut rx);
+        // a cube of wire, 29 cells a side, with a generator at its centre. The charge reaches every
+        // cell within 14 steps of it: 1 + the sum of (4k^2 + 2) for k = 1..=14, which is 4089 cells,
+        // more than one tick's `STATE_PER_TICK`.
+        for x in 0..29 {
+            for y in 0..29 {
+                for z in 0..29 {
+                    put(&mut s, [x, y, z], "wire");
+                }
+            }
+        }
+        put(&mut s, [14, 14, 14], "gen");
+        s.sim_run(1);
+        let mut lit = Vec::new();
+        for x in 0..29 {
+            for y in 0..29 {
+                for z in 0..29 {
+                    if charged(&s, [x, y, z]) > 0 {
+                        lit.push([x, y, z]);
+                    }
+                }
+            }
+        }
+        assert_eq!(lit.len(), 4089);
+        assert!(lit.len() > STATE_PER_TICK);
+        let mut ticks: Vec<Vec<StateChange>> = Vec::new();
+        loop {
+            s.broadcast_states();
+            let got = sent_states(&drain(&mut rx));
+            if got.is_empty() {
+                break;
+            }
+            ticks.push(got);
+        }
+        assert_eq!(ticks.len(), lit.len().div_ceil(STATE_PER_TICK), "sent over several ticks");
+        assert_eq!(ticks[0].len(), STATE_PER_TICK, "the first tick takes its budget");
+        let mut sent: Vec<[i32; 3]> = ticks.iter().flatten().map(|ch| ch.cell).collect();
+        assert!(ticks.iter().flatten().all(|ch| ch.kind == Kind::Charged as u8 && ch.value > 0), "each is a charge, at its value");
+        assert_eq!(sent.len(), lit.len(), "each cell is sent once");
+        sent.sort();
+        lit.sort();
+        assert_eq!(sent, lit, "every charged cell arrives");
+    }
+
+    #[test]
+    fn charged_chunk_full_stops_the_wire_and_notes_once() {
+        use vox_core::state::MAX_STATES_PER_CHUNK;
+        let mut s = open_with("charged_chunk_full", false);
+        // a generator, three wires and a lamp in a row, all in chunk 0
+        put(&mut s, [0, 0, 0], "gen");
+        for x in 1..=3 {
+            put(&mut s, [x, 0, 0], "wire");
+        }
+        put(&mut s, [4, 0, 0], "lamp");
+        // chunk 0 is filled with Char states on cells off the wire, leaving two slots free
+        let fill: Vec<[i32; 3]> = (28..32)
+            .flat_map(|z| (0..32).flat_map(move |y| (0..32).map(move |x| [x, y, z])))
+            .take(MAX_STATES_PER_CHUNK - 2)
+            .collect();
+        for c in &fill {
+            s.world.set_state(*c, Kind::Char, 1).unwrap();
+        }
+        let chunk = ChunkKey::of([0, 0, 0]);
+        assert_eq!(s.world.states(chunk).map(|t| t.len()), Some(MAX_STATES_PER_CHUNK - 2));
+        s.sim_run(1);
+        // the first two cells in cell order take their charge; the rest are refused, without a panic
+        assert_eq!(charged(&s, [0, 0, 0]), 15);
+        assert_eq!(charged(&s, [1, 0, 0]), 14);
+        for c in [[2, 0, 0], [3, 0, 0], [4, 0, 0]] {
+            assert_eq!(charged(&s, c), 0, "{c:?} is past the full chunk");
+        }
+        assert_eq!(s.world.states(chunk).unwrap().len(), MAX_STATES_PER_CHUNK);
+        assert!(s.circuit_noted, "the refusal is noted");
+        assert_eq!(s.circuit_refused, 3);
+        s.sim_run(5);
+        assert_eq!(s.circuit_refused, 3 * 6, "the solver offers the refused cells again each tick");
+        assert_eq!(s.world.states(chunk).unwrap().len(), MAX_STATES_PER_CHUNK);
+    }
+}
+
+#[cfg(test)]
 mod pack_tests {
     //! A world with content packs on the world thread, without a socket: the pack's blocks take ids
-    //! from 256, an edit or fill may name only a defined id, Build gets the defined blocks, and a
+    //! from 2048, an edit or fill may name only a defined id, Build gets the defined blocks, and a
     //! pack left out of the Settings keeps its range in the `packs` row (docs/design/content-packs.md,
     //! d and e).
 
@@ -8173,16 +9176,16 @@ mod pack_tests {
         let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
         let s = WorldState::open(config(&d, &[("cave-stone", &hash)])).unwrap();
         let p = s.packs.as_ref().expect("packs");
-        assert_eq!(p.merged.names[255], "cave-stone:slate");
-        assert_eq!(p.merged.names[256], "cave-stone:chalk");
+        assert_eq!(p.merged.names[2047], "cave-stone:slate");
+        assert_eq!(p.merged.names[2048], "cave-stone:chalk");
         // `kinds` is the highest reserved id (the range's last), not the last defined one
-        assert_eq!(s.world.kinds, 510);
+        assert_eq!(s.world.kinds, 2302);
         // the base alone goes to clients in Welcome
         assert_eq!(s.cfg.palette, vox_core::palette_names(BLOCKS).unwrap());
         // the burn rules are sized to the merged ids
-        assert!(s.rules.burn(256).is_none());
+        assert!(s.rules.burn(2048).is_none());
         let (_, ids) = s.build_palette.as_ref().expect("a merged palette builds");
-        assert_eq!((ids["cave-stone:slate"], ids["cave-stone:chalk"]), (256, 257));
+        assert_eq!((ids["cave-stone:slate"], ids["cave-stone:chalk"]), (2048, 2049));
         assert!(!ids.contains_key(""));
         assert_eq!(ids.len(), s.cfg.palette.len() + 2);
     }
@@ -8193,8 +9196,8 @@ mod pack_tests {
         let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
         let mut s = WorldState::open(config(&d, &[("cave-stone", &hash)])).unwrap();
         let mut rx = join(&mut s);
-        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 256 });
-        assert_eq!(s.world.get([1, 2, 1]), 256, "a defined pack id is accepted");
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 2048 });
+        assert_eq!(s.world.get([1, 2, 1]), 2048, "a defined pack id is accepted");
         // 258 is in the pack's range but past its two blocks: a hole
         s.message(1, ToServer::Edit { id: 2, cell: [2, 2, 1], block: 258 });
         assert_eq!(s.world.get([2, 2, 1]), 0);
@@ -8207,10 +9210,10 @@ mod pack_tests {
         assert!(!got.iter().any(|m| matches!(m, ToClient::Refused { id: 1, .. })));
 
         // fills are held to the same ids
-        s.message(1, ToServer::Fill { id: 10, min: [0, 1, 0], max: [1, 1, 1], block: 257, mode: edit::FillMode::Solid });
+        s.message(1, ToServer::Fill { id: 10, min: [0, 1, 0], max: [1, 1, 1], block: 2049, mode: edit::FillMode::Solid });
         s.message(1, ToServer::Fill { id: 11, min: [0, 3, 0], max: [1, 3, 1], block: 258, mode: edit::FillMode::Solid });
         finish(&mut s);
-        assert_eq!(s.world.get([0, 1, 0]), 257);
+        assert_eq!(s.world.get([0, 1, 0]), 2049);
         assert_eq!(s.world.get([0, 3, 0]), 0);
         let got = drain(&mut rx);
         assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 10, changed: 4, .. })));
@@ -8249,7 +9252,7 @@ mod pack_tests {
         let mut s = WorldState::open(config(&d, &[("cave-stone", &a)])).unwrap();
         s.flush().unwrap();
         let row = saved_row(&s);
-        assert_eq!(row.iter().map(|e| (e.id.as_str(), e.offset, e.state)).collect::<Vec<_>>(), [("cave-stone", 256, packs::State::Required)]);
+        assert_eq!(row.iter().map(|e| (e.id.as_str(), e.offset, e.state)).collect::<Vec<_>>(), [("cave-stone", 2048, packs::State::Required)]);
         assert_eq!(row[0].names, ["slate"]);
         assert_eq!((row[0].version.as_str(), row[0].blake3.as_str()), ("1.0.0", a.as_str()));
         drop(s);
@@ -8261,21 +9264,21 @@ mod pack_tests {
         drop(db);
         let mut s = WorldState::open(config(&d, &[])).unwrap();
         let p = s.packs.as_ref().expect("packs");
-        assert_eq!(p.merged.names[255], "", "cave-stone's range is a hole");
-        assert_eq!(p.merged.names[510], "lunar-dust:dust", "lunar-dust took the next range, 511");
-        assert!(!p.merged.is_defined(256));
-        assert!(p.merged.is_defined(511));
-        assert_eq!(s.world.kinds, 765);
+        assert_eq!(p.merged.names[2047], "", "cave-stone's range is a hole");
+        assert_eq!(p.merged.names[2302], "lunar-dust:dust", "lunar-dust took the next range, 2303");
+        assert!(!p.merged.is_defined(2048));
+        assert!(p.merged.is_defined(2303));
+        assert_eq!(s.world.kinds, 2557);
         s.flush().unwrap();
         let row = saved_row(&s);
         assert_eq!(
             row.iter().map(|e| (e.id.as_str(), e.offset, e.state)).collect::<Vec<_>>(),
-            [("cave-stone", 256, packs::State::Removed), ("lunar-dust", 511, packs::State::Required)]
+            [("cave-stone", 2048, packs::State::Removed), ("lunar-dust", 2303, packs::State::Required)]
         );
         assert_eq!(row[0].names, ["slate"], "a removed pack's names are kept");
         // the removed pack's id is no longer placeable
         let mut rx = join(&mut s);
-        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 256 });
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 2048 });
         assert_eq!(s.world.get([1, 2, 1]), 0);
         assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::Refused { why: Why::NoSuchBlock, .. })));
         // and a Build palette has no placeholder in it
@@ -8324,7 +9327,7 @@ mod pack_tests {
         let d = dir("corrupt-row");
         let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
         made(&d, &[("cave-stone", &hash)]);
-        for bad in ["{}", "not json", r#"[{"id":"cave-stone","offset":256}]"#] {
+        for bad in ["{}", "not json", r#"[{"id":"cave-stone","offset":2048}]"#] {
             set_meta(&d, "packs", bad);
             let err = WorldState::open(config(&d, &[])).err().expect("refused");
             assert!(err.contains("packs row"), "{bad}: {err}");
@@ -8347,11 +9350,11 @@ mod pack_tests {
         let row = saved_row(&s);
         assert_eq!(
             row.iter().map(|e| (e.id.as_str(), e.offset, e.state)).collect::<Vec<_>>(),
-            [("cave-stone", 256, packs::State::Required), ("lunar-dust", 511, packs::State::Required)]
+            [("cave-stone", 2048, packs::State::Required), ("lunar-dust", 2303, packs::State::Required)]
         );
         let p = s.packs.as_ref().unwrap();
-        assert_eq!(p.merged.names[255], "cave-stone:slate");
-        assert!(p.merged.is_defined(256));
+        assert_eq!(p.merged.names[2047], "cave-stone:slate");
+        assert!(p.merged.is_defined(2048));
     }
 
     #[test]
@@ -8367,7 +9370,7 @@ mod pack_tests {
         let row = saved_row(&s);
         assert_eq!(row[0].names, ["slate", "chalk"]);
         assert_eq!(row[0].blake3, v2);
-        assert_eq!(s.packs.as_ref().unwrap().merged.names[256], "cave-stone:chalk");
+        assert_eq!(s.packs.as_ref().unwrap().merged.names[2048], "cave-stone:chalk");
         drop(s);
         // renaming a block the world has saved, removing one or reordering: refused, naming the pack
         for blocks in [&["stone2", "chalk"][..], &["slate"][..], &["chalk", "slate"][..]] {
@@ -8412,7 +9415,7 @@ mod pack_tests {
         let ToClient::Packs { required } = &got[packs] else { unreachable!() };
         assert_eq!(
             required,
-            &[wire::PackRef { id: "cave-stone".into(), version: "1.0.0".into(), blake3: hash, offset: 256, count: 2 }]
+            &[wire::PackRef { id: "cave-stone".into(), version: "1.0.0".into(), blake3: hash, offset: 2048, count: 2 }]
         );
         assert!(wire::sane_packs(required));
         assert_eq!(got.iter().filter(|m| matches!(m, ToClient::Packs { .. })).count(), 1);
@@ -8437,7 +9440,7 @@ mod pack_tests {
         assert!(!drain(&mut join(&mut s)).iter().any(|m| matches!(m, ToClient::Packs { .. })));
     }
 
-    /// A world holding `cave-stone` (ids 256, 257) with snapshots, a stone floor, pack blocks at
+    /// A world holding `cave-stone` (ids 2048, 2049) with snapshots, a stone floor, pack blocks at
     /// two cells and a char state on one of them; saved and closed. Returns the pack's hash.
     fn with_pack_cells(d: &Path) -> String {
         let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
@@ -8445,8 +9448,8 @@ mod pack_tests {
         c.snapshots = Some(d.join("snaps"));
         let mut s = WorldState::open(c).unwrap();
         let _rx = join(&mut s);
-        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 256 });
-        s.message(1, ToServer::Edit { id: 2, cell: [2, 2, 1], block: 257 });
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 2048 });
+        s.message(1, ToServer::Edit { id: 2, cell: [2, 2, 1], block: 2049 });
         s.world.set_state([1, 2, 1], vox_core::state::Kind::Char, 3).unwrap();
         s.state_dirty.insert(ChunkKey::of([1, 2, 1]));
         s.flush().unwrap();
@@ -8477,7 +9480,7 @@ mod pack_tests {
         assert!(err.contains("never held"), "{err}");
         // nothing changed
         let s = WorldState::open(with_snaps(&d, &[])).unwrap();
-        assert_eq!(s.world.get([1, 2, 1]), 256);
+        assert_eq!(s.world.get([1, 2, 1]), 2048);
         assert_eq!(saved_row(&s)[0].state, packs::State::Removed);
     }
 
@@ -8499,7 +9502,7 @@ mod pack_tests {
         assert_eq!(rows, 0);
         // the row says dropped and keeps the range and the names
         let row = saved_row(&s);
-        assert_eq!((row[0].id.as_str(), row[0].offset, row[0].state), ("cave-stone", 256, packs::State::Dropped));
+        assert_eq!((row[0].id.as_str(), row[0].offset, row[0].state), ("cave-stone", 2048, packs::State::Dropped));
         assert_eq!(row[0].names, ["slate", "chalk"]);
         // dropping again changes nothing
         drop(s);
@@ -8519,15 +9522,30 @@ mod pack_tests {
             }
             ids
         };
-        assert!(ids_in(&list[0]).contains(&256));
-        assert!(!ids_in(list.last().unwrap()).contains(&256));
+        assert!(ids_in(&list[0]).contains(&2048));
+        assert!(!ids_in(list.last().unwrap()).contains(&2048));
 
         // the pack required again takes its old range back
         set_required(&d, &[("cave-stone", &hash)]);
         let s = WorldState::open(with_snaps(&d, &[("cave-stone", &hash)])).unwrap();
         let row = saved_row(&s);
-        assert_eq!((row[0].offset, row[0].state), (256, packs::State::Required));
+        assert_eq!((row[0].offset, row[0].state), (2048, packs::State::Required));
         assert_eq!(s.world.get([1, 2, 1]), 0);
+    }
+
+    #[test]
+    fn a_shape_variant_takes_its_bases_far_class_in_a_pack_world() {
+        const SHAPES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/shapes.json"));
+        let d = dir("far-variant");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        let mut c = config(&d, &[("cave-stone", &hash)]);
+        // the expanded palette, as main and the host give it: the bases, then the shape variants
+        c.palette = vox_core::palette_names_with(BLOCKS, SHAPES).unwrap();
+        let s = WorldState::open(c).unwrap();
+        let at = |name: &str| s.cfg.palette.iter().position(|n| n == name).map(|i| i as u16 + 1).unwrap();
+        let stair = at("planks_stairs_n_bottom");
+        assert_eq!(s.cfg.far_classes.base(stair), at("planks"), "a variant counts as its base");
+        assert_eq!(s.cfg.far_classes.base(2048), 2048, "a pack block is its own base");
     }
 
     #[test]
@@ -8538,22 +9556,99 @@ mod pack_tests {
         c.snapshots = Some(d.join("snaps"));
         let mut s = WorldState::open(c).unwrap();
         let _rx = join(&mut s);
-        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 256 });
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 2048 });
         s.flush().unwrap();
         s.snapshot().unwrap();
         let taken = s.snap_prev.clone().expect("a snapshot");
         assert!(taken.packs.is_some(), "the manifest records the pack identity");
         assert_eq!(taken.packs, s.packs.as_ref().unwrap().identity());
         // a later edit, then back to the snapshot
-        s.message(1, ToServer::Edit { id: 2, cell: [2, 2, 1], block: 257 });
-        assert_eq!(s.world.get([2, 2, 1]), 257);
+        s.message(1, ToServer::Edit { id: 2, cell: [2, 2, 1], block: 2049 });
+        assert_eq!(s.world.get([2, 2, 1]), 2049);
         s.restore(&Restore::Snapshot(taken.id.clone())).unwrap();
-        assert_eq!(s.world.get([1, 2, 1]), 256, "the pack's id came back");
+        assert_eq!(s.world.get([1, 2, 1]), 2048, "the pack's id came back");
         assert_eq!(s.world.get([2, 2, 1]), 0);
         // the world holds the merged ids after a restore, so a pack id can still be placed
-        assert_eq!(s.world.kinds, 510);
-        s.message(1, ToServer::Edit { id: 3, cell: [3, 2, 1], block: 257 });
-        assert_eq!(s.world.get([3, 2, 1]), 257);
+        assert_eq!(s.world.kinds, 2302);
+        s.message(1, ToServer::Edit { id: 3, cell: [3, 2, 1], block: 2049 });
+        assert_eq!(s.world.get([3, 2, 1]), 2049);
+    }
+
+    /// The official test key, and a folder of signed packs: `vox` and `vox-textures` (the defaults,
+    /// so a world needs no settings for them), the second with a block `tower` that joins the palette
+    /// as `vox-textures:tower`.
+    fn signed_folder(d: &Path) -> std::path::PathBuf {
+        let folder = d.join("signed");
+        let key = vox_core::auth::key_from_seed([7; 32]);
+        signed_blocks(&folder, &key, "vox", br#"{"blocks":[{"name":"grass"}]}"#);
+        signed_blocks(&folder, &key, "vox-textures", br#"{"blocks":[{"name":"tower"}]}"#);
+        folder
+    }
+
+    /// Writes a signed pack of one `blocks.json` file into `folder`: the file by its hash, the signed
+    /// manifest by its id, and the head by publisher and name (the layout `PackStore` reads).
+    fn signed_blocks(folder: &Path, key: &vox_core::auth::SigningKey, name: &str, body: &[u8]) {
+        use vox_core::signed_pack::{Entry, FORMAT, Kind, Manifest, key_hex, pack_id, sign};
+        let entry = Entry {
+            path: "blocks.json".into(),
+            kind: Kind::Blocks,
+            format: "json".into(),
+            px: 0,
+            len: body.len() as u64,
+            hash: pack_id(body).0,
+        };
+        let m = Manifest {
+            format: FORMAT,
+            name: name.into(),
+            version: 1,
+            publisher: key.verifying_key().to_bytes(),
+            depends: Vec::new(),
+            entries: vec![entry],
+            mirrors: Vec::new(),
+        };
+        let signed = sign(&m, key);
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(pack_id(body).to_hex()), body).unwrap();
+        std::fs::write(folder.join(pack_id(&signed).to_hex()), &signed).unwrap();
+        let head = folder.join("heads").join(key_hex(&key.verifying_key().to_bytes()));
+        std::fs::create_dir_all(&head).unwrap();
+        std::fs::write(head.join(name), &signed).unwrap();
+    }
+
+    /// `c` with the signed folder, and the test key as its official key.
+    fn with_signed(mut c: Config, folder: &Path) -> Config {
+        c.signed_packs = Some(folder.to_path_buf());
+        c.official_key = Some(vox_core::auth::key_from_seed([7; 32]).verifying_key().to_bytes());
+        c
+    }
+
+    #[test]
+    fn a_content_pack_and_a_signed_block_refuse_a_fresh_world() {
+        let d = dir("signed-and-content");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        let folder = signed_folder(&d);
+        let c = with_signed(config(&d, &[("cave-stone", &hash)]), &folder);
+        let err = WorldState::open(c).err().expect("refused");
+        assert!(err.contains("a world can't use content packs and signed packs that add blocks together"), "{err}");
+    }
+
+    #[test]
+    fn a_saved_signed_block_refuses_a_content_pack_on_reopen() {
+        let d = dir("signed-then-content");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        let folder = signed_folder(&d);
+        // the world opens with the signed packs alone: `vox-textures:tower` is in its saved palette
+        let mut c = config(&d, &[]);
+        c.packs = None;
+        let mut s = WorldState::open(with_signed(c, &folder)).unwrap();
+        assert_eq!(s.cfg.palette.last().map(String::as_str), Some("vox-textures:tower"));
+        s.flush().unwrap();
+        drop(s);
+        // then the owner requires a content pack: the same refusal, not a palette mismatch
+        set_required(&d, &[("cave-stone", &hash)]);
+        let c = with_signed(config(&d, &[("cave-stone", &hash)]), &folder);
+        let err = WorldState::open(c).err().expect("refused");
+        assert!(err.contains("a world can't use content packs and signed packs that add blocks together"), "{err}");
     }
 }
 
@@ -8929,9 +10024,9 @@ fn box_of(t: &vox_core::trigger::Trigger) -> Option<([i32; 3], [i32; 3])> {
     }
 }
 
-/// The player number of the edits a script makes. No real player has it, and it is neither a
-/// watcher's (`u32::MAX`) nor fire's (`wire::FIRE_PLAYER`), so a client never takes it for its own.
-const SCRIPT_PLAYER: u32 = u32::MAX - 2;
+/// The player number of the edits a script makes: `wire::SCRIPT_PLAYER`, apart from every other
+/// reserved number (fire, circuits, reactions, watchers).
+const SCRIPT_PLAYER: u32 = wire::SCRIPT_PLAYER;
 
 /// The block ids by palette name, the first id for a name. A hole (an empty name) is no block.
 fn block_ids_of(names: &[String]) -> HashMap<String, u16> {

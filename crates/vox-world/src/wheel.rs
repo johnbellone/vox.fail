@@ -1,23 +1,36 @@
 //! The wheels that replace the hotbar (docs/design/controls-and-hud.md, "Wheels instead of a
 //! hotbar"), held open by a bumper (or a key) and worked with the right stick or the mouse:
 //!
-//! - the **block wheel** (left bumper, Tab): the world's quick blocks round the top, and two
+//! - the **block wheel** (off for now, see [`BLOCK_WHEEL`]; it was the left bumper or Tab): the world's quick blocks round the top, and two
 //!   sectors at the bottom, *All blocks* and *Props*, each opening a second wheel of every block
-//!   in the world or every prop it accepts, sixteen to a page;
-//! - the **emote wheel** (right bumper, G): see [`crate::emote`].
+//!   in the world (by group) or every prop it accepts, sixteen to a page;
+//! - the **emote wheel** (B, or D-pad left on a controller): see [`crate::emote`].
 //!
 //! One wheel is open at a time ([`Wheels`]); while it is, the player doesn't look round, walk or
 //! build (`client::controls` reads [`Wheels`]). Each wheel's controller describes what to show
 //! in a [`WheelView`], and one drawing ([`draw_wheel`]) serves both.
 
+use std::collections::{HashMap, HashSet};
+
 use bevy::prelude::*;
+use vox_core::shape::{Families, variant_of};
 
 use crate::{
-    blocks::Blocks,
+    blocks::{Blocks, Palette},
     client::{HandProp, WorldClient},
     hud::{BlockIcons, EDGE, PICKED, SLOT, pretty},
     input::{Action, Actions, UiMode, hints::HintStyle},
 };
+
+/// Whether the block wheel opens at all. Off for now (owner, 2026-12): the hotbar is back, so
+/// the bumper and Tab are free for it. The code stays; set this to true to bring the wheel back.
+pub const BLOCK_WHEEL: bool = false;
+
+/// Whether the block wheel is held open this frame: only when it is on, in play, and its button is
+/// held or a script has opened it (for screenshots).
+pub fn block_wheel_held(enabled: bool, playing: bool, pressed: bool, scripted: bool) -> bool {
+    enabled && playing && (pressed || scripted)
+}
 
 /// Which wheel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +71,8 @@ pub struct WheelView {
 pub struct SlotView {
     /// from the wheel's middle, pixels, x right and y down
     pub at: Vec2,
-    pub icon: Option<Handle<Image>>,
+    /// the picture and its tint (`hud::BlockIcons`)
+    pub icon: Option<(Handle<Image>, Color)>,
     /// shown when there's no picture (props, the two sectors, emotes)
     pub label: String,
     pub picked: bool,
@@ -169,6 +183,100 @@ pub fn page_len(len: usize, page: usize) -> usize {
     len.saturating_sub(page * PER_PAGE).min(PER_PAGE)
 }
 
+/// One entry of the block wheel: a block, or one shape family of a base block (the base's icon,
+/// with the family's name). A variant is never an entry of its own: it is reached through its
+/// family (block-catalogue.md, section 7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Block(u16),
+    Family(u16, String),
+}
+
+impl Entry {
+    /// The base block whose icon the entry shows.
+    pub fn base(&self) -> u16 {
+        match self {
+            Entry::Block(id) | Entry::Family(id, _) => *id,
+        }
+    }
+}
+
+/// The shape families the block wheel lists, from `data/shapes.json` read against the palette:
+/// which base blocks take which family, and which palette names are variants. Read once the palette
+/// is there (fetched first in the browser, as the props are).
+///
+/// Keyed by name, not by id: the world's block ids are the server's, and its palette can number
+/// the same names differently from this app's (see `WorldClient::local_id`).
+#[derive(Resource, Default, Debug)]
+pub struct ShapeMenu {
+    /// the families each base takes, by the base's name, in the file's order
+    families: HashMap<String, Vec<String>>,
+    /// the names of the variants
+    variants: HashSet<String>,
+    /// the family in hand: the base block in the hotbar's slot and the family the wheel picked
+    /// for it. A place click builds that family's variant. The slot changing takes it away.
+    pub held: Option<(u16, String)>,
+    asked: bool,
+    read: bool,
+}
+
+impl ShapeMenu {
+    /// The families of a palette: `blocks_json` gives the base blocks (as the palette was made from
+    /// them), `shapes_json` the families. A palette name is a variant when it is one of a family's
+    /// variants of a base.
+    pub fn from_palette(pal: &Palette, blocks_json: &str, shapes_json: &str) -> Result<ShapeMenu, String> {
+        let bases = vox_core::palette_names(blocks_json)?;
+        let fams: Families = Families::parse(shapes_json, &bases)?;
+        let mut menu = ShapeMenu::default();
+        for def in &pal.defs {
+            if variant_of(&def.name, &fams, &bases).is_some() {
+                menu.variants.insert(def.name.clone());
+            }
+        }
+        for fam in fams.list() {
+            for base in &fam.bases {
+                if pal.id(base).is_some() {
+                    menu.families.entry(base.clone()).or_default().push(fam.family.clone());
+                }
+            }
+        }
+        Ok(menu)
+    }
+
+    /// The families a base of this name takes, in the file's order.
+    fn families_of(&self, base: &str) -> &[String] {
+        self.families.get(base).map_or(&[][..], Vec::as_slice)
+    }
+
+    /// Read the families if they are here (for the palette `pal`); in the browser, ask for the
+    /// file the first time.
+    fn refresh(&mut self, pal: &Palette) {
+        if self.read {
+            return;
+        }
+        let base = crate::files::base().join("data");
+        let (blocks, shapes) = (base.join("blocks.json"), base.join("shapes.json"));
+        match (crate::files::read_string(&blocks), crate::files::read_string(&shapes)) {
+            (Some(b), Some(s)) => {
+                self.read = true;
+                match ShapeMenu::from_palette(pal, &b, &s) {
+                    Ok(menu) => {
+                        self.families = menu.families;
+                        self.variants = menu.variants;
+                    }
+                    Err(why) => crate::note!("[wheel] the shape families: {why}"),
+                }
+            }
+            _ if !self.asked => {
+                self.asked = true;
+                crate::files::want(&blocks);
+                crate::files::want(&shapes);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The block wheel's state while it is open.
 #[derive(Resource, Default, Debug)]
 pub struct BlockWheel {
@@ -191,7 +299,7 @@ pub struct PropMenu {
 
 impl PropMenu {
     /// Read the catalogue if it is here; in the browser, ask for it the first time.
-    fn refresh(&mut self) {
+    pub fn refresh(&mut self) {
         if self.read {
             return;
         }
@@ -231,6 +339,78 @@ fn steer(pointer: Vec2, actions: &Actions) -> Vec2 {
     p
 }
 
+/// The names of the palette's hidden blocks (`BlockDef::hidden`). They are off the block wheel and
+/// off the Blocks screen; a block the palette does not name is shown.
+pub fn hidden_names(palette: Option<&Palette>) -> HashSet<&str> {
+    palette.map_or_else(HashSet::new, |p| p.defs.iter().filter(|d| d.hidden).map(|d| d.name.as_str()).collect())
+}
+
+/// The pages of the All blocks wheel: every block of this world you can hold (not water and the
+/// like), grouped by the palette's `group` (see [`block_pages`]).
+fn all_pages(w: &WorldClient, blocks: &Blocks, menu: &ShapeMenu) -> Vec<Vec<Entry>> {
+    // the groups by name, read once: the server's ids are its own (see `ShapeMenu`)
+    let groups: HashMap<&str, Option<&str>> = blocks
+        .palette
+        .as_ref()
+        .map_or_else(HashMap::new, |p| p.defs.iter().map(|d| (d.name.as_str(), d.group.as_deref())).collect());
+    let hidden = hidden_names(blocks.palette.as_ref());
+    let grouped: Vec<(u16, &str, Option<&str>)> = w
+        .block_ids()
+        .filter(|id| !w.is_liquid(*id) && !hidden.contains(w.block_name(*id)))
+        .map(|id| {
+            let name = w.block_name(id);
+            (id, name, groups.get(name).copied().flatten())
+        })
+        .collect();
+    block_pages(&block_entries(&grouped, menu))
+}
+
+/// The block wheel's pages from `(id, group)` in id order. Blocks without a group come first; then
+/// each group, in the order its first block appears. A group starts a new page, so no page mixes
+/// groups, and a page holds at most [`PER_PAGE`].
+pub fn block_pages<T: Clone>(blocks: &[(T, Option<&str>)]) -> Vec<Vec<T>> {
+    let mut groups: Vec<Option<&str>> = Vec::new();
+    for (_, g) in blocks {
+        if !groups.contains(g) {
+            groups.push(*g);
+        }
+    }
+    // a stable sort keeps the groups in first-appearance order, and `None` sorts first
+    groups.sort_by_key(|g| g.is_some());
+    groups
+        .iter()
+        .flat_map(|g| {
+            let ids: Vec<T> = blocks.iter().filter(|(_, h)| h == g).map(|(id, _)| id.clone()).collect();
+            ids.chunks(PER_PAGE).map(<[T]>::to_vec).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The block wheel's entries from `(id, name, group)` in id order (liquids already left out): each
+/// base block, then one family entry for each family it takes, in the file's order. A variant is in
+/// neither. Every entry takes its base's group, so a base and its families share a page.
+pub fn block_entries<'a>(blocks: &[(u16, &str, Option<&'a str>)], menu: &ShapeMenu) -> Vec<(Entry, Option<&'a str>)> {
+    let mut out = Vec::new();
+    for &(id, name, group) in blocks {
+        if menu.variants.contains(name) {
+            continue;
+        }
+        out.push((Entry::Block(id), group));
+        for fam in menu.families_of(name) {
+            out.push((Entry::Family(id, fam.clone()), group));
+        }
+    }
+    out
+}
+
+/// What an entry is called: its block's name, and for a family, the family after it.
+fn entry_name(e: &Entry, w: &WorldClient) -> String {
+    match e {
+        Entry::Block(id) => pretty(w.block_name(*id)),
+        Entry::Family(id, fam) => format!("{} {fam}", pretty(w.block_name(*id))),
+    }
+}
+
 /// Every block of this world you can hold (not water and the like, and no hole in a pack's id
 /// range), for the All blocks wheel and the Inventory page.
 pub(crate) fn all_blocks(w: &WorldClient) -> Vec<u16> {
@@ -260,12 +440,14 @@ pub fn block_wheel(
     mut st: ResMut<BlockWheel>,
     mut w: ResMut<WorldClient>,
     mut props: ResMut<PropMenu>,
+    mut shapes: ResMut<ShapeMenu>,
+    blocks: Res<Blocks>,
     edit: Option<Res<crate::editor::camera::EditFly>>,
 ) {
     // in edit mode the wheels stay shut: the mouse and stick fly the edit camera
     let playing = w.active() && w.ready && !w.watch && *mode == UiMode::Game && edit.is_none();
     let scripted = wheels.scripted.filter(|(k, _)| *k == WheelKind::Blocks).map(|(_, p)| p);
-    let held = playing && (actions.pressed(Action::QuickWheel) || scripted.is_some());
+    let held = block_wheel_held(BLOCK_WHEEL, playing, actions.pressed(Action::QuickWheel), scripted.is_some());
     if held && wheels.open.is_none() {
         wheels.open = Some(WheelKind::Blocks);
         *st = BlockWheel::default();
@@ -276,6 +458,9 @@ pub fn block_wheel(
     if !playing {
         wheels.open = None;
         return;
+    }
+    if let Some(p) = blocks.palette.as_ref() {
+        shapes.refresh(p);
     }
     let n = w.hotbar().len().min(9);
     if held {
@@ -308,19 +493,25 @@ pub fn block_wheel(
                 if m == More::Props {
                     props.refresh();
                 }
-                let len = match m {
-                    More::All => all_blocks(&w).len(),
-                    More::Props => props.props.len(),
+                // a page never mixes block groups, so the All blocks pages are not all full
+                let all = if m == More::All { all_pages(&w, &blocks, &shapes) } else { Vec::new() };
+                let count = match m {
+                    More::All => all.len().max(1),
+                    More::Props => pages(props.props.len()),
                 };
                 let turn = page_turn(actions.nav, actions.scroll);
                 if turn != 0 {
-                    page = (page as i32 + turn).rem_euclid(pages(len) as i32) as usize;
+                    page = (page as i32 + turn).rem_euclid(count as i32) as usize;
                 }
                 if actions.just_pressed(Action::Back) {
                     st.more = None;
                     st.pointer = Vec2::ZERO;
                 } else {
-                    let choice = wheel_choice(st.pointer, page_len(len, page));
+                    let on_page = match m {
+                        More::All => all.get(page).map_or(0, Vec::len),
+                        More::Props => page_len(props.props.len(), page),
+                    };
+                    let choice = wheel_choice(st.pointer, on_page);
                     st.more = Some((m, page, choice));
                 }
             }
@@ -331,10 +522,20 @@ pub fn block_wheel(
     wheels.open = None;
     match st.more {
         Some((More::All, page, Some(c))) => {
-            if let Some(id) = all_blocks(&w).get(page * PER_PAGE + c).copied() {
-                // as the inventory screen does: into the current quick slot
+            if let Some(entry) = all_pages(&w, &blocks, &shapes).get(page).and_then(|p| p.get(c)).cloned() {
+                // as the inventory screen does: into the current quick slot. A family holds its
+                // base there and remembers the family, which a place click then builds.
                 let slot = w.slot;
-                w.set_hotbar(slot, id);
+                match entry {
+                    Entry::Block(id) => {
+                        w.set_hotbar(slot, id);
+                        shapes.held = None;
+                    }
+                    Entry::Family(base, family) => {
+                        w.set_hotbar(slot, base);
+                        shapes.held = Some((base, family));
+                    }
+                }
                 w.hand_prop = None;
             }
         }
@@ -350,6 +551,7 @@ pub fn block_wheel(
             {
                 w.slot = i;
                 w.hand_prop = None;
+                shapes.held = None;
             }
         }
     }
@@ -363,6 +565,7 @@ pub fn block_wheel_view(
     w: Res<WorldClient>,
     props: Res<PropMenu>,
     blocks: Res<Blocks>,
+    shapes: Res<ShapeMenu>,
     assets: Res<AssetServer>,
     mut icons: ResMut<BlockIcons>,
     mut view: ResMut<WheelView>,
@@ -397,27 +600,40 @@ pub fn block_wheel_view(
         }
         Some((m, page, choice)) => {
             v.radius = MORE_RADIUS;
-            let ids = if m == More::All { all_blocks(&w) } else { Vec::new() };
-            let (len, title) = match m {
-                More::All => (ids.len(), "All blocks"),
-                More::Props => (props.props.len(), "Props"),
+            // this page's blocks (All), or the props by page (Props)
+            let all = if m == More::All { all_pages(&w, &blocks, &shapes) } else { Vec::new() };
+            let ids: Vec<Entry> = all.get(page).cloned().unwrap_or_default();
+            let (len, count, title) = match m {
+                More::All => (all.iter().map(Vec::len).sum::<usize>(), all.len().max(1), "All blocks"),
+                More::Props => (props.props.len(), pages(props.props.len()), "Props"),
             };
-            let on_page = page_len(len, page);
+            let on_page = match m {
+                More::All => ids.len(),
+                More::Props => page_len(len, page),
+            };
             for i in 0..on_page {
                 let k = page * PER_PAGE + i;
                 let (icon, label) = match m {
-                    More::All => (ids.get(k).and_then(|id| icons.get(*id, &w, &blocks, &assets)), String::new()),
+                    More::All => {
+                        let e = ids.get(i);
+                        let icon = e.and_then(|e| icons.get(e.base(), &w, &blocks, &assets));
+                        let label = match e {
+                            Some(Entry::Family(_, fam)) => pretty(fam),
+                            _ => String::new(),
+                        };
+                        (icon, label)
+                    }
                     More::Props => (None, props.props.get(k).map(|p| p.name.clone()).unwrap_or_default()),
                 };
                 v.slots.push(SlotView { at: wheel_spot(i, on_page, MORE_RADIUS), icon, label, picked: choice == Some(i) });
             }
             v.centre = match (m, choice) {
-                (More::All, Some(c)) => ids.get(page * PER_PAGE + c).map(|b| pretty(w.block_name(*b))).unwrap_or_default(),
+                (More::All, Some(c)) => ids.get(c).map(|e| entry_name(e, &w)).unwrap_or_default(),
                 (More::Props, Some(c)) => props.props.get(page * PER_PAGE + c).map(|p| p.name.clone()).unwrap_or_default(),
                 _ if len == 0 => format!("No {}", title.to_lowercase()),
                 _ => title.to_string(),
             };
-            v.hint = if pages(len) > 1 { format!("Page {} of {}: turn with the left stick or the mouse wheel", page + 1, pages(len)) } else { String::new() };
+            v.hint = if count > 1 { format!("Page {} of {}: turn with the left stick or the mouse wheel", page + 1, count) } else { String::new() };
         }
     }
     if *view != v {
@@ -469,7 +685,7 @@ fn spawn_wheel(mut commands: Commands, style: Res<HintStyle>) {
             .with_children(|ring| {
                 ring.spawn((
                     Text::new(""),
-                    font(11.0),
+                    font(15.0),
                     TextColor(Color::srgb(0.98, 0.98, 1.0)),
                     crate::input::hints::pixel_shadow(),
                     TextLayout::justify(Justify::Center),
@@ -509,7 +725,7 @@ fn spawn_wheel(mut commands: Commands, style: Res<HintStyle>) {
                         ));
                         slot.spawn((
                             Text::new(""),
-                            font(7.0),
+                            font(11.0),
                             TextColor(Color::srgb(0.98, 0.98, 1.0)),
                             crate::input::hints::pixel_shadow(),
                             TextLayout::justify(Justify::Center),
@@ -518,7 +734,7 @@ fn spawn_wheel(mut commands: Commands, style: Res<HintStyle>) {
                     });
                 }
             });
-            r.spawn((Text::new(""), font(8.0), TextColor(Color::srgba(1.0, 1.0, 1.0, 0.85)), crate::input::hints::pixel_shadow(), WheelHint));
+            r.spawn((Text::new(""), font(12.0), TextColor(Color::srgba(1.0, 1.0, 1.0, 0.85)), crate::input::hints::pixel_shadow(), WheelHint));
         });
 }
 
@@ -564,8 +780,9 @@ fn draw_wheel(
     }
     for (i, mut img, mut vis) in &mut pics {
         match view.slots.get(i.0).and_then(|s| s.icon.clone()) {
-            Some(h) => {
+            Some((h, tint)) => {
                 img.image = h;
+                img.color = tint;
                 *vis = Visibility::Inherited;
             }
             None => *vis = Visibility::Hidden,
@@ -600,6 +817,7 @@ impl Plugin for WheelPlugin {
             .init_resource::<WheelView>()
             .init_resource::<BlockWheel>()
             .init_resource::<PropMenu>()
+            .init_resource::<ShapeMenu>()
             .add_systems(Startup, spawn_wheel)
             .add_systems(
                 Update,
@@ -613,6 +831,14 @@ impl Plugin for WheelPlugin {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_block_wheel_does_not_open_while_it_is_off() {
+        assert!(!block_wheel_held(false, true, true, false), "a pressed button does not open it");
+        assert!(!block_wheel_held(false, true, false, true), "nor does a script, while it is off");
+        assert!(block_wheel_held(true, true, true, false), "it does open when it is on");
+        assert!(!block_wheel_held(true, false, true, false), "not in play: shut");
+    }
+
     use super::*;
 
     #[test]
@@ -677,12 +903,91 @@ mod tests {
     }
 
     #[test]
+    fn block_pages_put_ungrouped_first_and_never_mix_groups() {
+        // 1 and 3 have no group; stone is first seen at 2, wood at 4, ore at 6 (twenty of them)
+        let mut blocks: Vec<(u16, Option<&str>)> = vec![(1, None), (2, Some("stone")), (3, None), (4, Some("wood")), (5, Some("stone"))];
+        blocks.extend((6..=25).map(|id| (id, Some("ore"))));
+        assert_eq!(
+            block_pages(&blocks),
+            vec![vec![1, 3], vec![2, 5], vec![4], (6..=21).collect::<Vec<u16>>(), (22..=25).collect::<Vec<u16>>()],
+        );
+        assert!(block_pages::<u16>(&[]).is_empty());
+        // seventeen of one group: a full page, then the one left over on a page of its own
+        let full: Vec<(u16, Option<&str>)> = (1..=17).map(|id| (id, Some("colour"))).collect();
+        let pages = block_pages(&full);
+        assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), vec![16, 1]);
+    }
+
+    /// A menu with the given base names and their families, and variant names.
+    fn menu_of(families: &[(&str, &[&str])], variants: &[&str]) -> ShapeMenu {
+        ShapeMenu {
+            families: families.iter().map(|(b, fs)| (b.to_string(), fs.iter().map(|f| f.to_string()).collect())).collect(),
+            variants: variants.iter().map(|v| v.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn block_entries_list_bases_and_families_but_not_variants() {
+        // 1 is a plain block; 2 takes stairs and slab; 3 is a variant (not listed); 4 takes none
+        let menu = menu_of(&[("planks", &["stairs", "slab"])], &["planks_variant"]);
+        let blocks: Vec<(u16, &str, Option<&str>)> = vec![(1, "stone", None), (2, "planks", Some("wood")), (3, "planks_variant", Some("wood")), (4, "oak", Some("wood"))];
+        let entries = block_entries(&blocks, &menu);
+        let list: Vec<Entry> = entries.iter().map(|(e, _)| e.clone()).collect();
+        assert_eq!(
+            list,
+            vec![Entry::Block(1), Entry::Block(2), Entry::Family(2, "stairs".into()), Entry::Family(2, "slab".into()), Entry::Block(4)],
+        );
+        // a base and its families share a page
+        assert_eq!(
+            block_pages(&entries),
+            vec![vec![Entry::Block(1)], vec![Entry::Block(2), Entry::Family(2, "stairs".into()), Entry::Family(2, "slab".into()), Entry::Block(4)]],
+        );
+    }
+
+    #[test]
+    fn block_entries_find_variants_and_families_by_name_not_by_id() {
+        // the server numbers the same names in another order: 5 is a variant, 7 takes a slab, 9 is plain
+        let menu = menu_of(&[("planks", &["slab"])], &["stone_slab_bottom"]);
+        let blocks: Vec<(u16, &str, Option<&str>)> = vec![(5, "stone_slab_bottom", Some("stone")), (7, "planks", Some("wood")), (9, "stone", Some("stone"))];
+        let list: Vec<Entry> = block_entries(&blocks, &menu).into_iter().map(|(e, _)| e).collect();
+        assert_eq!(list, vec![Entry::Block(7), Entry::Family(7, "slab".into()), Entry::Block(9)]);
+    }
+
+    #[test]
+    fn block_wheel_lists_families_of_the_real_palette_not_its_variants() {
+        let base = crate::files::base();
+        let pal = Palette::load(&base.join("data/blocks.json")).expect("data/blocks.json");
+        let blocks = std::fs::read_to_string(base.join("data/blocks.json")).expect("data/blocks.json");
+        let shapes = std::fs::read_to_string(base.join("data/shapes.json")).expect("data/shapes.json");
+        let menu = ShapeMenu::from_palette(&pal, &blocks, &shapes).expect("the families");
+        assert!(!menu.variants.is_empty(), "the palette has variants");
+        let ids: Vec<(u16, &str, Option<&str>)> = pal.defs.iter().enumerate().map(|(i, d)| (i as u16 + 1, d.name.as_str(), None)).collect();
+        let entries = block_entries(&ids, &menu);
+        let bases = pal.defs.len() - menu.variants.len();
+        let families = entries.iter().filter(|(e, _)| matches!(e, Entry::Family(..))).count();
+        let takes: usize = menu.families.values().map(Vec::len).sum();
+        assert_eq!(families, takes, "one entry per family a base takes");
+        assert_eq!(entries.len(), bases + families, "bases and families, and no variant");
+        for (i, d) in pal.defs.iter().enumerate() {
+            if menu.variants.contains(&d.name) {
+                assert!(!entries.iter().any(|(e, _)| *e == Entry::Block(i as u16 + 1)), "variant {} is listed alone", d.name);
+            }
+        }
+        let (base, fams) = menu.families.iter().next().expect("a family");
+        let (id, fam) = (pal.id(base).expect("the base is in the palette"), fams[0].clone());
+        assert!(entries.iter().any(|(e, _)| *e == Entry::Family(id, fam.clone())), "{fam} of {base} is listed");
+    }
+
+    #[test]
     fn the_all_blocks_wheel_skips_holes() {
         let (w, _) = WorldClient::merged_for_test();
         let ids = all_blocks(&w);
-        assert!(ids.contains(&256) && ids.contains(&257));
+        assert!(ids.contains(&2048) && ids.contains(&2049));
         assert!(ids.iter().all(|id| !w.block_name(*id).is_empty()), "no hole is offered");
-        assert!(!ids.contains(&100));
+        // the first id past the expanded base is a hole
+        let base = vox_core::palette_names_with(include_str!("../../../data/blocks.json"), include_str!("../../../data/shapes.json")).unwrap();
+        assert!(!ids.contains(&(base.len() as u16 + 1)));
     }
 
     #[test]

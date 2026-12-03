@@ -180,6 +180,7 @@ impl Directory {
                 instance_host: cfg.instance_host.map(|h| h.trim_end_matches('/').to_string()),
                 atlases: cfg.atlases,
                 reports: cfg.reports.filter(|r| !r.token.trim().is_empty()),
+                publishers: std::sync::OnceLock::new(),
                 release: cfg.release,
                 packs_dir: std::sync::OnceLock::new(),
                 packs_busy: tokio::sync::Mutex::new(()),
@@ -251,6 +252,15 @@ impl Directory {
         self.0.worlds.iter().map(|w| w.id.as_str()).collect::<Vec<_>>().join(", ")
     }
 
+    /// Serve the signed publisher list `bytes` (the file as written) at `GET /api/signed-packs/publishers`.
+    /// It is checked here with the official key, so a bad file stops the directory starting rather
+    /// than being served. Without an official key there is nothing to check it with: refuse.
+    pub fn load_publishers(&self, bytes: Vec<u8>, official: Option<[u8; 32]>) -> Result<(), String> {
+        let official = official.ok_or("--publishers needs the official key (the list is signed by it)")?;
+        vox_core::signed_pack::verify_list(&bytes, &official).map_err(|e| format!("--publishers: {e}"))?;
+        self.0.publishers.set(bytes).map_err(|_| "the publisher list is already loaded".to_string())
+    }
+
     /// The public half of the signing key, as hex: give it to world servers.
     pub fn public_key(&self) -> String {
         auth::public_hex(&self.0.key.verifying_key())
@@ -277,6 +287,7 @@ impl Directory {
             .route("/api/worlds", get(worlds))
             .route("/api/version", get(version))
             .route("/api/key", get(key))
+            .route("/api/signed-packs/publishers", get(publishers))
             .route("/api/report", post(reports::report))
             .route("/api/wallet", get(game::wallet))
             .route("/api/send", post(game::send))
@@ -431,5 +442,18 @@ impl Directory {
         );
         let secure = if self.0.secure { "; Secure" } else { "" };
         HeaderValue::from_str(&format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION}{secure}")).expect("cookie")
+    }
+}
+
+/// GET /api/signed-packs/publishers: the signed list as it was loaded. A short cache, so a changed list
+/// is picked up within minutes; no list loaded is a 404.
+pub(super) async fn publishers(State(d): State<Directory>) -> Response {
+    match d.0.publishers.get() {
+        Some(bytes) => (
+            [(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "public, max-age=300")],
+            bytes.clone(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }

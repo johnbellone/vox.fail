@@ -24,7 +24,12 @@
     // the Worker decides what's a file and what goes to the servers
     "run_worker_first": true
   },
-  "r2_buckets": [{ "binding": "DL", "bucket_name": "vox-dl" }],
+  // DL: the launcher's downloads and the content packs' files, at /dl/; PACKS: the signed packs,
+  // at /packs/ (deploy/cloudflare-setup.sh makes the buckets; signed-packs.md R7)
+  "r2_buckets": [
+    { "binding": "DL", "bucket_name": "vox-dl" },
+    { "binding": "PACKS", "bucket_name": "vox-packs" }
+  ],
   "durable_objects": { "bindings": [{ "name": "SERVERS", "class_name": "VoxServers" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["VoxServers"] }],
   "containers": [

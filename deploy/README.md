@@ -37,6 +37,7 @@ browser ──► Worker vox-edge (vox.fail/*, apps/edge)
    - the zone settings and rules (below);
    - the DNS records;
    - the R2 bucket `vox-data` and its token;
+   - the R2 buckets `vox-packs` and `vox-originals` (see "Signed packs" below);
    - the Worker's secrets:
      - `VOX_DIRECTORY_KEY`, the signing key: never change it once set, or everyone is signed out;
      - `VOX_WORLD_SECRET`;
@@ -134,6 +135,23 @@ files on it and not as a draft, and still says `windows.yml` runs on the same ta
 `steam.yml` stops at "already published" unless that release is made the draft-then-publish way
 too. Settle that in the branch before it lands.
 
+### Signed packs
+
+The game's art packs (docs/design/signed-packs.md) live in two R2 buckets:
+
+- **`vox-packs`** holds what players download: each file under its hash, each signed manifest
+  under its pack id, and the latest-version pointer under `heads/<publisher>/<name>`. The edge
+  Worker serves it at `https://vox.fail/packs/`, through its `PACKS` binding in
+  `apps/edge/wrangler.jsonc`. It serves only those names, GET and HEAD, and no listing.
+- **`vox-originals`** holds the source files the packs are built from. It is private: nothing
+  serves it, and the setup script gives it no public URL.
+
+Uploading a pack is the owner's step. `vox-pack` never uploads. `cargo run -p vox-pack -- upload
+<signed> <dir> --dry-run` checks the signed manifest and every file in `<dir>`, then prints the
+`npx wrangler r2 object put` lines for `vox-packs`. Run them in the printed order (files, then the
+manifest, then the head) with your own Cloudflare login. The script's names can be changed with
+`VOX_PACKS_BUCKET` and `VOX_ORIGINALS_BUCKET`. If the packs bucket gets another name, the Worker's
+binding and `vox-pack upload --bucket` must name it too.
 ### Releasing the launcher
 
 The launcher (`bins/vox-launcher`) ships on its own tag, so it never shares a release with the

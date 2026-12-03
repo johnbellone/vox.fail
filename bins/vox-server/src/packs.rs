@@ -78,7 +78,7 @@ impl State {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Entry {
     pub id: String,
-    /// the range's first id: `256 + 255 * k`
+    /// the range's first id: `2048 + 255 * k`
     pub offset: usize,
     pub version: String,
     pub blake3: String,
@@ -259,7 +259,7 @@ pub(crate) fn read_row(row: Option<&str>) -> Result<Vec<Entry>, String> {
         if names.len() > pack::RANGE || names.iter().enumerate().any(|(i, n)| names[..i].contains(n)) {
             return Err(bad("names"));
         }
-        // the id, version, hash and offset (`256 + 255 * k`, k below 64) by the wire's own rules
+        // the id, version, hash and offset (`2048 + 255 * k`, k below 64) by the wire's own rules
         let as_ref = vox_core::wire::PackRef {
             id: id.clone(),
             version: version.clone(),
@@ -288,7 +288,8 @@ fn table_of(entries: &[Entry]) -> Result<RangeTable, String> {
     serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| format!("the saved packs row: {e}"))
 }
 
-/// Reads the world's packs and merges them with the base palette `base_json`. `saved` is the
+/// Reads the world's packs and merges them with the base palette: `base_json` is `data/blocks.json`
+/// and `base_names` the expanded palette the world uses (`cfg.palette`). `saved` is the
 /// `packs` row, `required` the Settings list, `dir` the `--packs` folder. None when the world
 /// has never held a pack and requires none: then nothing about it changes.
 ///
@@ -297,6 +298,7 @@ fn table_of(entries: &[Entry]) -> Result<RangeTable, String> {
 /// `removed` and keeps its range; one required again takes its own range back.
 pub(crate) fn resolve(
     base_json: Option<&str>,
+    base_names: &[String],
     saved: Option<&str>,
     required: &[Required],
     dir: Option<&Path>,
@@ -359,7 +361,7 @@ pub(crate) fn resolve(
         }
     }
     entries.sort_by_key(|e| e.offset);
-    let merged = pack::merge(base_json, &table, &blocks)?;
+    let merged = pack::merge(base_json, base_names, &table, &blocks)?;
     let runtime = Runtime::new(&scripts);
     Ok(Some(Active { merged, entries, prop_folders, scripts, runtime }))
 }
@@ -660,6 +662,12 @@ mod tests {
     use super::*;
 
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    /// A one-block base: the palette's names are its names.
+    const TEST_BASE: &str = r#"{"blocks":[{"name":"grass","top":"grass"}]}"#;
+
+    fn test_names() -> Vec<String> {
+        vec!["grass".into()]
+    }
 
     #[test]
     fn the_required_list_is_read_from_the_settings() {
@@ -691,8 +699,8 @@ mod tests {
     #[test]
     fn the_packs_row_round_trips() {
         let a = Active {
-            merged: pack::merge("{\"blocks\":[]}", &RangeTable::default(), &[]).unwrap(),
-            entries: vec![entry("cave-stone", 256, &["slate", "chalk"], State::Required), entry("lunar-dust", 511, &[], State::Removed)],
+            merged: pack::merge(TEST_BASE, &test_names(), &RangeTable::default(), &[]).unwrap(),
+            entries: vec![entry("cave-stone", 2048, &["slate", "chalk"], State::Required), entry("lunar-dust", 2303, &[], State::Removed)],
             prop_folders: Vec::new(),
             scripts: Vec::new(),
             runtime: Runtime::default(),
@@ -703,7 +711,7 @@ mod tests {
         // the refs carry the range and the count; a removed pack is not sent
         let refs = a.refs();
         assert_eq!(refs.len(), 1);
-        assert_eq!((refs[0].offset, refs[0].count), (256, 2));
+        assert_eq!((refs[0].offset, refs[0].count), (2048, 2));
         assert!(vox_core::wire::sane_packs(&refs));
         assert!(a.identity().is_some());
     }
@@ -711,18 +719,18 @@ mod tests {
     #[test]
     fn a_pack_with_props_alone_is_announced_with_no_range() {
         let a = Active {
-            merged: pack::merge("{\"blocks\":[]}", &RangeTable::default(), &[]).unwrap(),
+            merged: pack::merge(TEST_BASE, &test_names(), &RangeTable::default(), &[]).unwrap(),
             entries: vec![
-                entry("cave-stone", 256, &["slate"], State::Required),
-                entry("props-only", 511, &[], State::Required),
-                entry("props-gone", 766, &[], State::Removed),
+                entry("cave-stone", 2048, &["slate"], State::Required),
+                entry("props-only", 2303, &[], State::Required),
+                entry("props-gone", 2558, &[], State::Removed),
             ],
             prop_folders: Vec::new(),
             scripts: Vec::new(),
             runtime: Runtime::default(),
         };
         let refs = a.refs();
-        assert_eq!(refs.iter().map(|r| (r.id.as_str(), r.offset, r.count)).collect::<Vec<_>>(), [("cave-stone", 256, 1), ("props-only", 0, 0)]);
+        assert_eq!(refs.iter().map(|r| (r.id.as_str(), r.offset, r.count)).collect::<Vec<_>>(), [("cave-stone", 2048, 1), ("props-only", 0, 0)]);
         assert!(vox_core::wire::sane_packs(&refs));
     }
 
@@ -742,14 +750,14 @@ mod tests {
         fs::write(dir.join(&hash).join("pack.json"), manifest).unwrap();
         fs::write(dir.join(&hash).join("props/catalogue.json"), cat).unwrap();
         let req = Required { id: "props-only".into(), blake3: hash.clone() };
-        let a = resolve(Some("{\"blocks\":[]}"), None, &[req], Some(&dir)).unwrap().expect("active");
+        let a = resolve(Some(TEST_BASE), &test_names(), None, &[req], Some(&dir)).unwrap().expect("active");
         let refs = a.refs();
         assert_eq!(refs.iter().map(|r| (r.id.as_str(), r.offset, r.count)).collect::<Vec<_>>(), [("props-only", 0, 0)]);
         assert!(vox_core::wire::sane_packs(&refs));
         assert_eq!(a.prop_folders, vec![("props-only".to_string(), dir.join(&hash))]);
         // dropped from the list, it is no longer announced and its props are no longer added
         let saved = a.row().unwrap();
-        let b = resolve(Some("{\"blocks\":[]}"), Some(&saved), &[], Some(&dir)).unwrap().expect("active");
+        let b = resolve(Some(TEST_BASE), &test_names(), Some(&saved), &[], Some(&dir)).unwrap().expect("active");
         assert!(b.refs().is_empty());
         assert!(b.prop_folders.is_empty());
         let _ = fs::remove_dir_all(dir);
@@ -757,14 +765,14 @@ mod tests {
 
     #[test]
     fn a_row_that_does_not_read_is_an_error() {
-        let good = |extra: &str| format!(r#"[{{"id":"cave-stone","offset":256,"version":"1.0.0","blake3":"{HASH}","names":["a"],"state":"required"{extra}}}]"#);
+        let good = |extra: &str| format!(r#"[{{"id":"cave-stone","offset":2048,"version":"1.0.0","blake3":"{HASH}","names":["a"],"state":"required"{extra}}}]"#);
         assert!(read_row(Some(&good(""))).is_ok());
         for bad in [
             "{}".to_string(),
             "not json".to_string(),
             r#"[{"id":"cave-stone","offset":300}]"#.to_string(),
             r#"[{"id":"cave-stone"}]"#.to_string(),
-            good("").replace("256", "300"),
+            good("").replace("2048", "300"),
             good("").replace("required", "gone"),
             good("").replace(r#""names":["a"]"#, r#""names":["a","a"]"#),
             good("").replace(r#""names":["a"]"#, r#""names":["A b"]"#),
@@ -778,10 +786,9 @@ mod tests {
 
     #[test]
     fn nothing_required_and_nothing_saved_is_no_packs() {
-        assert!(resolve(Some("{}"), None, &[], None).unwrap().is_none());
+        assert!(resolve(Some("{}"), &[], None, &[], None).unwrap().is_none());
     }
 
-    const BASE: &str = "{\"blocks\":[]}";
     const GOOD: &str = "local uses = 0\nfunction on_use(ctx)\n\tuses = uses + 1\nend\n";
     // a function whose parameter list is never closed: a compile error
     const BROKEN: &str = "function on_use(ctx\n  return\n";
@@ -855,7 +862,7 @@ mod tests {
         let dir = pack_dir("pack-vm-loads");
         let triggers = triggers_file(&[("count-uses", "count")]);
         let req = write_pack(&dir, "count-pack", &[("triggers.json", triggers.as_bytes()), ("scripts/count.luau", GOOD.as_bytes())]);
-        let a = resolve(Some(BASE), None, &[req], Some(&dir)).unwrap().expect("active");
+        let a = resolve(Some(TEST_BASE), &test_names(), None, &[req], Some(&dir)).unwrap().expect("active");
         assert_eq!(a.scripts.len(), 1);
         let ps = &a.scripts[0];
         assert_eq!(ps.pack, "count-pack");
@@ -875,7 +882,7 @@ mod tests {
             ("scripts/broken.luau", BROKEN.as_bytes()),
         ];
         let req = write_pack(&dir, "mixed-pack", &files);
-        let a = resolve(Some(BASE), None, &[req], Some(&dir)).unwrap().expect("active");
+        let a = resolve(Some(TEST_BASE), &test_names(), None, &[req], Some(&dir)).unwrap().expect("active");
         let ps = &a.scripts[0];
         assert_eq!(ps.triggers.len(), 4);
         assert_eq!(ps.off.keys().map(String::as_str).collect::<Vec<_>>(), ["bad-one", "gone-one"]);
@@ -891,7 +898,7 @@ mod tests {
         let reqs: Vec<Required> = (1..=5)
             .map(|i| write_pack(&dir, &format!("script-pack-{i}"), &[("triggers.json", triggers.as_bytes()), ("scripts/count.luau", GOOD.as_bytes())]))
             .collect();
-        let a = resolve(Some(BASE), None, &reqs, Some(&dir)).unwrap().expect("active");
+        let a = resolve(Some(TEST_BASE), &test_names(), None, &reqs, Some(&dir)).unwrap().expect("active");
         let bound: Vec<&str> = a.scripts.iter().map(|s| s.pack.as_str()).collect();
         assert_eq!(bound, ["script-pack-1", "script-pack-2", "script-pack-3", "script-pack-4"]);
         // the fifth pack's props still load; only its triggers are left out
@@ -906,7 +913,7 @@ mod tests {
         let req = write_pack(&dir, "big-triggers", &[("triggers.json", big.as_slice()), ("scripts/count.luau", GOOD.as_bytes())]);
         let why = load_scripts(&dir.join(&req.blake3), "big-triggers").expect_err("refused");
         assert!(why.contains("the limit is"), "{why}");
-        assert!(resolve(Some(BASE), None, &[req], Some(&dir)).is_err());
+        assert!(resolve(Some(TEST_BASE), &test_names(), None, &[req], Some(&dir)).is_err());
 
         // a script over the source cap is refused, and only the trigger naming it is off
         let huge = vec![b'a'; vox_format::script::MAX_SCRIPT + 1];

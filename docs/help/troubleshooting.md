@@ -80,7 +80,7 @@ virtual camera.
 - The other player is muted on your Voice screen, or has muted you (you cannot tell).
 
 **Fix:** press Esc, choose **Voice**, and check these in order: **Enable voice** says **On**;
-**Channel** matches who you want to reach; **Talk mode** is what you expect. Then hold B
+**Channel** matches who you want to reach; **Talk mode** is what you expect. Then hold V
 (or D-pad right) to talk, and walk closer. Check that no **Mute** row says **Muted**.
 
 ## I hear an echo

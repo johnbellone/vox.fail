@@ -16,6 +16,8 @@ serde.workspace = true
 serde_json.workspace = true
 postcard.workspace = true
 png.workspace = true
+# the hash a pack's file is named by (the same version vox-core and vox-format use)
+blake3.workspace = true
 vox-voice.workspace = true
 # the player's settings files (controls.json, voice.json), shared with the launcher
 vox-settings.workspace = true

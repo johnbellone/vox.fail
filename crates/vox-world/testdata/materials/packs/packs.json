@@ -1,0 +1,30 @@
+{
+  "materials": 3,
+  "packs": [
+    {
+      "blake3": "22987a949869783969dcafb36bd3c7a55900b23fea368c92cde74dfc79ccf6a7",
+      "bytes": 98820,
+      "format": "raw",
+      "layers": 3,
+      "map": "colour",
+      "size": 128
+    },
+    {
+      "blake3": "4d53c0d75c8076e054f1b9f6ef2cecc7253d894e5f9c48604ae1aa29922a0eb9",
+      "bytes": 90103,
+      "format": "raw",
+      "layers": 3,
+      "map": "data",
+      "size": 128
+    },
+    {
+      "blake3": "dfcbb9969265eba01e567086d61e3ae5dac8a6c9bdd30e50fda8b7d198af62fd",
+      "bytes": 85175,
+      "format": "raw",
+      "layers": 3,
+      "map": "normal",
+      "size": 128
+    }
+  ],
+  "version": 1
+}

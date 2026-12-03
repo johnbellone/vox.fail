@@ -73,7 +73,53 @@ async fn main() {
     let game = find_data();
     let blocks_path = arg("--blocks").map(PathBuf::from).unwrap_or_else(|| game.join("blocks.json"));
     let blocks = std::fs::read_to_string(&blocks_path).unwrap_or_else(|e| panic!("can't read {}: {e}", blocks_path.display()));
-    let palette = vox_core::palette_names(&blocks).expect("block palette");
+    // data/shapes.json beside blocks.json adds the shape variants; without it there are none
+    let shapes_path = blocks_path.with_file_name("shapes.json");
+    let palette = match std::fs::read_to_string(&shapes_path) {
+        Ok(shapes) => vox_core::palette_names_with(&blocks, &shapes).expect("block palette"),
+        Err(_) => {
+            eprintln!("vox-host: no {}: the palette has no shape variants", shapes_path.display());
+            vox_core::palette_names(&blocks).expect("block palette")
+        }
+    };
+
+    // data/circuits.json and data/works.json beside blocks.json, as vox-server reads them: every
+    // world this host makes gets the same rules
+    let circuits_path = blocks_path.with_file_name("circuits.json");
+    let circuits: Option<String> = match std::fs::read_to_string(&circuits_path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            eprintln!("vox-host: no {}: the worlds have no circuit parts", circuits_path.display());
+            None
+        }
+    };
+    // data/reactions.json beside blocks.json, as vox-server reads it: the same rows for every world
+    let reactions_path = blocks_path.with_file_name("reactions.json");
+    let reactions: Option<String> = match std::fs::read_to_string(&reactions_path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            eprintln!("vox-host: no {}: the worlds have no reactions", reactions_path.display());
+            None
+        }
+    };
+    let works_path = blocks_path.with_file_name("works.json");
+    let works = match std::fs::read_to_string(&works_path) {
+        Ok(text) => vox_server::Works::parse(&text).unwrap_or_else(|e| {
+            eprintln!("vox-host: {e}");
+            std::process::exit(2);
+        }),
+        Err(_) => {
+            eprintln!("vox-host: no {}: the worlds have no toggles", works_path.display());
+            vox_server::Works::default()
+        }
+    };
+    let configure = |db: PathBuf, pal: Vec<String>| {
+        let mut cfg = hosted_config(db, pal, &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
+        cfg.circuits_json = circuits.clone();
+        cfg.reactions_json = reactions.clone();
+        cfg.works = works.clone();
+        cfg
+    };
 
     let worlds: Vec<String> = args.windows(2).filter(|w| w[0] == "--world").map(|w| w[1].clone()).collect();
     if worlds.is_empty() && !args.iter().any(|a| a == "--atlas") {
@@ -124,7 +170,7 @@ async fn main() {
             continue;
         }
         // the shared flags (caps, snapshots, ...) reach every world this way, instances and tiles too
-        let mut cfg = hosted_config(data_dir.join(format!("{id}.db")), palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
+        let mut cfg = configure(data_dir.join(format!("{id}.db")), palette.clone());
         cfg.name = id.clone();
         match read {
             Ok(s) => s.into_config(&mut cfg),
@@ -152,7 +198,7 @@ async fn main() {
             PathBuf::from,
         );
         let secret = std::env::var("VOX_WORLD_SECRET").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| panic!("--instances needs VOX_WORLD_SECRET (the directory's)"));
-        let base = hosted_config(":memory:", palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
+        let base = configure(":memory:".into(), palette.clone());
         let minutes = |k: &str, d: f64| arg(k).map_or(d, |v| v.parse().ok().filter(|m: &f64| m.is_finite() && *m >= 1.0).unwrap_or_else(|| panic!("{k} takes minutes, at least 1")));
         let count = |k: &str, d: usize| arg(k).map_or(d, |v| v.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| panic!("{k} takes a number")));
         Instances {
@@ -174,7 +220,7 @@ async fn main() {
             let (dims, seed) = rest.split_once('@').map_or((rest, "1"), |(d, s)| (d, s));
             let (wd, ht) = dims.split_once('x').unwrap_or_else(|| bad_atlas(a));
             let n = |s: &str| s.parse::<i32>().ok().filter(|n| *n > 0).unwrap_or_else(|| bad_atlas(a));
-            let base = hosted_config(data_dir.join(format!("atlas-{name}.db")), palette.clone(), &blocks, &args, &listen).unwrap_or_else(|e| panic!("{e}"));
+            let base = configure(data_dir.join(format!("atlas-{name}.db")), palette.clone());
             let snapshots = base.snapshots.is_some();
             Atlas { name: name.into(), seed: seed.parse().unwrap_or_else(|_| bad_atlas(a)), size: [n(wd), n(ht)], base, data: data_dir.clone(), snapshots, planet: None, places: Vec::new(), landing: None, aliases: Vec::new(), keep: false }
         }));

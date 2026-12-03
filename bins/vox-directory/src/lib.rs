@@ -225,6 +225,9 @@ struct Inner {
     instance_host: Option<String>,
     atlases: Vec<(String, [i32; 2])>,
     reports: Option<Reports>,
+    /// the signed publisher list, as the file was given (checked by `load_publishers`); set once
+    /// at start, read by `GET /api/signed-packs/publishers`
+    publishers: std::sync::OnceLock<Vec<u8>>,
     /// the release tag this deployment runs, shown by `GET /api/version`
     release: Option<String>,
     /// where content packs are kept (`set_packs_dir`); unset: the pack routes answer 503

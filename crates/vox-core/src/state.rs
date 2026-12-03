@@ -22,6 +22,9 @@ pub enum Kind {
     /// how wet the block's top is, in 1/16 of a block, up to the block's `soak` (0 when dry). A
     /// wet cell does not catch fire, and a burning one that gets wet enough goes out.
     Wet = 5,
+    /// charge strength, 1 and up, on a cell a circuit reaches (block-catalogue.md section 8).
+    /// Written only by the circuit solver; a reaction may read it but never writes it.
+    Charged = 6,
 }
 
 impl Kind {
@@ -34,6 +37,7 @@ impl Kind {
             3 => Some(Kind::Snow),
             4 => Some(Kind::PlantChar),
             5 => Some(Kind::Wet),
+            6 => Some(Kind::Charged),
             _ => None,
         }
     }
@@ -205,8 +209,11 @@ mod tests {
         assert_eq!(Kind::Snow as u8, 3);
         assert_eq!(Kind::PlantChar as u8, 4);
         assert_eq!(Kind::Wet as u8, 5);
+        assert_eq!(Kind::Charged as u8, 6);
+        assert_eq!(Kind::from_u8(6), Some(Kind::Charged));
+        assert_eq!(Kind::from_u8(7), None, "a kind this build doesn't know is skipped");
         for v in 0..=255u8 {
-            assert_eq!(Kind::from_u8(v).is_some(), (1..=5).contains(&v), "{v}");
+            assert_eq!(Kind::from_u8(v).is_some(), (1..=6).contains(&v), "{v}");
         }
     }
 

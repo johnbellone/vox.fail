@@ -1,0 +1,86 @@
+{
+  "materials": [
+    {
+      "average": [
+        0.160304,
+        0.15425,
+        0.137848
+      ],
+      "bump": 2.0,
+      "glow": 0.0,
+      "layer": 0,
+      "metallic": 0.0,
+      "name": "fix_stone",
+      "relief": 0.7,
+      "slot": 0,
+      "soak": 0.3,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.111554,
+        0.080841,
+        0.048426
+      ],
+      "bump": 1.0,
+      "glow": 0.0,
+      "layer": 1,
+      "metallic": 0.1,
+      "name": "fix_wood",
+      "relief": 0.5,
+      "slot": 1,
+      "soak": 0.0,
+      "tint": [
+        0.8,
+        0.6,
+        0.4
+      ]
+    },
+    {
+      "average": [
+        0.153806,
+        0.148217,
+        0.132716
+      ],
+      "bump": 1.0,
+      "glow": 2.0,
+      "layer": 2,
+      "metallic": 0.0,
+      "name": "fix_glow",
+      "relief": 0.0,
+      "slot": 2,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "average": [
+        0.160304,
+        0.0617,
+        0.055139
+      ],
+      "bump": 1.0,
+      "glow": 0.0,
+      "layer": 0,
+      "metallic": 0.0,
+      "name": "fix_stone_red",
+      "of": "fix_stone",
+      "relief": 0.0,
+      "slot": 3,
+      "soak": 0.0,
+      "tint": [
+        1.0,
+        0.4,
+        0.4
+      ]
+    }
+  ],
+  "version": 1
+}

@@ -1,35 +1,41 @@
 //! Content packs: the blocks a world's required packs add, their names (`<pack>:<name>`) and the
 //! ids they take. The rules are in docs/design/content-packs.md (sections a to c and e).
 //!
-//! The base palette (`data/blocks.json`) owns ids 1 to 255; 0 is air. A world keeps a
-//! [`RangeTable`] of every pack it has ever required. Each pack gets a range of 255 ids, starting
-//! at `256 + 255 * k`, and keeps it for good: a removed pack's saved ids keep their meaning, and a
-//! pack required again comes back to its own range. [`PackBlocks`] reads one pack's `blocks.json`,
-//! [`check_upgrade`] lets a new version only append, and [`merge`] builds the one palette the
-//! server and the clients use: names by id (holes are `""`) and the merged blocks JSON, with
-//! `{ "name": "" }` in the holes. Nothing here reads files or touches the wire.
+//! The base palette owns ids 1 to 2047; 0 is air. The base is the expanded palette a world uses:
+//! the blocks in `data/blocks.json`, then every shape variant (`palette_names_with`;
+//! block-catalogue.md, section 7). A world keeps a [`RangeTable`] of every pack it has ever
+//! required. Each pack gets a range of 255 ids, starting at `2048 + 255 * k`, and keeps it for
+//! good: a removed pack's saved ids keep their meaning, and a pack required again comes back to
+//! its own range. [`PackBlocks`] reads one pack's `blocks.json`, [`check_upgrade`] lets a new
+//! version only append, and [`merge`] builds the one palette the server and the clients use:
+//! names by id (holes are `""`) and the merged blocks JSON, with `{ "name": "" }` in the holes.
+//! Nothing here reads files or touches the wire.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-/// Ids 1 to this many belong to the base palette (0 is air).
-pub const BASE_IDS: usize = 255;
+/// Ids 1 to this many belong to the base palette (0 is air). Sized for the expanded palette (bases and shape
+/// variants), with room for the families to grow.
+pub const BASE_IDS: usize = 2047;
 /// A range is this many ids wide, and a pack has at most this many blocks.
 pub const RANGE: usize = 255;
-/// Ranges a world may ever hold. The highest id is `255 + 64 * 255 = 16,575`.
+/// Ranges a world may ever hold. The highest id is `2047 + 64 * 255 = 18,367`.
 pub const MAX_RANGES: usize = 64;
 
-/// The first id of range `k`: `256 + 255 * k`. Only for `k < MAX_RANGES` (every table is checked
-/// against it), so the sum stays far inside `u16`.
+/// The first id of range `k`: `2048 + 255 * k` (the first id after the base). Only for
+/// `k < MAX_RANGES` (every table is checked against it).
 pub const fn offset(k: usize) -> usize {
-    256 + RANGE * k
+    BASE_IDS + 1 + RANGE * k
 }
 
 /// The last id of range `k`.
 const fn last_id(k: usize) -> usize {
     offset(k) + RANGE - 1
 }
+
+// The ids must fit the wire's u16 (`PackRef::offset`) for every range a table may hold.
+const _: () = assert!(last_id(MAX_RANGES - 1) <= u16::MAX as usize);
 
 /// A pack id: `[a-z0-9-]`, 3 to 32 characters, not starting or ending with `-` (content-packs.md,
 /// b; the same rule as `wire::PackRef` and `vox_dist::pack`).
@@ -221,13 +227,16 @@ impl Merged {
     }
 }
 
-/// Merges the base palette (the text of `data/blocks.json`) with the required packs. Each pack
-/// must have a range in `table` (see [`RangeTable::with_required`]). With an empty table and no
-/// packs the result is the base as it is.
+/// Merges the base palette with the required packs. `base_json` is the text of `data/blocks.json`;
+/// `base_names` is the expanded palette a world uses (`palette_names_with`): the base's names and
+/// then every shape variant, in id order (`base_names[i]` is id `i + 1`). A variant's slot in the
+/// merged JSON is a copy of its base's entry with its own name, so the JSON's index is the id.
+/// Each pack must have a range in `table` (see [`RangeTable::with_required`]). With an empty table
+/// and no packs the result is the base names as they are.
 ///
 /// The names vector runs to the end of the last range the table holds (255 ids per range), so
 /// the range of a removed pack stays in it, as holes.
-pub fn merge(base_json: &str, table: &RangeTable, packs: &[PackBlocks]) -> Result<Merged, String> {
+pub fn merge(base_json: &str, base_names: &[String], table: &RangeTable, packs: &[PackBlocks]) -> Result<Merged, String> {
     table.check()?;
     let base: Value = serde_json::from_str(base_json).map_err(|e| format!("the base palette: {e}"))?;
     let Value::Object(mut top) = base else {
@@ -236,10 +245,7 @@ pub fn merge(base_json: &str, table: &RangeTable, packs: &[PackBlocks]) -> Resul
     let Some(Value::Array(base_list)) = top.remove("blocks") else {
         return Err("the base palette has no blocks array".into());
     };
-    if base_list.len() > BASE_IDS {
-        return Err(format!("the base palette has {} blocks; at most {BASE_IDS} fit", base_list.len()));
-    }
-    let mut base_names = Vec::with_capacity(base_list.len());
+    let mut bases: Vec<String> = Vec::with_capacity(base_list.len());
     let mut seen = BTreeSet::new();
     for b in &base_list {
         let name = b.get("name").and_then(Value::as_str).ok_or("a base block has no name")?;
@@ -247,7 +253,33 @@ pub fn merge(base_json: &str, table: &RangeTable, packs: &[PackBlocks]) -> Resul
         if name.is_empty() || name.contains(':') || !seen.insert(name) {
             return Err(format!("base block name `{name}` is empty, has a colon, or appears twice"));
         }
-        base_names.push(name.to_string());
+        bases.push(name.to_string());
+    }
+    if base_names.is_empty() {
+        return Err("the base palette has no names".into());
+    }
+    if base_names.len() > BASE_IDS {
+        return Err(format!("the base palette has {} names; at most {BASE_IDS} fit below the packs", base_names.len()));
+    }
+    let index: BTreeMap<&str, usize> = bases.iter().enumerate().map(|(i, b)| (b.as_str(), i)).collect();
+    let mut seen = BTreeSet::new();
+    let mut slots: Vec<Value> = Vec::with_capacity(base_names.len());
+    for name in base_names {
+        if name.is_empty() || name.contains(':') || !seen.insert(name.as_str()) {
+            return Err(format!("palette name `{name}` is empty, has a colon, or appears twice"));
+        }
+        if let Some(&i) = index.get(name.as_str()) {
+            slots.push(base_list[i].clone());
+            continue;
+        }
+        // a shape variant: its base's entry under its own name
+        let base = crate::shape::base_of_any(name, &bases)
+            .ok_or_else(|| format!("palette name `{name}` is neither a base block nor a shape variant of one"))?;
+        let mut entry = base_list[*index.get(base).ok_or_else(|| format!("palette name `{name}`: no base `{base}`"))?].clone();
+        if let Some(o) = entry.as_object_mut() {
+            o.insert("name".into(), Value::String(name.clone()));
+        }
+        slots.push(entry);
     }
 
     let mut ids = BTreeSet::new();
@@ -264,16 +296,14 @@ pub fn merge(base_json: &str, table: &RangeTable, packs: &[PackBlocks]) -> Resul
 
     let len = match table.0.values().max() {
         Some(&k) => last_id(k),
-        None => base_list.len(),
+        None => base_names.len(),
     };
-    let hole = || json!({ "name": "" });
-    let mut slots: Vec<Value> = vec![hole(); len];
-    let mut names = vec![String::new(); len];
+    slots.resize(len, json!({ "name": "" }));
+    let mut names = base_names.to_vec();
+    names.resize(len, String::new());
     let mut defined = vec![false; len + 1];
-    for (i, (entry, name)) in base_list.into_iter().zip(base_names).enumerate() {
-        slots[i] = entry;
-        names[i] = name;
-        defined[i + 1] = true;
+    for d in &mut defined[1..=base_names.len()] {
+        *d = true;
     }
     for (k, p) in ranges {
         for (i, (name, entry)) in p.names.iter().zip(&p.entries).enumerate() {
@@ -298,9 +328,15 @@ pub fn merge(base_json: &str, table: &RangeTable, packs: &[PackBlocks]) -> Resul
 mod tests {
     use super::*;
     use crate::octree::Classes;
-    use crate::{block_size, palette_names};
+    use crate::{block_size, palette_names, palette_names_with};
 
     const BASE: &str = include_str!("../../../data/blocks.json");
+    const SHAPES: &str = include_str!("../../../data/shapes.json");
+
+    /// The expanded palette a world uses: the base names, then every shape variant.
+    fn palette() -> Vec<String> {
+        palette_names_with(BASE, SHAPES).unwrap()
+    }
 
     /// A pack's `blocks.json` text with plain block names.
     fn json_blocks(names: &[&str]) -> String {
@@ -314,20 +350,17 @@ mod tests {
 
     #[test]
     fn pack_base_ids_stay_put() {
-        let base = palette_names(BASE).unwrap();
-        // No packs: the base comes out as it went in.
-        let none = merge(BASE, &RangeTable::default(), &[]).unwrap();
+        let base = palette();
+        // No packs: the base comes out as it went in, and the JSON has one entry per id.
+        let none = merge(BASE, &base, &RangeTable::default(), &[]).unwrap();
         assert_eq!(none.names, base);
-        assert_eq!(
-            serde_json::from_str::<Value>(&none.blocks_json).unwrap(),
-            serde_json::from_str::<Value>(BASE).unwrap()
-        );
+        assert_eq!(palette_names(&none.blocks_json).unwrap(), base);
         assert!(!none.is_defined(0));
         assert!(none.defined[1..=base.len()].iter().all(|d| *d));
 
         // With a pack, the base's ids and names do not move; the base's unused ids are holes.
         let t = RangeTable::default().with_required(&["cave-stone"]).unwrap();
-        let m = merge(BASE, &t, &[pack("cave-stone", &["slate"])]).unwrap();
+        let m = merge(BASE, &base, &t, &[pack("cave-stone", &["slate"])]).unwrap();
         assert_eq!(&m.names[..base.len()], &base[..]);
         assert!(m.is_defined(base.len() as u16));
         assert!(!m.is_defined(base.len() as u16 + 1));
@@ -337,17 +370,18 @@ mod tests {
     }
 
     #[test]
-    fn pack_first_range_starts_at_256() {
+    fn pack_first_range_starts_at_2048() {
+        let base = palette();
         let t = RangeTable::default().with_required(&["cave-stone"]).unwrap();
         assert_eq!(t.range("cave-stone"), Some(0));
-        let m = merge(BASE, &t, &[pack("cave-stone", &["slate", "chalk"])]).unwrap();
-        assert_eq!(m.names[255], "cave-stone:slate"); // id 256
-        assert_eq!(m.names[256], "cave-stone:chalk"); // id 257
-        assert!(m.is_defined(256) && m.is_defined(257));
-        assert!(!m.is_defined(258));
-        assert_eq!(m.names[257], ""); // id 258 is a hole
-        assert_eq!(m.names.len(), 510); // the range's last id
-        assert_eq!(offset(1), 511);
+        let m = merge(BASE, &base, &t, &[pack("cave-stone", &["slate", "chalk"])]).unwrap();
+        assert_eq!(m.names[2047], "cave-stone:slate"); // id 2048
+        assert_eq!(m.names[2048], "cave-stone:chalk"); // id 2049
+        assert!(m.is_defined(2048) && m.is_defined(2049));
+        assert!(!m.is_defined(2050));
+        assert_eq!(m.names[2049], ""); // id 2050 is a hole
+        assert_eq!(m.names.len(), 2302); // the range's last id: 2048 + 255 - 1
+        assert_eq!(offset(1), 2303);
     }
 
     #[test]
@@ -358,10 +392,10 @@ mod tests {
 
         // aaa-pack is no longer required: its range stays reserved, as holes.
         let only_b = ab.with_required(&["bbb-pack"]).unwrap();
-        let m = merge(BASE, &only_b, &[pack("bbb-pack", &["x"])]).unwrap();
+        let m = merge(BASE, &palette(), &only_b, &[pack("bbb-pack", &["x"])]).unwrap();
         assert!(!m.names.iter().any(|n| n.starts_with("aaa-pack:")));
-        assert!(!m.is_defined(256));
-        assert!(m.is_defined(511));
+        assert!(!m.is_defined(offset(0) as u16));
+        assert!(m.is_defined(offset(1) as u16));
 
         // Required again: same range, same table.
         let back = only_b.with_required(&["aaa-pack", "bbb-pack"]).unwrap();
@@ -431,19 +465,19 @@ mod tests {
 
     #[test]
     fn pack_base_and_ranges_are_capped() {
-        let names: Vec<String> = (0..256).map(|i| format!("base{i}")).collect();
+        let names: Vec<String> = (0..=BASE_IDS).map(|i| format!("base{i}")).collect();
         let entries = |n: usize| -> String {
             let v: Vec<Value> = names[..n].iter().map(|s| json!({ "name": s })).collect();
             json!({ "block_size": 0.25, "blocks": v }).to_string()
         };
-        assert!(merge(&entries(255), &RangeTable::default(), &[]).is_ok());
-        assert!(merge(&entries(256), &RangeTable::default(), &[]).is_err());
+        assert!(merge(&entries(BASE_IDS), &names[..BASE_IDS], &RangeTable::default(), &[]).is_ok());
+        assert!(merge(&entries(BASE_IDS + 1), &names[..=BASE_IDS], &RangeTable::default(), &[]).is_err());
 
         let ids: Vec<String> = (0..65).map(|i| format!("pk-{i:02}")).collect();
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let full = RangeTable::default().with_required(&refs[..64]).unwrap();
         assert_eq!(full.range("pk-63"), Some(63));
-        assert_eq!(last_id(63), 16_575);
+        assert_eq!(last_id(63), 18_367);
         assert!(RangeTable::default().with_required(&refs).is_err());
         // a full world keeps its ranges, and refuses a 65th
         assert!(full.with_required(&["pk-00", "pk-63"]).is_ok());
@@ -453,7 +487,7 @@ mod tests {
 
         // a saved table out of range is refused by merge
         let bad: RangeTable = serde_json::from_str(r#"{"aaa-pack":64}"#).unwrap();
-        assert!(merge(BASE, &bad, &[]).is_err());
+        assert!(merge(BASE, &palette(), &bad, &[]).is_err());
     }
 
     #[test]
@@ -465,15 +499,16 @@ mod tests {
         ] })
         .to_string();
         let p = PackBlocks::parse("cave-stone", &text).unwrap();
-        let m = merge(BASE, &t, &[p]).unwrap();
+        let base = palette();
+        let m = merge(BASE, &base, &t, &[p]).unwrap();
         assert_eq!(palette_names(&m.blocks_json).unwrap(), m.names);
         assert_eq!(block_size(&m.blocks_json), Ok(0.25));
 
         let c = Classes::from_blocks_json(&m.blocks_json).unwrap();
         assert!(c.is_solid(1)); // base grass
-        assert!(c.is_solid(256)); // pack slate
-        assert!(c.is_clear(257)); // pack glass
-        assert!(c.is_solid(30)); // a base hole reads as opaque
-        assert!(c.is_solid(300)); // a pack hole reads as opaque
+        assert!(c.is_solid(2048)); // pack slate
+        assert!(c.is_clear(2049)); // pack glass
+        assert!(c.is_solid(base.len() as u16 + 1)); // a base hole reads as opaque
+        assert!(c.is_solid(2050)); // a pack hole reads as opaque
     }
 }

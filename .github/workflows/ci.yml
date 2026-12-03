@@ -1,14 +1,16 @@
 name: CI
 
 # The pull request gate. Every pull request, and every push to main, runs:
-#   rust   cargo test and check (native, and the browser client for wasm32), and clippy warnings
-#          on the lines a pull request adds (tools/ci/clippy_new.sh)
+#   rust   cargo test and check (native, and the browser client for wasm32), clippy warnings
+#          on the lines a pull request adds (tools/ci/clippy_new.sh), and the signed pack
+#          manifests (data/packs/*.signed, signed-packs.md step R6.4)
 #   site   the site's typecheck, tests and build, and the edge Worker's tests, typecheck and build
 #   launcher the launcher page's typecheck, tests and build (apps/launcher), and the launcher's Rust
 #          tests (bins/vox-launcher, its own workspace; Tauri's Linux packages are installed)
 #   docs   markdown links, okf validate, the lint of the workflow files and shell scripts, the
-#          Steam upload's dry run (tools/ci/steam_dry_run.sh: no upload), and the release
-#          packaging's tests and dry run (tools/release/test_pack.py, tools/ci/release_dry_run.sh)
+#          Steam upload's dry run (tools/ci/steam_dry_run.sh: no upload), the release
+#          packaging's tests and dry run (tools/release/test_pack.py, tools/ci/release_dry_run.sh),
+#          and the block materials' tests and check of the committed data (tools/assets/)
 #   gate   passes only when rust, site, launcher and docs all passed; a repository owner requires this one
 # edge.yml, visual.yml and the release workflows keep their own triggers.
 
@@ -57,6 +59,14 @@ jobs:
         run: cargo check --workspace --locked
       - name: Check the browser client (wasm32)
         run: cargo check -p vox-client --target wasm32-unknown-unknown --locked
+      - name: Verify signed pack manifests
+        # The official public key is built into vox-core (signed-packs.md step R2.4). CI only
+        # verifies; no private key belongs in CI. With no .signed file the loop does nothing and passes.
+        run: |
+          shopt -s nullglob
+          for f in data/packs/*.signed; do
+            cargo run -q --locked -p vox-pack -- verify --official "$f"
+          done
       - name: Clippy script self-test
         run: bash tools/ci/clippy_new.sh --self-test
       - name: Clippy warnings on added lines
@@ -169,6 +179,14 @@ jobs:
         run: python3 tools/release/launcher_latest.py --self-test
       - name: Release packaging dry run (stage, pack twice alike, verify; signs nothing)
         run: bash tools/ci/release_dry_run.sh
+      - name: Python packages for the block materials tools (numpy, Pillow)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil
+      - name: Block materials tests (tools/assets/test_materials.py)
+        run: python3 tools/assets/test_materials.py
+      - name: Block materials check (committed data; build/ originals are optional, a note only)
+        run: python3 tools/assets/build_materials.py check
 
   gate:
     # The one check to require in branch protection: it covers the four jobs above.

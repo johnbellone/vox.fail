@@ -484,7 +484,7 @@ pub fn far_rings(
             // the same cells as its mesh: keep the mesh, and spawn nothing
             continue;
         }
-        let sp = st.tables.entry(k.level).or_insert_with(|| MeshTables::new(&scaled_palette(pal, k.level), &blocks.rects));
+        let sp = st.tables.entry(k.level).or_insert_with(|| MeshTables::new(&scaled_palette(pal, k.level), &blocks.rects, &blocks.materials));
         match spawn_ring(k, &grid, &w, sp, &blocks, &mut meshes, &mut commands) {
             Some(s) => {
                 meshed += 1;
@@ -561,16 +561,16 @@ pub fn hide_far_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocks::{build_atlas, load_tile, mesh_cells};
+    use crate::blocks::{mesh_cells, test_tables};
 
     fn palette() -> Palette {
         Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json")
     }
 
-    fn rects(pal: &Palette) -> HashMap<String, [f32; 4]> {
-        let dir = crate::files::base().join("assets/blocks/tiles");
-        let tiles: Vec<_> = pal.tiles().into_iter().map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
-        build_atlas(pal, &tiles).rects
+    /// The material index and the atlas's rectangles, as `setup` builds them.
+    fn tables() -> (crate::materials::MaterialIndex, HashMap<String, [f32; 4]>) {
+        let (_, mats, atlas) = test_tables();
+        (mats, atlas.rects)
     }
 
     /// A grid with the given cells set (chunk-local coordinates, `0..32`), the rest air.
@@ -607,7 +607,7 @@ mod tests {
         let mut queue = bevy::ecs::world::CommandQueue::default();
         let mut commands = Commands::new(&mut queue, &world);
         st.follow_generation(0, &mut commands);
-        st.tables.insert(1, MeshTables::new(&pal, &HashMap::new()));
+        st.tables.insert(1, MeshTables::new(&pal, &HashMap::new(), &crate::materials::MaterialIndex::empty()));
         st.hashes.insert(ring(0), 7);
         st.plan.inputs = Some(inputs());
         st.follow_generation(0, &mut commands);
@@ -823,7 +823,8 @@ mod tests {
         let g = grid_with(&[([1, 0, 0], stone)]);
         let cells = cells_for(key, &g, |id| id);
         assert_eq!(cells, vec![(IVec3::new(1, 0, 0), stone)]);
-        let m = mesh_cells(cells, |p| grid_block(&g, key, p, |id| id), |_| 0, &scaled, &rects(&pal), true);
+        let (mats, rects) = tables();
+        let m = mesh_cells(cells, |p| grid_block(&g, key, p, |id| id), |_| 0, &scaled, &rects, &mats, true);
         assert_eq!(m.opaque.faces(), 6, "a lone block: six faces");
         let lo = m.opaque.pos.iter().fold([f32::MAX; 3], |a, p| [0, 1, 2].map(|i| a[i].min(p[i])));
         let hi = m.opaque.pos.iter().fold([f32::MIN; 3], |a, p| [0, 1, 2].map(|i| a[i].max(p[i])));

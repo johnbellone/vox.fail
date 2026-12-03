@@ -47,11 +47,52 @@ async fn main() {
     let blocks_path = arg("--blocks").map(PathBuf::from).unwrap_or_else(|| data.join("blocks.json"));
     let blocks = std::fs::read_to_string(&blocks_path)
         .unwrap_or_else(|e| panic!("can't read {}: {e}", blocks_path.display()));
-    let palette = vox_core::palette_names(&blocks).expect("block palette");
+    // data/shapes.json beside blocks.json adds the shape variants; without it there are none
+    let shapes_path = blocks_path.with_file_name("shapes.json");
+    let palette = match std::fs::read_to_string(&shapes_path) {
+        Ok(shapes) => vox_core::palette_names_with(&blocks, &shapes).expect("block palette"),
+        Err(_) => {
+            eprintln!("vox-server: no {}: the palette has no shape variants", shapes_path.display());
+            vox_core::palette_names(&blocks).expect("block palette")
+        }
+    };
+    // the far field's classes read the palette, so they are made before the palette moves into the config
+    let far_classes = vox_core::octree::Classes::from_palette(&palette, &blocks).unwrap_or_default();
     let mut cfg = vox_server::Config::new(arg("--db").unwrap_or_else(|| "world.db".into()), palette);
     cfg.block_size = vox_core::block_size(&blocks).expect("block palette");
     cfg.blocks_json = Some(blocks.clone());
-    cfg.far_classes = vox_core::octree::Classes::from_blocks_json(&blocks).unwrap_or_default();
+    // data/circuits.json and data/works.json beside blocks.json. A missing file is noted: no circuit
+    // parts, or no toggles. A works file that does not parse stops the server rather than run without it.
+    let circuits_path = blocks_path.with_file_name("circuits.json");
+    cfg.circuits_json = match std::fs::read_to_string(&circuits_path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            eprintln!("vox-server: no {}: the world has no circuit parts", circuits_path.display());
+            None
+        }
+    };
+    // data/reactions.json beside blocks.json: the rows the sim runs after the circuits. A missing
+    // file is noted: the world runs with no reactions.
+    let reactions_path = blocks_path.with_file_name("reactions.json");
+    cfg.reactions_json = match std::fs::read_to_string(&reactions_path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            eprintln!("vox-server: no {}: the world has no reactions", reactions_path.display());
+            None
+        }
+    };
+    let works_path = blocks_path.with_file_name("works.json");
+    cfg.works = match std::fs::read_to_string(&works_path) {
+        Ok(text) => vox_server::Works::parse(&text).unwrap_or_else(|e| {
+            eprintln!("vox-server: {e}");
+            std::process::exit(2);
+        }),
+        Err(_) => {
+            eprintln!("vox-server: no {}: the world has no toggles", works_path.display());
+            vox_server::Works::default()
+        }
+    };
+    cfg.far_classes = far_classes;
     cfg.name = arg("--name").unwrap_or_else(|| "limbo".into());
     // a new world starts as Limbo, the first world everyone enters
     let seed = arg("--seed").map(PathBuf::from).unwrap_or_else(|| {

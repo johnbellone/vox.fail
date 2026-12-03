@@ -237,6 +237,7 @@ export const FAR_KEYS = [
   "far_kbps",
   "far_mb",
   "far_ambient",
+  "tex",
 ];
 
 /** One profile, as profiles.json keeps it (bins/vox-launcher/src/profiles.rs). */

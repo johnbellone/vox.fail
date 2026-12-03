@@ -1,9 +1,13 @@
 //! Walking, looking and building from the input actions.
 
 use super::*;
-use vox_core::body::{Body, Occupancy, PLAYER_HALF, push_apart, with_props};
+use vox_core::body::{Body, Occupancy, PLAYER_HALF, push_apart};
 use vox_core::moves::Falling;
+use vox_core::shape::Box16;
 use vox_core::world::Cell;
+
+/// One full cube: the boxes of a solid cell with no shape (and of a prop or a trunk cell).
+const FULL_CUBE: &[Box16] = &[Box16::FULL];
 
 /// How a body falls in water: no faster than [`WATER_FALL`] (a sinking pace), so a fall from
 /// the sky into the sea ends in the sea, not on its floor at full speed.
@@ -21,13 +25,16 @@ fn fall_step(vy: f32, falling: Falling, biome_gravity: f32, dt: f32, size: f32) 
 }
 
 /// The optional resources the walk reads: the wheels, the prop cells, the plant cells, the
-/// editor's view and its outbox (in edit mode; the outbox takes a brush's refusal).
+/// editor's view and its outbox (in edit mode; the outbox takes a brush's refusal), and the
+/// blocks (their shapes; without a palette every solid block is a cube).
 type Overlay<'w> = (
     Option<Res<'w, crate::wheel::Wheels>>,
     Option<Res<'w, crate::props::PropOccupancy>>,
     Option<Res<'w, crate::plants::PlantCells>>,
     Option<Res<'w, crate::editor::view::EditorView>>,
     Option<ResMut<'w, crate::editor::EditorOutbox>>,
+    Option<Res<'w, crate::blocks::Blocks>>,
+    Option<ResMut<'w, crate::wheel::ShapeMenu>>,
     Option<Res<'w, crate::entities::WorldEntities>>,
 );
 
@@ -38,12 +45,50 @@ const PUSH_DEAD_ZONE: f32 = vox_core::in_blocks(0.1);
 /// Players farther apart than this are not looked at for a push, in blocks (3 m).
 const PUSH_REACH: f32 = vox_core::in_blocks(3.0);
 
-/// What a walking body is stopped by: the blocks, the props and the plants' trunks. A body that
-/// starts inside a trunk (after a spawn or a portal) can walk out of it (`Body::escaping`). Only
+/// The shape of the block at `c` in this app's palette. A connecting block (a fence, wall, pane or
+/// stair corner) takes its arms from its four horizontal neighbours, read from the view only when
+/// it connects (`Palette::shape_around`); both the walk and the pick use this.
+fn shape_at<'a>(w: &'a WorldClient, pal: &'a crate::blocks::Palette, c: Cell) -> Option<&'a vox_core::shape::Shape> {
+    let id = w.local(w.view.get(c));
+    pal.shape_around(id, || {
+        // north, east, south, west: `vox_core::shape::Facing::ALL`
+        const AROUND: [[i32; 3]; 4] = [[0, 0, -1], [1, 0, 0], [0, 0, 1], [-1, 0, 0]];
+        AROUND.map(|d| w.local(w.view.get([c[0] + d[0], c[1] + d[1], c[2] + d[2]])))
+    })
+}
+
+/// The boxes of each cell a walking body meets: a solid block's shape (a slab, stairs, a post),
+/// or a full cube where the block has none. Air and liquids are `None`, as `stands_on` says. The
+/// cell holds the server's block id, so the shape is looked up by this app's id (`WorldClient::local`).
+/// The floor and the palette-less client use cubes, as before shapes.
+fn block_boxes<'a>(w: &'a WorldClient, pal: Option<&'a crate::blocks::Palette>) -> impl Fn(Cell) -> Option<&'a [Box16]> + Copy + 'a {
+    move |c: Cell| {
+        if !w.stands_on(c) {
+            return None;
+        }
+        match pal.and_then(|p| shape_at(w, p, c)) {
+            Some(s) => Some(s.boxes()),
+            None => Some(FULL_CUBE),
+        }
+    }
+}
+
+/// What a walking body is stopped by, as boxes per cell: the blocks (their shapes, from
+/// `blocks`), the props (whole cells) and the plants' trunks (whole cells). A body that starts
+/// inside a trunk (after a spawn or a portal) can walk out of it, as `Body::escaping` allows. Only
 /// a trunk that is not a real block is soft: a block is never opened, even where a trunk is too.
-fn walk_solid<'a, B: Fn(Cell) -> bool + Copy + 'a>(body: &Body, blocks: B, props: &'a Occupancy, trunks: &'a Occupancy) -> impl Fn(Cell) -> bool + use<'a, B> {
-    let solid = move |c: Cell| with_props(blocks, props)(c) || trunks.contains(c);
-    body.escaping(solid, move |c| trunks.contains(c) && !blocks(c))
+fn walk_boxes<'a, B: Fn(Cell) -> Option<&'a [Box16]> + 'a>(body: &Body, blocks: B, props: &'a Occupancy, trunks: &'a Occupancy) -> impl Fn(Cell) -> Option<&'a [Box16]> + use<'a, B> {
+    // the trunks the body overlaps now are open to it (`Body::escaping`, taken when called)
+    let inside = body.overlapped();
+    move |c: Cell| {
+        if props.contains(c) {
+            return Some(FULL_CUBE);
+        }
+        match blocks(c) {
+            Some(b) => Some(b),
+            None => (trunks.contains(c) && !inside.contains(&c)).then_some(FULL_CUBE),
+        }
+    }
 }
 
 /// Whether a pointer may target `cell` (and so break it, build against it, or outline it). The server
@@ -96,7 +141,7 @@ fn push_from_others(me: [f32; 3], my_id: u32, others: &[(u32, [f32; 3])]) -> [f3
 /// click (or holding it) walks to the point under the mouse, the wheel zooms, Q and E turn the
 /// view, right click builds where the mouse points, Shift + right click takes a block away.
 /// Behind camera (V switches): the mouse looks round once captured and the crosshair builds.
-#[allow(clippy::too_many_arguments)]
+///
 /// Walking, looking and building, from [`crate::input::Actions`] (keyboard and mouse or a
 /// gamepad, whichever is in use). Held break and place repeat, as in a creative world.
 #[allow(clippy::too_many_arguments)]
@@ -120,7 +165,8 @@ pub fn controls(
     overlay: Overlay<'_>,
     mut editor: Option<ResMut<crate::editor::EditorState>>,
 ) {
-    let (wheels, props, plant_cells, editor_view, mut outbox, world_entities) = overlay;
+    let (wheels, props, plant_cells, editor_view, mut outbox, blocks, mut shapes, world_entities) = overlay;
+    let pal = blocks.as_ref().and_then(|b| b.palette.as_ref());
     // a wheel open has the mouse and the right stick, and you stand still while you choose
     let wheel_open = wheels.as_ref().is_some_and(|q| q.is_open());
     // in the emote wheel the left stick looks round, to aim at what to lock on to (the right
@@ -291,6 +337,9 @@ pub fn controls(
     {
         w.slot = i;
         w.hand_prop = None;
+        if let Some(s) = shapes.as_mut() {
+            s.held = None;
+        }
     }
     let mut cycle = if wheel_open { 0 } else { actions.just_pressed(A::HotbarNext) as i32 - actions.just_pressed(A::HotbarPrev) as i32 };
     if actions.scroll.abs() > 0.0 && !wheel_open {
@@ -307,6 +356,9 @@ pub fn controls(
         let n = w.hotbar.len() as i32;
         w.slot = ((w.slot as i32 + cycle).rem_euclid(n)) as usize;
         w.hand_prop = None;
+        if let Some(s) = shapes.as_mut() {
+            s.held = None;
+        }
     }
     if edit {
         // nothing turns the edit flight off
@@ -449,8 +501,8 @@ pub fn controls(
         let mut body = w.body;
         let contact = {
             let wr: &WorldClient = &w;
-            let solid = walk_solid(&body, |c| wr.stands_on(c), occupancy, trunks);
-            body.travel(solid, (vel * dt).to_array(), step)
+            let boxes = walk_boxes(&body, block_boxes(wr, pal), occupancy, trunks);
+            body.travel_shaped(boxes, (vel * dt).to_array(), step)
         };
         w.body = body;
         if contact.hit[1] {
@@ -459,7 +511,7 @@ pub fn controls(
         // the ground is what the body would be stopped by: a trunk it starts inside is not ground
         w.grounded = !w.fly && {
             let wr: &WorldClient = &w;
-            contact.ground || (w.vy <= 0.0 && wr.body.on_ground(walk_solid(&wr.body, |c| wr.stands_on(c), occupancy, trunks)))
+            contact.ground || (w.vy <= 0.0 && wr.body.on_ground_shaped(walk_boxes(&wr.body, block_boxes(wr, pal), occupancy, trunks)))
         };
     }
     // how fast we really moved, for a crossing to carry on
@@ -535,7 +587,8 @@ pub fn controls(
         Some((start, f, REACH + vox_core::in_blocks(2.0)))
     };
     // (the pad's ray is 4 m, well inside REACH, so the reach filter only matters for the others)
-    w.target = aim.and_then(|(o, d, max)| ray::raycast_with(|c| w.pick_solid_at(c), o.to_array(), d.to_array(), max)).filter(in_reach);
+    // a shaped block (a slab, a post) is hit where its boxes are, not as a whole cube
+    w.target = aim.and_then(|(o, d, max)| ray::raycast_shaped(pick_boxes(&w, pal), o.to_array(), d.to_array(), max)).filter(in_reach);
     w.target = w.target.filter(|h| may_target(w.view.confirmed.bounds, h.cell));
     // Use wins over placing: a fresh press of Place whose nearest hit is a prop within reach uses
     // it and places nothing. A held Place repeats placement only. Edit mode is building, so its
@@ -560,6 +613,12 @@ pub fn controls(
             if !crate::editor::fill::brush_click(&w, editor.as_deref_mut(), outbox.as_deref_mut(), h.cell, h.normal, false, 0) {
                 w.edit(h.cell, 0);
             }
+        } else if place && !edit && !down && pal.and_then(|p| p.def(w.local(w.view.get(h.cell)))).is_some_and(|d| d.usable) {
+            // a usable block (a door, a lever) is used by a press, never built against; holding
+            // the button does not toggle it again. Sneak to build against it instead.
+            if press_place {
+                w.use_block(h.cell);
+            }
         } else if place && !may_target(w.view.confirmed.bounds, placed_cell(h)) {
             // a block there would be past the bounds: the server refuses it, so none is offered
         } else if place && !edit && w.hand_prop.is_some() {
@@ -569,18 +628,32 @@ pub fn controls(
             w.put_prop(c, yaw);
         } else if place {
             let c = placed_cell(h);
-            let b = placed_block(
+            // a shape family in hand builds the variant it chooses for the way you face and where
+            // you hit; the base when the palette has no such variant. The editor's Blocks tool
+            // keeps the page's choice.
+            let family = if matches!(editor.as_ref().and_then(|e| e.tool), Some(crate::editor::bridge::Tool::Blocks)) {
+                None
+            } else {
+                shapes.as_ref().and_then(|s| s.held.as_ref()).filter(|(base, _)| *base == w.selected()).and_then(|(base, fam)| {
+                    let hit = [h.at[0] - c[0] as f32, h.at[1] - c[1] as f32, h.at[2] - c[2] as f32];
+                    family_block(w.block_name(*base), fam, facing_of_yaw(w.yaw), hit, side_of(h.normal), |n| w.block_id(n))
+                })
+            };
+            let b = family.unwrap_or(placed_block(
                 editor.as_ref().and_then(|e| e.tool),
                 editor.as_ref().and_then(|e| e.block.as_deref()),
                 |n| w.block_id(n),
                 w.selected(),
-            );
+            ));
             if !crate::editor::fill::brush_click(&w, editor.as_deref_mut(), outbox.as_deref_mut(), h.cell, h.normal, true, b) {
                 w.edit(c, b);
             }
         } else if pick {
             let b = w.view.get(h.cell);
             w.pick_block(b);
+            if let Some(s) = shapes.as_mut() {
+                s.held = None;
+            }
         }
     }
 }
@@ -606,6 +679,72 @@ pub fn placed_block(
         (Some(crate::editor::bridge::Tool::Blocks), Some(name)) => lookup(name).unwrap_or(hotbar),
         _ => hotbar,
     }
+}
+
+/// The boxes of each cell a pointing ray meets: a solid block's shape, or a cube where it has
+/// none. Air, and what can't be picked, are `None`, so the ray goes through. A shaped block is
+/// hit where it is drawn (block-catalogue.md, section 7).
+fn pick_boxes<'a>(w: &'a WorldClient, pal: Option<&'a crate::blocks::Palette>) -> impl Fn(Cell) -> Option<&'a [Box16]> + Copy + 'a {
+    move |c: Cell| {
+        if !w.pick_solid_at(c) {
+            return None;
+        }
+        match pal.and_then(|p| shape_at(w, p, c)) {
+            Some(s) => Some(s.boxes()),
+            None => Some(FULL_CUBE),
+        }
+    }
+}
+
+/// The side of a block a ray came in through, from the hit's normal (the way from the block to
+/// the cell the block goes in). `None` when the ray started inside.
+fn side_of(n: [i32; 3]) -> Option<vox_core::shape::Side> {
+    use vox_core::shape::Side;
+    let axis = (0..3).find(|&i| n[i] != 0)?;
+    Some(match (axis, n[axis] > 0) {
+        (0, true) => Side::PosX,
+        (0, false) => Side::NegX,
+        (1, true) => Side::PosY,
+        (1, false) => Side::NegY,
+        (_, true) => Side::PosZ,
+        (_, false) => Side::NegZ,
+    })
+}
+
+/// The way a stair, door or trapdoor faces, for a player whose heading is `yaw` (radians, as
+/// `WorldClient::yaw`: the heading is `(sin, cos)` on the ground). It is the way back toward the
+/// player, so a stair's step lands on the far side from them: looking north (yaw pi) gives South,
+/// whose step is on the north half. North is -z, east +x.
+///
+/// `WorldClient::yaw` is the avatar's heading, not the camera's: in first person it follows the
+/// look, otherwise it turns toward the way you walk. A player who stands still keeps the heading of
+/// their last step, so a stair placed that way faces where they last walked, not where they look.
+fn facing_of_yaw(yaw: f32) -> vox_core::shape::Facing {
+    use vox_core::shape::Facing;
+    let (x, z) = (-yaw.sin(), -yaw.cos());
+    if z.abs() >= x.abs() {
+        if z < 0.0 { Facing::North } else { Facing::South }
+    } else if x > 0.0 {
+        Facing::East
+    } else {
+        Facing::West
+    }
+}
+
+/// The block a place click builds for a shape family in hand: the variant `family` chooses for
+/// the way the player faces and where the ray hit (`vox_core::shape::choose_variant`), found by
+/// name in the palette (`lookup`). `None` when there is no such variant; the caller places the
+/// base then.
+pub fn family_block(
+    base: &str,
+    family: &str,
+    facing: vox_core::shape::Facing,
+    hit: [f32; 3],
+    side: Option<vox_core::shape::Side>,
+    lookup: impl Fn(&str) -> Option<u16>,
+) -> Option<u16> {
+    let key = vox_core::shape::choose_variant(family, facing, hit, side)?;
+    lookup(&vox_core::shape::variant_name(base, family, &key))
 }
 
 /// Held break and place, repeating; and when jump was last pressed (twice quickly flies).
@@ -691,17 +830,40 @@ mod tests {
         let no_props = Occupancy::default();
         let mut trunks = Occupancy::default();
         trunks.extend([[6, 10, 5]]);
-        let open = |_: Cell| false;
+        let open = |_: Cell| None;
         // from the west, walking east: the trunk's west face stops the box at x = 6 - half width
         let mut b = Body { pos: [2.5, 10.0, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
-        let solid = walk_solid(&b, open, &no_props, &trunks);
-        b.travel(solid, [5.0, 0.0, 0.0], 0.0);
+        let boxes = walk_boxes(&b, open, &no_props, &trunks);
+        b.travel_shaped(boxes, [5.0, 0.0, 0.0], 0.0);
         assert!((b.pos[0] - (6.0 - PLAYER_HALF)).abs() < 0.05, "{:?}", b.pos);
         // a body already inside the trunk (after a portal, say) walks out of it to the west
         let mut inside = Body { pos: [6.5, 10.0, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
-        let solid = walk_solid(&inside, open, &no_props, &trunks);
-        inside.travel(solid, [-2.0, 0.0, 0.0], 0.0);
+        let boxes = walk_boxes(&inside, open, &no_props, &trunks);
+        inside.travel_shaped(boxes, [-2.0, 0.0, 0.0], 0.0);
         assert!(inside.pos[0] < 5.0, "{:?}", inside.pos);
+    }
+
+    #[test]
+    fn a_slab_stops_a_walker_at_its_side_and_is_ground_under_its_top() {
+        // a bottom slab (half a block high) in cell [6, 10, 5]; nothing else is solid
+        let slab: [Box16; 1] = [Box16::new([0, 0, 0], [16, 8, 16])];
+        let at = |c: Cell| (c == [6, 10, 5]).then_some(&slab[..]);
+        let no_props = Occupancy::default();
+        let no_trunks = Occupancy::default();
+        // feet in the slab's height: the slab's west face stops the walker at x = 6 - half width
+        let mut b = Body { pos: [2.5, 10.0, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        let boxes = walk_boxes(&b, at, &no_props, &no_trunks);
+        b.travel_shaped(boxes, [5.0, 0.0, 0.0], 0.0);
+        assert!((b.pos[0] - (6.0 - PLAYER_HALF)).abs() < 0.05, "{:?}", b.pos);
+        // feet on the slab's top (y = 10.5): the walker passes over it, and it is ground
+        let mut top = Body { pos: [2.5, 10.5, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        let boxes = walk_boxes(&top, at, &no_props, &no_trunks);
+        top.travel_shaped(boxes, [5.0, 0.0, 0.0], 0.0);
+        assert!(top.pos[0] > 7.0, "{:?}", top.pos);
+        let mut on = Body { pos: [6.5, 10.5, 5.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        assert!(on.on_ground_shaped(walk_boxes(&on, at, &no_props, &no_trunks)));
+        on.pos[0] = 20.5;
+        assert!(!on.on_ground_shaped(walk_boxes(&on, at, &no_props, &no_trunks)));
     }
 
     #[test]
@@ -757,6 +919,67 @@ mod tests {
     }
 
     #[test]
+    fn a_held_family_builds_its_variant_or_the_base() {
+        use vox_core::shape::{Facing, Side};
+        let names = ["planks_stairs_n_bottom", "planks_slab_top"];
+        let lookup = |n: &str| names.iter().position(|x| *x == n).map(|i| 10 + i as u16);
+        assert_eq!(family_block("planks", "stairs", Facing::North, [0.5, 0.25, 0.5], None, lookup), Some(10));
+        assert_eq!(family_block("planks", "slab", Facing::North, [0.5, 0.75, 0.5], Some(Side::NegY), lookup), Some(11));
+        assert_eq!(family_block("planks", "stairs", Facing::East, [0.5, 0.25, 0.5], None, lookup), None);
+        assert_eq!(side_of([0, 1, 0]), Some(Side::PosY));
+        assert_eq!(side_of([0, 0, 0]), None);
+    }
+
+    #[test]
+    fn looking_north_places_stairs_that_climb_away_from_you() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        use vox_core::shape::{Facing, Shape};
+        // yaw 0 heads along +z (south), so its stairs face north; a quarter turn heads east
+        assert_eq!(facing_of_yaw(0.0), Facing::North);
+        assert_eq!(facing_of_yaw(FRAC_PI_2), Facing::West);
+        // looking north (yaw pi, heading -z): the stairs face south, and the raised step of a
+        // bottom stair (y 8 to 16) is on the north half (z 0 to 8), away from the player
+        assert_eq!(facing_of_yaw(PI), Facing::South);
+        let stair = Shape::stairs(facing_of_yaw(PI), false);
+        assert!(stair.boxes().iter().any(|b| b.min() == [0, 8, 0] && b.max() == [16, 16, 8]), "{:?}", stair.boxes());
+    }
+
+    #[test]
+    fn a_shape_is_looked_up_by_this_apps_id_not_the_servers() {
+        // this app's palette, and a world that numbers its blocks in another order: the server's
+        // id 1 is a bottom slab here, and this app's id 1 is some other block
+        let pal = crate::blocks::Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json");
+        let slab = vox_core::shape::Shape::slab(false);
+        let slab_id = (1..=pal.defs.len() as u16).find(|&id| pal.shape(id) == Some(&slab)).expect("a bottom slab in the palette");
+        assert_ne!(slab_id, 1);
+        let mut w = WorldClient::new(Some("ws://x".into()), "me".into());
+        w.remap = vec![0, slab_id];
+        w.view = View::new(vox_core::World::new(vox_core::Bounds::default(), 2));
+        w.view.confirmed.set([3, 0, 3], 1);
+        assert_eq!(block_boxes(&w, Some(&pal))([3, 0, 3]), Some(slab.boxes()));
+        assert_eq!(pick_boxes(&w, Some(&pal))([3, 0, 3]), Some(slab.boxes()));
+    }
+
+    #[test]
+    fn a_connected_fence_row_has_rails_toward_its_neighbours_in_walk_and_pick() {
+        let pal = crate::blocks::Palette::load(&crate::files::base().join("data/blocks.json")).expect("data/blocks.json");
+        let fence = pal.id("planks_fence").expect("a planks fence in the palette");
+        let post = pal.shape(fence).expect("a fence has a shape").boxes();
+        let mut w = WorldClient::new(Some("ws://x".into()), "me".into());
+        w.remap = vec![0, fence];
+        w.view = View::new(vox_core::World::new(vox_core::Bounds::default(), 2));
+        // two fences side by side along x: the first has rails toward the second
+        w.view.confirmed.set([3, 0, 3], 1);
+        w.view.confirmed.set([4, 0, 3], 1);
+        let first = block_boxes(&w, Some(&pal))([3, 0, 3]).expect("a solid fence");
+        assert_eq!(first.len(), post.len() + 2, "the post and two rails toward the next fence");
+        assert_eq!(pick_boxes(&w, Some(&pal))([3, 0, 3]).map(|b| b.len()), Some(post.len() + 2));
+        // alone, a fence is its post
+        w.view.confirmed.set([10, 0, 3], 1);
+        assert_eq!(block_boxes(&w, Some(&pal))([10, 0, 3]), Some(post));
+    }
+
+    #[test]
     fn no_target_past_the_bounds_so_no_edit_is_offered_there() {
         let b = vox_core::Bounds { lo: [0, 0, 0], hi: [4, 4, 4] };
         assert!(may_target(b, [0, 0, 0]) && may_target(b, [3, 3, 3]));
@@ -764,7 +987,7 @@ mod tests {
         assert!(!may_target(b, [4, 0, 0]) && !may_target(b, [0, 4, 0]) && !may_target(b, [0, 0, 4]));
         assert!(!may_target(b, [-1, 0, 0]) && !may_target(b, [0, -1, 0]) && !may_target(b, [0, 0, -1]));
         // a block placed against the edge's inside face lands past the bounds, so it is refused too
-        let edge = Hit { cell: [3, 0, 0], normal: [1, 0, 0], distance: 1.0 };
+        let edge = Hit { cell: [3, 0, 0], normal: [1, 0, 0], distance: 1.0, at: [4.0, 0.5, 0.5] };
         assert_eq!(placed_cell(edge), [4, 0, 0]);
         assert!(!may_target(b, placed_cell(edge)));
     }

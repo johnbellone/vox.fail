@@ -98,6 +98,11 @@ fn main() {
         detail: arg("--detail").or_else(|| graphics.detail.clone()),
         far: far_with_defaults(&graphics, far_overrides(&args)),
         intro: intro_on(args.iter().any(|a| a == "--no-intro"), std::env::var("VOX_NO_INTRO").ok().as_deref(), graphics.intro),
+        // the desktop's directory (the browser build uses its page's origin instead)
+        #[cfg(not(target_arch = "wasm32"))]
+        directory: Some(arg("--directory").unwrap_or_else(|| DEFAULT_DIRECTORY.into())),
+        #[cfg(target_arch = "wasm32")]
+        directory: None,
     }
     .from_token();
     vox_client::app(start, root.join("assets").to_string_lossy().into_owned()).run();

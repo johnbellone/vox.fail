@@ -1,0 +1,2933 @@
+{
+  "materials": [
+    {
+      "asset_id": "Grass004",
+      "files": [
+        {
+          "bytes": 278909442,
+          "kind": "pbr_zip",
+          "md5": "f86dde85ba261b08a74232ea2d95f579",
+          "url": "https://ambientcg.com/get?file=Grass004_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "grass_meadow",
+      "normal_convention": "gl",
+      "notes": "Grass top for the grass block. Photo textures have no grass-edge side, so the sides and bottom use dirt_earth. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.92,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground103",
+      "files": [
+        {
+          "bytes": 295901287,
+          "kind": "pbr_zip",
+          "md5": "65aff4198ab788020ef802147247b531",
+          "url": "https://ambientcg.com/get?file=Ground103_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "dirt_earth",
+      "normal_convention": "gl",
+      "notes": "Plain earth. Also the sides and bottom of the grass block and the bottom of the snow block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.95,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground055S",
+      "files": [
+        {
+          "bytes": 260569896,
+          "kind": "pbr_zip",
+          "md5": "be854849062c027080d84ee73d7c2ebf",
+          "url": "https://ambientcg.com/get?file=Ground055S_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "sand_beach",
+      "normal_convention": "gl",
+      "notes": "Pale beach sand with fine ripples. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.97,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Gravel023",
+      "files": [
+        {
+          "bytes": 251995877,
+          "kind": "pbr_zip",
+          "md5": "a8492159125ee1e996e7baae34908612",
+          "url": "https://ambientcg.com/get?file=Gravel023_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "gravel_pebbles",
+      "normal_convention": "gl",
+      "notes": "Loose small pebbles. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Snow010A",
+      "files": [
+        {
+          "bytes": 251585402,
+          "kind": "pbr_zip",
+          "md5": "8bf9b715d90231d6c7650c413e961d22",
+          "url": "https://ambientcg.com/get?file=Snow010A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "snow_fresh",
+      "normal_convention": "gl",
+      "notes": "Clean snow. The snow block uses it on top and on its sides. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.55,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock060",
+      "files": [
+        {
+          "bytes": 236702608,
+          "kind": "pbr_zip",
+          "md5": "d2fa52e5b86062f77419fae8914f7fba",
+          "url": "https://ambientcg.com/get?file=Rock060_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_grey",
+      "normal_convention": "gl",
+      "notes": "Plain dark grey rock with fine cracks. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.8,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "PavingStones119",
+      "files": [
+        {
+          "bytes": 267183755,
+          "kind": "pbr_zip",
+          "md5": "2e7947d73fa975db5fd84e4bbd091227",
+          "url": "https://ambientcg.com/get?file=PavingStones119_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cobblestone_old",
+      "normal_convention": "gl",
+      "notes": "Rough stone setts with moss in the gaps, no mortar bed. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.85,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bricks101",
+      "files": [
+        {
+          "bytes": 238206241,
+          "kind": "pbr_zip",
+          "md5": "9b957031243197badf979c0759724741",
+          "url": "https://ambientcg.com/get?file=Bricks101_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "bricks_red",
+      "normal_convention": "gl",
+      "notes": "Fired clay bricks with light mortar. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.88,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock035",
+      "files": [
+        {
+          "bytes": 260815623,
+          "kind": "pbr_zip",
+          "md5": "b7d3cdd40c4a26ddeb3ecbc5243a1213",
+          "url": "https://ambientcg.com/get?file=Rock035_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "obsidian_dark",
+      "normal_convention": "gl",
+      "notes": "Dark blue-black rock chosen for the glassy dark look. The gloss comes from the block's roughness. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.16,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock022",
+      "files": [
+        {
+          "bytes": 237601143,
+          "kind": "pbr_zip",
+          "md5": "25514c1c25f9f28e791db2206c383630",
+          "url": "https://ambientcg.com/get?file=Rock022_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "basalt_banded",
+      "normal_convention": "gl",
+      "notes": "Dark grey rock in horizontal bands. Used on every face of the basalt block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.88,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground099",
+      "files": [
+        {
+          "bytes": 277181495,
+          "kind": "pbr_zip",
+          "md5": "4f4090c0731dac68caa3231cdd080d50",
+          "url": "https://ambientcg.com/get?file=Ground099_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "ash_grey",
+      "normal_convention": "gl",
+      "notes": "Fine grey-brown granular ground for ash. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.97,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Planks033B",
+      "files": [
+        {
+          "bytes": 238849658,
+          "kind": "pbr_zip",
+          "md5": "87214b1ebdbb6555b0343009c1a61803",
+          "url": "https://ambientcg.com/get?file=Planks033B_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "planks_tan",
+      "normal_convention": "gl",
+      "notes": "Warm tan boards. Has a metalness map that the pipeline does not read. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark014",
+      "files": [
+        {
+          "bytes": 251926393,
+          "kind": "pbr_zip",
+          "md5": "eee5a30d600213e6bc29e87b65243879",
+          "url": "https://ambientcg.com/get?file=Bark014_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "log_bark",
+      "normal_convention": "gl",
+      "notes": "Brown bark for the sides of the log block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Wood098",
+      "files": [
+        {
+          "bytes": 234902917,
+          "kind": "pbr_zip",
+          "md5": "a82503741d4752f23b9321b34849c9fa",
+          "url": "https://ambientcg.com/get?file=Wood098_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "log_cut",
+      "normal_convention": "gl",
+      "notes": "Top of the log block. ambientCG's tree-end photos (TreeEnd001-005) are single discs, not tileable, so this is a tileable pale wood with knots. It has no rings. Replace it if a tileable end-grain appears. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Moss003",
+      "files": [
+        {
+          "bytes": 278326799,
+          "kind": "pbr_zip",
+          "md5": "9868626d3cd77665a23e798e065820b6",
+          "url": "https://ambientcg.com/get?file=Moss003_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "leaves_green",
+      "normal_convention": "gl",
+      "notes": "Dense green leafy surface (ambientCG's moss), used as leaves because no tileable leaf canopy exists in the CC0 sets checked. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Concrete016",
+      "files": [
+        {
+          "bytes": 241121828,
+          "kind": "pbr_zip",
+          "md5": "9d9b023a0dae05a1f090fcc3ccfb39a5",
+          "url": "https://ambientcg.com/get?file=Concrete016_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "concrete_grey",
+      "normal_convention": "gl",
+      "notes": "Plain grey poured concrete. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Metal055A",
+      "files": [
+        {
+          "bytes": 199353328,
+          "kind": "pbr_zip",
+          "md5": "3d4de206e32d0f9d316d608e42721927",
+          "url": "https://ambientcg.com/get?file=Metal055A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "metal_steel",
+      "normal_convention": "gl",
+      "notes": "Brushed grey steel. Has a metalness map that the pipeline does not read. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.35,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Tiles107",
+      "files": [
+        {
+          "bytes": 110965265,
+          "kind": "pbr_zip",
+          "md5": "d8cb51f2bcc60223372fb7cc1e93ee72",
+          "url": "https://ambientcg.com/get?file=Tiles107_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "tile_white",
+      "normal_convention": "gl",
+      "notes": "Glossy white tiles with grout lines. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.22,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Metal042A",
+      "files": [
+        {
+          "bytes": 170552166,
+          "kind": "pbr_zip",
+          "md5": "8d6b61076420598ebba7c27cfef613c4",
+          "url": "https://ambientcg.com/get?file=Metal042A_4K-PNG.zip"
+        }
+      ],
+      "glow_mask": "full",
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "lamp_brass",
+      "normal_convention": "gl",
+      "notes": "Matte brass for the lamp. ambientCG has no emission map for it, so the pipeline makes the glow mask. Has a metalness map that the pipeline does not read. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.5,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Marble015",
+      "files": [
+        {
+          "bytes": 184962347,
+          "kind": "pbr_zip",
+          "md5": "1fdd821acb13474200000a67f1d23cba",
+          "url": "https://ambientcg.com/get?file=Marble015_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "pearl_cream",
+      "normal_convention": "gl",
+      "notes": "Pale cream polished marble for the pearl block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.22,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Plaster004",
+      "files": [
+        {
+          "bytes": 249776627,
+          "kind": "pbr_zip",
+          "md5": "33d9508ee202faa2fdb2fc01d6375e6a",
+          "url": "https://ambientcg.com/get?file=Plaster004_4K-PNG.zip"
+        }
+      ],
+      "glow_mask": "full",
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "lumen_plaster",
+      "normal_convention": "gl",
+      "notes": "Soft grey plaster for the lumen panel. It has no emission map, so the pipeline makes the glow mask. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.3,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ice002",
+      "files": [
+        {
+          "bytes": 212435655,
+          "kind": "pbr_zip",
+          "md5": "c2a5220fece6ca7965ea6090f189966f",
+          "url": "https://ambientcg.com/get?file=Ice002_4K-PNG.zip"
+        }
+      ],
+      "glow_mask": "bright",
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "crystal_ice",
+      "normal_convention": "gl",
+      "notes": "Green and white translucent crystal facets (ambientCG Ice002). It has no emission map, so the pipeline makes the glow mask. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.1,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Lava001",
+      "files": [
+        {
+          "bytes": 269723346,
+          "kind": "pbr_zip",
+          "md5": "348be47b3cad75964b0d5f011f3fdb4b",
+          "url": "https://ambientcg.com/get?file=Lava001_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "magma_lava",
+      "normal_convention": "gl",
+      "notes": "Dark crust with glowing cracks. Has an _Emission map, which the pipeline reads as the glow mask. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-glass-141",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_clear",
+      "normal_convention": "gl",
+      "notes": "Own kind glass, seed 141 (build_materials.py own --kind glass --seed 141): build_blocks.glass's colour with its alpha, its height, roughness 0.05. Our own noise, not a source.",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-water-191",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "water_clear",
+      "normal_convention": "gl",
+      "notes": "Own kind water, seed 191 (build_materials.py own --kind water --seed 191): build_blocks.water's colour (RGB only), its height, roughness 0.04. Our own noise, not a source.",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-fire-261",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "fire_hearth",
+      "normal_convention": "gl",
+      "notes": "Own kind fire, seed 261 (build_materials.py own --kind fire --seed 261): build_blocks.fire's colour, its height, roughness 1.0, and its flame shape as the glow map. Our own noise, not a source.",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-ore-501",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "mineral": [
+        28,
+        28,
+        30
+      ],
+      "name": "coal_ore",
+      "normal_convention": "gl",
+      "notes": "Own kind ore, seed 501 (build_materials.py own --kind ore --seed 501): a coal vein over stone_grey, mineral colour 28, 28, 30. Our own noise, not a source.",
+      "of": "stone_grey",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-ore-502",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "mineral": [
+        196,
+        160,
+        128
+      ],
+      "name": "iron_ore",
+      "normal_convention": "gl",
+      "notes": "Own kind ore, seed 502 (build_materials.py own --kind ore --seed 502): an iron vein over stone_grey, mineral colour 196, 160, 128. Our own noise, not a source.",
+      "of": "stone_grey",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-ore-503",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "mineral": [
+        200,
+        110,
+        60
+      ],
+      "name": "copper_ore",
+      "normal_convention": "gl",
+      "notes": "Own kind ore, seed 503 (build_materials.py own --kind ore --seed 503): a copper vein over stone_grey, mineral colour 200, 110, 60. Our own noise, not a source.",
+      "of": "stone_grey",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-ore-504",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "mineral": [
+        235,
+        190,
+        60
+      ],
+      "name": "gold_ore",
+      "normal_convention": "gl",
+      "notes": "Own kind ore, seed 504 (build_materials.py own --kind ore --seed 504): a gold vein over stone_grey, mineral colour 235, 190, 60. Our own noise, not a source.",
+      "of": "stone_grey",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-ore-505",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "mineral": [
+        40,
+        80,
+        200
+      ],
+      "name": "azurite_ore",
+      "normal_convention": "gl",
+      "notes": "Own kind ore, seed 505 (build_materials.py own --kind ore --seed 505): an azurite vein over stone_grey, mineral colour 40, 80, 200. Our own noise, not a source.",
+      "of": "stone_grey",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-ore-506",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "mineral": [
+        150,
+        230,
+        230
+      ],
+      "name": "diamond_ore",
+      "normal_convention": "gl",
+      "notes": "Own kind ore, seed 506 (build_materials.py own --kind ore --seed 506): a diamond vein over stone_grey, mineral colour 150, 230, 230. Our own noise, not a source.",
+      "of": "stone_grey",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-ore-507",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "mineral": [
+        40,
+        190,
+        100
+      ],
+      "name": "emerald_ore",
+      "normal_convention": "gl",
+      "notes": "Own kind ore, seed 507 (build_materials.py own --kind ore --seed 507): an emerald vein over stone_grey, mineral colour 40, 190, 100. Our own noise, not a source.",
+      "of": "stone_grey",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "own-ore-508",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "mineral": [
+        190,
+        40,
+        40
+      ],
+      "name": "cinnabar_ore",
+      "normal_convention": "gl",
+      "notes": "Own kind ore, seed 508 (build_materials.py own --kind ore --seed 508): a cinnabar vein over stone_grey, mineral colour 190, 40, 40. Our own noise, not a source.",
+      "of": "stone_grey",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "own",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground051",
+      "files": [
+        {
+          "bytes": 241053780,
+          "kind": "pbr_zip",
+          "md5": "32f04fa63b6fe7552079271ef1f6f522",
+          "url": "https://ambientcg.com/get?file=Ground051_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "mud_wet",
+      "normal_convention": "gl",
+      "notes": "Dark damp mud with small pebbles. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground079S",
+      "files": [
+        {
+          "bytes": 266269825,
+          "kind": "pbr_zip",
+          "md5": "f5abd45a825d701a4e4e77f6961066a3",
+          "url": "https://ambientcg.com/get?file=Ground079S_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "dirt_gritty",
+      "normal_convention": "gl",
+      "notes": "Coarse brown dirt with small stones, for earth that grass does not grow on. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.95,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground026",
+      "files": [
+        {
+          "bytes": 263359066,
+          "kind": "pbr_zip",
+          "md5": "9ecc312e3db3975151d89ed241ba1289",
+          "url": "https://ambientcg.com/get?file=Ground026_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_smooth",
+      "normal_convention": "gl",
+      "notes": "Smooth pale brown clay, the closest ambientCG clay-tagged ground to a grey-brown block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.85,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ground095B",
+      "files": [
+        {
+          "bytes": 241046896,
+          "kind": "pbr_zip",
+          "md5": "42944098e392b2176a83db29d4323591",
+          "url": "https://ambientcg.com/get?file=Ground095B_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "sand_red",
+      "normal_convention": "gl",
+      "notes": "Pinkish-brown gritty ground. ambientCG has no red sand photo; this is the reddest fine ground. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.97,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock029",
+      "files": [
+        {
+          "bytes": 259411364,
+          "kind": "pbr_zip",
+          "md5": "6bf7fbf51d23996e0351c929ab79b218",
+          "url": "https://ambientcg.com/get?file=Rock029_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "sandstone_red",
+      "normal_convention": "gl",
+      "notes": "Red-orange desert rock for red sandstone. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock004",
+      "files": [
+        {
+          "bytes": 245729790,
+          "kind": "pbr_zip",
+          "md5": "e6a22c4f8742904d20ad8bec40c71f98",
+          "url": "https://ambientcg.com/get?file=Rock004_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "sandstone_pale",
+      "normal_convention": "gl",
+      "notes": "Pale beige smooth rock for sandstone. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Moss002",
+      "files": [
+        {
+          "bytes": 290237057,
+          "kind": "pbr_zip",
+          "md5": "24a0aabab25fbe4e8adbdaf1660a4c4b",
+          "url": "https://ambientcg.com/get?file=Moss002_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "moss_thick",
+      "normal_convention": "gl",
+      "notes": "Dense green moss. A different photo from leaves_green (Moss003). 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Ice003",
+      "files": [
+        {
+          "bytes": 188842677,
+          "kind": "pbr_zip",
+          "md5": "7dab0eead86cb195d8e36579b9051d44",
+          "url": "https://ambientcg.com/get?file=Ice003_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "ice_dense",
+      "normal_convention": "gl",
+      "notes": "Grey-green frozen ice with fine facets, used opaque for dense ice. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.15,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Granite001A",
+      "files": [
+        {
+          "bytes": 185547974,
+          "kind": "pbr_zip",
+          "md5": "b5284266d5bcc0aa609d1bb8c2e32fb4",
+          "url": "https://ambientcg.com/get?file=Granite001A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "granite_pink",
+      "normal_convention": "gl",
+      "notes": "Pink and grey speckled granite. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.6,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock019",
+      "files": [
+        {
+          "bytes": 227103954,
+          "kind": "pbr_zip",
+          "md5": "4d3469397385a7596992a661941777c1",
+          "url": "https://ambientcg.com/get?file=Rock019_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "limestone_pale",
+      "normal_convention": "gl",
+      "notes": "Pale layered rock for limestone. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.85,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Marble012",
+      "files": [
+        {
+          "bytes": 195672054,
+          "kind": "pbr_zip",
+          "md5": "1390cff1f210f260a5476590b77a047d",
+          "url": "https://ambientcg.com/get?file=Marble012_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "marble_white",
+      "normal_convention": "gl",
+      "notes": "White marble with grey veins. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.25,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock031",
+      "files": [
+        {
+          "bytes": 265868488,
+          "kind": "pbr_zip",
+          "md5": "6b1feaa49a60ebedc7fca848b40c0945",
+          "url": "https://ambientcg.com/get?file=Rock031_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "slate_dark",
+      "normal_convention": "gl",
+      "notes": "Dark grey layered rock for slate. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock032",
+      "files": [
+        {
+          "bytes": 264764244,
+          "kind": "pbr_zip",
+          "md5": "bcd0108dcd0f1e85cf1896e75d6ae33a",
+          "url": "https://ambientcg.com/get?file=Rock032_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "tuff_grey",
+      "normal_convention": "gl",
+      "notes": "Light grey rough volcanic-looking rock. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bricks066",
+      "files": [
+        {
+          "bytes": 265867210,
+          "kind": "pbr_zip",
+          "md5": "632c4451cdfbf2a999efc3321f4ee1da",
+          "url": "https://ambientcg.com/get?file=Bricks066_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_bricks_cut",
+      "normal_convention": "gl",
+      "notes": "Large smooth grey cut stone blocks with joints. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.8,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock024",
+      "files": [
+        {
+          "bytes": 241695225,
+          "kind": "pbr_zip",
+          "md5": "bdb967eb4fec0ef6d17245a75a198715",
+          "url": "https://ambientcg.com/get?file=Rock024_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_polished",
+      "normal_convention": "gl",
+      "notes": "Smooth pale grey rock, polished by the block's low roughness. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.3,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Tiles089",
+      "files": [
+        {
+          "bytes": 251496257,
+          "kind": "pbr_zip",
+          "md5": "33265df0c1268e797a2d555ecfe06a04",
+          "url": "https://ambientcg.com/get?file=Tiles089_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_bricks_worn",
+      "normal_convention": "gl",
+      "notes": "Grey cut stone, cracked and weathered, for worn stone bricks. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.88,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "PavingStones139",
+      "files": [
+        {
+          "bytes": 264526216,
+          "kind": "pbr_zip",
+          "md5": "9d1b7ec0419d19d5c5fb1f8be57914d0",
+          "url": "https://ambientcg.com/get?file=PavingStones139_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cobblestone_moss",
+      "normal_convention": "gl",
+      "notes": "Overgrown pebble paving with a lot of moss. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.85,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "PavingStones036",
+      "files": [
+        {
+          "bytes": 270427814,
+          "kind": "pbr_zip",
+          "md5": "2a292e95d57217e103cc71295ac2fc89",
+          "url": "https://ambientcg.com/get?file=PavingStones036_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_bricks_moss",
+      "normal_convention": "gl",
+      "notes": "Grey stone bricks with moss in the joints. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.85,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "PavingStones058",
+      "files": [
+        {
+          "bytes": 263265275,
+          "kind": "pbr_zip",
+          "md5": "b32f8b95acc4f13839c878a707cdb447",
+          "url": "https://ambientcg.com/get?file=PavingStones058_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stone_etched",
+      "normal_convention": "gl",
+      "notes": "Grey and white mosaic paving in a square pattern, the decorated stone. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.8,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "WoodFloor039",
+      "files": [
+        {
+          "bytes": 209585484,
+          "kind": "pbr_zip",
+          "md5": "8c455cbdb3829ddf38a2043a3b65c30a",
+          "url": "https://ambientcg.com/get?file=WoodFloor039_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "birch_planks",
+      "normal_convention": "gl",
+      "notes": "Pale cream boards for birch planks. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "ScatteredLeaves008",
+      "files": [
+        {
+          "bytes": 258908274,
+          "kind": "pbr_zip",
+          "md5": "d123db4c6c430bb6e04e63a594e83750",
+          "url": "https://ambientcg.com/get?file=ScatteredLeaves008_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "birch_leaves",
+      "normal_convention": "gl",
+      "notes": "Yellow-green small leaves covering the whole surface. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark009",
+      "files": [
+        {
+          "bytes": 242046184,
+          "kind": "pbr_zip",
+          "md5": "b157468def2696db00af662635e2de40",
+          "url": "https://ambientcg.com/get?file=Bark009_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "birch_bark",
+      "normal_convention": "gl",
+      "notes": "Pale smooth bark with darker patches, for the sides of birch logs. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Planks021",
+      "files": [
+        {
+          "bytes": 224357174,
+          "kind": "pbr_zip",
+          "md5": "5119eea8e32ae6d7a75fa8258ac1e4ca",
+          "url": "https://ambientcg.com/get?file=Planks021_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "spruce_planks",
+      "normal_convention": "gl",
+      "notes": "Light yellow rough boards for spruce planks. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark015",
+      "files": [
+        {
+          "bytes": 267341725,
+          "kind": "pbr_zip",
+          "md5": "e1f5cca799058dc6bdcb0e62ff1d9ec5",
+          "url": "https://ambientcg.com/get?file=Bark015_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "acacia_bark",
+      "normal_convention": "gl",
+      "notes": "Beige-brown layered bark for the sides of acacia logs. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Moss004",
+      "files": [
+        {
+          "bytes": 291183910,
+          "kind": "pbr_zip",
+          "md5": "d44b242b4d06a539dd65b69e744da881",
+          "url": "https://ambientcg.com/get?file=Moss004_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "spruce_leaves",
+      "normal_convention": "gl",
+      "notes": "Dark dense green moss used as conifer foliage. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Grass003",
+      "files": [
+        {
+          "bytes": 275311457,
+          "kind": "pbr_zip",
+          "md5": "ddc6c03b63285d0b19fad5efbdc74301",
+          "url": "https://ambientcg.com/get?file=Grass003_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "acacia_leaves",
+      "normal_convention": "gl",
+      "notes": "Olive green short grass photo used as foliage. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Planks035A",
+      "files": [
+        {
+          "bytes": 243942588,
+          "kind": "pbr_zip",
+          "md5": "7a538f736d6aac0ed072fb8243eb0971",
+          "url": "https://ambientcg.com/get?file=Planks035A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "acacia_planks",
+      "normal_convention": "gl",
+      "notes": "Orange-tan boards for acacia planks. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark003",
+      "files": [
+        {
+          "bytes": 245536102,
+          "kind": "pbr_zip",
+          "md5": "0589a76a463735f0e9911d23e4c1df84",
+          "url": "https://ambientcg.com/get?file=Bark003_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cherry_bark",
+      "normal_convention": "gl",
+      "notes": "Tan smooth bark with a pink cast for the sides of cherry logs. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Wood008",
+      "files": [
+        {
+          "bytes": 186047283,
+          "kind": "pbr_zip",
+          "md5": "54e53ca5a768053a31cb85183496271a",
+          "url": "https://ambientcg.com/get?file=Wood008_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cherry_planks",
+      "normal_convention": "gl",
+      "notes": "Red-stained wood (ambientCG tags it cherry). It has grain but no board lines. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Wood051",
+      "files": [
+        {
+          "bytes": 219166474,
+          "kind": "pbr_zip",
+          "md5": "512abe40c4ad4ee5d9496e5c35bef8fd",
+          "url": "https://ambientcg.com/get?file=Wood051_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "walnut_planks",
+      "normal_convention": "gl",
+      "notes": "Dark espresso-brown grain for walnut planks. It has grain but no board lines. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.7,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Moss001",
+      "files": [
+        {
+          "bytes": 274444796,
+          "kind": "pbr_zip",
+          "md5": "6d047a83d140b1c7dcc22482bcfbbbe8",
+          "url": "https://ambientcg.com/get?file=Moss001_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cherry_leaves",
+      "normal_convention": "gl",
+      "notes": "Dense green foliage with pink flecks, read as blossom. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark012",
+      "files": [
+        {
+          "bytes": 257881170,
+          "kind": "pbr_zip",
+          "md5": "f236c21e795b5d34e272999240097e70",
+          "url": "https://ambientcg.com/get?file=Bark012_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "walnut_bark",
+      "normal_convention": "gl",
+      "notes": "Deep brown ridged bark for the sides of walnut logs. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "ScatteredLeaves009",
+      "files": [
+        {
+          "bytes": 305238921,
+          "kind": "pbr_zip",
+          "md5": "91f95280907d2e490f05334bd1971864",
+          "url": "https://ambientcg.com/get?file=ScatteredLeaves009_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "walnut_leaves",
+      "normal_convention": "gl",
+      "notes": "Muted olive-brown dry leaves covering the whole surface. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.75,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Rock020",
+      "files": [
+        {
+          "bytes": 241235780,
+          "kind": "pbr_zip",
+          "md5": "d5585583ec2fc2e6514a8afaa82c3598",
+          "url": "https://ambientcg.com/get?file=Rock020_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "basalt_smooth",
+      "normal_convention": "gl",
+      "notes": "Dark grey smooth rock for smooth basalt. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.5,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Wicker008A",
+      "files": [
+        {
+          "bytes": 225428950,
+          "kind": "pbr_zip",
+          "md5": "56515596b569e234830bad7f24126603",
+          "url": "https://ambientcg.com/get?file=Wicker008A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "straw_woven",
+      "normal_convention": "gl",
+      "notes": "Light woven fibre reads as a bound straw bale; ambientCG has no straw bale photo. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.95,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bark004",
+      "files": [
+        {
+          "bytes": 122819356,
+          "kind": "pbr_zip",
+          "md5": "a418356770c846dced68753d270a822f",
+          "url": "https://ambientcg.com/get?file=Bark004_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "spruce_bark",
+      "normal_convention": "gl",
+      "notes": "Grey-brown scaly bark for the sides of spruce logs. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Bricks099",
+      "files": [
+        {
+          "bytes": 250916482,
+          "kind": "pbr_zip",
+          "md5": "3391cadacba799a2a0756c422912e318",
+          "url": "https://ambientcg.com/get?file=Bricks099_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "sandstone_bricks_cut",
+      "normal_convention": "gl",
+      "notes": "Beige cut sandstone bricks (ambientCG tags it sandstone). 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.88,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Asphalt010",
+      "files": [
+        {
+          "bytes": 264958821,
+          "kind": "pbr_zip",
+          "md5": "95e2e30bd7a410a1a900993d7e5e35a4",
+          "url": "https://ambientcg.com/get?file=Asphalt010_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "coal_dark",
+      "normal_convention": "gl",
+      "notes": "Dark blue-grey granular surface for the coal block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.8,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Metal041A",
+      "files": [
+        {
+          "bytes": 193185482,
+          "kind": "pbr_zip",
+          "md5": "f98539446ed986b650a63b3ee6e1020f",
+          "url": "https://ambientcg.com/get?file=Metal041A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "iron_plate",
+      "normal_convention": "gl",
+      "notes": "Clean iron plate for the iron block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.35,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Metal047A",
+      "files": [
+        {
+          "bytes": 197061980,
+          "kind": "pbr_zip",
+          "md5": "0cdf5b4783f5108b52f65bdf7a42e11a",
+          "url": "https://ambientcg.com/get?file=Metal047A_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "copper_plate",
+      "normal_convention": "gl",
+      "notes": "Clean shiny copper plate for the copper block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.35,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Metal034",
+      "files": [
+        {
+          "bytes": 170612439,
+          "kind": "pbr_zip",
+          "md5": "4b05fd21c12d6828f2231c05767ed784",
+          "url": "https://ambientcg.com/get?file=Metal034_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "gold_plate",
+      "normal_convention": "gl",
+      "notes": "Smooth yellow gold plate for the gold block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.35,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Fabric019",
+      "files": [
+        {
+          "bytes": 221307569,
+          "kind": "pbr_zip",
+          "md5": "a3c6473c4eff4ff8398876dcb52a04cb",
+          "url": "https://ambientcg.com/get?file=Fabric019_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_woven",
+      "normal_convention": "gl",
+      "notes": "Near-white woven wool: the base of the cloth colour set (tinted by cloth_<colour>). 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.95,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Plaster002",
+      "files": [
+        {
+          "bytes": 244831864,
+          "kind": "pbr_zip",
+          "md5": "83b4ae67ef9b7119a9b68647d1dc20a1",
+          "url": "https://ambientcg.com/get?file=Plaster002_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_smooth",
+      "normal_convention": "gl",
+      "notes": "Near-white clean plaster: the base of the stucco colour set (tinted by stucco_<colour>). 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.9,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Tiles036",
+      "files": [
+        {
+          "bytes": 178002641,
+          "kind": "pbr_zip",
+          "md5": "eae9870696ed204bef0c46fadb8e39e8",
+          "url": "https://ambientcg.com/get?file=Tiles036_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_glazed",
+      "normal_convention": "gl",
+      "notes": "Glossy near-white glazed tile: the base of the clay colour set (tinted by clay_<colour>). 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.25,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "Clay001",
+      "files": [
+        {
+          "bytes": 241080147,
+          "kind": "pbr_zip",
+          "md5": "ec620f346e4172e0b66f51e5af67056f",
+          "url": "https://ambientcg.com/get?file=Clay001_4K-PNG.zip"
+        }
+      ],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "plain_clay",
+      "normal_convention": "gl",
+      "notes": "Unglazed terracotta clay, used as it is for the plain_clay block. 4K PNG zip; 8K exists but is not needed (outputs are 1024 px per metre).",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "roughness_mean": 0.85,
+      "source": "ambientcg",
+      "tileable": true
+    },
+    {
+      "asset_id": "marble_white",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "diamond_block",
+      "normal_convention": "gl",
+      "notes": "A cyan-white gem block: marble_white with a tint to sRGB [190, 240, 245].",
+      "of": "marble_white",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.237,
+        2.0,
+        1.94
+      ]
+    },
+    {
+      "asset_id": "marble_white",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "emerald_block",
+      "normal_convention": "gl",
+      "notes": "A green gem block: marble_white with a tint to sRGB [50, 170, 90].",
+      "of": "marble_white",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.077,
+        0.951,
+        0.217
+      ]
+    },
+    {
+      "asset_id": "marble_white",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "azurite_block",
+      "normal_convention": "gl",
+      "notes": "A blue gem block: marble_white with a tint to sRGB [40, 80, 190].",
+      "of": "marble_white",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.051,
+        0.19,
+        1.094
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_white",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [240, 240, 240]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.995,
+        0.995,
+        0.995
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_light_grey",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [170, 170, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.459,
+        0.459,
+        0.459
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_grey",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [100, 100, 100]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.146,
+        0.146,
+        0.146
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_black",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [35, 35, 38]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.019,
+        0.019,
+        0.022
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_brown",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [120, 80, 50]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.214,
+        0.092,
+        0.036
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_red",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [170, 45, 40]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.459,
+        0.03,
+        0.024
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_orange",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [225, 120, 40]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.86,
+        0.214,
+        0.024
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_yellow",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [230, 200, 60]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.904,
+        0.66,
+        0.052
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_lime",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [130, 190, 50]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.255,
+        0.588,
+        0.036
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_green",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [70, 110, 40]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.07,
+        0.178,
+        0.024
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_cyan",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [40, 140, 150]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.024,
+        0.299,
+        0.348
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_light_blue",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [100, 160, 220]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.146,
+        0.401,
+        0.817
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_blue",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [50, 70, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.036,
+        0.07,
+        0.459
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_purple",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [120, 55, 160]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.214,
+        0.044,
+        0.401
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_magenta",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [180, 70, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.521,
+        0.07,
+        0.459
+      ]
+    },
+    {
+      "asset_id": "cloth_woven",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "cloth_pink",
+      "normal_convention": "gl",
+      "notes": "cloth_woven tinted to sRGB [225, 140, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "cloth_woven",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.86,
+        0.299,
+        0.459
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_white",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [240, 240, 240]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.257,
+        1.305,
+        1.348
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_light_grey",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [170, 170, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.58,
+        0.602,
+        0.622
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_grey",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [100, 100, 100]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.184,
+        0.191,
+        0.197
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_black",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [35, 35, 38]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.024,
+        0.025,
+        0.03
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_brown",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [120, 80, 50]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.271,
+        0.12,
+        0.049
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_red",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [170, 45, 40]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.58,
+        0.039,
+        0.033
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_orange",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [225, 120, 40]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.086,
+        0.281,
+        0.033
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_yellow",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [230, 200, 60]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.142,
+        0.865,
+        0.07
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_lime",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [130, 190, 50]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.322,
+        0.771,
+        0.049
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_green",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [70, 110, 40]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.088,
+        0.233,
+        0.033
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_cyan",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [40, 140, 150]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.031,
+        0.393,
+        0.472
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_light_blue",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [100, 160, 220]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.184,
+        0.526,
+        1.107
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_blue",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [50, 70, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.046,
+        0.092,
+        0.622
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_purple",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [120, 55, 160]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.271,
+        0.057,
+        0.544
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_magenta",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [180, 70, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.658,
+        0.092,
+        0.622
+      ]
+    },
+    {
+      "asset_id": "stucco_smooth",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "stucco_pink",
+      "normal_convention": "gl",
+      "notes": "stucco_smooth tinted to sRGB [225, 140, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "stucco_smooth",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.086,
+        0.393,
+        0.622
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_white",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [240, 240, 240]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.378,
+        1.378,
+        1.378
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_light_grey",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [170, 170, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.636,
+        0.636,
+        0.636
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_grey",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [100, 100, 100]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.202,
+        0.202,
+        0.202
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_black",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [35, 35, 38]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.027,
+        0.027,
+        0.031
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_brown",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [120, 80, 50]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.297,
+        0.127,
+        0.05
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_red",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [170, 45, 40]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.636,
+        0.041,
+        0.034
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_orange",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [225, 120, 40]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.191,
+        0.297,
+        0.034
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_yellow",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [230, 200, 60]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.251,
+        0.913,
+        0.071
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_lime",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [130, 190, 50]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.353,
+        0.814,
+        0.05
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_green",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [70, 110, 40]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.097,
+        0.247,
+        0.034
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_cyan",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [40, 140, 150]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.034,
+        0.415,
+        0.482
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_light_blue",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [100, 160, 220]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.202,
+        0.556,
+        1.132
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_blue",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [50, 70, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.05,
+        0.097,
+        0.636
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_purple",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [120, 55, 160]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.297,
+        0.06,
+        0.556
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_magenta",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [180, 70, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.722,
+        0.097,
+        0.636
+      ]
+    },
+    {
+      "asset_id": "clay_glazed",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "clay_pink",
+      "normal_convention": "gl",
+      "notes": "clay_glazed tinted to sRGB [225, 140, 170]: linear(target) / the photo's linear average, clamped to 0..2.",
+      "of": "clay_glazed",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.191,
+        0.415,
+        0.636
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_white_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [240, 240, 240]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_white (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.289,
+        1.1,
+        1.028
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_light_grey_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [170, 170, 170]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_light_grey (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.595,
+        0.508,
+        0.474
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_grey_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [100, 100, 100]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_grey (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.189,
+        0.161,
+        0.15
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_black_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [35, 35, 38]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_black (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.025,
+        0.021,
+        0.023
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_brown_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [120, 80, 50]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_brown (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.278,
+        0.101,
+        0.038
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_red_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [170, 45, 40]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_red (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.595,
+        0.033,
+        0.025
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_orange_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [225, 120, 40]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_orange (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.114,
+        0.237,
+        0.025
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_yellow_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [230, 200, 60]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_yellow (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.171,
+        0.729,
+        0.053
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_lime_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [130, 190, 50]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_lime (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.33,
+        0.65,
+        0.038
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_green_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [70, 110, 40]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_green (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.091,
+        0.197,
+        0.025
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_cyan_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [40, 140, 150]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_cyan (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.031,
+        0.331,
+        0.36
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_light_blue_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [100, 160, 220]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_light_blue (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.189,
+        0.444,
+        0.844
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_blue_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [50, 70, 170]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_blue (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.047,
+        0.077,
+        0.474
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_purple_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [120, 55, 160]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_purple (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.278,
+        0.048,
+        0.415
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_magenta_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [180, 70, 170]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_magenta (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.675,
+        0.077,
+        0.474
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "glass_pink_tint",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [225, 140, 170]: linear(target) / the glass's linear average, clamped to 0..2. The tile glass_pink (build_blocks.py --tinted) is the same tint over the glass art; the material is named _tint so the faces read the tile from the atlas.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        1.114,
+        0.331,
+        0.474
+      ]
+    },
+    {
+      "asset_id": "glass_clear",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "name": "ice_clear",
+      "normal_convention": "gl",
+      "notes": "glass_clear tinted to sRGB [206, 232, 250], a pale blue for clear ice: linear(target) / the glass's linear average, clamped to 0..2. The colour is our choice by eye, not from a source.",
+      "of": "glass_clear",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true,
+      "tint": [
+        0.913,
+        1.019,
+        1.128
+      ]
+    },
+    {
+      "asset_id": "lamp_brass",
+      "files": [],
+      "licence": "CC0-1.0",
+      "licence_url": "https://docs.ambientcg.com/license/",
+      "name": "switch_lamp_brass",
+      "normal_convention": "gl",
+      "notes": "the switch lamp: lamp_brass with no glow of its own; it lights only while charged (block.wesl, the glow mask)",
+      "of": "lamp_brass",
+      "overlay": null,
+      "retrieved": "2026-12-02",
+      "source": "variant",
+      "tileable": true
+    }
+  ],
+  "version": 1
+}

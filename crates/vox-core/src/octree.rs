@@ -43,42 +43,92 @@ fn key_in_range(key: TileKey) -> bool {
     key.iter().all(|k| (-MAX_TILE_KEY..=MAX_TILE_KEY).contains(k))
 }
 
-/// Which block ids are clear (they let light and sight through: glass, liquid, flame).
-/// The tree keeps clear blocks apart from solid ones in [`combine`].
+/// Which block ids are clear (they let light and sight through: glass, liquid, flame), and which
+/// block each counts as in the far field. The tree keeps clear blocks apart from solid ones in
+/// [`combine`].
+///
+/// A shape variant (a stair, a pane) counts as its base block (block-catalogue.md, section 7):
+/// [`Classes::from_palette`] gives it the base's clear flag and the base's id, so a far tile holds
+/// the base and the tree sees no difference between a stair and its block.
 #[derive(Clone, Debug, Default)]
 pub struct Classes {
     /// `clear[id - 1]` for each block id from 1 up.
     clear: Vec<bool>,
+    /// `base[id - 1]`: the id of the block that `id` counts as. Empty, or an id past the table,
+    /// counts as itself.
+    base: Vec<u16>,
 }
 
 impl Classes {
     /// `clear[i]` says whether block id `i + 1` is clear.
     pub fn new(clear: Vec<bool>) -> Self {
-        Classes { clear }
+        Classes { clear, base: Vec::new() }
     }
 
     /// No clear blocks at all (tests).
     pub fn all_solid() -> Self {
-        Classes { clear: Vec::new() }
+        Classes { clear: Vec::new(), base: Vec::new() }
     }
 
     /// Reads the `blocks` array of `data/blocks.json` in order (id = index + 1), taking
-    /// `glass`, `liquid` and `flame` as the clear flags.
+    /// `glass`, `liquid` and `flame` as the clear flags. The palette has no shape variants here,
+    /// so a variant's id, past the table, is solid; [`Classes::from_palette`] takes a palette that
+    /// has them.
     pub fn from_blocks_json(text: &str) -> Result<Self, String> {
         let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let blocks = v
             .get("blocks")
             .and_then(|b| b.as_array())
             .ok_or("the palette has no blocks array")?;
-        let clear = blocks
-            .iter()
-            .map(|b| {
-                ["glass", "liquid", "flame"]
-                    .iter()
-                    .any(|flag| b.get(flag).and_then(|f| f.as_bool()).unwrap_or(false))
-            })
-            .collect();
-        Ok(Classes { clear })
+        let clear = blocks.iter().map(is_clear_entry).collect();
+        Ok(Classes { clear, base: Vec::new() })
+    }
+
+    /// The classes of a whole palette: `names[i]` is block `i + 1`, as the server builds it (the
+    /// base names of `blocks_json` in order, then the shape variants). `blocks_json` is
+    /// `data/blocks.json`. A variant takes its base's clear flag and counts as its base's id; a
+    /// name the palette does not know as a variant keeps its own flags. Ids past the palette are
+    /// solid, as with [`Classes::from_blocks_json`].
+    pub fn from_palette(names: &[String], blocks_json: &str) -> Result<Self, String> {
+        let v: serde_json::Value = serde_json::from_str(blocks_json).map_err(|e| e.to_string())?;
+        let blocks = v
+            .get("blocks")
+            .and_then(|b| b.as_array())
+            .ok_or("the palette has no blocks array")?;
+        // the first entry with a name wins, as the palette's own reader takes it
+        let mut flag_of: HashMap<&str, bool> = HashMap::new();
+        let mut bases: Vec<String> = Vec::new();
+        for b in blocks {
+            if let Some(name) = b.get("name").and_then(|n| n.as_str())
+                && !flag_of.contains_key(name)
+            {
+                flag_of.insert(name, is_clear_entry(b));
+                bases.push(name.to_string());
+            }
+        }
+        let id_of: HashMap<&str, u16> = names.iter().enumerate().map(|(i, n)| (n.as_str(), (i + 1) as u16)).collect();
+        let mut clear = Vec::with_capacity(names.len());
+        let mut base = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            // a base block's own name is its own base; a variant's base is the one it was made from
+            let own = if flag_of.contains_key(name.as_str()) {
+                name.as_str()
+            } else {
+                crate::shape::base_of_any(name, &bases).unwrap_or(name.as_str())
+            };
+            clear.push(flag_of.get(own).copied().unwrap_or(false));
+            base.push(id_of.get(own).copied().unwrap_or((i + 1) as u16));
+        }
+        Ok(Classes { clear, base })
+    }
+
+    /// The id a block counts as in far tiles: its base's id for a variant, itself otherwise.
+    /// Air stays air.
+    pub fn base(&self, id: u16) -> u16 {
+        if id == 0 {
+            return 0;
+        }
+        self.base.get(usize::from(id) - 1).copied().unwrap_or(id)
     }
 
     /// Clear blocks are not solid. Air (0) and ids past the table are not clear.
@@ -90,6 +140,13 @@ impl Classes {
     pub fn is_solid(&self, id: u16) -> bool {
         id != 0 && !self.is_clear(id)
     }
+}
+
+/// Whether a `data/blocks.json` entry is clear: its `glass`, `liquid` or `flame` flag is set.
+fn is_clear_entry(b: &serde_json::Value) -> bool {
+    ["glass", "liquid", "flame"]
+        .iter()
+        .any(|flag| b.get(flag).and_then(|f| f.as_bool()).unwrap_or(false))
 }
 
 /// One node: its representative block, which children exist, and their indices.
@@ -148,6 +205,8 @@ fn combine(reps: [u16; 8], classes: &Classes) -> u16 {
 
 /// A depth-9 cell from its 8 blocks: (representative block, mask). Full cells are marked 0xFF.
 fn leaf_value(blocks: [u16; 8], classes: &Classes) -> (u16, u8) {
+    // a variant counts as its base, so a cell of stairs and planks is one cell of planks
+    let blocks = blocks.map(|b| classes.base(b));
     if blocks[0] != 0 && blocks.iter().all(|&b| b == blocks[0]) {
         (blocks[0], 0xFF)
     } else {
@@ -996,6 +1055,48 @@ mod tests {
         assert!(!c.is_solid(0));
         assert!(!c.is_clear(999), "ids past the table are not clear");
         assert!(c.is_solid(999));
+    }
+
+    /// A shape variant counts as its base in a far tile (block-catalogue.md, section 7): a stair in
+    /// a cube of planks gives the same tile as planks, and a cube of panes is the cube of glass
+    /// they are made of, still clear.
+    #[test]
+    fn a_variant_counts_as_its_base_in_a_tile() {
+        let text = include_str!("../../../data/blocks.json");
+        let shapes = include_str!("../../../data/shapes.json");
+        let names = crate::palette_names_with(text, shapes).unwrap();
+        let c = Classes::from_palette(&names, text).unwrap();
+        let id = |name: &str| names.iter().position(|n| n == name).unwrap() as u16 + 1;
+        let (planks, stairs, glass, pane) = (id("planks"), id("planks_stairs_n_bottom"), id("glass"), id("glass_pane"));
+        assert_eq!(c.base(stairs), planks);
+        assert_eq!(c.base(pane), glass);
+        assert_eq!(c.base(0), 0, "air stays air");
+        assert!(c.is_solid(stairs), "a stair is solid like its planks");
+        assert!(c.is_clear(pane), "a pane is clear like its glass");
+        assert!(c.is_solid(id("stone")), "a base block keeps its own class");
+        // a cube of `block` (chunk rows 0..=3 hold y 0..64), with `one` at its middle
+        let cube = |block: u16, one: Option<u16>| {
+            let mut w = world();
+            for x in 100..164 {
+                for z in 100..164 {
+                    for y in 0..64 {
+                        w.set([x, y, z], block);
+                    }
+                }
+            }
+            if let Some(b) = one {
+                w.set([130, 30, 130], b);
+            }
+            Tile::build([0, 0, 0], |k| w.chunk(k), 0..=3, &c)
+        };
+        assert_eq!(cube(planks, Some(stairs)).encode(9), cube(planks, None).encode(9));
+        assert_eq!(cube(planks, Some(stairs)).lookup([130, 30, 130]), planks);
+        assert_eq!(cube(pane, None).encode(9), cube(glass, None).encode(9));
+        assert_eq!(cube(pane, None).lookup([130, 30, 130]), glass, "a pane cube reads as glass");
+        // the old constructor has no variants: one past its table is solid, as before
+        let old = Classes::from_blocks_json(text).unwrap();
+        assert_eq!(old.base(stairs), stairs);
+        assert!(old.is_solid(stairs));
     }
 
     /// `count` random edits to the hill world, each made in `w` and in `tile`.

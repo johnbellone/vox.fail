@@ -56,20 +56,23 @@ name, and two packs can both have a `brick`. A world refuses a list that names o
 **Decision:** every pack a world has ever required gets its own id range, recorded in the world,
 never reused.
 
-1. **Base:** ids 1 to 255 belong to the base (0 is air). Today the base uses 1 to 25
-   (`data/blocks.json:4-28`). A base list past 255 blocks is refused.
-2. **Ranges:** a pack's range is 255 ids wide and starts at `256 + 255 * k`, where `k` counts the
+1. **Base:** ids 1 to 2047 belong to the base (0 is air). The base is the expanded palette a world
+   uses: the blocks in `data/blocks.json`, then every shape variant after them (`palette_names_with`;
+   block-catalogue.md, section 7). The ids past its names
+   are holes the base reserves. A base list past 2047 names is refused.
+2. **Ranges:** a pack's range is 255 ids wide and starts at `2048 + 255 * k`, where `k` counts the
    packs the world has reserved so far. The range is fixed when the pack is first required.
-3. **Cap:** 64 ranges per world, ever. The highest id is `255 + 64 * 255 = 16,575`, far under
-   `u16::MAX` (chunks keep `u16` ids, `crates/vox-core/src/world.rs:58-68`).
+3. **Cap:** 64 ranges per world, ever. The highest id is `2047 + 64 * 255 = 18,367`, under
+   `u16::MAX` (chunks keep `u16` ids, `crates/vox-core/src/world.rs:58-68`); `vox_core::pack` checks
+   this at compile time.
 4. **Inside a range** blocks take ids in the pack's `blocks.json` order, from the range's start.
 
 | Ids | Source |
 | --- | --- |
 | 0 | air |
-| 1 to 25 | base blocks (26 to 255 reserved for the base) |
-| 256 to 510 | pack `cave-stone`, five blocks used |
-| 511 to 765 | pack `lunar-dust`, three blocks used |
+| 1 to 2047 | base blocks: the expanded palette (the ids past its names are holes) |
+| 2048 to 2302 | pack `cave-stone`, five blocks used |
+| 2303 to 2557 | pack `lunar-dust`, three blocks used |
 
 - **Adding** a pack appends a range. **Removing** one leaves its range reserved: its cells keep
   their ids and draw as a visible "missing block" (g). **Re-adding** it reuses its own range.
@@ -401,6 +404,9 @@ triggers have the world's rights (scripting.md, "Authority").
   two paths and **fetches and verifies them** like every file in the pack (size and SHA-256), so
   its store matches `pack.json`. It never runs them: a script runs only on a world server.
 - A moderator reads the scripts as part of review (h).
+
+A world cannot use content packs and signed packs (signed-packs.md) that add blocks together: the
+server refuses to open it, because both would claim the same block ids.
 
 ## Decisions on review
 

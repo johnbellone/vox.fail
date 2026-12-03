@@ -23,6 +23,7 @@
 //! answered with [`ToClient::EntityDone`] to its sender only.
 
 use crate::entity::{Component, EntityId, EntityWhy};
+use crate::signed_pack::PackUse;
 use crate::travel::{DoorState, Frame, Motion};
 use crate::state::StateChange;
 use crate::world::{Bounds, Cell, ChunkKey, Why};
@@ -44,7 +45,10 @@ use serde::{Deserialize, Serialize};
 /// `ToClient::Prepare`, of `PackSource`s, which changes their encoding, so this is a hard bump;
 /// docs/design/content-packs.md section f); 16: respawning
 /// (`ToServer::Respawn`; ADR 0008); 17: Component::Trigger, ToServer::Use, EntityWhy::NoSuchScript;
-/// scripting, ADR 0003.
+/// scripting, ADR 0003; and the block catalogue and signed packs: `Welcome` carries the world's
+/// signed packs (`ToClient::Welcome`'s `signed_packs`; docs/design/signed-packs.md section 6),
+/// `ToServer::UseBlock` (a lever, door or button used; docs/design/block-catalogue.md section 8),
+/// the reserved players [`CIRCUIT_PLAYER`], [`REACTION_PLAYER`] and [`SCRIPT_PLAYER`], and `state::Kind::Charged`.
 pub const PROTOCOL: u32 = 17;
 
 /// The player number of the edits fire makes (a block burnt, a leaf gone to air). No real player
@@ -52,6 +56,15 @@ pub const PROTOCOL: u32 = 17;
 /// Not `u32::MAX`: that is the server's number for a watcher (who is no player), so it must not
 /// be taken for one.
 pub const FIRE_PLAYER: u32 = u32::MAX - 1;
+/// The player number of the edits a circuit makes (a door swapped open or shut by a lever's
+/// network). Logged as "circuit". Like [`FIRE_PLAYER`], no real player has it.
+pub const CIRCUIT_PLAYER: u32 = u32::MAX - 2;
+/// The player number of the edits a reaction makes (a block burnt by a rule in
+/// `data/reactions.json`). Logged as "reaction". Like [`FIRE_PLAYER`], no real player has it.
+pub const REACTION_PLAYER: u32 = u32::MAX - 3;
+/// The player number of the edits a script makes (docs/design/scripting.md). Logged under the
+/// script's name. Like [`FIRE_PLAYER`], no real player has it.
+pub const SCRIPT_PLAYER: u32 = u32::MAX - 4;
 /// Most [`StateChange`]s in one [`ToClient::State`]. The receivers' cap: a longer one is refused
 /// whole. (At most 13 bytes an entry, so this stays under [`MAX_MESSAGE`].)
 pub const MAX_STATE_CHANGES: usize = 4096;
@@ -61,7 +74,7 @@ pub const MAX_STATE_CHANGES: usize = 4096;
 /// whole. (A [`PackRef`] is at most about 140 bytes and a [`PackSource`] about 110, so this stays
 /// far under [`MAX_MESSAGE`].)
 pub const MAX_PACKS: usize = 16;
-/// Ids in the base's range: 0 is air, 1 to 255 are base blocks (content-packs.md section c).
+/// Ids in the base's range: 0 is air, 1 to 2047 are base blocks, the expanded palette (content-packs.md section c).
 /// The same numbers as [`crate::pack`], which owns them.
 pub const PACK_BASE_IDS: u32 = crate::pack::offset(0) as u32;
 /// Ids in one pack's range.
@@ -80,7 +93,7 @@ pub struct PackRef {
     pub version: String,
     /// BLAKE3-256 of the pack's `pack.json` bytes: 64 lowercase hex
     pub blake3: String,
-    /// the first server id of the pack's range: `256 + 255 * k` for `k` below [`MAX_PACK_RANGES`];
+    /// the first server id of the pack's range: `2048 + 255 * k` for `k` below [`MAX_PACK_RANGES`];
     /// 0 exactly when `count` is 0 (a pack that adds no blocks has no range to name)
     pub offset: u16,
     /// how many ids from `offset` the pack uses, 1 to [`PACK_RANGE`]; 0 for a pack of props alone
@@ -177,6 +190,12 @@ pub struct PlotRect {
 /// plot's `lo` corner is not past its `hi` corner.
 pub fn sane_rights(plots: &[PlotRect]) -> bool {
     plots.len() <= MAX_RIGHTS_PLOTS && plots.iter().all(|p| p.x0 <= p.x1 && p.z0 <= p.z1)
+}
+
+/// Whether a [`ToClient::Welcome`]'s packs are ones to use: at most [`crate::signed_pack::MAX_WORLD_PACKS`]
+/// and each one passing [`PackUse::check`] (the receivers' cap; a list that fails is refused whole).
+pub fn sane_signed_packs(packs: &[PackUse]) -> bool {
+    crate::signed_pack::check_uses(packs).is_ok()
 }
 
 /// The most chunks of full detail a client may ask for round it, before the world's own limit
@@ -295,6 +314,10 @@ pub enum ToServer {
     /// the sender and the sender's use rate, then raises a `use` event for each trigger on it
     /// (docs/design/scripting.md, Wire). Added last, so older messages keep their numbers.
     Use { prop: EntityId },
+    /// Use the block at `cell`, which the client says is block `id` (protocol 17): flip a lever,
+    /// open a door, press a button. The server checks reach, rights and that the block is usable
+    /// there. Added last, so older messages keep their numbers.
+    UseBlock { id: u16, cell: Cell },
 }
 
 /// A player's view: see [`ToServer::View`].
@@ -344,6 +367,10 @@ pub enum ToClient {
         settings: String,
         /// the name you go by here (from your sign-in, when the world checks it)
         name: String,
+        /// the world's packs, resolved by the server: the versions and files every player uses.
+        /// At most [`crate::signed_pack::MAX_WORLD_PACKS`]; see [`sane_signed_packs`]. Added last, so older
+        /// messages keep their numbers.
+        signed_packs: Vec<PackUse>,
     },
     Chunk { key: ChunkKey, version: u32, data: Vec<u8> },
     /// All the chunks have been sent.
@@ -463,7 +490,7 @@ mod tests {
     use crate::entity::{Axis, Dest, Portal, Spawn};
 
     fn pack(id: &str, k: u16) -> PackRef {
-        PackRef { id: id.into(), version: "1.0.0".into(), blake3: "ab".repeat(32), offset: 256 + 255 * k, count: 5 }
+        PackRef { id: id.into(), version: "1.0.0".into(), blake3: "ab".repeat(32), offset: crate::pack::offset(k as usize) as u16, count: 5 }
     }
 
     fn source(id: &str) -> PackSource {
@@ -486,6 +513,10 @@ mod tests {
                 spawn: [0.5, 0.0, 0.5],
                 settings: r#"{"sky":"void"}"#.into(),
                 name: "Sam".into(),
+                signed_packs: vec![
+                    PackUse { name: "vox".into(), publisher: "ab".repeat(32), version: 3, id: "cd".repeat(32), urls: vec!["https://vox.fail/packs".into()] },
+                    PackUse { name: "acme-castle".into(), publisher: "01".repeat(32), version: 1, id: "23".repeat(32), urls: vec![] },
+                ],
             },
             ToClient::Chunk { key: ChunkKey([-1, 0, 2]), version: 9, data: vec![1, 2, 3] },
             ToClient::Ready,
@@ -554,6 +585,8 @@ mod tests {
             ToServer::Fill { id: 12, min: [0, 0, 0], max: [7, 3, 7], block: 4, mode: FillMode::Replace { from: 2 } },
             ToServer::Respawn,
             ToServer::Use { prop: EntityId(12) },
+            ToServer::UseBlock { id: 65535, cell: [-3, 0, 12] },
+            ToServer::UseBlock { id: 1, cell: [0, 0, 0] },
         ];
         for m in msgs {
             assert_eq!(decode::<ToServer>(&encode(&m)).unwrap(), m);
@@ -654,6 +687,7 @@ mod tests {
         assert_eq!(encode(&ToServer::Respawn)[0], 13);
         assert_eq!(encode(&ToServer::Use { prop: EntityId(0) })[0], 14);
         assert_eq!(encode(&ToClient::Packs { required: vec![] })[0], 24);
+        assert_eq!(encode(&ToServer::UseBlock { id: 0, cell: [0; 3] })[0], 15);
     }
 
     #[test]
@@ -679,16 +713,16 @@ mod tests {
         bad(&|p| p.blake3 = "AB".repeat(32));
         bad(&|p| p.blake3 = "zz".repeat(32));
         bad(&|p| p.offset = 0);
-        bad(&|p| p.offset = 255);
-        bad(&|p| p.offset = 257);
-        bad(&|p| p.offset = 256 + 255 * 64);
+        bad(&|p| p.offset = PACK_BASE_IDS as u16 - 1);
+        bad(&|p| p.offset = PACK_BASE_IDS as u16 + 1);
+        bad(&|p| p.offset = crate::pack::offset(64) as u16);
         bad(&|p| p.offset = u16::MAX);
         bad(&|p| p.count = 256);
         // a pack with no blocks: offset 0 and count 0 together, never one without the other
         bad(&|p| p.count = 0);
         let props_only = PackRef { offset: 0, count: 0, ..good.clone() };
         assert!(props_only.valid());
-        assert!(!PackRef { offset: 256, ..props_only.clone() }.valid(), "a range with no blocks");
+        assert!(!PackRef { offset: crate::pack::offset(0) as u16, ..props_only.clone() }.valid(), "a range with no blocks");
         assert!(!PackRef { offset: 0, count: 1, ..props_only.clone() }.valid(), "blocks with no range");
         assert!(!PackRef { offset: 1, ..props_only }.valid());
     }
@@ -762,6 +796,111 @@ mod tests {
         // a typical PackRef is under 100 bytes; the longest allowed is about 140
         assert!(encode(&pack("cave-stone", 0)).len() < 100);
         assert!(encode(&source("cave-stone")).len() < 100);
+    }
+
+    #[test]
+    fn reserved_players_are_distinct_and_not_the_watchers() {
+        assert_eq!(CIRCUIT_PLAYER, u32::MAX - 2);
+        assert_eq!(REACTION_PLAYER, u32::MAX - 3);
+        assert_eq!(SCRIPT_PLAYER, u32::MAX - 4);
+        let reserved = [FIRE_PLAYER, CIRCUIT_PLAYER, REACTION_PLAYER, SCRIPT_PLAYER];
+        for (i, a) in reserved.iter().enumerate() {
+            assert_ne!(*a, u32::MAX, "u32::MAX is the watchers' number");
+            for b in &reserved[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn protocol_is_17_and_welcome_carries_signed_packs() {
+        assert_eq!(PROTOCOL, 17);
+        let pack = |i: usize| PackUse {
+            name: format!("pack-{i}"),
+            publisher: "ab".repeat(32),
+            version: 2,
+            id: "cd".repeat(32),
+            urls: vec!["https://example.org/packs".into()],
+        };
+        let two = ToClient::Welcome {
+            you: 1,
+            world: "yard".into(),
+            palette: vec![],
+            block_size: crate::BLOCK_M,
+            bounds: Bounds::default(),
+            spawn: [0.0; 3],
+            settings: "{}".into(),
+            name: "Sam".into(),
+            signed_packs: vec![pack(1), pack(2)],
+        };
+        let bytes = encode(&two);
+        let ToClient::Welcome { signed_packs: packs, .. } = decode::<ToClient>(&bytes).unwrap() else { panic!("not a Welcome") };
+        assert_eq!(packs, vec![pack(1), pack(2)]);
+        // the packs are the last field, so a Welcome's first bytes are as before
+        assert_eq!(bytes[0], 0);
+    }
+
+    #[test]
+    fn welcome_packs_are_capped_and_held_to_the_pack_rules() {
+        let pack = PackUse {
+            name: "vox".into(),
+            publisher: "ab".repeat(32),
+            version: 2,
+            id: "cd".repeat(32),
+            urls: vec!["https://example.org/packs".into()],
+        };
+        assert!(sane_signed_packs(&[]));
+        let many = |n: usize| -> Vec<PackUse> { (0..n).map(|i| PackUse { name: format!("vox-p{i}"), ..pack.clone() }).collect() };
+        assert!(sane_signed_packs(&many(crate::signed_pack::MAX_WORLD_PACKS)));
+        assert!(!sane_signed_packs(&many(crate::signed_pack::MAX_WORLD_PACKS + 1)));
+        assert!(!sane_signed_packs(&[pack.clone(), pack.clone()]), "a name twice is refused");
+        assert!(!sane_signed_packs(&[PackUse { urls: vec!["http://example.org/packs".into()], ..pack.clone() }]), "http is refused");
+        assert!(!sane_signed_packs(&[PackUse { publisher: "AB".repeat(32), ..pack.clone() }]), "keys are lower-case hex");
+        assert!(!sane_signed_packs(&[PackUse { id: "cd".repeat(31), ..pack.clone() }]), "an id is 64 hex digits");
+        assert!(!sane_signed_packs(&[PackUse { name: "Vox".into(), ..pack.clone() }]), "names are checked");
+        assert!(!sane_signed_packs(&[PackUse { urls: vec![format!("https://a.org/{}", "x".repeat(300))], ..pack.clone() }]), "urls are capped in length");
+        // the largest list a server may send stays a frame
+        let url = format!("https://{}", "a".repeat(248));
+        let big = PackUse { urls: vec![url; crate::signed_pack::MAX_REF_URLS], ..pack.clone() };
+        let welcome = ToClient::Welcome {
+            you: 0,
+            world: String::new(),
+            palette: vec![],
+            block_size: crate::BLOCK_M,
+            bounds: Bounds::default(),
+            spawn: [0.0; 3],
+            settings: String::new(),
+            name: String::new(),
+            signed_packs: vec![big; crate::signed_pack::MAX_WORLD_PACKS],
+        };
+        let bytes = encode(&welcome);
+        assert!(bytes.len() < MAX_MESSAGE, "a full Welcome is {} bytes", bytes.len());
+        assert_eq!(decode::<ToClient>(&bytes).unwrap(), welcome);
+    }
+
+    #[test]
+    fn a_welcome_with_the_full_palette_fits_one_message() {
+        // the palette a world sends is the base names and every shape variant, in id order (the
+        // same list the server and the client build from data/blocks.json and data/shapes.json)
+        let names = crate::palette_names_with(include_str!("../../../data/blocks.json"), include_str!("../../../data/shapes.json")).unwrap();
+        let welcome = |palette: Vec<String>| ToClient::Welcome {
+            you: 0,
+            world: "void".into(),
+            palette,
+            block_size: crate::BLOCK_M,
+            bounds: Bounds::default(),
+            spawn: [0.0; 3],
+            settings: String::new(),
+            name: String::new(),
+            signed_packs: vec![],
+        };
+        // n copies of the names, each copy's names told apart by a suffix
+        let copies = |n: usize| -> Vec<String> { (0..n).flat_map(|k| names.iter().map(move |name| format!("{name}_{k}"))).collect() };
+        let real = encode(&welcome(names.clone())).len();
+        assert!(real < MAX_MESSAGE, "the full palette ({} names) is {real} bytes", names.len());
+        // room to spare: twice the expanded palette
+        let twice = encode(&welcome(copies(2))).len();
+        assert!(twice < MAX_MESSAGE, "twice the palette ({} names) is {twice} bytes", names.len() * 2);
     }
 
     #[test]

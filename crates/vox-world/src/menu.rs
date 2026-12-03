@@ -21,6 +21,7 @@ use crate::{
     blocks::Blocks,
     client::WorldClient,
     hud::{BlockIcons, pretty},
+    wheel::{PropMenu, hidden_names},
     input::{
         Action, ActiveDevice, Actions, InputSettings, UiMode,
         bindings::{self, Bindings, Input},
@@ -64,6 +65,10 @@ pub struct Menus {
     capture: Option<Capture>,
     /// the choice that had focus on each screen, to come back to it
     last: Vec<(Screen, Choice)>,
+    /// the page of props the Blocks screen shows
+    prop_page: usize,
+    /// the page of blocks the Blocks screen shows
+    block_page: usize,
 }
 
 impl Menus {
@@ -123,6 +128,12 @@ pub enum Choice {
     Mute(u32),
     /// put this block in your hand (the current quick slot)
     Block(u16),
+    /// put this prop in your hand, as the block wheel's Props sector does (the Blocks screen)
+    Prop(usize),
+    /// step the Blocks screen's props by this many pages
+    PropPage(i8),
+    /// step the Blocks screen's blocks by this many pages
+    BlockPage(i8),
     /// make this quick slot the current one
     Slot(usize),
     /// step the emote in this slot of the emote wheel through the character's clips
@@ -173,6 +184,16 @@ fn text(s: impl Into<String>, style: &HintStyle, size: f32, colour: Color) -> im
     (
         Text::new(s),
         TextFont { font: style.font.clone().into(), font_size: bevy::text::FontSize::Px(size), ..default() },
+        TextColor(colour),
+        pixel_shadow(),
+    )
+}
+
+/// A screen's title: the condensed display face, big.
+fn title(s: impl Into<String>, style: &HintStyle, size: f32, colour: Color) -> impl Bundle {
+    (
+        Text::new(s),
+        TextFont { font: style.title.clone().into(), font_size: bevy::text::FontSize::Px(size), ..default() },
         TextColor(colour),
         pixel_shadow(),
     )
@@ -236,6 +257,9 @@ pub fn open_close(
 
 // ---- drawing
 
+/// The voice and emote settings and the props, for `build`: one parameter, to stay within Bevy's sixteen.
+type Extra<'w> = (Option<Res<'w, VoiceSettings>>, Option<Res<'w, EmoteSettings>>, Option<ResMut<'w, PropMenu>>);
+
 #[allow(clippy::too_many_arguments)]
 fn build(
     mut commands: Commands,
@@ -245,8 +269,7 @@ fn build(
     active: Res<ActiveDevice>,
     bindings: Res<Bindings>,
     settings: Res<InputSettings>,
-    // voice and the emotes, in one parameter to stay within Bevy's sixteen
-    extra: (Option<Res<VoiceSettings>>, Option<Res<EmoteSettings>>),
+    extra: Extra,
     w: Res<WorldClient>,
     blocks: Res<Blocks>,
     assets: Res<AssetServer>,
@@ -256,7 +279,7 @@ fn build(
     choices: Query<(Entity, &Choice)>,
     mut seen: Local<Seen>,
 ) {
-    let (voice, emotes) = extra;
+    let (voice, emotes, mut props) = extra;
     // the controls screen shows the device in use: redraw when it changes
     let device_changed = seen.device != Some(active.generation);
     seen.device = Some(active.generation);
@@ -333,7 +356,7 @@ fn build(
             BorderColor::all(EDGE),
         ))
         .with_children(|panel| {
-            panel.spawn(text(screen.title(), &style, 18.0, INK));
+            panel.spawn(title(screen.title(), &style, 34.0, INK));
             match screen {
                 Screen::Pause => {
                     for (label, c) in [
@@ -349,7 +372,7 @@ fn build(
                         let e = panel
                             .spawn(choice(c, Node { width: Val::Px(260.0), ..button_node() }))
                             .with_children(|b| {
-                                b.spawn(text(label, &style, 12.0, INK));
+                                b.spawn(text(label, &style, 18.0, INK));
                             })
                             .id();
                         note(e, c);
@@ -378,7 +401,7 @@ fn build(
                                             ..default()
                                         })
                                         .with_children(|row| {
-                                            row.spawn(text(a.label(), &style, 10.0, INK));
+                                            row.spawn(text(a.label(), &style, 15.0, INK));
                                             let c = Choice::Bind(*a);
                                             let e = row
                                                 .spawn(choice(c, Node { min_width: Val::Px(120.0), padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)), ..button_node() }))
@@ -387,7 +410,7 @@ fn build(
                                                     match hints::cap_for(*a, device, &bindings, &settings) {
                                                         Some(cap) => hints::spawn_cap(b, cap, &style, 20.0),
                                                         None => {
-                                                            b.spawn(text("-", &style, 10.0, QUIET));
+                                                            b.spawn(text("-", &style, 15.0, QUIET));
                                                         }
                                                     }
                                                 })
@@ -398,23 +421,23 @@ fn build(
                                 });
                             }
                         });
-                    panel.spawn((text("", &style, 10.0, Color::srgb(1.0, 0.85, 0.4)), CaptureNote));
+                    panel.spawn((text("", &style, 15.0, Color::srgb(1.0, 0.85, 0.4)), CaptureNote));
                     let e = panel
                         .spawn(choice(Choice::ResetAll, button_node()))
                         .with_children(|b| {
-                            b.spawn(text("Reset all to defaults", &style, 10.0, INK));
+                            b.spawn(text("Reset all to defaults", &style, 15.0, INK));
                         })
                         .id();
                     note(e, Choice::ResetAll);
                 }
                 Screen::Settings | Screen::Voice | Screen::Emotes => {
                     let rows: Vec<Row> = if screen == Screen::Emotes {
-                        panel.spawn(text("The emote wheel: hold the right bumper, or G. Kept on this device.", &style, 9.0, QUIET));
+                        panel.spawn(text("The emote wheel: hold B, or D-pad left on a controller. Kept on this device.", &style, 14.0, QUIET));
                         emotes.as_deref().map(emote_rows).unwrap_or_default()
                     } else if screen == Screen::Voice {
                         if let Some(line) = voice_browser_line(cfg!(target_arch = "wasm32")) {
                             // the browser has no voice yet, so the line is all it shows
-                            panel.spawn(text(line, &style, 10.0, INK));
+                            panel.spawn(text(line, &style, 15.0, INK));
                             Vec::new()
                         } else {
                             let mut rows = voice.as_deref().map(voice_rows).unwrap_or_default();
@@ -456,18 +479,18 @@ fn build(
                                 ..default()
                             })
                             .with_children(|row| {
-                                row.spawn(text(label, &style, 10.0, INK));
+                                row.spawn(text(label, &style, 15.0, INK));
                                 row.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(8.0), align_items: AlignItems::Center, ..default() })
                                     .with_children(|right| {
                                         let n = buttons.len();
                                         for (i, (c, l)) in buttons.into_iter().enumerate() {
                                             if i == 1 && n == 2 {
-                                                right.spawn((text(value.clone(), &style, 10.0, INK), Node { min_width: Val::Px(56.0), ..default() }));
+                                                right.spawn((text(value.clone(), &style, 15.0, INK), Node { min_width: Val::Px(56.0), ..default() }));
                                             }
                                             let e = right
                                                 .spawn(choice(c, Node { min_width: Val::Px(56.0), ..button_node() }))
                                                 .with_children(|b| {
-                                                    b.spawn(text(l, &style, 10.0, INK));
+                                                    b.spawn(text(l, &style, 15.0, INK));
                                                 })
                                                 .id();
                                             note(e, c);
@@ -476,18 +499,21 @@ fn build(
                             });
                     }
                     if screen == Screen::Voice && roster.is_empty() && voice_browser_line(cfg!(target_arch = "wasm32")).is_none() {
-                        panel.spawn(text("Nobody else is here.", &style, 10.0, QUIET));
+                        panel.spawn(text("Nobody else is here.", &style, 15.0, QUIET));
                     }
                 }
                 Screen::Inventory => {
-                    panel.spawn(text("Choose a block to put in your hand. Every block is yours to build with.", &style, 9.0, QUIET));
-                    // the same blocks as the All blocks wheel: not water, and no hole of a pack's range
-                    let ids: Vec<u16> = crate::wheel::all_blocks(&w);
+                    panel.spawn(text("Choose a block to put in your hand. Every block is yours to build with.", &style, 14.0, QUIET));
+                    // a page of blocks at a time, as the props have: a full grid runs off the panel at 1280x720
+                    let ids = inventory_ids(&w, &blocks);
                     let per_row = 9;
+                    let pages = pages_of(ids.len(), BLOCKS_PER_PAGE);
+                    let page = menus.block_page.min(pages - 1);
+                    let shown: Vec<u16> = ids.iter().skip(page * BLOCKS_PER_PAGE).take(BLOCKS_PER_PAGE).copied().collect();
                     panel
                         .spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(4.0), ..default() })
                         .with_children(|grid| {
-                            for row in ids.chunks(per_row) {
+                            for row in shown.chunks(per_row) {
                                 grid.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
                                     for id in row {
                                         let c = Choice::Block(*id);
@@ -495,8 +521,8 @@ fn build(
                                         let e = r
                                             .spawn(choice(c, Node { width: Val::Px(52.0), height: Val::Px(52.0), padding: UiRect::all(Val::Px(5.0)), ..button_node() }))
                                             .with_children(|b| {
-                                                if let Some(h) = icon {
-                                                    b.spawn((ImageNode::new(h), Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
+                                                if let Some((h, tint)) = icon {
+                                                    b.spawn((ImageNode { color: tint, ..ImageNode::new(h) }, Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
                                                 }
                                             })
                                             .id();
@@ -505,7 +531,20 @@ fn build(
                                 });
                             }
                         });
-                    panel.spawn(text("Quick blocks (the top of the block wheel; the number keys)", &style, 10.0, QUIET));
+                    if pages > 1 {
+                        panel.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(8.0), ..default() }).with_children(|r| {
+                            let prev = r.spawn(choice(Choice::BlockPage(-1), button_node())).with_children(|b| {
+                                b.spawn(text("Previous page", &style, 15.0, INK));
+                            }).id();
+                            note(prev, Choice::BlockPage(-1));
+                            r.spawn(text(format!("Blocks, page {} of {}", page + 1, pages), &style, 15.0, QUIET));
+                            let next = r.spawn(choice(Choice::BlockPage(1), button_node())).with_children(|b| {
+                                b.spawn(text("Next page", &style, 15.0, INK));
+                            }).id();
+                            note(next, Choice::BlockPage(1));
+                        });
+                    }
+                    panel.spawn(text("The hotbar: 1 to 9 pick a block. The bumpers (LB, RB) step through them.", &style, 15.0, QUIET));
                     panel.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
                         for i in 0..9 {
                             let c = Choice::Slot(i);
@@ -517,16 +556,53 @@ fn build(
                                     Outline::new(Val::Px(2.0), Val::Px(2.0), if picked { Color::WHITE } else { Color::NONE }),
                                 ))
                                 .with_children(|b| {
-                                    if let Some(h) = icon {
-                                        b.spawn((ImageNode::new(h), Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
+                                    if let Some((h, tint)) = icon {
+                                        b.spawn((ImageNode { color: tint, ..ImageNode::new(h) }, Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
                                     }
                                 })
                                 .id();
                             note(e, c);
                         }
                     });
-                    let name = w.hotbar().get(w.slot).map(|b| pretty(w.block_name(*b))).unwrap_or_default();
-                    panel.spawn(text(format!("In your hand: {name}"), &style, 10.0, INK));
+                    // the props, as the block wheel's Props sector gave them: a page at a time, in hand the same way
+                    let list = props.as_deref_mut().map(|p| { p.refresh(); p.props.clone() }).unwrap_or_default();
+                    if !list.is_empty() {
+                        let pages = pages_of(list.len(), PROPS_PER_PAGE);
+                        let page = menus.prop_page.min(pages - 1);
+                        panel.spawn(text(format!("Props, page {} of {}: put one in your hand", page + 1, pages), &style, 15.0, QUIET));
+                        panel
+                            .spawn(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, column_gap: Val::Px(4.0), row_gap: Val::Px(4.0), width: Val::Px(3.0 * 150.0 + 8.0), ..default() })
+                            .with_children(|r| {
+                                for (k, p) in list.iter().enumerate().skip(page * PROPS_PER_PAGE).take(PROPS_PER_PAGE) {
+                                    let c = Choice::Prop(k);
+                                    let e = r
+                                        .spawn(choice(c, Node { width: Val::Px(150.0), ..button_node() }))
+                                        .with_children(|b| {
+                                            b.spawn(text(p.name.clone(), &style, 15.0, INK));
+                                        })
+                                        .id();
+                                    note(e, c);
+                                }
+                            });
+                        if pages > 1 {
+                            panel.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(8.0), ..default() }).with_children(|r| {
+                                for (c, label) in [(Choice::PropPage(-1), "Previous page"), (Choice::PropPage(1), "Next page")] {
+                                    let e = r
+                                        .spawn(choice(c, button_node()))
+                                        .with_children(|b| {
+                                            b.spawn(text(label, &style, 15.0, INK));
+                                        })
+                                        .id();
+                                    note(e, c);
+                                }
+                            });
+                        }
+                    }
+                    let name = match &w.hand_prop {
+                        Some(p) => p.name.clone(),
+                        None => w.hotbar().get(w.slot).map(|b| pretty(w.block_name(*b))).unwrap_or_default(),
+                    };
+                    panel.spawn(text(format!("In your hand: {name}"), &style, 15.0, INK));
                 }
             }
             // what the buttons do, for the device in use
@@ -718,9 +794,11 @@ fn choose(
     mut voice: Option<ResMut<VoiceSettings>>,
     emotes: (Option<ResMut<EmoteSettings>>, Option<Res<crate::LocalAvatar>>),
     mut w: ResMut<WorldClient>,
+    blocks: Res<Blocks>,
     active: Res<ActiveDevice>,
     time: Res<Time<Real>>,
     mut exit: MessageWriter<AppExit>,
+    props: Option<Res<PropMenu>>,
 ) {
     if *mode != UiMode::Menu || menus.capture.is_some() {
         return;
@@ -783,6 +861,22 @@ fn choose(
             let slot = w.slot;
             w.set_hotbar(slot, id);
             w.hand_prop = None;
+            menus.dirty = true;
+        }
+        Choice::Prop(k) => {
+            if let Some(p) = props.as_deref().and_then(|p| p.props.get(k)) {
+                w.hand_prop = Some(p.clone());
+            }
+            menus.dirty = true;
+        }
+        Choice::PropPage(step) => {
+            let pages = pages_of(props.as_deref().map_or(0, |p| p.props.len()), PROPS_PER_PAGE);
+            menus.prop_page = page_step(menus.prop_page, step, pages);
+            menus.dirty = true;
+        }
+        Choice::BlockPage(step) => {
+            let pages = pages_of(inventory_ids(&w, &blocks).len(), BLOCKS_PER_PAGE);
+            menus.block_page = page_step(menus.block_page, step, pages);
             menus.dirty = true;
         }
         Choice::Slot(i) => {
@@ -900,6 +994,37 @@ fn style_focus(focus: Res<InputFocus>, mut q: Query<(Entity, &mut BackgroundColo
 /// The choice the mouse last clicked, until `choose` acts on it.
 #[derive(Resource, Default)]
 pub struct Clicked(Option<Choice>);
+
+/// Props per page on the Blocks screen: two rows of three, so the panel stays short on a small screen.
+const PROPS_PER_PAGE: usize = 6;
+
+/// Blocks per page on the Blocks screen: two rows of nine. At 1280x720 the panel is capped at 94% of
+/// the height and has no clip, so with four rows (or three) the props and the hand line below the
+/// grid ran past its bottom edge.
+const BLOCKS_PER_PAGE: usize = 18;
+
+/// The blocks the Blocks screen lists, in the order the world gives them (see [`inventory_shows`]).
+fn inventory_ids(w: &WorldClient, blocks: &Blocks) -> Vec<u16> {
+    let hidden = hidden_names(blocks.palette.as_ref());
+    // the All blocks wheel's list (no liquid, no hole of a pack's range), less the hidden blocks
+    crate::wheel::all_blocks(w).into_iter().filter(|id| inventory_shows(w.block_name(*id), w.is_liquid(*id), &hidden)).collect()
+}
+
+/// Whether the Blocks screen lists a block: not a liquid, and not hidden (`BlockDef::hidden`), the
+/// same rule as the block wheel.
+fn inventory_shows(name: &str, liquid: bool, hidden: &HashSet<&str>) -> bool {
+    !liquid && !hidden.contains(name)
+}
+
+/// How many pages `n` items take at `per_page` each (at least one, so an empty list still has a page).
+fn pages_of(n: usize, per_page: usize) -> usize {
+    n.div_ceil(per_page).max(1)
+}
+
+/// The page `step` pages from `page`, kept to the pages there are.
+fn page_step(page: usize, step: i8, pages: usize) -> usize {
+    (page as i64 + step as i64).clamp(0, pages.saturating_sub(1) as i64) as usize
+}
 
 /// A click lands on the deepest thing under the pointer (often a choice's text) and climbs up
 /// through its parents: the first one that is a choice is what was chosen.
@@ -1067,6 +1192,39 @@ mod tests {
         app.world_mut().resource_mut::<WorldClient>().ready = false;
         press(&mut app, Action::Menu);
         assert_eq!(top(&app), None);
+    }
+
+    #[test]
+    fn props_page_in_sixes_and_stop_at_the_ends() {
+        assert_eq!(pages_of(0, PROPS_PER_PAGE), 1);
+        assert_eq!(pages_of(6, PROPS_PER_PAGE), 1);
+        assert_eq!(pages_of(7, PROPS_PER_PAGE), 2);
+        assert_eq!(page_step(0, -1, 3), 0, "no page before the first");
+        assert_eq!(page_step(0, 1, 3), 1);
+        assert_eq!(page_step(2, 1, 3), 2, "no page after the last");
+    }
+
+    #[test]
+    fn the_blocks_screen_skips_liquids_and_hidden_blocks() {
+        use crate::blocks::{BlockDef, Palette};
+        let def = |json: &str| -> BlockDef { serde_json::from_str(json).expect("a block def parses") };
+        let palette = Palette {
+            size: 0.25,
+            defs: vec![def(r#"{"name": "sodden_dirt", "top": "mud", "hidden": true}"#), def(r#"{"name": "mud", "top": "mud"}"#)],
+        };
+        let hidden = hidden_names(Some(&palette));
+        assert!(!inventory_shows("sodden_dirt", false, &hidden), "a hidden block is off the Blocks screen");
+        assert!(inventory_shows("mud", false, &hidden));
+        assert!(!inventory_shows("water", true, &hidden), "a liquid is off it too");
+        assert!(inventory_shows("anything", false, &hidden_names(None)), "no palette: nothing is hidden");
+    }
+
+    #[test]
+    fn blocks_page_in_rows_of_nine() {
+        assert_eq!(pages_of(BLOCKS_PER_PAGE, BLOCKS_PER_PAGE), 1);
+        assert_eq!(pages_of(BLOCKS_PER_PAGE + 1, BLOCKS_PER_PAGE), 2);
+        assert_eq!(BLOCKS_PER_PAGE % 9, 0, "whole rows of nine");
+        assert_eq!(BLOCKS_PER_PAGE / 9, 2, "two rows");
     }
 
     #[test]

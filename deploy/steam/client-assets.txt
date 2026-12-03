@@ -1,6 +1,7 @@
 # What the Vox desktop client (vox-client) loads, for deploy/steam/stage.sh. One path or glob per
 # line, relative to the repository root. A line that matches nothing fails the stage, so a renamed
-# file shows up here and not in a player's game. Lines starting with # are comments.
+# file shows up here and not in a player's game. Lines starting with # are comments. A line that
+# starts with ? is optional: when nothing matches it, stage.sh skips it with a notice instead.
 #
 # Where each entry is loaded is named in its comment. Keep this list to what the client can load;
 # when in doubt, include the path (a missing file is a broken game, an extra one is a few MB).
@@ -18,8 +19,32 @@ assets/shaders/
 # bins/vox-client/src/lib.rs `start` fetches them in the browser).
 assets/blocks/tiles/
 
-# The pixel font for the controls' button hints (crates/vox-world/src/input/hints.rs), and its
-# licence, which goes with the font (SIL Open Font License).
+# Fallback materials: the 128 px colour, normal, height and roughness PNGs the block material
+# arrays are built from, four per row of data/materials.json (the index is under data/, above).
+# Read by crates/vox-world/src/materials.rs build_fallback_arrays, called from
+# crates/vox-world/src/blocks.rs setup; bins/vox-client/src/lib.rs `start` fetches them in the
+# browser. The pack's own files come later (block-catalogue.md step R8.1).
+assets/blocks/materials/
+
+# The official block packs: the KTX2 arrays and packs.json that the desktop client reads from
+# assets/blocks/packs/ (crates/vox-world/src/materials.rs: PACK_DIR and PACK_LIST). The owner builds
+# them offline (tools/assets/build_materials.py pack) and they are not in git, so the line is
+# optional: without the folder the depot ships only the fallback materials above. The owner's step
+# is in deploy/steam/README.md.
+?assets/blocks/packs/
+
+# The UI's fonts (crates/vox-world/src/input/hints.rs, HintStyle: the HUD, menus and hints in
+# Barlow Semi Condensed; titles and the block name in Bebas Neue; the icons in Material Symbols,
+# drawn by codepoint from crates/vox-world/src/icons.rs), each with its licence (SIL Open Font
+# License; Apache-2.0 for the icons). Their sources and checksums are in assets/fonts/README.md.
+assets/fonts/BarlowSemiCondensed-SemiBold.ttf
+assets/fonts/BarlowSemiCondensed-Bold.ttf
+assets/fonts/BarlowSemiCondensed-OFL.txt
+assets/fonts/BebasNeue-Regular.ttf
+assets/fonts/BebasNeue-OFL.txt
+assets/fonts/MaterialSymbolsRounded-Filled.ttf
+assets/fonts/MaterialSymbols-LICENSE.txt
+# The pixel font, Block Avatar's (bins/block-avatar), with its licence.
 assets/fonts/PressStart2P-Regular.ttf
 assets/fonts/PressStart2P-OFL.txt
 
@@ -32,6 +57,14 @@ assets/sounds/README.md
 # dot's pop), real recordings credited in the same README.
 assets/sounds/splat.wav
 assets/sounds/pop.wav
+
+# Working blocks' sounds (crates/vox-world/src/works_sound.rs): a door, gate or trapdoor, a lever,
+# a button and a plate (data/shapes.json families; blocks.rs sets which sound each plays). Real
+# recordings credited in the same README.
+assets/sounds/door_creak.wav
+assets/sounds/lever_click.wav
+assets/sounds/button_click.wav
+assets/sounds/thud.wav
 
 # Characters: every .glb at the top of assets/models/. data/characters.json names each one, and
 # a player's token names a character from it. The client's fallback and default are
@@ -56,5 +89,6 @@ assets/props/
 #   The client's emote wheel draws no pictures (crates/vox-world/src/emote.rs: icon: None).
 # assets/icon.png, assets/icon.ico: the site's page icon and Block Avatar's program icon
 #   (bins/block-avatar/build.rs). The client has no icon file.
-# assets/sounds/*.wav (the six one-shot effects): Block Avatar's sound effects only
-#   (bins/block-avatar). The client plays only the ambience loops above.
+# assets/sounds/*.wav (the six one-shot effects): Block Avatar's sound effects, and
+#   thud.wav is the client's pressure plate too (below). The client plays the ambience loops above
+#   and the working blocks' sounds below.

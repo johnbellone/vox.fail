@@ -113,6 +113,16 @@ pub fn put(path: &str, bytes: Vec<u8>) {
     FETCHED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(path.trim_start_matches('/').to_string(), bytes);
 }
 
+/// Forget the fetched files under a path prefix (a pack's `packs/<id hex>/` when a world's list no
+/// longer holds that pack). Files on disk are not touched.
+/// `prefix` should end in `/` so `packs/ab` does not also forget `packs/abc...`.
+pub fn forget(prefix: &str) {
+    let prefix = prefix.trim_start_matches('/');
+    if let Some(m) = FETCHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.retain(|k, _| !k.starts_with(prefix));
+    }
+}
+
 /// A file's bytes.
 pub fn read(p: &Path) -> Option<Vec<u8>> {
     if let Some(b) = FETCHED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key(p)).cloned()) {

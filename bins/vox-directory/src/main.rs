@@ -4,7 +4,9 @@
 //! [--public-url https://vox.fail] [--steam] [--instances-at http://127.0.0.1:7790]
 //! [--release v0.3.0] [--packs-dir packs] [--pack-moderator "Sam Hill"]...`. With
 //! `--instances-at`, portals to `dungeon:<name>` lead to raid parties' instances, made by that
-//! `vox-host --instances`.
+//! `vox-host --instances`. `--publishers <file>` serves the signed publisher list at
+//! `/api/signed-packs/publishers`, checked with the built-in official key before it starts;
+//! `--signed-packs-official-key <hex>` replaces that key (tests and local play).
 //!
 //! On vox.fail (see deploy/): `--secure --behind-proxy --public-url https://vox.fail --steam
 //! --world "The Void=/w/7780/ws"`.
@@ -36,6 +38,7 @@
 //! `--directory-key directory.key.pub` so they let in the people who sign in here.
 //! A world's address `:7780` means the same host as the page, that port.
 
+use std::io::Read;
 use std::path::PathBuf;
 
 use vox_directory::{Config, Directory, Discord, Reports, SteamTickets, SteamWebApi, Social, WorldInfo, load_or_make_key};
@@ -138,6 +141,24 @@ async fn main() {
         }
         return;
     }
+    // the signed publisher list (`--publishers`, served at /api/signed-packs/publishers): checked with the
+    // official key before anything listens, so a bad file or no key refuses to start
+    if let Some(path) = arg("--publishers") {
+        let official = arg("--signed-packs-official-key")
+            .map(|hex| vox_core::signed_pack::key_from_hex(&hex).map_err(|e| format!("--signed-packs-official-key: {e}")))
+            .transpose()
+            .unwrap_or_else(|e| refuse(&e))
+            .unwrap_or_else(vox_core::signed_pack::official_key);
+        let file = std::fs::File::open(&path).unwrap_or_else(|e| refuse(&format!("--publishers {path}: {e}")));
+        // a little over the largest list, so a bigger file is said to be too big rather than read on
+        let cap = vox_core::signed_pack::MAX_LIST_BYTES as u64 + 64;
+        let mut bytes = Vec::new();
+        file.take(cap + 1).read_to_end(&mut bytes).unwrap_or_else(|e| refuse(&format!("--publishers {path}: {e}")));
+        if bytes.len() as u64 > cap {
+            refuse(&format!("--publishers {path} is bigger than {} bytes", vox_core::signed_pack::MAX_LIST_BYTES));
+        }
+        dir.load_publishers(bytes, Some(official)).unwrap_or_else(|e| refuse(&e));
+    }
     dir.set_packs_dir(packs_dir);
     for name in all("--pack-moderator") {
         match dir.add_pack_moderator(&name) {
@@ -171,6 +192,12 @@ async fn stop_asked() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Say why the directory won't start, and exit.
+fn refuse(msg: &str) -> ! {
+    eprintln!("vox-directory: {msg}");
+    std::process::exit(1)
 }
 
 fn env(k: &str) -> Option<String> {

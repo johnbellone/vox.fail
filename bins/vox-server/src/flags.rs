@@ -3,17 +3,21 @@
 //!
 //! `--directory-url` (with `VOX_WORLD_SECRET`), `--max-players`, `--max-watchers`,
 //! `--trust-moves`, `--voice-radius <blocks>`, `--directory-key <hex or file>` with `--guests`, `--no-snapshots`,
-//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, `--packs <folder>` (unpacked content packs, by BLAKE3), and `--editors-all` (local play and tests
+//! `--oxen [<binary>]` (or `VOX_OXEN`), `--snapshot-every <seconds>`, `--props <folder>`, `--packs <folder>` (unpacked content packs, by BLAKE3), `--signed-packs <folder>` (the signed packs' folder, by default `<db>.signed-packs`), `--signed-packs-official-key <hex>` (the official signed packs' key), and `--editors-all` (local play and tests
 //! only, refused with a directory: every signed-in player may make advanced edits, with no question to the
 //! directory), `--link-base <ws url>` (where this host answers, for links to neighbouring worlds; by default
 //! its `--listen`, see [`listening`]). Snapshots go next to the world's database (`<db>.snapshots/`) unless turned off or the world is in
 //! memory.
 //!
+//! `--signed-packs-allow-loopback` (local play only: signed packs may be fetched from loopback; [`signed_packs_allow_loopback`]).
+//!
 //! `--drop-pack <id>` is not a world setting: `vox-server` reads it with [`drop_pack`] and runs it with the
 //! world closed (docs/design/content-packs.md, d).
 //!
 //! `--fire off|on` and `--fire-cap <1 to 4096>` (fire, docs/design/block-state.md §3), `--snow off|on`
-//! (snow, §2) and `--wet off|on` (wetness, §4) are here too, so `vox-host` takes them for every world it runs.
+//! (snow, §2), `--wet off|on` (wetness, §4), `--circuits off|on` and `--circuit-cap <1 to 16384>` (circuits,
+//! block-catalogue.md §8), `--reactions off|on` and `--reaction-cap <1 to 65536>` (reactions, §9) are here too,
+//! so `vox-host` takes them for every world it runs.
 //! `--limbo <url>` (where a respawn or a fall out of the world goes, ADR 0008) is shared the same way.
 
 use std::{path::PathBuf, time::Duration};
@@ -23,6 +27,12 @@ use crate::Config;
 /// Most burning cells one tick may spread from (`--fire-cap`); the range the flag accepts is 1 to
 /// this, as docs/design/block-state.md §3 says.
 const FIRE_CAP_MAX: usize = 4096;
+
+/// Most `Charged` states one circuit tick may set (`--circuit-cap`), as the design's range says.
+const CIRCUIT_CAP_MAX: usize = 16_384;
+
+/// Most awake cells one tick may examine (`--reaction-cap`); the range the flag accepts is 1 to this.
+const REACTION_CAP_MAX: usize = 65_536;
 
 /// Apply the shared flags in `args` to `cfg`. Call after `cfg.db` is set: the snapshots folder
 /// is named after it.
@@ -71,6 +81,28 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
         d.push(".snapshots");
         Some(PathBuf::from(d))
     };
+    // the signed packs' folder (signed_packs.rs): `--signed-packs <dir>`, else `<db>.signed-packs` beside the database; none in memory
+    let packs = arg("--signed-packs");
+    if has("--signed-packs") && packs.is_none() {
+        return Err("--signed-packs takes a folder".into());
+    }
+    cfg.signed_packs = match packs {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None if in_memory => None,
+        None => {
+            let mut d = cfg.db.clone().into_os_string();
+            d.push(".signed-packs");
+            Some(PathBuf::from(d))
+        }
+    };
+    // the official key that signs the official packs (packs.rs). The built-in key is the default
+    // (`Config::new`); this flag replaces it, for tests and local play with another key.
+    if has("--signed-packs-official-key") {
+        let hex = arg("--signed-packs-official-key").ok_or("--signed-packs-official-key takes a key in hex")?;
+        cfg.official_key = Some(vox_core::signed_pack::key_from_hex(&hex).map_err(|e| format!("--signed-packs-official-key: {e}"))?);
+    }
+    // loopback for the packs' fetching (local play only; refused with a directory, see below)
+    cfg.signed_packs_allow_loopback = signed_packs_allow_loopback(args)?;
     // Oxen: `--oxen` alone finds `oxen` on the PATH; `--oxen /path/to/oxen` names it
     let oxen_flag = args.iter().position(|a| a == "--oxen").map(|i| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned());
     cfg.snapshot_oxen = match (oxen_flag, std::env::var("VOX_OXEN").ok().filter(|v| !v.trim().is_empty())) {
@@ -115,7 +147,48 @@ pub fn apply(cfg: &mut Config, args: &[String]) -> Result<(), String> {
         Some("off") => cfg.wet = false,
         Some(other) => return Err(format!("--wet takes off or on, not {other}")),
     }
+    match arg("--circuits").as_deref() {
+        None | Some("on") => cfg.circuits = true,
+        Some("off") => cfg.circuits = false,
+        Some(other) => return Err(format!("--circuits takes off or on, not {other}")),
+    }
+    if let Some(n) = arg("--circuit-cap") {
+        cfg.circuit_cap = n
+            .parse()
+            .ok()
+            .filter(|n| (1..=CIRCUIT_CAP_MAX).contains(n))
+            .ok_or_else(|| format!("--circuit-cap takes a number of cells from 1 to {CIRCUIT_CAP_MAX}, not {n}"))?;
+    }
+    match arg("--reactions").as_deref() {
+        None | Some("on") => cfg.reactions = true,
+        Some("off") => cfg.reactions = false,
+        Some(other) => return Err(format!("--reactions takes off or on, not {other}")),
+    }
+    if let Some(n) = arg("--reaction-cap") {
+        cfg.reaction_cap = n
+            .parse()
+            .ok()
+            .filter(|n| (1..=REACTION_CAP_MAX).contains(n))
+            .ok_or_else(|| format!("--reaction-cap takes a number of cells from 1 to {REACTION_CAP_MAX}, not {n}"))?;
+    }
     Ok(())
+}
+
+/// `--signed-packs-allow-loopback`: lets the packs' fetching reach loopback addresses (`127.0.0.1`, `::1`
+/// and their IPv4-mapped forms), for local play with a pack folder served on this machine
+/// (signed-packs.md section 10). Refused with a directory, as `--editors-all` is: a world under a
+/// directory must not fetch from its own machine. Off by default. [`apply`] sets
+/// `Config::signed_packs_allow_loopback` from it, and the world's packs are fetched with that value.
+pub fn signed_packs_allow_loopback(args: &[String]) -> Result<bool, String> {
+    let on = args.iter().any(|a| a == "--signed-packs-allow-loopback");
+    if on
+        && args
+            .iter()
+            .any(|a| a == "--directory-url" || a == "--directory-key")
+    {
+        return Err("--signed-packs-allow-loopback is for local play; not with a directory".into());
+    }
+    Ok(on)
 }
 
 /// After [`apply`]: this world listens on `listen` (`0.0.0.0:7780`), in a `vox-host` if `hosted`.
@@ -162,6 +235,21 @@ mod tests {
     }
 
     #[test]
+    fn packs_allow_loopback_is_for_local_play() {
+        assert!(!signed_packs_allow_loopback(&args("x")).unwrap());
+        assert!(signed_packs_allow_loopback(&args("x --signed-packs-allow-loopback")).unwrap());
+        assert!(
+            signed_packs_allow_loopback(&args(
+                "x --signed-packs-allow-loopback --directory-url https://vox.fail"
+            ))
+            .is_err()
+        );
+        assert!(
+            signed_packs_allow_loopback(&args("x --signed-packs-allow-loopback --directory-key k.hex")).is_err()
+        );
+    }
+
+    #[test]
     fn shared_flags() {
         let mut c = Config::new("/var/lib/vox/yard.db", vec![]);
         apply(&mut c, &args("x --max-players 8 --trust-moves --snapshot-every 60")).unwrap();
@@ -179,16 +267,40 @@ mod tests {
         assert!(apply(&mut c, &args("x --voice-radius 0")).is_err());
         assert!(apply(&mut c, &args("x --voice-radius NaN")).is_err());
         assert_eq!(c.snapshots, Some(PathBuf::from("/var/lib/vox/yard.db.snapshots")));
+        assert_eq!(c.signed_packs, Some(PathBuf::from("/var/lib/vox/yard.db.signed-packs")));
         assert!(c.directory.is_none());
 
         let mut c = Config::new(":memory:", vec![]);
         apply(&mut c, &args("x")).unwrap();
         assert_eq!(c.snapshots, None);
+        assert_eq!(c.signed_packs, None);
+        apply(&mut c, &args("x --signed-packs /srv/packs")).unwrap();
+        assert_eq!(c.signed_packs, Some(PathBuf::from("/srv/packs")));
+        assert!(apply(&mut c, &args("x --signed-packs")).is_err());
+        assert!(!c.signed_packs_allow_loopback);
+        apply(&mut c, &args("x --signed-packs-allow-loopback")).unwrap();
+        assert!(c.signed_packs_allow_loopback);
         let mut c = Config::new("a.db", vec![]);
         apply(&mut c, &args("x --no-snapshots")).unwrap();
         assert_eq!(c.snapshots, None);
         let mut c = Config::new("a.db", vec![]);
         assert!(apply(&mut c, &args("x --directory-key abc")).is_err());
+    }
+
+    #[test]
+    fn circuit_flags() {
+        let mut c = Config::new("a.db", vec![]);
+        assert!(c.circuits);
+        assert_eq!(c.circuit_cap, 4096);
+        apply(&mut c, &args("x --circuits off --circuit-cap 16384")).unwrap();
+        assert!(!c.circuits);
+        assert_eq!(c.circuit_cap, 16384);
+        apply(&mut c, &args("x --circuits on --circuit-cap 1")).unwrap();
+        assert!(c.circuits);
+        assert_eq!(c.circuit_cap, 1);
+        for bad in ["x --circuits maybe", "x --circuit-cap 0", "x --circuit-cap 16385", "x --circuit-cap many"] {
+            assert!(apply(&mut c, &args(bad)).is_err(), "{bad} was accepted");
+        }
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! - [`world`]: blocks in 32³ chunks, the world's bounds, edits and the checks on them.
 //! - [`ray`]: which block the crosshair is on (a voxel walk).
 //! - [`body`]: moving a box through the blocks (walking, falling, bumping into walls).
+//! - [`circuit`]: how charge moves through blocks in a tick (the solver, its rules and timers).
+//! - [`reaction`]: the data-driven table of reactions (`data/reactions.json`): its checks and predicates.
 //! - [`level`]: reading a level file (boxes of blocks) into a world.
 //! - [`wire`]: the messages between a world server and its players.
 //! - [`auth`]: sign-in tokens from the directory, checked by world servers.
@@ -28,6 +30,7 @@
 pub mod auth;
 pub mod biome;
 pub mod body;
+pub mod circuit;
 pub mod edit;
 pub mod entitle;
 pub mod entity;
@@ -38,12 +41,15 @@ pub mod neighbour;
 pub mod octree;
 pub mod planet;
 pub mod pack;
+pub mod signed_pack;
 pub mod plants;
 pub mod portal;
 pub mod predict;
+pub mod reaction;
 pub mod ray;
 pub mod relief;
 pub mod rescale;
+pub mod shape;
 pub mod state;
 pub mod sweep;
 pub mod terrain;
@@ -70,7 +76,16 @@ pub const fn whole_blocks(metres: f32) -> i32 {
     (metres / BLOCK_M + 0.5) as i32
 }
 
-/// The palette's block names from `data/blocks.json`, in id order (id = index + 1; 0 is air).
+/// The full palette from `data/blocks.json` and `data/shapes.json`, in id order (id = index + 1;
+/// 0 is air): the base blocks, then every shape family's variants (block-catalogue.md, section 7).
+pub fn palette_names_with(blocks_json: &str, shapes_json: &str) -> Result<Vec<String>, String> {
+    let bases = palette_names(blocks_json)?;
+    let families = shape::Families::parse(shapes_json, &bases)?;
+    Ok(shape::expand(&bases, &families))
+}
+
+/// The base block names from `data/blocks.json` alone, in id order (id = index + 1; 0 is air).
+/// Variants are not in it: see [`palette_names_with`] for the palette a world uses.
 pub fn palette_names(blocks_json: &str) -> Result<Vec<String>, String> {
     #[derive(serde::Deserialize)]
     struct File {
@@ -97,4 +112,29 @@ pub fn block_size(blocks_json: &str) -> Result<f32, String> {
         return Err(format!("the palette's blocks are {size} m, but this build is made for {BLOCK_M} m blocks"));
     }
     Ok(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::palette_names;
+    use std::collections::HashSet;
+
+    /// Block ids are append-only: a block's id is its position in `data/blocks.json`, and saved
+    /// worlds that have no stored palette rely on those positions. New blocks go at the end;
+    /// renaming or reordering the first 25 changes what saved worlds mean (block-catalogue.md 3.1).
+    #[test]
+    fn palette_first_25_names_are_fixed_and_unique() {
+        let names = palette_names(include_str!("../../../data/blocks.json")).expect("blocks.json parses");
+        let fixed = [
+            "grass", "dirt", "stone", "cobblestone", "bricks", "planks", "log", "sand", "gravel",
+            "snow", "leaves", "glass", "concrete", "metal", "tile", "lamp", "water", "obsidian",
+            "basalt", "magma", "ash", "crystal", "fire", "pearl", "lumen",
+        ];
+        assert!(names.len() >= fixed.len(), "palette has {} blocks, expected at least 25", names.len());
+        assert_eq!(&names[..fixed.len()], &fixed[..]);
+        let mut seen = HashSet::new();
+        for name in &names {
+            assert!(seen.insert(name.as_str()), "duplicate block name {name:?}");
+        }
+    }
 }

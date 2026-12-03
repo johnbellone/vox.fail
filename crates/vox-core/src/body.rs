@@ -5,11 +5,36 @@
 use std::collections::BTreeSet;
 
 use crate::entity::{PROP_CELL_BLOCKS, PROP_UNITS_PER_CELL, PROP_YAWS, prop_cell};
+use crate::shape::{Box16, UNITS};
 use crate::world::Cell;
 
 use crate::in_blocks;
 
 const EPS: f32 = 1e-3;
+/// [`UNITS`] as a float: a box's sixteenths become blocks by dividing by it.
+const UNITS_F: f32 = UNITS as f32;
+/// One full cube: the boxes of a solid whole cell.
+const FULL_CUBE: &[Box16] = &[Box16::FULL];
+
+/// The boxes of a whole cell: one full cube if `solid`, otherwise air (no boxes).
+fn cube(solid: bool) -> Option<&'static [Box16]> {
+    solid.then_some(FULL_CUBE)
+}
+
+/// A box's low and high corners in blocks, for the cell it sits in.
+fn box_extent(cell: Cell, b: &Box16) -> ([f32; 3], [f32; 3]) {
+    let at = |s: [u8; 3]| -> [f32; 3] { std::array::from_fn(|i| cell[i] as f32 + f32::from(s[i]) / UNITS_F) };
+    (at(b.min()), at(b.max()))
+}
+
+/// Does the body (`lo` to `hi`, in blocks) overlap `b` in `cell`? A body whose top is exactly at
+/// the box's low face counts as touching it, and one whose bottom is exactly at the high face
+/// does not. That is the rule the whole-cell test always had: a cube is the cells from
+/// `floor(lo)` to `floor(hi)`.
+fn overlaps(lo: [f32; 3], hi: [f32; 3], cell: Cell, b: &Box16) -> bool {
+    let (min, max) = box_extent(cell, b);
+    (0..3).all(|i| lo[i] < max[i] && hi[i] >= min[i])
+}
 
 /// A player's box: 0.6 m across (half of it either side of the feet) and 1.8 m tall, in blocks.
 pub const PLAYER_HALF: f32 = in_blocks(0.3);
@@ -55,13 +80,19 @@ impl Body {
 
     /// Is the box at `p` inside any solid block?
     pub fn blocked(&self, solid: &impl Fn(Cell) -> bool, p: [f32; 3]) -> bool {
+        self.blocked_in(&|c: Cell| cube(solid(c)), p)
+    }
+
+    /// Is the box at `p` inside any of the boxes `boxes` gives for its cells?
+    fn blocked_in<'a>(&self, boxes: &impl Fn(Cell) -> Option<&'a [Box16]>, p: [f32; 3]) -> bool {
         let (lo, hi) = self.lo_hi(p);
         let a = lo.map(|v| v.floor() as i32);
         let b = hi.map(|v| v.floor() as i32);
         for x in a[0]..=b[0] {
             for y in a[1]..=b[1] {
                 for z in a[2]..=b[2] {
-                    if solid([x, y, z]) {
+                    let cell = [x, y, z];
+                    if boxes(cell).is_some_and(|bs| bs.iter().any(|bx| overlaps(lo, hi, cell, bx))) {
                         return true;
                     }
                 }
@@ -70,55 +101,97 @@ impl Body {
         false
     }
 
-    /// Move along one axis as far as possible; true if something was in the way.
-    fn slide(&mut self, solid: &impl Fn(Cell) -> bool, axis: usize, d: f32) -> bool {
+    /// How far the box can move along `axis` before a box stops it, in blocks: between 0 and
+    /// `|d|` (`d`'s sign is the way). A box stops the move when the body overlaps it across the
+    /// move and it lies ahead of the body's face. The stop is at the box's face, not the cell's,
+    /// so a slab's top or a post's side is where a body meets it.
+    fn reach<'a>(&self, boxes: &impl Fn(Cell) -> Option<&'a [Box16]>, axis: usize, d: f32) -> f32 {
+        let (lo, hi) = self.lo_hi(self.pos);
+        let (u, v) = match axis {
+            0 => (1, 2),
+            1 => (0, 2),
+            _ => (0, 1),
+        };
+        // The cells the box can reach: its extent, widened along `axis` by the move and by EPS.
+        // The EPS matters: a body a hair short of a face can round onto it in f32, so a box
+        // just past the move must still be tested. Nothing is allocated: this is the hot path.
+        let mut a = lo.map(|x| x.floor() as i32);
+        let mut b = hi.map(|x| x.floor() as i32);
+        a[axis] = (lo[axis] + d.min(0.0) - EPS).floor() as i32;
+        b[axis] = (hi[axis] + d.max(0.0) + EPS).floor() as i32;
+        let mut gap = d.abs();
+        for x in a[0]..=b[0] {
+            for y in a[1]..=b[1] {
+                for z in a[2]..=b[2] {
+                    let cell = [x, y, z];
+                    let Some(bs) = boxes(cell) else { continue };
+                    for bx in bs {
+                        let (min, max) = box_extent(cell, bx);
+                        // only a box the body overlaps across the move can stop it
+                        if !(lo[u] < max[u] && hi[u] >= min[u] && lo[v] < max[v] && hi[v] >= min[v]) {
+                            continue;
+                        }
+                        let to = if d > 0.0 {
+                            if max[axis] <= lo[axis] {
+                                continue;
+                            }
+                            min[axis] - EPS - hi[axis]
+                        } else {
+                            if min[axis] >= hi[axis] {
+                                continue;
+                            }
+                            lo[axis] - max[axis] - EPS
+                        };
+                        // a box already overlapped gives a negative gap: no move at all
+                        gap = gap.min(to.max(0.0));
+                    }
+                }
+            }
+        }
+        gap
+    }
+
+    /// Move along one axis as far as possible; true if something was in the way. The move is
+    /// cut into pieces of at most [`PIECE`], so a long move is checked as it goes.
+    fn slide<'a>(&mut self, boxes: &impl Fn(Cell) -> Option<&'a [Box16]>, axis: usize, d: f32) -> bool {
         let mut left = d;
         while left.abs() > 0.0 {
             let piece = left.clamp(-PIECE, PIECE);
             left -= piece;
-            let mut p = self.pos;
-            p[axis] += piece;
-            if !self.blocked(solid, p) {
-                self.pos = p;
-                continue;
+            let free = self.reach(boxes, axis, piece);
+            self.pos[axis] += free * piece.signum();
+            if free < piece.abs() {
+                return true;
             }
-            // put the box against the face of the block it ran into
-            let (lo, hi) = self.lo_hi(p);
-            let (lo0, hi0) = self.lo_hi(self.pos);
-            if piece > 0.0 {
-                let face = hi[axis].floor();
-                p[axis] = self.pos[axis] + (face - EPS - hi0[axis]).max(0.0).min(piece);
-            } else {
-                let face = lo[axis].floor() + 1.0;
-                p[axis] = self.pos[axis] + (face + EPS - lo0[axis]).min(0.0).max(piece);
-            }
-            if !self.blocked(solid, p) {
-                self.pos = p;
-            }
-            return true;
         }
         false
     }
 
-    /// Move by `delta`, x then z then y. With `step_up`, a walk blocked by something up to
+    /// Move by `delta`, x then z then y, against each cell's boxes: `boxes` gives a cell's boxes,
+    /// and `None` or an empty slice is air. With `step_up`, a walk blocked by something up to
     /// `step_up` high climbs onto it instead.
-    pub fn travel(&mut self, solid: impl Fn(Cell) -> bool, delta: [f32; 3], step_up: f32) -> Contact {
+    pub fn travel_shaped<'a>(
+        &mut self,
+        boxes: impl Fn(Cell) -> Option<&'a [Box16]>,
+        delta: [f32; 3],
+        step_up: f32,
+    ) -> Contact {
         let mut c = Contact::default();
         let start = self.pos;
         let flat = [delta[0], delta[2]];
-        let hit_x = self.slide(&solid, 0, flat[0]);
-        let hit_z = self.slide(&solid, 2, flat[1]);
+        let hit_x = self.slide(&boxes, 0, flat[0]);
+        let hit_z = self.slide(&boxes, 2, flat[1]);
         if (hit_x || hit_z) && step_up > 0.0 && delta[1] <= 0.0 {
             // try again from higher up and keep it if it gets further
             let walked = self.pos;
             let mut up = *self;
             up.pos = start;
-            if !up.slide(&solid, 1, step_up) {
-                let hx = up.slide(&solid, 0, flat[0]);
-                let hz = up.slide(&solid, 2, flat[1]);
+            if !up.slide(&boxes, 1, step_up) {
+                let hx = up.slide(&boxes, 0, flat[0]);
+                let hz = up.slide(&boxes, 2, flat[1]);
                 let far = |p: [f32; 3]| (p[0] - start[0]).powi(2) + (p[2] - start[2]).powi(2);
                 if far(up.pos) > far(walked) + 1e-6 {
-                    up.slide(&solid, 1, -step_up);
+                    up.slide(&boxes, 1, -step_up);
                     self.pos = up.pos;
                     c.stepped = true;
                     c.hit = [hx, false, hz];
@@ -130,15 +203,26 @@ impl Body {
         } else {
             c.hit = [hit_x, false, hit_z];
         }
-        c.hit[1] = self.slide(&solid, 1, delta[1]);
+        c.hit[1] = self.slide(&boxes, 1, delta[1]);
         c.ground = c.hit[1] && delta[1] < 0.0;
         c
     }
 
+    /// Move by `delta` against whole cells: each `solid` cell is one full cube. The same as
+    /// [`Body::travel_shaped`] with cubes, so callers that only know solid cells keep working.
+    pub fn travel(&mut self, solid: impl Fn(Cell) -> bool, delta: [f32; 3], step_up: f32) -> Contact {
+        self.travel_shaped(|c: Cell| cube(solid(c)), delta, step_up)
+    }
+
     /// Is there ground just under the feet?
     pub fn on_ground(&self, solid: impl Fn(Cell) -> bool) -> bool {
+        self.on_ground_shaped(|c: Cell| cube(solid(c)))
+    }
+
+    /// [`Body::on_ground`] against each cell's boxes, so a slab under the feet is ground.
+    pub fn on_ground_shaped<'a>(&self, boxes: impl Fn(Cell) -> Option<&'a [Box16]>) -> bool {
         let p = [self.pos[0], self.pos[1] - 2.0 * EPS, self.pos[2]];
-        self.blocked(&solid, p)
+        self.blocked_in(&boxes, p)
     }
 
     /// The cells the box overlaps at its current position: the cells [`Body::blocked`] tests,
@@ -331,6 +415,7 @@ pub fn push_apart(me: [f32; 3], other: [f32; 3], radius: f32, dead_zone: f32, ma
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shape::{Facing, Hinge, Shape};
     use crate::world::{Bounds, World};
 
     /// The blocks of the half-metre cell (`cx`, `cz`) for `height` half-metres up from layer 0.
@@ -470,6 +555,148 @@ mod tests {
         let c = b.travel(|p| w.solid(p), [0.0, 2.0, 0.0], 0.0);
         assert!(c.hit[1] && !c.ground);
         assert!(b.pos[1] + 3.6 <= 4.0 && b.pos[1] > 0.3, "{:?}", b.pos);
+    }
+
+    /// The floor: every cell below y 0 is a full cube.
+    fn on_floor(c: Cell) -> bool {
+        c[1] < 0
+    }
+
+    #[test]
+    fn a_body_walks_onto_a_bottom_slab_without_a_jump() {
+        // a bottom slab (y 0 to 0.5) in the cell at x 2, on the floor
+        let slab = Shape::slab(false);
+        let at = |c: Cell| -> Option<&[Box16]> {
+            if c == [2, 0, 0] { Some(slab.boxes()) } else { cube(on_floor(c)) }
+        };
+        let mut b = Body { pos: [0.5, 0.0, 0.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        let c = b.travel_shaped(at, [2.0, 0.0, 0.0], STEP_UP);
+        assert!(c.stepped, "{c:?}");
+        assert!(b.pos[0] > 2.4, "{:?}", b.pos);
+        assert!((b.pos[1] - 0.5).abs() < 0.01, "{:?}", b.pos);
+        assert!(b.on_ground_shaped(at));
+        // without step-up the slab's side stops the body where it is drawn
+        let mut b = Body { pos: [0.5, 0.0, 0.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        let c = b.travel_shaped(at, [2.0, 0.0, 0.0], 0.0);
+        assert!(c.hit[0], "{c:?}");
+        assert!((b.pos[0] - (2.0 - PLAYER_HALF)).abs() < 0.01, "{:?}", b.pos);
+    }
+
+    #[test]
+    fn a_body_walks_up_a_run_of_stairs() {
+        // stairs rising toward +x: the stair in the cell at x k sits at height k, on full cubes,
+        // so each step is half a block above the one before
+        let stairs = Shape::stairs(Facing::West, false);
+        let stair = stairs.boxes();
+        let at = |c: Cell| -> Option<&[Box16]> {
+            if on_floor(c) {
+                return cube(true);
+            }
+            if c[2] != 0 || !(1..=4).contains(&c[0]) {
+                return None;
+            }
+            if c[1] == c[0] {
+                Some(stair)
+            } else {
+                cube(c[1] < c[0])
+            }
+        };
+        // the body is 2.4 blocks wide, so it starts well short of the first stair
+        let mut b = Body { pos: [-2.5, 0.0, 0.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        let mut climbed = 0;
+        for _ in 0..400 {
+            if b.pos[0] > 3.5 {
+                break;
+            }
+            climbed += usize::from(b.travel_shaped(at, [0.05, 0.0, 0.0], STEP_UP).stepped);
+        }
+        assert!(b.pos[0] > 3.5, "{:?}", b.pos);
+        assert!(b.pos[1] > 3.0, "{:?}", b.pos);
+        assert!(climbed >= 2, "{climbed}");
+    }
+
+    #[test]
+    fn a_top_slab_stops_the_head_at_its_underside() {
+        // a top slab (y 4.5 to 5) over the cell at x 0, z 0; the cells below it are air
+        let ceiling = Shape::slab(true);
+        let at = |c: Cell| -> Option<&[Box16]> {
+            if c == [0, 4, 0] { Some(ceiling.boxes()) } else { cube(on_floor(c)) }
+        };
+        let mut b = Body { pos: [0.5, 0.0, 0.5], half: PLAYER_HALF, height: 3.6 };
+        let c = b.travel_shaped(at, [0.0, 2.0, 0.0], 0.0);
+        assert!(c.hit[1] && !c.ground, "{c:?}");
+        // the slab's underside is at 4.5, so the head stops there, not at the cell's face at 4
+        assert!(b.pos[1] + 3.6 <= 4.5 && b.pos[1] > 0.85, "{:?}", b.pos);
+    }
+
+    #[test]
+    fn a_top_slab_with_less_room_than_the_body_blocks_walking_under_it() {
+        // a top slab at y 3.5 to 4 over x 0 to 1: 3.5 blocks of room under it, less than the
+        // body's 3.6, so the body cannot pass under it even by stepping up
+        let ceiling = Shape::slab(true);
+        let at = |c: Cell| -> Option<&[Box16]> {
+            if c == [0, 3, 0] { Some(ceiling.boxes()) } else { cube(on_floor(c)) }
+        };
+        let mut b = Body { pos: [-2.5, 0.0, 0.5], half: PLAYER_HALF, height: 3.6 };
+        let c = b.travel_shaped(at, [5.0, 0.0, 0.0], STEP_UP);
+        assert!(c.hit[0], "{c:?}");
+        assert!((b.pos[0] - (0.0 - PLAYER_HALF)).abs() < 0.01, "{:?}", b.pos);
+    }
+
+    #[test]
+    fn a_fence_post_is_stepped_over_and_a_stack_of_three_stops_the_walk() {
+        let post = Shape::fence_post();
+        let pb = post.boxes();
+        // one post in the cell at x 3, then a stack of three in the same column
+        let single = |c: Cell| -> Option<&[Box16]> {
+            if c == [3, 0, 0] { Some(pb) } else { cube(on_floor(c)) }
+        };
+        let stack = |c: Cell| -> Option<&[Box16]> {
+            if c[0] == 3 && c[2] == 0 && (0..3).contains(&c[1]) {
+                Some(pb)
+            } else {
+                cube(on_floor(c))
+            }
+        };
+        // a post is one block (2.1 blocks of step-up clears it)
+        let mut b = Body { pos: [0.5, 0.0, 0.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        let c = b.travel_shaped(single, [6.0, 0.0, 0.0], STEP_UP);
+        assert!(c.stepped, "{c:?}");
+        assert!(b.pos[0] > 6.0, "{:?}", b.pos);
+        assert!(b.pos[1] < 0.01, "{:?}", b.pos);
+        // three posts stacked are 3 blocks tall, over the step-up: the body's side meets them
+        let mut b = Body { pos: [0.5, 0.0, 0.5], half: PLAYER_HALF, height: PLAYER_HEIGHT };
+        let c = b.travel_shaped(stack, [4.0, 0.0, 0.0], STEP_UP);
+        assert!(c.hit[0] && !c.stepped, "{c:?}");
+        let stop = 3.0 + 6.0 / 16.0 - PLAYER_HALF;
+        assert!((b.pos[0] - stop).abs() < 0.01, "{:?}", b.pos);
+        assert!(b.pos[1].abs() < 1e-6, "{:?}", b.pos);
+    }
+
+    /// Walks a body from z -1.5 to z 1.5 through the door cell at the origin, whose boxes are
+    /// `door`. No step-up, so the door alone decides.
+    fn walk_through(door: &[Box16]) -> (Body, Contact) {
+        // a narrow body (0.3 blocks each side) so it fits in one cell beside the open panel
+        let at = |c: Cell| -> Option<&[Box16]> {
+            if c == [0, 0, 0] { Some(door) } else { cube(on_floor(c)) }
+        };
+        let mut b = Body { pos: [0.5, 0.0, -1.5], half: 0.3, height: PLAYER_HEIGHT };
+        let c = b.travel_shaped(at, [0.0, 0.0, 3.0], 0.0);
+        (b, c)
+    }
+
+    #[test]
+    fn a_shut_door_blocks_its_thin_edge_and_an_open_one_lets_the_body_through() {
+        // facing north, shut: the panel is the 3/16 at the north edge (z 0 to 3/16)
+        let shut = Shape::door(Facing::North, Hinge::Low, false);
+        let (b, c) = walk_through(shut.boxes());
+        assert!(c.hit[2], "{c:?}");
+        assert!(b.pos[2] < -0.29 && b.pos[2] > -0.31, "{:?}", b.pos);
+        // open, it lies along the hinge's side (x 0 to 3/16): a body at the middle passes
+        let open = Shape::door(Facing::North, Hinge::Low, true);
+        let (b, c) = walk_through(open.boxes());
+        assert!(!c.hit[2], "{c:?}");
+        assert!((b.pos[2] - 1.5).abs() < 1e-3, "{:?}", b.pos);
     }
 
     #[test]
