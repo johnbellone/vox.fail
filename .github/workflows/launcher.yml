@@ -14,7 +14,7 @@ name: vox-launcher
 # The release job lists every file in vox-launcher-<version>-SHA256SUMS.txt (tools/release/pack.py),
 # signs it with cosign (keyless), attests the files (GitHub build provenance) and publishes the
 # release (tools/release/publish.sh); how to check a download: docs/help/verify-downloads.md. The
-# r2 job puts the updater's files under launcher/ on R2, and launcher/latest.json last
+# r2 job puts the updater's files, the dmg and the deb under launcher/ on R2, and launcher/latest.json last
 # (tools/release/launcher_latest.py), so a launcher never reads a latest.json whose files are
 # missing. A manual run builds the files as artifacts and attaches or uploads nothing.
 #
@@ -315,6 +315,12 @@ jobs:
             f="vox-launcher-$V-$s"
             put "out/$f" "launcher/$V/$f" "$immutable" application/octet-stream
             put "out/$f.sig" "launcher/$V/$f.sig" "$immutable" text/plain
+          done
+          # the installers people download by hand that the updater doesn't use: the macOS disk image
+          # and the Debian package (no Tauri signature; the release's SHA256SUMS covers them)
+          for s in macos-universal.dmg linux-x64.deb; do
+            f="vox-launcher-$V-$s"
+            put "out/$f" "launcher/$V/$f" "$immutable" application/octet-stream
           done
           # a pre-release (a dash in the version) is uploaded but does not move the pointer, so
           # installed launchers are not offered it
