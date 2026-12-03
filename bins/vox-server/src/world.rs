@@ -582,6 +582,14 @@ impl WorldState {
         .and_then(|r| packs::resolve(cfg.blocks_json.as_deref(), &code_palette, saved_packs.as_deref(), &r, cfg.packs.as_deref()))
         .map_err(|why| format!("{}: can't start: {why}", cfg.name))?;
         if let Some(active) = &required {
+            // a signed pack's block saved by an earlier open is `<pack>:<name>` and is not in the
+            // content merge (the saved palette holds the base and signed names only): this world
+            // already used both kinds, so it gets the same refusal as a fresh open below, not the
+            // palette mismatch that follows
+            let merged: HashSet<&str> = active.merged.names.iter().map(String::as_str).collect();
+            if cfg.palette.iter().any(|n| n.contains(':') && !merged.contains(n.as_str())) {
+                return Err(format!("{}: can't start: a world can't use content packs and signed packs that add blocks together", cfg.name));
+            }
             // pack ids sit after the base's, so the world's saved base names must be the base the
             // merge was made from (a stale name would take a pack's id)
             if !active.merged.names.starts_with(&cfg.palette) {
@@ -9262,5 +9270,82 @@ mod pack_tests {
         assert_eq!(s.world.kinds, 2302);
         s.message(1, ToServer::Edit { id: 3, cell: [3, 2, 1], block: 2049 });
         assert_eq!(s.world.get([3, 2, 1]), 2049);
+    }
+
+    /// The official test key, and a folder of signed packs: `vox` and `vox-textures` (the defaults,
+    /// so a world needs no settings for them), the second with a block `tower` that joins the palette
+    /// as `vox-textures:tower`.
+    fn signed_folder(d: &Path) -> std::path::PathBuf {
+        let folder = d.join("signed");
+        let key = vox_core::auth::key_from_seed([7; 32]);
+        signed_blocks(&folder, &key, "vox", br#"{"blocks":[{"name":"grass"}]}"#);
+        signed_blocks(&folder, &key, "vox-textures", br#"{"blocks":[{"name":"tower"}]}"#);
+        folder
+    }
+
+    /// Writes a signed pack of one `blocks.json` file into `folder`: the file by its hash, the signed
+    /// manifest by its id, and the head by publisher and name (the layout `PackStore` reads).
+    fn signed_blocks(folder: &Path, key: &vox_core::auth::SigningKey, name: &str, body: &[u8]) {
+        use vox_core::signed_pack::{Entry, FORMAT, Kind, Manifest, key_hex, pack_id, sign};
+        let entry = Entry {
+            path: "blocks.json".into(),
+            kind: Kind::Blocks,
+            format: "json".into(),
+            px: 0,
+            len: body.len() as u64,
+            hash: pack_id(body).0,
+        };
+        let m = Manifest {
+            format: FORMAT,
+            name: name.into(),
+            version: 1,
+            publisher: key.verifying_key().to_bytes(),
+            depends: Vec::new(),
+            entries: vec![entry],
+            mirrors: Vec::new(),
+        };
+        let signed = sign(&m, key);
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(pack_id(body).to_hex()), body).unwrap();
+        std::fs::write(folder.join(pack_id(&signed).to_hex()), &signed).unwrap();
+        let head = folder.join("heads").join(key_hex(&key.verifying_key().to_bytes()));
+        std::fs::create_dir_all(&head).unwrap();
+        std::fs::write(head.join(name), &signed).unwrap();
+    }
+
+    /// `c` with the signed folder, and the test key as its official key.
+    fn with_signed(mut c: Config, folder: &Path) -> Config {
+        c.signed_packs = Some(folder.to_path_buf());
+        c.official_key = Some(vox_core::auth::key_from_seed([7; 32]).verifying_key().to_bytes());
+        c
+    }
+
+    #[test]
+    fn a_content_pack_and_a_signed_block_refuse_a_fresh_world() {
+        let d = dir("signed-and-content");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        let folder = signed_folder(&d);
+        let c = with_signed(config(&d, &[("cave-stone", &hash)]), &folder);
+        let err = WorldState::open(c).err().expect("refused");
+        assert!(err.contains("a world can't use content packs and signed packs that add blocks together"), "{err}");
+    }
+
+    #[test]
+    fn a_saved_signed_block_refuses_a_content_pack_on_reopen() {
+        let d = dir("signed-then-content");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        let folder = signed_folder(&d);
+        // the world opens with the signed packs alone: `vox-textures:tower` is in its saved palette
+        let mut c = config(&d, &[]);
+        c.packs = None;
+        let mut s = WorldState::open(with_signed(c, &folder)).unwrap();
+        assert_eq!(s.cfg.palette.last().map(String::as_str), Some("vox-textures:tower"));
+        s.flush().unwrap();
+        drop(s);
+        // then the owner requires a content pack: the same refusal, not a palette mismatch
+        set_required(&d, &[("cave-stone", &hash)]);
+        let c = with_signed(config(&d, &[("cave-stone", &hash)]), &folder);
+        let err = WorldState::open(c).err().expect("refused");
+        assert!(err.contains("a world can't use content packs and signed packs that add blocks together"), "{err}");
     }
 }

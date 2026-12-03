@@ -1,7 +1,7 @@
 # Design: signed signed packs
 
 Status: **built** · 2026-12-01, built on the branch released as 0.4.0 · `vox_core::signed_pack`, the
-`vox-pack` tool, packs in the world server and the client (protocol 15, 17 once merged with main's content packs and respawning), the signed official packs
+`vox-pack` tool, packs in the world server and the client (protocol 17), the signed official packs
 (`data/packs/vox.signed` version 3 and `data/packs/vox-textures.signed` version 2), the edge's `/packs/<hash>`
 and the Steam depots are in. What is left out: the 128 px PNG tiles of the browser's fallback are not
 moved onto the pack; a pack's blocks get no circuit or reaction rows; uploading a signed pack to R2 is
@@ -202,7 +202,7 @@ highest version they have verified and accepted, written to disk: the server bes
 folder, the desktop client in its cache folder (where the browser keeps it is **to check**; a
 browser follows the server's resolved list in `Welcome`, so the server's mark protects it). They
 refuse any manifest below the mark, from a head, from a pin or from `Welcome`. The mark moves up
-only after a manifest has verified and been accepted. It is what defends a world with no `packs`
+only after a manifest has verified and been accepted. It is what defends a world with no `signed_packs`
 key, which takes the official packs at any version.
 
 **Different from the world format.** `vox-format` zones and snapshots hold a world's blocks and
@@ -270,8 +270,8 @@ gain a `signed_packs` key (`packs` is the content packs' key, docs/design/conten
 ```
 
 `pin` is a pack id; with it, only that exact manifest is accepted, whatever `min_version` says.
-A world with no `packs` key uses the official default list: `vox` and `vox-textures`, any
-version, from the built-in official host. A world with a `packs` key lists what it wants, except
+A world with no `signed_packs` key uses the official default list: `vox` and `vox-textures`, any
+version, from the built-in official host. A world with a `signed_packs` key lists what it wants, except
 that `vox` is always loaded (every palette's bare names are its blocks), so listing it only sets a
 version or a pin. A world that does not list `vox-textures` draws the 128 px fallback tiles. `vox`
 does not depend on `vox-textures`: a block definition names a material, and the client looks the
@@ -285,19 +285,22 @@ to open.
 verifies the same packs. It resolves each reference once, when the world opens: the newest
 version that is allowed, or the pinned one. A listed pack it cannot get or verify stops the world
 opening, with a `crate::problem!` line. It does not re-resolve while running; a restart does. The
-`packs` key is read when the world opens and an editor's `Put` of the world's `Settings` cannot
+`signed_packs` key is read when the world opens and an editor's `Put` of the world's `Settings` cannot
 change it (the server refuses an edit that does, judged against the Settings the world opened with): an editor could otherwise make the server
 fetch from an address of their choosing. The list changes in the level file, at the next open.
 
 **Loading rules.** The official key is built in (`vox_core::signed_pack::official_key`, step R2.4);
-`--signed-packs-official-key <hex>` replaces it for tests and local play. A world with no `packs` key gets its defaults `vox` and `vox-textures` when the pack folder
+`--signed-packs-official-key <hex>` replaces it for tests and local play. A world with no `signed_packs` key gets its defaults `vox` and `vox-textures` when the pack folder
 holds them, and any it lacks or cannot verify (a bad signature, a revoked key, a damaged file) is skipped with a note, so the world runs on its built-in data. The defaults that load are used together: if one needs another that did not load, the world uses its built-in data for both. A
-world with a `packs` key must get each listed pack: one that cannot be fetched or verified stops the
+world with a `signed_packs` key must get each listed pack: one that cannot be fetched or verified stops the
 world opening, with the name in the error, and so does a world that lists packs when there is no
 official key (its list always includes `vox`). Fetching happens in the open, before the world runs,
 never in the tick loop. With the publisher list (R5.3, section 5) a listed pack by an approved publisher opens; with no list only the official key is trusted, so a world can name only packs the official key signs (such as `vox` and `vox-textures`). `--signed-packs-allow-loopback` (local play, refused with a directory) lets the pack fetch reach loopback; the list fetch from `--directory-url` is not held to that flag.
 
-**On the wire.** `ToClient::Welcome` gets a `packs` field: the **resolved** list, one
+A world cannot use content packs (`packs`, content-packs.md) and signed packs that add blocks together:
+the server refuses to open it, because both would claim the same block ids.
+
+**On the wire.** `ToClient::Welcome` gets a `signed_packs` field: the **resolved** list, one
 `{ name, publisher, version, id, urls }` for each pack, so every player in a world uses exactly
 the versions the server uses, however fast the publisher moves. The client checks that the
 manifest it fetched has that `id` and a publisher it trusts, then fetches entries. The server
@@ -305,7 +308,8 @@ sends no manifests and no file bytes.
 
 **Protocol 15 is shared.** [block-catalogue.md](block-catalogue.md) already moves `PROTOCOL` from
 14 to 15 for `Use`, `Charged` and the reserved players (its step P7.1). This is the same bump.
-**Step R4.1 owns it**: it sets `PROTOCOL` to 15 and writes the doc line for `Welcome`'s `packs`,
+(Shipped as protocol 17, after main's 15 and 16.)
+**Step R4.1 owns it**: it sets `PROTOCOL` to 15 and writes the doc line for `Welcome`'s `signed_packs`,
 and it comes first. Step P7.1 then adds its messages under 15 and extends that doc line; it must
 not bump again. If a release is cut between the two, P7.1 bumps to 16 instead and the lead
 rewrites its text. Both steps change `crates/vox-core/src/wire.rs`, so they never run at once.
@@ -384,7 +388,7 @@ credentials, which never go in the repository.
   private, link-local, unique-local, carrier-grade NAT (100.64.0.0/10), unspecified or multicast, also when written as an IPv4-mapped IPv6 address (`::ffff:127.0.0.1`) or a NAT64 address (64:ff9b::/96) of one, and the connection goes to the
   address that was checked, so a name that changes its answer later gains nothing; at most 3
   redirects, each under the same rules; a time cap (10 seconds to connect, 10 minutes a file;
-  proposed); nothing sent but a GET for a hash name the manifest lists. The server reads `packs`
+  proposed); nothing sent but a GET for a hash name the manifest lists. The server reads `signed_packs`
   when the world opens and an editor's `Put` cannot change it (section 6). The IP address a host
   sees is still visible to it; this is the same as any web page.
 - Rollback: a host can serve an older real manifest. Four things stop it. The official pack's
@@ -474,7 +478,7 @@ of 0.
    dependency listed, depth, cycles, minimum versions).
    Acceptance: `cargo test -p vox-core pack::refs` -> ok (tests: an older version than the
    minimum is refused; a pin to another id is refused; a missing dependency is refused; a cycle
-   is refused; 17 packs, 5 urls and an `http` URL are refused; a world with no `packs` key gets
+   is refused; 17 packs, 5 urls and an `http` URL are refused; a world with no `signed_packs` key gets
    the two official ones, `vox` and `vox-textures`; `vox` is loaded when a list leaves it out;
    an upper-case key is refused; a manifest below the high-water mark is refused, also when
    pinned, and the mark survives a write and read back). The tests sit in `mod refs`.
@@ -554,13 +558,13 @@ of 0.
    Depends on: R3.1.
    Read: `bins/vox-server/src/world.rs` lines 71-135 (`open`) and 700-730 (`Welcome`);
    `bins/vox-server/src/signed_packs.rs`; `crates/vox-core/src/signed_pack.rs`.
-   Change: `bins/vox-server/src/world.rs` (resolve the level's `packs` when opening; keep the
+   Change: `bins/vox-server/src/world.rs` (resolve the level's `signed_packs` when opening; keep the
    resolved list; a pack that cannot be loaded stops the world with `crate::problem!`; an editor's
-   `Put` of `Settings` that changes `packs` is refused; where the server checks a `Settings` `Put`
+   `Put` of `Settings` that changes `signed_packs` is refused; where the server checks a `Settings` `Put`
    is **to check**, and the step splits if it needs another file).
    Acceptance: `cargo test -p vox-server packs::world` -> ok (a world naming a missing pack does
-   not open; a world with no `packs` key opens with `vox` and `vox-textures`; a `Put` that
-   changes `packs` is refused).
+   not open; a world with no `signed_packs` key opens with `vox` and `vox-textures`; a `Put` that
+   changes `signed_packs` is refused).
 4. **R3.4 Pack blocks join the palette.**
    Depends on: R3.3.
    Read: `bins/vox-server/src/world.rs` lines 71-135; `crates/vox-core/src/lib.rs`

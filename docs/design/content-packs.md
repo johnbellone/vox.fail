@@ -315,6 +315,9 @@ A placed prop names its blob by 16-byte hash (`vox_core::entity::Prop::prop`), n
 Scripts, code, shaders, biomes (a), replacing base blocks, physics rules (they stay in `vox-core`)
 and dependencies between packs.
 
+A world cannot use content packs and signed packs (signed-packs.md) that add blocks together: the
+server refuses to open it, because both would claim the same block ids.
+
 ## Decisions on review
 
 1. **v1 is blocks and props.** Biomes need per-world tables first (a).

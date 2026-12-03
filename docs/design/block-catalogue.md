@@ -2,7 +2,7 @@
 
 Status: **built** · 2026-12-01, built on the branch released as 0.4.0 · phases P1 to P9 are in:
 the texture pipeline, the 160 base blocks with 148 CC0 materials, shapes, working blocks, circuits,
-`Charged` and the reaction table, protocol 15 (17 once merged with main's 15 and 16). What is left out: the PNG tiles of the 128 px browser
+`Charged` and the reaction table, protocol 17 (shipped after main's 15 and 16). What is left out: the PNG tiles of the 128 px browser
 fallback are not moved onto the pack (they stay in git and in the page); `Chunk` has no palette
 accessor yet (section 9); blocks that a pack adds get no circuit or reaction rows; the block wheel is
 off, so the Blocks screen and the nine quick slots are the way to choose; the measurements of P9.3
@@ -504,7 +504,7 @@ with the `px` and the format tag, and its `materials` entry is the material inde
 The array files are named like `textures/colour.256.bc.ktx2`, which is what `pack_names(size,
 format)` (P2.3) gives. The index and the arrays belong to one pack so that a layer number always
 means the same material. Block definitions in the base pack `vox` name materials; the client
-finds the slot in the index of the texture pack the world lists. A world with no `packs` key lists
+finds the slot in the index of the texture pack the world lists. A world with no `signed_packs` key lists
 `vox` and `vox-textures` by default (signed-packs.md, section 6); a world with its own list
 that leaves `vox-textures` out draws the 128 fallback. How several texture packs combine is left
 open (signed-packs.md, section 12). In an entry, the format tag is `ktx2-` and the format name
@@ -536,7 +536,7 @@ steps R4.4 and R4.5), so the world is not held up. The verified bytes are given 
 under `packs/<id hex>/` (the pack id, not its name; signed-packs.md, section 9), and
 `load_pack` (P2.5) reads them from there.
 
-**Protocol.** The list of packs in `Welcome` is part of protocol 15, the same bump as `Use` and
+**Protocol.** The list of packs in `Welcome` is part of protocol 15 (shipped as protocol 17, after main's 15 and 16), the same bump as `Use` and
 `Charged` (section 8). Step R4.1 of the signed-pack design owns the bump; P7.1 adds to it.
 
 ## 7. Shapes (P6)
@@ -617,7 +617,7 @@ lower or upper half.
 
 ## 8. Working blocks and circuits (P7)
 
-**What a player does.** A new message `ToServer::Use { id, cell }` (protocol 15). The server
+**What a player does.** A new message `ToServer::Use { id, cell }` (protocol 15; shipped as protocol 17, after main's 15 and 16). The server
 checks reach (as an edit does, `Why::TooFar`), that the cell holds a usable block, and rights
 (decided 2026-12-02: doors, gates, trapdoors and buttons may be used by anyone who can
 reach them; levers need the same build rights as an edit, since they change a circuit lastingly;
@@ -816,7 +816,7 @@ identically.
 **Protocol 15.** One bump, owned by step R4.1 of the signed-pack design (`Welcome` carries the
 world's packs). Step P7.1 adds `Use`, `Kind::Charged` and the new reserved player ids under 15
 and does not bump again; it depends on R4.1. If a release is cut between the two, P7.1 bumps to
-16 (signed-packs.md, section 6). The doc comment on `PROTOCOL` in `wire.rs` lists each version;
+16 (signed-packs.md, section 6; shipped as protocol 17, after main's 15 and 16). The doc comment on `PROTOCOL` in `wire.rs` lists each version;
 R4.1 writes the line for 15 and P7.1 extends it: the block catalogue (`ToServer::Use`,
 `Kind::Charged`, shapes in the palette). Older readers skip an unknown
 kind (`Kind::from_u8`), but the protocol check refuses an older protocol anyway, so the server,
@@ -1303,7 +1303,7 @@ P7's base blocks (doors, levers, buttons, plates, lamps, circuit parts) are appe
 shape variants exist. That is safe because saved worlds keep their ids by name (section 1,
 item 5; P4.9).
 
-1. **P7.1 `Use`, `Charged`, reserved players (under protocol 15).**
+1. **P7.1 `Use`, `Charged`, reserved players (under protocol 15; shipped as protocol 17, after main's 15 and 16).**
    Depends on: R4.1 (which owns the bump to 15) and P5.9 (all three change
    `crates/vox-core/src/wire.rs`; never run them at once).
    Read: `crates/vox-core/src/wire.rs` lines 30-60, 134-200, and its tests that pin message

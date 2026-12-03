@@ -733,7 +733,7 @@ pub struct PackRef {
     pub urls: Vec<String>,
 }
 
-/// One entry of a world's `packs` key as written. Unknown keys are refused, so a typo in a
+/// One entry of a world's `signed_packs` key as written. Unknown keys are refused, so a typo in a
 /// reference is an error rather than a silently ignored pin.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -755,7 +755,7 @@ fn official_ref(name: &str, official: &[u8; 32]) -> PackRef {
 /// The references a world's settings name. `json` is `Settings::json`, the level's `world` object
 /// as text.
 ///
-/// With no `packs` key the world gets the official default: `vox` and `vox-textures`, any version.
+/// With no `signed_packs` key the world gets the official default: `vox` and `vox-textures`, any version.
 /// Otherwise the listed packs are read, and `vox` is added first when the list leaves it out,
 /// since every palette's bare names are its blocks. `official` is the key that publishes the
 /// official packs (the built-in key, passed in until step R2.4 builds it in).
@@ -918,7 +918,7 @@ pub fn accepts(r: &PackRef, v: &Verified, trust: &Trust) -> Result<(), String> {
 }
 
 /// The highest version of each `(publisher, name)` this process has verified and accepted
-/// (signed-packs.md section 4). It defends a world with no `packs` key, which takes the official
+/// (signed-packs.md section 4). It defends a world with no `signed_packs` key, which takes the official
 /// packs at any version: a host cannot roll a client back to an older signed manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HighWater {

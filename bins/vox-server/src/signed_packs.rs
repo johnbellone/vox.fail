@@ -899,12 +899,12 @@ pub fn add_block_names(palette: &mut Vec<String>, packs: &[Resolved]) -> Result<
     Ok(added)
 }
 
-/// Whether a world's Settings JSON has a `packs` key.
-fn names_packs(json: &str) -> bool {
+/// Whether a world's Settings JSON has a `signed_packs` key.
+fn names_signed_packs(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v.get("signed_packs").is_some())
 }
 
-/// Whether a Settings change would change the world's packs: its `packs` key (or its absence)
+/// Whether a Settings change would change the world's packs: its `signed_packs` key (or its absence)
 /// differs from the one the world holds. The editor cannot change packs live: changing them is a
 /// level edit and a restart, because a live change would let an editor pick the addresses the
 /// server fetches from (signed-packs.md section 6).
@@ -917,9 +917,9 @@ pub fn packs_changed(stored: &serde_json::Value, new: &serde_json::Value) -> boo
 /// directory's address (`Config::directory_url`) for the publisher list, `settings` the
 /// world's Settings JSON, and `world` its name for the log.
 ///
-/// A world whose settings have a `packs` key gets every pack it lists. A pack that cannot be
+/// A world whose settings have a `signed_packs` key gets every pack it lists. A pack that cannot be
 /// fetched or verified, or a missing dependency, is an error, and the world does not open. A world
-/// with no `packs` key gets the defaults `vox` and `vox-textures`, each loaded when the folder
+/// with no `signed_packs` key gets the defaults `vox` and `vox-textures`, each loaded when the folder
 /// holds it; one it lacks, or cannot verify, is skipped with a note, and the world uses its built-in
 /// data for it. The defaults that load are used together: if one needs another that did not load,
 /// the world uses its built-in data for both.
@@ -1015,7 +1015,7 @@ fn open_here(
     world: &str,
     net: &dyn Fetcher,
 ) -> Result<Vec<Resolved>, String> {
-    let explicit = names_packs(settings);
+    let explicit = names_signed_packs(settings);
     let Some(official) = official else {
         if explicit {
             return Err(format!("{world}: the world names packs, but no official key is set to check them with"));
