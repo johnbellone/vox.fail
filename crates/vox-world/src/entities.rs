@@ -1,7 +1,9 @@
 //! World entities on the client: the things placed in a world beside its blocks (doorways,
 //! spawn points, an objective, the settings), as the server sends them. Kept by id with the
 //! edit number of each one's latest change. The portal entities become the doorways
-//! [`crate::portals`] draws and walks through.
+//! [`crate::portals`] draws and walks through. A trigger (`Component::Trigger`) is kept here like
+//! any other entity, for the editor's lists and its own checks, but nothing draws it: it has no
+//! mesh and no gizmo on the client.
 
 use std::collections::BTreeMap;
 
@@ -9,6 +11,7 @@ use bevy::prelude::*;
 use vox_core::entity::{Axis, Component, Dest, EntityId};
 use vox_core::wire::EntityChange;
 
+use crate::editor::pick::{Aabb, prop_box};
 use crate::portals::PortalDef;
 
 /// The entities of the world this client is in.
@@ -85,6 +88,18 @@ impl WorldEntities {
             Component::Settings(s) => serde_json::from_str::<serde_json::Value>(&s.json).ok(),
             _ => None,
         })
+    }
+
+    /// The box each prop is picked by ([`prop_box`], the editor's select uses the same), by id: what
+    /// an aimed press of Place is checked against for a Use.
+    pub fn prop_boxes(&self) -> Vec<(EntityId, Aabb)> {
+        self.map
+            .iter()
+            .filter_map(|(id, (_, c))| match c {
+                Component::Prop(p) => Some((*id, prop_box(p.at))),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The portal entities as doorways. The server decides where a traveller really arrives,
@@ -249,5 +264,31 @@ mod tests {
         assert!(!defs[0].along_x);
         assert_eq!(defs[0].size, Vec2::new(8.0, 16.0));
         assert_eq!(defs[0].level, "yard");
+    }
+
+    #[test]
+    fn a_trigger_is_kept_and_draws_nothing() {
+        use vox_core::trigger::{On, Trigger, Watch};
+        let trigger = Component::Trigger(Trigger {
+            name: "altar".into(),
+            watch: Watch::Box { min: [0, 0, 0], max: [1, 1, 1] },
+            on: vec![On::Enter],
+            script: [0; 16],
+            func: "on_enter".into(),
+            params: "{}".into(),
+            owner: None,
+            enabled: true,
+            off: None,
+        });
+        let mut e = WorldEntities::default();
+        e.apply(&[change(1, 9, Some(trigger))]);
+        // stored, so a later change or removal of it is in order
+        assert!(matches!(e.map.get(&EntityId(9)), Some((1, Component::Trigger(_)))));
+        // no doorway, no prop box, no settings: nothing the client would draw or pick
+        assert!(e.portal_defs().is_empty());
+        assert!(e.prop_boxes().is_empty());
+        assert!(!e.portals_changed && !e.settings_changed);
+        e.apply(&[change(2, 9, None)]);
+        assert!(e.map.is_empty());
     }
 }
