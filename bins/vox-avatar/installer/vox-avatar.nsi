@@ -2,10 +2,12 @@
 ; Build on Windows after `cargo build --release -p vox_avatar`:
 ;   makensis /DVERSION=0.1.0 bins\vox-avatar\installer\vox-avatar.nsi
 ; Produces installer\vox-avatar-v<version>-windows-x64-setup.exe, named like the release's other
-; files (.github/workflows/avatar.yml). Your own files (settings, clips, logs, questions, gags.txt, sounds) live in
-; %APPDATA%\Block Avatar, the app's folder from before the rename, and are kept when you
-; uninstall. The registry keys keep their old names too, so this installs over an older Block
-; Avatar in place.
+; files (.github/workflows/avatar.yml). Your own files (settings, clips, logs, questions, gags.txt,
+; sounds) live in %APPDATA%\Vox\Avatar (the Vox folder the game uses, with an Avatar folder in it)
+; and are kept when you uninstall.
+; An older Block Avatar install is upgraded in place: this installs over its folder (read from its
+; old registry key) and removes its old registry keys. The app moves the old Block Avatar folder
+; (%APPDATA%\Block Avatar) into %APPDATA%\Vox\Avatar on its first start; the installer does not move files.
 
 Unicode true
 !ifndef VERSION
@@ -18,9 +20,12 @@ Unicode true
 ; what cargo builds, and the name it's installed under
 !define BUILT "vox_avatar.exe"
 !define EXE "vox-avatar.exe"
-; the registry key of installs from before the rename, so an upgrade finds the old folder
-!define REGKEY "Software\Block Avatar" ; the key from before the rename, kept so upgrades find it
-!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BlockAvatar" ; from before the rename
+; the registry keys this installer writes (named for the app, Vox Avatar)
+!define REGKEY "Software\Vox Avatar"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VoxAvatar"
+; the keys of installs from before the rename: an upgrade reads the folder from them, then removes them
+!define OLD_REGKEY "Software\Block Avatar"
+!define OLD_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BlockAvatar"
 
 Name "${APP}"
 OutFile "vox-avatar-v${VERSION}-windows-x64-setup.exe"
@@ -52,6 +57,16 @@ VIAddVersionKey "FileDescription" "${APP} installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" ""
 
+Function .onInit
+  ; the folder of the new key first; an older Block Avatar install gives its folder, so the
+  ; upgrade installs over it (InstallDirRegKey above reads the new key the same way)
+  ReadRegStr $0 HKLM "${REGKEY}" "InstallDir"
+  StrCmp $0 "" 0 +2
+  ReadRegStr $0 HKLM "${OLD_REGKEY}" "InstallDir"
+  StrCmp $0 "" +2 0
+  StrCpy $INSTDIR $0
+FunctionEnd
+
 Section "${APP} (required)" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
@@ -79,11 +94,17 @@ Section "${APP} (required)" SecMain
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ; only now, with the new entry written, the old uninstall entry and key go (the folder was read
+  ; in .onInit), so a cancelled install never leaves neither: one Add/Remove Programs entry
+  DeleteRegKey HKLM "${OLD_UNINST_KEY}"
+  DeleteRegKey HKLM "${OLD_REGKEY}"
 
   ; the app looks for assets\ next to itself, so the shortcut starts there
   CreateDirectory "$SMPROGRAMS\${APP}"
   CreateShortcut "$SMPROGRAMS\${APP}\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
-  CreateShortcut "$SMPROGRAMS\${APP}\Your files (clips, logs, settings).lnk" "$APPDATA\Block Avatar" ; the folder from before the rename
+  ; the app's folder; made now so the shortcut works before the first start
+  CreateDirectory "$APPDATA\Vox\Avatar"
+  CreateShortcut "$SMPROGRAMS\${APP}\Your files (clips, logs, settings).lnk" "$APPDATA\Vox\Avatar"
   CreateShortcut "$SMPROGRAMS\${APP}\Uninstall ${APP}.lnk" "$INSTDIR\uninstall.exe"
 SectionEnd
 
@@ -117,5 +138,6 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   DeleteRegKey HKLM "${UNINST_KEY}"
   DeleteRegKey HKLM "${REGKEY}"
-  ; %APPDATA%\Block Avatar (the folder from before the rename: your clips, settings and logs) is left alone on purpose
+  ; %APPDATA%\Vox\Avatar (your clips, settings and logs) is left alone on purpose: uninstalling must
+  ; not delete what you made. The keys above are the new ones; the old ones were removed at install.
 SectionEnd
