@@ -3,7 +3,7 @@
 //!
 //! Stage B7a1: the VM, its freezing and the trigger instances. Stage B7a2: the edited `string`
 //! library and the wrapped table functions, with their caps and the point counter they charge.
-//! Stage B7b: one point counter for the interrupt and every charge, a wall-clock deadline read at
+//! Stage B7b: one point counter for the interrupt and every charge, a CPU-time deadline read at
 //! each of them, a sticky stop once either limit passes, the memory rule (GC and blame), and
 //! `Instance::call`, which reports a `Failure`. The host table is a fake (a plain table) until the
 //! host API lands (B8a). No world calls this yet, so nothing in a world's rules depends on it.
@@ -24,7 +24,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mlua::{FromLua, Function, IntoLuaMulti, Lua, MultiValue, Table, Value};
 
@@ -74,9 +74,69 @@ pub(crate) const WORLD_MEMORY: usize = 8 * 1024 * 1024;
 #[allow(dead_code)]
 pub(crate) const PACK_MEMORY: usize = 4 * 1024 * 1024;
 
+/// How many interrupt points pass between two reads of the CPU clock (see `Meter::charge`).
+const CLOCK_STRIDE: u64 = 16;
+
 /// The points one call may charge, host and C work included (scripting.md, Budgets and caps).
 #[allow(dead_code)]
 pub(crate) const CALL_POINTS: u64 = 20_000;
+
+/// The CPU time of the calling thread (scripting.md, Budgets). The script budgets run on it, not on
+/// the wall clock: time the thread spends descheduled, or stalled by the host or by a busy machine,
+/// is not the script's, so it cannot switch a trigger off.
+pub(crate) fn cpu_now() -> Duration {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is a valid, writable `timespec` for the whole call, and the clock id is a
+        // constant the platform defines. The call writes only into `ts`.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        if rc == 0
+            && let (Ok(secs), Ok(nanos)) = (u64::try_from(ts.tv_sec), u32::try_from(ts.tv_nsec))
+        {
+            return Duration::new(secs, nanos);
+        }
+        // a clock that fails is not expected; the fallback keeps the budgets finite
+        since_start()
+    }
+    #[cfg(not(unix))]
+    {
+        // no thread clock here: the wall clock since the process started, which is only an
+        // upper bound on the thread's own time
+        since_start()
+    }
+}
+
+/// Time since the first call, on the wall clock (the fallback of `cpu_now`).
+fn since_start() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
+/// A point on the CPU clock (`cpu_now`) that a run must not pass (scripting.md, Budgets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Deadline(Duration);
+
+impl Deadline {
+    /// The point `budget` of CPU time from now.
+    pub(crate) fn after(budget: Duration) -> Deadline {
+        Deadline(cpu_now().saturating_add(budget))
+    }
+
+    /// Whether the thread's CPU time has reached the deadline.
+    pub(crate) fn passed(self) -> bool {
+        cpu_now() >= self.0
+    }
+
+    /// How far past the deadline the CPU time is now; zero before it.
+    pub(crate) fn past(self) -> Duration {
+        cpu_now().saturating_sub(self.0)
+    }
+}
+
+/// How many compile errors the VM keeps. A full cache is cleared, so a script that failed again
+/// compiles again; the cap keeps a stream of new bad hashes from growing the map without end.
+const FAILED_CAP: usize = 256;
 
 // Nothing outside the tests calls this yet, so every item is dead outside the tests.
 #[allow(dead_code)]
@@ -204,7 +264,7 @@ impl Vm {
     fn run<R>(
         &self,
         budget: u64,
-        deadline: Option<Instant>,
+        deadline: Option<Deadline>,
         f: impl FnOnce() -> mlua::Result<R>,
     ) -> Ran<R> {
         self.meter.begin(budget, deadline);
@@ -271,11 +331,11 @@ impl Vm {
     /// A full GC. The growth since the last one is charged to the instances that grew in that
     /// window, each by its share of what it added. Returns the time the GC took.
     fn collect(&self, ledger: &mut Ledger) -> Duration {
-        let start = Instant::now();
+        let start = cpu_now();
         // A collection that fails leaves memory unreclaimed. The reading below still stands for
         // what the VM holds, so the charge is made either way.
         let _ = self.lua.gc_collect();
-        let spent = start.elapsed();
+        let spent = cpu_now().saturating_sub(start);
         let used = self.used();
         let grown = used.saturating_sub(ledger.base) as u128;
         let total: u128 = ledger.grew.values().map(|&g| g as u128).sum();
@@ -320,6 +380,9 @@ impl Vm {
             Ok(f) => f,
             Err(err) => {
                 if !is_memory_error(&err) {
+                    if failed.len() >= FAILED_CAP {
+                        failed.clear();
+                    }
                     failed.insert(hash.to_owned(), err.clone());
                 }
                 return Err(err);
@@ -354,7 +417,7 @@ struct Ran<R> {
 struct Meter {
     points: AtomicU64,
     budget: AtomicU64,
-    deadline: Mutex<Option<Instant>>,
+    deadline: Mutex<Option<Deadline>>,
     // the `Stop` as a number, since an atomic holds no enum: 0 none, 1 budget, 2 deadline
     stop: AtomicU8,
 }
@@ -391,7 +454,7 @@ impl Meter {
         self.stop.store(code, Ordering::Relaxed);
     }
 
-    fn begin(&self, budget: u64, deadline: Option<Instant>) {
+    fn begin(&self, budget: u64, deadline: Option<Deadline>) {
         self.points.store(0, Ordering::Relaxed);
         self.set_stop(Stop::None);
         self.budget.store(budget, Ordering::Relaxed);
@@ -422,8 +485,13 @@ impl Meter {
             self.set_stop(Stop::Budget);
             return Err(budget_error());
         }
+        // the thread's CPU clock is a system call on Linux, so a plain interrupt point (one point)
+        // reads it only every 16th point; a charge for real work (more than one point) always does
+        if n == 1 && total % CLOCK_STRIDE != 0 {
+            return Ok(());
+        }
         let due = *self.deadline.lock().unwrap_or_else(|e| e.into_inner());
-        if due.is_some_and(|d| Instant::now() >= d) {
+        if due.is_some_and(|d| d.passed()) {
             self.set_stop(Stop::Deadline);
             return Err(deadline_error());
         }
@@ -526,7 +594,7 @@ pub(crate) enum FailureKind {
     Error(String),
     /// The call charged more points than its budget.
     Overrun,
-    /// The wall-clock deadline passed, or had passed when the call began. The design defers
+    /// The CPU-time deadline passed, or had passed when the call began. The design defers
     /// this: nothing is counted unless the call began with the whole tick to itself, which the
     /// caller decides (`counts_as_failure`).
     Deadline,
@@ -599,7 +667,7 @@ impl Instance {
         hash: &str,
         source: &str,
         budget: u64,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Result<(Instance, Outcome), Failure> {
         let id = vm.next_id.fetch_add(1, Ordering::Relaxed);
         let before = vm.used();
@@ -626,9 +694,9 @@ impl Instance {
         name: &str,
         args: A,
         budget: u64,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Result<Outcome, Failure> {
-        if Instant::now() >= deadline {
+        if deadline.passed() {
             return Err(Failure::new(FailureKind::Deadline, Duration::ZERO));
         }
         let func = self.function(name)?;
@@ -648,10 +716,10 @@ impl Instance {
         vm: &Vm,
         name: &str,
         budget: u64,
-        deadline: Instant,
+        deadline: Deadline,
         body: impl FnOnce(&Lua, &Table, &Function, Points<'_>) -> mlua::Result<R>,
     ) -> Result<(R, Outcome), Failure> {
-        if Instant::now() >= deadline {
+        if deadline.passed() {
             return Err(Failure::new(FailureKind::Deadline, Duration::ZERO));
         }
         let func = self.function(name)?;
@@ -1283,9 +1351,12 @@ fn wrap_table_lib(lua: &Lua, lib: &Table, points: &Arc<Meter>) -> mlua::Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{CALL_POINTS, Failure, FailureKind, Instance, PACK_MEMORY, Stop, Vm, reachable};
+    use super::{
+        CALL_POINTS, Deadline, FAILED_CAP, Failure, FailureKind, Instance, PACK_MEMORY, Stop, Vm,
+        cpu_now, reachable,
+    };
     use mlua::{Function, Table, Value};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const MEMORY: usize = 16 * 1024 * 1024;
     const BUDGET: u64 = 1_000_000;
@@ -1301,8 +1372,8 @@ mod tests {
     }
 
     /// A deadline an hour away, for the calls that must not time out.
-    fn far() -> Instant {
-        Instant::now() + Duration::from_secs(3600)
+    fn far() -> Deadline {
+        Deadline::after(Duration::from_secs(3600))
     }
 
     /// Loads `source` as its own instance, named by its own text (a distinct hash each time).
@@ -1971,7 +2042,7 @@ mod tests {
     fn scripting_deadline_stops_a_loop_and_defers_it() {
         let vm = Vm::new(MEMORY).expect("vm");
         let inst = load(&vm, "function spin() while true do end end", BUDGET).expect("loads");
-        let deadline = Instant::now() + Duration::from_millis(5);
+        let deadline = Deadline::after(Duration::from_millis(5));
         let err = inst
             .call(&vm, "spin", (), u64::MAX, deadline)
             .expect_err("the loop must stop");
@@ -1988,7 +2059,7 @@ mod tests {
         // Had the body run, its error would be a Lua error, not a deferral.
         let inst = load(&vm, "function go() error('ran') end", BUDGET).expect("loads");
         let err = inst
-            .call(&vm, "go", (), CALL_POINTS, Instant::now())
+            .call(&vm, "go", (), CALL_POINTS, Deadline::after(Duration::ZERO))
             .expect_err("the call is deferred");
         assert_eq!(err.kind, FailureKind::Deadline);
     }
@@ -2020,12 +2091,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn scripting_the_clock_counts_cpu_not_sleep() {
+        // a thread that sleeps uses no CPU time, so the budgets do not run while it does
+        let before = cpu_now();
+        std::thread::sleep(Duration::from_millis(50));
+        let slept = cpu_now().saturating_sub(before);
+        assert!(slept < Duration::from_millis(25), "a sleep counted as CPU time: {slept:?}");
+    }
+
+    #[test]
+    fn scripting_the_compile_failure_cache_is_capped() {
+        let vm = Vm::new(MEMORY).expect("vm");
+        for i in 0..(FAILED_CAP + 10) {
+            assert!(vm.compiled(&format!("h{i}"), "local x = = 1").is_err());
+        }
+        assert!(vm.failed.lock().unwrap().len() <= FAILED_CAP, "the cache grew past its cap");
+    }
+
+    #[test]
     fn scripting_a_charge_checks_the_deadline() {
         let vm = Vm::new(MEMORY).expect("vm");
-        let ran = vm.run(u64::MAX, Some(Instant::now()), || {
+        let ran = vm.run(u64::MAX, Some(Deadline::after(Duration::ZERO)), || {
             assert!(
-                vm.meter.charge(1).is_err(),
-                "a charge past the deadline is refused"
+                vm.meter.charge(2).is_err(),
+                "a charge for work past the deadline is refused"
             );
             Ok(())
         });

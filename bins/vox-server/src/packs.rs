@@ -15,14 +15,14 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use vox_core::entity::EntityId;
 use vox_core::pack::{self, Merged, PackBlocks, RangeTable};
 use vox_core::trigger::{MAX_OFF, MAX_PACK_TRIGGERS_FILE, PackTrigger, PackTriggers, is_stem};
 use vox_dist::pack::{PackKind, PackManifest, check_dir};
 
-use crate::scripting::{CALL_POINTS, Instance, PACK_MEMORY, Vm};
+use crate::scripting::{CALL_POINTS, Deadline, Instance, PACK_MEMORY, Vm};
 
 /// Script packs one world loads (scripting.md, The VMs). A script pack after the fourth still
 /// loads its props; its triggers are not bound.
@@ -437,7 +437,7 @@ fn load_scripts(folder: &Path, id: &str) -> Result<PackScripts, String> {
 /// instances that bind later do not compile again.
 fn compile(vm: &Vm, text: &str) -> Result<(), String> {
     let hash = vox_format::script::hash(text.as_bytes()).hex();
-    Instance::load(vm, &hash, text, CALL_POINTS, Instant::now() + LOAD_TIME)
+    Instance::load(vm, &hash, text, CALL_POINTS, Deadline::after(LOAD_TIME))
         .map(|_| ())
         .map_err(|e| switch_off("would not compile", &e.to_string()))
 }

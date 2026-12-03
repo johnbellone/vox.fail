@@ -20,11 +20,23 @@ design:
 
 - **"Too slow" for a straight-line stretch** (the final security review). Luau reads the clock
   only at interrupt points, so a call without loops (thousands of comparisons of long strings) can
-  run far past the tick's 2 ms. A call that ends more than 100 budgets (200 ms) past its deadline
-  switches its trigger off at once; one more than 10 budgets (20 ms) past is dropped (not put
-  back), and a second within 600 script ticks switches it off. One host stall alone does not
-  (`world.rs`, `overran`, `script_too_slow`). Chunks are loaded as text only
-  (`ChunkMode::Text`), never bytecode.
+  run far past the tick's 2 ms. The budgets run on the world thread's CPU time
+  (`CLOCK_THREAD_CPUTIME_ID`, `scripting::cpu_now`), not the wall clock, so a host stall or a busy
+  machine spends none of them. A call that ends more than 100 budgets (200 ms of CPU) past its
+  deadline switches its trigger off at once. One that ends more than 10 budgets (20 ms) past is
+  dropped (not put back) and gives its owner a strike; three strikes switch the trigger off, and one
+  strike is forgiven every 36,000 script ticks (an hour). The owner of a pack binding is its pack
+  trigger, so the strikes of its bindings add up. A switch-off clears the owner's strikes, and the
+  map holds at most 1,024 owners (`world.rs`, `overran`, `script_too_slow`; `triggers::Strikes`).
+  The CPU clock is read at every charge for real work and at every 16th interrupt point (it is a
+  system call). Chunks are loaded as text only (`ChunkMode::Text`), never bytecode.
+- **What a hostile script can still cost** (the bounds these rules leave). Each owner can hold two
+  strikes, so a trigger may stall the world thread for up to about 0.2 s twice, then about once an
+  hour: with at most 4 script packs of 64 triggers and 256 world triggers (512 owners), that is a
+  burst of about 200 s once and under 3% of the thread after it. A trigger that overruns by less
+  than 20 ms gets no strike; the hog rule (out of budget on 40 of the last 50 ticks) caps that at
+  about 39 ticks in 50, so a pack can keep roughly 17% of the thread (39 x 22 ms in 5 s) without
+  being switched off. Both are far from the unbounded stalls before these rules.
 
 - **Levels with triggers.** `vox_format::level::from_json_in(text, palette, &Path)` reads each
   script a trigger names from the level's `<stem>.scripts/` folder. It is native only (it has no
@@ -50,9 +62,9 @@ design:
   on a carry list and is called first on the next tick (the index adds its own events only while
   the list is under 32). The first-call rule: a call that began the tick (no call before it had
   reached a script) and still overran counts as a failure of its trigger; any other refused call
-  is only put back and counts for nothing. When the 2 ms ran out on 50 ticks in a
-  row, the trigger whose calls took the most time over them is switched off as "too slow"; a tick
-  that does not run out ends the streak.
+  is only put back and counts for nothing. When the 2 ms ran out on 40 of the last 50 ticks (a
+  window, not a streak), the trigger whose calls took the most time over those ticks is switched off
+  as "too slow" (`triggers::Index::hogged`).
 - **Owner recheck.** Every 60 seconds the world asks the directory whether the owners of its
   enabled Account triggers (those with an `owner`) are still editors. A no switches their
   triggers off ("owner is no longer an editor"). The check fails closed: an Account trigger runs
@@ -562,7 +574,7 @@ at the same point whatever the machine, apart from the deadline, which only defe
 | Limit | Value | Over it |
 | --- | --- | --- |
 | Interrupt points per call (host and C work charged) | 20,000 | the call fails (an overrun) |
-| Wall time per tick, all scripts and VMs | 2 ms, read at **every** point | the running call is dropped **without** counting a failure unless it began with the whole 2 ms to itself; the event is put back at the front of the next tick |
+| CPU time per tick, all scripts and VMs (the world thread's own) | 2 ms, read at **every** point | the running call is dropped **without** counting a failure unless it began with the whole 2 ms to itself; the event is put back at the front of the next tick |
 | Calls per tick | 32 | the rest wait in the queue |
 | Cells read per call (`count`, all calls added) | 65,536 | the call fails |
 | `table.create` / `move` / `unpack` / `sort` / `clone` / `find` / `maxn` / `clear` / `insert` and `remove` at a position | 4,096 elements | the call fails |
@@ -583,7 +595,7 @@ at the same point whatever the machine, apart from the deadline, which only defe
 | `params` / `state` | 4 KiB each | refused / a failed call |
 | Log lines | 8 a call, 64 a second a world | extra lines are dropped |
 
-The time per tick is a wall-clock read, so it is the one budget that is not deterministic. It
+The time per tick is a CPU-time read of the world thread, so it is the one budget that is not deterministic. It
 only decides *when* an event is called (and the "too slow" rule), never what a call does: calls
 fail only at interrupt points, which are deterministic once host and C work is charged.
 
@@ -653,11 +665,11 @@ the call, the event is dropped.
 folding the world's `sim_seed` (u32), a hash of the trigger key, `script_tick` and the event's
 enqueue sequence number through `sim::mix`, one after another, as `sim::roll` folds its inputs
 (`sim.rs:51-66`; `vox-server` has no `blake3` dependency, and `mix` becomes `pub(crate)`). The
-sequence number belongs to the event, so deferring a call (the wall budget) does not change what
+sequence number belongs to the event, so deferring a call (the tick budget) does not change what
 it rolls. `sim_seed` is the same value fire and snow roll with
 (`lib.rs:875`). `math.random` is removed. There is no clock, `os.time` or `os.clock`. Events are
 called in a fixed order (above; players by id). The same inputs give the same calls, except where
-the 2 ms wall budget defers one.
+the 2 ms tick budget defers one.
 
 ### Persistence
 
@@ -689,8 +701,9 @@ the 2 ms wall budget defers one.
   checks refuse (including a rate limit), a missing function, a `vox.after` to a function that is
   not there, or an event chain past depth 4.
 - **Switch-off** happens when a trigger has 5 failures in 600 script ticks (60 s), on the memory
-  rule above, on a compile error, when its owner is no longer an editor, or when the world's 2 ms
-  budget ran out on 50 ticks in a row and this trigger used the most time in them (`hogging`).
+  rule above, on a compile error, when its owner is no longer an editor, on three "too slow"
+  strikes (see "As built", above), or when the world's 2 ms budget ran out on 40 of the last 50 ticks
+  and this trigger used the most time in them (`hogging`).
 - The runtime sets `enabled = false` and `off = Some(reason)` through `Entities::put` (a pack's
   virtual trigger has the same fields in `trigger_state.off`), writes one log line
   (`eprintln!`, as the rest of `vox-server` does) with the world, trigger, script hash and reason,

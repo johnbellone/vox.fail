@@ -37,9 +37,50 @@ pub const MAX_CALLS_PER_TICK: usize = 32;
 pub const MAX_FAILURES: usize = 5;
 /// The ticks a failure window spans: the fifth failure must come within this many of the first.
 pub const FAILURE_WINDOW: u64 = 600;
-/// Ticks in a row the 2 ms budget may run out before the trigger that used the most time in them
-/// is switched off (`hogged`; scripting.md, Failure and switch-off: `too slow`).
-pub const HOG_TICKS: u32 = 50;
+/// The script ticks the hog rule looks back over (`hogged`; scripting.md, Failure and switch-off).
+pub const HOG_WINDOW: usize = 50;
+/// How many of the last `HOG_WINDOW` ticks must have run out of their budget before the trigger that
+/// used the most time in them is switched off as too slow. A count, not a streak: a script quick on
+/// one tick in fifty would otherwise never be hogging.
+pub const HOG_OUT: usize = 40;
+/// The strikes an owner may have before its trigger is switched off as too slow (`Strikes`).
+pub const SLOW_STRIKES: u32 = 3;
+/// Script ticks per forgiven strike: 36,000, an hour at `TICKS_PER_SECOND`, so a pack cannot pace its
+/// stalls to stay under three strikes (each owner gets about one 20-200 ms stall an hour at most).
+pub const STRIKE_DECAY_TICKS: u64 = 36_000;
+
+/// An owner's strikes for calls that ran badly past their tick's deadline (scripting.md, Budgets:
+/// "too slow"). The count is brought up to date at each use: one strike is forgiven per
+/// `STRIKE_DECAY_TICKS` since it was last brought up to date, so strikes that are rare never add up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Strikes {
+    pub(crate) count: u32,
+    // the script tick the count was last brought up to date
+    pub(crate) at: u64,
+}
+
+impl Strikes {
+    /// The strikes at `now`, with the forgiveness due since they were last brought up to date.
+    pub(crate) fn settled(self, now: u64) -> Strikes {
+        if self.count == 0 {
+            return Strikes { count: 0, at: now };
+        }
+        let due = now.saturating_sub(self.at) / STRIKE_DECAY_TICKS;
+        if due >= u64::from(self.count) {
+            return Strikes { count: 0, at: now };
+        }
+        // due is below count, which is a u32, so the conversion cannot fail
+        let count = self.count - u32::try_from(due).unwrap_or(u32::MAX);
+        Strikes { count, at: self.at + due * STRIKE_DECAY_TICKS }
+    }
+
+    /// Adds a strike at `now` and returns the count then, after the forgiveness due.
+    pub(crate) fn strike(&mut self, now: u64) -> u32 {
+        *self = self.settled(now);
+        self.count = self.count.saturating_add(1);
+        self.count
+    }
+}
 
 /// What a trigger is told.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,9 +172,9 @@ pub(crate) struct Index {
     dropped: u64,
     /// the script ticks of each trigger's last failures, oldest first: at most [`MAX_FAILURES`]
     recent: BTreeMap<EntityId, VecDeque<u64>>,
-    /// ticks in a row the budget ran out, and the time each trigger's calls took in them
-    hog_ticks: u32,
-    hog_time: BTreeMap<EntityId, Duration>,
+    /// the last `HOG_WINDOW` ticks: whether the budget ran out in each, and the time each trigger's
+    /// calls took in it
+    hog: VecDeque<(bool, Vec<(EntityId, Duration)>)>,
 }
 
 impl Index {
@@ -413,30 +454,30 @@ impl Index {
         self.recent.remove(&id);
     }
 
-    /// One script tick's budget: `out_of_time` when the tick's 2 ms ran out, and `spent` the time
-    /// each trigger's calls took. Returns the trigger to switch off once the budget ran out
-    /// [`HOG_TICKS`] ticks in a row: the one that used the most time in them. Then the streak and
-    /// the times start again; a tick that did not run out ends the streak.
+    /// One script tick's budget: `out_of_time` when the tick's budget ran out, and `spent` the time
+    /// each trigger's calls took. Returns the trigger to switch off once [`HOG_OUT`] of the last
+    /// [`HOG_WINDOW`] ticks ran out: the one that used the most time in the window. Then the window
+    /// starts again.
     pub fn hogged(
         &mut self,
         out_of_time: bool,
         spent: &[(EntityId, Duration)],
     ) -> Option<EntityId> {
-        if !out_of_time {
-            self.hog_ticks = 0;
-            self.hog_time.clear();
+        self.hog.push_back((out_of_time, spent.to_vec()));
+        if self.hog.len() > HOG_WINDOW {
+            self.hog.pop_front();
+        }
+        if self.hog.len() < HOG_WINDOW || self.hog.iter().filter(|(out, _)| *out).count() < HOG_OUT {
             return None;
         }
-        for (id, d) in spent {
-            *self.hog_time.entry(*id).or_default() += *d;
+        let mut time: BTreeMap<EntityId, Duration> = BTreeMap::new();
+        for (_, spent) in self.hog.drain(..) {
+            for (id, d) in spent {
+                *time.entry(id).or_default() += d;
+            }
         }
-        self.hog_ticks += 1;
-        if self.hog_ticks < HOG_TICKS {
-            return None;
-        }
-        self.hog_ticks = 0;
         let mut worst: Option<(EntityId, Duration)> = None;
-        for (id, d) in std::mem::take(&mut self.hog_time) {
+        for (id, d) in time {
             if worst.is_none_or(|(_, w)| d > w) {
                 worst = Some((id, d));
             }

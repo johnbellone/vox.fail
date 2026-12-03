@@ -12,7 +12,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Instant;
 
 use mlua::{Lua, Scope, Table, Value};
 use vox_core::entity::{EntityId, EntityWhy};
@@ -22,7 +21,7 @@ use vox_core::trigger::{
 };
 use vox_core::world::Cell;
 
-use crate::scripting::{Failure, Instance, Outcome, Points, Vm, freeze_deep};
+use crate::scripting::{Deadline, Failure, Instance, Outcome, Points, Vm, freeze_deep};
 use crate::sim::mix;
 
 /// Cells a call may read in all, every count added up (scripting.md, Budgets and caps).
@@ -297,7 +296,7 @@ pub(crate) fn call(
     host: &dyn Host,
     input: &Input<'_>,
     budget: u64,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<(Done, Outcome), Failure> {
     let rng = seed(input.sim_seed, input.key, input.event.tick, input.sequence);
     inst.call_with(
@@ -1284,8 +1283,8 @@ mod tests {
         }
     }
 
-    fn far() -> Instant {
-        Instant::now() + Duration::from_secs(3600)
+    fn far() -> Deadline {
+        Deadline::after(Duration::from_secs(3600))
     }
 
     /// Loads `source` as its own instance (its text is its hash).

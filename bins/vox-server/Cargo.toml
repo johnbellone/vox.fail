@@ -23,6 +23,10 @@ serde_json.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 
+# the script budgets read the world thread's CPU clock (scripting.rs, cpu_now)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # the pack script test builds source/packs/crate-counter's prop (pack_script.rs)
 vox-props = { path = "../vox-props" }
