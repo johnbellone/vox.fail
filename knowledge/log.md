@@ -1,3 +1,8 @@
+## 2026-12-03
+* **Update** [2026-12-03T04:53:10Z]: Updated concept `decisions/wheels-replace-hotbar.md`. — Partly superseded by decisions/hotbar-returns-reference-controls
+* **Creation** [2026-12-03T04:53:07Z]: Documented concept `decisions/hotbar-returns-reference-controls.md` (Decision: The Hotbar Returns; Controls Follow the Reference Game). — Owner request during the block catalogue branch
+* **Update** [2026-12-03T04:53:07Z]: Updated concept `decisions/block-catalogue-and-resource-packs.md`. — Built on branch feat-hires-block-textures (release 0.4.0): what was built and decided while building
+
 ## 2026-12-02
 * **Creation** [2026-12-02T01:18:32Z]: Documented concept `decisions/block-catalogue-and-resource-packs.md` (Decision: Photo-Textured Block Catalogue and Signed Resource Packs). — Owner decisions and design for goal mx5e3fxa-93k535
 

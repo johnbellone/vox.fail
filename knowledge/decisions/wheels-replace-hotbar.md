@@ -1,9 +1,9 @@
 ---
 type: Decision
 title: "Wheels Replace the Hotbar (Block Wheel on LB, Emote Wheel on RB)"
-description: "The owner's 2026-11-28 decision: no on-screen hotbar; a held block wheel (LB/Tab) with All-blocks and Props sectors, and a held emote wheel (RB/G) with eight per-device emotes and target snapping."
+description: "The owner's 2026-11-28 decision: no on-screen hotbar; a held block wheel (LB/Tab) and a held emote wheel (RB/G). Partly reversed 2026-12-02: the hotbar is back and the block wheel off (see hotbar-returns-reference-controls); the emote wheel stays, on B / d-pad left."
 tags: [decision, controls, hud, gamepad, emotes, props]
-generated: { by: agent/mcp, at: "2026-11-28T05:25:42Z" }
+generated: { by: agent/mcp, at: "2026-12-03T04:53:10Z" }
 status: stable
 ---
 
