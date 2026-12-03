@@ -26,7 +26,7 @@ Quick commands: `cargo check --workspace` (types), `cargo test --workspace` (tes
 
 Two products share one Cargo workspace:
 
-1. **Block Avatar** (`block_avatar`, in `bins/block-avatar/`): a Bevy 0.20 desktop app that
+1. **Vox Avatar** (`vox_avatar`, in `bins/vox-avatar/`): a Bevy 0.20 desktop app that
    drives block-style characters from a microphone, for streaming through OBS. Lip sync,
    reactions, a local HTTP control page, viewer questions, Twitch chat, optional
    Windows-only webcam output.
@@ -43,10 +43,10 @@ Two products share one Cargo workspace:
 | `crates/vox-world/` | `vox-world` | A world on screen, shared by the app and the client: block meshing and materials (`blocks`), server link, chunks, controls, camera (`client`), input actions, bindings, controller brands and button hints (`input/`), the pixel HUD (`hud`), the block and emote wheels (`wheel`, `emote`), menus with controller navigation (`menu`), sky and fog (`outdoors`), portals (`portals`), the biome round the camera (`biomes`) and the plants it grows (`plants`), photo materials: the texture arrays and the material index (`materials`), fetching and choosing signed pack files (`signed_packs`), the UI faces taken from packs (`ui_fonts`), Material Symbols icons by codepoint (`icons`), the sound of working blocks (`works_sound`), avatar pose streaming (`pose`, `proto`), file access that also works in the browser (`files`), ambience (`ambience`), world entities on screen (`entities`), water and lava (`fluid`), fire on burning blocks (`fire_draw`), icicles under snowy roofs (`icicles`), props (`props`), voice chat (`voice/`), the editor's in-world side: picking, ghosts, handles, undo and the page bridge (`editor/`). Far field on screen: `client::far` (tile store), `client::rings` and `client::far_rings` (mesh rings), `far_tree` and `far_march` (the ray-march pass, `assets/shaders/far_march.wgsl`), `detail` (device profiles and the `--far-*` tunables) |
 | `crates/vox-format/` | `vox-format` | The world format: zones (16 × 16 chunk columns, 128 m) as checked, zstd-compressed blobs named by their BLAKE3 hash (`zone`), regions (32 × 32 zones, 4 km) as hashed lists of their zones' hashes (`region`), a blob store and snapshots (manifests of region hashes, shared blobs, kept a week; `store`), in a folder or an Oxen repository with a commit per snapshot and history older than the week squashed (`oxen`, runs the `oxen` command line), props as one blob (`prop`), world folders (`level`: `world.ron` and zone blobs, read as untrusted input; native only), script blobs (`script`: Luau source named by hash). Decodes in wasm too (`ruzstd`); encoding is native. |
 | `crates/vox-link/` | `vox-link` | A WebSocket kept open on its own thread, reconnecting with backoff; a `Dial` says where and how (world servers, the relay, and world-to-world neighbour links in `vox-server`). Desktop only. |
-| `crates/avatar-voice/` | `avatar-voice` | Block Avatar's voice analysis, pure Rust: lip sync (`lipsync`), pitch and formants (`voice`), laugh and sing detection (`detect`), WAV files (`wav`, one hardened reader). Its tests run on real recordings in `testdata/real`. |
+| `crates/avatar-voice/` | `avatar-voice` | Vox Avatar's voice analysis, pure Rust: lip sync (`lipsync`), pitch and formants (`voice`), laugh and sing detection (`detect`), WAV files (`wav`, one hardened reader). Its tests run on real recordings in `testdata/real`. |
 | `crates/vox-art/` | `vox-art` | Voxels in the project's style with no engine: scales, a sparse grid, the palette, a seeded RNG (`rng`), prop definitions and their checks (`prop`, `check`), the MagicaVoxel reader and palette import (`vox`, `import`), recipes (typed building operations, `recipe`), a GPU-free contact-sheet render (`render`), and world-scale builds as named block cells (`export`). Deterministic and wasm-safe. |
 | `crates/vox-graph/` | `vox-graph` | The world graph: nodes (kind, detail, footprint, recipe, seed), links, constraints, and `expand` (a node to blocks through `vox-art`, at most 32,768); `entity` turns a world's node entity and palette into those, for the server's Build and the editor's preview alike. Wasm-safe. |
-| `crates/vox-voice/` | `vox-voice` | The voice codecs for world voice chat and Block Avatar, pure Rust with no engine and no dependencies: IMA ADPCM (`adpcm`), a linear resampler (`resample`), a jitter buffer (`jitter`), and 20 ms packets behind a silence gate (`packet`). Shared by `vox-world`, `vox-server` (tests) and `block_avatar`; wasm-safe. |
+| `crates/vox-voice/` | `vox-voice` | The voice codecs for world voice chat and Vox Avatar, pure Rust with no engine and no dependencies: IMA ADPCM (`adpcm`), a linear resampler (`resample`), a jitter buffer (`jitter`), and 20 ms packets behind a silence gate (`packet`). Shared by `vox-world`, `vox-server` (tests) and `vox_avatar`; wasm-safe. |
 | `crates/vox-dist/` | `vox-dist` | The launcher's downloads, no engine: the signed index and per-platform manifests (`index`, `manifest`), path rules (`path`), the object store and atomic install with rollback (`store`, `install`), pack.json checks (`pack`), and the `vox-dist` CLI CI uses (keygen, sign, verify, index). docs/design/launcher.md. |
 | `crates/vox-settings/` | `vox-settings` | The player's settings files, no engine: `settings.toml` (graphics defaults under the flags), and the `controls.json` and `voice.json` formats, read leniently and written atomically. Used by `vox-world`, `vox-client` and the launcher; wasm-safe. |
 | `bins/vox-client/` | `vox-client` | The player client: a thin Bevy app (`lib.rs`) around `vox-world`. Builds natively and to wasm32. Also the FPS counter, the portal sweep, watch mode (the front page's live view), measurement mode (`measure`, `VOX_FRAME_LOG`), and the studio intro (`intro`: Ink drop over the world at a desktop start, `--no-intro` to leave it out; the intro lab's harness and its shader effects, `intro::fx`; docs/design/studio-intro.md). |
@@ -58,7 +58,7 @@ Two products share one Cargo workspace:
 | `bins/vox-pack/` | `vox-pack` | Builds, lists, verifies and signs signed packs (`build`, `list`, `verify`, `sign`, `keygen`, `publishers sign`); `upload --dry-run` prints the R2 commands and runs none. Native tool. |
 | `bins/vox-convert/` | `vox-convert` | Turns JSON levels into world folders (`vox-convert --all`: `data/levels/**` to `data/worlds/**`, each read back and compared; ADR 0008). Native tool. |
 | `bins/vox-launcher/` | `vox-launcher` | The desktop launcher (Tauri 2), **its own Cargo workspace** (the root excludes it): installs and updates `vox-client` from `/dl/` (`dl`), starts it and keeps its output (`game`); the page is `apps/launcher`. `cd bins/vox-launcher && cargo test` (needs `apps/launcher` built first). |
-| `bins/block-avatar/` | `block_avatar` | The avatar app (and its Windows installer). It re-exports blocks, weather and the world client from `vox-world`; its own `bevel`, `lighting` and `particles` are different systems, not copies. |
+| `bins/vox-avatar/` | `vox_avatar` | The avatar app (and its Windows installer). It re-exports blocks, weather and the world client from `vox-world`; its own `bevel`, `lighting` and `particles` are different systems, not copies. |
 | `apps/site/` | (Bun) | The vox.fail pages: React 19, Mantine 9, built with Bun into `dist/`. `public/pkg/` is the wasm client (generated, ignored). See its README. |
 | `apps/launcher/` | (Bun) | The launcher's page (React 19, Mantine 9), bundled into `vox-launcher`. `bun run build`, `bun test`. |
 | `apps/edge/` | (Bun) | vox.fail's Cloudflare Worker: serves the site, runs the servers' container behind a Durable Object (`src/container.ts`), and shows an offline page when they can't start. It also serves the signed packs at `/packs/<hash>` from an R2 bucket. Configured in `wrangler.jsonc`; deployed by `.github/workflows/release.yml`. See its README. |
@@ -81,7 +81,7 @@ Two products share one Cargo workspace:
 | `package.json` | | The Bun workspace (`apps/*`). |
 
 Dependency direction: `vox-art`, `vox-dist` and `vox-settings` depend on nothing of ours (not `vox-core`: no cycle); `vox-format` and `vox-graph` use
-`vox-core` and `vox-art`; `vox-core` uses `vox-art` (the shapes of grown plants are part of the rules the server and clients share: `plants`, `sweep`); `vox-core` <- `vox-world` <- `vox-client` and `block_avatar`
+`vox-core` and `vox-art`; `vox-core` uses `vox-art` (the shapes of grown plants are part of the rules the server and clients share: `plants`, `sweep`); `vox-core` <- `vox-world` <- `vox-client` and `vox_avatar`
 (`vox-world` also uses `vox-format`, `vox-art`, `vox-graph`, `vox-voice`, `avatar-voice` and, native
 only, `vox-link`); `vox-server` uses `vox-core`, `vox-format`, `vox-link` and, for props and Build,
 `vox-art` and `vox-graph`; `vox-directory` depends on
@@ -177,7 +177,7 @@ ignores `*.db`).
   characters before writing to the settings file or to a network protocol (see `save_keys`
   and `Chat::connect`).
 - SQL is always parameterised. No string-built queries.
-- Log with `crate::note!` / `crate::problem!` (see `bins/block-avatar/src/applog.rs`, `crates/vox-world/src/files.rs`), not
+- Log with `crate::note!` / `crate::problem!` (see `bins/vox-avatar/src/app/applog.rs`, `crates/vox-world/src/files.rs`), not
   bare `println!`.
 - Comments explain why, and every module starts with a `//!` doc saying what it is for.
 

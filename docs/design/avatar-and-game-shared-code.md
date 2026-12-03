@@ -856,12 +856,12 @@ Two rules apply to the beads they name.
 ### S22. Docs: AGENTS.md and the module list say what is now shared
 
 - deps: S1 to S20b (every other bead; run it last, so the text matches the tree).
-- read: `AGENTS.md` (the `vox-world`, `vox-core`, `vox-voice` and `block-avatar` rows of the layout
+- read: `AGENTS.md` (the `vox-world`, `vox-core`, `vox-voice` and `vox-avatar` (formerly `block-avatar`) rows of the layout
   table, line 61 and the "Duplicated helpers" item under "Known gaps", about line 400);
   `crates/vox-world/src/lib.rs:1-25` (the `//!` module list); `docs/avatar/PROJECT.md` (the line that
   names `bevel`, about line 222, and the lines near 616 and 623).
 - change: `AGENTS.md`; `crates/vox-world/src/lib.rs` (only the `//!` doc); `docs/avatar/PROJECT.md`.
-- do: (1) in AGENTS.md, replace the `block-avatar` row's "its own `bevel`, `lighting` and `particles`
+- do: (1) in AGENTS.md, replace the `vox-avatar` (formerly `block-avatar`) row's "its own `bevel`, `lighting` and `particles`
   are different systems, not copies" with what is true after the beads (the bevel pass is now
   `vox-world::bevel`; `lighting` and `particles` stay the avatar's own). (2) Under "Known gaps",
   remove from "Duplicated helpers" the items that were fixed (the xorshift generators, value noise,

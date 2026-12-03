@@ -65,7 +65,7 @@ Each world has its own air, shared by everyone in it. Weather sets how far you c
 fog round you, the clouds, rain or snow, and which way flames and water move. The bar at the
 bottom of the screen shows the air where you stand.
 
-The weather commands below are typed into the Block Avatar app's control page when it is
+The weather commands below are typed into the Vox Avatar app's control page when it is
 joined to a world (see [the avatar manual](../avatar/manual.md)); the Vox client has no
 command box.
 

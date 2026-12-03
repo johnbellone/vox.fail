@@ -1,6 +1,6 @@
-# Block Avatar: the manual
+# Vox Avatar: the manual
 
-The streaming avatar app in `bins/block-avatar`. For the repository as a whole see the
+The streaming avatar app in `bins/vox-avatar`. For the repository as a whole see the
 [README](../../README.md); for Vox's worlds see [docs/vox](../vox/README.md).
 
 Your block-style characters as a live, mic-driven avatar for streams and videos, built on Bevy.
@@ -55,7 +55,7 @@ Your block-style characters as a live, mic-driven avatar for streams and videos,
 
 | Path | What |
 |---|---|
-| `bins/block-avatar/src/` | The avatar app (Bevy 0.20.1): lip sync, reactions, emotes, control page, webcam output |
+| `bins/vox-avatar/src/` | The avatar app (Bevy 0.20.1): lip sync, reactions, emotes, control page, webcam output |
 | `assets/models/` | The 65 playable characters (Blue, the lead, 25 cast, 4 animals, 25 cats, peanut, 6 roasted peanuts, the Brain, Pub); the app loads these |
 | `assets/models/variants/` | Lead without props, and the stepped-timing twins |
 | `assets/models/early/` | The first three voxel versions of the lead, before the rig |
@@ -66,7 +66,7 @@ Your block-style characters as a live, mic-driven avatar for streams and videos,
 | `docs/avatar/` | This manual, line-ups, turnarounds and the props catalogue (images) |
 | `assets/props/wardrobe/`, `assets/sets/` | Dress-up hats and face pieces, and the six stage sets (built by `tools/assets/build_wardrobe.py`, `tools/assets/build_sets.py`) |
 | `assets/sounds/`, `assets/portraits/` | Sound effects (real CC0 recordings, credits inside) and a head-and-shoulders picture of every character (`tools/assets/make_portraits.py`), used on the viewer question page and the shorts' title cards |
-| `bins/block-avatar/installer/`, `.github/workflows/` | The Windows installer script (NSIS) and the build that makes it |
+| `bins/vox-avatar/installer/`, `.github/workflows/` | The Windows installer script (NSIS) and the build that makes it |
 | `assets/ui/`, `assets/fonts/`, `assets/shaders/` | Speech-bubble art, the Press Start 2P pixel font (SIL Open Font License, licence file alongside), the retro shader |
 | `demo/` | Real speech recordings (LibriSpeech) for driving the mouth without a mic; `demo/questions/` has real recorded questions (CMU ARCTIC) for trying the question queue |
 | `testdata/real/` | Real-voice test recordings used by `cargo test`, including real laughs and a cappella singing for the laugh and sing detectors |
@@ -82,26 +82,56 @@ first time the app starts, the control page opens on a five-step setup: pick you
 channel, and see what's missing (OBS virtual camera, ffmpeg, Whisper). It never asks again; open
 it any time at `http://127.0.0.1:7777/?setup`.
 
-Installing over an older Block Avatar keeps your folder, settings and clips (`%APPDATA%\Block
-Avatar` keeps its name). Without installing, unpack `vox-avatar-v<version>-windows-x64.zip`, or on
+Installing over an older install upgrades it in place; your files move on the first start (see
+[Upgrading from Block Avatar](#upgrading-from-block-avatar)). Without installing, unpack `vox-avatar-v<version>-windows-x64.zip`, or on
 Linux `vox-avatar-v<version>-linux-x64.tar.gz`, and run `vox-avatar` from the folder; the Linux
 build has no virtual webcam. How to check a download is genuine:
 [Checking a download](https://github.com/johnbellone/vox.fail/blob/main/docs/help/verify-downloads.md).
 
 The files are built by `.github/workflows/avatar.yml` on every `avatar-v*` tag, or by hand on
-Windows: `cargo build --release -p block_avatar`, then
-`makensis /DVERSION=0.1.0 bins\block-avatar\installer\block-avatar.nsi`.
+Windows: `cargo build --release -p vox_avatar`, then
+`makensis /DVERSION=0.1.0 bins\vox-avatar\installer\vox-avatar.nsi`.
 
 ### Your files
 
 Settings, gags.txt, saved shorts and comics, viewer questions, your gag sounds and the log are in
-**%APPDATA%\Block Avatar** on an installed copy (the Start menu has a "Your files" shortcut;
-uninstalling leaves it alone). Running from a source folder keeps them in that folder, as
-before. Set `BLOCK_AVATAR_HOME` to put them anywhere else.
+the `Avatar` folder of the shared Vox folder, the same Vox folder the game uses:
 
-`avatar.log` there records what happened this run (the last run is kept as `avatar.prev.log`);
+| System | Your files |
+|---|---|
+| Windows | `%APPDATA%\Vox\Avatar` |
+| macOS | `~/Library/Application Support/Vox/Avatar` |
+| Linux | `$XDG_DATA_HOME/vox/Avatar`, or `~/.local/share/vox/Avatar` |
+
+The Start menu has a "Your files" shortcut; uninstalling leaves the folder alone. A portable copy
+(a zip you unpacked into a folder you can write to) and a run from a source folder keep them next
+to the program instead. `VOX_HOME` moves the Vox folder, and `VOX_AVATAR_HOME` puts the avatar's
+files in any folder you name.
+
+`avatar.log` in that folder records what happened this run (the last run is kept as `avatar.prev.log`);
 anything that went wrong also shows in red at the top of the control page until you clear it.
 Attach the log when you report a problem.
+
+### Upgrading from Block Avatar
+
+The app was renamed from Block Avatar to Vox Avatar. The installer upgrades an older install in
+place. The first time Vox Avatar starts, it moves your files from the old folder into the
+`Avatar` folder above, and writes a line about it in `avatar.log`. If the new folder already has
+files, nothing moves and the old one is left alone.
+
+The old folder, under the old name, was:
+
+- Windows: `%APPDATA%\Block Avatar` (the old name's folder).
+- Linux and macOS: `$XDG_DATA_HOME/block-avatar`, or `~/.local/share/block-avatar` (the old name's folder).
+
+If the move fails, the app keeps using the old folder and says why on the control page and in
+`avatar.log` (the old name's folder stays in use until the move succeeds).
+
+The variables with the old name still work:
+
+- `BLOCK_AVATAR_HOME` (old name of `VOX_AVATAR_HOME`).
+- `BLOCK_AVATAR_NO_BROWSER` (old name of `VOX_AVATAR_NO_BROWSER`).
+- `BLOCK_AVATAR_NET_DEBUG` (old name of `VOX_AVATAR_NET_DEBUG`).
 
 ## Run it from source
 
@@ -682,10 +712,10 @@ beside you with their own character, face and voice.
    and give everyone the `https://` address. `http://<relay>:7779/` lists the live shows.
 2. **Go live:** control page, **Go live**: type the relay address, **Use relay**, then **Stream
    to the relay**. The status line shows the join code and the watch link.
-3. **Watch:** `block_avatar --watch http://<relay>:7779/<session id>` (add `--code ABC123` for a
+3. **Watch:** `vox_avatar --watch http://<relay>:7779/<session id>` (add `--code ABC123` for a
    private show). Your own mic and reactions are switched off; the host's scene, character and
    camera take over, 100 ms behind.
-4. **Be a guest:** `block_avatar --join http://<relay>:7779/<session id> --code ABC123 --name
+4. **Be a guest:** `vox_avatar --join http://<relay>:7779/<session id> --code ABC123 --name
    Sam`. You keep your own character, mic and face capture and stand on the host's left; the
    host clicks **Let guest on**. Viewers see you both.
 
@@ -693,7 +723,7 @@ Voices go as they are (no voice changing), 16 kHz, about 8 KB/s each, and only w
 talking. **Use headphones**: a voice from your speakers would reach your mic and echo back. To
 send the other voices to OBS, set `net_output=` to part of an output device's name (a virtual
 cable). Settings: `relay_url=`, `net_output=`. Testing a bad network: run the relay with
-`--simulate-delay 200 --simulate-loss 0.05`. `BLOCK_AVATAR_NET_DEBUG=1` logs what arrives.
+`--simulate-delay 200 --simulate-loss 0.05`. `VOX_AVATAR_NET_DEBUG=1` logs what arrives.
 
 ### Sets, auto-director, press conference
 
@@ -734,7 +764,7 @@ Deck's Website action (with "GET request in background").
 
 ## Put it in OBS
 
-1. Add a **Window Capture** (macOS: **macOS Screen Capture** > Window) of "Block Avatar".
+1. Add a **Window Capture** (macOS: **macOS Screen Capture** > Window) of the window titled "Vox".
 2. Right-click the source > Filters > **Chroma Key**, key colour Green (or Magenta if you wear green).
 3. Size and place it over your scene.
 
@@ -896,7 +926,7 @@ the app). Animals have a `Tail` joint that sways in every clip. The face kit sit
 lip sync works the same. Sources in `source/vox/characters/`; poses in `docs/avatar/animals-poses.png`
 (making a new one, and its review: `docs/avatar/avatar-workflow.md`; the capybara's poses, with its
 props and faces, in `docs/avatar/capybara-poses.png`, and in the app itself
-in `docs/avatar/capybara-ingame.png`: `block_avatar --snapshot out.png --model models/capybara.glb
+in `docs/avatar/capybara-ingame.png`: `vox_avatar --snapshot out.png --model models/capybara.glb
 --snapshot-do "play:Hot spring" --snapshot-at 1.6`).
 
 | File | Character | Own clips |

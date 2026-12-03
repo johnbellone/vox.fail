@@ -9,7 +9,7 @@ repository. The licence text for a font sits next to it.
 | `BarlowSemiCondensed-Bold.ttf` | Barlow Semi Condensed, Bold (google/fonts, `ofl/barlowsemicondensed/`) | OFL-1.1 (`BarlowSemiCondensed-OFL.txt`) | `5bd6757e459a110da81b44532f0f43058e2dab2401688abca84f2fdbde193cbb` | `HintStyle.bold`: where a line needs emphasis |
 | `BebasNeue-Regular.ttf` | Bebas Neue, Regular (google/fonts, `ofl/bebasneue/`) | OFL-1.1 (`BebasNeue-OFL.txt`) | `08e4623805102d819f58601e46e345648846075e363b2ceb23313c2d1c83ec73` | `HintStyle.title`: menu titles and the block name above the hotbar |
 | `MaterialSymbolsRounded-Filled.ttf` | Material Symbols Rounded, instanced at FILL 1, GRAD 0, opsz 24, wght 500 and subset to the codepoints of its source (google/material-design-icons, `variablefont/`) | Apache-2.0 (`MaterialSymbols-LICENSE.txt`) | `c36304eaf39ce9e0b18a0a82eb7f3d7854454635dc88c6abad16152cc39307db` | `HintStyle.icons`, drawn by codepoint (`crates/vox-world/src/icons.rs`) |
-| `PressStart2P-Regular.ttf` | Press Start 2P (google/fonts, `ofl/pressstart2p/`) | OFL-1.1 (`PressStart2P-OFL.txt`) | `034c77f1f05ec89421e4a63f0e3a4ca1ecf852cc6d2bf611f126f275728e017d` | Block Avatar's pixel text. The game's text no longer uses it. |
+| `PressStart2P-Regular.ttf` | Press Start 2P (google/fonts, `ofl/pressstart2p/`) | OFL-1.1 (`PressStart2P-OFL.txt`) | `034c77f1f05ec89421e4a63f0e3a4ca1ecf852cc6d2bf611f126f275728e017d` | Vox Avatar's pixel text. The game's text no longer uses it. |
 
 ## Sources
 
