@@ -911,10 +911,8 @@ struct WorldState {
     /// number the next one is given
     script_after: Vec<world::ScriptAfter>,
     script_after_next: u64,
-    /// refused calls and actions not applied yet (moves, doorways, objectives) since the last log
-    /// line (counted, logged a minute)
+    /// refused calls since the last log line (counted, logged a minute)
     script_failed_calls: u64,
-    script_unapplied: u64,
     /// block ids by palette name (`WorldState::block_of`), built at open: packs and the palette do
     /// not change after that (the only writes are in the constructor, `packs: required`)
     block_ids: HashMap<String, u16>,

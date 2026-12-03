@@ -852,7 +852,6 @@ impl WorldState {
             script_after: Vec::new(),
             script_after_next: 0,
             script_failed_calls: 0,
-            script_unapplied: 0,
             block_ids,
         };
         // the entities are the source of truth: where the stored settings differ from them, the
@@ -9241,10 +9240,6 @@ impl WorldState {
             if failed > 0 {
                 eprintln!("{failed} script call(s) failed in the last minute (each is kept as its trigger's last error)");
             }
-            let unapplied = std::mem::take(&mut self.script_unapplied);
-            if unapplied > 0 {
-                eprintln!("{unapplied} script action(s) not applied in the last minute (move, doorway and objective actions are not wired yet)");
-            }
             let unsaved = std::mem::take(&mut self.script_unsaved);
             if unsaved > 0 {
                 eprintln!("{unsaved} trigger state(s) not saved in the last minute: the state store refused them");
@@ -9370,7 +9365,8 @@ impl WorldState {
                 Action::ObjectiveComplete { name } => {
                     if !self.reached {
                         // control characters are stripped, as a notice's are: the name goes to everyone here
-                        let name: Option<String> = name.as_ref().map(|n| n.chars().filter(|c| !c.is_control()).collect());
+                        // a name of nothing but control characters is no name: the entity's is used
+                        let name: Option<String> = name.as_ref().map(|n| n.chars().filter(|c| !c.is_control()).collect::<String>()).filter(|n| !n.is_empty());
                         self.reach(name.as_deref());
                     }
                 }
