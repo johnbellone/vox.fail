@@ -14,6 +14,8 @@
 //!   `docs/design/content-packs.md` section i.
 //! - [`prop`]: a prop (its `vox-art` definition and voxels) as a `VOXP` blob named by its
 //!   version, and the catalogue of accepted props.
+//! - [`script`]: a script's source as a checked, content-addressed blob (size, UTF-8, no control
+//!   characters), named like zones and props; the store keeps the ones snapshots name.
 //! - [`level`]: a world as a folder: `world.ron` for what people read, and the blocks as zone
 //!   blobs in `zones/`. A JSON level converts to a folder and back.
 //!
@@ -27,6 +29,7 @@ pub mod level;
 pub mod pack;
 pub mod prop;
 pub mod region;
+pub mod script;
 pub mod store;
 pub mod zone;
 
@@ -34,7 +37,7 @@ pub use region::{Region, RegionKey, region_of, region_of_zone};
 pub use zone::{Zone, ZoneKey, zone_of};
 #[cfg(not(target_arch = "wasm32"))]
 pub use oxen::OxenStore;
-pub use store::{BlobStore, DirStore, Hash, Manifest, Snapshots};
+pub use store::{BlobStore, DirStore, Extra, Hash, Manifest, Snapshots};
 
 /// A blob or manifest that can't be used.
 #[derive(Debug, Clone, PartialEq, Eq)]

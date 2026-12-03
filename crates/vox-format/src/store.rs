@@ -13,6 +13,9 @@
 //! - [`Snapshots::prune`] drops snapshots older than the retention (a week), always keeping the
 //!   newest, and deletes blobs no remaining snapshot names.
 //!
+//! Scripts (their source, see [`crate::script`]) are stored under the same keys, and a manifest
+//! names the ones the world held when it was taken; prune keeps those.
+//!
 //! Snapshots from before regions held zones (manifest format 1, no `format` field) list zone
 //! hashes directly under `regions`; they still list, restore and prune, and the first snapshot
 //! taken after one writes the region blobs.
@@ -25,7 +28,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, err,
+    Error, err, script,
     region::Region,
     zone::{Zone, ZoneKey},
 };
@@ -205,6 +208,11 @@ pub struct Manifest {
     /// the zone hashes and the regions say what the blocks are, this says which ids mean what.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packs: Option<Hash>,
+    /// the scripts the world held when the snapshot was taken, by name, sorted (each blob is a
+    /// script's source). Missing means none, so manifests from before scripts read as empty. Not
+    /// part of `root`, as `packs` is not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<Hash>,
 }
 
 impl Manifest {
@@ -223,6 +231,15 @@ impl Manifest {
 fn blob_key(h: &Hash) -> String {
     let hex = h.hex();
     format!("blobs/{}/{}", &hex[..2], hex)
+}
+
+/// What a snapshot records besides its zones: see [`Snapshots::take_with`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Extra {
+    /// the world's pack identity, as [`Manifest::packs`]
+    pub packs: Option<Hash>,
+    /// the scripts the world holds now, as [`Manifest::scripts`]
+    pub scripts: Vec<Hash>,
 }
 
 /// How long snapshots are kept.
@@ -244,7 +261,7 @@ impl<S: BlobStore> Snapshots<S> {
     /// the blobs of the regions they are in.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn take(&self, prev: Option<&Manifest>, changed: &[Zone], taken_at: u64, seq: u64, palette_version: u16) -> Result<Manifest, Error> {
-        self.take_with_packs(prev, changed, taken_at, seq, palette_version, None)
+        self.take_with(prev, changed, taken_at, seq, palette_version, &Extra::default())
     }
 
     /// [`Snapshots::take`] for a world with content packs: the manifest records `packs`, the
@@ -259,6 +276,29 @@ impl<S: BlobStore> Snapshots<S> {
         palette_version: u16,
         packs: Option<Hash>,
     ) -> Result<Manifest, Error> {
+        self.take_with(prev, changed, taken_at, seq, palette_version, &Extra { packs, scripts: Vec::new() })
+    }
+
+    /// [`Snapshots::take`] with what a snapshot records besides its zones: `extra.packs` and
+    /// `extra.scripts`, the world's now (neither is carried over from `prev`). Every script
+    /// named must be stored already (see [`Snapshots::put_script`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_with(
+        &self,
+        prev: Option<&Manifest>,
+        changed: &[Zone],
+        taken_at: u64,
+        seq: u64,
+        palette_version: u16,
+        extra: &Extra,
+    ) -> Result<Manifest, Error> {
+        let mut scripts = extra.scripts.clone();
+        scripts.sort();
+        scripts.dedup();
+        for h in &scripts {
+            // refused before anything is written: a snapshot never names a script it can't restore
+            self.script(h)?;
+        }
         let mut regions = BTreeMap::new();
         let mut touched: BTreeMap<RegionKey, Region> = BTreeMap::new();
         match prev {
@@ -314,12 +354,34 @@ impl<S: BlobStore> Snapshots<S> {
             regions,
             // the server always writes each zone's entities, so this snapshot carries them
             entities: true,
-            packs,
+            packs: extra.packs,
+            scripts,
         };
         let json = serde_json::to_vec_pretty(&m).map_err(|e| Error(e.to_string()))?;
         self.store.put(&format!("snapshots/{}.json", m.id), &json)?;
         self.store.commit(taken_at, &format!("snapshot {}", m.id))?;
         Ok(m)
+    }
+
+    /// Stores a script's source under its name, unless it is there already, and returns the
+    /// name. The source is checked first ([`script::check`]), so a refused source is not stored.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn put_script(&self, source: &[u8]) -> Result<Hash, Error> {
+        script::check(source).map_err(|e| Error(format!("script: {e}")))?;
+        let h = script::hash(source);
+        self.put_once(&h, source)?;
+        Ok(h)
+    }
+
+    /// A script's source, read and checked against its name.
+    pub fn script(&self, h: &Hash) -> Result<Vec<u8>, Error> {
+        let bytes = self.store.get(&blob_key(h))?.ok_or_else(|| Error(format!("script {h:?} is missing")))?;
+        // checked before hashing, as put_script does: an oversized blob is refused unread
+        script::check(&bytes).map_err(|e| Error(format!("script {h:?}: {e}")))?;
+        if script::hash(&bytes) != *h {
+            return err(format!("script {h:?}: the blob isn't what its name says"));
+        }
+        Ok(bytes)
     }
 
     /// Stores a blob under its hash, unless it is there already.
@@ -420,6 +482,7 @@ impl<S: BlobStore> Snapshots<S> {
             if m.format >= MANIFEST_FORMAT {
                 named.extend(m.regions.values().map(blob_key));
             }
+            named.extend(m.scripts.iter().map(blob_key));
             named.extend(self.zone_hashes(m)?.values().map(blob_key));
         }
         // only once that is known: nothing is deleted if a kept snapshot can't be read
@@ -598,6 +661,57 @@ mod tests {
         // the next snapshot says what the world holds then, not what the last one did
         let after = snaps.take(Some(&with), &[], 3, 3, 1).unwrap();
         assert_eq!(after.packs, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_manifest_without_scripts_reads_as_none_and_writes_no_key() {
+        let dir = temp("no-scripts");
+        let snaps = Snapshots::new(DirStore::new(&dir));
+        let mut w = World::new(Bounds::default(), 5);
+        w.set([1, 1, 1], 2);
+        let a = ZoneKey { x: 0, z: 0 };
+        let s = snaps.take(None, &[zone(&w, a)], 1, 1, 1).unwrap();
+        assert!(s.scripts.is_empty());
+        let text = String::from_utf8(snaps.store.get(&format!("snapshots/{}.json", s.id)).unwrap().unwrap()).unwrap();
+        assert!(!text.contains("scripts"), "{text}");
+        // a manifest written before scripts existed has no such key, and reads with none
+        let json = serde_json::json!({
+            "format": 2, "id": "000000002000-00000001", "serial": 1, "taken_at": 2000, "seq": 5,
+            "palette_version": 1, "regions": {}, "root": Manifest::root_of(&BTreeMap::new()),
+        });
+        snaps.store.put("snapshots/000000002000-00000001.json", json.to_string().as_bytes()).unwrap();
+        let old = snaps.get("000000002000-00000001").unwrap();
+        assert!(old.scripts.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_keeps_a_script_a_kept_snapshot_names() {
+        let dir = temp("scripts");
+        let snaps = Snapshots::new(DirStore::new(&dir));
+        let src = b"on_enter(function() end)\n";
+        let h = snaps.put_script(src).unwrap();
+        assert_eq!(h, script::hash(src));
+        assert_eq!(snaps.script(&h).unwrap(), src);
+        // a source that fails the checks is not stored
+        assert!(snaps.put_script(b"a\0b").is_err());
+        // a snapshot can't name a script the store doesn't hold
+        let bad = Extra { scripts: vec![script::hash(b"never stored")], ..Extra::default() };
+        assert!(snaps.take_with(None, &[], 1000, 1, 1, &bad).is_err());
+        // the names are sorted and without repeats
+        let named = Extra { scripts: vec![h, h], ..Extra::default() };
+        let s1 = snaps.take_with(None, &[], 1000, 1, 1, &named).unwrap();
+        assert_eq!(s1.scripts, vec![h]);
+        // a day on, a snapshot that names nothing; s1 is still kept (within a week)
+        let day = 24 * 3600;
+        let s2 = snaps.take_with(Some(&s1), &[], 1000 + day, 2, 1, &Extra::default()).unwrap();
+        assert!(s2.scripts.is_empty());
+        assert_eq!(snaps.prune(1000 + day, KEEP_SECS).unwrap(), (0, 0));
+        assert_eq!(snaps.script(&h).unwrap(), src, "a kept snapshot names it");
+        // eight days on, s1 is gone and nothing names the script: it goes
+        assert_eq!(snaps.prune(1000 + 8 * day, KEEP_SECS).unwrap(), (1, 1));
+        assert!(snaps.store.get(&blob_key(&h)).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
