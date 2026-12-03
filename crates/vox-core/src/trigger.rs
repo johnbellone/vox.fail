@@ -9,7 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::edit::PlotArea;
 use crate::entity::{EntityId, EntityWhy, MAX_NAME, strip_control, text};
+use crate::world::{Bounds, Cell};
 
 /// Most characters in a script's function name (its first character plus 31 more).
 pub const MAX_FUNC: usize = 32;
@@ -77,17 +79,7 @@ impl Trigger {
         if !is_func(&self.func) {
             return Err(EntityWhy::Invalid);
         }
-        if self.params.len() > MAX_PARAMS {
-            return Err(EntityWhy::TooBig);
-        }
-        match serde_json::from_str::<serde_json::Value>(&self.params) {
-            Ok(v @ serde_json::Value::Object(_)) => {
-                if depth(&v) > MAX_PARAMS_DEPTH {
-                    return Err(EntityWhy::TooBig);
-                }
-            }
-            _ => return Err(EntityWhy::Invalid),
-        }
+        check_params(&self.params)?;
         if let Some(off) = &self.off {
             text(off, MAX_OFF)?;
         }
@@ -193,6 +185,194 @@ fn depth(v: &serde_json::Value) -> usize {
         _ => 0,
     }
 }
+
+/// Checks a trigger's parameters: a JSON object of at most [`MAX_PARAMS`] bytes, nested at most
+/// [`MAX_PARAMS_DEPTH`] deep. Unlike a state, they may hold lists and objects (`ctx.params`).
+pub fn check_params(params: &str) -> Result<(), EntityWhy> {
+    if params.len() > MAX_PARAMS {
+        return Err(EntityWhy::TooBig);
+    }
+    match serde_json::from_str::<serde_json::Value>(params) {
+        Ok(v @ serde_json::Value::Object(_)) => {
+            if depth(&v) > MAX_PARAMS_DEPTH {
+                return Err(EntityWhy::TooBig);
+            }
+            Ok(())
+        }
+        _ => Err(EntityWhy::Invalid),
+    }
+}
+
+/// Most keys a script's `ctx.state` may hold.
+pub const MAX_STATE_KEYS: usize = 32;
+/// Most bytes of a string in a script's state.
+pub const MAX_STATE_STR: usize = 256;
+/// Most bytes of a trigger's saved state (JSON text).
+pub const MAX_STATE: usize = 4096;
+
+/// Checks a trigger's saved state (scripting.md, the state rule): a JSON object, flat, of at most
+/// [`MAX_STATE_KEYS`] keys, each a Luau identifier of at most [`MAX_FUNC`] characters, whose
+/// values are finite numbers, booleans or strings of at most [`MAX_STATE_STR`] bytes (no lists,
+/// objects or nulls), and at most [`MAX_STATE`] bytes in all. A state that breaks it fails the
+/// call that tried to save it.
+pub fn check_state_json(json: &str) -> Result<(), EntityWhy> {
+    if json.len() > MAX_STATE {
+        return Err(EntityWhy::TooBig);
+    }
+    let serde_json::Value::Object(map) = serde_json::from_str::<serde_json::Value>(json).map_err(|_| EntityWhy::Invalid)? else {
+        return Err(EntityWhy::Invalid);
+    };
+    if map.len() > MAX_STATE_KEYS {
+        return Err(EntityWhy::TooBig);
+    }
+    for (key, value) in &map {
+        if key.len() > MAX_FUNC {
+            return Err(EntityWhy::TooBig);
+        }
+        if !is_func(key) {
+            return Err(EntityWhy::Invalid);
+        }
+        match value {
+            serde_json::Value::Bool(_) => {}
+            serde_json::Value::Number(n) if n.as_f64().is_some_and(f64::is_finite) => {}
+            serde_json::Value::String(s) if s.len() <= MAX_STATE_STR => {}
+            serde_json::Value::String(_) => return Err(EntityWhy::TooBig),
+            _ => return Err(EntityWhy::Invalid),
+        }
+    }
+    Ok(())
+}
+
+/// Whose rights judge a script's actions (scripting.md, Authority).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// a trigger from the world's own level file, unchanged since (no owner): an editor's rights,
+    /// never revoked
+    World,
+    /// a trigger an editor placed: that account's editor rights
+    Account(u64),
+    /// a pack's trigger: the restricted rights
+    Pack { pack: String },
+}
+
+/// One action a script asks for: the action rows of the Host API (scripting.md). A call's actions
+/// are judged before any is applied. `vox.after` and `vox.log` are not here: they are not judged
+/// against the world.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// `vox.blocks.set`
+    SetBlock { cell: Cell, name: String },
+    /// `vox.blocks.fill`: every cell of `min..=max`
+    Fill { min: Cell, max: Cell, name: String },
+    /// `vox.props.set_state`; `state` as the script gave it, so it is checked here
+    SetPropState { prop: EntityId, state: i64 },
+    /// `vox.channel.send`; `state` as the script gave it, so it is checked here
+    ChannelSend { channel: u16, state: i64 },
+    /// `vox.notice`; with no `player` it goes to the players inside a box trigger
+    Notice { text: String, player: Option<u32> },
+    /// `vox.players.move`: where the player's feet should be
+    Move { player: u32, at: [f32; 3] },
+    /// `vox.players.send_through`
+    Through { player: u32, portal: String },
+    /// `vox.objective.complete`; `None` is the objective's own name
+    ObjectiveComplete { name: Option<String> },
+    /// `vox.objective.reset`
+    ObjectiveReset,
+}
+
+/// A prop as the judge sees it: where it stands, and whether its hash is defined by the Pack
+/// authority's pack alone (always false for other authorities; see scripting.md, Prop identity).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PropSpot {
+    pub at: [f32; 3],
+    pub only_pack: bool,
+}
+
+/// What judging an action reads. The caller gathers it from the world; nothing here does I/O or
+/// reads a clock, so the judge stays pure and wasm-safe (as `edit::Ctx` does).
+pub struct ActionCtx<'a> {
+    /// the blocks a world may use: lo inclusive, hi exclusive
+    pub bounds: Bounds,
+    /// the plots: an Account may not edit a cell in someone else's plot
+    pub plots: &'a [PlotArea],
+    /// whether a block name is in the world's palette and defined by its packs
+    pub block_defined: &'a dyn Fn(&str) -> bool,
+    /// whether a cell is solid (see `edit::standing_room`)
+    pub ground: &'a dyn Fn(Cell) -> bool,
+    /// a prop by id, or `None` if there is no such prop
+    pub prop: &'a dyn Fn(EntityId) -> Option<PropSpot>,
+    /// the trigger's own bound prop's position: a Pack's 16 m rule is measured from it. `None`
+    /// for a trigger that is not bound to a prop
+    pub anchor: Option<[f32; 3]>,
+    /// a player's feet by id, or `None` if no such player is in the world
+    pub player: &'a dyn Fn(u32) -> Option<[f32; 3]>,
+    /// whether a portal of that name exists and leads somewhere
+    pub portal: &'a dyn Fn(&str) -> bool,
+    /// whether the trigger is a box trigger (its notices with no player go to the players inside)
+    pub box_trigger: bool,
+    /// whether the rate limits have room for this action now (the caller's buckets)
+    pub rate_ok: &'a dyn Fn(&Action) -> bool,
+}
+
+/// Why an action was refused. A refused action fails the whole call, which then applies nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Denied {
+    /// this authority may not do this kind of action at all (a Pack edits no blocks and moves
+    /// no one)
+    NotAllowed,
+    /// a cell or point outside the world's bounds
+    Outside,
+    /// a point that is not finite
+    NotFinite,
+    /// a block name the world does not define
+    Undefined,
+    /// a cell in someone else's plot
+    NotYours,
+    /// no prop with that id, or one this authority may not change
+    NoProp,
+    /// a state outside 0 to [`crate::entity::MAX_PROP_CODE`]
+    BadState,
+    /// too far: a Pack's 16 m from its prop, or a move past [`MAX_MOVE`]
+    TooFar,
+    /// no standing room at the point
+    Blocked,
+    /// no portal of that name, or one that leads nowhere
+    NoPortal,
+    /// notice text empty or past [`crate::entity::MAX_PROP_TEXT`] characters
+    Text,
+    /// no such player, or a notice with no player from a trigger that is not a box
+    NoPlayer,
+    /// an objective name past [`MAX_NAME`] characters
+    Name,
+    /// the rate limit (notices, block cells) has no room now
+    Rate,
+}
+
+impl std::fmt::Display for Denied {
+    /// A short reason for the log and for `trigger_state.last_error`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = match self {
+            Denied::NotAllowed => "not allowed for this trigger",
+            Denied::Outside => "outside the world",
+            Denied::NotFinite => "not a finite position",
+            Denied::Undefined => "unknown block",
+            Denied::NotYours => "in someone else's plot",
+            Denied::NoProp => "no such prop",
+            Denied::BadState => "state out of range",
+            Denied::TooFar => "too far",
+            Denied::Blocked => "no room to stand",
+            Denied::NoPortal => "no such portal",
+            Denied::Text => "bad text length",
+            Denied::NoPlayer => "no such player",
+            Denied::Name => "name too long",
+            Denied::Rate => "rate limit",
+        };
+        f.write_str(why)
+    }
+}
+
+/// How far a script may move a player from where the player is: 128 m, held in blocks.
+pub const MAX_MOVE: f32 = crate::in_blocks(128.0);
 
 #[cfg(test)]
 mod tests {
@@ -343,5 +523,77 @@ mod tests {
         // the other watches are unchanged
         let timer = Component::Trigger(trigger(Watch::Timer { every_s: 9 }, vec![On::Tick]));
         assert_eq!(crate::rescale::component(&timer, 2), timer);
+    }
+
+    #[test]
+    fn trigger_state_flat_table_rule() {
+        assert_eq!(check_state_json("{}"), Ok(()));
+        assert_eq!(check_state_json(r#"{"done":true,"uses":3,"name":"bell","_x9":-1.5}"#), Ok(()));
+        // not an object, or a list, object or null inside it
+        assert_eq!(check_state_json("[]"), Err(EntityWhy::Invalid));
+        assert_eq!(check_state_json("3"), Err(EntityWhy::Invalid));
+        assert_eq!(check_state_json("{"), Err(EntityWhy::Invalid));
+        assert_eq!(check_state_json(r#"{"a":[1]}"#), Err(EntityWhy::Invalid));
+        assert_eq!(check_state_json(r#"{"a":{"b":1}}"#), Err(EntityWhy::Invalid));
+        assert_eq!(check_state_json(r#"{"a":null}"#), Err(EntityWhy::Invalid));
+        // keys: Luau identifiers, at most 32 characters
+        assert_eq!(check_state_json(r#"{"2x":1}"#), Err(EntityWhy::Invalid));
+        assert_eq!(check_state_json(r#"{"a-b":1}"#), Err(EntityWhy::Invalid));
+        assert_eq!(check_state_json(r#"{"":1}"#), Err(EntityWhy::Invalid));
+        let k32 = format!(r#"{{"{}":1}}"#, "k".repeat(MAX_FUNC));
+        assert_eq!(check_state_json(&k32), Ok(()));
+        let k33 = format!(r#"{{"{}":1}}"#, "k".repeat(MAX_FUNC + 1));
+        assert_eq!(check_state_json(&k33), Err(EntityWhy::TooBig));
+        // at most 32 keys
+        let keys = |n: usize| format!("{{{}}}", (0..n).map(|i| format!("\"k{i}\":{i}")).collect::<Vec<_>>().join(","));
+        assert_eq!(check_state_json(&keys(MAX_STATE_KEYS)), Ok(()));
+        assert_eq!(check_state_json(&keys(MAX_STATE_KEYS + 1)), Err(EntityWhy::TooBig));
+        // strings: at most 256 bytes
+        let s = |n: usize| format!(r#"{{"s":"{}"}}"#, "x".repeat(n));
+        assert_eq!(check_state_json(&s(MAX_STATE_STR)), Ok(()));
+        assert_eq!(check_state_json(&s(MAX_STATE_STR + 1)), Err(EntityWhy::TooBig));
+        // 4 KiB in all, with each string under 256 bytes: fifteen full strings and one short one
+        let full: Vec<String> = (0..15).map(|i| format!("\"k{i}\":\"{}\"", "x".repeat(MAX_STATE_STR))).collect();
+        let head = format!("{{{}", full.join(","));
+        let rest = MAX_STATE - head.len() - r#","z":""}"#.len();
+        let state = format!(r#"{head},"z":"{}"}}"#, "x".repeat(rest));
+        assert_eq!(state.len(), MAX_STATE);
+        assert_eq!(check_state_json(&state), Ok(()));
+        assert_eq!(check_state_json(&state.replacen("\"z\":\"", "\"z\":\"xx", 1)), Err(EntityWhy::TooBig));
+    }
+
+    #[test]
+    fn trigger_params_object_depth_and_size() {
+        assert_eq!(check_params(r#"{"bell":true,"list":[1,2],"o":{"k":"v"}}"#), Ok(()));
+        assert_eq!(check_params("{}"), Ok(()));
+        assert_eq!(check_params("[1]"), Err(EntityWhy::Invalid));
+        assert_eq!(check_params("\"text\""), Err(EntityWhy::Invalid));
+        assert_eq!(check_params("{"), Err(EntityWhy::Invalid));
+        // unlike a state, parameters may nest, up to MAX_PARAMS_DEPTH
+        let deep = |n: usize| format!("{}1{}", r#"{"a":"#.repeat(n), "}".repeat(n));
+        assert_eq!(check_params(&deep(MAX_PARAMS_DEPTH)), Ok(()));
+        assert_eq!(check_params(&deep(MAX_PARAMS_DEPTH + 1)), Err(EntityWhy::TooBig));
+        let pad = format!(r#"{{"s":"{}"}}"#, "x".repeat(MAX_PARAMS - 8));
+        assert_eq!(check_params(&pad), Ok(()));
+        assert_eq!(check_params(&format!("{pad} ")), Err(EntityWhy::TooBig));
+        // validate uses the same rule
+        assert_eq!(Trigger { params: deep(MAX_PARAMS_DEPTH + 1), ..boxed([0; 3], [0; 3]) }.validate(), Err(EntityWhy::TooBig));
+    }
+
+    #[test]
+    fn trigger_authority_and_denied_are_plain_values() {
+        let a = Authority::Pack { pack: "crypt-bell".into() };
+        assert_ne!(a, Authority::Account(7));
+        assert_ne!(Authority::World, Authority::Account(0));
+        let reasons = [
+            Denied::NotAllowed, Denied::Outside, Denied::NotFinite, Denied::Undefined, Denied::NotYours,
+            Denied::NoProp, Denied::BadState, Denied::TooFar, Denied::Blocked, Denied::NoPortal,
+            Denied::Text, Denied::NoPlayer, Denied::Name, Denied::Rate,
+        ];
+        for r in reasons {
+            assert!(!r.to_string().is_empty());
+        }
+        assert_eq!(Denied::Rate.to_string(), "rate limit");
+        assert_eq!(Action::ObjectiveReset, Action::ObjectiveReset);
     }
 }

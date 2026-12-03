@@ -243,12 +243,18 @@ fn check_footprint(ctx: &Ctx, account: u64, cells: &[Cell]) -> Result<(), Entity
 /// A spawn needs room to stand: the cell under the feet solid, and the character's height
 /// above the feet clear. Only the centre column is checked.
 fn check_standing(ctx: &Ctx, at: [f32; 3]) -> Result<(), EntityWhy> {
+    standing_room(ctx.ground, at)
+}
+
+/// Is there room to stand at `at` (see [`check_standing`])? Its own function so a script's move,
+/// which has no [`Ctx`], judges the same room.
+pub fn standing_room(ground: &dyn Fn(Cell) -> bool, at: [f32; 3]) -> Result<(), EntityWhy> {
     let [x, y, z] = cell_of(at);
-    if !(ctx.ground)([x, y - 1, z]) {
+    if !ground([x, y - 1, z]) {
         return Err(EntityWhy::Blocked);
     }
     let cells = CHARACTER_HEIGHT.ceil() as i32;
-    if (0..cells).any(|dy| (ctx.ground)([x, y + dy, z])) {
+    if (0..cells).any(|dy| ground([x, y + dy, z])) {
         return Err(EntityWhy::Blocked);
     }
     Ok(())
