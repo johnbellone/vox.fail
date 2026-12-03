@@ -140,7 +140,8 @@ The owner accepted decisions 1 to 6 and answered the open questions. The design 
 - **Rooms.** ADR 0002's `Room` is not in code; a trigger watches a box until it is.
 - **Spike (`vox-n4k.1`).** `mlua` 0.12.3 with `luau` and `send` (`mlua-sys` 0.14.0,
   `luau0-src` 0.24.1+luau748). A clean debug rebuild of those crates and `vox-server` took 43.7 s,
-  31.6 s of it `mlua-sys` compiling Luau's C++; `mlua` itself 2.6 s. The container's `rust` image
+  31.6 s of it `mlua-sys` compiling Luau's C++; `mlua` itself 2.6 s. The release `vox-server`
+  with Luau linked in is 15.3 MB (an earlier release build without it, 2026-11-30, was 13.5 MB). The container's `rust` image
   already has a C++ compiler. The interrupt stops an infinite loop (also under `pcall`) and the
   memory limit stops a memory bomb without aborting the process (`bins/vox-server/src/scripting.rs`).
 
