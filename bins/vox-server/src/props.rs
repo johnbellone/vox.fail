@@ -10,6 +10,11 @@
 //! table. The blob's bytes are not kept, so nothing that
 //! arrives later is served or checked against them.
 //!
+//! A content pack's props (docs/design/content-packs.md, j) are added after those, for each pack
+//! the world requires, from `<pack folder>/props/` (`PropLibrary::add_pack`), under the names
+//! `<pack>:<id>`. A prop is placed by its hash, so a pack's prop is accepted exactly when its pack
+//! was added: a world that does not require the pack has no such hash, and refuses a `Put` of it.
+//!
 //! A prop already in a world whose hash has since left the catalogue (an orphan) keeps its
 //! entity. It takes no cells, so others may build where it stands; it cannot be moved or turned
 //! (`NoSuchProp`), but whoever may remove a prop may remove it. Putting its hash back in the
@@ -107,32 +112,49 @@ impl PropLibrary {
     /// Read the props folder. Never fails: a problem is logged and the prop (or all of them) left out.
     pub fn load(dir: &Path) -> PropLibrary {
         let mut lib = PropLibrary::default();
-        let bytes = match read_capped(&dir.join("catalogue.json"), MAX_CATALOGUE) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("props: no props accepted: {e}");
-                return lib;
-            }
-        };
-        let catalogue = match Catalogue::decode(&bytes) {
+        match read_capped(&dir.join("catalogue.json"), MAX_CATALOGUE) {
+            Ok(bytes) => lib.read_catalogue(dir, &bytes, ""),
+            Err(e) => eprintln!("props: no props accepted: {e}"),
+        }
+        lib
+    }
+
+    /// Adds the props of content pack `pack`, whose unpacked folder is `folder` (already checked
+    /// against its `pack.json`'s pins). They are read from `folder/props/` and named
+    /// `<pack>:<id>`. A pack with no props has no catalogue, which is not a problem. Never fails:
+    /// a problem is logged and the prop left out.
+    pub fn add_pack(&mut self, pack: &str, folder: &Path) {
+        let dir = folder.join("props");
+        let path = dir.join("catalogue.json");
+        if !path.exists() {
+            return;
+        }
+        match read_capped(&path, MAX_CATALOGUE) {
+            Ok(bytes) => self.read_catalogue(&dir, &bytes, &format!("{pack}:")),
+            Err(e) => eprintln!("props: pack {pack}: no props accepted: {e}"),
+        }
+    }
+
+    /// The catalogue's props, each blob read from `dir`. `prefix` (`<pack>:` for a pack's
+    /// props, empty for the world's own) names a prop in the log.
+    fn read_catalogue(&mut self, dir: &Path, bytes: &[u8], prefix: &str) {
+        let catalogue = match Catalogue::decode(bytes) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("props: no props accepted: {e}");
-                return lib;
+                eprintln!("props: no props accepted ({prefix}): {e}");
+                return;
             }
         };
         for (id, entry) in &catalogue.props {
             let path = dir.join(format!("{}.voxp", entry.hash.hex()));
-            let blob = read_capped(&path, MAX_BLOB)
-                .and_then(|b| PropBlob::decode_named(&b, &entry.hash).map_err(|e| e.to_string()));
+            let blob = read_capped(&path, MAX_BLOB).and_then(|b| PropBlob::decode_named(&b, &entry.hash).map_err(|e| e.to_string()));
             match blob {
                 Ok(blob) => {
-                    lib.defs.insert(entry.hash.0, Footprint::of(&blob));
+                    self.defs.insert(entry.hash.0, Footprint::of(&blob));
                 }
-                Err(e) => eprintln!("props: {id} left out: {e}"),
+                Err(e) => eprintln!("props: {prefix}{id} left out: {e}"),
             }
         }
-        lib
     }
 
     /// Does the world accept this prop (its version)?
@@ -362,7 +384,7 @@ mod tests {
             (CRATE, Footprint { floor: vec![[0, 0]], height: 2, collides: true, on: vec![Support::Floor], table: false }),
             (RUG, Footprint { floor: vec![[0, 0]], height: 1, collides: false, on: vec![Support::Floor], table: false }),
         ]);
-        PropLibrary { defs, index: PropIndex::default(), columns: HashMap::new() }
+        PropLibrary { defs, ..PropLibrary::default() }
     }
 
     /// A prop standing on block (x, z), facing 0.
@@ -402,6 +424,46 @@ mod tests {
                 _ => None,
             });
         free(lib, p, others, |_| false)
+    }
+
+    /// A pack folder with one prop `crate` (one cell, collides) in `props/`; returns its hash.
+    fn pack_folder(tag: &str) -> (std::path::PathBuf, [u8; 16]) {
+        let def: vox_art::prop::PropDef = serde_json::from_str(
+            r#"{ "id": "crate", "name": "Crate", "scale": "prop", "size": [4, 4, 4], "pivot": [1, 0, 1],
+                 "place": { "on": ["floor"], "footprint": [[0, 0]], "height": 2 }, "collide": "footprint", "palette_version": 1 }"#,
+        )
+        .unwrap();
+        let mut grid = vox_art::VoxelGrid::new(def.scale.scale(), def.size).unwrap();
+        grid.set([1, 0, 1], 1).unwrap();
+        let (bytes, hash) = vox_format::prop::PropBlob { def, grid }.encode().unwrap();
+        let folder = std::env::temp_dir().join(format!("vox-pack-props-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(folder.join("props")).unwrap();
+        fs::write(folder.join("props").join(format!("{}.voxp", hash.hex())), bytes).unwrap();
+        let mut cat = Catalogue::default();
+        cat.props.insert("crate".into(), vox_format::prop::CatalogueEntry { hash, name: "Crate".into(), tags: vec![] });
+        fs::write(folder.join("props/catalogue.json"), cat.encode().unwrap()).unwrap();
+        (folder, hash.0)
+    }
+
+    #[test]
+    fn a_packs_props_are_accepted_only_once_the_pack_is_added() {
+        let (folder, hash) = pack_folder("accept");
+        let mut lib = PropLibrary::load(Path::new("/no/such/props"));
+        // a world that does not require the pack has not got its prop
+        assert!(!lib.known(&hash));
+        lib.add_pack("cave-stone", &folder);
+        assert!(lib.known(&hash));
+        // and the placed prop takes cells like any accepted prop
+        let p = Prop { prop: hash, at: [0, 0, 0], yaw: 0, variant: 0, state: 0, channel: None, text: None, owner: None };
+        assert!(free(&lib, &p, std::iter::empty(), |_| false));
+        // a pack with no props adds nothing and says nothing
+        let empty = std::env::temp_dir().join(format!("vox-pack-props-{}-empty", std::process::id()));
+        fs::create_dir_all(&empty).unwrap();
+        lib.add_pack("props-none", &empty);
+        assert_eq!(lib.defs.len(), 1);
+        let _ = fs::remove_dir_all(folder);
+        let _ = fs::remove_dir_all(empty);
     }
 
     #[test]
@@ -445,7 +507,7 @@ mod tests {
                 _ => {}
             }
             // the index is what a rebuild from the placed entities makes
-            let mut fresh = PropLibrary { defs: lib.defs.clone(), index: PropIndex::default(), columns: HashMap::new() };
+            let mut fresh = PropLibrary { defs: lib.defs.clone(), ..PropLibrary::default() };
             fresh.index_all(placed.iter().map(|(id, c)| (*id, c)));
             assert_eq!(lib.index, fresh.index);
             assert_eq!(lib.columns, fresh.columns);

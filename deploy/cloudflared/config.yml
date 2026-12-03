@@ -4,7 +4,7 @@
 # Cloudflare Tunnel for a Vox server: cloudflared on the server dials out to Cloudflare, so the
 # machine needs no open ports and no certificate. Requests come in by path:
 #
-#   vox.fail/w/7780/...  the Void (vox-server on 127.0.0.1:7780)
+#   vox.fail/w/7780/...  Limbo (vox-server on 127.0.0.1:7780)
 #   vox.fail/w/7781/...  the yard
 #   vox.fail/w/7782/...  the islands
 #   vox.fail/w/7783/...  the dark sea

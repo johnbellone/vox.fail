@@ -1,12 +1,25 @@
 ## 2026-12-03
+* **Update** [2026-12-03T13:42:42Z]: Updated concept `decisions/block-catalogue-and-resource-packs.md`. — Merged with main: protocol 17, signed packs renamed
+* **Update** [2026-12-03T13:41:59Z]: Updated concept `decisions/content-packs.md`. — Merged with the block catalogue (owner, 2026-12-03): base ids 1-2047, ranges from 2048
 * **Update** [2026-12-03T04:53:10Z]: Updated concept `decisions/wheels-replace-hotbar.md`. — Partly superseded by decisions/hotbar-returns-reference-controls
 * **Creation** [2026-12-03T04:53:07Z]: Documented concept `decisions/hotbar-returns-reference-controls.md` (Decision: The Hotbar Returns; Controls Follow the Reference Game). — Owner request during the block catalogue branch
 * **Update** [2026-12-03T04:53:07Z]: Updated concept `decisions/block-catalogue-and-resource-packs.md`. — Built on branch feat-hires-block-textures (release 0.4.0): what was built and decided while building
 
 ## 2026-12-02
+* **Update** [2026-12-02T11:46:49Z]: Updated concept `decisions/seamless-transitions.md`. — Built and playtested
+* **Update** [2026-12-02T11:46:49Z]: Updated concept `architecture/worlds-catalogue.md`. — Limbo, home and orbit as built
+* **Update** [2026-12-02T11:46:49Z]: Updated concept `decisions/the-planet-and-limbo.md`. — All phases built
+* **Update** [2026-12-02T05:03:45Z]: Updated concept `decisions/the-planet-and-limbo.md`. — Phases 2-4 built
+* **Update** [2026-12-02T01:54:56Z]: Updated concept `decisions/the-planet-and-limbo.md`. — Limbo phase built
+* **Creation** [2026-12-02T02:05:23Z]: Documented concept `decisions/content-packs.md` (Content packs: never-reused id ranges, protocol 15, registry in the directory). — Content packs designed (oracle-reviewed) and built
+* **Update** [2026-12-02T02:05:23Z]: Updated concept `decisions/desktop-launcher.md`. — Launcher phases 1-7 built on branch tauri-desktop-launcher-updater
 * **Creation** [2026-12-02T01:18:32Z]: Documented concept `decisions/block-catalogue-and-resource-packs.md` (Decision: Photo-Textured Block Catalogue and Signed Resource Packs). — Owner decisions and design for goal mx5e3fxa-93k535
 
 ## 2026-12-01
+* **Update** [2026-12-01T21:23:16Z]: Updated concept `architecture/worlds-catalogue.md`. — Planned changes from ADR 0008
+* **Update** [2026-12-01T21:23:16Z]: Updated concept `decisions/seamless-transitions.md`. — Amended by ADR 0008: the fall lands on home
+* **Creation** [2026-12-01T21:23:16Z]: Documented concept `decisions/the-planet-and-limbo.md` (Decision (proposed): The Planet, Limbo, and Worlds as Files (ADR 0008)). — ADR 0008 proposed with the owner, 2026-12-02
+* **Creation** [2026-12-01T21:12:16Z]: Documented concept `decisions/desktop-launcher.md` (Desktop launcher: Tauri, own workspace, R2 updates under an Ed25519 release key, owns vox://). — Owner's answers on the launcher plan, 2026-12-01
 * **Relate** [2026-12-01T22:58:24Z]: Linked `project/characters-and-content.md` to `decisions/cat-family.md` (Why the cats are a family with shared emotes and props).
 * **Creation** [2026-12-01T22:58:21Z]: Documented concept `decisions/cat-family.md` (Decision: The Cat Family (25 Cats, Shared Cat Props and Emotes)).
 * **Update** [2026-12-01T22:58:03Z]: Updated concept `architecture/asset-pipeline.md`. — Add build_cats.py (the cat family) and its place in the pipeline.

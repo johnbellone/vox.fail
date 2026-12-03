@@ -145,7 +145,8 @@ const MAX_BOX: f32 = crate::in_blocks(200.0);
 /// A level's bounds may reach this far from 0 along x and z, in blocks (about 4,000 km: the
 /// numbers stay far from overflowing), and span at most [`MAX_HEIGHT`] up.
 const MAX_REACH: i32 = 1 << 24;
-const MAX_HEIGHT: i32 = 4096;
+/// (the orbit reaches 8 km down for its descent: ADR 0004 decision 7)
+const MAX_HEIGHT: i32 = 1 << 16;
 
 /// The size a level gives its world (`"bounds"`), if it gives a sensible one: each `lo` below
 /// its `hi`, within [`MAX_REACH`] of 0, and no taller than [`MAX_HEIGHT`].
@@ -174,6 +175,9 @@ pub fn apply(text: &str, names: &[String], within: Bounds, mut put: impl FnMut(C
     let id = |name: &str| -> Result<u16, String> {
         if name == "air" {
             Ok(0)
+        } else if name.is_empty() {
+            // "" marks a hole in a palette merged with content packs, never a block
+            Err("a block's name is empty".into())
         } else {
             names
                 .iter()
@@ -349,7 +353,7 @@ mod tests {
         assert_eq!(bounds(r#"{"boxes": []}"#), None, "none given: the default");
         for bad in [
             r#"{"bounds": {"lo": [10, 0, 0], "hi": [10, 5, 5]}}"#,
-            r#"{"bounds": {"lo": [0, 0, 0], "hi": [5, 5000, 5]}}"#,
+            r#"{"bounds": {"lo": [0, 0, 0], "hi": [5, 70000, 5]}}"#,
             r#"{"bounds": {"lo": [0, 0, 0], "hi": [99999999, 5, 5]}}"#,
             r#"{"bounds": {"lo": [0, 0], "hi": [5, 5, 5]}}"#,
             r#"{"bounds": {"lo": [0, 0, 0.5], "hi": [5, 5, 5]}}"#,
@@ -451,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn the_yard_has_one_doorway_to_the_void() {
+    fn the_yard_has_one_doorway_up_to_the_station() {
         let all = entities_of("data/levels/yard.json");
         let portals: Vec<&Portal> = all
             .iter()
@@ -461,7 +465,7 @@ mod tests {
             })
             .collect();
         assert_eq!(portals.len(), 1);
-        assert!(matches!(&portals[0].to, Dest::Url { url, .. } if url == ":7780"));
+        assert!(matches!(&portals[0].to, Dest::Url { url, .. } if url == ":7784"));
     }
 
     #[test]

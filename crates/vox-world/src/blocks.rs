@@ -204,6 +204,19 @@ struct BlocksFile {
     blocks: Vec<BlockDef>,
 }
 
+/// The tile a missing block draws, and the name of that block: not a file, and neither is a
+/// valid base or pack name, so nothing authored can take them.
+pub const MISSING_TILE: &str = "(missing)";
+pub const MISSING_NAME: &str = "(missing)";
+
+/// A def that draws the missing block's tile on every face.
+fn missing_def(name: &str) -> BlockDef {
+    // through serde, so every other field takes the default a block file gives it
+    let mut def: BlockDef = serde_json::from_value(serde_json::json!({ "name": "", "top": MISSING_TILE })).expect("a name and a top make a block");
+    def.name = name.to_string();
+    def
+}
+
 /// The block types, by index (0 is "air").
 pub struct Palette {
     pub size: f32,
@@ -213,23 +226,88 @@ pub struct Palette {
 impl Palette {
     pub fn load(path: &Path) -> Result<Palette, String> {
         let text = crate::files::read_string(path).ok_or_else(|| format!("{}: can't read it", path.display()))?;
-        let f: BlocksFile = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        // data/shapes.json and data/works.json beside blocks.json, when they are there
+        let shapes = crate::files::read_string(&path.with_file_name("shapes.json"));
+        let works = crate::files::read_string(&path.with_file_name("works.json"));
+        Palette::from_texts(&text, shapes.as_deref(), works.as_deref()).map_err(|e| format!("{}: {e}", path.display()))
+    }
+    /// The palette from the texts of `blocks.json`, and of `shapes.json` (the variants after the
+    /// bases) and `works.json` (the toggles) when given: what [`Palette::load`] reads from the files
+    /// beside `blocks.json`.
+    pub fn from_texts(text: &str, shapes: Option<&str>, works: Option<&str>) -> Result<Palette, String> {
+        let f: BlocksFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
         // every size measured in blocks is worked out for vox_core::BLOCK_M
-        let size = vox_core::block_size(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let size = vox_core::block_size(text)?;
         debug_assert_eq!(size, f.block_size);
-        // data/shapes.json beside blocks.json, when it is there, adds the variants after the bases
         let mut defs = f.blocks;
-        if let Some(shapes) = crate::files::read_string(&path.with_file_name("shapes.json")) {
-            defs = with_variants(defs, &shapes).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(shapes) = shapes {
+            defs = with_variants(defs, shapes)?;
         }
-        // data/works.json beside blocks.json, when it is there, lists the toggles a player uses
-        if let Some(works) = crate::files::read_string(&path.with_file_name("works.json")) {
-            mark_toggles(&mut defs, &works).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(works) = works {
+            mark_toggles(&mut defs, works)?;
         }
         Ok(Palette { size, defs })
     }
+    /// The palette of a world's merged blocks (`vox_core::pack::merge`): one def for every id, so
+    /// a def's index is its id. A base name (the expanded palette, bases and shape variants) takes
+    /// its def from [`Palette::load`] of `data/blocks.json` beside the game's files, so a variant
+    /// keeps its shape, toggle and work as the client's own palette has them. A hole (a `""` name:
+    /// an id in no required pack's range) becomes a def that draws the missing block. A pack's block
+    /// reads its own entry, and its tiles are named `<pack>:<tile>` here, so two packs (or a pack and
+    /// the base) can each have a `brick`. A merged list that has a hole or a pack block also gets
+    /// one last def, [`MISSING_NAME`], which [`Palette::missing`] finds; a base-only list stays
+    /// exactly the base palette.
+    pub fn merged(merged: &vox_core::pack::Merged) -> Result<Palette, String> {
+        let size = vox_core::block_size(&merged.blocks_json)?;
+        let base = Palette::load(&crate::files::base().join("data/blocks.json"))?;
+        let mut by_name: HashMap<&str, &BlockDef> = HashMap::with_capacity(base.defs.len());
+        for d in &base.defs {
+            by_name.entry(d.name.as_str()).or_insert(d);
+        }
+        let top: serde_json::Value = serde_json::from_str(&merged.blocks_json).map_err(|e| format!("the merged blocks: {e}"))?;
+        let list = top.get("blocks").and_then(|b| b.as_array()).ok_or("the merged blocks have no blocks array")?;
+        let mut defs = Vec::with_capacity(list.len() + 1);
+        for (i, entry) in list.iter().enumerate() {
+            // the names and the entries are in id order (`merged.names[i]` is id `i + 1`)
+            if let Some(d) = merged.names.get(i).and_then(|n| by_name.get(n.as_str())) {
+                defs.push((*d).clone());
+                continue;
+            }
+            let mut def: BlockDef = serde_json::from_value(entry.clone()).or_else(|e| {
+                // a hole is `{ "name": "" }`: no tiles to name
+                if entry.get("name").and_then(|n| n.as_str()) == Some("") { Ok(missing_def("")) } else { Err(format!("the merged blocks: {e}")) }
+            })?;
+            if let Some((pack, _)) = def.name.split_once(':') {
+                let q = |t: &str| format!("{pack}:{t}");
+                let top = q(&def.top);
+                def.top = top;
+                def.side = def.side.as_deref().map(q);
+                def.bottom = def.bottom.as_deref().map(q);
+                def.side_covered = def.side_covered.as_deref().map(q);
+            }
+            defs.push(def);
+        }
+        if merged.names.iter().any(|n| n.is_empty() || n.contains(':')) {
+            defs.push(missing_def(MISSING_NAME));
+        }
+        Ok(Palette { size, defs })
+    }
+    /// The id that draws as the missing block, in a palette made by [`Palette::merged`] from a
+    /// list with holes or pack blocks.
+    pub fn missing(&self) -> Option<u16> {
+        self.id(MISSING_NAME)
+    }
     pub fn id(&self, name: &str) -> Option<u16> {
         self.defs.iter().position(|d| d.name == name).map(|i| i as u16 + 1)
+    }
+    /// Every name's id, for a caller that looks up many: [`Palette::id`] scans all defs. A name
+    /// given twice keeps its first id, as `id` does.
+    pub fn index(&self) -> HashMap<&str, u16> {
+        let mut out = HashMap::with_capacity(self.defs.len());
+        for (i, d) in self.defs.iter().enumerate() {
+            out.entry(d.name.as_str()).or_insert(i as u16 + 1);
+        }
+        out
     }
     pub fn def(&self, id: u16) -> Option<&BlockDef> {
         self.defs.get((id as usize).checked_sub(1)?)
@@ -332,6 +410,92 @@ pub fn load_tile(dir: &Path, name: &str) -> Result<TilePixels, String> {
         _ => vec![0.0; TILE * TILE],
     };
     Ok(TilePixels { rgba, height, glow })
+}
+
+/// The missing block's tile, drawn in code (no file): a loud magenta and black checker of 16-pixel
+/// squares, flat so it has no bumps. It must not look like anything a world builds with.
+pub fn missing_tile() -> TilePixels {
+    const SQUARE: usize = 16;
+    let rgba = (0..TILE * TILE)
+        .map(|i| {
+            let (x, y) = (i % TILE, i / TILE);
+            if (x / SQUARE + y / SQUARE).is_multiple_of(2) { [255, 0, 255, 255] } else { [0, 0, 0, 255] }
+        })
+        .collect();
+    TilePixels { rgba, height: vec![0.5; TILE * TILE], glow: vec![0.0; TILE * TILE] }
+}
+
+/// Where a world's tiles are read from: the base's folder, and each required pack's tiles folder
+/// (`blocks/tiles` in the pack) by pack id. A tile named `<pack>:<name>` is `<name>` in that
+/// pack's folder.
+#[derive(Clone, Debug, Default)]
+pub struct TileSources {
+    pub base: PathBuf,
+    pub packs: Vec<(String, PathBuf)>,
+}
+
+impl TileSources {
+    /// The built-in tiles alone.
+    pub fn base_only() -> Self {
+        TileSources { base: crate::files::base().join("assets/blocks/tiles"), packs: vec![] }
+    }
+
+    /// One tile. A base tile that can't be read is an error. A pack's is the missing block's
+    /// tile, noted: one bad file in a pack must not leave a whole world without its atlas.
+    pub fn load(&self, tile: &str) -> Result<TilePixels, String> {
+        if tile == MISSING_TILE {
+            return Ok(missing_tile());
+        }
+        let Some((pack, name)) = tile.split_once(':') else {
+            return load_tile(&self.base, tile);
+        };
+        // The pack check refuses these names, but a pack's files come from a server: a name
+        // that could leave the folder (`../x`, `/x`) must never reach `join`.
+        if !vox_core::pack::valid_tile_name(name) {
+            crate::note!("[blocks] pack {pack}: tile name {name:?} is not allowed");
+            return Ok(missing_tile());
+        }
+        match self.packs.iter().find(|(id, _)| id == pack) {
+            Some((_, dir)) => Ok(load_tile(dir, name).unwrap_or_else(|e| {
+                crate::note!("[blocks] pack {pack}: {e}");
+                missing_tile()
+            })),
+            None => {
+                crate::note!("[blocks] tile {tile}: no folder for pack {pack}");
+                Ok(missing_tile())
+            }
+        }
+    }
+}
+
+/// The most tiles one atlas holds: 32 rows of 8, 4,608 px high. Five images of that, with mips,
+/// come to about 140 MB; more would also pass what a browser's GPU takes.
+pub const MAX_TILES: usize = 256;
+
+/// A palette's atlas from its tile sources, tiles in `Palette::tiles` order. A face that names a
+/// material (`materials`) is drawn from the material arrays and has no tile here.
+pub fn atlas_of(pal: &Palette, sources: &TileSources, materials: &MaterialIndex) -> Result<Atlas, String> {
+    let names: Vec<String> = pal.tiles().into_iter().filter(|t| materials.slot(t).is_none()).collect();
+    if names.len() > MAX_TILES {
+        return Err(format!("{} tiles; the atlas holds at most {MAX_TILES}", names.len()));
+    }
+    let tiles = names.into_iter().map(|t| sources.load(&t).map(|px| (t, px))).collect::<Result<Vec<_>, _>>()?;
+    Ok(build_atlas(pal, &tiles))
+}
+
+/// What a world's blocks are made of before any GPU asset: the palette and its atlas.
+pub struct Built {
+    pub palette: Palette,
+    pub atlas: Atlas,
+}
+
+/// Builds a world's palette and atlas from its merged names and blocks (the Welcome's base names
+/// and each required pack's at its offset) and the tile folders. This is the part of
+/// [`Blocks::rebuild`] that needs no GPU, and what its tests feed.
+pub fn build_world(merged: &vox_core::pack::Merged, sources: &TileSources, materials: &MaterialIndex) -> Result<Built, String> {
+    let palette = Palette::merged(merged)?;
+    let atlas = atlas_of(&palette, sources, materials)?;
+    Ok(Built { palette, atlas })
 }
 
 /// The packed atlas: four RGBA8 images with all mip levels (colour, normals, roughness and
@@ -504,11 +668,17 @@ pub fn tile_average(px: &TilePixels) -> [f32; 3] {
 /// draw the atlas): its tile's average, from its PNG. A tile that can't be read is zero (its error
 /// is noted). This reads the index from the game's data; `block_colours_with` takes it as given.
 pub fn block_colours(pal: &Palette, dir: &Path) -> Vec<[f32; 4]> {
-    block_colours_with(pal, dir, &read_index(&crate::files::base()))
+    block_colours_from(pal, &TileSources { base: dir.to_path_buf(), packs: vec![] })
 }
 
-/// [`block_colours`] with the material index given.
-pub fn block_colours_with(pal: &Palette, dir: &Path, materials: &MaterialIndex) -> Vec<[f32; 4]> {
+/// [`block_colours`] with a world's pack tile folders too. A hole's id, and ids past the palette,
+/// have the missing tile's colours or none; the far field never draws a hole by name.
+pub fn block_colours_from(pal: &Palette, sources: &TileSources) -> Vec<[f32; 4]> {
+    block_colours_with(pal, sources, &read_index(&crate::files::base()))
+}
+
+/// [`block_colours_from`] with the material index given.
+pub fn block_colours_with(pal: &Palette, sources: &TileSources, materials: &MaterialIndex) -> Vec<[f32; 4]> {
     let mut out = vec![[0.0f32; 4]; 2 * (pal.defs.len() + 1)];
     let mut seen: HashMap<String, Option<[f32; 3]>> = HashMap::new();
     let mut colour = |name: &str| -> Option<[f32; 3]> {
@@ -518,7 +688,7 @@ pub fn block_colours_with(pal: &Palette, dir: &Path, materials: &MaterialIndex) 
         if let Some(c) = seen.get(name) {
             return *c;
         }
-        let c = match load_tile(dir, name) {
+        let c = match sources.load(name) {
             Ok(px) => Some(tile_average(&px)),
             Err(e) => {
                 crate::note!("[blocks] far colour: {e}");
@@ -538,6 +708,19 @@ pub fn block_colours_with(pal: &Palette, dir: &Path, materials: &MaterialIndex) 
         }
     }
     out
+}
+
+/// One tile as a plain picture (colour only, no mips), for a HUD icon of a block whose tile is not
+/// in the app's assets folder (a pack's).
+pub fn tile_icon(t: &TilePixels) -> Image {
+    let data: Vec<u8> = t.rgba.iter().flatten().copied().collect();
+    Image::new(
+        Extent3d { width: TILE as u32, height: TILE as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    )
 }
 
 fn image(bytes: Vec<u8>, w: usize, h: usize, format: TextureFormat) -> Image {
@@ -1346,7 +1529,8 @@ impl Drop for Patches {
 // In the app
 // ------------------------------------------------------------------------------------------
 
-/// The blocks, their atlas and materials (built once at start).
+/// The blocks, their atlas and materials: built at start from the base set, and again by
+/// [`Blocks::rebuild`] for a world that requires packs, before its first chunk is meshed.
 #[derive(Resource)]
 pub struct Blocks {
     pub palette: Option<Palette>,
@@ -1354,8 +1538,10 @@ pub struct Blocks {
     /// the material index (`data/materials.json`; empty when it is missing), which names each
     /// block's slot
     pub materials: MaterialIndex,
-    /// the [`MeshTables`] of `palette`, `rects` and `materials`, built at start (rebuild them if
-    /// any changes)
+    /// the material arrays every rebuild draws with (built once at start from the index)
+    pub arrays: Arrays,
+    /// the [`MeshTables`] of `palette`, `rects` and `materials`, built with them (`rebuild`
+    /// rebuilds them)
     pub tables: Option<MeshTables>,
     pub solid: Handle<StandardMaterial>,
     pub glass: Handle<StandardMaterial>,
@@ -1364,6 +1550,147 @@ pub struct Blocks {
     pub water: Handle<WaterMaterial>,
     pub flame: Handle<FlameMaterial>,
     pub status: String,
+    /// where `palette`'s tiles come from, for the far field's colours (`block_colours_from`)
+    pub sources: TileSources,
+    /// counts the rebuilds, so a cache of what was read from the tiles knows to refill
+    pub generation: u32,
+}
+
+/// The handles one set of blocks draws with.
+struct Drawing {
+    solid: Handle<StandardMaterial>,
+    glass: Handle<StandardMaterial>,
+    world_solid: Handle<BlockMaterial>,
+    water: Handle<WaterMaterial>,
+}
+
+/// The material arrays the world's blocks draw with (`BlockExt`), made once at start.
+#[derive(Clone, Default)]
+pub struct Arrays {
+    pub colour: Handle<Image>,
+    pub normal: Handle<Image>,
+    pub data: Handle<Image>,
+    pub table: Handle<Image>,
+}
+
+/// The GPU images of an atlas, and the materials that use them and the material arrays.
+fn draw_with(
+    pal: &Palette,
+    a: Atlas,
+    arrays: &Arrays,
+    images: &mut Assets<Image>,
+    mats: &mut Assets<StandardMaterial>,
+    block_mats: &mut Assets<BlockMaterial>,
+    water_mats: &mut Assets<WaterMaterial>,
+) -> (Drawing, HashMap<String, [f32; 4]>) {
+    let (w, h) = (a.width, a.height);
+    let colour = images.add(image(a.colour, w, h, TextureFormat::Rgba8UnormSrgb));
+    let normal = images.add(image(a.normal, w, h, TextureFormat::Rgba8Unorm));
+    let rough = images.add(image(a.rough, w, h, TextureFormat::Rgba8Unorm));
+    let glow = images.add(image(a.glow, w, h, TextureFormat::Rgba8UnormSrgb));
+    let glow_k = pal.defs.iter().map(|d| d.glow).fold(0.0, f32::max).max(1.0);
+    let solid = mats.add(StandardMaterial {
+        base_color_texture: Some(colour.clone()),
+        normal_map_texture: Some(normal.clone()),
+        metallic_roughness_texture: Some(rough.clone()),
+        perceptual_roughness: 1.0,
+        metallic: 1.0,
+        emissive_texture: Some(glow),
+        emissive: LinearRgba::rgb(glow_k, glow_k, glow_k),
+        ..default()
+    });
+    // no textures in the standard material: the arrays (`BlockExt`) carry them, and a texture
+    // here would be sampled with the world UVs by Bevy's own path. block.wesl's arrays path takes
+    // each block's glow from the table (texel (1, slot), alpha) and ignores the emissive below,
+    // which is only the palette's largest glow.
+    let world_solid = block_mats.add(BlockMaterial {
+        base: StandardMaterial {
+            perceptual_roughness: 1.0,
+            metallic: 1.0,
+            emissive: LinearRgba::rgb(glow_k, glow_k, glow_k),
+            ..default()
+        },
+        extension: BlockExt {
+            // crevices up to 7% of a block deep, 12 steps
+            params: Vec4::new(0.09, 14.0, TILE as f32, 0.0),
+            // none until a world asks for it (`outdoors::relief_to_blocks`)
+            relief: Vec4::new(0.0, pal.size, f32::INFINITY, 0.0),
+            relief_at: UVec4::ZERO,
+            water: Vec4::ZERO,
+            snow: 0.0,
+            colour_array: arrays.colour.clone(),
+            normal_array: arrays.normal.clone(),
+            data_array: arrays.data.clone(),
+            table: arrays.table.clone(),
+        },
+    });
+    let water = water_mats.add(WaterMaterial {
+        base: StandardMaterial {
+            base_color_texture: Some(colour.clone()),
+            base_color: Color::srgba(WATER_TINT[0], WATER_TINT[1], WATER_TINT[2], 1.0),
+            perceptual_roughness: 0.04,
+            reflectance: 0.5,
+            alpha_mode: AlphaMode::Blend,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        },
+        extension: WaterExt {
+            waves: Vec4::new(1.0, 1.0, 0.0, 0.0),
+            swell: Vec4::new(0.0, 1.0, WATER_OPACITY, pal.size),
+            swell_fade: Vec2::ZERO,
+        },
+    });
+    let glass = mats.add(StandardMaterial {
+        base_color_texture: Some(colour),
+        normal_map_texture: Some(normal),
+        metallic_roughness_texture: Some(rough),
+        perceptual_roughness: 1.0,
+        metallic: 1.0,
+        alpha_mode: AlphaMode::Blend,
+        reflectance: 0.6,
+        ..default()
+    });
+    (Drawing { solid, glass, world_solid, water }, a.rects)
+}
+
+impl Blocks {
+    /// Replaces the palette, atlas, images, materials and mesh tables with those of a world's
+    /// merged blocks (`vox_core::pack::merge`) and its pack tile folders. Call it when `Packs`
+    /// has been handled and before the world's first chunk is meshed (docs/design/content-packs.md,
+    /// g); chunks meshed earlier hold the old atlas's rectangles. Pass the merged blocks of the
+    /// base alone to go back to the base set when you leave a world with packs. On an error
+    /// nothing changes. The caller then gives the client the names: `WorldClient::use_merged_names`
+    /// with [`Blocks::palette`].
+    pub fn rebuild(
+        &mut self,
+        merged: &vox_core::pack::Merged,
+        sources: TileSources,
+        images: &mut Assets<Image>,
+        mats: &mut Assets<StandardMaterial>,
+        block_mats: &mut Assets<BlockMaterial>,
+        water_mats: &mut Assets<WaterMaterial>,
+    ) -> Result<(), String> {
+        let Built { palette, atlas } = build_world(merged, &sources, &self.materials)?;
+        let (d, rects) = draw_with(&palette, atlas, &self.arrays, images, mats, block_mats, water_mats);
+        self.tables = Some(MeshTables::new(&palette, &rects, &self.materials));
+        self.status = format!("{} blocks", merged.names.iter().filter(|n| !n.is_empty()).count());
+        self.palette = Some(palette);
+        self.rects = rects;
+        (self.solid, self.glass, self.world_solid, self.water) = (d.solid, d.glass, d.world_solid, d.water);
+        self.sources = sources;
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+}
+
+/// The asset stores a rebuild of [`Blocks`] fills (`WorldClient`'s load of a world's packs).
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct BlockAssets<'w> {
+    pub images: ResMut<'w, Assets<Image>>,
+    pub mats: ResMut<'w, Assets<StandardMaterial>>,
+    pub block_mats: ResMut<'w, Assets<BlockMaterial>>,
+    pub water_mats: ResMut<'w, Assets<WaterMaterial>>,
 }
 
 /// A level standing in as the set.
@@ -1379,92 +1706,28 @@ pub fn setup(
     mut flame_mats: ResMut<Assets<FlameMaterial>>,
 ) {
     let base = crate::files::base();
+    let sources = TileSources::base_only();
     // the material index, read first: a face may name a material instead of an atlas tile
     // (block-catalogue.md P4), and such a face needs no tile PNG
     let index = read_index(&base);
+    // the material arrays from the fallback PNGs (P2). Without the index or a PNG: one dummy
+    // layer, and a note says why. They stay for every rebuild: a world's packs add atlas tiles.
+    let built = crate::materials::build_fallback_arrays(&index, &base.join("assets/blocks/materials")).unwrap_or_else(|e| {
+        crate::note!("[blocks] {e}");
+        crate::materials::dummy_arrays()
+    });
+    let arrays = Arrays {
+        colour: images.add(built.colour),
+        normal: images.add(built.normal),
+        data: images.add(built.data),
+        table: images.add(built.table),
+    };
     let made = load_palette_atlas(&base, &index);
     let (palette, rects, solid, glass, world_solid, water, status, materials) = match made {
         Ok((pal, a)) => {
-            let (w, h) = (a.width, a.height);
-            let colour = images.add(image(a.colour, w, h, TextureFormat::Rgba8UnormSrgb));
-            let normal = images.add(image(a.normal, w, h, TextureFormat::Rgba8Unorm));
-            let rough = images.add(image(a.rough, w, h, TextureFormat::Rgba8Unorm));
-            let glow = images.add(image(a.glow, w, h, TextureFormat::Rgba8UnormSrgb));
-            // the material arrays from the fallback PNGs (P2). Without the index or a PNG: one
-            // dummy layer, and a note says why.
-            let arrays = crate::materials::build_fallback_arrays(&index, &base.join("assets/blocks/materials")).unwrap_or_else(|e| {
-                crate::note!("[blocks] {e}");
-                crate::materials::dummy_arrays()
-            });
-            let colour_array = images.add(arrays.colour);
-            let normal_array = images.add(arrays.normal);
-            let data_array = images.add(arrays.data);
-            let table = images.add(arrays.table);
-            let glow_k = pal.defs.iter().map(|d| d.glow).fold(0.0, f32::max).max(1.0);
-            let solid = mats.add(StandardMaterial {
-                base_color_texture: Some(colour.clone()),
-                normal_map_texture: Some(normal.clone()),
-                metallic_roughness_texture: Some(rough.clone()),
-                perceptual_roughness: 1.0,
-                metallic: 1.0,
-                emissive_texture: Some(glow),
-                emissive: LinearRgba::rgb(glow_k, glow_k, glow_k),
-                ..default()
-            });
-            // no textures in the standard material: the arrays (`BlockExt`) carry them, and a
-            // texture here would be sampled with the world UVs by Bevy's own path. block.wesl's arrays
-            // path takes each block's glow from the table (texel (1, slot), alpha) and ignores the
-            // emissive below, which is only the palette's largest glow.
-            let world_solid = block_mats.add(BlockMaterial {
-                base: StandardMaterial {
-                    perceptual_roughness: 1.0,
-                    metallic: 1.0,
-                    emissive: LinearRgba::rgb(glow_k, glow_k, glow_k),
-                    ..default()
-                },
-                extension: BlockExt {
-                    // crevices up to 7% of a block deep, 12 steps
-                    params: Vec4::new(0.09, 14.0, TILE as f32, 0.0),
-                    // none until a world asks for it (`outdoors::relief_to_blocks`)
-                    relief: Vec4::new(0.0, pal.size, f32::INFINITY, 0.0),
-                    relief_at: UVec4::ZERO,
-                    water: Vec4::ZERO,
-                    snow: 0.0,
-                    colour_array,
-                    normal_array,
-                    data_array,
-                    table,
-                },
-            });
-            let water = water_mats.add(WaterMaterial {
-                base: StandardMaterial {
-                    base_color_texture: Some(colour.clone()),
-                    base_color: Color::srgba(WATER_TINT[0], WATER_TINT[1], WATER_TINT[2], 1.0),
-                    perceptual_roughness: 0.04,
-                    reflectance: 0.5,
-                    alpha_mode: AlphaMode::Blend,
-                    double_sided: true,
-                    cull_mode: None,
-                    ..default()
-                },
-                extension: WaterExt {
-                    waves: Vec4::new(1.0, 1.0, 0.0, 0.0),
-                    swell: Vec4::new(0.0, 1.0, WATER_OPACITY, pal.size),
-                    swell_fade: Vec2::ZERO,
-                },
-            });
-            let glass = mats.add(StandardMaterial {
-                base_color_texture: Some(colour),
-                normal_map_texture: Some(normal),
-                metallic_roughness_texture: Some(rough),
-                perceptual_roughness: 1.0,
-                metallic: 1.0,
-                alpha_mode: AlphaMode::Blend,
-                reflectance: 0.6,
-                ..default()
-            });
+            let (d, rects) = draw_with(&pal, a, &arrays, &mut images, &mut mats, &mut block_mats, &mut water_mats);
             let n = pal.defs.len();
-            (Some(pal), a.rects, solid, glass, world_solid, water, format!("{n} blocks"), index)
+            (Some(pal), rects, d.solid, d.glass, d.world_solid, d.water, format!("{n} blocks"), index)
         }
         Err(e) => {
             crate::note!("[blocks] {e}");
@@ -1482,7 +1745,7 @@ pub fn setup(
     };
     let flame = flame_mats.add(FlameMaterial { params: Vec4::new(3.2, 0.0, 0.0, 0.0) });
     let tables = palette.as_ref().map(|p| MeshTables::new(p, &rects, &materials));
-    commands.insert_resource(Blocks { palette, rects, materials, tables, solid, glass, world_solid, water, flame, status });
+    commands.insert_resource(Blocks { palette, rects, materials, arrays, tables, solid, glass, world_solid, water, flame, status, sources, generation: 0 });
 }
 
 // ------------------------------------------------------------------------------------------
@@ -1788,6 +2051,186 @@ mod tests {
         assert_eq!(pal.shape(pal.id("planks").unwrap()), None, "a base block has no shape");
     }
 
+    // ---- a world's merged palette (content packs) ----
+
+    const BASE: &str = include_str!("../../../data/blocks.json");
+    const SHAPES: &str = include_str!("../../../data/shapes.json");
+
+    /// The base palette's names as a world has them: the bases, then every shape variant. Packs
+    /// take ids from `2048` on (`vox_core::pack`).
+    fn expanded() -> Vec<String> {
+        vox_core::palette_names_with(BASE, SHAPES).expect("the expanded palette")
+    }
+
+    /// A folder with the tiles a pack carries: flat red `rock` and flat blue `vein`.
+    fn pack_tiles(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vox-blocks-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (tile, rgb) in [("rock", [255u8, 0, 0]), ("vein", [0, 0, 255])] {
+            let mut enc = png::Encoder::new(std::fs::File::create(dir.join(format!("{tile}.png"))).unwrap(), TILE as u32, TILE as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let data: Vec<u8> = (0..TILE * TILE).flat_map(|_| [rgb[0], rgb[1], rgb[2], 255]).collect();
+            enc.write_header().unwrap().write_image_data(&data).unwrap();
+        }
+        dir
+    }
+
+    /// The base plus pack `cave-stone` (two blocks) in its range at id 2048.
+    fn merged_with_pack() -> vox_core::pack::Merged {
+        use vox_core::pack::{PackBlocks, RangeTable, merge};
+        let table = RangeTable::default().with_required(&["cave-stone"]).unwrap();
+        let pack = PackBlocks::parse("cave-stone", r#"{"blocks":[{"name":"rock","top":"rock"},{"name":"vein","top":"rock","side":"vein"}]}"#).unwrap();
+        merge(BASE, &expanded(), &table, &[pack]).unwrap()
+    }
+
+    fn sources(dir: &Path) -> TileSources {
+        TileSources { packs: vec![("cave-stone".into(), dir.to_path_buf())], ..TileSources::base_only() }
+    }
+
+    #[test]
+    fn a_base_only_merge_builds_exactly_the_base_set() {
+        let merged = vox_core::pack::merge(BASE, &expanded(), &vox_core::pack::RangeTable::default(), &[]).unwrap();
+        let built = build_world(&merged, &TileSources::base_only(), &read_index(&crate::files::base())).unwrap();
+        let today = palette();
+        assert_eq!(built.palette.defs.iter().map(|d| &d.name).collect::<Vec<_>>(), today.defs.iter().map(|d| &d.name).collect::<Vec<_>>());
+        assert_eq!(built.palette.tiles(), today.tiles(), "the same tiles in the same order");
+        assert_eq!(built.palette.missing(), None, "no missing block in the base set");
+        let dir = crate::files::base().join("assets/blocks/tiles");
+        // a material's face comes from the material arrays, so it is no tile file (as `atlas_of` does)
+        let index = read_index(&crate::files::base());
+        let tiles: Vec<_> = today.tiles().into_iter().filter(|t| index.slot(t).is_none()).map(|t| (t.clone(), load_tile(&dir, &t).unwrap())).collect();
+        let a = build_atlas(&today, &tiles);
+        assert_eq!((built.atlas.width, built.atlas.height), (a.width, a.height), "the same atlas size");
+        assert_eq!(built.atlas.rects, a.rects, "every tile in the same place");
+        assert_eq!(built.atlas.colour, a.colour);
+    }
+
+    #[test]
+    fn rebuilding_with_a_pack_folder_adds_its_tiles() {
+        let dir = pack_tiles("adds");
+        let built = build_world(&merged_with_pack(), &sources(&dir), &read_index(&crate::files::base())).unwrap();
+        let (pal, a) = (&built.palette, &built.atlas);
+        let base = palette();
+        assert_eq!(&pal.tiles()[..base.tiles().len()], &base.tiles()[..], "the base's tiles keep their places");
+        for t in ["cave-stone:rock", "cave-stone:vein", MISSING_TILE] {
+            assert!(a.rects.contains_key(t), "{t}");
+        }
+        assert_eq!(pal.id("cave-stone:rock"), Some(2048), "a pack's block is at its range's start");
+        assert_eq!(pal.id("cave-stone:vein"), Some(2049));
+        assert_eq!(pal.def(2049).unwrap().side(), "cave-stone:vein");
+        assert_eq!(pal.tiles().len(), base.tiles().len() + 3, "the pack's two tiles and the missing one");
+        // the far field's colours read the pack's folder too: a red top, a blue side, a hole's magenta
+        let hole = expanded().len() + 1; // the first id past the base is a hole
+        let cols = block_colours_from(pal, &sources(&dir));
+        assert!(cols[2 * 2048][0] > 0.9 && cols[2 * 2048][1] == 0.0 && cols[2 * 2048][2] == 0.0, "{:?}", cols[2 * 2048]);
+        assert!(cols[2 * 2049 + 1][2] > 0.9, "the vein side is blue: {:?}", cols[2 * 2049 + 1]);
+        assert!(cols[2 * hole][0] > 0.4 && cols[2 * hole][1] == 0.0 && cols[2 * hole][2] > 0.4, "a hole is magenta and black");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hole_and_an_unknown_id_draw_the_missing_tile() {
+        let dir = pack_tiles("missing");
+        let built = build_world(&merged_with_pack(), &sources(&dir), &read_index(&crate::files::base())).unwrap();
+        let (pal, rects) = (&built.palette, &built.atlas.rects);
+        let missing = pal.missing().expect("a world with packs has a missing block");
+        assert_eq!(missing as usize, pal.defs.len(), "it is the last def");
+        let at = tiles(pal, rects, &read_index(&crate::files::base()));
+        let want = Some(Tile { slot: 0, rect: rects[MISSING_TILE] });
+        // the first id past the base is a hole (no pack's range, and past the expanded base)
+        let hole = (expanded().len() + 1) as u16;
+        for id in [hole, missing] {
+            let t = at[id as usize];
+            assert_eq!((t.top, t.side, t.bottom), (want, want, want), "id {id}");
+        }
+        assert_ne!(at[2048].top, want, "a pack's block keeps its own tile");
+        let one = HashMap::from([(IVec3::ZERO, 100u16)]);
+        assert_eq!(mesh_level(&one, pal, rects, &read_index(&crate::files::base())).opaque.faces(), 6, "a hole is drawn, not skipped");
+        let tile = missing_tile();
+        assert_eq!(tile.rgba[0], [255, 0, 255, 255]);
+        assert_eq!(tile.rgba[16], [0, 0, 0, 255]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pack_tile_that_will_not_read_is_the_missing_tile() {
+        use vox_core::pack::{PackBlocks, RangeTable, merge};
+        let dir = pack_tiles("badtile");
+        let table = RangeTable::default().with_required(&["cave-stone"]).unwrap();
+        let pack = PackBlocks::parse("cave-stone", r#"{"blocks":[{"name":"gone","top":"nothing_here"}]}"#).unwrap();
+        let built = build_world(&merge(BASE, &expanded(), &table, &[pack]).unwrap(), &sources(&dir), &read_index(&crate::files::base())).unwrap();
+        assert!(built.atlas.rects.contains_key("cave-stone:nothing_here"), "the tile has a place, drawn as the missing tile");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pack_tile_name_cannot_leave_its_folder() {
+        let (dir, sibling) = (pack_tiles("inside"), pack_tiles("outside"));
+        let s = sources(&dir);
+        let red = |t: &TilePixels| t.rgba[0] == [255, 0, 0, 255];
+        assert!(red(&s.load("cave-stone:rock").unwrap()), "a plain name reads");
+        let up = format!("cave-stone:../{}/rock", sibling.file_name().unwrap().to_str().unwrap());
+        assert!(dir.join("..").join(sibling.file_name().unwrap()).join("rock.png").exists(), "the escape would have found a file");
+        for bad in [up.as_str(), "cave-stone:/etc/x", "cave-stone:a\\b", "cave-stone:"] {
+            assert_eq!(s.load(bad).unwrap().rgba[0], [255, 0, 255, 255], "{bad} is the missing tile");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(sibling);
+    }
+
+    #[test]
+    fn too_many_tiles_are_refused() {
+        let def = |i: usize| BlockDef { top: format!("t{i}"), ..missing_def(&format!("b{i}")) };
+        let big = Palette { size: 0.25, defs: (0..=MAX_TILES).map(def).collect() };
+        assert!(atlas_of(&big, &TileSources::base_only(), &MaterialIndex::empty()).err().is_some_and(|e| e.contains("at most")));
+    }
+
+    #[test]
+    fn the_index_agrees_with_id() {
+        let pal = palette();
+        let index = pal.index();
+        for d in &pal.defs {
+            assert_eq!(index.get(d.name.as_str()).copied(), pal.id(&d.name), "{}", d.name);
+        }
+        assert_eq!(index.get("no such block"), None);
+    }
+
+    #[test]
+    fn rebuild_replaces_the_blocks_resource() {
+        let dir = pack_tiles("rebuild");
+        let mut blocks = Blocks {
+            palette: None,
+            rects: HashMap::new(),
+            materials: read_index(&crate::files::base()),
+            arrays: Arrays::default(),
+            tables: None,
+            solid: Handle::default(),
+            glass: Handle::default(),
+            world_solid: Handle::default(),
+            water: Handle::default(),
+            flame: Handle::default(),
+            status: String::new(),
+            sources: TileSources::base_only(),
+            generation: 0,
+        };
+        let (mut images, mut mats, mut block_mats, mut water_mats) = (Assets::<Image>::default(), Assets::default(), Assets::default(), Assets::default());
+        blocks.rebuild(&merged_with_pack(), sources(&dir), &mut images, &mut mats, &mut block_mats, &mut water_mats).unwrap();
+        assert_eq!(blocks.generation, 1);
+        assert!(blocks.tables.is_some());
+        assert!(blocks.rects.contains_key("cave-stone:rock"));
+        assert_eq!(blocks.palette.as_ref().unwrap().id("cave-stone:rock"), Some(2048));
+        assert_eq!(blocks.status, format!("{} blocks", expanded().len() + 2), "the expanded base and the pack's two, not the holes");
+        assert_eq!(images.len(), 4, "the atlas's four images (colour, normal, roughness, glow; heights are in the material arrays)");
+        // and back to the base set
+        let base = vox_core::pack::merge(BASE, &expanded(), &vox_core::pack::RangeTable::default(), &[]).unwrap();
+        blocks.rebuild(&base, TileSources::base_only(), &mut images, &mut mats, &mut block_mats, &mut water_mats).unwrap();
+        assert_eq!(blocks.generation, 2);
+        assert_eq!(blocks.palette.as_ref().unwrap().missing(), None);
+        assert!(!blocks.rects.contains_key("cave-stone:rock"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn every_block_has_its_tiles() {
         let pal = palette();
@@ -1994,7 +2437,10 @@ mod tests {
         for path in files {
             let t = std::fs::read_to_string(&path).unwrap();
             let cells = load_level(&t, &pal).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-            assert!(cells.len() > 100);
+            // Limbo is only its endless floor (the "floor" setting, drawn by the shader);
+            // `settings` gives compact JSON, so the key reads without spaces
+            let empty_by_design = vox_core::level::settings(&t).contains("\"limbo\":true");
+            assert!(cells.len() > 100 || empty_by_design, "{}", path.display());
             // the stage is clear: nothing where the character stands
             for y in 0..4 {
                 assert!(!cells.contains_key(&IVec3::new(0, y, 0)), "{}", path.display());
@@ -2027,17 +2473,19 @@ mod packed_tests {
 
     #[test]
     fn the_packed_mesh_has_the_three_attributes_and_nothing_else() {
-        let mut m = MeshData::default();
-        m.pos = vec![[0.0; 3]; 4];
-        m.nrm = vec![[1.0, 0.0, 0.0]; 4];
-        m.uv = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.25, 0.5]];
-        m.tan = vec![[0.0, 0.0, -1.0, -1.0]; 4];
-        m.col = vec![[0.82, 0.82, 0.82, 1.0]; 4];
-        m.idx = vec![0, 1, 2, 0, 2, 3];
         // a face three blocks wide and two high, of material slot 5
-        m.local = vec![[0, 0], [3, 0], [3, 2], [0, 2]];
-        m.slot = vec![5; 4];
-        m.mood = vec![0; 4];
+        let m = MeshData {
+            pos: vec![[0.0; 3]; 4],
+            nrm: vec![[1.0, 0.0, 0.0]; 4],
+            uv: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.25, 0.5]],
+            tan: vec![[0.0, 0.0, -1.0, -1.0]; 4],
+            col: vec![[0.82, 0.82, 0.82, 1.0]; 4],
+            idx: vec![0, 1, 2, 0, 2, 3],
+            local: vec![[0, 0], [3, 0], [3, 2], [0, 2]],
+            slot: vec![5; 4],
+            mood: vec![0; 4],
+            ..Default::default()
+        };
         let mesh = m.into_packed_mesh();
         let ids: Vec<_> = mesh.attributes().map(|(a, _)| a.id).collect();
         assert_eq!(ids.len(), 3);

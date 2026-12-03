@@ -3,12 +3,19 @@
 // - earth: blue overhead fading to the horizon's colour (warm at dusk), the ground's colour
 //   below, the sun's disc and glow, clouds drifting high overhead (lit from the sun's side),
 //   stars and the moon at night.
-// - void: fog going on for ever in every direction, drifting in slow banks, with three
+// - fog (the islands, the sea): fog going on for ever, drifting in slow banks, with three
 //   moons (each a lit sphere with craters, a terminator and a halo) veiled behind it.
-// - orbit: 250 km up. Black space, stars and the Milky Way, a hard white sun; below, the
-//   planet itself (a sphere, so its rim is 15.8° under eye level and curved), turning slowly
-//   underneath: oceans with the sun's glint, land, clouds, city lights on the night side, the
-//   atmosphere a blue haze towards the rim and a thin bright line above it.
+// - limbo (luminous): one even white in every direction, no horizon, no moons, nothing moving:
+//   the place before you spawn (ADR 0008).
+// - orbit: 250 km up (or `sky.orbit.x` km: the sky changes with the altitude of a fall). Black
+//   space, stars and the Milky Way, a hard white sun; below, the planet itself (a sphere, so its
+//   rim is 15.8° under eye level at 250 km, and curved), turning slowly underneath: oceans with
+//   the sun's glint, land, clouds, city lights on the night side, the atmosphere a blue haze
+//   towards the rim and a thin bright line above it. With a map texture (`sky.map.x`) the land,
+//   sea, ice and clouds are the planet home's own, read from the texture; without, procedural.
+//
+// The earth style also draws that planet below the horizon while the altitude is over 20 km
+// (the blend down from orbit), and a re-entry glow (`sky.orbit.y`) wraps the view in any style.
 //
 // Colours come from `outdoors.rs`, which draws the same sky (without the small detail) into
 // the environment map that lights the world.
@@ -27,7 +34,7 @@ struct Sky {
     ground: vec4<f32>,
     sun_colour: vec4<f32>,
     // x: night, y: cloud cover, z: cloud brightness, w: style (0 earth, 1 fog (islands, sea),
-    // 2 the luminous void, 3 orbit)
+    // 2 limbo, 3 orbit)
     misc: vec4<f32>,
     // direction + angular radius; colour + glow
     moon_a: vec4<f32>,
@@ -38,9 +45,27 @@ struct Sky {
     moon_c_colour: vec4<f32>,
     // x, z: the wind the clouds drift on (m/s); w: how grey the clouds are (rain)
     wind: vec4<f32>,
+    // x: the altitude (km) the planet is seen from; y: the re-entry glow (0-1)
+    orbit: vec4<f32>,
+    // the planet's map texture: x: 1 when there is one; y, z: the km it spans east and south;
+    // w: the km from its north edge to the point the station hangs over
+    map: vec4<f32>,
+    // the map as the whole globe: x: the station's latitude (degrees); y: the latitudes the map
+    // spans (degrees); z: how much of the globe mapping there is against the true-scale one (0-1)
+    globe: vec4<f32>,
+    // x: how much of the planet below the earth look draws where there is a map (1 in the orbit's
+    // descent; on a planet's tile, fading with the height over the ground); y: the km east of the
+    // map's rolled column the eye is (0 in the orbit's descent), as true scale reads it
+    tile: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> sky: Sky;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var map_tex: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var map_samp: sampler;
+
+// The planet's radius, km, and the map texture's side in texels (`MAP_N` in outdoors.rs).
+const PLANET_KM: f32 = 6371.0;
+const MAP_N: f32 = 256.0;
 
 fn hash2(p: vec2<f32>) -> f32 {
     let q = fract(p * vec2(123.34, 456.21));
@@ -270,6 +295,107 @@ fn moon(dir: vec3<f32>, m: vec4<f32>, col: vec4<f32>, seed: f32) -> vec4<f32> {
     return vec4(add * (1.0 - edge) + surface * edge, edge);
 }
 
+// The planet seen from a height of `h` planet radii (1 + altitude / radius): where the look `dir`
+// meets it, shaded by the sun. Returns the colour, and 1 in alpha if the look hits the planet
+// (0 if it goes past into space). The ground slides by beneath (once round in 90 minutes, sped up
+// tenfold so it's seen to move); the clouds are read from the turned position.
+// How far along the look `dir` from `h` planet radii up the planet is met, in radii; -1 if the look
+// goes past it.
+fn planet_hit(dir: vec3<f32>, h: f32) -> f32 {
+    let b = h * dir.y;
+    let disc = b * b - (h * h - 1.0);
+    if disc < 0.0 || b >= 0.0 {
+        return -1.0;
+    }
+    return -b - sqrt(disc);
+}
+
+fn planet_view(dir: vec3<f32>, h: f32, sun: vec3<f32>) -> vec4<f32> {
+    let t = planet_hit(dir, h);
+    if t < 0.0 {
+        return vec4(0.0);
+    }
+    let alt = (h - 1.0) * PLANET_KM;
+    let n = normalize(vec3(0.0, h, 0.0) + dir * t);
+    let a = globals.time * 0.0116;
+    let q = vec3(n.x, n.y * cos(a) - n.z * sin(a), n.y * sin(a) + n.z * cos(a));
+    var land = smoothstep(0.53, 0.57, fbm3(q * 3.1 + vec3(2.0, 5.0, 1.0)));
+    var surface = mix(vec3(0.012, 0.04, 0.11), mix(vec3(0.11, 0.095, 0.06), vec3(0.05, 0.085, 0.035), fbm3(q * 11.0)), land);
+    // how much cloud the weather has here (procedural: about 0.7)
+    var cover = 0.7;
+    var lit_land = land;
+    if sky.map.x > 0.5 {
+        // the planet's own map, drawn two ways blended by `sky.globe.z` (`globe_weight` in
+        // outdoors.rs; every sum here is mirrored there). Both read the texture's texel centres:
+        // hence the half texel.
+        let half = vec2(0.5 / MAP_N);
+        // low down, true scale: the point's offset from the sub-station point in km (east, south;
+        // the angle by atan2, as acos of a number near 1 loses everything a map tile wide). East to
+        // west texel i sits at (i - N/2) / N of the map's span and the sampler repeats; north to
+        // south texel j sits at j / N of the span from the north edge and the sampler clamps.
+        let across = n.xz;
+        let len = length(across);
+        let off = across / max(len, 1e-6) * atan2(len, n.y) * PLANET_KM;
+        let uv_low = vec2((sky.tile.y + off.x) / sky.map.y + 0.5, (sky.map.w + off.y) / sky.map.z) + half;
+        // high up, the globe: the map is the whole planet, its rows the latitudes from +span/2
+        // down to -span/2 and its columns the 360 degrees round from the station's meridian
+        // (`globe_uv`). Past the span the sampler's clamp gives the ice rows: the poles.
+        let lat0 = radians(sky.globe.x);
+        let sl = sin(lat0);
+        let cl = cos(lat0);
+        let lat = degrees(asin(clamp(sl * n.y - cl * n.z, -1.0, 1.0)));
+        let lon = degrees(atan2(n.x, cl * n.y + sl * n.z));
+        let uv_high = vec2(lon / 360.0 + 0.5, (sky.globe.y * 0.5 - lat) / sky.globe.y) + half;
+        let g = sky.globe.z;
+        var m_low = vec4(0.0);
+        var m_high = vec4(0.0);
+        // the map's ends are far from the station but not past the haze's reach from a few km up:
+        // the land turns to ice over the last km before them (more of them the higher you are, as
+        // the ground there is seen at a grazing angle), so there is no edge
+        let to_end = min(uv_low.y, 1.0 - uv_low.y) * sky.map.z;
+        let edge = smoothstep(0.0, 2.0 + 0.6 * alt, to_end);
+        if g < 1.0 {
+            m_low = textureSampleLevel(map_tex, map_samp, uv_low, 0.0);
+            m_low = vec4(mix(vec3(0.85, 0.9, 0.95), m_low.rgb, edge), m_low.a);
+        }
+        if g > 0.0 {
+            m_high = textureSampleLevel(map_tex, map_samp, uv_high, 0.0);
+        }
+        let m = mix(m_low, m_high, g);
+        // from low down the map's texels (200 m) are too coarse: add the ground's own grain
+        // (in map km, not from the eye, so the grain stays put on the ground as you move)
+        let grain = 0.8 + 0.4 * fbm3(vec3((off + vec2(sky.tile.y, sky.map.w)) * 12.0, 0.7));
+        surface = m.rgb * 0.5 * mix(grain, 1.0, smoothstep(20.0, 100.0, alt));
+        // water is the blue-dominant colours; ice and snow are bright, and take no city lights
+        land = 1.0 - smoothstep(2.0, 4.0, m.b / max(m.r, 0.02));
+        lit_land = land * (1.0 - smoothstep(0.65, 0.8, min(m.r, min(m.g, m.b))));
+        // the clouds' cover is the weather's over the map; towards and past its north and south
+        // ends (true scale) it settles to a middling one, so the ice beyond is not striped by the
+        // columns'; on the globe the poles are ice rows already
+        cover = mix(mix(0.5, m_low.a, edge), m_high.a, g);
+    }
+    let swirl = fbm3(q * 4.0 + 3.0);
+    let lo = 0.86 - 0.5 * cover;
+    // the clouds are a layer a few km up: seen from below that, they are not on the ground
+    let cloud = smoothstep(lo, lo + 0.24, fbm3(q * vec3(6.0, 10.0, 6.0) + swirl * 1.8)) * smoothstep(3.0, 12.0, alt);
+    let ndl = dot(n, sun);
+    let day = smoothstep(-0.12, 0.22, ndl);
+    var col = mix(surface, vec3(0.92, 0.93, 0.95), cloud * 0.92) * (0.02 + 1.4 * day * max(ndl, 0.15));
+    // the sun's glint off open water
+    let glint = pow(max(dot(reflect(dir, n), sun), 0.0), 300.0) * (1.0 - land) * (1.0 - cloud) * day;
+    col += sky.sun_colour.rgb * glint * 4.0;
+    // cities on the night side, in clusters on land
+    let cell = floor(q * 260.0);
+    let city = lit_land * (1.0 - cloud) * (1.0 - day) * step(0.975, hash3(cell)) * smoothstep(0.45, 0.7, fbm3(q * 20.0));
+    col += vec3(1.0, 0.62, 0.28) * city * 0.35;
+    // looking through more air towards the rim: blue haze, and the sunset's orange
+    // along the line between day and night
+    let graze = pow(1.0 - clamp(-dot(dir, n), 0.0, 1.0), 6.0);
+    let dusk = smoothstep(0.25, 0.0, abs(ndl)) * smoothstep(-0.2, 0.05, ndl);
+    col = mix(col, vec3(0.25, 0.45, 0.95) * (0.08 + 0.92 * day) + vec3(0.6, 0.25, 0.05) * dusk * 0.5, graze * 0.65);
+    return vec4(col, 1.0);
+}
+
 // The dome sits at infinity: its clip depth is 0 (the far plane of Bevy's reverse-Z, as the
 // skybox does it), so it never hides the far terrain that is drawn beyond its 450 m radius
 // (the mesh rings and the ray-march) and every nearer thing wins over it.
@@ -302,41 +428,14 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     if orbit {
-        // the planet (radius 1) seen from 250 km up (6371 km radius): where does the look hit it?
-        let h = 1.0 + 250.0 / 6371.0;
-        let b = h * e;
-        let disc = b * b - (h * h - 1.0);
+        // the planet (radius 1) seen from the altitude (6371 km radius): where does the look hit it?
+        let h = 1.0 + sky.orbit.x / PLANET_KM;
         let towards = max(dot(dir, sun), 0.0);
         let day_here = 1.0 - night;
-        if disc >= 0.0 && b < 0.0 {
+        let pv = planet_view(dir, h, sun);
+        if pv.a > 0.5 {
             planet = true;
-            let t = -b - sqrt(disc);
-            let n = normalize(vec3(0.0, h, 0.0) + dir * t);
-            // the ground slides by beneath (once round in 90 minutes, sped up tenfold so it's
-            // seen to move); land and cloud are read from the turned position
-            let a = globals.time * 0.0116;
-            let q = vec3(n.x, n.y * cos(a) - n.z * sin(a), n.y * sin(a) + n.z * cos(a));
-            let land = smoothstep(0.53, 0.57, fbm3(q * 3.1 + vec3(2.0, 5.0, 1.0)));
-            let ocean = vec3(0.012, 0.04, 0.11);
-            let ground = mix(vec3(0.11, 0.095, 0.06), vec3(0.05, 0.085, 0.035), fbm3(q * 11.0));
-            let swirl = fbm3(q * 4.0 + 3.0);
-            let cloud = smoothstep(0.48, 0.72, fbm3(q * vec3(6.0, 10.0, 6.0) + swirl * 1.8));
-            let ndl = dot(n, sun);
-            let day = smoothstep(-0.12, 0.22, ndl);
-            var col = mix(mix(ocean, ground, land), vec3(0.92, 0.93, 0.95), cloud * 0.92) * (0.02 + 1.4 * day * max(ndl, 0.15));
-            // the sun's glint off open water
-            let glint = pow(max(dot(reflect(dir, n), sun), 0.0), 300.0) * (1.0 - land) * (1.0 - cloud) * day;
-            col += sky.sun_colour.rgb * glint * 4.0;
-            // cities on the night side, in clusters on land
-            let cell = floor(q * 260.0);
-            let city = land * (1.0 - cloud) * (1.0 - day) * step(0.975, hash3(cell)) * smoothstep(0.45, 0.7, fbm3(q * 20.0));
-            col += vec3(1.0, 0.62, 0.28) * city * 0.35;
-            // looking through more air towards the rim: blue haze, and the sunset's orange
-            // along the line between day and night
-            let graze = pow(1.0 - clamp(-dot(dir, n), 0.0, 1.0), 6.0);
-            let dusk = smoothstep(0.25, 0.0, abs(ndl)) * smoothstep(-0.2, 0.05, ndl);
-            col = mix(col, vec3(0.25, 0.45, 0.95) * (0.08 + 0.92 * day) + vec3(0.6, 0.25, 0.05) * dusk * 0.5, graze * 0.65);
-            c = col;
+            c = pv.rgb;
         } else {
             c = sky.zenith.rgb;
             // the Milky Way: a band of faint light across the sky, brightest towards the
@@ -406,18 +505,13 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
     } else if luminous {
-        // the luminous void: white light everywhere, warmest and brightest at eye level, a
-        // little cooler overhead, pale below; soft slow veils of brighter and dimmer mist
+        // Limbo: one flat white everywhere. No band at eye level and no drifting veils, since
+        // either would draw the horizon the floor and fog are there to hide
         if e >= 0.0 {
             c = mix(sky.horizon.rgb, sky.zenith.rgb, smoothstep(0.0, 1.0, e));
         } else {
             c = mix(sky.horizon.rgb, sky.ground.rgb, smoothstep(0.0, 0.5, -e));
         }
-        let drift = vec3(globals.time * 0.006, 0.0, globals.time * 0.004);
-        let veil = fbm3(vec3(dir.x * 1.6, dir.y * 6.0, dir.z * 1.6) + drift);
-        let glow = exp(-abs(e) * 5.0);
-        c *= 0.93 + 0.1 * veil;
-        c += sky.horizon.rgb * 0.12 * glow * (0.5 + veil);
     } else if void_sky {
         // fog without end: darker overhead, brightest in a band at eye level where the
         // moonlight lies in it, a sea of fog below
@@ -457,6 +551,32 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             let cloud = mix(base * lit, sky.sun_colour.rgb * lit * 1.3, 0.3 * (1.0 - night)) * (1.0 - 0.3 * smoothstep(0.55, 0.95, n));
             c = mix(c, cloud, density * 0.92);
         }
+        // coming down from orbit: the planet still fills what is below its rim, over 20 km on its
+        // own (fading in over the first few km above that), and in a world with a map (the orbit's
+        // descent) all the way down: the ground under the faller, lost in the haze with
+        // distance as the earth look takes over. The air's reach grows with the altitude, and the
+        // haze goes by 60 km, where the orbit look draws the planet itself.
+        let alt = sky.orbit.x;
+        let mapped = sky.map.x > 0.5;
+        if (alt > 20.0 || (mapped && sky.tile.x > 0.0)) && e < 0.0 {
+            let h = 1.0 + alt / PLANET_KM;
+            let pv = planet_view(dir, h, sun);
+            if pv.a > 0.5 {
+                var pw = 1.0;
+                if !mapped {
+                    pw = smoothstep(20.0, 45.0, alt);
+                } else if alt < 20.0 {
+                    // on a planet's tile the map fades out towards the ground, where the real
+                    // far field and chunks are (`tile_map_weight` in outdoors.rs)
+                    pw = sky.tile.x;
+                }
+                let dist = planet_hit(dir, h) * PLANET_KM;
+                let haze = (1.0 - exp(-dist / (10.0 + 4.0 * alt))) * (1.0 - smoothstep(20.0, 60.0, alt));
+                let seen = mix(pv.rgb, sky.horizon.rgb, haze);
+                c = mix(c, seen, pw);
+                planet = pw > 0.5;
+            }
+        }
     }
 
     // the moons, in front of everything else in the sky
@@ -475,7 +595,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             break;
         }
         let mo = moon(dir, m, col, f32(i) * 3.7 + 1.3);
-        // in the void the fog veils them: faint discs in a glow
+        // in the fog they are veiled: faint discs in a glow
         let veil = select(select(1.0, 0.12, void_sky), 0.18, luminous);
         c = mix(c, c * (1.0 - mo.a) + mo.rgb, veil);
         // a corona round each moon where the fog scatters its light
@@ -483,6 +603,16 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             let ang = acos(clamp(dot(dir, normalize(m.xyz)), -1.0, 1.0));
             c += col.rgb * col.w * (0.05 * exp(-ang / (m.w * 1.6)) + 0.02 * exp(-ang / (m.w * 6.0)));
         }
+    }
+    // the re-entry glow: air burning round you as you fall, brightest straight down (where you are
+    // going) and in a band along the horizon, orange going to white, flickering
+    let glow = sky.orbit.y;
+    if glow > 0.0 {
+        let down = max(-e, 0.0);
+        let flick = 0.8 + 0.4 * noise(vec2(atan2(dir.z, dir.x) * 4.0, globals.time * 7.0));
+        let band = pow(down, 1.5) * 0.9 + exp(-abs(e) * 5.0) * 0.4;
+        let hot = mix(vec3(1.0, 0.36, 0.07), vec3(1.0, 0.85, 0.6), pow(down, 3.0));
+        c += hot * band * flick * glow * 1.2;
     }
     return vec4(c, 1.0);
 }

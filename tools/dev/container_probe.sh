@@ -72,7 +72,8 @@ start
 code="$(post /api/signup "$login")"
 [ "$code" = 200 ] || fail "sign-up answered $code: $(cat "$WORK/out")"
 KEY1="$(curl -fsS "$D/api/key")"
-curl -fsS "$H/w/void/" >/dev/null || fail "vox-host doesn't serve the Void"
+curl -fsS "$H/w/limbo/" >/dev/null || fail "vox-host doesn't serve Limbo"
+curl -fsS "$H/w/void/" >/dev/null || fail "vox-host doesn't serve Limbo under its old name void"
 stop
 grep -q 'restored directory.db' "$WORK/log" && fail "round 1 found a copy in R2 under a fresh prefix"
 echo "round 1: signed up $NAME, stopped cleanly"

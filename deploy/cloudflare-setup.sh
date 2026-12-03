@@ -117,9 +117,11 @@ else
   log "www.$ZONE_NAME has a record already ($type $content)"
 fi
 
-# ---- R2: where Litestream streams the databases, and the two pack buckets. The script gives none
-# of them a public URL, so all three stay private to the account (the Worker reaches packs through
-# its binding). The bucket names were checked before any change (see above).
+# ---- R2: where Litestream streams the databases, the launcher's downloads (apps/edge serves them
+# under /dl/; docs/design/launcher.md) and the two signed-pack buckets. The script gives none of
+# them a public URL, so all stay private to the account (the Worker reaches DL and the packs through
+# its bindings, so a deploy fails until they exist). The bucket names were checked before any change.
+DL_BUCKET=vox-dl
 r2_bucket() { # name: created unless it's there
   if [ "$("$CF" r2 buckets list | q '[b["name"] for b in (rows.get("buckets", []) if isinstance(rows, dict) else rows)]' | grep -c "'$1'")" = 0 ]; then
     "$CF" r2 buckets create --body "{\"name\":\"$1\"}" >/dev/null
@@ -128,6 +130,7 @@ r2_bucket() { # name: created unless it's there
     log "R2 bucket $1 exists"
   fi
 }
+r2_bucket "$DL_BUCKET"
 r2_bucket "$BUCKET"
 r2_bucket "$PACKS_BUCKET"
 r2_bucket "$ORIGINALS_BUCKET"

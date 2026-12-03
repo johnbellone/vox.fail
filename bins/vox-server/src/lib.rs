@@ -29,8 +29,11 @@ mod flora;
 mod far;
 mod interest;
 mod neighbours;
+// content packs: a world's required packs from --packs (docs/design/content-packs.md)
+mod packs;
+pub mod required;
 // the folder of signed packs and verified loading (signed-packs.md sections 4 and 6). A world
-// opens its packs with it (`packs::open_world`) and sends the resolved list in `Welcome`
+// opens its signed packs with it (`signed_packs::open_world`) and sends the resolved list in `Welcome`
 mod signed_packs;
 mod props;
 mod reactions;
@@ -52,6 +55,8 @@ pub use neighbours::Neighbour;
 // the toggle table a Config holds; the binaries read data/works.json into it (see works.rs)
 pub use works::Works;
 pub use snapshot::{Restore, SnapStore, list_snapshots, restore};
+// the world format, so a host reads world folders with the same version this server writes them
+pub use vox_format;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
@@ -123,6 +128,9 @@ pub struct Config {
     pub block_size: f32,
     /// a level file to fill a new world from
     pub seed: Option<String>,
+    /// a world folder to fill a new world from (`data/worlds/<id>/`, read with
+    /// `vox_format::level::Level::read_dir`); wins over `seed` when both are set
+    pub seed_world: Option<std::sync::Arc<vox_format::level::Level>>,
     pub bounds: Bounds,
     pub max_players: usize,
     /// take players' positions as they say (test and automation worlds); otherwise moves
@@ -136,7 +144,8 @@ pub struct Config {
     pub snapshot_oxen: Option<PathBuf>,
     pub snapshot_every: Duration,
     pub keep_snapshots: u64,
-    /// how many may watch at once without playing (the front page's live view)
+    /// how many may watch at once without playing (the front page's live view); a prepared
+    /// crossing's link is a watcher too, so the cap in force is this plus `max_players` (`watch`)
     pub max_watchers: usize,
     /// edits per second per player (and the burst allowed)
     pub edit_rate: f32,
@@ -153,6 +162,10 @@ pub struct Config {
     /// a tile of an atlas: a new world is filled with its generated ground (not `seed`), and its
     /// edges lead to the next tiles (`edge:east` and so on, through the directory like portals)
     pub tile: Option<vox_core::terrain::Tile>,
+    /// the folder holding this atlas's tile databases (`<dir>/<i>-<j>.db`). A neighbouring tile with
+    /// no link up has its margin's edits read from there, so the ground past the edge shows them
+    /// (ADR 0008 decision 7). None: not read.
+    pub tile_dir: Option<PathBuf>,
     /// the directory to report to and take plots and portals from (`http://127.0.0.1:7700`),
     /// with the secret it shares with its worlds
     pub directory_url: Option<String>,
@@ -161,8 +174,8 @@ pub struct Config {
     pub rules_every: Duration,
     /// the folder of accepted props: `catalogue.json` and each prop's `<hash>.voxp` (see props.rs)
     pub props: PathBuf,
-    /// the folder of signed packs a world's references load from (packs.rs). None: no folder (an
-    /// in-memory world). Set by `flags::apply`: `--signed-packs <dir>`, else `<db>.packs` beside the database.
+    /// the folder of signed packs a world's references load from (signed_packs.rs). None: no folder (an
+    /// in-memory world). Set by `flags::apply`: `--signed-packs <dir>`, else `<db>.signed-packs` beside the database.
     pub signed_packs: Option<PathBuf>,
     /// the official key that signs the official packs (`vox`, `vox-textures`): the built-in key
     /// (`vox_core::signed_pack::official_key`) by default. None skips the defaults, and a world that lists
@@ -226,6 +239,16 @@ pub struct Config {
     pub blocks_json: Option<String>,
     /// the toggle pairs and free bases a `Use` acts on (`data/works.json`, see `works.rs`)
     pub works: works::Works,
+    /// Limbo's url (`:7780`), where a player goes to respawn from any other world and where a fall
+    /// out of the world sends them (ADR 0008). None: no Limbo; a fall puts you back where you last stood, a Respawn at the spawn.
+    pub limbo: Option<String>,
+    /// a planet's hand-made places and their levels (ADR 0008 decision 5, `docs/design/planet.md`).
+    /// A planet's tile lays those whose tile is its own, over its generated ground (see `world`).
+    /// Empty: none.
+    pub places: Vec<(vox_core::planet::PlaceShape, std::sync::Arc<vox_format::level::Level>)>,
+    /// `--packs`: a folder of unpacked content packs, each in a folder named by the BLAKE3 of its
+    /// `pack.json` (see packs.rs). None: a world that requires packs does not start.
+    pub packs: Option<PathBuf>,
 }
 
 impl Config {
@@ -236,6 +259,7 @@ impl Config {
             palette,
             block_size: vox_core::BLOCK_M,
             seed: None,
+            seed_world: None,
             bounds: Bounds::default(),
             max_players: 100,
             trust_moves: false,
@@ -251,6 +275,7 @@ impl Config {
             guests: false,
             level: String::new(),
             tile: None,
+            tile_dir: None,
             directory_url: None,
             world_secret: None,
             report_every: Duration::from_secs(60),
@@ -278,6 +303,9 @@ impl Config {
             reactions_json: None,
             blocks_json: None,
             works: works::Works::builtin(),
+            limbo: None,
+            places: Vec::new(),
+            packs: None,
         }
     }
 }
@@ -308,10 +336,11 @@ enum Event {
     Status(oneshot::Sender<Status>),
     /// who's here for the directory (and start counting edits again)
     Report(oneshot::Sender<serde_json::Value>),
-    /// the directory's plots, portals and raid parties (lists of account ids), and when the fetch
-    /// that got them began (a portal list that began before the world's last keyed-portal change
-    /// predates it, and is not applied)
-    Rules(Vec<Plot>, Vec<serde_json::Value>, Vec<Vec<u64>>, Instant),
+    /// the directory's plots, portals and raid parties (lists of account ids), its answer on the
+    /// doorways' addresses on other hosts (None: it gave none), and when the fetch that got them
+    /// began (a portal list that began before the world's last keyed-portal change predates it,
+    /// and is not applied)
+    Rules(Vec<Plot>, Vec<serde_json::Value>, Vec<Vec<u64>>, Option<HashMap<String, doors::Remote>>, Instant),
     /// the directory's answer for a trip: where to go, and the ticket (if it gave one)
     Ticket { conn: u64, url: String, ticket: Option<String>, arrive: [f32; 3], motion: vox_core::travel::Motion, frame: vox_core::travel::Frame },
     /// the directory's answer on whether an account may make advanced edits (None: no answer,
@@ -319,6 +348,13 @@ enum Event {
     Editor { conn: u64, account: u64, editor: Option<bool> },
     /// the directory's answer to a player's portal call (`status` None: no answer in time)
     Portal { conn: u64, account: u64, id: u32, call: PortalCall, status: Option<u16>, body: serde_json::Value },
+    /// a far tile built off the world thread (`world.rs`, `start_far_build`); None if the build
+    /// panicked
+    FarBuilt { key: vox_core::octree::TileKey, made: Option<far::Encodings> },
+    /// a border a linked neighbour sent over its link (neighbours.rs)
+    Border { from: String, border: vox_core::neighbour::Border },
+    /// a neighbour's link came up (neighbours.rs)
+    LinkUp { id: String },
     Shutdown,
 }
 
@@ -525,6 +561,8 @@ impl Server {
         let (portal_tx, portal_rx) = mpsc::channel(PORTAL_ASKS_QUEUED);
         // woken when the directory has changed its portals, so the rules are fetched at once
         let rules_now = Arc::new(Notify::new());
+        // the whole addresses on other hosts the doorways here lead to (see `WorldState::door_urls`)
+        let door_urls = Arc::new(Mutex::new(Vec::new()));
         let link = match (&cfg.directory_url, &cfg.world_secret) {
             (Some(u), Some(s)) => Some((u.trim_end_matches('/').to_string(), s.clone(), cfg.name.clone(), cfg.report_every, cfg.rules_every)),
             _ => None,
@@ -536,6 +574,8 @@ impl Server {
         let linking = cfg.world_secret.is_some() && cfg.link_base.is_some();
         let links = Arc::new(neighbours::Links::new(cfg.name.clone(), cfg.world_secret.clone().filter(|_| linking)));
         let mut state = WorldState::open(cfg)?;
+        // the link task and the world share one set of links (its outbox is what borders go through)
+        state.links = links.clone();
         let plan = linking.then(|| {
             let (plan_tx, plan_rx) = watch::channel(Vec::new());
             state.plan = Some(plan_tx);
@@ -549,8 +589,10 @@ impl Server {
             state.editors = Some(ask_tx);
             state.portals = Some(portal_tx);
             state.rules_now = Some(rules_now.clone());
+            state.door_urls = Some(door_urls.clone());
         }
         let (tx, rx) = mpsc::channel(4096);
+        state.far_events = Some(tx.clone());
         let thread = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || state.run(rx))
@@ -565,7 +607,7 @@ impl Server {
             }
         });
         if let Some(link) = link {
-            tokio::spawn(directory_link(tx.clone(), link, rules_now.clone()));
+            tokio::spawn(directory_link(tx.clone(), link, rules_now.clone(), door_urls.clone()));
         }
         if let Some(plan) = plan {
             tokio::spawn(neighbours::keep_links(links.clone(), plan, tx.clone()));
@@ -612,13 +654,20 @@ impl Server {
     /// Take a neighbouring world's link, as `GET /link` does. For `vox-host`.
     pub fn accept_link(&self, ws: WebSocketUpgrade) -> Response {
         let (links, tx) = (self.links.clone(), self.tx.clone());
-        ws.max_message_size(vox_core::neighbour::MAX_LINK_MESSAGE).on_upgrade(move |socket| neighbours::listen(links, tx, socket))
+        ws.max_message_size(vox_core::neighbour::MAX_BORDER_MESSAGE).on_upgrade(move |socket| neighbours::listen(links, tx, socket))
     }
 
     /// This world's neighbours (atlas tiles over open edges, doorways' worlds on this host),
     /// and which are linked now.
     pub fn neighbours(&self) -> Vec<Neighbour> {
         self.links.list()
+    }
+
+    /// Queue a border for neighbour `to`, sent over its link once it is up. False when `to` is
+    /// not a neighbour now. The world thread queues its own margins through the same links; this
+    /// is for tests and the host.
+    pub fn send_border(&self, to: &str, border: vox_core::neighbour::Border) -> bool {
+        self.links.send_border(to, border)
     }
 
     pub async fn status(&self) -> Option<Status> {
@@ -675,6 +724,22 @@ struct Player {
     /// the rights last sent to them (`ToClient::Rights`): a plot change sends them again only
     /// when they differ
     last_rights: Option<ToClient>,
+    /// when they joined, in seconds since the world started: a Limbo's respawn waits from here
+    joined_at: f64,
+    /// sent on from Limbo by its automatic respawn already (once per visit)
+    auto_sent: bool,
+    /// fell out of the world and sent to Limbo for it; cleared once they are back in bounds
+    fell: bool,
+    /// the sim tick they were last told of a lightning strike near them (`tell_struck`)
+    struck_told: Option<u64>,
+    /// where and when (seconds since the world started) their last accepted pose was: the next one
+    /// gives the velocity from it
+    last_pose: Option<([f32; 3], f64)>,
+    /// their velocity from their last two accepted poses, blocks a second (`check_prepare` reads it
+    /// while the pose is fresh)
+    velocity: [f32; 3],
+    /// when each crossing was last prepared for them, by target (`check_prepare`)
+    prepared: HashMap<String, Instant>,
 }
 
 /// A player held at a waking doorway's sill until the world it leads to is up (ADR 0004
@@ -713,10 +778,29 @@ struct WorldState {
     watchers: HashMap<u64, mpsc::Sender<Message>>,
     /// what each watcher that streams by view is sent (others get everything)
     watcher_interest: HashMap<u64, interest::Interest>,
+    /// the neighbours and their links, shared with the link task (`Server::start` sets it)
+    links: Arc<neighbours::Links>,
+    /// a planet tile's neighbours' edited chunks past this tile's edge, in this tile's keys: kept
+    /// (not saved), and made into the ground there before the generated one (`borrowed_chunk`)
+    neighbour_chunks: HashMap<ChunkKey, Chunk>,
+    /// this tile's chunks edited since the last tick that lie in a margin: sent to the neighbours they
+    /// face (`send_border_edits`)
+    border_dirty: HashSet<ChunkKey>,
+    /// when the neighbours' databases were last read for their margins (no link up), and which
+    /// neighbours' trouble with that was logged (once each)
+    offline_at: Option<Instant>,
+    offline_logged: HashSet<String>,
     /// the far tiles each watcher with a view is sent (same view as `watcher_interest`)
     watcher_far: HashMap<u64, far::FarInterest>,
     /// the far field: the octrees of the tiles somebody wants, kept up to date by edits
     far: far::FarField,
+    /// the world's own channel, so a far tile built on a thread can come back to it (`Event::FarBuilt`).
+    /// None only where no server runs the world (the unit tests): a far tile is then built here
+    far_events: Option<mpsc::Sender<Event>>,
+    /// a planet tile's ground beyond its own bounds, made for the views that want it (`world.rs`,
+    /// `stream_borrowed`): None where the ground is empty. Never saved, and never edited (edits
+    /// beyond the bounds are refused), so a chunk here is what the neighbouring tile makes.
+    borrowed: HashMap<ChunkKey, Option<Chunk>>,
     /// chunks' encoded bytes with the version they were encoded at, so many players joining
     /// costs copies, not encoding (a chunk that changed is encoded again)
     encoded: std::cell::RefCell<HashMap<ChunkKey, (u32, Vec<u8>)>>,
@@ -784,9 +868,17 @@ struct WorldState {
     held: Vec<Held>,
     /// when doorways were last checked for the players near them
     doors_at: Instant,
+    /// when a Limbo last looked for players whose automatic respawn is due (once a second)
+    limbo_at: Instant,
     /// woken after a keyed-portal change here, so the rules are fetched again at once and the
     /// fetch that follows is one that began after the change (None: no directory)
     rules_now: Option<Arc<Notify>>,
+    /// the whole addresses on other hosts that doorways here lead to, which the rules request
+    /// asks the directory about; set when they change, with `rules_now` woken (None: no directory)
+    door_urls: Option<Arc<Mutex<Vec<String>>>>,
+    /// the directory's answer on those addresses, and when the fetch that got it began; None
+    /// until it has answered
+    remote: Option<(Instant, HashMap<String, doors::Remote>)>,
     /// the directory's answers on advanced rights, by account, with when they came
     editor_cache: HashMap<u64, (Instant, bool)>,
     /// the settings the ground, climate and sun were last built from
@@ -795,6 +887,10 @@ struct WorldState {
     /// name's block id, made once at open. None when the palette is not one vox-art takes, and
     /// then builds are refused.
     build_palette: Option<(vox_art::Palette, HashMap<String, u16>)>,
+    /// the merged palette and the ranges behind it (packs.rs), when the world holds or has held
+    /// packs. None: the base palette alone, and every edit is judged by `World::check` as before.
+    /// With packs, an edit may name only an id the base or a required pack defines.
+    packs: Option<packs::Active>,
     /// builds accepted and not finished, the first being applied
     builds: VecDeque<BuildJob>,
     /// when the last build was started (one per ten seconds per world; a build that is refused

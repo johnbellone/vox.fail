@@ -9,6 +9,8 @@
 //!   starting, stopped, or not on this host, and can wake a stopped one. A plain `vox-server`
 //!   has no host to ask, so its doorways to other worlds stay [`DoorState::Unknown`] (today's
 //!   look).
+//! - A whole address on another host ([`Remote`]): the directory says whether it knows that
+//!   world and whether it has reported lately. Unknown while the directory can't be asked.
 //!
 //! A state describes only the doorway's own destination, from what the world knows anyway, so
 //! it can't be used to probe for other worlds; a restriction's reason is general.
@@ -48,6 +50,16 @@ pub enum Dest {
     Unrouted,
     /// a world doorway the directory routed to nowhere (its world is gone)
     Nowhere,
+    /// a whole address on another host (`wss://other.example/w/7781/ws`), as the directory says it
+    Remote(Remote),
+}
+
+/// What the directory says of an address on another host: whether it knows the world there, and
+/// whether that world has reported in the last few minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Remote {
+    pub known: bool,
+    pub live: bool,
 }
 
 /// Who is looking at the doorway.
@@ -100,6 +112,13 @@ pub fn state(dest: &Dest, who: Who, sign_in: bool, ways: Option<&dyn Ways>) -> D
                 }
                 Way::Absent => DoorState::Unlinked,
             }
+        }
+        Dest::Remote(r) => {
+            // like another world here: the directory gives a ticket only to a signed-in player
+            if sign_in && !who.signed_in {
+                return DoorState::Restricted(Restriction::SignIn);
+            }
+            if r.known && r.live { DoorState::Open } else { DoorState::Unlinked }
         }
     }
 }
@@ -166,6 +185,19 @@ pub(crate) mod tests {
         assert_eq!(state(&Dest::Dungeon, Who { signed_in: true, in_party: true }, true, None), DoorState::Open);
         assert_eq!(state(&Dest::Dungeon, guest, true, None), DoorState::Restricted(Restriction::SignIn));
         assert_eq!(state(&Dest::Dungeon, guest, false, None), DoorState::Unknown, "no sign-in, no parties to check");
+    }
+
+    #[test]
+    fn a_whole_address_shows_what_the_directory_says() {
+        let open = Remote { known: true, live: true };
+        assert_eq!(state(&Dest::Remote(open), ANN, true, None), DoorState::Open);
+        assert_eq!(state(&Dest::Remote(open), ANN, false, None), DoorState::Open);
+        // silent, or not known: unlinked
+        assert_eq!(state(&Dest::Remote(Remote { known: true, live: false }), ANN, true, None), DoorState::Unlinked);
+        assert_eq!(state(&Dest::Remote(Remote { known: false, live: false }), ANN, true, None), DoorState::Unlinked);
+        // a guest gets no ticket from a signed-in directory
+        let guest = Who { signed_in: false, in_party: false };
+        assert_eq!(state(&Dest::Remote(open), guest, true, None), DoorState::Restricted(Restriction::SignIn));
     }
 
     #[test]

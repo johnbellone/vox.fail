@@ -33,3 +33,4 @@ apps/edge/.env*
 # pi goal state (local to this checkout)
 /.pi/goals/
 /.pi/.goals-pool-snapshot.json
+local-worlds/

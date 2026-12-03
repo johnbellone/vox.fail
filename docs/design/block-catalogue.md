@@ -2,7 +2,7 @@
 
 Status: **built** · 2026-12-01, built on the branch released as 0.4.0 · phases P1 to P9 are in:
 the texture pipeline, the 160 base blocks with 148 CC0 materials, shapes, working blocks, circuits,
-`Charged` and the reaction table, protocol 15. What is left out: the PNG tiles of the 128 px browser
+`Charged` and the reaction table, protocol 15 (17 once merged with main's 15 and 16). What is left out: the PNG tiles of the 128 px browser
 fallback are not moved onto the pack (they stay in git and in the page); `Chunk` has no palette
 accessor yet (section 9); blocks that a pack adds get no circuit or reaction rows; the block wheel is
 off, so the Blocks screen and the nine quick slots are the way to choose; the measurements of P9.3

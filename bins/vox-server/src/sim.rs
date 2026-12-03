@@ -823,12 +823,31 @@ fn water_next_to(world: &World, rules: &Rules, cell: Cell) -> bool {
 /// about many cells in one column scans it once; the caller clears the cache every tick, since
 /// edits change the columns. A column with no solid block at all is exposed everywhere.
 pub fn exposed_in(world: &World, cell: Cell, cache: &mut HashMap<(i32, i32), i32>) -> bool {
-    let top = *cache.entry((cell[0], cell[2])).or_insert_with(|| {
-        let b = world.bounds;
-        (b.lo[1]..b.hi[1]).rev().find(|&y| world.solid([cell[0], y, cell[2]])).unwrap_or(i32::MIN)
-    });
+    let top = *cache.entry((cell[0], cell[2])).or_insert_with(|| top_solid(world, cell[0], cell[2]).unwrap_or(i32::MIN));
     // the highest solid block itself is exposed: nothing is above it
     cell[1] >= top
+}
+
+/// The height of the highest solid block in column `(x, z)` within the world's bounds. Chunks the
+/// world does not hold, or holds empty, are skipped a whole chunk at a time (as `top_block` in
+/// `vox-core::terrain` does): a planet tile is 8192 blocks tall, and a cell-by-cell scan of it is
+/// about 8000 lookups per column.
+fn top_solid(world: &World, x: i32, z: i32) -> Option<i32> {
+    let b = world.bounds;
+    let ch = vox_core::world::CHUNK;
+    let mut y = b.hi[1] - 1;
+    while y >= b.lo[1] {
+        if world.chunk(ChunkKey::of([x, y, z])).is_none_or(|k| k.is_empty()) {
+            // down to the top of the chunk below
+            y = y.div_euclid(ch) * ch - 1;
+            continue;
+        }
+        if world.solid([x, y, z]) {
+            return Some(y);
+        }
+        y -= 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1158,6 +1177,27 @@ mod tests {
             assert!(first[..5].iter().all(Option::is_some), "seed {seed}: {first:?}");
             assert!(first[5..].iter().all(Option::is_none), "seed {seed}: {first:?}");
         }
+    }
+
+    #[test]
+    fn exposed_skips_empty_chunks_and_answers_as_a_cell_scan() {
+        // a tile's height: blocks far apart, with whole empty chunks between them
+        let bounds = Bounds { lo: [-64, -100, -64], hi: [64, 8192, 64] };
+        let mut world = World::new(bounds, palette().len() as u16);
+        for cell in [[3, 5000, 3], [3, 40, 3], [-5, -99, 7]] {
+            world.set(cell, 1);
+        }
+        // the answer a cell-by-cell scan gives, for the column's top
+        let top = |x: i32, z: i32| (bounds.lo[1]..bounds.hi[1]).rev().find(|&y| world.solid([x, y, z])).unwrap_or(i32::MIN);
+        let mut cache = HashMap::new();
+        for (x, z) in [(3, 3), (-5, 7), (0, 0)] {
+            let t = top(x, z);
+            for y in [t.saturating_sub(2), t.saturating_sub(1), t, t.saturating_add(1), t.saturating_add(2), bounds.hi[1] - 1, bounds.lo[1], 0, 100, 4000] {
+                assert_eq!(exposed_in(&world, [x, y, z], &mut cache), y >= t, "column ({x}, {z}) at {y}");
+            }
+        }
+        assert!(exposed_in(&world, [3, 5000, 3], &mut HashMap::new()), "the highest solid block is exposed");
+        assert!(!exposed_in(&world, [3, 4999, 3], &mut HashMap::new()), "under the highest is not");
     }
 
     #[test]

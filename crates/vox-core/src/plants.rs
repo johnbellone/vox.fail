@@ -44,8 +44,10 @@ pub struct Placed {
 /// name (hashed as the client always has), but only where something is painted (a hand-built
 /// world gets no trees its owner didn't paint). `None` where no plants grow.
 pub fn placement_seed(src: &biome::Lookup, world_name: &str) -> Option<u64> {
-    match src.source {
-        Some(biome::Source::Map { seed, .. }) => Some(seed),
+    match &src.source {
+        Some(biome::Source::Map { seed, .. }) => Some(*seed),
+        // a planet's tiles share its seed, so the same trees grow on every tile of it
+        Some(biome::Source::Planet { planet, .. }) => Some(planet.seed),
         _ if !src.paint.is_empty() => Some(world_name.bytes().fold(0xC0FF_EE00u64, |h, b| h.rotate_left(5) ^ u64::from(b))),
         _ => None,
     }
@@ -59,7 +61,7 @@ pub fn placement_seed(src: &biome::Lookup, world_name: &str) -> Option<u64> {
 /// client checks) and the column is known; `None` otherwise. Nothing is placed where the world
 /// has no biome, no species of that name, or the sea is too shallow for the species.
 pub fn place_cell(src: &biome::Lookup, seed: u64, cell: [i32; 2], root: &impl Fn(i32, i32, biome::BiomeId) -> Option<i32>) -> Option<Placed> {
-    let generated = matches!(src.source, Some(biome::Source::Map { .. }));
+    let generated = matches!(src.source, Some(biome::Source::Map { .. } | biome::Source::Planet { .. }));
     let [cx, cz] = cell;
     // checked: the cell comes from positions the network sent, so it can be anything
     let c = biome::CELL;
@@ -70,6 +72,10 @@ pub fn place_cell(src: &biome::Lookup, seed: u64, cell: [i32; 2], root: &impl Fn
     let rooted = biome::plant(seed, cell_biome, cx, cz)?;
     let sp = species(&rooted.species)?;
     let (x, z) = (bx.checked_add(rooted.at[0])?, bz.checked_add(rooted.at[1])?);
+    // a planet's place is floored by hand (a yard): its biome's trees don't grow in it
+    if src.source.as_ref().is_some_and(|s| s.in_place(x, z)) {
+        return None;
+    }
     // the column's height only matters to a generated map (`Source::at` ignores it otherwise)
     let column = src.at(x, z, src.height(x, z).unwrap_or(terrain::SEA))?;
     let y = root(x, z, column)?;
@@ -95,18 +101,31 @@ pub fn place_cell(src: &biome::Lookup, seed: u64, cell: [i32; 2], root: &impl Fn
 /// The client and the server both call this, with their own blocks (`get`), liquids (`liquid`)
 /// and block names (`name`, of an id). Natural ground is the biome's `ground.top`, and sand or
 /// gravel under the sea.
+///
+/// `held` says whether the chunk of a cell may hold blocks (false: it holds none, so `get` is 0 all
+/// through it). The scan passes such a chunk a whole chunk at a time: a planet tile is 8192 blocks
+/// tall, and a cell-by-cell scan of it is about 8000 lookups a column.
 pub fn natural_root(
     get: &impl Fn(Cell) -> u16,
+    held: &impl Fn(Cell) -> bool,
     liquid: &impl Fn(u16) -> bool,
     name: &impl Fn(u16) -> String,
     bounds: Bounds,
-    x: i32,
-    z: i32,
+    column: [i32; 2],
     biome: biome::BiomeId,
 ) -> Option<i32> {
+    let [x, z] = column;
     let (lo, hi) = (bounds.lo[1], bounds.hi[1]);
+    let ch = crate::world::CHUNK;
     // exclusive of `lo`: a column is at most the bounds' height, so a scan costs that much at most
-    for y in (lo.saturating_add(1)..hi).rev() {
+    let floor = lo.saturating_add(1);
+    let mut y = hi.saturating_sub(1);
+    while y >= floor {
+        if !held([x, y, z]) {
+            // down to the top of the chunk below
+            y = y.div_euclid(ch) * ch - 1;
+            continue;
+        }
         let b = get([x, y, z]);
         if b != 0 && !liquid(b) {
             let t = biome::table().get(biome);
@@ -114,6 +133,7 @@ pub fn natural_root(
             let natural = t.ground.top.contains(&name) || (t.id == "sea" && (name == "sand" || name == "gravel"));
             return natural.then_some(y + 1);
         }
+        y -= 1;
     }
     None
 }
@@ -452,7 +472,16 @@ mod tests {
     /// The root of column (0, 0) of `bounds` when it holds `blocks` (`(y, id)`), air elsewhere.
     fn root_of(blocks: &[(i32, u16)], bounds: Bounds, biome: biome::BiomeId) -> Option<i32> {
         let get = |c: Cell| blocks.iter().find(|(y, _)| *y == c[1]).map_or(0, |(_, b)| *b);
-        natural_root(&get, &wet, &name, bounds, 0, 0, biome)
+        // a chunk is held when one of the blocks is in it (the column is the same all the way up)
+        let ch = crate::world::CHUNK;
+        let held = |c: Cell| blocks.iter().any(|(y, _)| y.div_euclid(ch) == c[1].div_euclid(ch));
+        natural_root(&get, &held, &wet, &name, bounds, [0, 0], biome)
+    }
+
+    /// The same, with every chunk held: a cell-by-cell scan, as it was before chunks were skipped.
+    fn root_of_every_cell(blocks: &[(i32, u16)], bounds: Bounds, biome: biome::BiomeId) -> Option<i32> {
+        let get = |c: Cell| blocks.iter().find(|(y, _)| *y == c[1]).map_or(0, |(_, b)| *b);
+        natural_root(&get, &|_| true, &wet, &name, bounds, [0, 0], biome)
     }
 
     #[test]
@@ -486,6 +515,35 @@ mod tests {
     }
 
     #[test]
+    fn skipping_empty_chunks_gives_the_same_roots_as_every_cell() {
+        let forest = biome::table().id("forest").unwrap();
+        let desert = biome::table().id("desert").unwrap();
+        let sea = biome::table().id("sea").unwrap();
+        // a planet tile's height: a few blocks far apart, with whole empty chunks between them
+        let tall = Bounds { lo: [0, -100, 0], hi: [1, 8192, 1] };
+        let cases: [&[(i32, u16)]; 7] = [
+            &[(5000, 1)],
+            &[(5000, 1), (5003, 3)],
+            &[(40, 1), (3000, 1)],
+            &[(40, 1), (70, 2)],
+            &[(7000, 2), (100, 4)],
+            &[(31, 1), (32, 1)],
+            &[(-100, 1), (-99, 4)],
+        ];
+        for blocks in cases {
+            for b in [forest, desert, sea] {
+                assert_eq!(root_of(blocks, tall, b), root_of_every_cell(blocks, tall, b), "{blocks:?}");
+            }
+        }
+        // and the answers themselves, on the gaps
+        assert_eq!(root_of(&[(5000, 1)], tall, forest), Some(5001));
+        assert_eq!(root_of(&[(5000, 1), (5003, 3)], tall, forest), Some(5001));
+        assert_eq!(root_of(&[(40, 1), (3000, 1)], tall, forest), Some(3001));
+        assert_eq!(root_of(&[(7000, 2), (100, 4)], tall, forest), None);
+        assert_eq!(root_of(&[(-100, 1), (-99, 4)], tall, forest), None);
+    }
+
+    #[test]
     fn extreme_coordinates_are_skipped_not_overflowed() {
         let src = map_lookup();
         for cell in [[i32::MAX, i32::MAX], [i32::MIN, i32::MIN], [i32::MAX / 32, i32::MAX / 32], [i32::MIN / 32, 0]] {
@@ -511,5 +569,33 @@ mod tests {
         // one biome for a whole hand-built world, not painted: no plants
         let one = biome::Lookup { source: Some(biome::Source::One(forest)), paint: Vec::new() };
         assert_eq!(placement_seed(&one, "yard"), None);
+    }
+
+    #[test]
+    fn a_planets_place_grows_no_plant_and_a_planet_seeds_by_its_seed() {
+        use crate::planet::{Params, PlaceShape, Planet};
+        let mut p = Planet::new(7, [4, 3], Params::default()).unwrap();
+        let place = PlaceShape {
+            name: "yard".into(),
+            tile: [1, 1],
+            at: [0, 0, 0],
+            lo: [-100, -100],
+            hi: [100, 100],
+            floor: -1,
+            blend: 0,
+            biome: "meadow".into(),
+        };
+        p.set_places(vec![place]).unwrap();
+        let planet = std::sync::Arc::new(p);
+        let sky: std::sync::Arc<dyn crate::planet::PlanetWeather> = std::sync::Arc::new(crate::planet::Formula { planet: planet.clone() });
+        let src = biome::Lookup { source: Some(biome::Source::Planet { planet, origin: [0, 0], sky }), paint: Vec::new() };
+        assert_eq!(placement_seed(&src, "yard"), Some(7));
+        // cell (64, 64) is blocks 1024..1040, inside the place; meadow grows a tree there for some seeds
+        let meadow = biome::table().id("meadow").unwrap();
+        let (cx, cz) = (1024 / biome::CELL, 1024 / biome::CELL);
+        assert!((0..400).any(|s| biome::plant(s, meadow, cx, cz).is_some()), "meadow plants this cell for some seed");
+        for s in 0..400 {
+            assert_eq!(place_cell(&src, s, [cx, cz], &flat), None, "seed {s}");
+        }
     }
 }

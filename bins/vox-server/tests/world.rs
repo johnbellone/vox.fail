@@ -636,6 +636,8 @@ async fn watchers_see_the_world_without_names_and_are_not_players() {
 #[tokio::test]
 async fn watchers_are_capped() {
     let mut cfg = config(":memory:");
+    // the cap is max_watchers + max_players (`watch`): no players here, so it is 1
+    cfg.max_players = 0;
     cfg.max_watchers = 1;
     let (_server, url) = serve(cfg).await;
     let (mut w1, _) = connect_async(&url).await.unwrap();

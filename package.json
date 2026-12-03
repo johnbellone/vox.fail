@@ -2,6 +2,9 @@
   "name": "vox",
   "private": true,
   "workspaces": ["apps/*"],
+  "overrides": {
+    "ws": "^8.23.0"
+  },
   "scripts": {
     "build": "bun run --filter '*' build",
     "typecheck": "bun run --filter '*' typecheck",

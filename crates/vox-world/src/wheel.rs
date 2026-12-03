@@ -411,6 +411,12 @@ fn entry_name(e: &Entry, w: &WorldClient) -> String {
     }
 }
 
+/// Every block of this world you can hold (not water and the like, and no hole in a pack's id
+/// range), for the All blocks wheel and the Inventory page.
+pub(crate) fn all_blocks(w: &WorldClient) -> Vec<u16> {
+    w.block_ids().filter(|id| !w.is_liquid(*id)).collect()
+}
+
 /// Pages to turn this frame: the left stick (or the d-pad, or the arrows) right or left, and the
 /// mouse wheel (down is on). Nothing when neither moves.
 pub fn page_turn(nav: Option<bevy::math::CompassOctant>, scroll: f32) -> i32 {
@@ -971,6 +977,17 @@ mod tests {
         let (base, fams) = menu.families.iter().next().expect("a family");
         let (id, fam) = (pal.id(base).expect("the base is in the palette"), fams[0].clone());
         assert!(entries.iter().any(|(e, _)| *e == Entry::Family(id, fam.clone())), "{fam} of {base} is listed");
+    }
+
+    #[test]
+    fn the_all_blocks_wheel_skips_holes() {
+        let (w, _) = WorldClient::merged_for_test();
+        let ids = all_blocks(&w);
+        assert!(ids.contains(&2048) && ids.contains(&2049));
+        assert!(ids.iter().all(|id| !w.block_name(*id).is_empty()), "no hole is offered");
+        // the first id past the expanded base is a hole
+        let base = vox_core::palette_names_with(include_str!("../../../data/blocks.json"), include_str!("../../../data/shapes.json")).unwrap();
+        assert!(!ids.contains(&(base.len() as u16 + 1)));
     }
 
     #[test]

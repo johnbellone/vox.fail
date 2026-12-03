@@ -40,11 +40,16 @@ use serde::{Deserialize, Serialize};
 /// view radius (`ToServer::View`, `ToClient::FarTile`; docs/design/chunk-streaming.md); 13:
 /// per-block state (`ToClient::ChunkState`, `ToClient::State`, `Keyframe::snow`;
 /// docs/design/block-state.md); 14: box fills and rights (`ToServer::Fill`, `ToClient::FillDone`,
-/// `ToClient::Rights`; docs/design/editor-camera-and-volumes.md); 15: Welcome carries the
-/// world's packs (`ToClient::Welcome`'s `packs`; docs/design/signed-packs.md section 6), and
-/// `ToServer::Use` (a lever, door or button used; docs/design/block-catalogue.md section 8), the
-/// reserved players [`CIRCUIT_PLAYER`] and [`REACTION_PLAYER`], and `state::Kind::Charged`.
-pub const PROTOCOL: u32 = 15;
+/// `ToClient::Rights`; docs/design/editor-camera-and-volumes.md); 15: content packs
+/// (`ToClient::Packs`, `PackRef`, and a trailing `packs` list on `ToClient::Travel` and
+/// `ToClient::Prepare`, of `PackSource`s, which changes their encoding, so this is a hard bump;
+/// docs/design/content-packs.md section f); 16: respawning
+/// (`ToServer::Respawn`; ADR 0008); 17: the block catalogue and signed packs: `Welcome` carries
+/// the world's signed packs (`ToClient::Welcome`'s `signed_packs`; docs/design/signed-packs.md
+/// section 6), `ToServer::Use` (a lever, door or button used; docs/design/block-catalogue.md
+/// section 8), the reserved players [`CIRCUIT_PLAYER`] and [`REACTION_PLAYER`], and
+/// `state::Kind::Charged`.
+pub const PROTOCOL: u32 = 17;
 
 /// The player number of the edits fire makes (a block burnt, a leaf gone to air). No real player
 /// has it, so a client never takes such an edit for its own confirmation; it is logged as "fire".
@@ -60,6 +65,101 @@ pub const REACTION_PLAYER: u32 = u32::MAX - 3;
 /// Most [`StateChange`]s in one [`ToClient::State`]. The receivers' cap: a longer one is refused
 /// whole. (At most 13 bytes an entry, so this stays under [`MAX_MESSAGE`].)
 pub const MAX_STATE_CHANGES: usize = 4096;
+
+/// Most packs a world requires at once, and so most in one [`ToClient::Packs`] (or on a
+/// [`ToClient::Travel`] or [`ToClient::Prepare`]). The receivers' cap: a longer list is refused
+/// whole. (A [`PackRef`] is at most about 140 bytes and a [`PackSource`] about 110, so this stays
+/// far under [`MAX_MESSAGE`].)
+pub const MAX_PACKS: usize = 16;
+/// Ids in the base's range: 0 is air, 1 to 2047 are base blocks, the expanded palette (content-packs.md section c).
+/// The same numbers as [`crate::pack`], which owns them.
+pub const PACK_BASE_IDS: u32 = crate::pack::offset(0) as u32;
+/// Ids in one pack's range.
+pub const PACK_RANGE: u32 = crate::pack::RANGE as u32;
+/// Ranges a world may ever reserve.
+pub const MAX_PACK_RANGES: u32 = crate::pack::MAX_RANGES as u32;
+
+/// One pack a world requires (docs/design/content-packs.md section f). Block `i` of the pack
+/// (in its `blocks.json` order) has server id `offset + i`. Block names are not sent: the
+/// client reads them from the pack. Check a value from the network with [`PackRef::valid`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PackRef {
+    /// 3 to 32 of `a-z`, `0-9` and `-`, not starting or ending with `-`
+    pub id: String,
+    /// 1 to 32 of `A-Z`, `a-z`, `0-9`, `.`, `+` and `-`
+    pub version: String,
+    /// BLAKE3-256 of the pack's `pack.json` bytes: 64 lowercase hex
+    pub blake3: String,
+    /// the first server id of the pack's range: `2048 + 255 * k` for `k` below [`MAX_PACK_RANGES`];
+    /// 0 exactly when `count` is 0 (a pack that adds no blocks has no range to name)
+    pub offset: u16,
+    /// how many ids from `offset` the pack uses, 1 to [`PACK_RANGE`]; 0 for a pack of props alone
+    /// (content-packs.md section f)
+    pub count: u16,
+}
+
+impl PackRef {
+    /// Checks the lengths, characters and ranges a pack reference from the network must have.
+    /// Nothing from a rejected reference may be used (not as a path, not as a hash).
+    pub fn valid(&self) -> bool {
+        let id = self.id.as_bytes();
+        let id_ok = (3..=32).contains(&id.len())
+            && id.iter().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+            && id[0] != b'-'
+            && id[id.len() - 1] != b'-';
+        let version_ok = (1..=32).contains(&self.version.len())
+            && self.version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'));
+        let hash_ok = self.blake3.len() == 64 && self.blake3.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let start = (self.offset as u32).wrapping_sub(PACK_BASE_IDS);
+        let offset_ok = self.offset as u32 >= PACK_BASE_IDS
+            && start.is_multiple_of(PACK_RANGE)
+            && start / PACK_RANGE < MAX_PACK_RANGES;
+        // a pack with no blocks has no range: `offset` 0 and `count` 0 go together, and `offset` 0
+        // with blocks (or a range with none) is refused
+        let range_ok = if self.count == 0 { self.offset == 0 } else { offset_ok && self.count as u32 <= PACK_RANGE };
+        id_ok && version_ok && hash_ok && range_ok
+    }
+}
+
+/// Where to fetch one pack a world requires, with no id range: the form on
+/// [`ToClient::Travel`] and [`ToClient::Prepare`]. The ranges belong to the destination world's
+/// own history, so only it knows them; it sends full [`PackRef`]s in [`ToClient::Packs`] after
+/// the client joins. Check a value from the network with [`PackSource::valid`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PackSource {
+    /// as [`PackRef::id`]
+    pub id: String,
+    /// as [`PackRef::version`]
+    pub version: String,
+    /// as [`PackRef::blake3`]
+    pub blake3: String,
+}
+
+impl PackSource {
+    /// Checks the lengths and characters, exactly as [`PackRef::valid`] does for these three
+    /// fields. Nothing from a rejected value may be used (not as a path, not as a hash).
+    pub fn valid(&self) -> bool {
+        // a PackRef with a legal range, so one set of rules judges the shared fields
+        PackRef { id: self.id.clone(), version: self.version.clone(), blake3: self.blake3.clone(), offset: PACK_BASE_IDS as u16, count: 1 }.valid()
+    }
+}
+
+/// Whether a [`ToClient::Travel`] or [`ToClient::Prepare`] list is one to use: no longer than
+/// [`MAX_PACKS`], every source valid, and no pack id twice and no hash twice.
+pub fn sane_sources(v: &[PackSource]) -> bool {
+    v.len() <= MAX_PACKS
+        && v.iter().all(PackSource::valid)
+        && v.iter().enumerate().all(|(i, a)| v[..i].iter().all(|b| a.id != b.id && a.blake3 != b.blake3))
+}
+
+/// Whether a [`ToClient::Packs`] list is one to use: no longer than [`MAX_PACKS`], every
+/// reference valid, and no pack id twice and no range twice (a world refuses such a list). Packs
+/// with no blocks (`count` 0) have no range, so they all share offset 0 and only their ids differ.
+pub fn sane_packs(v: &[PackRef]) -> bool {
+    v.len() <= MAX_PACKS
+        && v.iter().all(PackRef::valid)
+        && v.iter().enumerate().all(|(i, a)| v[..i].iter().all(|b| a.id != b.id && (a.count == 0 || a.offset != b.offset)))
+}
 
 /// Whether a [`ToClient::State`] is one to apply: no longer than [`MAX_STATE_CHANGES`].
 pub fn sane_changes(v: &[StateChange]) -> bool {
@@ -91,7 +191,7 @@ pub fn sane_rights(plots: &[PlotRect]) -> bool {
 
 /// Whether a [`ToClient::Welcome`]'s packs are ones to use: at most [`crate::signed_pack::MAX_WORLD_PACKS`]
 /// and each one passing [`PackUse::check`] (the receivers' cap; a list that fails is refused whole).
-pub fn sane_packs(packs: &[PackUse]) -> bool {
+pub fn sane_signed_packs(packs: &[PackUse]) -> bool {
     crate::signed_pack::check_uses(packs).is_ok()
 }
 
@@ -203,7 +303,11 @@ pub enum ToServer {
     /// [`ToClient::FillDone`] under `id` when it ends, or refused with [`ToClient::EntityRefused`].
     /// Added last, so older messages keep their numbers.
     Fill { id: u32, min: Cell, max: Cell, block: u16, mode: crate::edit::FillMode },
-    /// Use the block at `cell`, which the client says is block `id` (protocol 15): flip a lever,
+    /// Ask to (re)spawn (protocol 16). In Limbo, go on to the world Limbo's settings name (once
+    /// the wait has passed); elsewhere, go to Limbo (ADR 0008). Added last, so older messages keep
+    /// their numbers.
+    Respawn,
+    /// Use the block at `cell`, which the client says is block `id` (protocol 17): flip a lever,
     /// open a door, press a button. The server checks reach, rights and that the block is usable
     /// there. Added last, so older messages keep their numbers.
     Use { id: u16, cell: Cell },
@@ -257,9 +361,9 @@ pub enum ToClient {
         /// the name you go by here (from your sign-in, when the world checks it)
         name: String,
         /// the world's packs, resolved by the server: the versions and files every player uses.
-        /// At most [`crate::signed_pack::MAX_WORLD_PACKS`]; see [`sane_packs`]. Added last, so older
+        /// At most [`crate::signed_pack::MAX_WORLD_PACKS`]; see [`sane_signed_packs`]. Added last, so older
         /// messages keep their numbers.
-        packs: Vec<PackUse>,
+        signed_packs: Vec<PackUse>,
     },
     Chunk { key: ChunkKey, version: u32, data: Vec<u8> },
     /// All the chunks have been sent.
@@ -282,7 +386,9 @@ pub enum ToClient {
     /// minute), and arrive at `arrive` (blocks, feet), which is where the world there puts you,
     /// moving as `motion` says (already in that world's frame). `frame` is how this world meets
     /// that one (a point here is `frame.point(p)` there).
-    Travel { url: String, ticket: Option<String>, arrive: [f32; 3], motion: Motion, frame: Frame },
+    /// `packs` (protocol 15) are the packs the world there requires, so the client can fetch any
+    /// it lacks before the hop; at most [`MAX_PACKS`] (see [`sane_sources`]).
+    Travel { url: String, ticket: Option<String>, arrive: [f32; 3], motion: Motion, frame: Frame, packs: Vec<PackSource> },
     /// Something everyone here should know (a dungeon's objective reached), shown for a moment.
     Notice { text: String },
     /// Speech from `player`, passed on by the server. Added last, so older messages keep
@@ -302,8 +408,9 @@ pub enum ToClient {
     /// A crossing is near (ADR 0004): `url` is where it leads, `frame` how that world meets this
     /// one, so the far side can be fetched and drawn in place before you get there. `ticket`,
     /// when there is one, lets you watch it ahead of time; the crossing itself still comes as a
-    /// [`ToClient::Travel`]. Added last, so older messages keep their numbers.
-    Prepare { url: String, ticket: Option<String>, frame: Frame },
+    /// [`ToClient::Travel`]. `packs` (protocol 15) are as on [`ToClient::Travel`]. Added last, so
+    /// older messages keep their numbers.
+    Prepare { url: String, ticket: Option<String>, frame: Frame, packs: Vec<PackSource> },
     /// What the doorway called `portal` shows about where it leads: sent when it changes, and
     /// for every doorway checked so far after the welcome. Added last, so older messages keep
     /// their numbers.
@@ -332,6 +439,11 @@ pub enum ToClient {
     /// [`ToClient::Welcome`], and when the answer or the plots change. Added last, so older
     /// messages keep their numbers.
     Rights { editor: bool, plots: Vec<PlotRect> },
+    /// The packs this world requires (protocol 15, docs/design/content-packs.md section f): sent
+    /// after [`ToClient::Welcome`] and before any chunk. At most [`MAX_PACKS`]; see
+    /// [`sane_packs`]. A client that lacks one refuses to join. Added last, so older messages
+    /// keep their numbers.
+    Packs { required: Vec<PackRef> },
 }
 
 /// Whether a far tile from the network is one to read: not too deep, and no bigger than a frame.
@@ -370,6 +482,14 @@ mod tests {
     use crate::edit::FillMode;
     use crate::entity::{Axis, Dest, Portal, Spawn};
 
+    fn pack(id: &str, k: u16) -> PackRef {
+        PackRef { id: id.into(), version: "1.0.0".into(), blake3: "ab".repeat(32), offset: crate::pack::offset(k as usize) as u16, count: 5 }
+    }
+
+    fn source(id: &str) -> PackSource {
+        PackSource { id: id.into(), version: "1.0.0".into(), blake3: format!("{:0>64}", id.len() * 7 + id.bytes().map(|b| b as usize).sum::<usize>()) }
+    }
+
     fn spawn() -> Component {
         Component::Spawn(Spawn { at: [1.0, 2.0, 3.0], yaw: 90.0 })
     }
@@ -386,7 +506,7 @@ mod tests {
                 spawn: [0.5, 0.0, 0.5],
                 settings: r#"{"sky":"void"}"#.into(),
                 name: "Sam".into(),
-                packs: vec![
+                signed_packs: vec![
                     PackUse { name: "vox".into(), publisher: "ab".repeat(32), version: 3, id: "cd".repeat(32), urls: vec!["https://vox.fail/packs".into()] },
                     PackUse { name: "acme-castle".into(), publisher: "01".repeat(32), version: 1, id: "23".repeat(32), urls: vec![] },
                 ],
@@ -406,6 +526,7 @@ mod tests {
                 arrive: [0.0, 0.0, 11.5],
                 motion: Motion { velocity: [0.0, -40.0, 1.0], yaw: 1.5 },
                 frame: Frame { offset: [4096.0, -8000.0, 0.0], turn: 0.5 },
+                packs: vec![source("cave-stone")],
             },
             ToClient::Notice { text: "The altar: reached".into() },
             ToClient::Entities(vec![
@@ -414,7 +535,8 @@ mod tests {
             ]),
             ToClient::EntityRefused { id: 5, why: EntityWhy::Changed },
             ToClient::EntityDone { id: 6, entity: EntityId(3), seq: (1 << 40) | 2 },
-            ToClient::Prepare { url: "/w/sea/ws".into(), ticket: None, frame: Frame::moved([0.0, -8000.0, 0.0]) },
+            ToClient::Prepare { url: "/w/sea/ws".into(), ticket: None, frame: Frame::moved([0.0, -8000.0, 0.0]), packs: vec![] },
+            ToClient::Prepare { url: "/w/sea/ws".into(), ticket: None, frame: Frame::SAME, packs: vec![source("lunar-dust")] },
             ToClient::DoorState { portal: "Down Gate".into(), state: DoorState::Restricted(crate::travel::Restriction::Party) },
             ToClient::FarTile { key: [-1, 0, 3], depth: 6, bytes: vec![0xff, 3, 0, 1] },
             ToClient::ChunkState { key: ChunkKey([0, -2, 5]), data: vec![1, 2, 3] },
@@ -427,6 +549,8 @@ mod tests {
                 editor: false,
                 plots: vec![PlotRect { x0: -16, z0: 0, x1: 16, z1: 32, mine: true }, PlotRect { x0: 16, z0: 0, x1: 48, z1: 32, mine: false }],
             },
+            ToClient::Packs { required: vec![] },
+            ToClient::Packs { required: vec![pack("cave-stone", 0), pack("lunar-dust", 1)] },
         ];
         for m in msgs {
             let back: ToClient = decode(&encode(&m)).unwrap();
@@ -452,6 +576,7 @@ mod tests {
             ToServer::Fill { id: 10, min: [2, 9, 40], max: [-3, 0, 5], block: 0, mode: FillMode::Hollow },
             ToServer::Fill { id: 11, min: [0, 0, 0], max: [7, 3, 7], block: 4, mode: FillMode::Walls },
             ToServer::Fill { id: 12, min: [0, 0, 0], max: [7, 3, 7], block: 4, mode: FillMode::Replace { from: 2 } },
+            ToServer::Respawn,
             ToServer::Use { id: 65535, cell: [-3, 0, 12] },
             ToServer::Use { id: 1, cell: [0, 0, 0] },
         ];
@@ -532,7 +657,7 @@ mod tests {
         assert_eq!(encode(&ToServer::Voice(voice()))[0], 6);
         assert_eq!(encode(&ToClient::Ready)[0], 2);
         assert_eq!(encode(&ToClient::Correct { at: [0.0; 3] })[0], 10);
-        assert_eq!(encode(&ToClient::Travel { url: String::new(), ticket: None, arrive: [0.0; 3], motion: Motion::default(), frame: Frame::SAME })[0], 11);
+        assert_eq!(encode(&ToClient::Travel { url: String::new(), ticket: None, arrive: [0.0; 3], motion: Motion::default(), frame: Frame::SAME, packs: vec![] })[0], 11);
         assert_eq!(encode(&ToClient::Notice { text: String::new() })[0], 12);
         assert_eq!(encode(&ToClient::Voice { player: 0, packet: voice() })[0], 13);
         assert_eq!(encode(&ToServer::Put { id: 0, entity: None, expect: None, component: spawn() })[0], 7);
@@ -542,7 +667,7 @@ mod tests {
         assert_eq!(encode(&ToClient::Entities(vec![]))[0], 14);
         assert_eq!(encode(&ToClient::EntityRefused { id: 0, why: EntityWhy::Invalid })[0], 15);
         assert_eq!(encode(&ToClient::EntityDone { id: 0, entity: EntityId(0), seq: 0 })[0], 16);
-        assert_eq!(encode(&ToClient::Prepare { url: String::new(), ticket: None, frame: Frame::SAME })[0], 17);
+        assert_eq!(encode(&ToClient::Prepare { url: String::new(), ticket: None, frame: Frame::SAME, packs: vec![] })[0], 17);
         assert_eq!(encode(&ToClient::DoorState { portal: String::new(), state: DoorState::Unknown })[0], 18);
         assert_eq!(encode(&ToClient::FarTile { key: [0; 3], depth: 0, bytes: vec![] })[0], 19);
         assert_eq!(encode(&ToServer::View(View { centre: ChunkKey([0; 3]), radius: 0, rings: 0, budget_kbps: 0 }))[0], 11);
@@ -551,7 +676,117 @@ mod tests {
         assert_eq!(encode(&ToServer::Fill { id: 0, min: [0; 3], max: [0; 3], block: 0, mode: FillMode::Solid })[0], 12);
         assert_eq!(encode(&ToClient::FillDone { id: 0, seq: 0, changed: 0, left: 0 })[0], 22);
         assert_eq!(encode(&ToClient::Rights { editor: false, plots: vec![] })[0], 23);
-        assert_eq!(encode(&ToServer::Use { id: 0, cell: [0; 3] })[0], 13);
+        assert_eq!(encode(&ToServer::Respawn)[0], 13);
+        assert_eq!(encode(&ToClient::Packs { required: vec![] })[0], 24);
+        assert_eq!(encode(&ToServer::Use { id: 0, cell: [0; 3] })[0], 14);
+    }
+
+    #[test]
+    fn pack_refs_from_the_network_are_held_to_limits() {
+        assert!(pack("cave-stone", 0).valid());
+        assert!(pack("abc", 63).valid(), "the last range");
+        let good = pack("cave-stone", 0);
+        let bad = |f: &dyn Fn(&mut PackRef)| {
+            let mut p = good.clone();
+            f(&mut p);
+            assert!(!p.valid(), "{p:?}");
+        };
+        bad(&|p| p.id = "ab".into());
+        bad(&|p| p.id = "a".repeat(33));
+        bad(&|p| p.id = "-cave".into());
+        bad(&|p| p.id = "cave-".into());
+        bad(&|p| p.id = "Cave".into());
+        bad(&|p| p.id = "../cave".into());
+        bad(&|p| p.version = String::new());
+        bad(&|p| p.version = "1".repeat(33));
+        bad(&|p| p.version = "1/2".into());
+        bad(&|p| p.blake3 = "ab".repeat(31));
+        bad(&|p| p.blake3 = "AB".repeat(32));
+        bad(&|p| p.blake3 = "zz".repeat(32));
+        bad(&|p| p.offset = 0);
+        bad(&|p| p.offset = PACK_BASE_IDS as u16 - 1);
+        bad(&|p| p.offset = PACK_BASE_IDS as u16 + 1);
+        bad(&|p| p.offset = crate::pack::offset(64) as u16);
+        bad(&|p| p.offset = u16::MAX);
+        bad(&|p| p.count = 256);
+        // a pack with no blocks: offset 0 and count 0 together, never one without the other
+        bad(&|p| p.count = 0);
+        let props_only = PackRef { offset: 0, count: 0, ..good.clone() };
+        assert!(props_only.valid());
+        assert!(!PackRef { offset: crate::pack::offset(0) as u16, ..props_only.clone() }.valid(), "a range with no blocks");
+        assert!(!PackRef { offset: 0, count: 1, ..props_only.clone() }.valid(), "blocks with no range");
+        assert!(!PackRef { offset: 1, ..props_only }.valid());
+    }
+
+    #[test]
+    fn a_pack_list_is_capped_and_has_no_repeats() {
+        let list: Vec<PackRef> = (0..MAX_PACKS as u16).map(|k| pack(&format!("pack-{k}"), k)).collect();
+        assert!(sane_packs(&[]));
+        assert!(sane_packs(&list));
+        let mut long = list.clone();
+        long.push(pack("one-more", 16));
+        assert!(!sane_packs(&long));
+        assert!(!sane_packs(&[pack("same", 0), pack("same", 1)]), "one id twice");
+        assert!(!sane_packs(&[pack("one-one", 0), pack("two-two", 0)]), "one range twice");
+        assert!(!sane_packs(&[PackRef { count: 0, ..pack("none", 0) }]), "a range with no blocks");
+    }
+
+    #[test]
+    fn packs_with_no_blocks_may_share_offset_zero() {
+        let props = |id: &str| PackRef { offset: 0, count: 0, ..pack(id, 0) };
+        assert!(sane_packs(&[props("props-one")]));
+        assert!(sane_packs(&[props("props-one"), pack("cave-stone", 0), props("props-two")]));
+        assert!(!sane_packs(&[props("props-one"), props("props-one")]), "one id twice");
+        let m = ToClient::Packs { required: vec![props("props-one")] };
+        assert_eq!(decode::<ToClient>(&encode(&m)).unwrap(), m);
+    }
+
+    #[test]
+    fn pack_sources_are_held_to_limits_and_have_no_repeats() {
+        assert!(source("cave-stone").valid());
+        for bad in [
+            PackSource { id: "ab".into(), ..source("cave-stone") },
+            PackSource { id: "../cave".into(), ..source("cave-stone") },
+            PackSource { version: "1/2".into(), ..source("cave-stone") },
+            PackSource { version: String::new(), ..source("cave-stone") },
+            PackSource { blake3: "AB".repeat(32), ..source("cave-stone") },
+            PackSource { blake3: "ab".repeat(31), ..source("cave-stone") },
+        ] {
+            assert!(!bad.valid(), "{bad:?}");
+        }
+        let list: Vec<PackSource> = (0..MAX_PACKS).map(|k| source(&format!("pack-{k}"))).collect();
+        assert!(sane_sources(&[]));
+        assert!(sane_sources(&list));
+        let mut long = list.clone();
+        long.push(source("one-more"));
+        assert!(!sane_sources(&long));
+        assert!(!sane_sources(&[source("same"), PackSource { blake3: "cd".repeat(32), ..source("same") }]), "one id twice");
+        assert!(!sane_sources(&[source("one-one"), PackSource { id: "two-two".into(), ..source("one-one") }]), "one hash twice");
+    }
+
+    #[test]
+    fn the_largest_packs_message_stays_a_frame() {
+        let big = PackRef { id: "a".repeat(32), version: "9".repeat(32), blake3: "f".repeat(64), offset: u16::MAX, count: u16::MAX };
+        let m = ToClient::Packs { required: vec![big.clone(); MAX_PACKS] };
+        let bytes = encode(&m);
+        assert!(bytes.len() < MAX_MESSAGE, "a full Packs is {} bytes", bytes.len());
+        assert_eq!(decode::<ToClient>(&bytes).unwrap(), m);
+        // Travel and Prepare carry the same list, without ranges
+        let big_source = PackSource { id: big.id.clone(), version: big.version.clone(), blake3: big.blake3.clone() };
+        let t = ToClient::Travel {
+            url: "x".repeat(200),
+            ticket: Some("t".repeat(2000)),
+            arrive: [0.0; 3],
+            motion: Motion::default(),
+            frame: Frame::SAME,
+            packs: vec![big_source.clone(); MAX_PACKS],
+        };
+        assert!(encode(&t).len() < MAX_MESSAGE);
+        let p = ToClient::Prepare { url: "x".repeat(200), ticket: Some("t".repeat(2000)), frame: Frame::SAME, packs: vec![big_source; MAX_PACKS] };
+        assert!(encode(&p).len() < MAX_MESSAGE);
+        // a typical PackRef is under 100 bytes; the longest allowed is about 140
+        assert!(encode(&pack("cave-stone", 0)).len() < 100);
+        assert!(encode(&source("cave-stone")).len() < 100);
     }
 
     #[test]
@@ -568,8 +803,8 @@ mod tests {
     }
 
     #[test]
-    fn protocol_is_15_and_welcome_carries_packs() {
-        assert_eq!(PROTOCOL, 15);
+    fn protocol_is_17_and_welcome_carries_signed_packs() {
+        assert_eq!(PROTOCOL, 17);
         let pack = |i: usize| PackUse {
             name: format!("pack-{i}"),
             publisher: "ab".repeat(32),
@@ -586,10 +821,10 @@ mod tests {
             spawn: [0.0; 3],
             settings: "{}".into(),
             name: "Sam".into(),
-            packs: vec![pack(1), pack(2)],
+            signed_packs: vec![pack(1), pack(2)],
         };
         let bytes = encode(&two);
-        let ToClient::Welcome { packs, .. } = decode::<ToClient>(&bytes).unwrap() else { panic!("not a Welcome") };
+        let ToClient::Welcome { signed_packs: packs, .. } = decode::<ToClient>(&bytes).unwrap() else { panic!("not a Welcome") };
         assert_eq!(packs, vec![pack(1), pack(2)]);
         // the packs are the last field, so a Welcome's first bytes are as before
         assert_eq!(bytes[0], 0);
@@ -604,16 +839,16 @@ mod tests {
             id: "cd".repeat(32),
             urls: vec!["https://example.org/packs".into()],
         };
-        assert!(sane_packs(&[]));
+        assert!(sane_signed_packs(&[]));
         let many = |n: usize| -> Vec<PackUse> { (0..n).map(|i| PackUse { name: format!("vox-p{i}"), ..pack.clone() }).collect() };
-        assert!(sane_packs(&many(crate::signed_pack::MAX_WORLD_PACKS)));
-        assert!(!sane_packs(&many(crate::signed_pack::MAX_WORLD_PACKS + 1)));
-        assert!(!sane_packs(&[pack.clone(), pack.clone()]), "a name twice is refused");
-        assert!(!sane_packs(&[PackUse { urls: vec!["http://example.org/packs".into()], ..pack.clone() }]), "http is refused");
-        assert!(!sane_packs(&[PackUse { publisher: "AB".repeat(32), ..pack.clone() }]), "keys are lower-case hex");
-        assert!(!sane_packs(&[PackUse { id: "cd".repeat(31), ..pack.clone() }]), "an id is 64 hex digits");
-        assert!(!sane_packs(&[PackUse { name: "Vox".into(), ..pack.clone() }]), "names are checked");
-        assert!(!sane_packs(&[PackUse { urls: vec![format!("https://a.org/{}", "x".repeat(300))], ..pack.clone() }]), "urls are capped in length");
+        assert!(sane_signed_packs(&many(crate::signed_pack::MAX_WORLD_PACKS)));
+        assert!(!sane_signed_packs(&many(crate::signed_pack::MAX_WORLD_PACKS + 1)));
+        assert!(!sane_signed_packs(&[pack.clone(), pack.clone()]), "a name twice is refused");
+        assert!(!sane_signed_packs(&[PackUse { urls: vec!["http://example.org/packs".into()], ..pack.clone() }]), "http is refused");
+        assert!(!sane_signed_packs(&[PackUse { publisher: "AB".repeat(32), ..pack.clone() }]), "keys are lower-case hex");
+        assert!(!sane_signed_packs(&[PackUse { id: "cd".repeat(31), ..pack.clone() }]), "an id is 64 hex digits");
+        assert!(!sane_signed_packs(&[PackUse { name: "Vox".into(), ..pack.clone() }]), "names are checked");
+        assert!(!sane_signed_packs(&[PackUse { urls: vec![format!("https://a.org/{}", "x".repeat(300))], ..pack.clone() }]), "urls are capped in length");
         // the largest list a server may send stays a frame
         let url = format!("https://{}", "a".repeat(248));
         let big = PackUse { urls: vec![url; crate::signed_pack::MAX_REF_URLS], ..pack.clone() };
@@ -626,7 +861,7 @@ mod tests {
             spawn: [0.0; 3],
             settings: String::new(),
             name: String::new(),
-            packs: vec![big; crate::signed_pack::MAX_WORLD_PACKS],
+            signed_packs: vec![big; crate::signed_pack::MAX_WORLD_PACKS],
         };
         let bytes = encode(&welcome);
         assert!(bytes.len() < MAX_MESSAGE, "a full Welcome is {} bytes", bytes.len());
@@ -647,7 +882,7 @@ mod tests {
             spawn: [0.0; 3],
             settings: String::new(),
             name: String::new(),
-            packs: vec![],
+            signed_packs: vec![],
         };
         // n copies of the names, each copy's names told apart by a suffix
         let copies = |n: usize| -> Vec<String> { (0..n).flat_map(|k| names.iter().map(move |name| format!("{name}_{k}"))).collect() };

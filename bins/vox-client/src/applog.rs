@@ -7,7 +7,7 @@
 //! The Vox folder is next to the program when that folder is writable (a portable copy, or
 //! running from source). Otherwise it is `%APPDATA%\Vox` on Windows, `~/Library/Application
 //! Support/Vox` on macOS, and `$XDG_DATA_HOME/vox` (or `~/.local/share/vox`) elsewhere.
-//! `VOX_HOME` overrides all of them.
+//! `VOX_HOME` overrides all of them, and `--data-dir <path>` (see [`set_data_dir`]) overrides that.
 //!
 //! A managed install (a Steam depot, or an app bundle on macOS) skips the program's folder even
 //! when it is writable: Steam replaces the depot on an update, and a bundle's contents are signed.
@@ -92,6 +92,17 @@ fn writable(dir: &Path) -> bool {
     ok
 }
 
+/// The folder `--data-dir` named, if it did. Set once, before anything asks for [`user_dir`].
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Make `dir` the Vox folder for this run, as `VOX_HOME` would, but winning over it. Made
+/// absolute so that a later change of working folder can't move it. (The browser build has no
+/// folder and never calls it.)
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_data_dir(dir: PathBuf) {
+    let _ = DATA_DIR.set(std::path::absolute(&dir).unwrap_or(dir));
+}
+
 /// The Vox folder for this run (made if it is missing).
 pub fn user_dir() -> PathBuf {
     let exe = std::env::current_exe().ok();
@@ -99,7 +110,7 @@ pub fn user_dir() -> PathBuf {
         .as_deref()
         .and_then(|e| e.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let env_home = std::env::var_os("VOX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let env_home = DATA_DIR.get().cloned().or_else(|| std::env::var_os("VOX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from));
     let steam_env = ["SteamAppId", "SteamGameId"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
     let managed = exe.as_deref().map_or(steam_env, |e| is_managed_install(e, steam_env));
     // only probe the program's folder when it could be chosen: a managed install's folder is

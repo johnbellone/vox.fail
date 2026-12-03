@@ -28,6 +28,50 @@ use vox_world::{
 #[cfg(not(target_arch = "wasm32"))]
 pub mod intro;
 
+/// Resource packs for Bevy's asset server: a file a pack replaces (`vox_world::files::overlay_path`)
+/// is read from the pack, anything else from the assets folder as usual.
+#[cfg(not(target_arch = "wasm32"))]
+mod overlay_reader {
+    use std::path::Path;
+
+    use bevy::asset::io::{AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceId, PathStream, Reader, VecReader, file::FileAssetReader};
+
+    pub struct PackReader {
+        base: FileAssetReader,
+    }
+
+    impl PackReader {
+        /// The asset source for the default (unnamed) source, over the assets folder `assets`.
+        pub fn source(assets: String) -> (AssetSourceId<'static>, AssetSourceBuilder) {
+            let builder = AssetSourceBuilder::new(move || Box::new(PackReader { base: FileAssetReader::new(&assets) }));
+            (AssetSourceId::Default, builder)
+        }
+    }
+
+    impl AssetReader for PackReader {
+        async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+            let packed = path.to_str().and_then(|p| vox_world::files::overlay_path(&p.replace('\\', "/"))).and_then(|o| std::fs::read(o).ok());
+            Ok(match packed {
+                Some(bytes) => Box::new(VecReader::new(bytes)) as Box<dyn Reader + 'a>,
+                None => Box::new(self.base.read(path).await?) as Box<dyn Reader + 'a>,
+            })
+        }
+
+        // packs hold no .meta files: the base's apply
+        async fn read_meta<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+            self.base.read_meta(path).await
+        }
+
+        async fn read_directory<'a>(&'a self, path: &'a Path) -> Result<Box<PathStream>, AssetReaderError> {
+            self.base.read_directory(path).await
+        }
+
+        async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> {
+            self.base.is_directory(path).await
+        }
+    }
+}
+
 /// How to start: which world, who you are and what you look like.
 #[derive(Deserialize, Clone, Debug, Default, Resource)]
 pub struct Start {
@@ -137,6 +181,15 @@ struct Me {
 pub fn app(start: Start, assets: String) -> App {
     // taken before `start` moves into the app
     let pack_driver = pack_driver(start.directory.clone());
+    // a world's content packs are fetched from the directory the player signed in with
+    // (`--directory`, as `main` reads it for Steam); the browser fetches from its own origin
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(d) = args.iter().position(|a| a == "--directory").and_then(|i| args.get(i + 1)) {
+            vox_world::packs::set_directory(d);
+        }
+    }
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     let start_edit = start.edit;
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
@@ -163,6 +216,12 @@ pub fn app(start: Start, assets: String) -> App {
     let steam_env = SteamEnv::default();
     let present_mode = if frame_log.is_some() { bevy::window::PresentMode::AutoNoVsync } else { bevy::window::PresentMode::AutoVsync };
     let mut app = App::new();
+    // before AssetPlugin builds the default source; only with `--pack`, so a plain start is unchanged
+    #[cfg(not(target_arch = "wasm32"))]
+    if vox_world::files::has_overlays() {
+        let (id, source) = overlay_reader::PackReader::source(assets.clone());
+        app.register_asset_source(id, source);
+    }
     app.add_plugins(
         DefaultPlugins
             .set(WindowPlugin {
@@ -236,7 +295,7 @@ pub fn app(start: Start, assets: String) -> App {
         (world::send_pose, world::apply_others).chain().before(bevy::transform::TransformSystems::Propagate),
     );
     #[cfg(target_arch = "wasm32")]
-    app.add_systems(Update, (web::fetch_wanted, web::remember_position.after(world::controls)));
+    app.add_systems(Update, (web::fetch_wanted, web::fetch_packs, web::remember_position.after(world::controls)));
     // the editor talks to a page, so it exists only in the browser: its commands come in before
     // the editor acts, its events go out after it
     #[cfg(target_arch = "wasm32")]
@@ -271,6 +330,8 @@ pub fn app(start: Start, assets: String) -> App {
 /// (the control page's, without `world:`), `VOX_SCREENSHOT_SIZE=960x540` sets the window's
 /// size, and `VOX_SCREENSHOT_CLEAN=1` leaves the HUD out: the
 /// README's pictures are made this way (`tools/dev/screenshots.sh`).
+/// `VOX_TIME=<hours>` (native only) holds that hour of day through every world a recording
+/// crosses (`vox-world`'s `outdoors`), whatever the wall clock says.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Resource)]
 struct ShotAt {
@@ -571,12 +632,12 @@ fn dress(
         commands.spawn((WorldAssetRoot(scene), Transform::from_translation(at).with_scale(Vec3::splat(scale)), ChildOf(p)));
     }
     // under a hat, the capped head gives way to the bare one
-    if start.wear.iter().any(|id| items.iter().any(|i| i.get("id").and_then(|v| v.as_str()) == Some(id) && i.get("slot").and_then(|v| v.as_str()) == Some("hat"))) && bare_head.is_some() && bare.get(&file).is_some() {
-        if let Some(h) = head {
-            for e in children.iter_descendants(h) {
-                if names.get(e).is_ok_and(|n| n.as_str() == "Head_mesh" || n.as_str() == "Head_mesh.Voxel") {
-                    commands.entity(e).insert(Visibility::Hidden);
-                }
+    if start.wear.iter().any(|id| items.iter().any(|i| i.get("id").and_then(|v| v.as_str()) == Some(id) && i.get("slot").and_then(|v| v.as_str()) == Some("hat"))) && bare_head.is_some() && bare.get(&file).is_some()
+        && let Some(h) = head
+    {
+        for e in children.iter_descendants(h) {
+            if names.get(e).is_ok_and(|n| n.as_str() == "Head_mesh" || n.as_str() == "Head_mesh.Voxel") {
+                commands.entity(e).insert(Visibility::Hidden);
             }
         }
     }
@@ -633,7 +694,7 @@ fn queue_admits(count: usize, bytes: usize, size: usize) -> bool {
 /// hex digits). The test `the_official_pack_is_the_committed_signed_file` checks it against that file,
 /// so a new signed file (signed-packs.md, R6.2) changes this with it.
 #[cfg(any(target_arch = "wasm32", test))]
-const OFFICIAL_VOX_PACK: &str = "7c703a87e8e7b44f8063d82afcc9ef856480d3533747beb1a5f43c926010ebe7";
+const OFFICIAL_VOX_PACK: &str = "e379913dc1da8a2c3e87f4dffd0b49b7e7759ae95b66cd8530a74a16d72720d3";
 
 /// The entry of the manifest `m` for `path`, if the pack holds that file. Its hash names where the
 /// file is fetched from.
@@ -942,6 +1003,29 @@ mod web {
             piece.copy_to(&mut out[at..]);
         }
         Ok(out)
+    }
+
+    /// `GET url` (a path on this page's origin), or why not.
+    async fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
+        let win = web_sys::window().ok_or("no window")?;
+        let resp = JsFuture::from(win.fetch_with_str(url)).await.map_err(|e| format!("{e:?}"))?;
+        let resp: web_sys::Response = resp.dyn_into().map_err(|_| "not a response")?;
+        if !resp.ok() {
+            return Err(format!("the server answered {}", resp.status()));
+        }
+        let buf = JsFuture::from(resp.array_buffer().map_err(|e| format!("{e:?}"))?).await.map_err(|e| format!("{e:?}"))?;
+        Ok(js_sys::Uint8Array::new(&buf).to_vec())
+    }
+
+    /// The pack files a world needs (`vox_world::packs`): fetch the URLs it asks for and hand back
+    /// what came. The loader checks every size and hash; a slow or silent answer fails there.
+    pub fn fetch_packs() {
+        for url in vox_world::packs::take_requests() {
+            spawn_local(async move {
+                let answer = fetch_url(&url).await;
+                vox_world::packs::deliver(&url, answer);
+            });
+        }
     }
 
     thread_local! {

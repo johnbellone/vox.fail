@@ -9,6 +9,8 @@ bevy.workspace = true
 vox-core.workspace = true
 vox-format.workspace = true
 vox-art = { path = "../vox-art" }
+# a pack's pack.json: its rules and hashes (pure Rust, builds for wasm32)
+vox-dist = { path = "../vox-dist" }
 vox-graph = { path = "../vox-graph" }
 serde.workspace = true
 serde_json.workspace = true
@@ -17,12 +19,16 @@ png.workspace = true
 # the hash a pack's file is named by (the same version vox-core and vox-format use)
 blake3.workspace = true
 vox-voice.workspace = true
+# the player's settings files (controls.json, voice.json), shared with the launcher
+vox-settings.workspace = true
 avatar-voice.workspace = true
 # the editor's random session base for edit numbers (see editor::session_base)
 getrandom.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 vox-link.workspace = true
+# fetches a missing content pack from the directory (`packs`); the browser's page does it there
+ureq = "3"
 # Same version as block_avatar, so both share one ALSA/CoreAudio/WASAPI backend.
 cpal = "0.17"
 

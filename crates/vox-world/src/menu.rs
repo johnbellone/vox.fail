@@ -111,6 +111,8 @@ struct Capture {
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub enum Choice {
     Resume,
+    /// ask to respawn (in Limbo, once the wait has passed; see ADR 0008), then close the menu
+    Respawn,
     Open(Screen),
     Leave,
     Bind(Action),
@@ -359,6 +361,7 @@ fn build(
                 Screen::Pause => {
                     for (label, c) in [
                         ("Resume", Choice::Resume),
+                        ("Respawn", Choice::Respawn),
                         ("Blocks", Choice::Open(Screen::Inventory)),
                         ("Controls", Choice::Open(Screen::Controls)),
                         ("Emotes", Choice::Open(Screen::Emotes)),
@@ -816,6 +819,10 @@ fn choose(
     let Some(c) = chosen else { return };
     match c {
         Choice::Resume => menus.close(),
+        Choice::Respawn => {
+            w.respawn();
+            menus.close();
+        }
         Choice::Open(s) => menus.open(s),
         Choice::Leave => leave(&mut exit),
         Choice::Bind(a) => {
@@ -999,7 +1006,8 @@ const BLOCKS_PER_PAGE: usize = 18;
 /// The blocks the Blocks screen lists, in the order the world gives them (see [`inventory_shows`]).
 fn inventory_ids(w: &WorldClient, blocks: &Blocks) -> Vec<u16> {
     let hidden = hidden_names(blocks.palette.as_ref());
-    w.block_ids().filter(|id| inventory_shows(w.block_name(*id), w.is_liquid(*id), &hidden)).collect()
+    // the All blocks wheel's list (no liquid, no hole of a pack's range), less the hidden blocks
+    crate::wheel::all_blocks(w).into_iter().filter(|id| inventory_shows(w.block_name(*id), w.is_liquid(*id), &hidden)).collect()
 }
 
 /// Whether the Blocks screen lists a block: not a liquid, and not hidden (`BlockDef::hidden`), the

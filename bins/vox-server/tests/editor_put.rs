@@ -310,12 +310,12 @@ async fn editor_put_a_builder_cannot_move_a_level_portal_or_place_one() {
         .entities
         .iter()
         .find_map(|e| match &e.component {
-            Some(Component::Portal(p)) if p.name == "void" && p.key.is_none() => Some((e.entity, e.seq, p.at)),
+            Some(Component::Portal(p)) if p.name == "station" && p.key.is_none() => Some((e.entity, e.seq, p.at)),
             _ => None,
         })
-        .expect("the yard's void doorway");
+        .expect("the yard's station doorway");
     send(&mut c.ws, &pose(void.2)).await;
-    let moved = portal("void", [void.2[0] + 1.0, void.2[1], void.2[2]], url_to(":7780"));
+    let moved = portal("station", [void.2[0] + 1.0, void.2[1], void.2[2]], url_to(":7784"));
     send(&mut c.ws, &ToServer::Put { id: 1, entity: Some(void.0), expect: Some(void.1), component: moved }).await;
     assert_eq!(next_refusal(&mut c.ws).await, (1, EntityWhy::NotYours));
     // a builder's new portal: the rules are judged first (this stand-in has no plot of theirs),

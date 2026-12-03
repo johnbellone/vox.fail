@@ -1,0 +1,41 @@
+{
+ "name": "Limbo",
+ "about": "Limbo: an endless white space where you wait before you spawn. Floor and sky are the same white; nothing stands here. Made by tools/assets/build_limbo.py.",
+ "world": {
+  "sky": "limbo",
+  "time": 0.0,
+  "floor": 0,
+  "weather": "luminous",
+  "build": false,
+  "limbo": true,
+  "respawn": {
+   "url": ":7784",
+   "level": "orbit",
+   "arrive": [
+    0,
+    0,
+    0
+   ],
+   "yaw": 0,
+   "wait_s": 5,
+   "auto_s": 60
+  },
+  "camera": {
+   "yaw": 0,
+   "zoom": 14
+  }
+ },
+ "bounds": {
+  "lo": [
+   -51200,
+   -64,
+   -51200
+  ],
+  "hi": [
+   51200,
+   384,
+   51200
+  ]
+ },
+ "boxes": []
+}

@@ -1,5 +1,6 @@
-//! The link in the browser: the page's own WebSocket. Its callbacks fill the same inbox the
-//! desktop's thread does; what goes out is sent each frame by [`pump`].
+//! The links in the browser: the page's own WebSockets (the world's, and a watcher on the world
+//! you are about to cross to). Their callbacks fill the same inboxes the desktop's threads do;
+//! what goes out is sent each frame by [`pump`].
 
 use std::{
     cell::RefCell,
@@ -28,7 +29,7 @@ struct Open {
 }
 
 thread_local! {
-    static LINK: RefCell<Option<Open>> = const { RefCell::new(None) };
+    static LINKS: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
 }
 
 fn now() -> f64 {
@@ -73,57 +74,55 @@ fn connect(o: &mut Open) {
     o.ws = Some(ws);
 }
 
+/// Opens a link. Links are closed by their `stop` flag (the app sets it when it drops the link),
+/// so a second one can run beside the first.
 pub fn open(url: String, out: mpsc::Receiver<Vec<u8>>, inbox: mpsc::Sender<Incoming>, stop: Arc<AtomicBool>) {
-    LINK.with(|l| {
-        if let Some(old) = l.borrow_mut().take() {
-            if let Some(ws) = old.ws {
-                let _ = ws.close();
-            }
-        }
+    LINKS.with(|l| {
         let mut o = Open { ws: None, url, out, inbox, stop, bye: Rc::new(RefCell::new(false)), retry_at: None, wait: 0.5 };
         connect(&mut o);
-        *l.borrow_mut() = Some(o);
+        l.borrow_mut().push(o);
     });
 }
 
-/// Send what's queued; reconnect a dropped link (unless the server said goodbye).
+/// Send what's queued; reconnect a dropped link (unless the server said goodbye); close a link the
+/// app has dropped.
 pub fn pump() {
-    LINK.with(|l| {
-        let mut l = l.borrow_mut();
-        let Some(o) = l.as_mut() else { return };
-        if o.stop.load(Ordering::Relaxed) {
-            if let Some(ws) = o.ws.take() {
-                let _ = ws.close();
-            }
-            *l = None;
-            return;
-        }
-        let state = o.ws.as_ref().map(|ws| ws.ready_state());
-        match state {
-            Some(WebSocket::OPEN) => {
-                let ws = o.ws.as_ref().unwrap();
-                while let Ok(b) = o.out.try_recv() {
-                    let _ = ws.send_with_u8_array(&b);
+    LINKS.with(|l| {
+        l.borrow_mut().retain_mut(|o| {
+            if o.stop.load(Ordering::Relaxed) {
+                if let Some(ws) = o.ws.take() {
+                    let _ = ws.close();
                 }
+                return false;
             }
-            Some(WebSocket::CONNECTING) => {
-                // anything queued before connecting is stale: the hello goes first
-                while o.out.try_recv().is_ok() {}
-            }
-            _ => {
-                if *o.bye.borrow() {
-                    return;
-                }
-                match o.retry_at {
-                    None => o.retry_at = Some(now() + o.wait),
-                    Some(t) if now() >= t => {
-                        o.retry_at = None;
-                        o.wait = (o.wait * 2.0).min(10.0);
-                        connect(o);
+            let state = o.ws.as_ref().map(|ws| ws.ready_state());
+            match state {
+                Some(WebSocket::OPEN) => {
+                    let ws = o.ws.as_ref().unwrap();
+                    while let Ok(b) = o.out.try_recv() {
+                        let _ = ws.send_with_u8_array(&b);
                     }
-                    _ => {}
+                }
+                Some(WebSocket::CONNECTING) => {
+                    // anything queued before connecting is stale: the hello goes first
+                    while o.out.try_recv().is_ok() {}
+                }
+                _ => {
+                    if *o.bye.borrow() {
+                        return true;
+                    }
+                    match o.retry_at {
+                        None => o.retry_at = Some(now() + o.wait),
+                        Some(t) if now() >= t => {
+                            o.retry_at = None;
+                            o.wait = (o.wait * 2.0).min(10.0);
+                            connect(o);
+                        }
+                        _ => {}
+                    }
                 }
             }
-        }
+            true
+        });
     });
 }

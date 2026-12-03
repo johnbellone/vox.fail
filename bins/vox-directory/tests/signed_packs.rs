@@ -28,6 +28,7 @@ fn open() -> Directory {
         instance_host: None,
         atlases: vec![],
         reports: None,
+        release: None,
     };
     Directory::open(cfg).unwrap()
 }

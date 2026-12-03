@@ -41,7 +41,7 @@ import {
 } from "./state";
 
 /** The skies the levels use (data/levels/*.json); a sky may be another name. */
-const SKIES = ["void", "earth", "islands", "sea", "orbit"];
+const SKIES = ["limbo", "earth", "islands", "sea", "orbit"];
 /** The weather presets the levels use; the world may name another. */
 const WEATHER_PRESETS = ["none", "luminous"];
 /** The four edges, in the order the form lists them. */

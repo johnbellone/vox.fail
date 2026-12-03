@@ -264,6 +264,12 @@ type Loaded = Result<(Meshes, Value), String>;
 /// whole level at quarter-metre blocks can be tens of millions of blocks).
 struct Scene {
     level: String,
+    /// where its doorways lead (a world address, as the client dials it): a world prepared for a
+    /// crossing to it draws this echo from its own chunks, not the level file
+    url: Option<String>,
+    /// how many of the prepared world's chunks the echo was last built from, and when (seconds)
+    fed: u64,
+    fed_at: f64,
     region: vox_core::Bounds,
     /// its place among the scenes: its render layer is `slot + 1` and it sits at
     /// `AWAY + APART * slot` (a dropped scene's slot is used again)
@@ -391,6 +397,31 @@ fn load(level: &str, region: vox_core::Bounds, rects: &HashMap<String, [f32; 4]>
     Some(slot)
 }
 
+/// [`load`] for a world prepared for a crossing: its chunks round the arrival point (`world`, with
+/// the ids of `names`, the world's own palette) meshed in the background.
+fn load_prepared(world: vox_core::World, names: Vec<String>, settings: Value, rects: HashMap<String, [f32; 4]>) -> Arc<Mutex<Option<Loaded>>> {
+    let slot = Arc::new(Mutex::new(None));
+    let out = slot.clone();
+    bevy::tasks::AsyncComputeTaskPool::get()
+        .spawn(async move {
+            let made = (|| -> Loaded {
+                let pal = crate::blocks::Palette::load(&crate::files::base().join("data/blocks.json"))?;
+                let ours: Vec<String> = pal.defs.iter().map(|d| d.name.clone()).collect();
+                // a block this app lacks is left out of the picture
+                let table = crate::client::id_table(&names, &ours, 0);
+                let mut mine = vox_core::World::new(world.bounds, ours.len() as u16);
+                crate::client::rekey_into(&world, [0; 3], Some(&table), &mut mine);
+                Ok((crate::blocks::mesh_world(&mine, &pal, &rects, &crate::blocks::read_index(&crate::files::base())), settings))
+            })();
+            if let Err(e) = &made {
+                crate::note!("[portal] echo of a prepared world: {e}");
+            }
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
+        })
+        .detach();
+    slot
+}
+
 /// Every frame in a world: build this world's portals, bring in their echoes, move the echo
 /// cameras, fade the doorways in and out, and take you through.
 #[allow(clippy::too_many_arguments)]
@@ -463,7 +494,8 @@ pub fn update(
             commands.entity(l.cam).try_despawn();
         }
         for def in w.portals.clone() {
-            let scene = match p.scenes.iter().position(|s| s.level == def.level && covers(&s.region, def.arrive, echo_m)) {
+            let url = def.url.as_deref().map(|u| crate::client::ws_url(&crate::client::portal_url(w.url.as_deref(), u)));
+            let scene = match p.scenes.iter().position(|s| s.level == def.level && s.url == url && covers(&s.region, def.arrive, echo_m)) {
                 Some(i) => i,
                 None => {
                     let i = p.scenes.len();
@@ -472,6 +504,9 @@ pub fn update(
                     let slot = (0..).find(|k| !p.scenes.iter().any(|s| s.slot == *k)).unwrap_or(i);
                     p.scenes.push(Scene {
                         level: def.level.clone(),
+                        url,
+                        fed: 0,
+                        fed_at: f64::NEG_INFINITY,
                         region,
                         slot,
                         spawned: Vec::new(),
@@ -543,6 +578,20 @@ pub fn update(
         }
     }
 
+    // ---- a world prepared for a crossing feeds the echoes that lead to it: from its own chunks,
+    // again when more have come (at most once a second)
+    for s in &mut p.scenes {
+        let Some(n) = s.url.as_deref().and_then(|u| w.prepared_chunks(u)) else { continue };
+        if n == s.fed || s.loading.is_some() || now - s.fed_at < 1.0 {
+            continue;
+        }
+        s.fed = n;
+        s.fed_at = now;
+        if let Some((world, names, settings)) = s.url.as_deref().and_then(|u| w.prepared_echo(u, s.region)) {
+            s.loading = Some(load_prepared(world, names, settings, blocks.rects.clone()));
+        }
+    }
+
     // ---- echoes arriving from the background
     for s in &mut p.scenes {
         if s.loading.is_none() && s.look.is_none() && !s.failed {
@@ -558,6 +607,11 @@ pub fn update(
                 continue;
             }
         };
+        // a rebuild (the prepared world sent more) replaces what the last one spawned
+        s.failed = false;
+        for e in s.spawned.drain(..) {
+            commands.entity(e).try_despawn();
+        }
         let layer = RenderLayers::layer(s.layer);
         let style = Style::parse(set.get("sky").and_then(|v| v.as_str()).unwrap_or("earth"));
         let hours = set.get("time").and_then(|v| v.as_f64()).unwrap_or(16.5) as f32;
@@ -585,7 +639,7 @@ pub fn update(
         // its sky, its light and (the void) its endless floor
         let sky = commands.spawn((
             Mesh3d(meshes.add(crate::outdoors::dome_mesh())),
-            MeshMaterial3d(sky_mats.add(SkyMaterial { sky: crate::outdoors::sky_uniform(&look, clouds, Vec4::ZERO) })),
+            MeshMaterial3d(sky_mats.add(SkyMaterial { sky: crate::outdoors::sky_uniform(&look, clouds, Vec4::ZERO), map: None })),
             Transform::from_translation(o),
             NotShadowCaster,
             NotShadowReceiver,

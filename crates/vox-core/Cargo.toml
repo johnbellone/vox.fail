@@ -14,3 +14,12 @@ base64 = "0.22"
 blake3.workspace = true
 # plant shapes are part of the rules the server and clients share (`plants`); vox-art depends on nothing of ours
 vox-art = { path = "../vox-art" }
+
+[dev-dependencies]
+# the planet map example writes PNGs, as vox-art's render does
+png.workspace = true
+
+# the determinism check: built for wasm32 and called from node (tools/dev/wasm_golden.sh)
+[[example]]
+name = "planet_golden_wasm"
+crate-type = ["cdylib"]

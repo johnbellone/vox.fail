@@ -13,14 +13,20 @@
 https://vox.fail
 --steam
 --world
-void=The Void=/w/7780/ws
+limbo=Limbo=/w/7780/ws
+# the planet home is listed by its landing tile's id (the yard's tile, data/worlds/home), so the
+# ticket the directory signs names the world that will check it; /w/7781/ws reaches it by alias
 --world
-yard=The Yard=/w/7781/ws
+atlas-home-39-154=Home=/w/7781/ws
 --world
 islands=The Islands=/w/7782/ws
 --world
 sea=The Dark Sea=/w/7783/ws
 --world
 orbit=Orbit=/w/7784/ws
+--atlas
+home=200x200
 --instances-at
 http://127.0.0.1:7790
+--packs-dir
+/var/lib/vox/packs

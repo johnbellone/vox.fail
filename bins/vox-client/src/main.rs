@@ -9,8 +9,24 @@
 //! as `--far-march 0` or `--far-march_m 1500`; `VOX_FAR_<KEY>` in the environment does the same,
 //! and the command line wins. The keys are in `vox_world::detail::OVERRIDE_KEYS`.
 //!
+//! `--pack <dir>` (repeatable, or `--pack=<dir>`) puts an unpacked resource pack folder, one holding
+//! a `pack.json`, over the game's files: block tiles, ambience and fonts that a pack lists are read
+//! from it instead of `assets/`, the last `--pack` first. A pack that is not a resource pack, is
+//! for another protocol, or does not match its `pack.json` is left out, and `vox.log` says why.
+//! The browser client takes no packs.
+//!
 //! The studio intro plays first, over the world while it loads (`vox_client::intro`); any key,
 //! click or button skips it, and `--no-intro` (or `VOX_NO_INTRO=1`) leaves it out.
+//!
+//! `--data-dir <path>` (or `--data-dir=<path>`) is the player's folder: the log, `controls.json`,
+//! `voice.json`, `settings.toml`, saved levels and the saved sign-in code. It does what `VOX_HOME`
+//! does, and the flag wins over the variable. A launcher profile uses it to keep its own folder.
+//!
+//! `settings.toml` in that folder (`vox_settings::Settings`) gives defaults for the graphics flags:
+//! `[graphics]` takes `detail` (`desktop`, `browser` or `mobile`), `intro` (`false` leaves the intro
+//! out) and a `[graphics.far]` table of the same keys as `--far-<key>`. A flag or environment
+//! variable that is given wins over the file; a value the file gets wrong is ignored and
+//! `vox.log` says so. The browser client has no such file.
 //!
 //! `--steam-sign-in` (or Steam starting the game) signs in with the Steam client's ticket instead
 //! of a token, through the directory (`--directory`, default `https://vox.fail`). It needs the
@@ -19,7 +35,9 @@
 //! Without a token on the command line, the client uses a `vox://login/<code>` link if one is
 //! given (the site's "Open in the desktop app" button), else the code saved by an earlier start
 //! (`launch.rs`). A code given by `--token` or `VOX_TOKEN` is saved for the next start; a link's
-//! code is used for that start only. An expired code is ignored and the next source is tried.
+//! code is used for that start only. With `VOX_TOKEN_NOSAVE=1`, a `VOX_TOKEN` code is used for that
+//! start only and not saved (the desktop launcher passes its codes this way). An expired code is
+//! ignored and the next source is tried.
 
 // a release build on Windows opens no console window beside the game (as block_avatar)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -39,17 +57,31 @@ const DEFAULT_WORLD: &str = "wss://vox.fail/w/7780/ws";
 const DEFAULT_DIRECTORY: &str = "https://vox.fail";
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // before the log opens, because the log lives in this folder
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dir) = data_dir_arg(&args) {
+        applog::set_data_dir(dir);
+    }
     // first, so that what happens after it (and any panic) reaches vox.log
     applog::init();
     // settings, bindings and levels share vox.log's folder (the program's, or the player's own
     // for a Steam or macOS install: applog::user_dir)
     vox_world::files::set_user_dir(applog::user_dir());
-    let args: Vec<String> = std::env::args().collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    let graphics = load_graphics();
+    #[cfg(target_arch = "wasm32")]
+    let graphics = vox_settings::Graphics::default();
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned());
     let root = find_root();
     vox_world::files::set_base(root.clone());
     #[cfg(not(target_arch = "wasm32"))]
-    let token = launch_token(&args, arg("--token"), std::env::var("VOX_TOKEN").ok(), &arg("--directory").unwrap_or_else(|| DEFAULT_DIRECTORY.into()));
+    vox_world::files::set_overlays(load_packs(&pack_args(&args), &root));
+    #[cfg(not(target_arch = "wasm32"))]
+    let token = {
+        let nosave = launch::nosave(std::env::var("VOX_TOKEN_NOSAVE").ok().as_deref());
+        launch_token(&args, arg("--token"), std::env::var("VOX_TOKEN").ok(), nosave, &arg("--directory").unwrap_or_else(|| DEFAULT_DIRECTORY.into()))
+    };
     #[cfg(target_arch = "wasm32")]
     let token = arg("--token").or_else(|| std::env::var("VOX_TOKEN").ok()).filter(|t| !t.trim().is_empty());
     let start = vox_client::Start {
@@ -63,9 +95,9 @@ fn main() {
         watch: args.iter().any(|a| a == "--watch"),
         // the in-world editor is a page feature: only the browser client starts it
         edit: false,
-        detail: arg("--detail"),
-        far: far_overrides(&args),
-        intro: !args.iter().any(|a| a == "--no-intro") && std::env::var("VOX_NO_INTRO").map_or(true, |v| v.is_empty() || v == "0"),
+        detail: arg("--detail").or_else(|| graphics.detail.clone()),
+        far: far_with_defaults(&graphics, far_overrides(&args)),
+        intro: intro_on(args.iter().any(|a| a == "--no-intro"), std::env::var("VOX_NO_INTRO").ok().as_deref(), graphics.intro),
         // the desktop's directory (the browser build uses its page's origin instead)
         #[cfg(not(target_arch = "wasm32"))]
         directory: Some(arg("--directory").unwrap_or_else(|| DEFAULT_DIRECTORY.into())),
@@ -76,13 +108,57 @@ fn main() {
     vox_client::app(start, root.join("assets").to_string_lossy().into_owned()).run();
 }
 
+/// The folder given as `--data-dir <path>` or `--data-dir=<path>`. A following flag is not a value;
+/// an empty one is no value.
+#[cfg(not(target_arch = "wasm32"))]
+fn data_dir_arg(args: &[String]) -> Option<PathBuf> {
+    args.iter().enumerate().find_map(|(i, a)| {
+        let v = if a == "--data-dir" { args.get(i + 1).filter(|v| !v.starts_with("--"))?.as_str() } else { a.strip_prefix("--data-dir=")? };
+        (!v.is_empty()).then(|| PathBuf::from(v))
+    })
+}
+
+/// `settings.toml`'s graphics, from the player's folder. What is wrong with the file is noted in
+/// the log, and the rest of it still applies.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_graphics() -> vox_settings::Graphics {
+    let (settings, problems) = vox_settings::Settings::load(&vox_world::files::user_dir());
+    for p in problems {
+        vox_world::note!("[settings] {p}");
+    }
+    settings.graphics
+}
+
+/// The far overrides to start with: the file's first, then the flags' and environment's, so that
+/// the detail code (where a later pair wins) lets a flag beat the file.
+fn far_with_defaults(graphics: &vox_settings::Graphics, given: Vec<String>) -> Vec<String> {
+    let mut far = graphics.far_pairs();
+    far.extend(given);
+    far
+}
+
+/// Whether the intro plays. `--no-intro` leaves it out; so does `VOX_NO_INTRO` set to anything but
+/// nothing or `0`; `VOX_NO_INTRO=0` says outright that it plays. Otherwise the file's `intro`
+/// decides, and it plays when the file says nothing.
+fn intro_on(no_intro_flag: bool, env: Option<&str>, setting: Option<bool>) -> bool {
+    if no_intro_flag {
+        return false;
+    }
+    match env {
+        Some("0") => true,
+        Some(v) if !v.is_empty() => false,
+        _ => setting.unwrap_or(true),
+    }
+}
+
 /// The launch code for this start, in order: `--token`, `VOX_TOKEN`, a `vox://login` link anywhere
 /// on the command line, the Steam sign-in (when asked, or Steam started the game), and the code an
 /// earlier start saved. A code from `--token` or `VOX_TOKEN` is saved for the next start; a link's
-/// is not, because any web page can open a link. Each code is checked for its expiry first (in
-/// `launch::first_good`), so an expired one is skipped and the next source is tried.
+/// is not, because any web page can open a link. With `nosave` (`VOX_TOKEN_NOSAVE=1`), a code from
+/// `VOX_TOKEN` is not saved either: the launcher keeps its own copy. Each code is checked for its
+/// expiry first (in `launch::first_good`), so an expired one is skipped and the next source is tried.
 #[cfg(not(target_arch = "wasm32"))]
-fn launch_token(args: &[String], flag: Option<String>, env: Option<String>, directory: &str) -> Option<String> {
+fn launch_token(args: &[String], flag: Option<String>, env: Option<String>, nosave: bool, directory: &str) -> Option<String> {
     let dir = vox_world::files::user_dir();
     let now = launch::now_unix();
     let mut handed = Vec::new();
@@ -102,6 +178,8 @@ fn launch_token(args: &[String], flag: Option<String>, env: Option<String>, dire
     if let Some((h, name)) = good {
         if h.link {
             vox_world::note!("[launch] signing in as {name} from a link");
+        } else if h.source == "VOX_TOKEN" && nosave {
+            vox_world::note!("[launch] signing in as {name} for this start only");
         } else {
             launch::remember(&dir, &h.code);
         }
@@ -132,6 +210,88 @@ fn far_overrides(args: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The folders given as `--pack <dir>` or `--pack=<dir>`, in order. A following flag is not a value.
+#[cfg(not(target_arch = "wasm32"))]
+fn pack_args(args: &[String]) -> Vec<String> {
+    let mut dirs = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if a == "--pack" {
+            if let Some(v) = args.get(i + 1).filter(|v| !v.starts_with("--")) {
+                dirs.push(v.clone());
+            }
+        } else if let Some(v) = a.strip_prefix("--pack=").filter(|v| !v.is_empty()) {
+            dirs.push(v.to_string());
+        }
+    }
+    dirs
+}
+
+/// The resource packs to put over `assets/`, in the order given. A folder that fails any check is
+/// skipped with a note naming it and why; the game starts either way.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_packs(dirs: &[String], root: &std::path::Path) -> Vec<vox_world::files::PackOverlay> {
+    let mut packs = Vec::new();
+    for d in dirs {
+        match load_pack(std::path::Path::new(d), root) {
+            Ok(p) => packs.push(p),
+            Err(why) => vox_world::note!("[pack] {d}: left out: {why}"),
+        }
+    }
+    packs
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_pack(dir: &std::path::Path, root: &std::path::Path) -> Result<vox_world::files::PackOverlay, String> {
+    use vox_dist::pack::{PackKind, PackManifest, check_dir, resource_path_ok};
+    let bytes = std::fs::read(dir.join("pack.json")).map_err(|e| format!("can't read pack.json: {e}"))?;
+    let (m, _name) = PackManifest::parse(&bytes).map_err(|e| e.to_string())?;
+    if m.kind != PackKind::Resource {
+        return Err(format!("{:?} is not a resource pack", m.id));
+    }
+    if !m.supports(vox_core::wire::PROTOCOL) {
+        return Err(format!("{:?} is not for protocol {}", m.id, vox_core::wire::PROTOCOL));
+    }
+    check_dir(dir, &m).map_err(|e| e.to_string())?;
+    // check_dir reads only a tile's PNG header. A tile with a good header and a broken body would
+    // pass it, and the loader reads a pack's tiles over the base's, so one such file would leave
+    // the world's blocks without their atlas. Decode every listed tile here, as the loader will.
+    for f in m.files.iter().filter(|f| f.path.starts_with("blocks/tiles/")) {
+        let bytes = std::fs::read(dir.join(&f.path)).map_err(|e| format!("{}: can't read: {e}", f.path))?;
+        if !tile_decodes(&bytes) {
+            return Err(format!("{} doesn't decode", f.path));
+        }
+    }
+    // only what the base ships can be replaced, and only the kinds of file a resource pack may name
+    // (the manifest check already holds to that; this keeps the reader safe on its own)
+    let assets = root.join("assets");
+    let mut files = std::collections::HashSet::new();
+    for f in &m.files {
+        if resource_path_ok(&f.path) && assets.join(&f.path).is_file() {
+            files.insert(f.path.clone());
+        } else {
+            vox_world::note!("[pack] {}: {} is not a file the game ships, ignored", m.id, f.path);
+        }
+    }
+    vox_world::note!("[pack] {} {}: {} files over the game's", m.id, m.version, files.len());
+    Ok(vox_world::files::PackOverlay { dir: dir.to_path_buf(), files })
+}
+
+/// Whether a block tile's PNG decodes. It is read with the same transforms as `blocks.rs`'s
+/// `read_png`, so a file that passes here is one the loader can take.
+#[cfg(not(target_arch = "wasm32"))]
+fn tile_decodes(bytes: &[u8]) -> bool {
+    let mut d = png::Decoder::new(std::io::Cursor::new(bytes));
+    d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA);
+    let Ok(mut r) = d.read_info() else {
+        return false;
+    };
+    let Some(size) = r.output_buffer_size() else {
+        return false;
+    };
+    let mut buf = vec![0; size];
+    r.next_frame(&mut buf).is_ok()
+}
+
 /// The folder holding data/ and assets/: here, or above the executable.
 fn find_root() -> PathBuf {
     let mut tries = vec![PathBuf::from(".")];
@@ -145,4 +305,129 @@ fn find_root() -> PathBuf {
         .find(|p| p.join("data/blocks.json").exists() && p.join("assets").is_dir())
         .map(|p| p.canonicalize().unwrap_or(p))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn pack_args_are_collected_in_order() {
+        let a = args(&["vox-client", "--pack", "one", "--name", "Sam", "--pack=two", "--pack", "three"]);
+        assert_eq!(pack_args(&a), ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn pack_args_skip_a_missing_value() {
+        assert!(pack_args(&args(&["vox-client", "--pack"])).is_empty());
+        assert!(pack_args(&args(&["vox-client", "--pack", "--watch"])).is_empty());
+        assert!(pack_args(&args(&["vox-client", "--pack="])).is_empty());
+    }
+
+    #[test]
+    fn data_dir_is_read_from_either_form() {
+        assert_eq!(data_dir_arg(&args(&["vox-client", "--data-dir", "/a/b"])), Some(PathBuf::from("/a/b")));
+        assert_eq!(data_dir_arg(&args(&["vox-client", "--name", "Sam", "--data-dir=/c"])), Some(PathBuf::from("/c")));
+        assert_eq!(data_dir_arg(&args(&["vox-client", "--data-dir"])), None);
+        assert_eq!(data_dir_arg(&args(&["vox-client", "--data-dir", "--watch"])), None);
+        assert_eq!(data_dir_arg(&args(&["vox-client", "--data-dir="])), None);
+        assert_eq!(data_dir_arg(&args(&["vox-client"])), None);
+    }
+
+    #[test]
+    fn the_intro_follows_the_flag_then_the_environment_then_the_file() {
+        assert!(intro_on(false, None, None));
+        assert!(!intro_on(false, None, Some(false)));
+        assert!(intro_on(false, None, Some(true)));
+        assert!(!intro_on(true, None, Some(true)), "the flag beats the file");
+        assert!(!intro_on(false, Some("1"), Some(true)), "the variable beats the file");
+        assert!(intro_on(false, Some("0"), Some(false)), "VOX_NO_INTRO=0 says outright that it plays");
+        assert!(!intro_on(false, Some(""), Some(false)), "an empty variable says nothing");
+        assert!(intro_on(false, Some(""), None));
+    }
+
+    #[test]
+    fn the_files_far_settings_come_first_so_a_flag_wins() {
+        let (settings, _) = vox_settings::Settings::parse("[graphics.far]\nmarch = \"0\"\nview_m = 96\n");
+        let far = far_with_defaults(&settings.graphics, vec!["march=1".into()]);
+        assert_eq!(far, ["march=0", "view_m=96", "march=1"]);
+        let (d, problems) = vox_world::detail::Profile::Desktop.detail().with_overrides(&far);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(d.march, "the later march=1 won");
+        assert_eq!(d.view_m, 96.0);
+    }
+
+    #[test]
+    fn a_bad_pack_folder_is_left_out() {
+        let none = std::env::temp_dir().join("vox-client-no-such-pack");
+        let packs = load_packs(&[none.to_string_lossy().into_owned()], &find_root());
+        assert!(packs.is_empty());
+    }
+
+    /// A scratch folder, emptied first.
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vox-client-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A 128 by 128 RGBA PNG. With `corrupt_body`, its header and IHDR stay and the rest is junk.
+    fn tile_png(corrupt_body: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 128, 128);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&vec![0x40; 128 * 128 * 4]).unwrap();
+        drop(w);
+        if corrupt_body {
+            // 8 signature bytes and the 25-byte IHDR chunk, then junk where the image data was
+            out.truncate(33);
+            out.extend(std::iter::repeat_n(0xa5, 512));
+        }
+        out
+    }
+
+    /// A resource pack folder holding one tile, and its root with the base's tile of that name.
+    fn tile_pack(tag: &str, tile: &[u8]) -> (PathBuf, PathBuf) {
+        let base = scratch(&format!("{tag}-root"));
+        std::fs::create_dir_all(base.join("assets/blocks/tiles")).unwrap();
+        std::fs::write(base.join("assets/blocks/tiles/rock.png"), tile).unwrap();
+        let pack = scratch(&format!("{tag}-pack"));
+        std::fs::create_dir_all(pack.join("blocks/tiles")).unwrap();
+        std::fs::write(pack.join("blocks/tiles/rock.png"), tile).unwrap();
+        let text = format!(
+            r#"{{"schema":1,"id":"test-pack","version":"1","kind":"resource","name":"Test","protocol":{{"min":{p},"max":{p}}},"files":[{{"path":"blocks/tiles/rock.png","sha256":"{h}","size":{n}}}]}}"#,
+            p = vox_core::wire::PROTOCOL,
+            h = vox_dist::sha256_hex(tile),
+            n = tile.len(),
+        );
+        std::fs::write(pack.join("pack.json"), text).unwrap();
+        (pack, base)
+    }
+
+    #[test]
+    fn a_tile_with_a_corrupt_body_leaves_the_pack_out() {
+        // the header passes check_dir, so only the decode catches it
+        let (pack, base) = tile_pack("corrupt", &tile_png(true));
+        let Err(why) = load_pack(&pack, &base) else {
+            panic!("a pack with a corrupt tile must be left out");
+        };
+        assert!(why.contains("blocks/tiles/rock.png doesn't decode"), "{why}");
+        let _ = std::fs::remove_dir_all(&pack);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_pack_with_good_tiles_loads() {
+        let (pack, base) = tile_pack("good", &tile_png(false));
+        assert!(load_pack(&pack, &base).is_ok());
+        let _ = std::fs::remove_dir_all(&pack);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

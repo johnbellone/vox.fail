@@ -13,6 +13,11 @@
 //!   directory's Ed25519 key ([`vox_core::auth`]). World servers started with the
 //!   directory's public key (`vox-server --directory-key`) let you in with it, with no call
 //!   back here.
+//! - The desktop launcher's sign-in (`launcher`): a browser signs it in once, and it keeps a
+//!   device credential it trades for a launch token before each start. Devices are listed and
+//!   revoked under `/api/launcher/devices` and `/api/launcher/revoke`.
+//! - Content packs ([`packs`]): uploads checked by the pack rules, review by moderators, the gate
+//!   on which worlds may require which, and the packs in the travel answer and the world list.
 //! - Signing in from the game ([`tickets`]): `POST /api/steam/ticket` checks a Steam ticket with
 //!   Steam's Web API and answers a token like `POST /api/token`.
 //! - The web pages (`web/`): sign in or up, make your character, play in the browser (the
@@ -46,7 +51,7 @@ use argon2::{
 };
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -61,6 +66,9 @@ use vox_core::auth::{self, Character, Claims, SigningKey};
 pub mod game;
 mod editors;
 pub mod people;
+mod rename;
+mod launcher;
+pub mod packs;
 mod rescale;
 pub mod reports;
 mod structures;
@@ -127,6 +135,9 @@ pub struct Config {
     /// where reports from the site's Report / Suggest form go (GitHub issues); None: the form
     /// is answered 503 and points people at GitHub themselves
     pub reports: Option<Reports>,
+    /// the release tag this deployment runs (`--release v0.3.0`), shown by `GET /api/version`;
+    /// None: not known
+    pub release: Option<String>,
 }
 
 impl WorldInfo {
@@ -217,6 +228,12 @@ struct Inner {
     /// the signed publisher list, as the file was given (checked by `load_publishers`); set once
     /// at start, read by `GET /api/signed-packs/publishers`
     publishers: std::sync::OnceLock<Vec<u8>>,
+    /// the release tag this deployment runs, shown by `GET /api/version`
+    release: Option<String>,
+    /// where content packs are kept (`set_packs_dir`); unset: the pack routes answer 503
+    packs_dir: std::sync::OnceLock<PathBuf>,
+    /// held while a pack is unpacked, since `unpack` wants its folder to itself
+    packs_busy: tokio::sync::Mutex<()>,
     /// reports sent lately, by who sent them (see `reports::Limiter`)
     sent: Mutex<reports::Limiter>,
     tries: Mutex<HashMap<String, (u32, Instant)>>,

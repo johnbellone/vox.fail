@@ -1,7 +1,10 @@
 # ADR 0004: Seamless transitions between worlds: falling from orbit into the sea
 
 - **Status:** proposed; amended 2026-11-28 (preparing by time, waking the destination, the live
-  echo, doorways that show their destination's state); traversing servers in general is [ADR 0005](0005-traversing-servers.md)
+  echo, doorways that show their destination's state); traversing servers in general is [ADR 0005](0005-traversing-servers.md);
+  **amended by [ADR 0008](0008-the-planet-and-limbo.md) (2026-12-02): the fall lands on the planet
+  `home` (the yard, generated), not in the sea.** Read "the sea" in decisions 5 to 10 as `home`;
+  the dark sea stays a hand-built world reached from the station.
 - **Date:** 2026-11-28
 - **Decider:** the owner
 - **Builds on:** [world-network.md](../design/world-network.md) (tickets, atlas edges);
@@ -79,6 +82,30 @@ Tickets, `Travel` and the directory's travel API gain velocity and the frame, wh
 protocol bump. The new connection proves itself with the ticket exactly as now: one world, once,
 for a minute.
 
+*As built (vox-81l.7, vox-81l.3):* the four parts above are built as follows.
+
+- **Prepare (1).** `Prepare` carries no ticket. The prepared link is a watcher without a ticket,
+  centred where you will be in 3 s (`prepared_view`). The server sends `Prepare` about 3 s ahead
+  of a crossing (`PREPARE_SECS`), at most once every 15 s per player per crossing (`PREPARE_EVERY`,
+  below the client's 20 s hold, so a player still near is told again in time). A stopped
+  destination on this host is woken at the same time. Velocity is taken over at least 50 ms, and a
+  pose that jumps farther than the fastest plausible speed over 3 s (the world's `max_fall`, or 30
+  m/s on foot) is a teleport, not a velocity. The way down is prepared the same way, with the
+  straight-down frame (`down_way`). On the way down the ground below is drawn from the planet's
+  own map (vox-81l.5) in the orbit's descent and on the landing tile until its far field and
+  chunks take over, so the crossing doesn't change the look.
+- **Connect (2).** The client keeps a prepared world for 20 s (`PREPARED_FOR`). Its chunks serve
+  the doorway's echo (`prepared_echo`) and, at the crossing, are laid in over the carried scene
+  (`carry_scene`). A prepared link is a watcher on the destination, so the destination's watcher
+  cap is `max_watchers + max_players`.
+- **Cross (3).** A frame that moves the world by whole chunks (an atlas edge) carries the old
+  chunks and meshes through it, re-keyed and with their block names translated, until the new
+  world's own chunks arrive. Any other frame (the way down) drops the old scene; the prepared
+  world's chunks are what is on screen. With no prepared world, nothing is kept.
+- **Fail safe (4).** After a crossing that keeps ground under the arrival point, you walk on
+  borrowed ground for up to 6 s (`HELD_FOR`) while the new world's welcome is awaited; after that
+  you wait as before.
+
 ### Orbit to sea: two worlds, one fall
 
 5. **A shared planet frame.** A world may say where it is on its planet: `"frame": { "planet":
@@ -152,6 +179,14 @@ for a minute.
     `assets/shaders/portal.wesl` draws the five looks and blends between them over half a
     second, so a waking doorway opening up is itself a small event.
 
+## Playtest and tuned numbers (vox-81l.6)
+
+The fall from the station onto home was played locally on 2026-12-02, from Limbo through the
+station's Hub, down orbit's descent, across `edge:down` onto `atlas-home-39-154` and onto the
+yard's path: [fall-playtest-2026-12-02.md](../design/fall-playtest-2026-12-02.md), with the
+pictures and the numbers as tuned (8 km of descent for 250 km to 2 km, 120 m/s in orbit's
+descent, Prepare about 3 s ahead, arrival 2 km above the yard, about 33 s for the last 2 km). Decisions not met, or met another way, are listed there too.
+
 ## Options considered
 
 | | Option | Verdict |
@@ -177,7 +212,8 @@ for a minute.
   - The fall is only as seamless as streaming makes it, so this depends on vox-cti.7 and .8 for
     the sea's chunks and .12 and .13 for its far tiles.
 - **Open:**
-  - The descent's numbers (8 km, the log curve, 2 km): tune by feel.
+  - ~~The descent's numbers (8 km, the log curve, 2 km): tune by feel.~~ Settled by the playtest
+    (see *Playtest and tuned numbers*).
   - Whether you steer while falling, and how much.
   - Fall damage (with health).
   - Several stations or seas on one planet: the frame allows it, and the atlas could hang under

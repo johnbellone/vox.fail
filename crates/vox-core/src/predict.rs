@@ -36,6 +36,14 @@ impl View {
         self.get(c) != 0
     }
 
+    /// Whether the chunk holding `c` may have blocks as this player sees them: the confirmed chunk
+    /// is there and not empty, or one of the player's pending edits lies in it. A scan that skips
+    /// the chunks where this is false sees what [`View::get`] would see.
+    pub fn may_hold(&self, c: Cell) -> bool {
+        let k = ChunkKey::of(c);
+        self.confirmed.chunk(k).is_some_and(|ch| !ch.is_empty()) || self.pending.iter().any(|p| ChunkKey::of(p.cell) == k)
+    }
+
     /// Every block in the cube from `lo`, `size` blocks a side, as this player sees them, in
     /// y, z, x order (the same as asking [`View::get`] for each, much faster: each chunk is
     /// looked up once, and pending edits are laid on top at the end).

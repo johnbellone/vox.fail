@@ -26,7 +26,7 @@ use vox_core::{
 };
 
 use crate::WorldCamera;
-use crate::blocks::{Blocks, block_colours};
+use crate::blocks::{Blocks, block_colours_from};
 use crate::client::WorldClient;
 use crate::detail::Detail;
 use crate::far_march::FarMarch;
@@ -72,7 +72,7 @@ pub struct FarTreeData {
 
 /// The colour table's key: this app's palette size, the server's block count, and the world (its
 /// id map differs from world to world).
-type ColourKey = (usize, usize, String);
+type ColourKey = (usize, usize, String, u32);
 
 /// What a tree is built for: the far version, the camera's root and the palette size.
 type BuildKey = (u64, [i32; 3], usize);
@@ -287,18 +287,19 @@ pub fn far_tree(
     let b = w.view.confirmed.bounds;
     let y = y_roots(b.lo[1], b.hi[1]);
     let cap = d.tree_mb as usize * 1024 * 1024;
-    let kinds = *w.block_ids().end();
+    // the merged palette's length, holes included: ids in a pack's range are past the base's
+    let kinds = w.block_span();
     let names = usize::from(kinds);
 
     // the colours are the local palette's, moved to the server's ids; built only when the key
     // changes, since reading the tile files is the slow part
-    let colour_key: ColourKey = (pal.defs.len(), names, w.world.clone());
+    let colour_key: ColourKey = (pal.defs.len(), names, w.world.clone(), blocks.generation);
     let cached = match &state.colours {
         Some((k, c)) if *k == colour_key => Some(c.clone()),
         _ => None,
     };
     let colours = cached.unwrap_or_else(|| {
-        let local = block_colours(pal, &crate::files::base().join("assets/blocks/tiles"));
+        let local = block_colours_from(pal, &blocks.sources);
         let mut table = vec![[0.0f32; 4]; 2 * (names + 1)];
         for s in 1..=names {
             let l = usize::from(w.local_id(s as u16));

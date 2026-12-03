@@ -1,0 +1,15 @@
+// The planet's numbers: the generator's own defaults (vox_core::planet::Params::default), written
+// out here so they can be read. Each is a whole number, and the generator clamps each one to its
+// range (Params::sane). Changing one changes the planet this seed makes.
+(
+    land_permille: 350,
+    plates: 10,
+    mountain_m: 450,
+    continent_m: 60,
+    ocean_m: 100,
+    erosion_passes: 12,
+    river_cells: 60,
+    tilt_deg: 23,
+    lat_span_deg: 140,
+    ice_rows: 3,
+)

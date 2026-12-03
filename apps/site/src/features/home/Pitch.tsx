@@ -11,8 +11,8 @@ export function Pitch() {
         A world built from blocks, shared with everyone in it. What you build stays.
       </Text>
       <Text c="moon.5">
-        Everyone arrives in the Void: a bright floor that goes on for ever, a circle of pale pillars, and doorways
-        that open onto other places as you walk up to them.
+        Everyone starts in Limbo, an endless white space, then goes on to a station in orbit. From its hub,
+        doorways open onto other places as you walk up to them.
       </Text>
       <Text c="moon.5">
         Time spent building earns authority, the standing every world recognises. Spend it on feats: claim a plot

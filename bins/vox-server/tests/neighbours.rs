@@ -14,7 +14,7 @@ use vox_core::{
 use vox_server::{Config, Server};
 
 fn tile(i: i32) -> Tile {
-    Tile { atlas: "earth".into(), seed: 7, size: [2, 1], at: [i, 0] }
+    Tile { atlas: "earth".into(), seed: 7, size: [2, 1], at: [i, 0], planet: None }
 }
 
 /// Tile `i` of a map two tiles wide, with `secret`, dialling its neighbours at `base`, served on
@@ -36,6 +36,11 @@ async fn world(i: i32, secret: &str, base: String, listener: TcpListener) -> (Se
 /// Is `server` linked with `other`?
 fn linked(server: &Server, other: &str) -> bool {
     server.neighbours().iter().any(|n| n.world == other && n.linked)
+}
+
+/// How many borders `server` has had from `other` over their link.
+fn borders_in(server: &Server, other: &str) -> u64 {
+    server.neighbours().iter().find(|n| n.world == other).map_or(0, |n| n.borders_in)
 }
 
 /// Wait up to `secs` for `want`.
@@ -90,6 +95,31 @@ async fn a_different_secret_never_links() {
     let (b, _sb) = world(1, "another", format!("ws://{a_addr}"), lb).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(!linked(&a, &tile(1).id()) && !linked(&b, &tile(0).id()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn borders_cross_the_link_both_ways() {
+    let (a_id, b_id) = (tile(0).id(), tile(1).id());
+    let la = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (a_addr, b_addr) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+    // 0-0 dials 1-0, so the first border is sent by the dialler and the second by the listener
+    let (a, _sa) = world(0, "s3cret", format!("ws://{b_addr}"), la).await;
+    let (b, _sb) = world(1, "s3cret", format!("ws://{a_addr}"), lb).await;
+    assert!(until(10, || linked(&a, &b_id) && linked(&b, &a_id)).await, "never linked");
+
+    let border = || vox_core::neighbour::Border { from: [0, 0], chunks: Vec::new() };
+    assert!(a.send_border(&b_id, border()), "1-0 is a neighbour of 0-0");
+    assert!(until(10, || borders_in(&b, &a_id) >= 1).await, "no border arrived from the dialler");
+    assert_eq!(borders_in(&b, &a_id), 1);
+    assert_eq!(borders_in(&a, &b_id), 0);
+
+    assert!(b.send_border(&a_id, border()));
+    assert!(until(10, || borders_in(&a, &b_id) >= 1).await, "no border arrived from the listener");
+    assert_eq!(borders_in(&a, &b_id), 1);
+
+    // a world that is not a neighbour gets nothing queued
+    assert!(!a.send_border("yard", border()));
 }
 
 /// Dial `url`, say `hello`, and return the first answer.

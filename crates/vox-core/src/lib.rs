@@ -11,11 +11,13 @@
 //! - [`moves`]: how far a player can really move (the server's check on reported positions).
 //! - [`neighbour`]: the link between neighbouring world servers (its handshake and heartbeat).
 //! - [`terrain`]: generated ground for an atlas (a big map of tiles), the same on every machine.
+//! - [`planet`]: the planet's map (tiles wrapping east to west, ice caps at the poles) from a seed, the same on every machine.
 //! - [`relief`]: the shallow dips in natural ground, from a seed, the same on every machine.
 //! - [`portal`]: doorways to other places: where they are and where going through takes you.
 //! - [`tree64`]: the far field's 4 × 4 × 4 tree for the GPU, built from the octree near the camera.
 //! - [`entity`]: the things placed in a world beside its blocks (doorways, spawns, settings).
 //! - [`rescale`]: converting a world saved at half-metre blocks to quarter-metre ones.
+//! - [`pack`]: content packs: the blocks a world's required packs add, their names and ids.
 //! - [`state`]: per-block state (fire's burning and char, snow, a plant's char), cleared with its block.
 //! - [`predict`]: a player's view of the world: confirmed blocks plus their own edits that
 //!   the server hasn't answered yet.
@@ -36,6 +38,8 @@ pub mod level;
 pub mod moves;
 pub mod neighbour;
 pub mod octree;
+pub mod planet;
+pub mod pack;
 pub mod signed_pack;
 pub mod plants;
 pub mod portal;

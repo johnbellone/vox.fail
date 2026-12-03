@@ -4,8 +4,9 @@
 //! doorways lead to on this same host (a relative url: `":7781"` or `"/w/<id>/ws"`). Each pair
 //! keeps one WebSocket: the world whose id sorts lower dials (with `vox-link`, which reconnects
 //! with backoff), the other answers on `/link`. Both ends prove they know the world secret
-//! ([`vox_core::neighbour`]) without sending it, and a heartbeat shows the link is alive. Nothing
-//! else travels over it yet; the border margin is the next step (vox-7jh.2).
+//! ([`vox_core::neighbour`]) without sending it, and a heartbeat shows the link is alive. Once
+//! linked, planet tiles send each other the edited chunks in their 32 m border margin
+//! (`Border`, ADR 0008 decision 7; the chunk part of vox-7jh.2).
 //!
 //! Only our own host's worlds are dialled: a whole address on another host is never a
 //! neighbour, so a proof made from the secret is only ever offered to a world we run beside.
@@ -16,7 +17,7 @@
 //! single owner of the world's state.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -27,7 +28,7 @@ use std::{
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
-use vox_core::neighbour::{self, Answer, Hail, LINK_PROTOCOL, Side};
+use vox_core::neighbour::{self, Answer, Border, BorderChunk, Hail, LINK_PROTOCOL, Side};
 
 /// How often the dialler pings, and how long without hearing from the far end counts as down.
 const PING_EVERY: Duration = Duration::from_secs(5);
@@ -41,8 +42,86 @@ const AFTER_REFUSAL: Duration = Duration::from_secs(5);
 /// long a name found is trusted before it is looked up again.
 const LOOKUP_EVERY: Duration = Duration::from_secs(5);
 const LOOKUP_KEPT: Duration = Duration::from_secs(30);
-/// How often the link task looks at its links.
+/// How often the link task looks at its links (and sends what the world queued).
 const STEP: Duration = Duration::from_millis(50);
+/// The most borders queued for one neighbour. Each may be up to 4 MiB, so the queue is kept short;
+/// past this the oldest is dropped (a neighbour that stays away must not fill memory).
+const OUTBOX_MOST: usize = 256;
+/// The most bytes queued for one neighbour, borders' data included. Past this the oldest go too.
+const OUTBOX_BYTES: usize = 16 << 20;
+/// The data one border may carry: a message's cap less a margin for its own encoding, so a border
+/// split by [`split_border`] always fits a link message.
+const BORDER_BYTES: usize = neighbour::MAX_BORDER_MESSAGE - (64 << 10);
+/// What a chunk costs in a border beyond its data (its key, version and length).
+const CHUNK_OVERHEAD: usize = 32;
+/// The most border bytes one neighbour may send this world in one [`BORDER_WINDOW`]. A healthy
+/// neighbour sends its edits only, so this is far above what a busy edge makes; a neighbour past it
+/// is sending more than the margins can hold, and its borders are dropped until the window passes.
+const BORDER_IN_BYTES: usize = 16 << 20;
+/// The window [`BORDER_IN_BYTES`] is counted over.
+const BORDER_WINDOW: Duration = Duration::from_secs(10);
+
+/// The bytes a border takes, as the outbox counts them.
+fn border_size(b: &Border) -> usize {
+    b.chunks.iter().map(|c| c.data.len() + CHUNK_OVERHEAD).sum()
+}
+
+/// What one neighbour has sent this world in the current window (see [`admit`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct Budget {
+    start: Option<Instant>,
+    bytes: usize,
+    refused: u64,
+}
+
+/// Counts a border of `bytes` from a neighbour against its budget at `now`. Admitted: it is counted,
+/// and `Ok`. Refused (the window's bytes would pass [`BORDER_IN_BYTES`]): `Err` with whether it is
+/// the first refusal in this window, so the caller logs once per window, not per border. A window
+/// that has run its full length starts afresh with nothing counted.
+fn admit(b: &mut Budget, now: Instant, bytes: usize) -> Result<(), bool> {
+    let fresh = b.start.is_none_or(|s| now.duration_since(s) >= BORDER_WINDOW);
+    if fresh {
+        *b = Budget { start: Some(now), bytes: 0, refused: 0 };
+    }
+    if b.bytes.saturating_add(bytes) > BORDER_IN_BYTES {
+        b.refused += 1;
+        return Err(b.refused == 1);
+    }
+    b.bytes += bytes;
+    Ok(())
+}
+
+/// Splits edited chunks into borders a link message can carry: at most [`neighbour::MAX_BORDER_CHUNKS`]
+/// chunks and [`BORDER_BYTES`] each. A chunk too big for any border is left out, with a log.
+pub(crate) fn split_border(from: [i32; 2], chunks: Vec<BorderChunk>) -> Vec<Border> {
+    let mut out = Vec::new();
+    let mut cur: Vec<BorderChunk> = Vec::new();
+    let mut bytes = 0usize;
+    for c in chunks {
+        let size = c.data.len() + CHUNK_OVERHEAD;
+        if size > BORDER_BYTES {
+            eprintln!("a chunk of {} bytes is too big for a border and was left out", c.data.len());
+            continue;
+        }
+        if !cur.is_empty() && (cur.len() >= neighbour::MAX_BORDER_CHUNKS || bytes + size > BORDER_BYTES) {
+            out.push(Border { from, chunks: std::mem::take(&mut cur) });
+            bytes = 0;
+        }
+        bytes += size;
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        out.push(Border { from, chunks: cur });
+    }
+    out
+}
+
+/// The borders queued for one neighbour, each with its bytes (see [`OUTBOX_BYTES`]).
+#[derive(Default)]
+struct Queue {
+    items: VecDeque<(Border, usize)>,
+    bytes: usize,
+}
 
 /// A world this one meets: its id when known (an atlas tile), or a status page that names it
 /// (a doorway's url may be an alias, such as a port), and where its `/link` answers.
@@ -103,6 +182,8 @@ pub struct Neighbour {
     /// this world dials it (its id sorts after ours); otherwise it dials us
     pub dials: bool,
     pub linked: bool,
+    /// borders received from it over its link since this world started
+    pub borders_in: u64,
 }
 
 #[derive(Debug, Default)]
@@ -111,6 +192,7 @@ struct Entry {
     linked: bool,
     /// which link set `linked` (a listener that ends late mustn't mark a newer link down)
     link: u64,
+    borders_in: u64,
 }
 
 /// This world's neighbours and which are linked, shared by the link task, the `/link` handler
@@ -120,17 +202,77 @@ pub(crate) struct Links {
     /// None: no links (no world secret, or nowhere to dial from)
     pub secret: Option<String>,
     table: Mutex<BTreeMap<String, Entry>>,
+    /// the borders queued for each neighbour, sent when its link is up
+    outbox: Mutex<HashMap<String, Queue>>,
+    /// the borders each neighbour has sent in the current window (see [`admit`])
+    budgets: Mutex<HashMap<String, Budget>>,
     next: AtomicU64,
 }
 
 impl Links {
     pub fn new(world: String, secret: Option<String>) -> Links {
-        Links { world, secret, table: Mutex::new(BTreeMap::new()), next: AtomicU64::new(1) }
+        Links { world, secret, table: Mutex::new(BTreeMap::new()), outbox: Mutex::default(), budgets: Mutex::default(), next: AtomicU64::new(1) }
     }
 
     pub fn list(&self) -> Vec<Neighbour> {
         let t = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        t.iter().map(|(w, e)| Neighbour { world: w.clone(), dials: e.dials, linked: e.linked }).collect()
+        t.iter().map(|(w, e)| Neighbour { world: w.clone(), dials: e.dials, linked: e.linked, borders_in: e.borders_in }).collect()
+    }
+
+    /// Queue `b` for neighbour `to`, sent over its link as soon as it is up. False when `to` is
+    /// not a neighbour now (nothing is queued for a world we don't link to).
+    pub fn send_border(&self, to: &str, b: Border) -> bool {
+        let known = self.table.lock().unwrap_or_else(|e| e.into_inner()).contains_key(to);
+        if !known {
+            return false;
+        }
+        let size = border_size(&b);
+        let mut o = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        let q = o.entry(to.to_string()).or_default();
+        // the oldest go first, past the count or the bytes
+        while !q.items.is_empty() && (q.items.len() >= OUTBOX_MOST || q.bytes + size > OUTBOX_BYTES) {
+            if let Some((_, old)) = q.items.pop_front() {
+                q.bytes -= old;
+            }
+            eprintln!("{}: the border queue to {to} is full; dropped its oldest", self.world);
+        }
+        q.bytes += size;
+        q.items.push_back((b, size));
+        true
+    }
+
+    /// The next border queued for `to`, if any.
+    fn next_border(&self, to: &str) -> Option<Border> {
+        let mut o = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        let q = o.get_mut(to)?;
+        let (b, size) = q.items.pop_front()?;
+        q.bytes -= size;
+        Some(b)
+    }
+
+    /// May a border `b` from neighbour `from` reach the world now? Refused ones are dropped, which
+    /// the world only learns of as missing chunks. They come back when the neighbour next sends its
+    /// margin: on a link-up (each side sends its margins when a link comes up), or when it edits
+    /// them again. A link that stays up is not resynced by the window passing.
+    fn admit_border(&self, from: &str, b: &Border) -> bool {
+        let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        match admit(budgets.entry(from.to_string()).or_default(), Instant::now(), border_size(b)) {
+            Ok(()) => true,
+            Err(first) => {
+                if first {
+                    eprintln!("{}: {from} sent more than {} MiB of borders in {}s; the rest are dropped until the window passes", self.world, BORDER_IN_BYTES >> 20, BORDER_WINDOW.as_secs());
+                }
+                false
+            }
+        }
+    }
+
+    /// A border came in from `from` over its link.
+    fn heard_border(&self, from: &str) {
+        let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = t.get_mut(from) {
+            e.borders_in += 1;
+        }
     }
 
     /// The neighbours now: new ones are added (not linked), gone ones forgotten.
@@ -143,6 +285,11 @@ impl Links {
             next.insert(id, Entry { dials, ..e });
         }
         *t = next;
+        // a gone neighbour's queue and budget go with it
+        let mut o = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        o.retain(|id, _| t.contains_key(id));
+        let mut b = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        b.retain(|id, _| t.contains_key(id));
     }
 
     /// May `from` dial us? Only a neighbour whose id sorts before ours: one link per pair.
@@ -184,6 +331,14 @@ fn nonce() -> Option<[u8; 32]> {
 
 fn binary(m: &Answer) -> Message {
     Message::Binary(neighbour::encode(m).into())
+}
+
+/// Tell the world something a link brought. Never waits: the link task must keep answering its
+/// far end, so a full queue drops the message (with a log).
+fn tell(me: &str, world: &mpsc::Sender<crate::Event>, ev: crate::Event) {
+    if let Err(mpsc::error::TrySendError::Full(_)) = world.try_send(ev) {
+        eprintln!("{me}: the world's queue is full; dropped a message from a neighbour");
+    }
 }
 
 /// The listening end of a link (`GET /link`): check the hail, prove ourselves, check the
@@ -235,7 +390,14 @@ pub(crate) async fn listen(links: Arc<Links>, world: mpsc::Sender<crate::Event>,
     let mut next_hail = async || -> Option<Result<Hail, String>> {
         loop {
             match tokio::time::timeout(HANDSHAKE_WITHIN, stream.next()).await.ok()?? {
-                Ok(Message::Binary(b)) => return Some(neighbour::decode_hail(&b)),
+                Ok(Message::Binary(b)) => {
+                    // refused before it is decoded: nothing this long is a hail, and no border is sent
+                    // before the link is proved
+                    if b.len() > neighbour::MAX_LINK_MESSAGE {
+                        return Some(Err(format!("a message of {} bytes before the link is proved", b.len())));
+                    }
+                    return Some(neighbour::decode_hail(&b));
+                }
                 Ok(Message::Close(_)) | Err(_) => return None,
                 Ok(_) => {}
             }
@@ -248,6 +410,7 @@ pub(crate) async fn listen(links: Arc<Links>, world: mpsc::Sender<crate::Event>,
             }
             (from, nonce)
         }
+        Some(Err(why)) => return refuse(&mut sink, "", why).await,
         _ => return refuse(&mut sink, "", "say hello first".into()).await,
     };
     if !links.listens_for(&from) {
@@ -271,18 +434,37 @@ pub(crate) async fn listen(links: Arc<Links>, world: mpsc::Sender<crate::Event>,
     }
     let Some(n) = links.up(&from) else { return };
     eprintln!("{me}: linked with {from}");
+    tell(&me, &world, crate::Event::LinkUp { id: from.clone() });
     let mut heard = Instant::now();
     loop {
         if world.is_closed() || heard.elapsed() > SILENT {
             break;
         }
-        match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
+        // what the world queued for this neighbour goes out first
+        let mut gone = false;
+        while let Some(b) = links.next_border(&from) {
+            if sink.send(binary(&Answer::Border(b))).await.is_err() {
+                gone = true;
+                break;
+            }
+        }
+        if gone {
+            break;
+        }
+        match tokio::time::timeout(STEP, stream.next()).await {
             Err(_) => {}
             Ok(Some(Ok(Message::Binary(b)))) => match neighbour::decode_hail(&b) {
                 Ok(Hail::Ping { t }) => {
                     heard = Instant::now();
                     if sink.send(binary(&Answer::Pong { t })).await.is_err() {
                         break;
+                    }
+                }
+                Ok(Hail::Border(border)) => {
+                    heard = Instant::now();
+                    if links.admit_border(&from, &border) {
+                        links.heard_border(&from);
+                        tell(&me, &world, crate::Event::Border { from: from.clone(), border });
                     }
                 }
                 // nothing else is spoken once linked
@@ -338,7 +520,7 @@ impl Dialler {
 
     /// Handle what has arrived and ping when due. Returns Some(why) when the link should be
     /// dropped and dialled again after [`AFTER_REFUSAL`].
-    fn step(&mut self, links: &Links, id: &str, secret: &str, clock: Instant) -> Option<String> {
+    fn step(&mut self, links: &Links, world: &mpsc::Sender<crate::Event>, id: &str, secret: &str, clock: Instant) -> Option<String> {
         let me = &links.world;
         for ev in self.link.drain() {
             match ev {
@@ -350,6 +532,10 @@ impl Dialler {
                 }
                 vox_link::Event::Status(_) => self.lost(links, id),
                 vox_link::Event::Data(b, _) => {
+                    // before the link is up an answer is short; checked before it is decoded
+                    if !matches!(self.phase, Phase::Linked(_)) && b.len() > neighbour::MAX_LINK_MESSAGE {
+                        return Some(format!("a {}-byte answer before the link is up", b.len()));
+                    }
                     let answer = match neighbour::decode_answer(&b) {
                         Ok(a) => a,
                         Err(e) => return Some(format!("a garbled answer ({e})")),
@@ -367,10 +553,17 @@ impl Dialler {
                         (Answer::Linked, Phase::Proved) => {
                             let Some(n) = links.up(id) else { return Some("no longer a neighbour".into()) };
                             eprintln!("{me}: linked with {id}");
+                            tell(me, world, crate::Event::LinkUp { id: id.to_string() });
                             self.phase = Phase::Linked(n);
                             self.pinged = Instant::now();
                         }
                         (Answer::Pong { .. }, Phase::Linked(_)) => {}
+                        (Answer::Border(border), Phase::Linked(_)) => {
+                            if links.admit_border(id, &border) {
+                                links.heard_border(id);
+                                tell(me, world, crate::Event::Border { from: id.to_string(), border });
+                            }
+                        }
                         (Answer::Bye { why }, _) => return Some(why),
                         (a, _) => return Some(format!("{a:?} out of turn")),
                     }
@@ -380,6 +573,11 @@ impl Dialler {
         }
         if self.phase != Phase::Away && self.heard.elapsed() > SILENT {
             return Some("silent".into());
+        }
+        if matches!(self.phase, Phase::Linked(_)) {
+            while let Some(b) = links.next_border(id) {
+                self.link.send(neighbour::encode(&Hail::Border(b)));
+            }
         }
         if matches!(self.phase, Phase::Linked(_)) && self.pinged.elapsed() >= PING_EVERY {
             self.pinged = Instant::now();
@@ -473,7 +671,7 @@ pub(crate) async fn keep_links(links: Arc<Links>, plan: watch::Receiver<Vec<Targ
         }
         let mut dropped = Vec::new();
         for (id, d) in dialling.iter_mut() {
-            if let Some(why) = d.step(&links, id, &secret, clock) {
+            if let Some(why) = d.step(&links, &world, id, &secret, clock) {
                 d.lost(&links, id);
                 eprintln!("{}: link to {id} refused: {why}", links.world);
                 dropped.push(id.clone());
@@ -532,5 +730,47 @@ mod tests {
     #[test]
     fn nonces_differ() {
         assert_ne!(nonce().unwrap(), nonce().unwrap());
+    }
+
+    /// A border of `n` bytes of data (one chunk, with its overhead counted by `border_size`).
+    fn border_of(n: usize) -> Border {
+        Border { from: [0, 1], chunks: vec![BorderChunk { key: [0, 0, 0], version: 0, data: vec![0; n - CHUNK_OVERHEAD] }] }
+    }
+
+    #[test]
+    fn a_window_admits_up_to_its_budget_then_refuses() {
+        let t0 = Instant::now();
+        let mut b = Budget::default();
+        let half = BORDER_IN_BYTES / 2;
+        assert_eq!(admit(&mut b, t0, half), Ok(()));
+        assert_eq!(admit(&mut b, t0, half), Ok(()), "exactly the budget is admitted");
+        assert_eq!(admit(&mut b, t0, 1), Err(true), "the first refusal in a window is marked");
+        assert_eq!(admit(&mut b, t0 + Duration::from_secs(9), 1), Err(false), "still the same window");
+        assert_eq!(b.bytes, BORDER_IN_BYTES, "refused borders are not counted");
+    }
+
+    #[test]
+    fn a_full_window_starts_afresh() {
+        let t0 = Instant::now();
+        let mut b = Budget::default();
+        assert_eq!(admit(&mut b, t0, BORDER_IN_BYTES), Ok(()));
+        assert!(admit(&mut b, t0 + Duration::from_secs(9), 1).is_err());
+        // ten seconds on, the count is back to nothing, and the first refusal is marked again
+        assert_eq!(admit(&mut b, t0 + BORDER_WINDOW, 1), Ok(()));
+        assert_eq!(b.bytes, 1);
+        assert_eq!(admit(&mut b, t0 + BORDER_WINDOW, BORDER_IN_BYTES), Err(true));
+    }
+
+    #[test]
+    fn a_neighbour_over_its_budget_does_not_use_up_another() {
+        let l = Links::new("atlas-earth-1-0".into(), Some("s".into()));
+        l.set(["atlas-earth-0-0".to_string(), "atlas-earth-2-0".to_string()].into_iter());
+        let big = border_of(BORDER_IN_BYTES / 2 + 1);
+        assert!(l.admit_border("atlas-earth-0-0", &big));
+        assert!(!l.admit_border("atlas-earth-0-0", &big), "over the window's budget");
+        assert!(l.admit_border("atlas-earth-2-0", &big), "the other neighbour has its own budget");
+        // a neighbour that goes is forgotten, with its count
+        l.set(["atlas-earth-2-0".to_string()].into_iter());
+        assert!(!l.budgets.lock().unwrap().contains_key("atlas-earth-0-0"));
     }
 }

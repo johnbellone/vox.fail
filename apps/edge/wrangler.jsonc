@@ -5,6 +5,8 @@
 //   bunx wrangler deploy    builds deploy/docker/Dockerfile (needs Docker), pushes the image to
 //                           Cloudflare's registry, and deploys; releases do this (release.yml)
 //
+// The R2 bucket vox-dl (the launcher's downloads under /dl/, bound as DL; docs/design/launcher.md).
+//
 // Secrets (deploy/cloudflare-setup.sh sets them): VOX_WORLD_SECRET, VOX_DISCORD_CLIENT_ID,
 // VOX_DISCORD_CLIENT_SECRET, VOX_STEAM_KEY, VOX_GITHUB_TOKEN, VOX_DIRECTORY_KEY, LITESTREAM_ACCESS_KEY_ID,
 // LITESTREAM_SECRET_ACCESS_KEY.
@@ -22,9 +24,13 @@
     // the Worker decides what's a file and what goes to the servers
     "run_worker_first": true
   },
+  // DL: the launcher's downloads and the content packs' files, at /dl/; PACKS: the signed packs,
+  // at /packs/ (deploy/cloudflare-setup.sh makes the buckets; signed-packs.md R7)
+  "r2_buckets": [
+    { "binding": "DL", "bucket_name": "vox-dl" },
+    { "binding": "PACKS", "bucket_name": "vox-packs" }
+  ],
   "durable_objects": { "bindings": [{ "name": "SERVERS", "class_name": "VoxServers" }] },
-  // the signed packs, served at /packs/ (deploy/cloudflare-setup.sh makes the bucket; signed-packs.md R7)
-  "r2_buckets": [{ "binding": "PACKS", "bucket_name": "vox-packs" }],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["VoxServers"] }],
   "containers": [
     {

@@ -3,46 +3,50 @@
 A Vox world is a shared block space. What people build in it stays. You can walk between
 worlds through portals.
 
-## The Void
+## Limbo
 
-The Void is the first world. It is an ethereal, flat, luminous space: a pale polished floor,
-25 km across, going on into a bright haze, with three moons faint in the light. There is room
-to build almost anywhere. You arrive in a circle of pale pillars with glowing tops.
+Limbo is the white place you wait in before you spawn. Its floor and sky are the same white, with
+no horizon, and nothing stands there. You can't build there.
 
-- To the north stands the **First Gate**, a lone doorway. It leads to the yard.
-- To the west is the black **Ember Door**. It leads to the islands.
-- To the east is the **Tide Door**. It leads to the Dark Sea.
-- To the south is the **Low Door**. It leads into the Crypt, a dungeon for raid parties: each party
-  gets its own copy.
+You come here when you join the game, when you fall out of a world, and when you pick **Respawn**
+in the pause menu. After 5 seconds you may respawn: press Jump, which the screen
+shows. After 60 seconds you go on by yourself. From here you go to the station in orbit, the Hub.
 
-Far off in the haze there is a stair to nowhere, some monoliths and empty doorframes.
+## Home, the planet
 
-## The yard
+Home is a planet of 200 by 200 tiles, each 256 m across. It wraps east to west, and it has ice at
+its north and south ends. You come down to it from the station.
 
-The yard is the world on port 7781. Its sky is the earth sky: sun, clouds and stars. On earth
-the time of day can change. An echo of the yard shows through the First Gate in the Void.
+The yard is its first place, on port 7781. Its sky is the earth sky: sun, clouds and stars. On
+earth the time of day can change. The yard's doorway goes up to the station, to the
+Hub's Planet Gate. The Planet Gate leads back down to the yard, to just inside that doorway.
+
+The Crypt's gate is on the planet too, about 50 m from the yard, on the same ground. It is a small
+stone doorway on a cobblestone pad.
 
 ## The islands
 
 The islands are the old floating islands in dark fog, on port 7782. The sky has three veiled
-moons. The Ember Door in the Void leads here.
+moons. The Ember Gate in the Hub leads here, and the Pale Door on the plaza leads back up to the
+station.
 
 ## The Dark Sea
 
 Black water under a gale, rolling in big swells, on port 7783. You arrive on the Landing, with the
-Tide Door back to the Void and the **Sky Door** up to orbit. A lantern-lit pier runs north to the
+**Sky Door** up to the station in orbit. A lantern-lit pier runs north to the
 lighthouse, and stacks of basalt, an arch and a wreck stand out of the sea.
 
 ## Orbit
 
 A station 250 km above the planet, on port 7784, with a black sky, hard sunlight and light
-gravity. You arrive in the Hub under its glass dome, where the **Down Gate** leads back to the
-Dark Sea. A truss runs east and west with solar wings, and a lander is docked to the north.
+gravity. You arrive in the Hub under its glass dome, from Limbo. The **Down Gate** leads to the
+Dark Sea, and the **Ember Gate** to the islands. The **Planet Gate**, on the Hub's north side, leads down to
+the yard on the planet. A truss runs east and west with solar wings, and a lander is docked to the north.
 
 ## The Crypt
 
-The Crypt is a dungeon behind the Low Door in the Void. Your raid party's leader starts a raid on
-it, and the party walks in through the Low Door to its own copy, which nobody else can enter. The
+The Crypt is a dungeon for raid parties. Its entrance is the Crypt's gate on the planet, near the yard (see Home above). Your raid party's leader starts a raid on it, and each party gets its own copy, which
+nobody else can enter. The
 raid is won when one of you reaches the altar. A copy is gone an hour later, or once it has been
 empty for five minutes.
 

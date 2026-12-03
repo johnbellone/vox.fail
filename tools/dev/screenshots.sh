@@ -6,9 +6,12 @@
 # Usage: tools/dev/screenshots.sh [out folder, docs/screenshots] [shot names...]
 #   e.g. tools/dev/screenshots.sh docs/screenshots sea      (just the sea)
 #
-# Each shot is a fresh world from its level file (a scratch database, thrown away), the
-# client's screenshot mode (bins/vox-client/src/lib.rs, `screenshot`) and the control page's
-# `world:` commands for the view. Without a GPU, run it under Mesa's software Vulkan the way
+# Each shot is a fresh world (a scratch database, thrown away), the client's screenshot mode
+# (bins/vox-client/src/lib.rs, `screenshot`) and the control page's `world:` commands for the
+# view. Hand-built worlds run on their own vox-server from their level file; the planet (home),
+# Limbo and the station run together on one vox-host from their world folders (data/worlds/), the
+# way vox.fail runs them, so doorways and the fall between them work. Host shots keep the hour
+# at VOX_TIME (default 11), since the planet's own clock follows the wall clock. Without a GPU, run it under Mesa's software Vulkan the way
 # the visual tests do (see .github/workflows/visual.yml).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -17,13 +20,17 @@ out="${1:-docs/screenshots}"
 shift || true
 want=" $* "
 
-# name | level | seconds after the world is drawn | commands, `;` between them
+# name | level, or host:<port> for a world of the host | seconds after the world is drawn |
+# commands, `;` between them
 shots=(
-  "void|void|3|goto:0:0:-22;look:0:0"                      # a portal: the yard on its far side
+  "gate|host:7784|4|goto:0:0:-6;look:0:-4"                 # the Planet Gate: the yard on its far side
   "sea|sea|3|time:20.5"                                    # the pier's fires over the swell
   "islands|islands|3|look:90:-5"                           # a doorway among the floating islands
-  "yard|yard|3|time:10;camera:behind;zoom:9"               # a character at home
-  "orbit|orbit|3|goto:80:0:2;look:0:-35"                   # the planet from the station's truss
+  "yard|host:7781|6|camera:behind;zoom:9"                  # a character at home, on the planet
+  "home|host:7781|10|goto:-200:70:-100;look:300:-8"         # the planet's generated land round the yard: meadow, birch and oak
+  "orbit|host:7784|4|goto:0:-400:0;look:0:-30"             # the planet from just below the station
+  "fall|host:7784|4|goto:0:-31800:0;look:0:-20"            # 2 km above home, falling from the station
+  "limbo|host:7780|3|look:0:-10"                           # Limbo, where you wait to spawn
 )
 
 # SHOTS (one shot a line, in the same form) replaces the list: for trying out views
@@ -31,10 +38,22 @@ if [[ -n "${SHOTS:-}" ]]; then
   mapfile -t shots <<<"$SHOTS"
 fi
 
-cargo build --release -p vox-server -p vox-client
+cargo build --release -p vox-server -p vox-host -p vox-client
 mkdir -p "$out"
 scratch="$(mktemp -d)"
-trap 'rm -rf "$scratch"' EXIT
+host=""
+trap '[[ -n "$host" ]] && kill -INT "$host" 2>/dev/null; rm -rf "$scratch"' EXIT
+
+# one vox-host for every host shot, started when the first one is wanted
+host_port=7798
+start_host() {
+  [[ -n "$host" ]] && return
+  mkdir -p "$scratch/host"
+  ./target/release/vox-host --listen "127.0.0.1:$host_port" --data "$scratch/host" --no-snapshots --trust-moves \
+    --limbo :7780 --world limbo@7780 --world home@7781 --world orbit@7784 >"$scratch/host.log" 2>&1 &
+  host=$!
+  sleep 3
+}
 
 port=7799
 for shot in "${shots[@]}"; do
@@ -42,18 +61,27 @@ for shot in "${shots[@]}"; do
   if [[ "$want" != "  " && "$want" != *" $name "* ]]; then
     continue
   fi
-  port=$((port + 1))
-  ./target/release/vox-server --listen "127.0.0.1:$port" --name "$level" --db "$scratch/$name.db" \
-    --seed "data/levels/$level.json" --no-snapshots --trust-moves >"$scratch/$name.server.log" 2>&1 &
-  server=$!
-  sleep 1
+  server=""
+  if [[ "$level" == host:* ]]; then
+    start_host
+    url="ws://127.0.0.1:$host_port/w/${level#host:}/ws"
+  else
+    port=$((port + 1))
+    ./target/release/vox-server --listen "127.0.0.1:$port" --name "$level" --db "$scratch/$name.db" \
+      --seed "data/levels/$level.json" --no-snapshots --trust-moves >"$scratch/$name.server.log" 2>&1 &
+    server=$!
+    sleep 1
+    url="ws://127.0.0.1:$port/ws"
+  fi
   echo "shot $name ($level)"
-  if ! VOX_SCREENSHOT="$out/$name.png" VOX_SCREENSHOT_AFTER="$after" VOX_SCREENSHOT_DO="$cmds" VOX_SCREENSHOT_CLEAN=1 VOX_SCREENSHOT_SIZE=960x540 \
-    timeout 600 ./target/release/vox-client --world "ws://127.0.0.1:$port/ws" --name Visitor >"$scratch/$name.client.log" 2>&1; then
+  if ! VOX_TIME="${VOX_TIME:-11}" VOX_SCREENSHOT="$out/$name.png" VOX_SCREENSHOT_AFTER="$after" VOX_SCREENSHOT_DO="$cmds" VOX_SCREENSHOT_CLEAN=1 VOX_SCREENSHOT_SIZE=960x540 \
+    timeout 600 ./target/release/vox-client --world "$url" --name Visitor --no-intro >"$scratch/$name.client.log" 2>&1; then
     echo "  the client failed; its last lines:" >&2
     tail -n 20 "$scratch/$name.client.log" >&2
   fi
-  kill -INT "$server" 2>/dev/null || true
-  wait "$server" 2>/dev/null || true
+  if [[ -n "$server" ]]; then
+    kill -INT "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
+  fi
   [[ -s "$out/$name.png" ]] && echo "  $out/$name.png" || echo "  no picture for $name" >&2
 done

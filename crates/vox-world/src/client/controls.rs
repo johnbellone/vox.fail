@@ -2,16 +2,26 @@
 
 use super::*;
 use vox_core::body::{Body, Occupancy, PLAYER_HALF, push_apart};
+use vox_core::moves::Falling;
 use vox_core::shape::Box16;
 use vox_core::world::Cell;
 
 /// One full cube: the boxes of a solid cell with no shape (and of a prop or a trunk cell).
 const FULL_CUBE: &[Box16] = &[Box16::FULL];
 
-/// Vertical speed after one step of gravity, in blocks a second, never falling faster than
-/// `vox_core::moves::TERMINAL_FALL` (the server refuses falls faster than MAX_FALL).
-fn fall_step(vy: f32, gravity: f32, dt: f32, size: f32) -> f32 {
-    (vy - GRAVITY * gravity / size * dt).max(-vox_core::moves::TERMINAL_FALL / size)
+/// How a body falls in water: no faster than [`WATER_FALL`] (a sinking pace), so a fall from
+/// the sky into the sea ends in the sea, not on its floor at full speed.
+const WATER_FALL: f32 = 4.0;
+fn water_falling(f: Falling) -> Falling {
+    Falling { terminal: f.terminal.min(WATER_FALL), ..f }
+}
+
+/// Vertical speed after one step of gravity, in blocks a second, never falling faster than the
+/// world's terminal speed. The world's `falling` is the same one the server's move check uses
+/// (its `max_fall` is above the terminal speed, so a fall here is always accepted there).
+/// `biome_gravity` is the biome's factor on gravity (`vox_core::biome::Rules::gravity`).
+fn fall_step(vy: f32, falling: Falling, biome_gravity: f32, dt: f32, size: f32) -> f32 {
+    (vy - falling.gravity * biome_gravity / size * dt).max(-falling.terminal / size)
 }
 
 /// The optional resources the walk reads: the wheels, the prop cells, the plant cells, the
@@ -80,6 +90,18 @@ fn walk_boxes<'a, B: Fn(Cell) -> Option<&'a [Box16]> + 'a>(body: &Body, blocks: 
     }
 }
 
+/// Whether a pointer may target `cell` (and so break it, build against it, or outline it). The server
+/// refuses an edit outside the world's bounds (`Why::Outside`), and on a planet tile the ground past
+/// them is the neighbouring tile's, which you walk on but do not build in: no target there.
+pub(crate) fn may_target(bounds: vox_core::Bounds, cell: Cell) -> bool {
+    bounds.contains(cell)
+}
+
+/// The cell a block goes in when placed on the face `h` shows: the cell past its own, along its normal.
+fn placed_cell(h: Hit) -> Cell {
+    [h.cell[0] + h.normal[0], h.cell[1] + h.normal[1], h.cell[2] + h.normal[2]]
+}
+
 /// The push (blocks a second, horizontal) the other players give `me` (id `my_id`): each one's
 /// `push_apart`, summed and capped at [`PUSH_MAX`]. Positions are in blocks. The lower id breaks
 /// a tie when two stand on the same spot, so they part instead of moving together.
@@ -108,7 +130,7 @@ fn push_from_others(me: [f32; 3], my_id: u32, others: &[(u32, [f32; 3])]) -> [f3
 /// click (or holding it) walks to the point under the mouse, the wheel zooms, Q and E turn the
 /// view, right click builds where the mouse points, Shift + right click takes a block away.
 /// Behind camera (V switches): the mouse looks round once captured and the crosshair builds.
-#[allow(clippy::too_many_arguments)]
+///
 /// Walking, looking and building, from [`crate::input::Actions`] (keyboard and mouse or a
 /// gamepad, whichever is in use). Held break and place repeat, as in a creative world.
 #[allow(clippy::too_many_arguments)]
@@ -447,16 +469,20 @@ pub fn controls(
         let others: Vec<(u32, [f32; 3])> = w.others_at().into_iter().map(|(id, p)| (id, p.to_array())).collect();
         push_from_others(w.body.pos, w.you.unwrap_or(u32::MAX), &others)
     };
+    // water slows a fall (ADR 0004 decision 9): in a liquid the fall is held to a sinking pace
+    let feet = w.body.pos.map(|v| v.floor() as i32);
+    let in_water = w.is_liquid(w.view.get([feet[0], feet[1] + 1, feet[2]])) || w.is_liquid(w.view.get(feet));
+    let falling = if in_water { water_falling(w.falling) } else { w.falling };
     for _ in 0..steps {
         let mut vel = dir * speed * slow + Vec3::new(push[0], 0.0, push[1]);
         if w.fly {
             vel.y = (up as i32 - down as i32) as f32 * fly_speed / size;
         } else {
             if w.grounded && std::mem::take(&mut jump) {
-                w.vy = (2.0 * GRAVITY * JUMP_HEIGHT).sqrt() / size;
+                w.vy = (2.0 * w.falling.gravity * JUMP_HEIGHT).sqrt() / size;
             }
             // a jump leaves the ground as fast anywhere, so where gravity is light it goes higher
-            w.vy = fall_step(w.vy, rules.gravity, dt, size);
+            w.vy = fall_step(w.vy, falling, rules.gravity, dt, size);
             vel.y = w.vy;
         }
         let step = if w.grounded && !w.fly { vox_core::body::STEP_UP } else { 0.0 };
@@ -492,6 +518,8 @@ pub fn controls(
     if !view_on {
         w.edge_check();
     }
+    // asked the way down and not answered yet: hold the fall above the reset below
+    w.hold_for_answer();
     if !view_on && w.body.pos[1] < w.view.confirmed.bounds.lo[1] as f32 - vox_core::in_blocks(10.0) {
         w.body.pos = w.spawn;
         w.vy = 0.0;
@@ -549,6 +577,7 @@ pub fn controls(
         let start = cam + f * (head - cam).dot(f).max(0.0);
         ray::raycast_shaped(pick_boxes(&w, pal), start.to_array(), f.to_array(), REACH + vox_core::in_blocks(2.0)).filter(in_reach)
     };
+    w.target = w.target.filter(|h| may_target(w.view.confirmed.bounds, h.cell));
     if let Some(h) = w.target {
         if remove {
             // edit mode's brush breaks by a fill; otherwise the block is edited as it always was
@@ -561,13 +590,15 @@ pub fn controls(
             if place_press {
                 w.use_block(h.cell);
             }
+        } else if place && !may_target(w.view.confirmed.bounds, placed_cell(h)) {
+            // a block there would be past the bounds: the server refuses it, so none is offered
         } else if place && !edit && w.hand_prop.is_some() {
             // a prop in your hand: put it down on the face you point at, facing you
-            let c = [h.cell[0] + h.normal[0], h.cell[1] + h.normal[1], h.cell[2] + h.normal[2]];
+            let c = placed_cell(h);
             let yaw = prop_yaw(w.yaw);
             w.put_prop(c, yaw);
         } else if place {
-            let c = [h.cell[0] + h.normal[0], h.cell[1] + h.normal[1], h.cell[2] + h.normal[2]];
+            let c = placed_cell(h);
             // a shape family in hand builds the variant it chooses for the way you face and where
             // you hit; the base when the palette has no such variant. The editor's Blocks tool
             // keeps the page's choice.
@@ -750,8 +781,19 @@ impl BuildRepeat {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn water_holds_a_fall_to_a_sinking_pace() {
+        let f = super::water_falling(Falling::default());
+        let mut vy = -60.0 / 0.25;
+        for _ in 0..10 {
+            vy = super::fall_step(vy, f, 1.0, 0.05, 0.25);
+        }
+        assert!(vy >= -super::WATER_FALL / 0.25 - 1e-3, "{vy}");
+    }
+
     use super::*;
     use crate::editor::bridge::Tool;
+    use vox_core::moves::Moves;
     use vox_core::body::PLAYER_HEIGHT;
 
     #[test]
@@ -793,6 +835,27 @@ mod tests {
         assert!(on.on_ground_shaped(walk_boxes(&on, at, &no_props, &no_trunks)));
         on.pos[0] = 20.5;
         assert!(!on.on_ground_shaped(walk_boxes(&on, at, &no_props, &no_trunks)));
+    }
+
+    #[test]
+    fn a_way_down_asked_holds_the_fall_a_block_above_the_bottom() {
+        let mut w = WorldClient::new(None, "Ann".into());
+        w.view.confirmed.bounds = vox_core::world::Bounds { lo: [-512, -32064, -512], hi: [512, 192, 512] };
+        w.body.pos = [0.0, -32070.0, 0.0];
+        w.vy = -480.0;
+        // asked the way down and not answered: held at a block above the bottom, the speed kept
+        w.asked_door = Some("edge:down".into());
+        w.hold_for_answer();
+        assert_eq!(w.body.pos[1], -32063.0);
+        assert_eq!(w.vy, -480.0);
+        // a fall that is not held (no ask, or another doorway) goes on past the bottom
+        w.asked_door = None;
+        w.body.pos[1] = -32070.0;
+        w.hold_for_answer();
+        assert_eq!(w.body.pos[1], -32070.0);
+        w.asked_door = Some("edge:east".into());
+        w.hold_for_answer();
+        assert_eq!(w.body.pos[1], -32070.0);
     }
 
     #[test]
@@ -888,15 +951,49 @@ mod tests {
     }
 
     #[test]
+    fn no_target_past_the_bounds_so_no_edit_is_offered_there() {
+        let b = vox_core::Bounds { lo: [0, 0, 0], hi: [4, 4, 4] };
+        assert!(may_target(b, [0, 0, 0]) && may_target(b, [3, 3, 3]));
+        // the first cell past each face, and past the bottom: the ground of the next tile
+        assert!(!may_target(b, [4, 0, 0]) && !may_target(b, [0, 4, 0]) && !may_target(b, [0, 0, 4]));
+        assert!(!may_target(b, [-1, 0, 0]) && !may_target(b, [0, -1, 0]) && !may_target(b, [0, 0, -1]));
+        // a block placed against the edge's inside face lands past the bounds, so it is refused too
+        let edge = Hit { cell: [3, 0, 0], normal: [1, 0, 0], distance: 1.0, at: [4.0, 0.5, 0.5] };
+        assert_eq!(placed_cell(edge), [4, 0, 0]);
+        assert!(!may_target(b, placed_cell(edge)));
+    }
+
+    #[test]
     fn falling_stops_at_terminal_speed() {
         let size = vox_core::BLOCK_M;
         let mut vy = 0.0;
         // 20 s of free fall in 50 ms steps: the speed levels off at the terminal fall
         for _ in 0..400 {
-            vy = fall_step(vy, 1.0, 0.05, size);
+            vy = fall_step(vy, Falling::default(), 1.0, 0.05, size);
         }
         let terminal = -vox_core::moves::TERMINAL_FALL / size;
         assert!((vy - terminal).abs() < 1e-3, "vy {vy} vs {terminal}");
+    }
+
+    #[test]
+    fn a_body_and_the_check_agree_at_a_fast_terminal_fall() {
+        let falling = Falling { gravity: 9.81, terminal: 120.0, max_fall: 130.0 };
+        let size = vox_core::BLOCK_M;
+        let spawn = [0.5, 0.0, 0.5];
+        let mut m = Moves::default();
+        m.set_falling(falling);
+        let (mut vy, mut y, mut t) = (0.0f32, 0.0f32, 100.0f64);
+        m.start([10.0, y, 0.0], t);
+        // 30 s of free fall in 50 ms body steps, with a pose every 0.1 s (10 Hz), each checked
+        for step in 1..=600 {
+            vy = fall_step(vy, falling, 1.0, 0.05, size);
+            y += vy * 0.05;
+            if step % 2 == 0 {
+                t += 0.1;
+                assert_eq!(m.check([10.0, y, 0.0], t, size, spawn), Ok(()), "pose at {t}");
+            }
+        }
+        assert!((vy * size + 120.0).abs() < 1e-3, "vy {} m/s", vy * size);
     }
 
     #[test]
@@ -905,7 +1002,7 @@ mod tests {
         let mut vy = 0.0;
         // 0.5 s of free fall: well under the terminal speed, so gravity alone sets it
         for _ in 0..10 {
-            vy = fall_step(vy, 1.0, 0.05, size);
+            vy = fall_step(vy, Falling::default(), 1.0, 0.05, size);
         }
         assert!((vy - (-22.0 * 0.5 / size)).abs() < 1e-3, "vy {vy}");
     }

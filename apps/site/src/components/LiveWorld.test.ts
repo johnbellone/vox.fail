@@ -1,20 +1,19 @@
 // The live view's decision: what the front page's list says, and whether the visitor asked.
 
 import { describe, expect, test } from "bun:test";
-import type { Worlds } from "../api/types";
+import type { WorldEntry, Worlds } from "../api/types";
 import { shouldWatch, watchTarget } from "./LiveWorld";
 
+const limbo: WorldEntry = { id: "limbo", name: "Limbo", url: "/w/limbo/ws" };
 const list: Worlds = {
-  worlds: [
-    { id: "void", name: "The Void", url: "/w/void/ws" },
-    { id: "yard", name: "The Yard", url: "/w/yard/ws" },
-  ],
+  worlds: [limbo, { id: "yard", name: "The Yard", url: "/w/yard/ws" }],
   downloads: [],
 };
 
 describe("the live view", () => {
-  test("it watches the first world the list names", () => {
-    expect(watchTarget(list)?.id).toBe("void");
+  test("it watches the first world the list names, but not Limbo", () => {
+    expect(watchTarget(list)?.id).toBe("yard");
+    expect(watchTarget({ worlds: [limbo] })?.id).toBe("limbo");
     expect(watchTarget({ worlds: [] })).toBeUndefined();
     expect(watchTarget(undefined)).toBeUndefined();
   });

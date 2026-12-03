@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -151,12 +151,38 @@ impl Directory {
         self.account(h).ok_or(no(StatusCode::UNAUTHORIZED, "sign in first"))
     }
 
+    /// A listed world's name; a tile of a planet answers with the planet's name.
     fn world_name(&self, id: &str) -> String {
-        self.0.worlds.iter().find(|w| w.id == id).map_or_else(|| id.to_string(), |w| w.name.clone())
+        self.world(id).map_or_else(|_| id.to_string(), |w| w.name.clone())
     }
 
+    /// A listed world, or a tile of a planet (an atlas with a listed tile): that listed world, so
+    /// the planet's name and currency answer for every tile.
     pub(crate) fn world(&self, id: &str) -> Res<&crate::WorldInfo> {
-        self.0.worlds.iter().find(|w| w.id == id).ok_or_else(|| bad("there's no such world"))
+        self.listed(id).or_else(|| self.planet_of(id)).ok_or_else(|| bad("there's no such world"))
+    }
+
+    fn listed(&self, id: &str) -> Option<&crate::WorldInfo> {
+        self.0.worlds.iter().find(|w| w.id == id)
+    }
+
+    /// The id whose owner and editors a world's rights are kept under. One owner and one set of
+    /// editors serve a whole planet (ADR 0008): every tile of an atlas that has a listed tile
+    /// shares that listed world's rights. A listed world keeps its own, as before. An atlas is
+    /// meant to list one tile (its landing): with two, the unlisted tiles follow the first.
+    pub(crate) fn rights_key(&self, id: &str) -> String {
+        if self.listed(id).is_some() {
+            return id.to_string();
+        }
+        self.planet_of(id).map_or_else(|| id.to_string(), |w| w.id.clone())
+    }
+
+    /// The listed world that is a tile of the same atlas as `id`, when `id` is a tile of one.
+    fn planet_of(&self, id: &str) -> Option<&crate::WorldInfo> {
+        self.0.atlases.iter().find_map(|(name, size)| {
+            vox_core::terrain::Tile::from_id(id, name, 0, *size)?;
+            self.0.worlds.iter().find(|w| vox_core::terrain::Tile::from_id(&w.id, name, 0, *size).is_some())
+        })
     }
 
     /// A world of this directory, or one of its instances: who may report and ask for tickets.
@@ -721,7 +747,9 @@ impl Directory {
             return Err(bad("a portal leads to another world"));
         }
         let to = to.as_str();
-        let there = self.world(to)?.name.clone();
+        // a doorway's destination must be listed: the world's rules find it by its listed id
+        // (a planet's other tiles are reached by walking, not by doorway)
+        let there = self.listed(to).ok_or_else(|| bad("there's no such world"))?.name.clone();
         let here = self.world_name(site.world);
         if spawn_of(db, to).is_none() {
             return Err(bad(format!("{there} hasn't been opened yet: try again once it's running")));
@@ -1036,13 +1064,15 @@ pub(crate) async fn issue_currency(State(d): State<Directory>, h: HeaderMap, Jso
     if !(1..=1_000_000_000).contains(&i.supply) {
         return Err(bad("the supply is 1 to 1,000,000,000"));
     }
+    // a planet has one currency: kept under the planet's listed world, like its owner
+    let key = d.rights_key(&i.world);
     let mut db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
     let tx = db.transaction().map_err(oops)?;
-    let owner: Option<i64> = tx.query_row("SELECT account FROM world_owners WHERE world = ?1", params![i.world], |r| r.get(0)).optional().map_err(oops)?;
+    let owner: Option<i64> = tx.query_row("SELECT account FROM world_owners WHERE world = ?1", params![key], |r| r.get(0)).optional().map_err(oops)?;
     if owner != Some(id as i64) {
         return Err(no(StatusCode::FORBIDDEN, format!("only {wname}'s owner can issue its currency")));
     }
-    let has: Option<String> = tx.query_row("SELECT code FROM currencies WHERE world = ?1", params![i.world], |r| r.get(0)).optional().map_err(oops)?;
+    let has: Option<String> = tx.query_row("SELECT code FROM currencies WHERE world = ?1", params![key], |r| r.get(0)).optional().map_err(oops)?;
     if let Some(c) = has {
         return Err(no(StatusCode::CONFLICT, format!("{wname} has its currency already ({c})")));
     }
@@ -1052,7 +1082,7 @@ pub(crate) async fn issue_currency(State(d): State<Directory>, h: HeaderMap, Jso
     spend(&tx, id, AUTH, COST_CURRENCY, &format!("issued {name} ({code}) for {wname}"))?;
     tx.execute(
         "INSERT INTO currencies (code, name, world, issuer, supply, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![code, name, i.world, id as i64, i.supply, now() as i64],
+        params![code, name, key, id as i64, i.supply, now() as i64],
     )
     .map_err(oops)?;
     mint(&tx, id, &code, i.supply, &format!("{name} issued for {wname}")).map_err(oops)?;
@@ -1073,7 +1103,8 @@ pub(crate) async fn start_raid(State(d): State<Directory>, h: HeaderMap, Json(s)
     let wname = match s.world.strip_prefix(DUNGEON) {
         Some(t) if dungeon_name(t) && d.0.instance_host.is_some() => target_name(&d, &s.world),
         Some(_) => return Err(bad("there's no such dungeon")),
-        None => d.world(&s.world)?.name.clone(),
+        // raids are on listed worlds only (a planet is raided at its listed tile)
+        None => d.listed(&s.world).ok_or_else(|| bad("there's no such world"))?.name.clone(),
     };
     let mut db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
     let tx = db.transaction().map_err(oops)?;
@@ -1111,6 +1142,11 @@ pub struct Report {
     pub level: String,
     pub spawn: [f64; 3],
     pub players: Vec<Presence>,
+    /// the packs the world requires (docs/design/content-packs.md section h), checked by
+    /// `packs::gate`. Missing from older world servers: the list the directory has stays. One the
+    /// gate refuses leaves the stored list as it was; the answer says `packs_refused`.
+    #[serde(default)]
+    pub packs: Option<Vec<crate::packs::PackReq>>,
 }
 
 #[derive(Deserialize)]
@@ -1140,6 +1176,20 @@ pub(crate) async fn report(State(d): State<Directory>, h: HeaderMap, Json(r): Js
     if last.is_some_and(|l| t - l < d.0.report_every as i64) {
         return Err(no(StatusCode::TOO_MANY_REQUESTS, "one report a minute"));
     }
+    // a list the gate refuses is not kept, and the report goes on without it: a world's presence
+    // and earnings must not stop over its pack list. The answer says why, and so does the log.
+    let mut packs_refused = None;
+    if let Some(reqs) = &r.packs {
+        match crate::packs::set_required(&d, &tx, &r.world, reqs) {
+            Ok(()) => {}
+            // the gate's own answers (malformed, not allowed); a database fault still fails the report
+            Err(ApiError(code, why)) if code == StatusCode::BAD_REQUEST || code == StatusCode::FORBIDDEN => {
+                eprintln!("vox-directory: {}'s pack list is refused: {why}", r.world);
+                packs_refused = Some(why);
+            }
+            Err(e) => return Err(e),
+        }
+    }
     tx.execute(
         "INSERT INTO world_state (world, spawn, level, reported) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(world) DO UPDATE SET spawn = ?2, level = ?3, reported = ?4",
@@ -1167,7 +1217,11 @@ pub(crate) async fn report(State(d): State<Directory>, h: HeaderMap, Json(r): Js
     }
     let finished = raids(&tx, &r.world, &wname, &here)?;
     tx.commit().map_err(oops)?;
-    Ok(Json(json!({ "players": here.len(), "earned": earned_total, "raids_finished": finished })))
+    let mut out = json!({ "players": here.len(), "earned": earned_total, "raids_finished": finished });
+    if let Some(why) = packs_refused {
+        out["packs_refused"] = json!(why);
+    }
+    Ok(Json(out))
 }
 
 /// A report from a world: `edits` blocks added net, and a minute if the player was `active` (moved
@@ -1321,9 +1375,36 @@ pub(crate) async fn objective(State(d): State<Directory>, h: HeaderMap, Json(r):
     Ok(Json(json!({ "raid": true, "won_by": present })))
 }
 
+/// Most doorway addresses a world may ask about in one rules request, and the longest of them.
+const ASKED_MAX: usize = 64;
+const ASKED_URL_MAX: usize = 512;
+/// A world that reported this long ago (s) is live: a doorway to it on another host opens.
+const LIVE_WITHIN: i64 = 180;
+
+/// A rules request's query: `urls`, the doorway addresses the world asks about, as a JSON array
+/// of strings (a query, not a body, so the request stays a GET through the edge's proxy).
+#[derive(Deserialize)]
+pub(crate) struct RulesAsk {
+    urls: Option<String>,
+}
+
+/// The doorway addresses asked about. Not a JSON array of strings, or too long for the cap, asks
+/// about none.
+fn asked_urls(json: Option<&str>) -> Vec<String> {
+    let Some(json) = json else { return Vec::new() };
+    if json.len() > ASKED_MAX * ASKED_URL_MAX * 2 {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<String>>(json)
+        .map(|urls| urls.into_iter().filter(|u| u.len() <= ASKED_URL_MAX).take(ASKED_MAX).collect())
+        .unwrap_or_default()
+}
+
 /// What a world server enforces and shows: who may build where, and the portals players
-/// opened (in the level format, `world/src/portals.rs`).
-pub(crate) async fn rules(State(d): State<Directory>, h: HeaderMap, Path(world): Path<String>) -> Res<Json<Value>> {
+/// opened (in the level format, `world/src/portals.rs`). The doorways' addresses on other hosts
+/// the world asks about (`ways`): whether the directory knows the world there (`known`: a listed
+/// world or a tile of an atlas has that way) and whether it reported lately (`live`).
+pub(crate) async fn rules(State(d): State<Directory>, h: HeaderMap, Path(world): Path<String>, Query(ask): Query<RulesAsk>) -> Res<Json<Value>> {
     d.from_world(&h)?;
     d.known_world(&world)?;
     let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -1424,9 +1505,28 @@ pub(crate) async fn rules(State(d): State<Directory>, h: HeaderMap, Path(world):
         }
     }
     // who may edit the world in the advanced editor (see `editors`)
-    let owner: Option<u64> = crate::editors::owner_of(&db, &world)?;
-    let editors = crate::editors::editor_ids(&db, &world)?;
-    Ok(Json(json!({ "plots": plots, "portals": portals, "parties": parties, "owner": owner, "editors": editors })))
+    let key = d.rights_key(&world);
+    let owner: Option<u64> = crate::editors::owner_of(&db, &key)?;
+    let editors = crate::editors::editor_ids(&db, &key)?;
+    // only addresses on other hosts: `:port` and `/path` are this host's, and the world has them
+    let t = now() as i64;
+    let mut ways = Vec::new();
+    for url in asked_urls(ask.urls.as_deref()).iter().filter(|u| !u.trim().starts_with(':') && !u.trim().starts_with('/')) {
+        let known_id = way(url).and_then(|w| match d.0.worlds.iter().find(|x| way(&x.url).as_deref() == Some(w.as_str())) {
+            Some(listed) => Some(listed.id.clone()),
+            None => d.tile(&w).then_some(w),
+        });
+        let live = match &known_id {
+            Some(id) => db
+                .query_row("SELECT reported FROM world_state WHERE world = ?1", params![id], |r| r.get::<_, i64>(0))
+                .optional()
+                .map_err(oops)?
+                .is_some_and(|reported| t - reported <= LIVE_WITHIN),
+            None => false,
+        };
+        ways.push(json!({ "url": url, "known": known_id.is_some(), "live": live }));
+    }
+    Ok(Json(json!({ "plots": plots, "portals": portals, "parties": parties, "owner": owner, "editors": editors, "ways": ways })))
 }
 
 // ---- tickets
@@ -1496,6 +1596,11 @@ pub(crate) async fn travel(State(d): State<Directory>, h: HeaderMap, Json(t): Js
             .map_err(oops)?
             .ok_or_else(|| bad("there's no such account"))?
     };
+    // the destination's packs go with the ticket, so a client can fetch what it lacks before the hop
+    let packs = {
+        let db = d.0.db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::packs::required_of(&db, &to_id)?.0
+    };
     let character = d.character(t.account).unwrap_or_default();
     let now = now();
     let mut nonce = [0u8; 8];
@@ -1508,7 +1613,7 @@ pub(crate) async fn travel(State(d): State<Directory>, h: HeaderMap, Json(t): Js
         // held to what a player can do, whatever the world asking says
         motion: t.motion.sane(vox_core::BLOCK_M),
     };
-    Ok(Json(json!({ "world": to_id, "url": to_url, "ticket": vox_core::auth::sign_ticket(&ticket, &d.0.key) })))
+    Ok(Json(json!({ "world": to_id, "url": to_url, "ticket": vox_core::auth::sign_ticket(&ticket, &d.0.key), "packs": packs })))
 }
 
 // ---- instances

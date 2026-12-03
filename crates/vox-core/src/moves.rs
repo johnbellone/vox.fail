@@ -16,10 +16,51 @@ pub const MAX_SPEED: f32 = 11.0;
 pub const MAX_RISE: f32 = 9.0;
 /// Down: a long fall gets fast. Falls are banked like sideways and up, not granted fresh on
 /// each pose: a fresh allowance per pose would let a stream of poses fall without limit.
+/// This is the default; a world's own limit is in [`Falling`].
 pub const MAX_FALL: f32 = 70.0;
 /// The fastest a player falls, m/s: the client caps falling here (a person tops out near 55).
-/// Below MAX_FALL so lag has headroom.
+/// Below MAX_FALL so lag has headroom. The default; a world's own is in [`Falling`].
 pub const TERMINAL_FALL: f32 = 60.0;
+/// Gravity, m/s². The default; a world's own is in [`Falling`].
+pub const GRAVITY: f32 = 22.0;
+
+/// How a world falls: its gravity, the fastest a player falls, and the fastest fall the check
+/// accepts. A world's settings set these (`"falling"`), and the client's body and the server's
+/// check both read them from there, so they can't disagree about a fall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Falling {
+    /// m/s²
+    pub gravity: f32,
+    /// the fastest a player falls, m/s (the client's body stops speeding up here)
+    pub terminal: f32,
+    /// the fastest fall the check accepts, m/s; above `terminal` so lag has headroom
+    pub max_fall: f32,
+}
+
+impl Default for Falling {
+    fn default() -> Self {
+        Falling { gravity: GRAVITY, terminal: TERMINAL_FALL, max_fall: MAX_FALL }
+    }
+}
+
+impl Falling {
+    /// The falling a world's settings give: `"falling": {"gravity", "terminal", "max_fall"}`.
+    /// Each is optional. A value that is missing, not a number, or not positive keeps the
+    /// default; the rest are clamped, so no world asks for a fall the check or a client can't
+    /// handle: gravity 0.5 to 50, terminal 5 to 400, and max_fall at least 10 above terminal
+    /// (its default is terminal + 10) and at most 500.
+    pub fn from_settings(v: &serde_json::Value) -> Falling {
+        let d = Falling::default();
+        let Some(f) = v.get("falling") else { return d };
+        let num = |key: &str| {
+            f.get(key).and_then(|x| x.as_f64()).map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0)
+        };
+        let gravity = num("gravity").unwrap_or(d.gravity).clamp(0.5, 50.0);
+        let terminal = num("terminal").unwrap_or(d.terminal).clamp(5.0, 400.0);
+        let max_fall = num("max_fall").unwrap_or(terminal + 10.0).clamp(terminal + 10.0, 500.0);
+        Falling { gravity, terminal, max_fall }
+    }
+}
 /// How much unspent movement may be saved up: lag bunches moves together.
 pub const SLACK_SECONDS: f32 = 2.0;
 /// Arriving within a metre of the spawn is always allowed (falling out of the world puts you
@@ -34,12 +75,19 @@ pub struct Moves {
     sideways: f32,
     up: f32,
     down: f32,
+    falling: Falling,
 }
 
 impl Moves {
     /// Where they last stood, as accepted.
     pub fn last(&self) -> Option<[f32; 3]> {
         self.last
+    }
+
+    /// The world's falling, which sets the fastest fall this check accepts. The default until a
+    /// world says otherwise.
+    pub fn set_falling(&mut self, falling: Falling) {
+        self.falling = falling;
     }
 
     /// Start them at `at` (time `now`, seconds): where a ticket says they arrive, or the spawn.
@@ -69,7 +117,7 @@ impl Moves {
         let cap = SLACK_SECONDS * per_block;
         let sideways = (self.sideways + MAX_SPEED * per_block * elapsed).min(MAX_SPEED * cap);
         let up = (self.up + MAX_RISE * per_block * elapsed).min(MAX_RISE * cap);
-        let down = (self.down + MAX_FALL * per_block * elapsed).min(MAX_FALL * cap);
+        let down = (self.down + self.falling.max_fall * per_block * elapsed).min(self.falling.max_fall * cap);
         let flat = ((to[0] - from[0]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
         let rise = to[1] - from[1];
         if flat > sideways || rise > up || -rise > down {
@@ -234,6 +282,51 @@ mod tests {
     #[test]
     fn terminal_fall_is_under_the_check() {
         assert!(TERMINAL_FALL < MAX_FALL);
+        assert_eq!(Falling::default().max_fall, MAX_FALL);
+    }
+
+    #[test]
+    fn a_world_can_allow_a_faster_fall() {
+        // 100 m/s for two seconds in 0.1 s poses: over the default's 70, under this world's 130
+        let fast = Falling { gravity: 9.5, terminal: 120.0, max_fall: 130.0 };
+        let run = |f: Falling| {
+            let mut m = Moves::default();
+            m.set_falling(f);
+            m.start([10.0, 0.0, 0.0], 100.0);
+            let (mut y, mut t) = (0.0, 100.0);
+            for _ in 0..20 {
+                t += 0.1;
+                y -= 100.0 * 0.1 / B;
+                if m.check([10.0, y, 0.0], t, B, SPAWN).is_err() {
+                    return false;
+                }
+            }
+            true
+        };
+        assert!(!run(Falling::default()), "the default refuses 100 m/s");
+        assert!(run(fast), "this world accepts it");
+    }
+
+    #[test]
+    fn falling_settings_default_and_clamp() {
+        use serde_json::json;
+        assert_eq!(Falling::from_settings(&json!({})), Falling::default());
+        assert_eq!(Falling::default(), Falling { gravity: 22.0, terminal: 60.0, max_fall: 70.0 });
+        // max_fall follows terminal when it is not given
+        let f = Falling::from_settings(&json!({"falling": {"gravity": 9.5, "terminal": 120.0}}));
+        assert_eq!(f, Falling { gravity: 9.5, terminal: 120.0, max_fall: 130.0 });
+        // values that are not numbers, or not positive, keep the default
+        let bad = json!({"falling": {"gravity": "fast", "terminal": -4.0, "max_fall": 0}});
+        assert_eq!(Falling::from_settings(&bad), Falling::default());
+        assert_eq!(Falling::from_settings(&json!({"falling": 3})), Falling::default());
+        // the rest are clamped
+        let wild = json!({"falling": {"gravity": 500.0, "terminal": 9000.0, "max_fall": 9000.0}});
+        assert_eq!(Falling::from_settings(&wild), Falling { gravity: 50.0, terminal: 400.0, max_fall: 500.0 });
+        let low = json!({"falling": {"gravity": 0.01, "terminal": 1.0, "max_fall": 3.0}});
+        assert_eq!(Falling::from_settings(&low), Falling { gravity: 0.5, terminal: 5.0, max_fall: 15.0 });
+        // max_fall is never less than ten above terminal
+        let tight = json!({"falling": {"terminal": 100.0, "max_fall": 105.0}});
+        assert_eq!(Falling::from_settings(&tight).max_fall, 110.0);
     }
 
     #[test]

@@ -2,13 +2,15 @@
 //! hands one over without a terminal.
 //!
 //! A launch code is a sign-in token (`vox_core::auth`: `v1.<claims>.<signature>`), good for a day.
-//! The site's "Open in the desktop app" button opens `vox://login/<code>`; the operating system
-//! starts the client with that link as an argument. A code given by `--token` or `VOX_TOKEN` is
+//! A `vox://login/<code>` link on the command line hands one over (the site no longer makes these
+//! links: the desktop launcher owns `vox://`, ADR 0007, but a link passed by hand still works). A code given by `--token` or `VOX_TOKEN` is
 //! saved in `launch-code.txt` in the player's folder, so a Start menu or dock launch with no
-//! argument still signs in until the code runs out. A code that came in by a link is used for
-//! that start only and is not saved: any web page can open such a link, so a saved one would let
-//! a page replace the player's own sign-in. The file is private to the player (mode 0600 on
-//! Unix), and no code is ever written to the log.
+//! argument still signs in until the code runs out. The exception is `VOX_TOKEN` with
+//! `VOX_TOKEN_NOSAVE=1` (`nosave`), which is how the desktop launcher passes its codes
+//! (docs/design/launcher.md): that code is used for that start only and not saved, as a link's is.
+//! A code that came in by a link is used for that start only and is not saved: any web page can
+//! open such a link, so a saved one would let a page replace the player's own sign-in. The file is
+//! private to the player (mode 0600 on Unix), and no code is ever written to the log.
 //!
 //! Only the client's own folder is read: the saved code is checked for its characters, its length
 //! and its expiry (`vox_core::auth::peek` does not check the signature; the world does).
@@ -45,6 +47,12 @@ pub fn parse_launch_url(arg: &str) -> Option<String> {
 /// Where the saved code is kept, in the player's folder `dir`.
 pub fn code_file(dir: &Path) -> PathBuf {
     dir.join(FILE)
+}
+
+/// Whether `VOX_TOKEN_NOSAVE` (its value, if set) asks for the code in `VOX_TOKEN` to be used for
+/// this start only. Only a `1` (after trimming) counts, so an empty or other value keeps the save.
+pub fn nosave(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim() == "1")
 }
 
 /// The seconds since 1970 now. The client is a program, not shared rules, so the clock is read here.
@@ -166,6 +174,16 @@ mod tests {
 
     fn handed(source: &'static str, code: &str, link: bool) -> Handed {
         Handed { source, code: code.to_string(), link }
+    }
+
+    #[test]
+    fn only_a_one_asks_for_no_save() {
+        assert!(!nosave(None));
+        assert!(!nosave(Some("")));
+        assert!(!nosave(Some("0")));
+        assert!(!nosave(Some("true")));
+        assert!(nosave(Some("1")));
+        assert!(nosave(Some(" 1 ")));
     }
 
     #[test]

@@ -1,9 +1,9 @@
-//! Run a world: `vox-server [--listen 127.0.0.1:7780] [--db world.db] [--name void]
-//! [--seed data/levels/void.json] [--blocks data/blocks.json] [--max-players 100] [--max-watchers 200] [--trust-moves]
+//! Run a world: `vox-server [--listen 127.0.0.1:7780] [--db world.db] [--name limbo]
+//! [--seed data/worlds/limbo | data/levels/limbo.json] [--blocks data/blocks.json] [--max-players 100] [--max-watchers 200] [--trust-moves]
 //! [--voice-radius <blocks, default 64, which is 16 m>]
 //! [--directory-key <hex or file> [--guests]] [--directory-url http://127.0.0.1:7700]
 //! [--snapshots <dir> | --no-snapshots] [--snapshot-every <seconds>] [--oxen [<binary>]]
-//! [--fire off|on] [--fire-cap <1 to 4096: burning cells spreading per tick, default 256>] [--snow off|on] [--wet off|on]`.
+//! [--packs <folder of unpacked content packs>] [--fire off|on] [--fire-cap <1 to 4096: burning cells spreading per tick, default 256>] [--snow off|on] [--wet off|on]`.
 //!
 //! Snapshots (vox-format) go to `<db>.snapshots/` by default: the zones that changed (and their regions), every
 //! five minutes and on closing, kept a week. With `--oxen` (or `VOX_OXEN=<binary>`; the
@@ -12,7 +12,9 @@
 //! snapshots from before is taken in as the first commit. With the world closed:
 //! `vox-server --db world.db --list-snapshots`, `--restore <id|latest>`, or `--restore-at <unix
 //! time>` (the snapshot before it plus the edits up to it). A restore first snapshots the world
-//! as it is, so it can be undone.
+//! as it is, so it can be undone. Also with the world closed, `--drop-pack <id>` makes air of a
+//! removed content pack's range for good (docs/design/content-packs.md, d): it needs snapshots,
+//! refuses a pack still required, and snapshots first.
 //!
 //! With `--directory-url` and `VOX_WORLD_SECRET` (the directory's too), the world reports who
 //! is in it each minute (so players earn authority, and raids are won) and takes the plots and
@@ -28,7 +30,9 @@
 //! Snow (docs/design/block-state.md §2) falls on exposed tops in cold snowfall and melts or blows off;
 //! `--snow off` turns it off. Wetness (§4) wets exposed tops in rain; `--wet off` turns it off.
 //!
-//! A new database is filled from the seed level; after that the world is whatever its
+//! A new database is filled from the seed: a world folder (`--seed <folder>`, read with
+//! `vox_format::level::Level::read_dir`) or a JSON level file. The default is `data/worlds/limbo/`
+//! when that folder exists, else `data/levels/limbo.json`. After that the world is whatever its
 //! players built. Ctrl-C (or SIGTERM) saves and stops. Put it behind TLS (a reverse proxy or Cloudflare)
 //! for `wss://` on the internet.
 
@@ -89,10 +93,23 @@ async fn main() {
         }
     };
     cfg.far_classes = far_classes;
-    cfg.name = arg("--name").unwrap_or_else(|| "void".into());
-    // a new world starts as the void, the first world everyone enters
-    let seed = arg("--seed").map(PathBuf::from).unwrap_or_else(|| data.join("levels/void.json"));
-    cfg.seed = std::fs::read_to_string(&seed).ok();
+    cfg.name = arg("--name").unwrap_or_else(|| "limbo".into());
+    // a new world starts as Limbo, the first world everyone enters
+    let seed = arg("--seed").map(PathBuf::from).unwrap_or_else(|| {
+        let folder = data.join("worlds/limbo");
+        if folder.is_dir() { folder } else { data.join("levels/limbo.json") }
+    });
+    if seed.is_dir() {
+        match vox_format::level::Level::read_dir(&seed) {
+            Ok(folder) => cfg.seed_world = Some(std::sync::Arc::new(folder)),
+            Err(e) => {
+                eprintln!("vox-server: can't read the world folder {}: {e}", seed.display());
+                std::process::exit(2);
+            }
+        }
+    } else {
+        cfg.seed = std::fs::read_to_string(&seed).ok();
+    }
     cfg.level = seed.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     if let Err(e) = vox_server::flags::apply(&mut cfg, &args) {
         eprintln!("vox-server: {e}");
@@ -110,6 +127,27 @@ async fn main() {
             println!("{id}  taken {at}  {holds}");
         }
         return;
+    }
+    match vox_server::flags::drop_pack(&args) {
+        Ok(None) => {}
+        Ok(Some(_)) if args.iter().any(|a| a.starts_with("--restore")) => {
+            eprintln!("vox-server: --drop-pack and --restore-at are separate runs: give one");
+            std::process::exit(2);
+        }
+        Ok(Some(id)) => {
+            match vox_server::drop_pack(cfg, &id) {
+                Ok(what) => println!("{what}"),
+                Err(e) => {
+                    eprintln!("can't drop pack: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Err(e) => {
+            eprintln!("vox-server: {e}");
+            std::process::exit(2);
+        }
     }
     let restore = arg("--restore")
         .map(vox_server::Restore::Snapshot)

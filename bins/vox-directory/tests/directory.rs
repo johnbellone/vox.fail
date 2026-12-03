@@ -12,6 +12,10 @@ fn root() -> PathBuf {
 }
 
 async fn serve() -> (Directory, String) {
+    serve_release(None).await
+}
+
+async fn serve_release(release: Option<&str>) -> (Directory, String) {
     let cfg = Config {
         db: ":memory:".into(),
         key: auth::key_from_seed([5; 32]),
@@ -28,6 +32,7 @@ async fn serve() -> (Directory, String) {
         instance_host: None,
         atlases: vec![("earth".into(), [3, 2])],
         reports: None,
+        release: release.map(String::from),
     };
     let d = Directory::open(cfg).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -44,6 +49,14 @@ fn client() -> reqwest::Client {
 async fn post(c: &reqwest::Client, url: String, body: Value) -> (u16, Value) {
     let r = c.post(url).json(&body).send().await.unwrap();
     (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn version_says_the_protocol_and_the_release() {
+    let (_d, base) = serve_release(Some("v9.9.9")).await;
+    let v: Value = reqwest::get(format!("{base}/api/version")).await.unwrap().json().await.unwrap();
+    assert_eq!(v["protocol"], json!(vox_core::wire::PROTOCOL));
+    assert_eq!(v["current"], "v9.9.9");
 }
 
 #[tokio::test]

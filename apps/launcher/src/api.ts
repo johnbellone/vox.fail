@@ -1,0 +1,554 @@
+// The page's calls into Rust. Each name is one of the commands in
+// bins/vox-launcher/src/lib.rs; the page calls nothing else, and listens to the events it emits.
+// Field names match the Rust structs (serde serializes them as written there).
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+/** What launcher_info returns. */
+export interface LauncherInfo {
+  version: string;
+  platform: string;
+  data_dir: string;
+  /** false until the build has a real updater key (the placeholder turns updates off). */
+  updates: boolean;
+}
+
+/** An update the update server offers. */
+export interface UpdateInfo {
+  version: string;
+  notes: string | null;
+}
+
+export function launcherInfo(): Promise<LauncherInfo> {
+  return invoke<LauncherInfo>("launcher_info");
+}
+
+/** The offered update, or null when the launcher is current (or updates are off). */
+export function checkUpdate(): Promise<UpdateInfo | null> {
+  return invoke<UpdateInfo | null>("check_update");
+}
+
+/** Downloads and installs the update, then the launcher restarts. Rejects if that fails. */
+export function installUpdate(): Promise<void> {
+  return invoke<void>("install_update");
+}
+
+/** The line shown after a check. Pure: it makes no calls. */
+export function describeUpdate(update: UpdateInfo | null): string {
+  if (!update) return "The launcher is up to date.";
+  return `Launcher ${update.version} is available.`;
+}
+
+/** What versions_state returns: what a channel offers and what is on disk. */
+export interface VersionsState {
+  channel: string;
+  /** protocol is null for an offline start's version: the index that says it could not be read. */
+  version: { id: string; protocol: number | null } | null;
+  installed: string[];
+  current_installed: boolean;
+  /** The protocol vox.fail's worlds speak; null when it could not be read (play is not blocked). */
+  server_protocol: number | null;
+  /** null when either protocol is unknown. */
+  compatible: boolean | null;
+  error: string | null;
+  /** vox.fail could not be reached, and `version` is the one last started on this channel. */
+  offline: boolean;
+}
+
+/** The `install-progress` event: bytes of the files checked or fetched so far. */
+export interface InstallProgress {
+  version: string;
+  done_bytes: number;
+  total_bytes: number;
+}
+
+/** The `game-line` event: one line the game printed. */
+export interface GameLine {
+  stream: "stdout" | "stderr";
+  line: string;
+}
+
+/** The `game-exit` event. code is null when a signal ended the game. */
+export interface GameExit {
+  code: number | null;
+}
+
+/** Fetches the signed index and the worlds' protocol. Network trouble comes back in `error`. */
+export function versionsState(channel: string): Promise<VersionsState> {
+  return invoke<VersionsState>("versions_state", { channel });
+}
+
+/** Installs the channel's version for this system. Progress arrives as `install-progress`. */
+export function installChannel(channel: string): Promise<void> {
+  return invoke<void>("install_channel", { channel });
+}
+
+/**
+ * Starts the installed version of the selected profile's channel, with that profile's options.
+ * Output arrives as `game-line` and `game-exit`. Resolves to the version's id when the download
+ * index could not be reached and the version played last was started instead, else null.
+ */
+export function startGame(): Promise<string | null> {
+  return invoke<string | null>("start_game");
+}
+
+/** Opens the site's report form in the system browser. The address is built in Rust. */
+export function openReport(): Promise<void> {
+  return invoke<void>("open_report");
+}
+
+/** The line shown when a start went ahead without the download index, or null for a normal start. */
+export function offlineNote(id: string | null): string | null {
+  return id ? `Offline: starting ${id}, the version you played last.` : null;
+}
+
+/** Whether to offer "Copy log" and "Report this": after the game stopped with anything but code 0. */
+export function crashHelpVisible(exit: GameExit | null, running: boolean): boolean {
+  return exit !== null && !running && exit.code !== 0;
+}
+
+/** The last 200 lines of vox.log, in the folder the selected profile uses. */
+export function gameLogTail(): Promise<string> {
+  return invoke<string>("game_log_tail");
+}
+
+export function onInstallProgress(handler: (p: InstallProgress) => void): Promise<UnlistenFn> {
+  return listen<InstallProgress>("install-progress", (e) => handler(e.payload));
+}
+
+export function onGameLine(handler: (l: GameLine) => void): Promise<UnlistenFn> {
+  return listen<GameLine>("game-line", (e) => handler(e.payload));
+}
+
+export function onGameExit(handler: (x: GameExit) => void): Promise<UnlistenFn> {
+  return listen<GameExit>("game-exit", (e) => handler(e.payload));
+}
+
+/** What account_state and sign_in return: whether a credential is kept, and the account's name. */
+export interface AccountState {
+  signed_in: boolean;
+  name: string | null;
+}
+
+/** Whether a credential is kept in the system keychain. */
+export function accountState(): Promise<AccountState> {
+  return invoke<AccountState>("account_state");
+}
+
+/**
+ * Signs in through the system browser. Resolves when the sign-in is done and rejects when it is
+ * cancelled, runs out (five minutes) or fails.
+ */
+export function signIn(): Promise<AccountState> {
+  return invoke<AccountState>("sign_in");
+}
+
+/** Ends the sign-in that is waiting; the pending signIn() then rejects. */
+export function cancelSignIn(): Promise<void> {
+  return invoke<void>("cancel_sign_in");
+}
+
+export function signOut(): Promise<void> {
+  return invoke<void>("sign_out");
+}
+
+/** The `signed-out` event: the credential was refused or removed. */
+export function onSignedOut(handler: () => void): Promise<UnlistenFn> {
+  return listen<null>("signed-out", () => handler());
+}
+
+export type AccountView = "signed-out" | "signing-in" | "signed-in";
+
+/** Which of the three account controls to show. Pure: it makes no calls. */
+export function accountView(state: AccountState | null, signingIn: boolean): AccountView {
+  if (signingIn) return "signing-in";
+  return state?.signed_in ? "signed-in" : "signed-out";
+}
+
+/** The name to show for a signed-in account; the name may be missing from the saved file. */
+export function accountName(state: AccountState): string {
+  return state.name?.trim() || "your account";
+}
+
+export type PlayAction = "install" | "play" | "none";
+
+export interface PlayButton {
+  label: string;
+  action: PlayAction;
+  /** Why the button does nothing, when it does not. */
+  note: string | null;
+}
+
+/** The one main button: Install, Update or Play, or nothing to press. Pure: it makes no calls. */
+export function playButton(state: VersionsState | null, running: boolean): PlayButton {
+  if (running) return { label: "Playing", action: "none", note: null };
+  if (!state) return { label: "Checking", action: "none", note: null };
+  if (!state.version) {
+    return { label: "Not available", action: "none", note: state.error ?? "No version on this channel." };
+  }
+  if (state.offline) {
+    return {
+      label: "Play",
+      action: "play",
+      note: `vox.fail can't be reached. Play starts ${state.version.id}, the version you played last.`,
+    };
+  }
+  if (state.compatible === false) {
+    return {
+      label: "Not ready",
+      action: "none",
+      note: `${state.version.id} does not match the worlds yet (it speaks protocol ${state.version.protocol}, they speak protocol ${state.server_protocol}).`,
+    };
+  }
+  if (!state.current_installed) {
+    return { label: state.installed.length > 0 ? "Update" : "Install", action: "install", note: null };
+  }
+  return { label: "Play", action: "play", note: null };
+}
+
+/** What to say after the game stops, or null for a clean exit (code 0). */
+export function describeExit(exit: GameExit): string | null {
+  if (exit.code === 0) return null;
+  if (exit.code === null) return "The game stopped (no exit code).";
+  return `The game stopped (code ${exit.code}).`;
+}
+
+/** Bytes done as a whole percent from 0 to 100; 0 when the total is not known. */
+export function percent(done: number, total: number): number {
+  if (total <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.floor((done / total) * 100)));
+}
+
+/** The channels the index offers. */
+export const CHANNELS = ["stable", "beta"];
+/** The detail names the client's --detail takes. */
+export const DETAILS = ["desktop", "browser", "mobile"];
+/** The far-field settings the client's --far-<key> takes (vox-world's OVERRIDE_KEYS). */
+export const FAR_KEYS = [
+  "far",
+  "view_m",
+  "march",
+  "march_m",
+  "march_steps",
+  "footprint_px",
+  "tree_mb",
+  "far_depth",
+  "far_kbps",
+  "far_mb",
+  "far_ambient",
+  "tex",
+];
+
+/** One profile, as profiles.json keeps it (bins/vox-launcher/src/profiles.rs). */
+export interface Profile {
+  /** Empty for a profile that is not saved yet: Rust makes the id. */
+  id: string;
+  name: string;
+  channel: string;
+  world: string | null;
+  detail: string | null;
+  far: Record<string, string>;
+  intro: boolean;
+  game_dir: string | null;
+  /** Installed pack hashes, in order. */
+  packs: string[];
+}
+
+export interface Profiles {
+  schema: number;
+  selected: string;
+  profiles: Profile[];
+}
+
+/** An installed resource pack. */
+export interface PackInfo {
+  hash: string;
+  id: string;
+  version: string;
+  name: string;
+  protocol_min: number;
+  protocol_max: number;
+}
+
+export function listProfiles(): Promise<Profiles> {
+  return invoke<Profiles>("list_profiles");
+}
+
+/** Adds a profile (empty id) or replaces one. Rejects with the reason if a check fails. */
+export function saveProfile(profile: Profile): Promise<Profiles> {
+  return invoke<Profiles>("save_profile", { profile });
+}
+
+export function deleteProfile(id: string): Promise<Profiles> {
+  return invoke<Profiles>("delete_profile", { id });
+}
+
+export function selectProfile(id: string): Promise<Profiles> {
+  return invoke<Profiles>("select_profile", { id });
+}
+
+export function listPacks(): Promise<PackInfo[]> {
+  return invoke<PackInfo[]>("list_packs");
+}
+
+/** Opens the system file dialog for a zip and installs it; null when the dialog is cancelled. */
+export function addPack(): Promise<PackInfo | null> {
+  return invoke<PackInfo | null>("add_pack");
+}
+
+/** Deletes a pack and drops it from every profile. */
+export function removePack(hash: string): Promise<Profiles> {
+  return invoke<Profiles>("remove_pack", { hash });
+}
+
+/** A profile the editor starts a new one from. */
+export function newProfile(): Profile {
+  return {
+    id: "",
+    name: "New profile",
+    channel: "stable",
+    world: null,
+    detail: null,
+    far: {},
+    intro: true,
+    game_dir: null,
+    packs: [],
+  };
+}
+
+/** The selected profile, if the list has it. */
+export function selectedProfile(book: Profiles | null): Profile | null {
+  return book?.profiles.find((p) => p.id === book.selected) ?? null;
+}
+
+/** Whether a far setting's value is acceptable: 1 to 16 digits or dots (Rust checks again). */
+export function farValueOk(value: string): boolean {
+  return /^[0-9.]{1,16}$/.test(value);
+}
+
+/** The far rows the editor shows as the object the profile keeps; a repeated key keeps its last row. */
+export function farFromRows(rows: [string, string][]): Record<string, string> {
+  const far: Record<string, string> = {};
+  for (const [key, value] of rows) far[key] = value;
+  return far;
+}
+
+/** `list` with the item at `index` moved by `by` places (1 down, -1 up), never out of range. */
+export function moveItem<T>(list: T[], index: number, by: number): T[] {
+  const to = index + by;
+  if (index < 0 || index >= list.length || to < 0 || to >= list.length) return list;
+  const next = [...list];
+  const [item] = next.splice(index, 1);
+  next.splice(to, 0, item as T);
+  return next;
+}
+
+/** A note for a pack whose protocol range leaves out the game's; null when it fits or is unknown. */
+export function packNote(pack: PackInfo, protocol: number | null): string | null {
+  if (protocol === null) return null;
+  if (protocol >= pack.protocol_min && protocol <= pack.protocol_max) return null;
+  return "may not work with this version";
+}
+
+// ---- the game's settings files (bins/vox-launcher/src/settings.rs)
+
+/** The graphics part of settings.toml. null is "the game decides". */
+export interface GraphicsSettings {
+  detail: string | null;
+  intro: boolean | null;
+  far: Record<string, string>;
+}
+
+/** controls.json: inputs by action name, as `key:Space`, `mouse:Left click` or `pad:South`. */
+export interface ControlsFile {
+  version: number;
+  keyboard: Record<string, string[]>;
+  gamepad: Record<string, string[]>;
+  /** How the controls feel; the page keeps it as it was read. */
+  settings: {
+    mouse_look: number;
+    stick_look: number;
+    invert_y: boolean;
+    dead_zone: number;
+    nintendo_confirm: boolean;
+  };
+}
+
+/** voice.json. Channel 0 is people nearby, 1 is your raid party. */
+export interface VoiceSettings {
+  enabled: boolean;
+  device_in: string | null;
+  device_out: string | null;
+  in_gain: number;
+  out_gain: number;
+  ptt: boolean;
+  channel: number;
+}
+
+export interface GameSettings {
+  graphics: GraphicsSettings;
+  controls: ControlsFile;
+  voice: VoiceSettings;
+}
+
+/** What get_game_settings and save_game_settings return. */
+export interface LoadedSettings {
+  /** The game folder that was read. */
+  folder: string;
+  settings: GameSettings;
+  /** What was wrong with the files; the wrong parts were left out. */
+  problems: string[];
+}
+
+/** Reads the settings the game keeps in a profile's game folder. */
+export function getGameSettings(profileId: string): Promise<LoadedSettings> {
+  return invoke<LoadedSettings>("get_game_settings", { profileId });
+}
+
+/** The sections of the settings that were edited; the others are left as the files have them. */
+export type SettingsChanges = Partial<GameSettings>;
+
+/** The sections of `now` that differ from `before`. Sending only these keeps an older copy of a section (the game may have saved it since) from being written back. */
+export function changedSections(now: GameSettings, before: GameSettings): SettingsChanges {
+  const changes: SettingsChanges = {};
+  if (JSON.stringify(now.graphics) !== JSON.stringify(before.graphics)) changes.graphics = now.graphics;
+  if (JSON.stringify(now.controls) !== JSON.stringify(before.controls)) changes.controls = now.controls;
+  if (JSON.stringify(now.voice) !== JSON.stringify(before.voice)) changes.voice = now.voice;
+  return changes;
+}
+
+/** Checks and saves the edited sections. Rejects with the reason, also while the game runs. */
+export function saveGameSettings(profileId: string, changes: SettingsChanges): Promise<LoadedSettings> {
+  return invoke<LoadedSettings>("save_game_settings", { profileId, changes });
+}
+
+/** The actions controls.json names (vox-world's Action::ALL), in the order the game lists them. */
+export const ACTIONS = [
+  "Forward",
+  "Backward",
+  "Left",
+  "Right",
+  "Jump",
+  "Down",
+  "Sprint",
+  "Break",
+  "Place",
+  "Pick",
+  "HotbarNext",
+  "HotbarPrev",
+  "Inventory",
+  "Menu",
+  "Chat",
+  "View",
+  "Fly",
+  "Confirm",
+  "Back",
+  "TabNext",
+  "TabPrev",
+  "Alternate",
+  "QuickWheel",
+  "EmoteWheel",
+  "LockOn",
+  "PushToTalk",
+  "VoiceChannel",
+];
+
+/** The mouse buttons the game can bind, by name. */
+export const MOUSE_NAMES = ["Left click", "Right click", "Middle click", "Mouse back", "Mouse forward"];
+
+/** The gamepad buttons the game can bind, by name. */
+export const PAD_NAMES = [
+  "South",
+  "East",
+  "West",
+  "North",
+  "LeftBumper",
+  "RightBumper",
+  "LeftTrigger",
+  "RightTrigger",
+  "LeftStick",
+  "RightStick",
+  "Select",
+  "Start",
+  "DPadUp",
+  "DPadDown",
+  "DPadLeft",
+  "DPadRight",
+];
+
+/** The keys the game can bind that are not a letter or F1 to F10, by DOM KeyboardEvent.code. */
+const KEY_NAMES: Record<string, string> = {
+  Digit0: "0",
+  Space: "Space",
+  Enter: "Enter",
+  Escape: "Esc",
+  Backspace: "Backspace",
+  Tab: "Tab",
+  ShiftLeft: "Shift",
+  ShiftRight: "Right Shift",
+  ControlLeft: "Ctrl",
+  ControlRight: "Right Ctrl",
+  AltLeft: "Alt",
+  CapsLock: "Caps Lock",
+  PageUp: "Page Up",
+  PageDown: "Page Down",
+  Home: "Home",
+  End: "End",
+  Insert: "Insert",
+  Delete: "Delete",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Backquote: "`",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Semicolon: ";",
+  Quote: "'",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+  Backslash: "\\",
+};
+
+/**
+ * The controls.json input for a DOM KeyboardEvent.code (`KeyW` is `key:W`), or null for a key the
+ * game has no name for (the number row but 0, the numpad, the right Alt and so on).
+ */
+export function inputForKeyCode(code: string): string | null {
+  const letter = /^Key([A-Z])$/.exec(code);
+  if (letter) return `key:${letter[1]}`;
+  const fn = /^F(10|[1-9])$/.exec(code);
+  if (fn) return `key:F${fn[1]}`;
+  const name = Object.hasOwn(KEY_NAMES, code) ? KEY_NAMES[code] : undefined;
+  return name === undefined ? null : `key:${name}`;
+}
+
+/** An input as a player reads it: `key:Space` is `Space`. */
+export function inputLabel(input: string): string {
+  const colon = input.indexOf(":");
+  return colon < 0 ? input : input.slice(colon + 1);
+}
+
+/** The most inputs one action may have on one device (Rust checks again). */
+export const INPUTS_MAX = 8;
+
+/** `inputs` with `input` added once, unless the list is full. */
+export function withInput(inputs: string[] | undefined, input: string): string[] {
+  const list = inputs ?? [];
+  if (list.includes(input) || list.length >= INPUTS_MAX) return list;
+  return [...list, input];
+}
+
+/** `inputs` without `input`. */
+export function withoutInput(inputs: string[] | undefined, input: string): string[] {
+  return (inputs ?? []).filter((i) => i !== input);
+}
+
+/** Whether a far setting's value in settings.toml is acceptable: 1 to 16 letters, digits or dots. */
+export function settingsFarValueOk(value: string): boolean {
+  return /^[0-9A-Za-z.]{1,16}$/.test(value);
+}

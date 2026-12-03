@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use bevy::{input::gamepad::GamepadButton, prelude::*};
-use serde::{Deserialize, Serialize};
+use vox_settings::{ControlSettings, Controls};
 
 use super::{Action, InputSettings};
 
@@ -290,35 +290,48 @@ fn input_from_str(s: &str) -> Option<Input> {
 /// files from layout 1 are moved to 2 once, by [`Bindings::migrate`].
 const LAYOUT: u32 = 2;
 
-/// What's saved: bindings by name, and the settings.
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default)]
-struct Saved {
-    /// the [`LAYOUT`] these were saved under
-    version: u32,
-    keyboard: BTreeMap<Action, Vec<String>>,
-    gamepad: BTreeMap<Action, Vec<String>>,
-    settings: InputSettings,
+/// The name an action is saved under (its variant's name, as serde writes it).
+fn action_name(a: Action) -> String {
+    serde_json::to_value(a).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+}
+
+/// The action a saved name stands for; `None` for a name this version doesn't know.
+fn action_from_name(name: &str) -> Option<Action> {
+    Action::ALL.iter().copied().find(|a| action_name(*a) == name)
+}
+
+impl From<&InputSettings> for ControlSettings {
+    fn from(s: &InputSettings) -> Self {
+        ControlSettings { mouse_look: s.mouse_look, stick_look: s.stick_look, invert_y: s.invert_y, dead_zone: s.dead_zone, nintendo_confirm: s.nintendo_confirm }
+    }
+}
+
+impl From<&ControlSettings> for InputSettings {
+    fn from(s: &ControlSettings) -> Self {
+        InputSettings { mouse_look: s.mouse_look, stick_look: s.stick_look, invert_y: s.invert_y, dead_zone: s.dead_zone, nintendo_confirm: s.nintendo_confirm }
+    }
 }
 
 impl Bindings {
-    fn to_saved(&self, settings: &InputSettings) -> Saved {
+    /// What's saved: bindings by name (the file's format is `vox_settings::Controls`).
+    fn to_saved(&self, settings: &InputSettings) -> Controls {
         let names = |v: Vec<Input>| v.iter().filter_map(input_to_str).collect::<Vec<_>>();
-        Saved {
+        Controls {
             version: LAYOUT,
-            keyboard: self.kbm.iter().map(|(a, v)| (*a, names(v.clone()))).collect(),
-            gamepad: self.pad.iter().map(|(a, v)| (*a, names(v.iter().map(|b| Input::Pad(*b)).collect()))).collect(),
-            settings: settings.clone(),
+            keyboard: self.kbm.iter().map(|(a, v)| (action_name(*a), names(v.clone()))).collect(),
+            gamepad: self.pad.iter().map(|(a, v)| (action_name(*a), names(v.iter().map(|b| Input::Pad(*b)).collect()))).collect(),
+            settings: settings.into(),
         }
     }
 
-    fn from_saved(s: &Saved) -> Bindings {
+    fn from_saved(s: &Controls) -> Bindings {
         // a binding a file leaves out keeps the default of the layout the file was saved under
         let mut b = if s.version < LAYOUT { layout_one_defaults() } else { Bindings::default() };
-        for (a, v) in &s.keyboard {
-            b.kbm.insert(*a, v.iter().filter_map(|n| input_from_str(n)).filter(|i| !matches!(i, Input::Pad(_))).collect());
+        // an action this version doesn't know (from a newer one) is left out
+        for (a, v) in s.keyboard.iter().filter_map(|(n, v)| Some((action_from_name(n)?, v))) {
+            b.kbm.insert(a, v.iter().filter_map(|n| input_from_str(n)).filter(|i| !matches!(i, Input::Pad(_))).collect());
         }
-        for (a, v) in &s.gamepad {
+        for (a, v) in s.gamepad.iter().filter_map(|(n, v)| Some((action_from_name(n)?, v))) {
             let pads = v
                 .iter()
                 .filter_map(|n| match input_from_str(n) {
@@ -326,7 +339,7 @@ impl Bindings {
                     _ => None,
                 })
                 .collect();
-            b.pad.insert(*a, pads);
+            b.pad.insert(a, pads);
         }
         if s.version < LAYOUT {
             b.migrate(s.version);
@@ -481,27 +494,24 @@ fn layout_one_defaults() -> Bindings {
 
 /// The saved bindings and settings as JSON.
 pub fn to_json(b: &Bindings, s: &InputSettings) -> String {
-    serde_json::to_string_pretty(&b.to_saved(s)).unwrap_or_default()
+    b.to_saved(s).to_json()
 }
 
 /// Bindings and settings from JSON; anything missing or unreadable keeps its default.
 pub fn from_json(text: &str) -> (Bindings, InputSettings) {
-    let saved: Saved = serde_json::from_str(text).unwrap_or_default();
-    let b = if saved.keyboard.is_empty() && saved.gamepad.is_empty() { Bindings::default() } else { Bindings::from_saved(&saved) };
-    (b, saved.settings)
+    from_controls(&Controls::from_json(text))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-const FILE: &str = "controls.json";
+fn from_controls(saved: &Controls) -> (Bindings, InputSettings) {
+    let b = if saved.keyboard.is_empty() && saved.gamepad.is_empty() { Bindings::default() } else { Bindings::from_saved(saved) };
+    (b, (&saved.settings).into())
+}
 
 /// The player's saved controls, or the defaults.
 pub fn load() -> (Bindings, InputSettings) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        match std::fs::read_to_string(crate::files::user_dir().join(FILE)) {
-            Ok(t) => from_json(&t),
-            Err(_) => (Bindings::default(), InputSettings::default()),
-        }
+        from_controls(&Controls::load(&crate::files::user_dir()))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -517,16 +527,16 @@ pub fn load() -> (Bindings, InputSettings) {
 
 /// Keep the player's controls for next time.
 pub fn save(b: &Bindings, s: &InputSettings) {
-    let text = to_json(b, s);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let path = crate::files::user_dir().join(FILE);
-        if let Err(e) = std::fs::write(&path, text) {
-            crate::note!("[input] can't save {}: {e}", path.display());
+        let dir = crate::files::user_dir();
+        if let Err(e) = b.to_saved(s).save(&dir) {
+            crate::note!("[input] can't save {}: {e}", dir.join(vox_settings::CONTROLS_FILE).display());
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
+        let text = to_json(b, s);
         if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
             let _ = s.set_item("vox.controls", &text);
         }
@@ -674,8 +684,48 @@ mod tests {
         assert_eq!(in_game_clashes(&Bindings::default()), Vec::<String>::new());
     }
 
-    /// Controls saved before the wheels moved to the bumpers (no version, the old layout), with
-    /// the bumpers' old choices on the wheels.
+
+    /// What the code before `vox-settings` wrote (key order aside) for Jump on J, Break on the
+    /// right bumper's button, mouse look 0.005 and inverted Y.
+    const WRITTEN_BEFORE: &str = r#"{"gamepad":{"Alternate":["pad:West"],"Back":["pad:East"],"Break":["pad:RightBumper"],"Chat":["pad:Select"],"Confirm":["pad:South"],"Down":["pad:RightStick"],"EmoteWheel":[],"Fly":["pad:DPadDown"],"HotbarNext":[],"HotbarPrev":[],"Inventory":["pad:North"],"Jump":["pad:South"],"LockOn":["pad:LeftTrigger"],"Menu":["pad:Start"],"Pick":["pad:West"],"Place":["pad:LeftTrigger"],"PushToTalk":["pad:DPadRight"],"QuickWheel":["pad:LeftBumper"],"Sprint":["pad:LeftStick"],"TabNext":["pad:RightBumper"],"TabPrev":["pad:LeftBumper"],"View":["pad:DPadUp"],"VoiceChannel":["pad:DPadLeft"]},"keyboard":{"Alternate":["key:X"],"Back":["key:Esc","key:Backspace"],"Backward":["key:S"],"Break":["mouse:Left click"],"Chat":["key:T"],"Confirm":["key:Enter"],"Down":["key:Shift"],"EmoteWheel":["key:G"],"Fly":["key:F"],"Forward":["key:W"],"HotbarNext":[],"HotbarPrev":[],"Inventory":["key:E"],"Jump":["key:J"],"Left":["key:A"],"LockOn":["mouse:Right click"],"Menu":["key:Esc"],"Pick":["mouse:Middle click"],"Place":["mouse:Right click"],"PushToTalk":["key:B"],"QuickWheel":["key:Tab"],"Right":["key:D"],"Sprint":["key:Ctrl"],"TabNext":["key:Tab","key:Page Down"],"TabPrev":["key:Q","key:Page Up"],"View":["key:F5","key:V"],"VoiceChannel":["key:N"]},"settings":{"dead_zone":0.15,"invert_y":true,"mouse_look":0.005,"nintendo_confirm":false,"stick_look":2.6},"version":1}"#;
+
+    #[test]
+    fn controls_written_by_the_old_code_load_the_same_and_save_the_same_shape() {
+        let mut want = Bindings::default();
+        want.set(Action::Jump, Input::Key(KeyCode::KeyJ));
+        want.set(Action::Break, Input::Pad(GamepadButton::RightTrigger));
+        let settings = InputSettings { invert_y: true, mouse_look: 0.005, ..default() };
+        // the file is layout 1: it moves to layout 2 once, and what the player left empty (the emote
+        // wheel had no button: Break had taken its bumper) stays empty
+        want.pad.insert(Action::EmoteWheel, Vec::new());
+        let (b, s) = from_json(WRITTEN_BEFORE);
+        assert_eq!(b, want);
+        assert_eq!(s, settings);
+        // saved again it is layout 2, and reads back the same
+        let again: serde_json::Value = serde_json::from_str(&to_json(&b, &s)).unwrap();
+        assert_eq!(again["version"], LAYOUT);
+        let (b2, s2) = from_json(&again.to_string());
+        assert_eq!((b2, s2), (b.clone(), s));
+        // the keys are the actions' serde names, one for each action, in both tables
+        let keys: Vec<_> = again["keyboard"].as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys.len(), Action::ALL.len());
+        assert!(Action::ALL.iter().all(|a| action_from_name(&action_name(*a)) == Some(*a)));
+    }
+
+    #[test]
+    fn an_action_from_a_newer_version_is_left_out() {
+        let (b, _) = from_json(r#"{"version":1,"keyboard":{"Teleport":["key:T"],"Jump":["key:J"]},"gamepad":{}}"#);
+        assert_eq!(b.kbm(Action::Jump), &[Input::Key(KeyCode::KeyJ)]);
+        assert_eq!(b.kbm(Action::Forward), &[Input::Key(KeyCode::KeyW)]);
+    }
+
+    #[test]
+    fn the_default_settings_agree_with_the_mirror() {
+        assert_eq!(ControlSettings::from(&InputSettings::default()), ControlSettings::default());
+        assert_eq!(InputSettings::from(&ControlSettings::default()), InputSettings::default());
+    }
+
+    /// Controls saved before the wheels moved to the bumpers (no version, the old layout).
     fn old_layout(quick_wheel: &str) -> String {
         let mut v: serde_json::Value = serde_json::from_str(&saved_as(&layout_one_defaults(), 1)).unwrap();
         let o = v.as_object_mut().unwrap();
@@ -694,10 +744,10 @@ mod tests {
     fn old_saved_controls_move_to_the_new_defaults_once() {
         use GamepadButton as G;
         let old = old_layout("DPadLeft");
-        let saved: Saved = serde_json::from_str(&old).unwrap();
+        let saved = Controls::from_json(&old);
         assert_eq!(saved.version, 0);
         // the old file really names the old buttons (so the move below is tested, not defaults)
-        assert_eq!(input_from_str(&saved.gamepad[&Action::HotbarNext][0]), Some(Input::Pad(G::RightTrigger)));
+        assert_eq!(input_from_str(&saved.gamepad["HotbarNext"][0]), Some(Input::Pad(G::RightTrigger)));
         let (b, _) = from_json(&old);
         assert_eq!(b, Bindings::default(), "the old defaults become the new defaults");
         // saved again, it is the new layout and isn't moved twice

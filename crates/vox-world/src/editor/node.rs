@@ -220,13 +220,14 @@ impl Preview {
     }
 }
 
-/// The world's block names in order.
+/// The world's block names by id (index 0 is id 1). A hole in the merged palette stays in, as
+/// `""`: dropping it would move every later name to the wrong id, and a node can't name a hole.
 fn names(w: &WorldClient) -> Vec<String> {
-    w.block_ids().map(|id| w.block_name(id).to_string()).collect()
+    (1..=w.block_span()).map(|id| w.block_name(id).to_string()).collect()
 }
 
 fn hash_of(w: &WorldClient) -> u64 {
-    palette_hash(w.block_ids().map(|id| w.block_name(id)))
+    palette_hash((1..=w.block_span()).map(|id| w.block_name(id)))
 }
 
 /// The refusal for Build of `node`, if its preview is over the cap. The cached preview is used

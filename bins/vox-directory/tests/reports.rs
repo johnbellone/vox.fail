@@ -56,6 +56,7 @@ async fn serve(reports: Option<Reports>) -> (Directory, String) {
         instance_host: None,
         atlases: vec![],
         reports,
+        release: None,
     };
     let d = Directory::open(cfg).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

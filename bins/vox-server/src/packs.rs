@@ -1,0 +1,464 @@
+//! A world's content packs (docs/design/content-packs.md, section e): the required list from the
+//! world's `vox::Settings` entity, each pack loaded by hash from the `--packs` folder, and the
+//! merged palette every consumer reads (`vox_core::pack`).
+//!
+//! Everything the world has ever required is kept in the `packs` row of `meta` as a list of
+//! `{ "id", "offset", "version", "blake3", "names", "state" }` (section d), so a pack removed from
+//! the list keeps its ids reserved. `resolve` compares that row with the required list at start
+//! and refuses a start that would give a saved id a new meaning.
+//!
+//! A pack that is missing, whose bytes do not match its name, or that does not pass the checks
+//! stops the world from starting: its ids would mean nothing, and the world would save them.
+
+use std::fs;
+use std::path::Path;
+
+use vox_core::pack::{self, Merged, PackBlocks, RangeTable};
+use vox_dist::pack::{PackKind, PackManifest, check_dir};
+
+/// Packs one world may require (content-packs.md, f).
+pub(crate) const MAX_REQUIRED: usize = 16;
+
+/// One entry of the required list: the pack's id and the BLAKE3 of its `pack.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Required {
+    pub id: String,
+    pub blake3: String,
+}
+
+/// Whether a pack in the row is required now (content-packs.md, d).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    Required,
+    /// left out of the required list; its range stays reserved
+    Removed,
+    /// its cells were made air (`--drop-pack`, step 4c); its range stays reserved
+    Dropped,
+}
+
+impl State {
+    fn as_str(self) -> &'static str {
+        match self {
+            State::Required => "required",
+            State::Removed => "removed",
+            State::Dropped => "dropped",
+        }
+    }
+
+    fn parse(s: &str) -> Option<State> {
+        match s {
+            "required" => Some(State::Required),
+            "removed" => Some(State::Removed),
+            "dropped" => Some(State::Dropped),
+            _ => None,
+        }
+    }
+}
+
+/// One pack of the `packs` row: a range the world holds, and the pack it was last held by.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Entry {
+    pub id: String,
+    /// the range's first id: `2048 + 255 * k`
+    pub offset: usize,
+    pub version: String,
+    pub blake3: String,
+    /// the plain block names in order; a new version of the pack must start with these
+    pub names: Vec<String>,
+    pub state: State,
+}
+
+/// What a world with packs holds: the merged palette and the row that made it.
+#[derive(Clone, Debug)]
+pub(crate) struct Active {
+    pub merged: Merged,
+    /// every range the world has reserved, lowest first
+    pub entries: Vec<Entry>,
+    /// the unpacked folder of each pack the world requires now, by pack id: where its
+    /// `props/catalogue.json` and `props/<hash>.voxp` are read (`PropLibrary::add_pack`)
+    pub prop_folders: Vec<(String, std::path::PathBuf)>,
+}
+
+impl Active {
+    /// The `packs` row as the world saves it.
+    pub fn row(&self) -> Result<String, String> {
+        let list: Vec<serde_json::Value> = self
+            .entries
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "id": e.id, "offset": e.offset, "version": e.version, "blake3": e.blake3,
+                    "names": e.names, "state": e.state.as_str(),
+                })
+            })
+            .collect();
+        serde_json::to_string(&list).map_err(|e| e.to_string())
+    }
+
+    /// The packs a joining client is told of: the required ones, with their ranges. A pack with
+    /// no blocks has no range to send: it goes as `offset` 0 and `count` 0, so a client still
+    /// loads it (for its props) and merges no blocks from it (content-packs.md, f).
+    pub fn refs(&self) -> Vec<vox_core::wire::PackRef> {
+        self.entries
+            .iter()
+            .filter(|e| e.state == State::Required)
+            .filter_map(|e| {
+                let (offset, count) = if e.names.is_empty() { (0, 0) } else { (u16::try_from(e.offset).ok()?, u16::try_from(e.names.len()).ok()?) };
+                Some(vox_core::wire::PackRef { id: e.id.clone(), version: e.version.clone(), blake3: e.blake3.clone(), offset, count })
+            })
+            .collect()
+    }
+
+    /// The pack identity a snapshot records: a hash of the row's `{ id, offset, blake3 }` list.
+    /// None when the world holds no pack.
+    pub fn identity(&self) -> Option<vox_format::Hash> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let list: Vec<serde_json::Value> =
+            self.entries.iter().map(|e| serde_json::json!({ "id": e.id, "offset": e.offset, "blake3": e.blake3 })).collect();
+        let hex = vox_dist::pack::pack_hash(serde_json::to_string(&list).ok()?.as_bytes());
+        vox_format::Hash::from_hex(&hex[..32]).ok()
+    }
+}
+
+/// The `"packs"` list of the Settings entity's JSON. No Settings, or no such key, requires
+/// nothing. Settings text that is not JSON requires nothing either, as the rest of the world
+/// reads it; a `packs` key that is not a list of `{ id, blake3 }` is an error.
+pub(crate) fn required(settings_json: &str) -> Result<Vec<Required>, String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(settings_json) else { return Ok(Vec::new()) };
+    let Some(list) = v.get("packs") else { return Ok(Vec::new()) };
+    let list = list.as_array().ok_or("settings: `packs` must be a list")?;
+    if list.len() > MAX_REQUIRED {
+        return Err(format!("settings: {} packs required; at most {MAX_REQUIRED}", list.len()));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list {
+        let text = |k: &str| entry.get(k).and_then(|s| s.as_str()).map(String::from);
+        let (Some(id), Some(blake3)) = (text("id"), text("blake3")) else {
+            return Err("settings: each pack needs an `id` and a `blake3`".into());
+        };
+        if !pack::valid_pack_id(&id) {
+            return Err(format!("settings: `{id}` is not a pack id"));
+        }
+        if !hash_ok(&blake3) {
+            return Err(format!("settings: pack `{id}` has a bad `blake3` (64 lowercase hex digits)"));
+        }
+        out.push(Required { id, blake3 });
+    }
+    Ok(out)
+}
+
+/// 64 lowercase hex digits. Checked before the text names a folder, so it cannot climb out of
+/// the `--packs` folder.
+fn hash_ok(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Loads pack `r` from the unpacked folder `<dir>/<blake3>/` and returns its blocks. The folder's
+/// `pack.json` must hash to its name, be a content pack with the id the world gave, and pass
+/// `check_dir` (exactly the listed files, with their pinned sizes and SHA-256).
+fn load(dir: &Path, r: &Required) -> Result<(PackBlocks, String), String> {
+    let fail = |why: String| format!("pack `{}` ({}): {why}", r.id, r.blake3);
+    let folder = dir.join(&r.blake3);
+    if !folder.is_dir() {
+        return Err(fail(format!("not found in {}", dir.display())));
+    }
+    let manifest_path = folder.join("pack.json");
+    let bytes = read_capped(&manifest_path, vox_dist::pack::PACK_JSON_MAX as u64).map_err(&fail)?;
+    let (m, hash) = PackManifest::parse(&bytes).map_err(|e| fail(e.to_string()))?;
+    if hash != r.blake3 {
+        return Err(fail(format!("its pack.json hashes to {hash}")));
+    }
+    if m.kind != PackKind::Content {
+        return Err(fail("not a content pack".into()));
+    }
+    if m.id != r.id {
+        return Err(fail(format!("its pack.json is for `{}`", m.id)));
+    }
+    // the version goes into the packs row and the wire, so it must be one a `PackRef` takes
+    let as_ref = vox_core::wire::PackRef { id: r.id.clone(), version: m.version.clone(), blake3: r.blake3.clone(), offset: pack::offset(0) as u16, count: 1 };
+    if !as_ref.valid() {
+        return Err(fail(format!("`{}` is not a version (1 to 32 of A-Z, a-z, 0-9, `.`, `+` and `-`)", m.version)));
+    }
+    check_dir(&folder, &m).map_err(|e| fail(e.to_string()))?;
+    // a pack of props alone has no blocks.json
+    let Some(file) = m.files.iter().find(|f| f.path == "blocks.json") else {
+        return PackBlocks::parse(&r.id, r#"{"blocks":[]}"#).map(|b| (b, m.version.clone()));
+    };
+    if file.size > vox_format::pack::BLOCKS_JSON_MAX {
+        return Err(fail(format!("blocks.json is {} bytes, the limit is {}", file.size, vox_format::pack::BLOCKS_JSON_MAX)));
+    }
+    let text = read_capped(&folder.join("blocks.json"), vox_format::pack::BLOCKS_JSON_MAX).map_err(&fail)?;
+    let text = String::from_utf8(text).map_err(|_| fail("blocks.json is not UTF-8".into()))?;
+    PackBlocks::parse(&r.id, &text).map(|b| (b, m.version.clone()))
+}
+
+/// A file's bytes, refused when it is over `cap` (the size is read first, so a huge file is not
+/// loaded to be measured).
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let len = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+    if len > cap {
+        return Err(format!("{} is {len} bytes, the limit is {cap}", path.display()));
+    }
+    fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The entries of the `packs` row. No row is an empty list. A row that does not read is an
+/// error, not an empty list: a range forgotten would be given to another pack.
+pub(crate) fn read_row(row: Option<&str>) -> Result<Vec<Entry>, String> {
+    let Some(row) = row else { return Ok(Vec::new()) };
+    let list: Vec<serde_json::Value> = serde_json::from_str(row).map_err(|e| format!("the saved packs row: {e}"))?;
+    let mut out: Vec<Entry> = Vec::with_capacity(list.len());
+    for entry in list {
+        let text = |k: &str| entry.get(k).and_then(|v| v.as_str()).map(String::from);
+        let id = text("id").ok_or("the saved packs row has an entry with no id")?;
+        let bad = |what: &str| format!("the saved packs row has no valid {what} for `{id}`");
+        let offset = entry
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .and_then(|o| usize::try_from(o).ok())
+            .ok_or_else(|| bad("offset"))?;
+        let version = text("version").ok_or_else(|| bad("version"))?;
+        let blake3 = text("blake3").ok_or_else(|| bad("blake3"))?;
+        let state = text("state").and_then(|s| State::parse(&s)).ok_or_else(|| bad("state"))?;
+        let mut names = Vec::new();
+        for n in entry.get("names").and_then(|v| v.as_array()).ok_or_else(|| bad("names"))? {
+            names.push(n.as_str().filter(|n| pack::valid_block_name(n)).ok_or_else(|| bad("block name"))?.to_string());
+        }
+        if names.len() > pack::RANGE || names.iter().enumerate().any(|(i, n)| names[..i].contains(n)) {
+            return Err(bad("names"));
+        }
+        // the id, version, hash and offset (`2048 + 255 * k`, k below 64) by the wire's own rules
+        let as_ref = vox_core::wire::PackRef {
+            id: id.clone(),
+            version: version.clone(),
+            blake3: blake3.clone(),
+            offset: u16::try_from(offset).map_err(|_| bad("offset"))?,
+            count: 1,
+        };
+        if !as_ref.valid() {
+            return Err(format!("the saved packs row has a bad entry for `{id}`"));
+        }
+        if out.iter().any(|e| e.id == id || e.offset == offset) {
+            return Err(format!("the saved packs row names `{id}` or its range twice"));
+        }
+        out.push(Entry { id, offset, version, blake3, names, state });
+    }
+    Ok(out)
+}
+
+/// The ranges of `entries`, as the range table `vox_core::pack` reads.
+fn table_of(entries: &[Entry]) -> Result<RangeTable, String> {
+    let map: serde_json::Map<String, serde_json::Value> = entries
+        .iter()
+        .map(|e| (e.id.clone(), serde_json::Value::from((e.offset - pack::offset(0)) / pack::RANGE)))
+        .collect();
+    // RangeTable's own reader; `with_required` checks the entries again before they are used
+    serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| format!("the saved packs row: {e}"))
+}
+
+/// Reads the world's packs and merges them with the base palette: `base_json` is `data/blocks.json`
+/// and `base_names` the expanded palette the world uses (`cfg.palette`). `saved` is the
+/// `packs` row, `required` the Settings list, `dir` the `--packs` folder. None when the world
+/// has never held a pack and requires none: then nothing about it changes.
+///
+/// The row is compared with the required list as content-packs.md, d, says: a new pack takes the
+/// next range; a pack whose BLAKE3 changed may only append blocks; a pack no longer required is
+/// `removed` and keeps its range; one required again takes its own range back.
+pub(crate) fn resolve(
+    base_json: Option<&str>,
+    base_names: &[String],
+    saved: Option<&str>,
+    required: &[Required],
+    dir: Option<&Path>,
+) -> Result<Option<Active>, String> {
+    let mut entries = read_row(saved)?;
+    if required.is_empty() && entries.is_empty() {
+        return Ok(None);
+    }
+    let Some(base_json) = base_json else {
+        return Err("it has packs but no blocks.json text to merge them with".into());
+    };
+    let ids: Vec<&str> = required.iter().map(|r| r.id.as_str()).collect();
+    let table = table_of(&entries)?.with_required(&ids)?;
+    let mut blocks = Vec::with_capacity(required.len());
+    let mut prop_folders = Vec::new();
+    if !required.is_empty() {
+        let Some(dir) = dir else {
+            return Err(format!("it requires {} pack(s) but there is no --packs folder", required.len()));
+        };
+        for r in required {
+            let (b, version) = load(dir, r)?;
+            prop_folders.push((r.id.clone(), dir.join(&r.blake3)));
+            match entries.iter_mut().find(|e| e.id == r.id) {
+                Some(e) => {
+                    if e.blake3 == r.blake3 {
+                        // the same bytes cannot have other block names: the row was changed
+                        if e.names != b.names() {
+                            return Err(format!("pack `{}`: the saved block names do not match the pack ({})", r.id, r.blake3));
+                        }
+                    } else {
+                        pack::check_upgrade(&e.names, &b).map_err(|why| format!("{why} (saved {}, now {})", e.blake3, r.blake3))?;
+                    }
+                    e.blake3 = r.blake3.clone();
+                    e.version = version;
+                    e.names = b.names().to_vec();
+                    e.state = State::Required;
+                }
+                None => {
+                    let k = table.range(&r.id).ok_or_else(|| format!("pack `{}` has no range", r.id))?;
+                    entries.push(Entry { id: r.id.clone(), offset: pack::offset(k), version, blake3: r.blake3.clone(), names: b.names().to_vec(), state: State::Required });
+                }
+            }
+            blocks.push(b);
+        }
+    }
+    for e in entries.iter_mut().filter(|e| e.state == State::Required) {
+        if !required.iter().any(|r| r.id == e.id) {
+            e.state = State::Removed;
+        }
+    }
+    entries.sort_by_key(|e| e.offset);
+    let merged = pack::merge(base_json, base_names, &table, &blocks)?;
+    Ok(Some(Active { merged, entries, prop_folders }))
+}
+
+/// The defined blocks of a merged palette as `(name, id)` pairs, for `build_palette`.
+pub(crate) fn defined_blocks(merged: &Merged) -> Vec<(String, u16)> {
+    merged
+        .names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| u16::try_from(i + 1).ok().filter(|id| merged.is_defined(*id)).map(|id| (n.clone(), id)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    /// A one-block base: the palette's names are its names.
+    const TEST_BASE: &str = r#"{"blocks":[{"name":"grass","top":"grass"}]}"#;
+
+    fn test_names() -> Vec<String> {
+        vec!["grass".into()]
+    }
+
+    #[test]
+    fn the_required_list_is_read_from_the_settings() {
+        assert_eq!(required("{}").unwrap(), vec![]);
+        assert_eq!(required("not json").unwrap(), vec![]);
+        let json = format!(r#"{{ "packs": [{{ "id": "cave-stone", "blake3": "{HASH}" }}] }}"#);
+        assert_eq!(required(&json).unwrap(), vec![Required { id: "cave-stone".into(), blake3: HASH.into() }]);
+    }
+
+    #[test]
+    fn a_bad_required_list_is_refused() {
+        for bad in [
+            r#"{ "packs": "cave-stone" }"#.to_string(),
+            r#"{ "packs": [{ "id": "cave-stone" }] }"#.to_string(),
+            format!(r#"{{ "packs": [{{ "id": "Cave", "blake3": "{HASH}" }}] }}"#),
+            r#"{ "packs": [{ "id": "cave-stone", "blake3": "../../etc" }] }"#.to_string(),
+            format!(r#"{{ "packs": [{{ "id": "cave-stone", "blake3": "{}" }}] }}"#, HASH.to_uppercase()),
+        ] {
+            assert!(required(&bad).is_err(), "{bad} was taken");
+        }
+        let many: Vec<_> = (0..=MAX_REQUIRED).map(|i| serde_json::json!({ "id": format!("pack-{i}"), "blake3": HASH })).collect();
+        assert!(required(&serde_json::json!({ "packs": many }).to_string()).is_err());
+    }
+
+    fn entry(id: &str, offset: usize, names: &[&str], state: State) -> Entry {
+        Entry { id: id.into(), offset, version: "1.0.0".into(), blake3: HASH.into(), names: names.iter().map(|n| n.to_string()).collect(), state }
+    }
+
+    #[test]
+    fn the_packs_row_round_trips() {
+        let a = Active {
+            merged: pack::merge(TEST_BASE, &test_names(), &RangeTable::default(), &[]).unwrap(),
+            entries: vec![entry("cave-stone", 2048, &["slate", "chalk"], State::Required), entry("lunar-dust", 2303, &[], State::Removed)],
+            prop_folders: Vec::new(),
+        };
+        let row = a.row().unwrap();
+        assert_eq!(read_row(Some(&row)).unwrap(), a.entries);
+        assert_eq!(read_row(None).unwrap(), vec![]);
+        // the refs carry the range and the count; a removed pack is not sent
+        let refs = a.refs();
+        assert_eq!(refs.len(), 1);
+        assert_eq!((refs[0].offset, refs[0].count), (2048, 2));
+        assert!(vox_core::wire::sane_packs(&refs));
+        assert!(a.identity().is_some());
+    }
+
+    #[test]
+    fn a_pack_with_props_alone_is_announced_with_no_range() {
+        let a = Active {
+            merged: pack::merge(TEST_BASE, &test_names(), &RangeTable::default(), &[]).unwrap(),
+            entries: vec![
+                entry("cave-stone", 2048, &["slate"], State::Required),
+                entry("props-only", 2303, &[], State::Required),
+                entry("props-gone", 2558, &[], State::Removed),
+            ],
+            prop_folders: Vec::new(),
+        };
+        let refs = a.refs();
+        assert_eq!(refs.iter().map(|r| (r.id.as_str(), r.offset, r.count)).collect::<Vec<_>>(), [("cave-stone", 2048, 1), ("props-only", 0, 0)]);
+        assert!(vox_core::wire::sane_packs(&refs));
+    }
+
+    #[test]
+    fn a_props_only_pack_is_required_announced_and_its_folder_kept() {
+        let dir = std::env::temp_dir().join(format!("vox-packs-props-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cat = br#"{"props":{}}"#;
+        let manifest = serde_json::json!({
+            "schema": 1, "id": "props-only", "version": "1.0.0", "kind": "content", "name": "Props",
+            "protocol": { "min": 1, "max": 99 },
+            "files": [{ "path": "props/catalogue.json", "sha256": vox_dist::sha256_hex(cat), "size": cat.len() }],
+        })
+        .to_string();
+        let hash = vox_dist::pack::pack_hash(manifest.as_bytes());
+        fs::create_dir_all(dir.join(&hash).join("props")).unwrap();
+        fs::write(dir.join(&hash).join("pack.json"), manifest).unwrap();
+        fs::write(dir.join(&hash).join("props/catalogue.json"), cat).unwrap();
+        let req = Required { id: "props-only".into(), blake3: hash.clone() };
+        let a = resolve(Some(TEST_BASE), &test_names(), None, &[req], Some(&dir)).unwrap().expect("active");
+        let refs = a.refs();
+        assert_eq!(refs.iter().map(|r| (r.id.as_str(), r.offset, r.count)).collect::<Vec<_>>(), [("props-only", 0, 0)]);
+        assert!(vox_core::wire::sane_packs(&refs));
+        assert_eq!(a.prop_folders, vec![("props-only".to_string(), dir.join(&hash))]);
+        // dropped from the list, it is no longer announced and its props are no longer added
+        let saved = a.row().unwrap();
+        let b = resolve(Some(TEST_BASE), &test_names(), Some(&saved), &[], Some(&dir)).unwrap().expect("active");
+        assert!(b.refs().is_empty());
+        assert!(b.prop_folders.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_row_that_does_not_read_is_an_error() {
+        let good = |extra: &str| format!(r#"[{{"id":"cave-stone","offset":2048,"version":"1.0.0","blake3":"{HASH}","names":["a"],"state":"required"{extra}}}]"#);
+        assert!(read_row(Some(&good(""))).is_ok());
+        for bad in [
+            "{}".to_string(),
+            "not json".to_string(),
+            r#"[{"id":"cave-stone","offset":300}]"#.to_string(),
+            r#"[{"id":"cave-stone"}]"#.to_string(),
+            good("").replace("2048", "300"),
+            good("").replace("required", "gone"),
+            good("").replace(r#""names":["a"]"#, r#""names":["a","a"]"#),
+            good("").replace(r#""names":["a"]"#, r#""names":["A b"]"#),
+            good("").replace("1.0.0", "no spaces"),
+            good("").replace(HASH, "abc"),
+            format!("[{},{}]", &good("")[1..good("").len() - 1], &good("")[1..good("").len() - 1]),
+        ] {
+            assert!(read_row(Some(&bad)).is_err(), "{bad} was read");
+        }
+    }
+
+    #[test]
+    fn nothing_required_and_nothing_saved_is_no_packs() {
+        assert!(resolve(Some("{}"), &[], None, &[], None).unwrap().is_none());
+    }
+}

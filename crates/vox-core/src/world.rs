@@ -181,6 +181,11 @@ impl Chunk {
         }
         old
     }
+    /// A chunk of one block throughout: solid when `b` isn't air. Its version is 0, as a new
+    /// chunk's is.
+    pub fn filled(b: u16) -> Chunk {
+        Chunk { store: Store::Uniform(b), version: 0, solid: if b == 0 { 0 } else { VOL as u32 } }
+    }
     pub fn is_empty(&self) -> bool {
         self.solid == 0
     }

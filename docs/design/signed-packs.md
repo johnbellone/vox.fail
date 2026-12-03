@@ -1,8 +1,8 @@
 # Design: signed signed packs
 
 Status: **built** · 2026-12-01, built on the branch released as 0.4.0 · `vox_core::signed_pack`, the
-`vox-pack` tool, packs in the world server and the client (protocol 15), the signed official packs
-(`data/packs/vox.signed` and `data/packs/vox-textures.signed`, version 2), the edge's `/packs/<hash>`
+`vox-pack` tool, packs in the world server and the client (protocol 15, 17 once merged with main's content packs and respawning), the signed official packs
+(`data/packs/vox.signed` version 3 and `data/packs/vox-textures.signed` version 2), the edge's `/packs/<hash>`
 and the Steam depots are in. What is left out: the 128 px PNG tiles of the browser's fallback are not
 moved onto the pack; a pack's blocks get no circuit or reaction rows; uploading a signed pack to R2 is
 the owner's step (`deploy/README.md`, "Signed packs"); one texture index per world (section 12). The

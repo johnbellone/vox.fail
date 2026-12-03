@@ -23,6 +23,13 @@ use vox_core::travel::{DoorState, Frame, Motion};
 const DOOR_CHECK: Duration = Duration::from_secs(1);
 /// How near a doorway (blocks) a player is told what it shows: 24 m.
 const DOOR_NEAR: f32 = vox_core::in_blocks(24.0);
+/// An answer from the directory on doorways' addresses on other hosts older than this is no
+/// answer: the directory can't be reached now, so those doorways are unknown (three rules
+/// fetches at the default 30 s).
+const REMOTE_STALE: Duration = Duration::from_secs(90);
+/// Most addresses on other hosts asked about, and the longest (as the directory caps them).
+const DOOR_URLS_MAX: usize = 64;
+const DOOR_URL_MAX: usize = 512;
 /// The longest a player is held at a waking doorway before the way counts as closed (the host's
 /// slowest start, a big world loading, with room).
 const HOLD_MOST: Duration = Duration::from_secs(90);
@@ -36,6 +43,65 @@ use vox_core::octree::TileKey;
 /// How far from a doorway's plane (blocks) a player may be and still go through it: their last
 /// checked pose can be a step or two behind the client's.
 const THROUGH_SLACK: f32 = vox_core::in_blocks(1.5);
+/// How long before a crossing (seconds) a player is told to prepare it: a WebSocket's three round
+/// trips and a join, with margin (ADR 0004 decision 1).
+const PREPARE_SECS: f32 = 3.0;
+/// A walker's pace, 3.2 m/s in blocks a second: the slowest that counts as heading for a doorway or
+/// an edge once moving towards it.
+const WALK_SPEED: f32 = vox_core::in_blocks(3.2);
+/// Closing on a doorway or an edge slower than this (0.5 m/s, blocks a second) is standing still:
+/// a pose that jitters a little must not look like walking up to it.
+const STILL_BELOW: f32 = vox_core::in_blocks(0.5);
+/// How far beside a doorway's opening (blocks) a player may be and still be heading through it: 2 m.
+const PREPARE_SIDE: f32 = vox_core::in_blocks(2.0);
+/// A crossing stays prepared for a player this long, so someone pacing by it is not sent the same
+/// one again and again. Below the client's `PREPARED_FOR` (20 s, client/mod.rs): a player still
+/// near the crossing is told again before the client drops the prepared world it holds.
+const PREPARE_EVERY: Duration = Duration::from_secs(15);
+/// The shortest span (seconds) a velocity is taken over. Poses closer together than this would read
+/// as a speed of thousands of blocks a second, so the baseline pose stays until this has passed.
+const VELOCITY_MIN_DT: f64 = 0.05;
+/// The fastest a player moves on foot, in blocks a second (30 m/s). A world's fall can be faster (its
+/// `max_fall`); the faster of the two is the most a pose may move in [`PREPARE_SECS`] and still count
+/// as a move rather than a teleport.
+const FOOT_SPEED: f32 = vox_core::in_blocks(30.0);
+/// A velocity from a pose older than this (seconds) says nothing about now: the player is taken as
+/// standing still.
+const POSE_STALE: f64 = 1.0;
+/// How far above the bottom (blocks) a player may be and still go down. A fast faller's last checked
+/// pose lags the body: at 120 m/s poses come about every 0.05 s, so it can be about 50 blocks above
+/// the body. Wider than the doorways' slack, so the way down is not refused to a real fall.
+const DOWN_SLACK: f32 = vox_core::in_blocks(40.0);
+/// The way down from a world (`"down": {"url", "y"}` in its settings, ADR 0004 decision 8): the url
+/// to go on to and the height there, in blocks. None when there is none, or the height is not a
+/// number. The settings' `"level"` (the name of the level below) is for the echo only: nothing here
+/// reads it.
+fn down_of(settings: &serde_json::Value) -> Option<(String, f32)> {
+    let d = settings.get("down")?;
+    let url = d.get("url")?.as_str()?.to_string();
+    let y = d.get("y")?.as_f64()? as f32;
+    y.is_finite().then_some((url, y))
+}
+/// The arrival point of a way down from `at` (blocks) to height `y`, over the same place, and the
+/// frame that moves the world's coordinates there: straight down, no turn, no sideways shift.
+fn down_way(y: f32, at: [f32; 3]) -> ([f32; 3], Frame) {
+    // the landing tile's bounds are -512..512 blocks across: stay inside them
+    let arrive = [at[0].clamp(-511.0, 511.0), y, at[2].clamp(-511.0, 511.0)];
+    (arrive, Frame::moved([0.0, y - at[1], 0.0]))
+}
+
+/// Seconds until something `dist` blocks away is reached, closing on it at `closing` blocks a
+/// second; None while not closing on it at all.
+fn seconds_to(dist: f32, closing: f32) -> Option<f32> {
+    (closing > 0.0).then(|| dist.max(0.0) / closing)
+}
+
+/// The closing speed a player on foot makes on a doorway or an edge: their speed towards it, and at
+/// least a walk once they are moving towards it at all; 0 while standing still.
+fn on_foot(closing: f32) -> f32 {
+    if closing > STILL_BELOW { closing.max(WALK_SPEED) } else { 0.0 }
+}
+
 /// How often a world starts a build (`ToServer::Build`): one per this long.
 const BUILD_EVERY: Duration = Duration::from_secs(10);
 /// Blocks a build applies each tick (ticks come every 100 ms), so other players' edits
@@ -59,6 +125,20 @@ const STATE_PER_TICK: usize = 2048;
 const FIRE_EDITS_PER_MESSAGE: usize = 2048;
 /// Most sim ticks one `sim_step` runs: a stall catches up over this many, and the rest is not owed.
 const SIM_CATCH_UP: u32 = 4;
+/// Most of a planet tile's borrowed chunks (the ground past its bounds, `WorldState::borrowed`)
+/// kept once no view wants them. Past this, the unwanted ones farthest from every view are dropped;
+/// a view that wants one again makes it again, so the cap costs time, not data. A wanted chunk is
+/// never dropped (see `trim_borrowed`).
+const BORROWED_MOST: usize = 8192;
+/// Time a tick may spend making borrowed chunks. A tick is 100 ms and edits wait behind the same
+/// tick, so this stays small; at least one chunk is made each tick, so a view always gets some.
+const BORROWED_PER_TICK: Duration = Duration::from_millis(4);
+/// How often a neighbouring tile with no link up has its database read for its margin's edits
+/// (`read_offline`): at most this often, so a tile left stopped is read now and then, not per tick.
+const OFFLINE_EVERY: Duration = Duration::from_secs(60);
+/// Most neighbours' edited chunks kept past a planet tile's edge (`neighbour_chunks`). The margins
+/// hold few; this stops a neighbour sending more keys than there are in the margins.
+const NEIGHBOUR_CHUNKS_MOST: usize = 8192;
 
 /// The sim ticks due after `behind`, the wall clock since the sim's clock was last brought up to
 /// date: whole ticks, at most [`SIM_CATCH_UP`]. Returns the count and the time they account for,
@@ -68,6 +148,339 @@ fn sim_ticks_due(behind: Duration) -> (u32, Duration) {
     let whole = u32::try_from(behind.as_millis() / tick.as_millis()).unwrap_or(u32::MAX);
     let due = whole.min(SIM_CATCH_UP);
     (due, tick * due)
+}
+
+/// Puts the stored chunks (the `chunks` table) into `world`, each in place of what it had there.
+fn load_chunks(db: &Connection, world: &mut World) -> Result<(), String> {
+    let e = |e: rusqlite::Error| e.to_string();
+    let mut q = db.prepare("SELECT x, y, z, version, data FROM chunks").map_err(e)?;
+    let rows = q
+        .query_map([], |r| Ok((ChunkKey([r.get(0)?, r.get(1)?, r.get(2)?]), r.get::<_, u32>(3)?, r.get::<_, Vec<u8>>(4)?)))
+        .map_err(e)?;
+    for row in rows {
+        let (k, version, data) = row.map_err(e)?;
+        world.put_chunk(k, Chunk::decode(&data, version)?);
+    }
+    Ok(())
+}
+
+/// A planet's tile's ground as it is made on every open: the generated ground, with the places on
+/// the tile laid over it. A restore makes it the same way before it puts a snapshot's chunks over it.
+pub(super) fn planet_ground(cfg: &Config, world: &mut World) -> Result<(), String> {
+    let Some(t) = cfg.tile.as_ref().filter(|t| t.planet.is_some()) else { return Ok(()) };
+    vox_core::terrain::fill(world, t, &cfg.palette);
+    for (shape, level) in cfg.places.iter().filter(|(s, _)| s.tile == t.at) {
+        level.overlay(world, &cfg.palette, shape.at).map_err(|err| format!("place {}: {err}", shape.name))?;
+    }
+    Ok(())
+}
+
+/// The Settings JSON with a planet tile's own `planet` and `atlas` keys put in; every other key
+/// stays as the owner set it. None when both are already there, so nothing is written.
+fn with_tile_keys(json: &str, tile: &vox_core::terrain::Tile) -> Option<String> {
+    let mut s: serde_json::Value = serde_json::from_str(json).unwrap_or_else(|_| serde_json::json!({}));
+    if !s.is_object() {
+        s = serde_json::json!({});
+    }
+    let want = tile.settings();
+    let obj = s.as_object_mut()?;
+    let mut changed = false;
+    for key in ["planet", "atlas"] {
+        if let Some(v) = want.get(key)
+            && obj.get(key) != Some(v)
+        {
+            obj.insert(key.to_string(), v.clone());
+            changed = true;
+        }
+    }
+    changed.then(|| s.to_string())
+}
+
+/// The entities of a planet's place, as they stand on its tile: moved by the place's origin
+/// `shape.at`. Its Settings and Spawn stay out: the tile's own settings stand, and its spawn is the
+/// place's floor (see `open`). Portals, objectives and props move. A node or a biome paint is left
+/// out with a note: a node names its parent by entity id, and a paint is on the 4 m cell grid, so
+/// neither moves by a whole number here yet.
+fn place_components(shape: &vox_core::planet::PlaceShape, level: &vox_format::level::Level) -> Vec<Component> {
+    let at = shape.at;
+    let mut out = Vec::new();
+    for c in level.components() {
+        let moved = match c {
+            Component::Portal(mut p) => {
+                p.at = moved_by(p.at, at);
+                Component::Portal(p)
+            }
+            Component::Objective(mut o) => {
+                o.at = moved_by(o.at, at);
+                Component::Objective(o)
+            }
+            Component::Prop(mut p) => {
+                // a prop's position is in 5 cm units, so the origin is scaled to them
+                let units = vox_core::entity::PROP_UNITS_PER_BLOCK;
+                p.at = std::array::from_fn(|i| p.at[i].saturating_add(at[i].saturating_mul(units)));
+                Component::Prop(p)
+            }
+            Component::Settings(_) | Component::Spawn(_) => continue,
+            other => {
+                eprintln!("place {}: a {} is left out (not moved onto a tile)", shape.name, other.name());
+                continue;
+            }
+        };
+        out.push(moved);
+    }
+    out
+}
+
+fn moved_by(p: [f32; 3], at: [i32; 3]) -> [f32; 3] {
+    [p[0] + at[0] as f32, p[1] + at[1] as f32, p[2] + at[2] as f32]
+}
+
+/// The chunks at a planet tile's edge that a neighbour may send (its margin, ADR 0008 decision 7):
+/// the four at each edge, 32 m, of the tile's own keys (which run -16..15 both ways). East is x
+/// 12..15 and west -16..-13; south z 12..15 and north -16..-13. As (is x, lo, hi) for the margin facing
+/// `d` (a step to a neighbour, as `EDGES`).
+fn margin_span(d: [i32; 2]) -> (bool, i32, i32) {
+    match d {
+        [1, 0] => (true, 12, 15),
+        [-1, 0] => (true, -16, -13),
+        [0, 1] => (false, 12, 15),
+        _ => (false, -16, -13),
+    }
+}
+
+/// Whether the point `p` (x and z, in a tile's own keys) lies in the margin facing `d`.
+fn in_margin(d: [i32; 2], p: [i64; 2]) -> bool {
+    let (is_x, lo, hi) = margin_span(d);
+    let v = if is_x { p[0] } else { p[1] };
+    (i64::from(lo)..=i64::from(hi)).contains(&v)
+}
+
+/// The directions whose margins chunk `k` lies in (a corner chunk lies in two; none for a chunk
+/// inside the tile).
+fn margin_dirs(k: ChunkKey) -> Vec<[i32; 2]> {
+    vox_core::terrain::EDGES
+        .iter()
+        .map(|(_, d)| *d)
+        .filter(|d| {
+            let (is_x, lo, hi) = margin_span(*d);
+            let v = if is_x { k.0[0] } else { k.0[2] };
+            (lo..=hi).contains(&v)
+        })
+        .collect()
+}
+
+/// Chunk `k` of the tile at `at`, in map chunk coordinates: the tile's origin in chunks plus its own
+/// key. Borders are sent and received in these (`neighbour::Border`).
+fn map_key(at: [i32; 2], k: ChunkKey) -> [i32; 3] {
+    let c = vox_core::world::CHUNK;
+    [at[0].saturating_mul(c).saturating_add(k.0[0]), k.0[1], at[1].saturating_mul(c).saturating_add(k.0[2])]
+}
+
+/// `v` taken to its nearest copy on a planet that wraps east to west every `span` blocks (in
+/// `(-span/2, span/2]`), so a key across the wrap is next to the tile it belongs to.
+fn wrap(v: i64, span: i64) -> i64 {
+    let m = v.rem_euclid(span);
+    if m > span / 2 { m - span } else { m }
+}
+
+/// The chunks in `lo..=hi` on x (or z) of a neighbour's database, read-only, as border chunks in
+/// map keys (its origin `at`). None when there is no file (a tile never made, or on another host).
+fn read_margin(path: &std::path::Path, at: [i32; 2], is_x: bool, lo: i32, hi: i32) -> Result<Option<Vec<vox_core::neighbour::BorderChunk>>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let e = |e: rusqlite::Error| e.to_string();
+    let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(e)?;
+    // the world thread reads this: a busy writer means try again next minute, never a stall
+    db.busy_timeout(std::time::Duration::ZERO).map_err(e)?;
+    // the two statements differ only in the column, which is a constant here, never input
+    let sql = if is_x {
+        "SELECT x, y, z, version, data FROM chunks WHERE x BETWEEN ?1 AND ?2"
+    } else {
+        "SELECT x, y, z, version, data FROM chunks WHERE z BETWEEN ?1 AND ?2"
+    };
+    let mut q = db.prepare(sql).map_err(e)?;
+    let rows = q
+        .query_map(params![lo, hi], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i32>(1)?, r.get::<_, i32>(2)?, r.get::<_, u32>(3)?, r.get::<_, Vec<u8>>(4)?)))
+        .map_err(e)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (x, y, z, version, data) = row.map_err(e)?;
+        let key = map_key(at, ChunkKey([x, y, z]));
+        out.push(vox_core::neighbour::BorderChunk { key, version, data });
+    }
+    Ok(Some(out))
+}
+
+/// Chunk `key` of a planet's tile, past the tile's own bounds: the ground the neighbouring tile makes
+/// there (`Planet::chunk` takes keys past the tile and wraps east to west), with the places on that
+/// neighbour laid over it, as the neighbour's own chunk has them. None where the chunk is empty, or
+/// where the map has no tile (past its north or south edge).
+fn borrowed_chunk(cfg: &Config, neighbour_chunks: &HashMap<ChunkKey, Chunk>, key: ChunkKey) -> Option<Chunk> {
+    use vox_core::{terrain::TILE, world::CHUNK};
+    // a neighbour's edit (over a link or read from its database) is the ground there, even when it
+    // is air (an empty chunk), so a chunk made again after a trim keeps it
+    if let Some(c) = neighbour_chunks.get(&key) {
+        return Some(c.clone());
+    }
+    let t = cfg.tile.as_ref()?;
+    let planet = t.planet.as_ref()?;
+    // a tile's own bounds are -512..512 blocks round its centre, so a chunk falls in the tile its
+    // block's offset in whole tiles from this one takes it to
+    let tile_offset = |k: i32| (i64::from(k) * i64::from(CHUNK) + i64::from(TILE) / 2).div_euclid(i64::from(TILE));
+    let (dx, dz) = (tile_offset(key.0[0]), tile_offset(key.0[2]));
+    let [w, h] = planet.size.map(i64::from);
+    let ny = i64::from(t.at[1]) + dz;
+    if !(0..h).contains(&ny) {
+        return None;
+    }
+    let neighbour = [(i64::from(t.at[0]) + dx).rem_euclid(w) as i32, ny as i32];
+    let mut chunk = planet.chunk(t.at, key, &cfg.palette);
+    // a place reaches this chunk when its footprint and blend margin do, in this tile's blocks; the
+    // neighbour's origin is `dx` and `dz` tiles from this one's. An overlay decodes the level's zones,
+    // so a place that can't reach the chunk is left out
+    let reaches = |s: &vox_core::planet::PlaceShape| {
+        let ox = i64::from(s.at[0]) + dx * i64::from(TILE);
+        let oz = i64::from(s.at[2]) + dz * i64::from(TILE);
+        let m = i64::from(s.blend);
+        let (x0, x1) = (ox + i64::from(s.lo[0]) - m, ox + i64::from(s.hi[0]) + m);
+        let (z0, z1) = (oz + i64::from(s.lo[1]) - m, oz + i64::from(s.hi[1]) + m);
+        let size = i64::from(CHUNK);
+        let (cx, cz) = (i64::from(key.0[0]) * size, i64::from(key.0[2]) * size);
+        cx < x1 && cx + size > x0 && cz < z1 && cz + size > z0
+    };
+    let here: Vec<_> = cfg.places.iter().filter(|(s, _)| s.tile == neighbour && reaches(s)).collect();
+    if !here.is_empty() {
+        // a scratch world of just this chunk: an overlay writes only the cells inside its bounds
+        let lo = key.0.map(|v| v.saturating_mul(CHUNK));
+        let hi = key.0.map(|v| v.saturating_add(1).saturating_mul(CHUNK));
+        let mut w = World::new(Bounds { lo, hi }, cfg.palette.len() as u16);
+        w.put_chunk(key, chunk);
+        for (shape, level) in here {
+            // the neighbour's origin is `dx` (`dz`) tiles from this tile's, in blocks
+            let x = i64::from(shape.at[0]) + dx * i64::from(TILE);
+            let z = i64::from(shape.at[2]) + dz * i64::from(TILE);
+            let (Ok(x), Ok(z)) = (i32::try_from(x), i32::try_from(z)) else { continue };
+            if let Err(err) = level.overlay(&mut w, &cfg.palette, [x, shape.at[1], z]) {
+                eprintln!("place {}: {err}", shape.name);
+            }
+        }
+        chunk = w.chunk(key)?.clone();
+    }
+    (!chunk.is_empty()).then_some(chunk)
+}
+
+/// What a far tile column's build needs, cloned from the world before its thread starts
+/// (`start_far_build`). One job makes every tile it is given, all in one (x, z) column, so the
+/// planet is filled once for the column and not once per tile.
+struct FarJob {
+    /// the tiles to make, none empty, in the order they are handed back
+    keys: Vec<TileKey>,
+    /// the (x, z) of every tile in `keys`
+    column: [i32; 2],
+    /// the planet the tiles are made from, and the planet tile they are seen from (`at`), whose
+    /// frame the far tiles' boxes are in
+    planet: std::sync::Arc<vox_core::planet::Planet>,
+    at: [i32; 2],
+    /// the box the scratch world covers (`column_scratch`)
+    scratch: Bounds,
+    /// the world's own chunks in `scratch` inside its bounds (an absent one is air)
+    own: Vec<(ChunkKey, Chunk)>,
+    places: Vec<(vox_core::planet::PlaceShape, std::sync::Arc<vox_format::level::Level>)>,
+    palette: Vec<String>,
+    classes: vox_core::octree::Classes,
+    chunk_y: std::ops::RangeInclusive<i32>,
+}
+
+/// The map's rows in a planet tile's frame, as z from `north` up to `south` (exclusive). The map does
+/// not wrap north and south (`planet::v_of` clamps them to its edge rows), so no far tile past them
+/// is ground: the scratch box is cut to these rows.
+fn planet_rows(size: [i32; 2], at: [i32; 2]) -> (i32, i32) {
+    let tile = vox_core::terrain::TILE;
+    (-tile / 2 - at[1] * tile, size[1] * tile - tile / 2 - at[1] * tile)
+}
+
+/// The highest block the planet's ground or water can reach, in its own frame. The ground's clamp
+/// (`planet::ground`) is the usual top, but a place is laid at its own floor whatever the clamp, so
+/// the top of a place counts too.
+fn planet_top(planet: &vox_core::planet::Planet) -> i64 {
+    let p = &planet.params;
+    let clamp = i64::from(vox_core::terrain::SEA) + (i64::from(p.mountain_m) + i64::from(p.continent_m)) * 4 + 64;
+    planet.places().iter().map(|s| i64::from(s.at[1]) + i64::from(s.floor)).fold(clamp, i64::max)
+}
+
+/// Whether far tile `key` is empty for sure, so it is inserted without being built: it lies wholly
+/// above the planet's highest ground (`planet_top`), wholly below the world's floor or above its top,
+/// or no row of the map reaches its z.
+fn far_tile_is_empty(planet: &vox_core::planet::Planet, at: [i32; 2], bounds: Bounds, key: TileKey) -> bool {
+    let lo = vox_core::octree::tile_origin(key).map(i64::from);
+    let hi = lo.map(|v| v + i64::from(vox_core::octree::TILE_BLOCKS));
+    let (north, south) = planet_rows(planet.size, at);
+    let above_ground = lo[1] > planet_top(planet);
+    let outside_y = hi[1] <= i64::from(bounds.lo[1]) || lo[1] >= i64::from(bounds.hi[1]);
+    let no_rows = hi[2] <= i64::from(north) || lo[2] >= i64::from(south);
+    above_ground || outside_y || no_rows
+}
+
+/// The box of a column's scratch world: the column's x and z (of its first key), cut to the map's
+/// rows, and the y of its tiles together, cut to the world's height.
+fn column_scratch(planet: &vox_core::planet::Planet, at: [i32; 2], keys: &[TileKey], bounds: Bounds) -> Bounds {
+    use vox_core::octree::{TILE_BLOCKS, tile_origin};
+    let origin = tile_origin(keys[0]);
+    let (north, south) = planet_rows(planet.size, at);
+    let y_lo = keys.iter().map(|k| tile_origin(*k)[1]).min().unwrap_or(bounds.lo[1]);
+    let y_hi = keys.iter().map(|k| tile_origin(*k)[1].saturating_add(TILE_BLOCKS)).max().unwrap_or(bounds.hi[1]);
+    Bounds {
+        lo: [origin[0], y_lo.max(bounds.lo[1]), origin[2].max(north)],
+        hi: [
+            origin[0].saturating_add(TILE_BLOCKS),
+            y_hi.min(bounds.hi[1]),
+            origin[2].saturating_add(TILE_BLOCKS).min(south),
+        ],
+    }
+}
+
+/// Makes the far tiles of `job`, one after another, each handed to `done` as it is made. The ground
+/// is made once over the scratch box: the planet's ground (the planet wraps east to west, so any x is
+/// ground), the places that reach the box laid over it as their own tile has them, then the world's
+/// own chunks. The same as `Tile::build` over a world filled that way, which the edge test checks.
+/// Each tile is handed over as its encodings (`far::encode_tile`): its tree is dropped here, since a
+/// tile past the world's bounds is held without one.
+fn build_far_column(job: FarJob, mut done: impl FnMut(TileKey, far::Encodings)) {
+    use vox_core::terrain::TILE;
+    let mut scratch = World::new(job.scratch, job.palette.len() as u16);
+    job.planet.fill(&mut scratch, job.at, &job.palette);
+    // a far tile's box is 1024 blocks in the tile's own frame, which the planet's tiles (1024 wide,
+    // 512 blocks off, see `borrowed_chunk`) reach at offsets kx and kx + 1, and likewise in z
+    let [w, h] = job.planet.size;
+    let [kx, kz] = job.column;
+    for dz in [kz, kz + 1] {
+        for dx in [kx, kx + 1] {
+            let neighbour = [(job.at[0] + dx).rem_euclid(w), job.at[1] + dz];
+            if !(0..h).contains(&neighbour[1]) {
+                continue;
+            }
+            for (shape, level) in job.places.iter().filter(|(s, _)| s.tile == neighbour) {
+                let at = [shape.at[0] + dx * TILE, shape.at[1], shape.at[2] + dz * TILE];
+                if let Err(err) = level.overlay(&mut scratch, &job.palette, at) {
+                    eprintln!("place {}: {err}", shape.name);
+                }
+            }
+        }
+    }
+    for (k, c) in job.own {
+        scratch.put_chunk(k, c);
+    }
+    for &key in &job.keys {
+        let tile = vox_core::octree::Tile::build(key, |k| scratch.chunk(k), job.chunk_y.clone(), &job.classes);
+        done(key, far::encode_tile(&tile));
+    }
+}
+
+/// Drop a removed content pack's range from a world (closed): its cells become air for good
+/// (`--drop-pack`, docs/design/content-packs.md, d). The work is `WorldState::drop_pack`.
+pub fn drop_pack(cfg: Config, id: &str) -> Result<String, String> {
+    WorldState::open(cfg)?.drop_pack(id)
 }
 
 impl WorldState {
@@ -84,12 +497,23 @@ impl WorldState {
                  account INTEGER, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL, old INTEGER NOT NULL, new INTEGER NOT NULL);",
         )
         .map_err(e)?;
-        // a level may give its world's size (the Void is far bigger than the rest); read from the
-        // level at every start, so a change to the level file reaches a world already made
+        // a level may give its world's size (Limbo is far bigger than the rest), from its world
+        // folder's world.ron or its JSON; read at every start, so a change to the seed's bounds
+        // reaches a world already made
+        let level_bounds = match &cfg.seed_world {
+            Some(folder) => folder.bounds(),
+            None => cfg.seed.as_deref().and_then(vox_core::level::bounds),
+        };
         if cfg.tile.is_none()
-            && let Some(b) = cfg.seed.as_deref().and_then(vox_core::level::bounds)
+            && let Some(b) = level_bounds
         {
             cfg.bounds = b;
+        }
+        // a planet's tile runs from 128 m (-512 blocks of 0.25 m) below the sea to 2 km (8192
+        // blocks) above it, the tall sky the fall from orbit lands in (ADR 0008 decision 18); the
+        // planet's ground stays inside
+        if cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) {
+            cfg.bounds = vox_core::Bounds { lo: [-512, -512, -512], hi: [512, 8192, 512] };
         }
         // a log from before accounts were recorded gets the column (the table is kept as it is)
         crate::entities::ensure_account_column(&db, "edits")?;
@@ -106,6 +530,9 @@ impl WorldState {
         // the world keeps the palette it was made with (ids are stored in its chunks); new
         // blocks are added at the end
         let fresh = meta("palette").is_none();
+        // the palette this code makes, before a saved one (below) takes its place: packs merge with
+        // it, so a saved palette that is not its prefix is refused (`active.merged.names` check)
+        let code_palette = cfg.palette.clone();
         if let Some(stored) = meta("palette") {
             let mut names: Vec<String> = serde_json::from_str(&stored).map_err(|e| e.to_string())?;
             for n in &cfg.palette {
@@ -123,36 +550,80 @@ impl WorldState {
                 cfg.far_classes = classes;
             }
         }
-        let seq: u64 = meta("seq").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mut seq: u64 = meta("seq").and_then(|s| s.parse().ok()).unwrap_or(0);
         let sim_tick: u64 = meta("sim_tick").and_then(|s| s.parse().ok()).unwrap_or(0);
         let settings = match meta("settings") {
             Some(s) if !fresh => s,
             _ => match &cfg.tile {
                 Some(t) => t.settings().to_string(),
-                None => cfg.seed.as_deref().map(vox_core::level::settings).unwrap_or_else(|| "{}".into()),
+                None => match (&cfg.seed_world, &cfg.seed) {
+                    (Some(folder), _) => folder.settings_json(),
+                    (None, seed) => seed.as_deref().map(vox_core::level::settings).unwrap_or_else(|| "{}".into()),
+                },
             },
         };
-        let mut world = World::new(cfg.bounds, cfg.palette.len() as u16);
+        // a planet's tile takes its own `planet` and `atlas` keys on every open, so a change to the
+        // planet (its places, say) reaches a world saved before it; the owner's other keys stay
+        let settings = match cfg.tile.as_ref().filter(|t| t.planet.is_some()) {
+            Some(t) => with_tile_keys(&settings, t).unwrap_or(settings),
+            None => settings,
+        };
+        // entities are read before the blocks: the Settings entity says which content packs the
+        // world requires, and the packs decide how many block ids the world has
+        let mut ents = Entities::load(&db)?;
+        // a world not yet seeded with entities takes them from `settings` (see below), so its
+        // required list is read from there
+        let saved_packs = meta("packs");
+        let required = if meta("entities_seeded").is_some() {
+            packs::required(&settings_of(&ents).to_string())
+        } else {
+            packs::required(&settings)
+        }
+        .and_then(|r| packs::resolve(cfg.blocks_json.as_deref(), &code_palette, saved_packs.as_deref(), &r, cfg.packs.as_deref()))
+        .map_err(|why| format!("{}: can't start: {why}", cfg.name))?;
+        if let Some(active) = &required {
+            // pack ids sit after the base's, so the world's saved base names must be the base the
+            // merge was made from (a stale name would take a pack's id)
+            if !active.merged.names.starts_with(&cfg.palette) {
+                return Err(format!("{}: can't start: the saved palette does not match blocks.json, so packs can't be merged", cfg.name));
+            }
+            // the far tiles' light classes cover pack blocks too (a placeholder is inert)
+            // by name: a shape variant takes its base's class, and the names are the merged palette's
+            // (the classes read the base file plus the packs' own entries: in the merged JSON a
+            // variant's slot is a copy named for the variant, which would count as a base of its own)
+            let classes_json = far_classes_json(cfg.blocks_json.as_deref(), &active.merged.blocks_json);
+            cfg.far_classes = vox_core::octree::Classes::from_palette(&active.merged.names, &classes_json).unwrap_or_else(|why| {
+                eprintln!("{}: the far field's block classes do not read ({why}): every block is solid there", cfg.name);
+                vox_core::octree::Classes::default()
+            });
+        }
+        // the names by id: the merged palette (holes are "") when the world has packs, else the base.
+        // `cfg.palette` stays the base: it is what Welcome sends and the `palette` row keeps.
+        let names: &[String] = required.as_ref().map_or(&cfg.palette, |a| &a.merged.names);
+        // `kinds` is the highest reserved id, so a removed pack's saved ids still load; edits are
+        // held to the defined ids (`WorldState::block_defined`)
+        let mut world = World::new(cfg.bounds, names.len() as u16);
         let mut dirty = HashSet::new();
-        if fresh && let Some(t) = &cfg.tile {
-            vox_core::terrain::fill(&mut world, t, &cfg.palette);
+        // a planet's tile: its ground is made on every open and never stored, so it is not in
+        // `dirty`. The stored chunks (only the ones changed) go over the ground and its places.
+        if cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) {
+            planet_ground(&cfg, &mut world)?;
+            if !fresh {
+                load_chunks(&db, &mut world)?;
+            }
+        } else if fresh && let Some(t) = &cfg.tile {
+            vox_core::terrain::fill(&mut world, t, names);
             dirty.extend(world.keys());
         } else if fresh {
-            if let Some(level) = &cfg.seed {
-                vox_core::level::fill(&mut world, level, &cfg.palette)?;
+            if let Some(folder) = &cfg.seed_world {
+                folder.fill(&mut world, names).map_err(|e| e.to_string())?;
+                dirty.extend(world.keys());
+            } else if let Some(level) = &cfg.seed {
+                vox_core::level::fill(&mut world, level, names)?;
                 dirty.extend(world.keys());
             }
         } else {
-            let mut q = db.prepare("SELECT x, y, z, version, data FROM chunks").map_err(e)?;
-            let rows = q
-                .query_map([], |r| {
-                    Ok((ChunkKey([r.get(0)?, r.get(1)?, r.get(2)?]), r.get::<_, u32>(3)?, r.get::<_, Vec<u8>>(4)?))
-                })
-                .map_err(e)?;
-            for row in rows {
-                let (k, version, data) = row.map_err(e)?;
-                world.put_chunk(k, Chunk::decode(&data, version)?);
-            }
+            load_chunks(&db, &mut world)?;
         }
         // states after the chunks: a chunk put clears its states. A row that doesn't read is
         // logged and left out (it stays in the table), and the open goes on.
@@ -175,16 +646,21 @@ impl WorldState {
                 }
             }
         }
-        let spawn = match world.ground(0, 0, cfg.bounds.hi[1] - 1) {
-            Some(y) => [0.5, y as f32, 0.5],
-            None => [0.5, 0.0, 0.5],
+        // a planet's tile starts on its first place, standing on the place's floor; any other world
+        // starts on the ground under (0, 0)
+        let on_place = cfg.tile.as_ref().filter(|t| t.planet.is_some()).and_then(|t| cfg.places.iter().find(|(s, _)| s.tile == t.at));
+        let spawn = match on_place {
+            Some((s, _)) => [s.at[0] as f32 + 0.5, s.at[1].saturating_add(s.floor).saturating_add(1) as f32, s.at[2] as f32 + 0.5],
+            None => match world.ground(0, 0, cfg.bounds.hi[1] - 1) {
+                Some(y) => [0.5, y as f32, 0.5],
+                None => [0.5, 0.0, 0.5],
+            },
         };
         let set: serde_json::Value = serde_json::from_str(&settings).unwrap_or_default();
         let ground = ground_of(&set, cfg.block_size);
         // entities: a new world takes its seed level (or an atlas tile's settings); a world
         // from before entities existed takes its stored settings once; then the spawn. The
         // mark, not the map, says whether a world was seeded: an emptied world stays empty.
-        let mut ents = Entities::load(&db)?;
         let mut reseeded = false;
         if meta("entities_seeded").is_none() {
             reseeded = true;
@@ -192,13 +668,40 @@ impl WorldState {
                 seed_from_settings(&settings)
             } else if let Some(t) = &cfg.tile {
                 vec![Component::Settings(Settings { json: t.settings().to_string() })]
+            } else if let Some(folder) = &cfg.seed_world {
+                folder.components()
             } else if let Some(level) = &cfg.seed {
                 vox_core::level::entities(level)?
             } else {
                 Vec::new()
             };
+            // a planet's tile also takes the entities of the places on it, moved to where they are
+            if let Some(t) = cfg.tile.as_ref().filter(|t| t.planet.is_some()) {
+                for (shape, level) in cfg.places.iter().filter(|(s, _)| s.tile == t.at) {
+                    seed.extend(place_components(shape, level));
+                }
+            }
             seed.push(Component::Spawn(Spawn { at: spawn, yaw: 0.0 }));
             ents.seed(seed);
+        }
+        // a planet's tile puts its `planet` and `atlas` keys into its Settings entity on every open
+        // (a stored one may be from an older planet). The change is an edit like any other: it takes
+        // the next edit number and is logged, so the next flush writes it.
+        if let Some(t) = cfg.tile.as_ref().filter(|t| t.planet.is_some()) {
+            let held = ents.map.iter().find_map(|(id, (_, c))| match c {
+                Component::Settings(s) => Some((*id, s.json.clone())),
+                _ => None,
+            });
+            let (id, json) = match held {
+                Some((id, json)) => (Some(id), json),
+                None => (None, "{}".to_string()),
+            };
+            if let Some(json) = with_tile_keys(&json, t) {
+                let next = seq + 1;
+                if ents.put(next, now, "settings".into(), None, id, Component::Settings(Settings { json })).is_some() {
+                    seq = next;
+                }
+            }
         }
         // the packs the settings name are opened here, before the world runs: a fetch may take
         // seconds, and a pack that cannot be loaded stops the world (signed-packs.md section 6)
@@ -215,7 +718,14 @@ impl WorldState {
         // moves (signed-packs.md section 7; block-catalogue P4.9). The world's block count follows,
         // and the far field's classes, which are indexed by id, are read again for the longer palette.
         let added = crate::signed_packs::add_block_names(&mut cfg.palette, &packs)?;
-        world.kinds = cfg.palette.len() as u16;
+        // content packs take their ids above the base (vox_core::pack); signed packs' blocks take the
+        // ids after the palette. One world can't have both yet: they would claim the same ids.
+        if added > 0 && required.is_some() {
+            return Err(format!("{}: can't start: a world can't use content packs and signed packs that add blocks together", cfg.name));
+        }
+        if added > 0 {
+            world.kinds = cfg.palette.len() as u16;
+        }
         if added > 0
             && let Some(text) = cfg.blocks_json.as_deref()
             && let Ok(classes) = vox_core::octree::Classes::from_palette(&cfg.palette, text)
@@ -223,15 +733,35 @@ impl WorldState {
             cfg.far_classes = classes;
         }
         let mut props = props::PropLibrary::load(&cfg.props);
+        // a required pack's props are accepted too, under the pack's name; a pack not required has none
+        for (id, dir) in required.iter().flat_map(|a| &a.prop_folders) {
+            props.add_pack(id, dir);
+        }
         props.index_all(ents.map.iter().map(|(id, (_, c))| (*id, c)));
         let climate = match meta("climate").and_then(|c| serde_json::from_str::<Climate>(&c).ok()) {
             Some(c) if !fresh => c.sane(),
             _ => Climate::from_settings(set.get("weather"), ground),
         };
-        let weather = weather_from(climate, &set, name_seed(&cfg.name));
-        let build_palette = vox_graph::entity::build_palette(&cfg.palette);
+        let mut weather = weather_from(climate, &set, name_seed(&cfg.name), cfg.tile.as_ref());
+        catch_up_planet(&mut weather, cfg.tile.as_ref(), meta("saved_at").and_then(|s| s.parse::<u64>().ok()), now);
+        // a Build names blocks of the world's palette; only defined blocks go in (no placeholder
+        // reaches vox-art), and only blocks a Build can lay: the base blocks and the signed packs'
+        // (not the shape variants: the palette has hundreds of them, and vox-art takes at most 255)
+        let build_palette = match &required {
+            Some(a) => vox_graph::entity::build_palette(&build_blocks(packs::defined_blocks(&a.merged), cfg.blocks_json.as_deref())),
+            None => {
+                let named: Vec<(String, u16)> = cfg.palette.iter().enumerate().filter_map(|(i, n)| Some((n.clone(), u16::try_from(i + 1).ok()?))).collect();
+                vox_graph::entity::build_palette(&build_blocks(named, cfg.blocks_json.as_deref()))
+            }
+        };
+        if build_palette.is_none() {
+            eprintln!("{}: Build is refused: vox-art does not take this world's block names (at most 255 blocks)", cfg.name);
+        }
+        // the names by id (the merged palette, holes "", for a world with content packs) and their rules
+        let names: &[String] = required.as_ref().map_or(&cfg.palette, |a| &a.merged.names);
+        let rules_json = required.as_ref().map_or(cfg.blocks_json.as_deref(), |a| Some(a.merged.blocks_json.as_str()));
         let pack_defs: Vec<serde_json::Value> = packs.iter().flat_map(|p| p.blocks.iter().cloned()).collect();
-        let mut rules = sim::Rules::from_palette_with(&cfg.palette, cfg.blocks_json.as_deref(), &pack_defs);
+        let mut rules = sim::Rules::from_palette_with(names, rules_json, &pack_defs);
         let (circuit_rules, circuit_scan) = circuit_rules_for(&cfg);
         let reaction_table = reaction_table_for(&cfg, &rules);
         // fire's wet thresholds come from the table's fire rows (`sim::WET_OUT_ROW`), else the constants
@@ -295,6 +825,14 @@ impl WorldState {
             watcher_interest: HashMap::new(),
             watcher_far: HashMap::new(),
             far: far::FarField::default(),
+            far_events: None,
+            borrowed: HashMap::new(),
+            neighbour_chunks: HashMap::new(),
+            border_dirty: HashSet::new(),
+            // a placeholder: `Server::start` puts in the one it shares with the link task
+            links: Arc::new(neighbours::Links::new(String::new(), None)),
+            offline_at: None,
+            offline_logged: HashSet::new(),
             encoded: std::cell::RefCell::new(HashMap::new()),
             streamed_at: Instant::now(),
             dirty,
@@ -328,12 +866,16 @@ impl WorldState {
             portal_routes: HashMap::new(),
             held: Vec::new(),
             doors_at: Instant::now(),
+            limbo_at: Instant::now(),
             refunds_due: Vec::new(),
             last_keyed_commit: None,
             rules_now: None,
+            door_urls: None,
+            remote: None,
             applied: set,
             settings_unsaved: false,
             build_palette,
+            packs: required,
             builds: VecDeque::new(),
             last_build: None,
             kept_away: HashMap::new(),
@@ -372,6 +914,14 @@ impl WorldState {
         s.refresh_from_entities();
         if fresh || s.settings_unsaved || !s.state_dirty.is_empty() {
             s.flush()?;
+        }
+        // a start that changed the packs row (a pack added, removed, upgraded or required again)
+        // saves it now, so a world that is closed before its first flush still keeps it
+        if let Some(a) = &s.packs {
+            let row = a.row()?;
+            if s.db.query_row("SELECT value FROM meta WHERE key = 'packs'", [], |r| r.get::<_, String>(0)).ok().as_deref() != Some(row.as_str()) {
+                s.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('packs', ?1)", [row]).map_err(e)?;
+            }
         }
         if let Some(dir) = s.cfg.snapshots.clone() {
             let snaps = vox_format::Snapshots::new(SnapStore::open(&dir, s.cfg.snapshot_oxen.as_deref())?);
@@ -427,6 +977,7 @@ impl WorldState {
                 Event::Watch { conn, tx, protocol, view } => self.watch(conn, tx, protocol, view),
                 Event::Leave { conn } => self.leave(conn),
                 Event::Tick => {
+                    self.send_border_edits();
                     let behind = self.weather_at.elapsed().as_secs_f32();
                     if behind >= WEATHER_STEP {
                         if let Some(w) = &mut self.weather {
@@ -444,10 +995,12 @@ impl WorldState {
                     self.sim_step();
                     self.broadcast_states();
                     self.stream_step();
+                    self.limbo_step();
                     if self.doors_at.elapsed() >= DOOR_CHECK {
                         self.doors_at = Instant::now();
                         self.check_doors();
                         self.send_held();
+                        self.check_prepare();
                     }
                     if self.plan_at.elapsed() >= PLAN_EVERY {
                         self.send_plan();
@@ -476,8 +1029,12 @@ impl WorldState {
                         "world": self.cfg.name, "level": self.cfg.level, "spawn": self.spawn, "players": players,
                     }));
                 }
-                Event::Rules(plots, portals, parties, started) => {
+                Event::Rules(plots, portals, parties, ways, started) => {
                     self.set_plots(plots);
+                    // an answer that came without the directory's `ways` (an older one) is no answer
+                    if let Some(ways) = ways {
+                        self.remote = Some((started, ways));
+                    }
                     // a list fetched before this world last changed a keyed portal predates that
                     // change, and would undo it: it is not applied, and the fetch the change woke
                     // brings the portals up to date
@@ -497,11 +1054,24 @@ impl WorldState {
                 }
                 Event::Ticket { conn, url, ticket, arrive, motion, frame } => {
                     if let Some(p) = self.players.get(&conn) {
-                        let _ = Self::send_to(&p.tx, &ToClient::Travel { url, ticket, arrive, motion, frame });
+                        let _ = Self::send_to(&p.tx, &ToClient::Travel { url, ticket, arrive, motion, frame, packs: Vec::new() });
                     }
                 }
                 Event::Editor { conn, account, editor } => self.editor_answer(conn, account, editor),
                 Event::Portal { conn, account, id, call, status, body } => self.portal_answer(conn, account, id, call, status, body),
+                Event::FarBuilt { key, made: Some(made) } => {
+                    let tick = self.far.current_tick();
+                    let now = self.started.elapsed().as_secs_f64();
+                    let dists = self.far_dists();
+                    self.far.insert_remote(key, made, tick, now, far::MAX_REMOTE_BYTES, &dists);
+                }
+                Event::FarBuilt { key, made: None } => {
+                    eprintln!("far tile {key:?}: its build panicked; it is not asked for again for a minute");
+                    let now = self.started.elapsed().as_secs_f64();
+                    self.far.build_failed(key, now);
+                }
+                Event::Border { from, border } => self.border_in(from, border),
+                Event::LinkUp { id } => self.link_up(id),
                 Event::Shutdown => break,
             }
         }
@@ -540,9 +1110,12 @@ impl WorldState {
         if self.clear_state_table {
             t.execute("DELETE FROM chunk_state", []).map_err(e)?;
         }
+        // a planet's tile keeps an emptied chunk as a row: its ground is made again on every open,
+        // so only a row can say the chunk is air. Other worlds drop an empty chunk's row.
+        let keep_empty = self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some());
         for &k in self.dirty.iter() {
             match self.world.chunk(k) {
-                Some(c) if !c.is_empty() => {
+                Some(c) if keep_empty || !c.is_empty() => {
                     t.execute(
                         "INSERT OR REPLACE INTO chunks(x, y, z, version, data) VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![k.0[0], k.0[1], k.0[2], c.version, c.encode()],
@@ -583,8 +1156,16 @@ impl WorldState {
         }
         let palette = serde_json::to_string(&self.cfg.palette).map_err(|e| e.to_string())?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('palette', ?1)", [palette]).map_err(e)?;
+        // the packs row goes with the chunks, in this transaction: a pack left out of the list
+        // keeps its range, and the ids in the chunks never lose their meaning
+        if let Some(p) = &self.packs {
+            t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('packs', ?1)", [p.row()?]).map_err(e)?;
+        }
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('seq', ?1)", [self.seq.to_string()]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sim_tick', ?1)", [self.sim_tick.to_string()]).map_err(e)?;
+        // the wall time of this save: a planet's tile catches up its weather over the time closed (`catch_up_planet`)
+        let saved_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('saved_at', ?1)", [saved_at.to_string()]).map_err(e)?;
         t.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('settings', ?1)", [self.settings.clone()]).map_err(e)?;
         self.entities.write(&t)?;
         t.commit().map_err(e)?;
@@ -713,7 +1294,7 @@ impl WorldState {
         let ground = ground_of(&set, self.cfg.block_size);
         if weather_changed {
             let climate = Climate::from_settings(set.get("weather"), ground);
-            self.weather = weather_from(climate, &set, name_seed(&self.cfg.name));
+            self.weather = weather_from(climate, &set, name_seed(&self.cfg.name), self.cfg.tile.as_ref());
         } else if floor_changed && let Some(w) = &mut self.weather {
             w.climate.ground = ground;
         }
@@ -785,9 +1366,17 @@ impl WorldState {
                 name: name.to_string(),
                 // the world's resolved packs, as the client checks what it fetched against them
                 // (packs.rs `to_use`; the list was checked when the world opened)
-                packs: self.signed_packs.iter().map(crate::signed_packs::to_use).collect(),
+                signed_packs: self.signed_packs.iter().map(crate::signed_packs::to_use).collect(),
             },
         );
+        // the packs' id ranges come before any chunk, so a client knows what a pack id is before it
+        // meshes one. A world with no required pack sends nothing, as before packs existed.
+        if let Some(a) = &self.packs {
+            let required = a.refs();
+            if !required.is_empty() {
+                ok &= Self::send_to(tx, &ToClient::Packs { required });
+            }
+        }
         let keys = match interest {
             Some(i) => {
                 i.queue(self.world.chunk_keys());
@@ -824,15 +1413,20 @@ impl WorldState {
         if protocol != PROTOCOL {
             return bye(&format!("this world speaks version {PROTOCOL}; please update"));
         }
-        if self.watchers.len() >= self.cfg.max_watchers {
+        // a prepared crossing (ADR 0004 decision 1) opens a watcher link too, and the client cannot
+        // mark it (no wire change): each player here may hold one on top of the viewers, so the cap
+        // is max_watchers + max_players
+        if self.watchers.len() >= self.cfg.max_watchers + self.cfg.max_players {
             return bye("too many watching; try again soon");
         }
         // no player has this number: the watcher's own poses never come back to it
         let from = self.spawn;
-        // a watcher sees round the spawn (it can't send another view to move it)
-        let centre = ChunkKey::of(from.map(|v| v.floor() as i32));
+        // a watcher sees round the centre its view gives (a crossing being prepared watches round
+        // its arrival; ADR 0004 decision 2), else round the spawn; it can't send another view to
+        // move it. Interest holds the centre to the world's chunks and a radius round them.
+        let centre = view.map_or_else(|| ChunkKey::of(from.map(|v| v.floor() as i32)), |v| v.centre);
         let mut interest = view.map(|v| Interest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
-        let far = view.map(|v| FarInterest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
+        let far = view.map(|v| FarInterest::new(View { centre, ..v }, self.limits(), self.far_bounds()));
         if self.send_world(&tx, u32::MAX, "", false, from, interest.as_mut()) {
             self.watchers.insert(conn, tx);
             if let Some(i) = interest {
@@ -862,7 +1456,7 @@ impl WorldState {
         let from = arrive.unwrap_or(self.spawn);
         let centre = ChunkKey::of(from.map(|v| v.floor() as i32));
         let mut interest = view.map(|v| Interest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
-        let far = view.map(|v| FarInterest::new(View { centre, ..v }, self.limits(), self.cfg.bounds));
+        let far = view.map(|v| FarInterest::new(View { centre, ..v }, self.limits(), self.far_bounds()));
         let ok = self.send_world(&tx, id, &name, true, from, interest.as_mut());
         if !ok {
             return;
@@ -888,7 +1482,7 @@ impl WorldState {
             Some(a) => self.take_away(a),
             None => VecDeque::new(),
         };
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None });
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None, joined_at: now, auto_sent: false, fell: false, struck_told: None, last_pose: None, velocity: [0.0; 3], prepared: HashMap::new() });
         // their rights, after the world (so after `Welcome`). A signed-in account whose role is not
         // known is asked of the directory now, so the answer (`editor_answer`) comes soon.
         let ask = account.filter(|&a| self.role_of(a).is_none());
@@ -909,35 +1503,113 @@ impl WorldState {
                 let trip = Trip { conn, account, to: url.clone(), arrive, motion, frame };
                 if trips.try_send(trip).is_err() {
                     // the directory is far behind: go on without a ticket
-                    let _ = Self::send_to(tx, &ToClient::Travel { url, ticket: None, arrive, motion, frame });
+                    let _ = Self::send_to(tx, &ToClient::Travel { url, ticket: None, arrive, motion, frame, packs: Vec::new() });
                 }
             }
             // no directory here, or a guest: no ticket to be had
             _ => {
-                let _ = Self::send_to(tx, &ToClient::Travel { url, ticket: None, arrive, motion, frame });
+                let _ = Self::send_to(tx, &ToClient::Travel { url, ticket: None, arrive, motion, frame, packs: Vec::new() });
             }
         }
     }
 
-    /// Where a doorway leads, as far as this world knows ([`doors::Dest`]). Only addresses on
-    /// this host (`":7781"`, `"/w/<id>/ws"`) are asked of the host; one elsewhere stays unchecked.
-    fn door_dest(&self, p: &Portal) -> doors::Dest {
-        let url = match &p.to {
-            Dest::Here { .. } => return doors::Dest::Here,
-            Dest::Dungeon { .. } => return doors::Dest::Dungeon,
-            Dest::Url { url, .. } => url.clone(),
+    /// Send `conn` on to Limbo (`cfg.limbo`), arriving at its floor: a respawn from elsewhere, or a
+    /// fall out of the world. Nothing when this world has no Limbo.
+    fn to_limbo(&self, conn: u64, account: Option<u64>, tx: &mpsc::Sender<Message>) {
+        if let Some(url) = self.cfg.limbo.clone() {
+            self.send_on(conn, account, tx, url, [0.0; 3], Motion::still(0.0), Frame::SAME);
+        }
+    }
+
+    /// In Limbo, sends on each player who has waited `auto_s` since joining and has not been sent
+    /// yet (ADR 0008 decision 15). Looked at once a second, so it costs next to nothing between.
+    fn limbo_step(&mut self) {
+        if self.limbo_at.elapsed().as_secs_f32() < 1.0 {
+            return;
+        }
+        self.limbo_at = Instant::now();
+        if !is_limbo(&self.applied) {
+            return;
+        }
+        let r = respawn_of(&self.applied);
+        let Some(url) = r.url.clone() else { return };
+        let now = self.started.elapsed().as_secs_f64();
+        let due: Vec<(u64, Option<u64>, mpsc::Sender<Message>)> = self
+            .players
+            .iter()
+            .filter(|(_, p)| !p.auto_sent && now - p.joined_at >= r.auto_s)
+            .map(|(conn, p)| (*conn, p.account, p.tx.clone()))
+            .collect();
+        for (conn, account, tx) in due {
+            // marked first: the trip is asked once, whatever the directory's answer
+            if let Some(p) = self.players.get_mut(&conn) {
+                p.auto_sent = true;
+            }
+            self.send_on(conn, account, &tx, url.clone(), r.arrive, Motion::still(r.yaw), Frame::SAME);
+        }
+    }
+
+    /// The address a doorway leads to, as the level or the directory gives it. `Err` is where it
+    /// leads when that isn't an address (here, a dungeon, a route the directory hasn't given or
+    /// gave as nowhere).
+    fn door_target(&self, p: &Portal) -> Result<String, doors::Dest> {
+        match &p.to {
+            Dest::Here { .. } => Err(doors::Dest::Here),
+            Dest::Dungeon { .. } => Err(doors::Dest::Dungeon),
+            Dest::Url { url, .. } => Ok(url.clone()),
             Dest::World { .. } | Dest::Pair { .. } => match p.key.and_then(|k| self.portal_routes.get(&k)) {
-                None => return doors::Dest::Unrouted,
+                None => Err(doors::Dest::Unrouted),
                 Some(r) => match &r.url {
-                    None => return doors::Dest::Nowhere,
-                    Some(u) => u.clone(),
+                    None => Err(doors::Dest::Nowhere),
+                    Some(u) => Ok(u.clone()),
                 },
             },
+        }
+    }
+
+    /// Where a doorway leads, as far as this world knows ([`doors::Dest`]). An address on this
+    /// host (`":7781"`, `"/w/<id>/ws"`) is asked of the host; one on another host is what the
+    /// directory said of it (unknown until it has said).
+    fn door_dest(&self, p: &Portal) -> doors::Dest {
+        let url = match self.door_target(p) {
+            Ok(url) => url,
+            Err(dest) => return dest,
         };
-        let here = url.starts_with(':') || url.starts_with('/');
-        match doors::name_of(&url).filter(|_| here) {
-            Some(name) => doors::Dest::World(name),
+        if url.starts_with(':') || url.starts_with('/') {
+            return doors::name_of(&url).map_or(doors::Dest::Unrouted, doors::Dest::World);
+        }
+        let fresh = self.remote.as_ref().filter(|(at, _)| at.elapsed() < REMOTE_STALE);
+        match fresh.and_then(|(_, ways)| ways.get(&url)) {
+            Some(r) => doors::Dest::Remote(*r),
             None => doors::Dest::Unrouted,
+        }
+    }
+
+    /// Hands the directory the whole addresses the doorways here lead to, when they change, and
+    /// has the rules fetched at once so the answer on them comes soon (see `WorldState::door_urls`).
+    fn share_door_urls(&mut self) {
+        let Some(shared) = self.door_urls.clone() else { return };
+        let mut urls: Vec<String> = self
+            .entities
+            .map
+            .values()
+            .filter_map(|(_, c)| match c {
+                Component::Portal(p) => self.door_target(p).ok(),
+                _ => None,
+            })
+            .filter(|u| !u.starts_with(':') && !u.starts_with('/') && u.len() <= DOOR_URL_MAX)
+            .collect();
+        urls.sort();
+        urls.dedup();
+        urls.truncate(DOOR_URLS_MAX);
+        let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if *held == urls {
+            return;
+        }
+        *held = urls;
+        drop(held);
+        if let Some(rules_now) = &self.rules_now {
+            rules_now.notify_one();
         }
     }
 
@@ -949,6 +1621,7 @@ impl WorldState {
     /// Every player near a doorway is told what it shows, when that changes (ADR 0004 decision
     /// 12). Run every [`DOOR_CHECK`].
     fn check_doors(&mut self) {
+        self.share_door_urls();
         let near: Vec<(String, [f32; 3], doors::Dest)> = self
             .entities
             .map
@@ -1027,12 +1700,7 @@ impl WorldState {
     /// atlas, if there is one that way and they're really at that edge: they come out at the
     /// same place on the map, just inside the next tile, standing on its ground.
     fn over_edge(&mut self, conn: u64, edge: &str, motion: Motion) {
-        let Some(tile) = &self.cfg.tile else { return };
         let Some((_, d)) = vox_core::terrain::EDGES.iter().find(|(n, _)| *n == edge) else { return };
-        let Some(next) = tile.next(*d) else { return };
-        if !self.edge_open(edge) {
-            return;
-        }
         let Some(p) = self.players.get(&conn) else { return };
         let Some(at) = p.at else { return };
         let b = self.cfg.bounds;
@@ -1046,7 +1714,24 @@ impl WorldState {
         if !self.cfg.trust_moves && !near {
             return;
         }
-        // the same place on the map, a step (a metre) inside the next tile
+        let Some((url, arrive, frame)) = self.edge_way(edge, at) else { return };
+        let (account, tx) = (p.account, p.tx.clone());
+        self.send_on(conn, account, &tx, url, arrive, motion, frame);
+    }
+
+    /// The crossing off this tile's `edge` from `at`: the next tile's address, the arrival point on it
+    /// (the same place on the map, a step inside, on its ground) and the frame between the tiles. None
+    /// when there is no tile that way, or the edge is closed.
+    fn edge_way(&self, edge: &str, at: [f32; 3]) -> Option<(String, [f32; 3], Frame)> {
+        let tile = self.cfg.tile.as_ref()?;
+        let (_, d) = vox_core::terrain::EDGES.iter().find(|(n, _)| *n == edge)?;
+        let next = tile.next(*d)?;
+        if !self.edge_open(edge) {
+            return None;
+        }
+        let b = self.cfg.bounds;
+        let (lo, hi) = ([b.lo[0] as f32, b.lo[2] as f32], [b.hi[0] as f32, b.hi[2] as f32]);
+        // a step (a metre) inside the next tile
         let t = vox_core::terrain::TILE as f32;
         let step = vox_core::in_blocks(1.0);
         let mut x = (at[0] - d[0] as f32 * t).clamp(lo[0] + step, hi[0] - step);
@@ -1055,12 +1740,129 @@ impl WorldState {
             (x, z) = (0.5, 0.5);
         }
         let ground = next.height(x.floor() as i32, z.floor() as i32).max(vox_core::terrain::SEA) + 1;
-        let arrive = [x, ground as f32, z];
-        let url = format!("/w/{}/ws", next.id());
         // the tiles share the map's heights and lie a tile apart: moved, not turned
         let frame = Frame::moved([-(d[0] as f32) * t, 0.0, -(d[1] as f32) * t]);
+        Some((format!("/w/{}/ws", next.id()), [x, ground as f32, z], frame))
+    }
+
+    /// Off the bottom of this world (`edge:down`, ADR 0004 decision 8): the settings name the world
+    /// below and the height there (`"down": {"url", "y"}`), and you arrive over the same place,
+    /// still falling. Only near the bottom, unless this world takes positions on trust.
+    fn over_down(&mut self, conn: u64, motion: Motion) {
+        let settings = serde_json::from_str::<serde_json::Value>(&self.settings_now()).unwrap_or_default();
+        let Some((url, y)) = down_of(&settings) else { return };
+        let Some(p) = self.players.get(&conn) else { return };
+        let Some(at) = p.at else { return };
+        if !at.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let near = at[1] <= self.cfg.bounds.lo[1] as f32 + DOWN_SLACK.max(THROUGH_SLACK);
+        if !self.cfg.trust_moves && !near {
+            return;
+        }
+        let (arrive, frame) = down_way(y, at);
         let (account, tx) = (p.account, p.tx.clone());
-        self.send_on(conn, account, &tx, url, arrive, motion, frame);
+        self.send_on(conn, account, &tx, url, arrive, motion.through(&frame), frame);
+    }
+
+    /// Tells each player who is about to reach a crossing to prepare it (ADR 0004 decision 1): a
+    /// doorway with an address, an open atlas edge, or the way down, at most [`PREPARE_SECS`] away at
+    /// their pace. The destination on this host is woken too, if it is stopped. Run with the door
+    /// checks, once a second.
+    fn check_prepare(&mut self) {
+        let now = self.started.elapsed().as_secs_f64();
+        let settings = serde_json::from_str::<serde_json::Value>(&self.settings_now()).unwrap_or_default();
+        let down = down_of(&settings);
+        let b = self.cfg.bounds;
+        // doorways with an address they would be taken to (not a dungeon: that needs a ticket)
+        let crossings: Vec<(String, String, Door)> = self
+            .entities
+            .map
+            .values()
+            .filter_map(|(_, c)| match c {
+                Component::Portal(p) => {
+                    let (url, arrive) = self.travel_of(p)?;
+                    let url = url.filter(|u| !u.starts_with("dungeon:"))?;
+                    Some((p.name.clone(), url.clone(), Door::from_portal(p, Some(url), arrive)))
+                }
+                _ => None,
+            })
+            .collect();
+        // (player, what it is, the address, the frame), for those due now
+        let mut orders: Vec<(u64, String, String, Frame)> = Vec::new();
+        for (conn, p) in self.players.iter() {
+            let Some(at) = p.at else { continue };
+            if !at.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            // a pose more than a second old says nothing about where they are heading now
+            let v = match p.last_pose {
+                Some((_, t)) if now - t <= POSE_STALE => p.velocity,
+                _ => [0.0; 3],
+            };
+            let mut due: Vec<(String, String, Frame)> = Vec::new();
+            for (name, url, door) in &crossings {
+                let side = if door.side_of(at) < 0.0 { -1.0 } else { 1.0 };
+                let across = if door.along_x { at[2] - door.at[2] } else { at[0] - door.at[0] };
+                if across.abs() > door.size[0] * 0.5 + PREPARE_SIDE {
+                    continue;
+                }
+                let normal = if door.along_x { v[0] } else { v[2] };
+                let eta = seconds_to(door.side_of(at).abs(), on_foot(-side * normal));
+                if eta.is_some_and(|s| s < PREPARE_SECS) {
+                    due.push((format!("portal:{name}"), url.clone(), door.frame(side)));
+                }
+            }
+            // the atlas's open edges: the line of the tile's edge, a whole side
+            if self.cfg.tile.is_some() {
+                for (edge, d) in vox_core::terrain::EDGES {
+                    let (dist, closing) = match d {
+                        [1, 0] => (b.hi[0] as f32 - at[0], v[0]),
+                        [-1, 0] => (at[0] - b.lo[0] as f32, -v[0]),
+                        [0, 1] => (b.hi[2] as f32 - at[2], v[2]),
+                        _ => (at[2] - b.lo[2] as f32, -v[2]),
+                    };
+                    let eta = seconds_to(dist, on_foot(closing));
+                    if eta.is_some_and(|s| s < PREPARE_SECS)
+                        && let Some((url, _, frame)) = self.edge_way(edge, at)
+                    {
+                        due.push((format!("edge:{edge}"), url, frame));
+                    }
+                }
+            }
+            // the way down: the bottom of the world, falling at the fall's speed
+            if let Some((url, y)) = &down {
+                let eta = seconds_to(at[1] - b.lo[1] as f32, -v[1]);
+                if eta.is_some_and(|s| s < PREPARE_SECS) {
+                    let (_, frame) = down_way(*y, at);
+                    due.push(("edge:down".into(), url.clone(), frame));
+                }
+            }
+            orders.extend(due.into_iter().map(|(key, url, frame)| (*conn, key, url, frame)));
+        }
+        for (conn, key, url, frame) in orders {
+            let Some(p) = self.players.get_mut(&conn) else { continue };
+            if p.prepared.get(&key).is_some_and(|t| t.elapsed() < PREPARE_EVERY) {
+                continue;
+            }
+            p.prepared.insert(key, Instant::now());
+            let _ = Self::send_to(&p.tx, &ToClient::Prepare { url: url.clone(), ticket: None, frame, packs: Vec::new() });
+            self.wake_on_host(&url);
+        }
+    }
+
+    /// Starts the world at `url` when it is on this host and stopped (`Ways::wake`), so its start
+    /// hides behind the approach (ADR 0004 decision 1). Nothing for an address on another host, or
+    /// with no host to ask.
+    fn wake_on_host(&self, url: &str) {
+        let Some(ways) = self.cfg.ways.as_deref() else { return };
+        if !(url.starts_with(':') || url.starts_with('/')) {
+            return;
+        }
+        let Some(name) = doors::name_of(url) else { return };
+        if ways.way(&name) == doors::Way::Stopped {
+            ways.wake(&name);
+        }
     }
 
     /// Is this tile's `edge` open? An edge the Settings entity no longer lists is closed; a world
@@ -1071,6 +1873,216 @@ impl WorldState {
             .and_then(|s| s["atlas"]["edges"].as_array().map(|e| !e.iter().any(|x| x.as_str() == Some(edge))))
             .unwrap_or(false);
         !closed
+    }
+
+    /// Marks chunk `k` changed by an edit: saved at the next flush, and when it lies in a planet tile's
+    /// margin, sent to the neighbours it faces at the next tick (`send_border_edits`).
+    pub(super) fn mark_dirty(&mut self, k: ChunkKey) {
+        self.dirty.insert(k);
+        if self.planet_tile().is_some() && !margin_dirs(k).is_empty() {
+            self.border_dirty.insert(k);
+        }
+    }
+
+    /// This world's tile, when it is a planet's: only then are its margins and borders in use.
+    fn planet_tile(&self) -> Option<&vox_core::terrain::Tile> {
+        self.cfg.tile.as_ref().filter(|t| t.planet.is_some())
+    }
+
+    /// Chunk `k` of this tile as a border chunk: its key in map chunk coordinates, its version, and
+    /// its data. Air (or a chunk not in the world) has no data, which tells the neighbour to empty
+    /// its copy.
+    fn border_chunk(&self, at: [i32; 2], k: ChunkKey) -> vox_core::neighbour::BorderChunk {
+        let c = self.world.chunk(k);
+        let data = c.filter(|c| !c.is_empty()).map(|c| c.encode()).unwrap_or_default();
+        vox_core::neighbour::BorderChunk { key: map_key(at, k), version: c.map_or(0, |c| c.version), data }
+    }
+
+    /// Queues the margin chunks `keys` to the neighbours they face, as borders (a corner chunk faces
+    /// two). `only` names one neighbour (a link that just came up); None sends to every neighbour.
+    /// Queued with the links, so the order is kept and a neighbour not linked yet gets them later.
+    fn send_borders(&self, keys: impl IntoIterator<Item = ChunkKey>, only: Option<&str>) {
+        let Some(tile) = self.planet_tile() else { return };
+        let mut to: HashMap<String, Vec<vox_core::neighbour::BorderChunk>> = HashMap::new();
+        for k in keys {
+            for d in margin_dirs(k) {
+                let Some(n) = tile.next(d) else { continue };
+                let id = n.id();
+                if only.is_some_and(|o| o != id) {
+                    continue;
+                }
+                to.entry(id).or_default().push(self.border_chunk(tile.at, k));
+            }
+        }
+        for (id, chunks) in to {
+            for b in neighbours::split_border(tile.at, chunks) {
+                // false: not a neighbour now, so there is nothing to send it to
+                self.links.send_border(&id, b);
+            }
+        }
+    }
+
+    /// The margin chunks edited since the last tick go to the neighbours they face.
+    fn send_border_edits(&mut self) {
+        if self.border_dirty.is_empty() {
+            return;
+        }
+        let keys: Vec<ChunkKey> = self.border_dirty.drain().collect();
+        self.send_borders(keys, None);
+    }
+
+    /// The keys of the saved chunks in a planet tile's margins (the `chunks` table's rows there).
+    fn margin_rows(&self) -> Result<Vec<ChunkKey>, String> {
+        let e = |e: rusqlite::Error| e.to_string();
+        let mut q = self
+            .db
+            .prepare("SELECT x, y, z FROM chunks WHERE (x BETWEEN ?1 AND ?2) OR (x BETWEEN ?3 AND ?4) OR (z BETWEEN ?1 AND ?2) OR (z BETWEEN ?3 AND ?4)")
+            .map_err(e)?;
+        let rows = q.query_map(params![12, 15, -16, -13], |r| Ok(ChunkKey([r.get(0)?, r.get(1)?, r.get(2)?]))).map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
+    }
+
+    /// A neighbour's link came up (neighbours.rs). If it is the tile across one of our edges, the
+    /// edited chunks in the margin facing it go to it: the saved ones and any not saved yet.
+    pub(super) fn link_up(&mut self, id: String) {
+        eprintln!("{}: link up with {id}", self.cfg.name);
+        if self.planet_tile().is_none() {
+            return;
+        }
+        let mut keys: HashSet<ChunkKey> = self.dirty.iter().copied().collect();
+        match self.margin_rows() {
+            Ok(rows) => keys.extend(rows),
+            Err(err) => eprintln!("{}: couldn't read the margins to send to {id}: {err}", self.cfg.name),
+        }
+        self.send_borders(keys, Some(&id));
+    }
+
+    /// A border a linked neighbour sent (neighbours.rs), or a neighbour's margin read from its
+    /// database (`read_offline`). Its chunks become this tile's ground past the shared edge (the
+    /// `borrowed` chunks, over the generated ground) once they pass: the sender is the tile across an
+    /// open edge, the chunk lies in its margin facing this tile, and it lands just outside this tile's
+    /// own bounds (within 4 chunks). Anything else is dropped with a log, never a panic.
+    pub(super) fn border_in(&mut self, from: String, border: vox_core::neighbour::Border) {
+        let Some(tile) = self.planet_tile().cloned() else {
+            return eprintln!("{}: a border from {from} dropped: this world is not a planet's tile", self.cfg.name);
+        };
+        // the directions from this tile to the sender (two when a planet is two tiles across)
+        let sides: Vec<[i32; 2]> = vox_core::terrain::EDGES
+            .iter()
+            .map(|(_, d)| *d)
+            .filter(|d| tile.next(*d).is_some_and(|n| n.id() == from && n.at == border.from))
+            .collect();
+        if sides.is_empty() {
+            return eprintln!("{}: a border from {from} dropped: it is not a neighbour's tile", self.cfg.name);
+        }
+        let c = i64::from(vox_core::world::CHUNK);
+        let span = i64::from(tile.planet.as_ref().map_or(1, |p| p.size[0])) * c;
+        let (sx0, sz0) = (i64::from(border.from[0]) * c, i64::from(border.from[1]) * c);
+        let (ox, oz) = (i64::from(tile.at[0]) * c, i64::from(tile.at[1]) * c);
+        let mut changed = Vec::new();
+        let (mut dropped, mut over_cap) = (0usize, 0usize);
+        // the chunk rows this tile has: nothing above or below them can ever be wanted
+        let rows = chunk_y(self.cfg.bounds);
+        for bc in border.chunks {
+            if !rows.contains(&bc.key[1]) {
+                dropped += 1;
+                continue;
+            }
+            // the chunk in the sender's own keys: in its margin facing us, which is the side we are
+            // on from it, turned round
+            let (sx, sz) = (wrap(i64::from(bc.key[0]) - sx0, span), i64::from(bc.key[2]) - sz0);
+            let facing = sides.iter().any(|d| in_margin([-d[0], -d[1]], [sx, sz]));
+            // the chunk in this tile's keys, nearest copy across the wrap, just outside its bounds
+            let (kx, kz) = (wrap(i64::from(bc.key[0]) - ox, span), i64::from(bc.key[2]) - oz);
+            let near = |v: i64| (-20..=19).contains(&v);
+            let outside = |v: i64| !(-16..=15).contains(&v);
+            // and along the edge it must stay within the sender's own tile (a north neighbour can't
+            // speak for the diagonal tile's ground)
+            let own = |v: i64| (-16..=15).contains(&v);
+            let along = sides.iter().all(|d| if d[0] != 0 { own(sz) } else { own(sx) });
+            if !facing || !along || !near(kx) || !near(kz) || !(outside(kx) || outside(kz)) {
+                dropped += 1;
+                continue;
+            }
+            let key = ChunkKey([kx as i32, bc.key[1], kz as i32]);
+            // the same chunk again (a reconnect, or the offline read every minute) changes nothing:
+            // checked before decoding, which is the costly part
+            if self.neighbour_chunks.get(&key).is_some_and(|old| old.version == bc.version) {
+                continue;
+            }
+            // empty data is air: the neighbour emptied the chunk
+            let chunk = if bc.data.is_empty() {
+                let mut air = Chunk::filled(0);
+                air.version = bc.version;
+                air
+            } else {
+                match Chunk::decode(&bc.data, bc.version) {
+                    Ok(chunk) => chunk,
+                    Err(err) => {
+                        dropped += 1;
+                        eprintln!("{}: a chunk from {from} is garbled and was dropped: {err}", self.cfg.name);
+                        continue;
+                    }
+                }
+            };
+            if self.neighbour_chunks.len() >= NEIGHBOUR_CHUNKS_MOST && !self.neighbour_chunks.contains_key(&key) {
+                over_cap += 1;
+                continue;
+            }
+            self.encoded.borrow_mut().remove(&key);
+            self.neighbour_chunks.insert(key, chunk.clone());
+            self.borrowed.insert(key, Some(chunk));
+            changed.push(key);
+        }
+        if dropped > 0 {
+            eprintln!("{}: {dropped} chunk(s) from {from} were not in its margin or this tile's edge, and were dropped", self.cfg.name);
+        }
+        if over_cap > 0 {
+            eprintln!("{}: {over_cap} chunk(s) from {from} dropped: {NEIGHBOUR_CHUNKS_MOST} neighbours' chunks are kept at most", self.cfg.name);
+        }
+        // a view that was sent the old ground is sent the new one
+        for k in changed {
+            for i in self.players.values_mut().filter_map(|p| p.interest.as_mut()).chain(self.watcher_interest.values_mut()) {
+                i.resend(k);
+            }
+        }
+    }
+
+    /// A neighbouring tile with no link up has its margin's edits read from its database, once and
+    /// then every [`OFFLINE_EVERY`] (ADR 0008 decision 7). Read-only and parameterised, and only where
+    /// the file exists; each read goes in as a border would (`border_in`), so it is checked the same
+    /// way. A missing or locked database is logged once and is not an error.
+    fn read_offline(&mut self) {
+        let Some(dir) = self.cfg.tile_dir.clone() else { return };
+        let Some(tile) = self.planet_tile().cloned() else { return };
+        if self.offline_at.is_some_and(|t| t.elapsed() < OFFLINE_EVERY) {
+            return;
+        }
+        self.offline_at = Some(Instant::now());
+        let linked: HashSet<String> = self.links.list().into_iter().filter(|n| n.linked).map(|n| n.world).collect();
+        for (_, d) in vox_core::terrain::EDGES {
+            let Some(n) = tile.next(d) else { continue };
+            let id = n.id();
+            if linked.contains(&id) {
+                continue;
+            }
+            // the neighbour's margin facing us lies on the far side from `d`
+            let (is_x, lo, hi) = margin_span([-d[0], -d[1]]);
+            let path = dir.join(format!("{}-{}.db", n.at[0], n.at[1]));
+            match read_margin(&path, n.at, is_x, lo, hi) {
+                Ok(Some(chunks)) => self.border_in(id, vox_core::neighbour::Border { from: n.at, chunks }),
+                Ok(None) => {
+                    if self.offline_logged.insert(id.clone()) {
+                        eprintln!("{}: no database for {id} to read its edges from ({})", self.cfg.name, path.display());
+                    }
+                }
+                Err(err) => {
+                    if self.offline_logged.insert(id.clone()) {
+                        eprintln!("{}: couldn't read {id}'s database for its edges: {err}", self.cfg.name);
+                    }
+                }
+            }
+        }
     }
 
     /// Work out this world's neighbours (neighbours.rs) and hand them to the link task if they
@@ -1170,7 +2182,21 @@ impl WorldState {
 
     /// A chunk as a message, its encoding kept until the chunk changes.
     fn chunk_message(&self, key: ChunkKey) -> Option<ToClient> {
-        let c = self.world.chunk(key)?;
+        // past a planet tile's bounds, the chunk is borrowed (`borrowed`); it is encoded and cached
+        // as the tile's own are, which is safe because the same key always makes the same ground
+        let c = match self.world.chunk(key) {
+            Some(c) => c,
+            None => match self.borrowed.get(&key) {
+                Some(made) => made.as_ref()?,
+                None => {
+                    // queued, but its ground is not kept: a wanted chunk is not dropped (see
+                    // `trim_borrowed`), so this is a backstop. Make it now rather than send nothing;
+                    // it is not kept here (this is `&self`), and the next pass keeps it if a view wants it
+                    let c = borrowed_chunk(&self.cfg, &self.neighbour_chunks, key)?;
+                    return Some(ToClient::Chunk { key, version: c.version, data: c.encode() });
+                }
+            },
+        };
         let mut cache = self.encoded.borrow_mut();
         let data = match cache.get(&key) {
             Some((v, data)) if *v == c.version => data.clone(),
@@ -1353,6 +2379,11 @@ impl WorldState {
         for _ in 0..ticks {
             self.sim_tick += 1;
             let tick = self.sim_tick;
+            // lightning is rolled before the fire's tick, so a strike that lights a block is stepped
+            // the same tick it is lit
+            if self.cfg.fire {
+                self.lightning_one(tick);
+            }
             if !self.fire.is_empty() {
                 self.sim_one(tick);
             }
@@ -1549,7 +2580,7 @@ impl WorldState {
                     self.seq += 1;
                     self.log.push((self.seq, now_unix(), "fire".into(), None, cell, old, block));
                     self.reactions.wake(cell);
-                    self.dirty.insert(key);
+                    self.mark_dirty(key);
                     let now_secs = self.started.elapsed().as_secs_f64();
                     self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
                     self.snap_changed.insert(vox_format::zone_of(key));
@@ -1893,6 +2924,72 @@ impl WorldState {
         }
     }
 
+    /// The lightning over a planet tile's centre now, in strikes per km² a minute; None when this
+    /// world is not a planet's tile, or its air has no forcing (only a planet tile's air has one).
+    fn tile_lightning(&self) -> Option<f32> {
+        let tile = self.cfg.tile.as_ref().filter(|t| t.planet.is_some())?;
+        let w = self.weather.as_ref()?;
+        let f = w.forcing.as_ref()?;
+        // a tile's own cells are centred on 0, so its centre is map (at * TILE, at * TILE)
+        let centre = tile.at.map(|v| v.saturating_mul(vox_core::terrain::TILE));
+        Some(f.sky.sky(centre[0], centre[1], f.t0 + w.time).lightning)
+    }
+
+    /// One second of lightning on a planet tile (`docs/design/planet.md`, "Severe weather in the
+    /// game"; ADR 0008 decision 9). The expected strikes a second are the sky's lightning times the
+    /// tile's area, at most `MAX_STRIKES`. Each strike lands on a seeded column in the tile's bounds,
+    /// on its top block. A block that burns is lit with no starter, by the fire's own rules, and only
+    /// where the plot rule lets anyone burn (`may_burn` with no account): a plot never burns from
+    /// lightning. Runs only with fire on.
+    fn lightning_one(&mut self, tick: u64) {
+        if !tick.is_multiple_of(LIGHTNING_EVERY) {
+            return;
+        }
+        let Some(lightning) = self.tile_lightning() else { return };
+        let side_km = f64::from(vox_core::terrain::TILE) * f64::from(vox_core::BLOCK_M) / 1000.0;
+        // `max` takes the other value for a NaN, so a NaN reading is no lightning
+        let per_second = f64::from(lightning.max(0.0)) * side_km * side_km / 60.0;
+        let (lo, hi) = (self.world.bounds.lo, self.world.bounds.hi);
+        let span = |a: i32, b: i32| (i64::from(b) - i64::from(a)).clamp(1, i64::from(u32::MAX)) as u32;
+        let (wx, wz) = (span(lo[0], hi[0]), span(lo[2], hi[2]));
+        let seed = self.sim_seed;
+        for strike in 0..MAX_STRIKES {
+            // strike k happens with the part of a whole strike that is left over after k strikes
+            let chance = (per_second - f64::from(strike)).clamp(0.0, 1.0);
+            // compared with a 32-bit roll, so a chance far below one in 65,536 a second can still strike
+            if u64::from(lightning_roll(seed, tick, strike, SALT_STRIKE)) >= (chance * 4_294_967_296.0) as u64 {
+                continue;
+            }
+            let x = lo[0].saturating_add((lightning_roll(seed, tick, strike, SALT_COL_X) % wx) as i32);
+            let z = lo[2].saturating_add((lightning_roll(seed, tick, strike, SALT_COL_Z) % wz) as i32);
+            let Some(top) = self.world.ground(x, z, hi[1].saturating_sub(1)) else { continue };
+            let cell = [x, top - 1, z];
+            if may_burn(&self.plots, cell, None)
+                && let Some(sim::Change::Burning { cell: at, value }) = self.fire.ignite(cell, None, &self.world, &self.rules, tick, seed)
+                && !self.kindle(at, value)
+            {
+                self.fire.forget(at);
+            }
+            self.tell_struck(cell, tick);
+        }
+    }
+
+    /// Tells each player within `LIGHTNING_NEAR` of a strike at `cell` that lightning struck nearby,
+    /// at most once every `LIGHTNING_TELL_TICKS` ticks each: a storm strikes often, and one line
+    /// each time would flood the chat.
+    fn tell_struck(&mut self, cell: [i32; 3], tick: u64) {
+        let c = cell.map(|v| v as f32 + 0.5);
+        for p in self.players.values_mut() {
+            let Some(at) = p.at else { continue };
+            let d2: f32 = (0..3).map(|i| (at[i] - c[i]).powi(2)).sum();
+            if d2 > LIGHTNING_NEAR * LIGHTNING_NEAR || p.struck_told.is_some_and(|t| tick.saturating_sub(t) < LIGHTNING_TELL_TICKS) {
+                continue;
+            }
+            p.struck_told = Some(tick);
+            let _ = Self::send_to(&p.tx, &ToClient::Notice { text: "Lightning struck nearby".into() });
+        }
+    }
+
     /// The queued state changes, once per tick, to each player and watcher who sees the chunk each
     /// change is in: the same test as edits (`Interest::wants_edit`), and everyone without a view.
     /// Each change carries the state's value now, so a state a block change cleared since it was
@@ -1988,12 +3085,140 @@ impl WorldState {
         }
     }
 
+    /// A planet tile's ground past its bounds, for the views that want it (ADR 0008 decision 6,
+    /// docs/design/planet.md "Layer A"). A view whose wanted chunks past the bounds are all made and
+    /// queued (`Interest::outside_done`) costs nothing here, so a tick with everyone standing still
+    /// walks no view. The views that moved, or still wait for chunks, are walked once: their chunks
+    /// not made yet are made, nearest any such view first, for as long as this tick's time lasts (at
+    /// least one). Then each of those views is queued the made chunks it wants, which go out like the
+    /// tile's own. With no view at all, nothing borrowed is kept. A tile with no planet has none of this.
+    fn stream_borrowed(&mut self) {
+        if !self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) {
+            return;
+        }
+        let bounds = self.cfg.bounds;
+        let has_view = self.players.values().any(|p| p.interest.is_some()) || !self.watcher_interest.is_empty();
+        if !has_view {
+            self.forget_borrowed();
+            return;
+        }
+        self.read_offline();
+        // one walk per view that needs it: (centre, the chunks it wants past the bounds), or None for
+        // a view that is done. In the same order as the views are visited below.
+        let per_view: Vec<Option<(ChunkKey, Vec<ChunkKey>)>> = self
+            .players
+            .values()
+            .filter_map(|p| p.interest.as_ref())
+            .chain(self.watcher_interest.values())
+            .map(|i| (!i.outside_done()).then(|| (i.centre(), i.wanted_outside(bounds))))
+            .collect();
+        if per_view.iter().all(Option::is_none) {
+            return;
+        }
+        let near = Self::nearest(per_view.iter().flatten().map(|(c, keys)| (*c, keys.as_slice())));
+        let mut need: Vec<(i64, ChunkKey)> =
+            near.iter().filter(|&(k, _)| !self.borrowed.contains_key(k)).map(|(k, d)| (*d, *k)).collect();
+        need.sort_unstable();
+        let started = Instant::now();
+        for (n, (_, k)) in need.into_iter().enumerate() {
+            // at least one is made each tick, so a view always gets some
+            if n > 0 && started.elapsed() >= BORROWED_PER_TICK {
+                break;
+            }
+            let c = borrowed_chunk(&self.cfg, &self.neighbour_chunks, k);
+            self.borrowed.insert(k, c);
+        }
+        if self.borrowed.len() > BORROWED_MOST {
+            let all = self.wanted_outside_all();
+            self.trim_borrowed(BORROWED_MOST, &all);
+        }
+        // the made chunks with blocks, each view taking the ones it wants (`queue` skips what it
+        // holds or has queued). A view is done once every chunk it wants is made; one the time ran
+        // out before makes the view come round again next tick.
+        let borrowed = &self.borrowed;
+        let views = self.players.values_mut().filter_map(|p| p.interest.as_mut()).chain(self.watcher_interest.values_mut());
+        for (i, entry) in views.zip(per_view) {
+            let Some((_, keys)) = entry else { continue };
+            let ready: Vec<ChunkKey> = keys.iter().copied().filter(|k| matches!(borrowed.get(k), Some(Some(_)))).collect();
+            if !ready.is_empty() {
+                i.queue(ready);
+            }
+            i.set_outside_done(keys.iter().all(|k| borrowed.contains_key(k)));
+        }
+    }
+
+    /// The distance from each chunk to the nearest view that wants it: `views` are each a view's
+    /// centre and the chunks it wants.
+    fn nearest<'a>(views: impl Iterator<Item = (ChunkKey, &'a [ChunkKey])>) -> HashMap<ChunkKey, i64> {
+        let mut near: HashMap<ChunkKey, i64> = HashMap::new();
+        for (c, keys) in views {
+            for k in keys {
+                let d = interest::dist2(*k, c);
+                near.entry(*k).and_modify(|e| *e = (*e).min(d)).or_insert(d);
+            }
+        }
+        near
+    }
+
+    /// Every view's wanted chunks past the bounds, with the distance to the nearest view: the set a
+    /// trim must keep. Walks every view, so it is only taken when the cap is passed.
+    fn wanted_outside_all(&self) -> HashMap<ChunkKey, i64> {
+        let bounds = self.cfg.bounds;
+        let lists: Vec<(ChunkKey, Vec<ChunkKey>)> = self
+            .players
+            .values()
+            .filter_map(|p| p.interest.as_ref())
+            .chain(self.watcher_interest.values())
+            .map(|i| (i.centre(), i.wanted_outside(bounds)))
+            .collect();
+        Self::nearest(lists.iter().map(|(c, keys)| (*c, keys.as_slice())))
+    }
+
+    /// Drops every borrowed chunk and its encoding: with no view, none is wanted.
+    fn forget_borrowed(&mut self) {
+        let mut encoded = self.encoded.borrow_mut();
+        for (k, _) in self.borrowed.drain() {
+            encoded.remove(&k);
+        }
+    }
+
+    /// Drops the borrowed chunks no view wants (`wanted`: every view's chunks past the bounds, with
+    /// their distances) until `most` are left, with their encodings; the farthest from every view go
+    /// first. A wanted chunk is never dropped. A view that wants one again would make it again on
+    /// every tick, and a queued key could be left with nothing to send. So above `most` only the
+    /// unwanted go, and a cap below the wanted count drops what it can and no more.
+    fn trim_borrowed(&mut self, most: usize, wanted: &HashMap<ChunkKey, i64>) {
+        if self.borrowed.len() <= most {
+            return;
+        }
+        let centres: Vec<ChunkKey> = self
+            .players
+            .values()
+            .filter_map(|p| p.interest.as_ref())
+            .chain(self.watcher_interest.values())
+            .map(|i| i.centre())
+            .collect();
+        let mut unwanted: Vec<(i64, ChunkKey)> = self
+            .borrowed
+            .keys()
+            .filter(|k| !wanted.contains_key(*k))
+            .map(|k| (centres.iter().map(|c| interest::dist2(*k, *c)).min().unwrap_or(i64::MAX), *k))
+            .collect();
+        unwanted.sort_unstable();
+        let drop = self.borrowed.len() - most;
+        for (_, k) in unwanted.into_iter().rev().take(drop) {
+            self.borrowed.remove(&k);
+            self.encoded.borrow_mut().remove(&k);
+        }
+    }
+
     /// Chunks queued for those who stream by view, paced to each one's budget, then the far tiles
     /// (see [`WorldState::stream_far`]). Run every tick; edits and poses never wait behind these.
     fn stream_step(&mut self) {
         let dt = self.streamed_at.elapsed().as_secs_f64();
         self.streamed_at = Instant::now();
         let now = self.started.elapsed().as_secs_f64();
+        self.stream_borrowed();
         let waiting = self.players.values().any(|p| p.interest.as_ref().is_some_and(|i| i.has_pending()))
             || self.watcher_interest.values().any(|i| i.has_pending());
         if waiting {
@@ -2054,16 +3279,40 @@ impl WorldState {
             f.touch_held(&mut self.far, tick);
         }
         if self.far.may_build() {
-            let pick = {
+            let picked = {
                 let interests: Vec<&FarInterest> =
                     self.players.values().filter_map(|p| p.far.as_ref()).chain(self.watcher_far.values()).collect();
                 // the tie-break starts at a different player each tick
-                far::pick_build(&interests, &self.far, tick as usize)
+                far::pick_build(&interests, &self.far, tick as usize, now).map(|key| {
+                    let mates = far::column_mates(&interests, &self.far, key, now);
+                    // the distances are only needed for the planet caps (`make_room_under`, `make_room_remote`)
+                    let dists = if self.far_held_cap().is_some() {
+                        far::wanted_dists(&interests)
+                    } else {
+                        std::collections::HashMap::new()
+                    };
+                    (key, mates, dists)
+                })
             };
-            if let Some(key) = pick {
-                let started = Instant::now();
-                self.far.ensure(key, |k| self.world.chunk(k), chunk_y.clone(), &self.cfg.far_classes, tick);
-                self.far.note_build(started.elapsed());
+            if let Some((key, mut mates, dists)) = picked {
+                // on a planet world the held tiles are capped; a build with no room waits until the view moves
+                let via_thread = self.far_events.is_some() && self.far_tile_is_remote(key);
+                let room = match self.far_held_cap() {
+                    None => true,
+                    Some(_) if via_thread => self.far.make_room_remote(far::MAX_REMOTE_BYTES, key, &mut mates, &dists),
+                    Some(cap) => self.far.make_room_under(cap, key, &mut mates, &dists),
+                };
+                if room {
+                    if via_thread {
+                        // past the world's own bounds: built on a thread, a few at once in the process. A
+                        // tile not started now is still not held, so it is picked again next tick
+                        self.start_far_build(key, mates, now);
+                    } else {
+                        let started = Instant::now();
+                        self.far.ensure(key, |k| self.world.chunk(k), chunk_y.clone(), &self.cfg.far_classes, tick);
+                        self.far.note_build(started.elapsed());
+                    }
+                }
             }
         }
         let mut gone = Vec::new();
@@ -2083,6 +3332,144 @@ impl WorldState {
         }
         for conn in gone {
             self.leave(conn);
+        }
+    }
+
+    /// The bounds far tiles are worked out in (`far::FarInterest`). On a planet tile they reach over
+    /// the map round it (ADR 0008 decision 6): the planet wraps east to west, so any x is ground, and
+    /// north and south are the map's edges, in this tile's blocks (its own bounds are -512..512 round
+    /// its centre, see `planet_ground`). Other worlds keep their bounds.
+    fn far_bounds(&self) -> Bounds {
+        let Some(t) = self.cfg.tile.as_ref().filter(|t| t.planet.is_some()) else { return self.cfg.bounds };
+        let (north, south) = planet_rows(t.size, t.at);
+        Bounds { lo: [-(1 << 20), self.cfg.bounds.lo[1], north], hi: [1 << 20, self.cfg.bounds.hi[1], south] }
+    }
+
+    /// The most tree-held far tiles at once on a planet world (`far::MAX_HELD_PLANET_TILES`); None on
+    /// other worlds. The remote tiles of a planet world are capped by bytes (`far::MAX_REMOTE_BYTES`).
+    fn far_held_cap(&self) -> Option<usize> {
+        self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()).then_some(far::MAX_HELD_PLANET_TILES)
+    }
+
+    /// The distance of each far tile the players and watchers want to their nearest (`far::wanted_dists`).
+    fn far_dists(&self) -> std::collections::HashMap<TileKey, i64> {
+        let interests: Vec<&FarInterest> =
+            self.players.values().filter_map(|p| p.far.as_ref()).chain(self.watcher_far.values()).collect();
+        far::wanted_dists(&interests)
+    }
+
+    /// Whether far tile `key` reaches past the world's own bounds on a planet tile. Its ground is then
+    /// not all in the world's chunks, so it is built off the world thread (`start_far_build`).
+    fn far_tile_is_remote(&self, key: TileKey) -> bool {
+        if !self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) {
+            return false;
+        }
+        let b = self.cfg.bounds;
+        let lo = vox_core::octree::tile_origin(key).map(i64::from);
+        let hi = lo.map(|v| v + i64::from(vox_core::octree::TILE_BLOCKS));
+        (0..3).any(|i| lo[i] < i64::from(b.lo[i]) || hi[i] > i64::from(b.hi[i]))
+    }
+
+    /// Starts the far tiles `key` and `mates` (the others in its (x, z) column that are wanted; see
+    /// `far::column_mates`) on one thread, if they are past the world's own bounds (`far_tile_is_remote`).
+    /// Tiles that are empty for sure are inserted here, empty, and not built. The world's chunks inside
+    /// the job's box are cloned before the thread starts: where the world holds a chunk it is the
+    /// ground, and where it holds none the chunk is air. The rest is made on the thread from the planet
+    /// (`build_far_column`), and each tile comes back as `Event::FarBuilt`. An edit made after the clone
+    /// is caught by `FarField::edit`, which drops that tile's build. A held remote tile due a rebuild is
+    /// built the same way, and its result replaces the bytes it holds (`FarField::insert_remote`). Takes a
+    /// process-wide build slot (`far::BuildSlot`); with none free nothing is started, and the tile is picked
+    /// again later.
+    fn start_far_build(&mut self, key: TileKey, mates: Vec<TileKey>, now: f64) {
+        let Some(tile) = self.cfg.tile.clone() else { return };
+        let Some(planet) = tile.planet.clone() else { return };
+        let Some(events) = self.far_events.clone() else { return };
+        let bounds = self.cfg.bounds;
+        let mut keys = vec![key];
+        keys.extend(mates.into_iter().filter(|k| self.far_tile_is_remote(*k)));
+        let (empty, keys): (Vec<TileKey>, Vec<TileKey>) =
+            keys.into_iter().partition(|k| far_tile_is_empty(&planet, tile.at, bounds, *k));
+        let tick = self.far.current_tick();
+        for k in empty {
+            self.far.insert_built(k, vox_core::octree::Tile::new(k), tick);
+        }
+        if keys.is_empty() {
+            return;
+        }
+        let Some(slot) = far::BuildSlot::take() else { return };
+
+        let scratch = column_scratch(&planet, tile.at, &keys, bounds);
+        let size = vox_core::world::CHUNK;
+        let inside = |ck: ChunkKey| {
+            (0..3).all(|i| {
+                let v = ck.0[i] * size;
+                v >= bounds.lo[i] && v + size <= bounds.hi[i]
+            })
+        };
+        let (c0, c1) = (scratch.lo.map(|v| v.div_euclid(size)), scratch.hi.map(|v| v.div_euclid(size)));
+        // only the chunks the world holds are cloned (an absent one is air, see `FarJob::own`). A planet's
+        // box can have far more keys than the world has chunks, so the world's chunks are walked when there
+        // are fewer than the box's keys: a hash lookup for each empty key would cost more than that walk.
+        let box_keys: i64 = (0..3).map(|i| (i64::from(c1[i]) - i64::from(c0[i])).max(0)).product();
+        let mut own = Vec::new();
+        if box_keys <= self.world.chunk_count() as i64 {
+            for x in c0[0]..c1[0] {
+                for y in c0[1]..c1[1] {
+                    for z in c0[2]..c1[2] {
+                        let ck = ChunkKey([x, y, z]);
+                        if let Some(c) = self.world.chunk(ck).filter(|_| inside(ck)) {
+                            own.push((ck, c.clone()));
+                        }
+                    }
+                }
+            }
+        } else {
+            for ck in self.world.chunk_keys() {
+                let in_box = (0..3).all(|i| ck.0[i] >= c0[i] && ck.0[i] < c1[i]);
+                if let Some(c) = self.world.chunk(ck).filter(|_| in_box && inside(ck)) {
+                    own.push((ck, c.clone()));
+                }
+            }
+        }
+        for &k in &keys {
+            self.far.begin_build(k);
+        }
+        let job = FarJob {
+            column: [key[0], key[2]],
+            keys: keys.clone(),
+            planet,
+            at: tile.at,
+            scratch,
+            own,
+            places: self.cfg.places.clone(),
+            palette: self.cfg.palette.clone(),
+            classes: self.cfg.far_classes.clone(),
+            chunk_y: chunk_y(bounds),
+        };
+        let spawned = std::thread::Builder::new().name(format!("far-{}", self.cfg.name)).spawn(move || {
+            // the slot is given back when this closure ends, however it ends
+            let _slot = slot;
+            let keys = job.keys.clone();
+            let mut sent = 0;
+            // a panic is caught, so each tile not made is reported and backs off rather than being left in flight
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_far_column(job, |key, made| {
+                    sent += 1;
+                    // the world has stopped when this fails, and nothing is left to hold the tile
+                    let _ = events.blocking_send(Event::FarBuilt { key, made: Some(made) });
+                })
+            }));
+            if ran.is_err() {
+                for &key in &keys[sent..] {
+                    let _ = events.blocking_send(Event::FarBuilt { key, made: None });
+                }
+            }
+        });
+        if let Err(err) = spawned {
+            eprintln!("far tile {key:?}: couldn't start its build: {err}");
+            for k in keys {
+                self.far.build_failed(k, now);
+            }
         }
     }
 
@@ -2850,6 +4237,18 @@ impl WorldState {
         let now = self.started.elapsed().as_secs_f64();
         let Some(p) = self.players.get(&conn) else { return };
         let (player, name, account, tx, at) = (p.id, p.name.clone(), p.account, p.tx.clone(), p.at);
+        // a world that refuses building says so before anyone is asked for rights (see `building_allowed`)
+        if !building_allowed(&self.applied) {
+            return self.refuse_entity(conn, &tx, id, EntityWhy::Unavailable);
+        }
+        // a block no base or required pack defines (a hole, or a removed pack's) may not be placed
+        let named = match mode {
+            edit::FillMode::Replace { from } => [block, from],
+            _ => [block, 0],
+        };
+        if named.iter().any(|b| !self.block_defined(*b)) {
+            return self.refuse_entity(conn, &tx, id, EntityWhy::Invalid);
+        }
         // who is judged, and as what: a guest is an editor only on a local `--editors-all` world
         // (judged as its local account, see `guest_account`); a signed-in account whose rights are
         // not known (the kept answer lasts EDITOR_CACHE) is asked of the directory, and the fill is
@@ -2878,7 +4277,9 @@ impl WorldState {
             },
         };
         let plots: Vec<PlotArea> = self.plots.iter().map(Plot::area).collect();
-        let check = edit::FillCheck { role, account: judged, bounds: self.cfg.bounds, plots: &plots, palette_len: self.cfg.palette.len() };
+        // ids run to the highest reserved one; holes and removed packs' ids were refused above
+        let palette_len = self.packs.as_ref().map_or(self.cfg.palette.len(), |p| p.merged.names.len());
+        let check = edit::FillCheck { role, account: judged, bounds: self.cfg.bounds, plots: &plots, palette_len };
         let (min, max, count) = match edit::check_fill(&check, min, max, block, mode) {
             Ok(ok) => ok,
             Err(why) => return self.refuse_entity(conn, &tx, id, why),
@@ -2949,6 +4350,12 @@ impl WorldState {
         }
     }
 
+    /// Whether a player may place block `block`: air, or an id the base or a required pack
+    /// defines. A world without packs leaves that to `World::check`, as it always did.
+    fn block_defined(&self, block: u16) -> bool {
+        block == 0 || self.packs.as_ref().is_none_or(|p| p.merged.is_defined(block))
+    }
+
     /// The blocks a node's recipe builds, as (cell, block id), or why they can't be built: the
     /// node must be there, the world must have a palette vox-art takes, the recipe must expand
     /// (`Invalid`, or `TooBig` over the cap), and every cell must be inside the world and outside
@@ -2967,6 +4374,9 @@ impl WorldState {
         let mut blocks = Vec::with_capacity(cells.len());
         for (at, name) in cells {
             let block = *ids.get(&name).ok_or(EntityWhy::Invalid)?;
+            if !self.block_defined(block) {
+                return Err(EntityWhy::Invalid);
+            }
             if !self.cfg.bounds.contains(at) {
                 return Err(EntityWhy::Outside);
             }
@@ -3066,7 +4476,7 @@ impl WorldState {
             self.log.push((self.seq, now_unix(), job.name.clone(), job.account, cell, old, block));
             self.reactions.wake(cell);
             let key = ChunkKey::of(cell);
-            self.dirty.insert(key);
+            self.mark_dirty(key);
             let now_secs = self.started.elapsed().as_secs_f64();
             self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
             self.snap_changed.insert(vox_format::zone_of(key));
@@ -3235,6 +4645,11 @@ impl WorldState {
                 Ok(())
             }
             Edit::Build { node } => {
+                // a build (a node, a painted biome's regrow) changes blocks: never where building
+                // is off (Limbo)
+                if !building_allowed(&self.applied) {
+                    return Err(EntityWhy::Unavailable);
+                }
                 // advanced rights only, as every advanced edit; the node must be in reach (as a
                 // Put of it would be), and a world starts one build per BUILD_EVERY
                 if role != Role::Editor {
@@ -3326,10 +4741,34 @@ impl WorldState {
             ToServer::Unbuild { id, build } => self.start_unbuild(conn, id, build),
             // a box fill (protocol 14): judged and queued by `start_fill`
             ToServer::Fill { id, min, max, block, mode } => self.start_fill(conn, id, min, max, block, mode),
+            // ask to respawn (protocol 16, ADR 0008): on from Limbo once its wait has passed, or from
+            // any other world to Limbo; rate limited like a doorway
+            ToServer::Respawn => {
+                if !p.bucket.take(now) {
+                    return;
+                }
+                let (account, tx, joined) = (p.account, p.tx.clone(), p.joined_at);
+                if is_limbo(&self.applied) {
+                    let r = respawn_of(&self.applied);
+                    if now - joined >= r.wait_s
+                        && let Some(url) = r.url
+                    {
+                        self.send_on(conn, account, &tx, url, r.arrive, Motion::still(r.yaw), Frame::SAME);
+                    }
+                } else if self.cfg.limbo.is_some() {
+                    self.to_limbo(conn, account, &tx);
+                } else {
+                    // no Limbo here: back to the spawn, and the moves check starts from there
+                    p.moves.start(self.spawn, now);
+                    p.at = Some(self.spawn);
+                    let _ = Self::send_to(&tx, &ToClient::Correct { at: self.spawn });
+                }
+            }
             // where they are and how far they see: what comes into view is queued, nearest first;
             // a player who starts streaming only now is sent what's in view again
             ToServer::View(v) => {
                 let (limits, bounds) = (self.limits(), self.cfg.bounds);
+                let far_bounds = self.far_bounds();
                 let Some(p) = self.players.get_mut(&conn) else { return };
                 let changed = match p.interest.as_mut() {
                     Some(i) => i.set_view(v, limits, bounds),
@@ -3341,9 +4780,9 @@ impl WorldState {
                 // the far tiles follow the same view
                 match p.far.as_mut() {
                     Some(f) => {
-                        f.set_view(v, limits, bounds);
+                        f.set_view(v, limits, far_bounds);
                     }
-                    None => p.far = Some(FarInterest::new(v, limits, bounds)),
+                    None => p.far = Some(FarInterest::new(v, limits, far_bounds)),
                 }
                 // the same view again: nothing new to queue
                 if changed && let Some(i) = p.interest.as_mut() {
@@ -3356,6 +4795,9 @@ impl WorldState {
                 }
                 // how they say they move, held to what a player can do here
                 let motion = motion.sane(self.cfg.block_size);
+                if portal == "edge:down" {
+                    return self.over_down(conn, motion);
+                }
                 if let Some(edge) = portal.strip_prefix("edge:") {
                     return self.over_edge(conn, edge, motion);
                 }
@@ -3406,6 +4848,10 @@ impl WorldState {
             ToServer::Climate(c) => {
                 // no air here to change
                 let Some(w) = &mut self.weather else { return };
+                // a planet's tile takes its air from the planet's sky: a climate set here would not hold
+                if w.forcing.is_some() {
+                    return;
+                }
                 if !p.bucket.take(now) {
                     return;
                 }
@@ -3418,8 +4864,21 @@ impl WorldState {
                 self.send_weather();
             }
             ToServer::Pose { at, blob } => {
-                // where they say they are must be somewhere they could have got to
                 let b = self.cfg.bounds;
+                // a fall 64 blocks under the floor goes to Limbo, once per fall, where this world has
+                // one (a Limbo itself has no fall to take). Once they are back in bounds the next
+                // fall counts again; until then the pose is corrected as any out-of-bounds one is.
+                if at.iter().all(|v| v.is_finite())
+                    && at[1] < (b.lo[1] - 64) as f32
+                    && self.cfg.limbo.is_some()
+                    && !is_limbo(&self.applied)
+                    && !p.fell
+                {
+                    p.fell = true;
+                    let (account, tx) = (p.account, p.tx.clone());
+                    return self.to_limbo(conn, account, &tx);
+                }
+                // where they say they are must be somewhere they could have got to
                 let inside = at.iter().all(|v| v.is_finite())
                     && (at[0] as i32) > b.lo[0] - 64
                     && (at[0] as i32) < b.hi[0] + 64
@@ -3432,11 +4891,33 @@ impl WorldState {
                 } else if self.cfg.trust_moves {
                     Ok(())
                 } else {
+                    // the world's falling, from the settings it runs on (the same numbers the client's
+                    // body falls with), so a world that lets people fall faster is checked the same way
+                    p.moves.set_falling(vox_core::moves::Falling::from_settings(&self.applied));
                     p.moves.check(at, now, self.cfg.block_size, self.spawn)
                 };
                 match checked {
                     Ok(()) => {
+                        // the velocity from a baseline pose at least VELOCITY_MIN_DT old (`check_prepare` reads
+                        // it); the baseline stays until then. A pose that jumps farther than the fastest plausible
+                        // speed over PREPARE_SECS is a teleport (a correction, a doorway), not a velocity: the
+                        // baseline moves to it and the velocity is zero.
+                        let fastest = vox_core::in_blocks(vox_core::moves::Falling::from_settings(&self.applied).max_fall).max(FOOT_SPEED);
+                        match p.last_pose {
+                            Some((_, t)) if now - t < VELOCITY_MIN_DT => {}
+                            Some((from, t)) => {
+                                let dt = (now - t) as f32;
+                                let jump = (0..3).map(|i| (at[i] - from[i]).powi(2)).sum::<f32>().sqrt();
+                                p.velocity = if jump > fastest * PREPARE_SECS { [0.0; 3] } else { std::array::from_fn(|i| (at[i] - from[i]) / dt) };
+                                p.last_pose = Some((at, now));
+                            }
+                            None => {
+                                p.velocity = [0.0; 3];
+                                p.last_pose = Some((at, now));
+                            }
+                        }
                         p.at = Some(at);
+                        p.fell = false;
                         let m = ToClient::Pose { player: p.id, blob };
                         self.broadcast(&m, Some(conn));
                         if !self.reached && self.objective.as_ref().is_some_and(|o| o.holds(at)) {
@@ -3482,13 +4963,20 @@ impl WorldState {
                 }
             }
             ToServer::Edit { id, cell, block } => {
-                let checked = if !p.bucket.take(now) {
+                // a world that refuses building answers before anything else is judged, and the
+                // player's edit budget is not spent (see `building_allowed`)
+                let checked = if !building_allowed(&self.applied) {
+                    Err(Why::Outside)
+                } else if !p.bucket.take(now) {
                     Err(Why::TooFast)
                 } else {
                     // the world's own checks first (bounds, palette), then reach, then plots
                     let account = p.account;
                     let claimed = self.plots.iter().any(|pl| pl.holds(cell) && !account.is_some_and(|a| pl.builders.contains(&a)));
-                    self.world.check(cell, block).and_then(|_| {
+                    // a pack's block that no required pack defines is refused as an unknown block
+                    let defined = block == 0 || self.packs.as_ref().is_none_or(|k| k.merged.is_defined(block));
+                    let known = if defined { self.world.check(cell, block) } else { Err(Why::NoSuchBlock) };
+                    known.and_then(|_| {
                         // a solid block may not go where a colliding prop stands (breaking one is
                         // not refused here: a prop that loses its support is removed after it,
                         // see `drop_unsupported`)
@@ -3523,7 +5011,12 @@ impl WorldState {
                         let a = Applied { seq: self.seq, player: p.id, id, cell, block };
                         self.log.push((self.seq, now_unix(), p.name.clone(), p.account, cell, old, block));
                         self.reactions.wake(cell);
-                        self.dirty.insert(ChunkKey::of(cell));
+                        // `mark_dirty`, inlined: a method would borrow all of self while `p` is held
+                        let k = ChunkKey::of(cell);
+                        self.dirty.insert(k);
+                        if self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) && !margin_dirs(k).is_empty() {
+                            self.border_dirty.insert(k);
+                        }
                         let now_secs = self.started.elapsed().as_secs_f64();
                         self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
                         self.snap_changed.insert(vox_format::zone_of(ChunkKey::of(cell)));
@@ -4284,6 +5777,275 @@ mod build_queue_tests {
 }
 
 #[cfg(test)]
+mod borrowed_tests {
+    //! A planet tile's borrowed chunks (`stream_borrowed`, `trim_borrowed`): a wanted chunk is kept
+    //! by a trim, a chunk queued without its ground is still made when sent, and no borrowed chunk
+    //! is kept once the last view has left.
+
+    use super::*;
+    use std::sync::Arc;
+    use vox_core::{
+        planet::{Params, Planet},
+        terrain::{Tile, tile_id},
+        wire::View,
+    };
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A world of tile [1, 1] of a planet with no places. Its ground past the east edge is the
+    /// neighbour's, made as the edge test makes it.
+    fn tile_world() -> WorldState {
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        let tile = Tile::of_planet(&tile_id("earth", [1, 1]), "earth", planet).unwrap();
+        let mut c = Config::new(":memory:", vox_core::palette_names(BLOCKS).unwrap());
+        c.name = tile.id();
+        c.tile = Some(tile);
+        c.view_radius_m = 32.0;
+        c.snow = false;
+        c.wet = false;
+        c.fire = false;
+        WorldState::open(c).unwrap()
+    }
+
+    /// A view 15 chunks east of the tile's middle, 4 chunks out: chunks 16 to 19 past the edge are
+    /// wanted by it.
+    fn east_view(s: &WorldState) -> Interest {
+        let view = View { centre: ChunkKey([15, 0, 0]), radius: 4, rings: 0, budget_kbps: 0 };
+        Interest::new(view, s.limits(), s.cfg.bounds)
+    }
+
+    #[test]
+    fn a_trim_never_drops_a_wanted_chunk() {
+        let mut s = tile_world();
+        let wanted: HashMap<ChunkKey, i64> = (16..19).map(|x| (ChunkKey([x, 0, 0]), 0)).collect();
+        for x in 16..30 {
+            s.borrowed.insert(ChunkKey([x, 0, 0]), None);
+            s.encoded.borrow_mut().insert(ChunkKey([x, 0, 0]), (0, vec![0]));
+        }
+        // 14 borrowed, 3 wanted: a cap of 4 drops the 10 unwanted, and no wanted chunk
+        s.trim_borrowed(4, &wanted);
+        assert_eq!(s.borrowed.len(), 4);
+        assert!(wanted.keys().all(|k| s.borrowed.contains_key(k)), "a wanted chunk was dropped");
+        assert!(s.encoded.borrow().keys().all(|k| s.borrowed.contains_key(k)), "an encoding outlived its chunk");
+        // a cap below the wanted count drops the one unwanted left, and no wanted chunk
+        s.trim_borrowed(1, &wanted);
+        assert_eq!(s.borrowed.len(), 3);
+        assert!(wanted.keys().all(|k| s.borrowed.contains_key(k)), "a wanted chunk was dropped");
+    }
+
+    #[test]
+    fn borrowed_is_empty_once_the_last_view_leaves() {
+        let mut s = tile_world();
+        s.watcher_interest.insert(1, east_view(&s));
+        s.stream_borrowed();
+        let k: ChunkKey = s.borrowed.iter().find_map(|(k, c)| c.as_ref().map(|_| *k)).expect("no ground made past the edge");
+        assert!(s.chunk_message(k).is_some());
+        assert!(s.encoded.borrow().contains_key(&k));
+        s.leave(1);
+        s.stream_borrowed();
+        assert!(s.borrowed.is_empty(), "a chunk is kept with no view");
+        assert!(!s.encoded.borrow().contains_key(&k), "an encoding is kept with no view");
+    }
+
+    #[test]
+    fn a_queued_chunk_whose_ground_is_missing_is_made_when_sent() {
+        let s = tile_world();
+        let k = (16..20)
+            .flat_map(|x| (-4..=4).flat_map(move |y| (-4..=4).map(move |z| ChunkKey([x, y, z]))))
+            .find(|k| borrowed_chunk(&s.cfg, &s.neighbour_chunks, *k).is_some())
+            .expect("no ground past the edge in view");
+        assert!(!s.borrowed.contains_key(&k));
+        assert!(matches!(s.chunk_message(k), Some(ToClient::Chunk { key, .. }) if key == k));
+    }
+}
+
+#[cfg(test)]
+mod border_tests {
+    //! What a planet tile takes from a neighbour's border (`border_in`), and the margin maths across
+    //! the wrap (`margin_span`, `in_margin`, `margin_dirs`, `wrap`, `map_key`). The tile is [3, 1] of a
+    //! 4 × 3 planet, so its east neighbour is [0, 1] across the wrap and its west neighbour is [2, 1].
+
+    use super::*;
+    use std::sync::Arc;
+    use vox_core::{
+        neighbour::{Border, BorderChunk},
+        planet::{Params, Planet},
+        terrain::{Tile, tile_id},
+    };
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A world of tile [3, 1] of a 4 × 3 planet with no places.
+    fn tile_world() -> WorldState {
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        let tile = Tile::of_planet(&tile_id("earth", [3, 1]), "earth", planet).unwrap();
+        let mut c = Config::new(":memory:", vox_core::palette_names(BLOCKS).unwrap());
+        c.name = tile.id();
+        c.tile = Some(tile);
+        c.view_radius_m = 32.0;
+        c.snow = false;
+        c.wet = false;
+        c.fire = false;
+        WorldState::open(c).unwrap()
+    }
+
+    /// One chunk of stone at map key `key`, as a neighbour sends it.
+    fn stone_at(key: [i32; 3]) -> BorderChunk {
+        BorderChunk { key, version: 1, data: Chunk::filled(1).encode() }
+    }
+
+    fn border(from: [i32; 2], chunks: Vec<BorderChunk>) -> Border {
+        Border { from, chunks }
+    }
+
+    /// Nothing kept: no chunk in the neighbour copies and no ground made past the edge.
+    fn kept_nothing(s: &WorldState) -> bool {
+        s.neighbour_chunks.is_empty() && s.borrowed.is_empty()
+    }
+
+    #[test]
+    fn accepts_from_the_east_across_the_wrap() {
+        let mut s = tile_world();
+        // [0, 1]'s origin is map x 0, so its west margin is map x -16..-13. This tile's origin is
+        // 96 and the planet wraps at 128, so those land at this tile's keys 16..19, past its east edge.
+        let chunks = (-16..=-13).map(|x| stone_at([x, 0, 32])).collect();
+        s.border_in("atlas-earth-0-1".into(), border([0, 1], chunks));
+        let mut kept: Vec<i32> = s.neighbour_chunks.keys().map(|k| k.0[0]).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, vec![16, 17, 18, 19]);
+        assert!(s.neighbour_chunks.keys().all(|k| k.0[1] == 0 && k.0[2] == 0));
+        assert!(matches!(s.borrowed.get(&ChunkKey([16, 0, 0])), Some(Some(_))), "the ground past the edge is not made");
+    }
+
+    #[test]
+    fn accepts_from_the_west() {
+        let mut s = tile_world();
+        // [2, 1]'s east margin is map x 76..79 (its origin 64 chunks), which lands at -20..-17
+        let chunks = (76..=79).map(|x| stone_at([x, 0, 32])).collect();
+        s.border_in("atlas-earth-2-1".into(), border([2, 1], chunks));
+        let mut kept: Vec<i32> = s.neighbour_chunks.keys().map(|k| k.0[0]).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, vec![-20, -19, -18, -17]);
+    }
+
+    #[test]
+    fn refuses_a_world_that_is_not_a_neighbour() {
+        let mut s = tile_world();
+        // a real tile of the planet, but not next to this one
+        s.border_in("atlas-earth-1-1".into(), border([1, 1], vec![stone_at([-16, 0, 32])]));
+        // a name that is no tile at all
+        s.border_in("yard".into(), border([0, 1], vec![stone_at([-16, 0, 32])]));
+        assert!(kept_nothing(&s));
+    }
+
+    #[test]
+    fn refuses_a_from_that_does_not_match_the_sender() {
+        let mut s = tile_world();
+        // the id is the east neighbour's, but its tile says it is [0, 0]
+        s.border_in("atlas-earth-0-1".into(), border([0, 0], vec![stone_at([-16, 0, 32])]));
+        assert!(kept_nothing(&s));
+    }
+
+    #[test]
+    fn refuses_a_chunk_outside_the_senders_facing_margin() {
+        let mut s = tile_world();
+        // -12 is inside [0, 1]'s own ground, not its west margin; -17 is past it, and lands inside
+        // this tile (key 15), so it is caught by the margin, not by the landing
+        s.border_in("atlas-earth-0-1".into(), border([0, 1], vec![stone_at([-12, 0, 32]), stone_at([-17, 0, 32])]));
+        assert!(kept_nothing(&s));
+    }
+
+    #[test]
+    fn refuses_a_chunk_outside_the_tiles_rows() {
+        let mut s = tile_world();
+        // a planet's tile runs from -512 to 8192 blocks on y (chunk rows -16..=255, 32 blocks a chunk)
+        s.border_in("atlas-earth-0-1".into(), border([0, 1], vec![stone_at([-16, 256, 32]), stone_at([-16, -17, 32])]));
+        assert!(kept_nothing(&s));
+        // and a row inside them is kept, so the refusal is the rows and nothing else
+        s.border_in("atlas-earth-0-1".into(), border([0, 1], vec![stone_at([-16, 255, 32])]));
+        assert!(s.neighbour_chunks.contains_key(&ChunkKey([16, 255, 0])));
+    }
+
+    #[test]
+    fn refuses_a_chunk_past_the_senders_tile_along_the_edge() {
+        let mut s = tile_world();
+        // along the east edge the sender's own keys are -16..15 on z; 48 is its tile's row 16, and
+        // 15 is row -17, both past it
+        s.border_in("atlas-earth-0-1".into(), border([0, 1], vec![stone_at([-16, 0, 48]), stone_at([-16, 0, 15])]));
+        assert!(kept_nothing(&s));
+    }
+
+    #[test]
+    fn refuses_garbled_data() {
+        let mut s = tile_world();
+        // a run that never ends: the varint is cut short
+        let bad = BorderChunk { key: [-16, 0, 32], version: 1, data: vec![0xff, 0xff, 0xff] };
+        s.border_in("atlas-earth-0-1".into(), border([0, 1], vec![bad]));
+        assert!(kept_nothing(&s));
+    }
+
+    #[test]
+    fn refuses_past_the_cap_but_keeps_what_fits() {
+        let mut s = tile_world();
+        for i in 0..NEIGHBOUR_CHUNKS_MOST {
+            s.neighbour_chunks.insert(ChunkKey([1000 + i as i32, 0, 0]), Chunk::filled(0));
+        }
+        s.border_in("atlas-earth-0-1".into(), border([0, 1], vec![stone_at([-16, 0, 32])]));
+        assert_eq!(s.neighbour_chunks.len(), NEIGHBOUR_CHUNKS_MOST, "a chunk went past the cap");
+        assert!(!s.borrowed.contains_key(&ChunkKey([16, 0, 0])));
+    }
+
+    #[test]
+    fn margins_are_four_chunks_at_each_edge() {
+        assert_eq!(margin_span([1, 0]), (true, 12, 15));
+        assert_eq!(margin_span([-1, 0]), (true, -16, -13));
+        assert_eq!(margin_span([0, 1]), (false, 12, 15));
+        assert_eq!(margin_span([0, -1]), (false, -16, -13));
+        for x in -20..=20 {
+            assert_eq!(in_margin([1, 0], [x, 0]), (12..=15).contains(&x), "east at {x}");
+            assert_eq!(in_margin([-1, 0], [x, 0]), (-16..=-13).contains(&x), "west at {x}");
+            assert_eq!(in_margin([0, 1], [0, x]), (12..=15).contains(&x), "south at {x}");
+            assert_eq!(in_margin([0, -1], [0, x]), (-16..=-13).contains(&x), "north at {x}");
+        }
+    }
+
+    #[test]
+    fn margins_at_negative_keys_ignore_the_other_axis() {
+        assert!(in_margin([-1, 0], [-16, -1000]), "west margin, any z");
+        assert!(in_margin([0, -1], [-14, -16]), "north margin, x is not looked at");
+        assert!(!in_margin([0, -1], [-14, -12]));
+        assert!(!in_margin([0, 1], [-14, -14]), "south margin is on the far side");
+    }
+
+    #[test]
+    fn margin_dirs_name_every_margin_a_chunk_lies_in() {
+        assert_eq!(margin_dirs(ChunkKey([-16, 0, -16])), vec![[-1, 0], [0, -1]], "the north-west corner");
+        assert_eq!(margin_dirs(ChunkKey([15, 0, 0])), vec![[1, 0]]);
+        assert_eq!(margin_dirs(ChunkKey([12, 0, 12])), vec![[1, 0], [0, 1]], "the south-east corner");
+        assert!(margin_dirs(ChunkKey([0, 0, 0])).is_empty(), "inside the tile");
+    }
+
+    #[test]
+    fn wrap_takes_a_key_to_its_nearest_copy_at_negative_values() {
+        assert_eq!(wrap(0, 128), 0);
+        assert_eq!(wrap(-16, 128), -16);
+        assert_eq!(wrap(-112, 128), 16, "one span west of 16 is 16 again, across the wrap");
+        assert_eq!(wrap(-129, 128), -1);
+        assert_eq!(wrap(-200, 128), 56);
+        // the top of the range is included, the bottom is not: (-64, 64]
+        assert_eq!(wrap(64, 128), 64);
+        assert_eq!(wrap(-64, 128), 64);
+        assert_eq!(wrap(65, 128), -63);
+    }
+
+    #[test]
+    fn map_keys_at_negative_tile_keys() {
+        assert_eq!(map_key([3, 1], ChunkKey([-16, 0, -16])), [80, 0, 16]);
+        assert_eq!(map_key([0, 1], ChunkKey([-16, -2, -16])), [-16, -2, 16]);
+    }
+}
+
+#[cfg(test)]
 mod net_tests {
     //! What a report says about a player: the blocks they added net (a block into air counts, a
     //! break takes one back, a replacement or no change counts nothing), and whether they moved
@@ -4356,6 +6118,131 @@ mod net_tests {
     /// `n` by `n` cells at height `y`, from the origin, all in reach of `AT`.
     fn square(n: i32, y: i32) -> Vec<[i32; 3]> {
         (0..n).flat_map(|x| (0..n).map(move |z| [x, y, z])).collect()
+    }
+
+    /// A world whose Settings entity says `json`, taken up as the entities are (see
+    /// `refresh_from_entities`).
+    fn open_with_settings(name: &str, json: &str) -> WorldState {
+        let mut s = open(name);
+        let seq = s.seq + 1;
+        let settings = Component::Settings(Settings { json: json.into() });
+        s.entities.put(seq, 0, "unit".into(), None, None, settings).expect("a settings entity");
+        s.seq = seq;
+        s.refresh_from_entities();
+        s
+    }
+
+    /// Everything waiting in a player's channel, decoded.
+    fn received(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                out.push(wire::decode(&b).unwrap());
+            }
+        }
+        out
+    }
+
+    /// The trips in `got`: each one's url and arrival point.
+    fn trips_in(got: &[ToClient]) -> Vec<(String, [f32; 3])> {
+        got.iter()
+            .filter_map(|m| match m {
+                ToClient::Travel { url, arrive, .. } => Some((url.clone(), *arrive)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn respawn_too_soon_is_ignored() {
+        let mut s = open_with_settings("respawn-soon", r#"{"limbo": true, "respawn": {"url": ":7784", "arrive": [1, 2, 3], "yaw": 90, "wait_s": 5, "auto_s": 60}}"#);
+        let (conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        s.message(conn, ToServer::Respawn);
+        assert!(trips_in(&received(&mut rx)).is_empty(), "the wait has not passed: no trip");
+    }
+
+    #[test]
+    fn respawn_after_the_wait_travels_to_the_destination() {
+        let mut s = open_with_settings("respawn-after", r#"{"limbo": true, "respawn": {"url": ":7784", "arrive": [1, 2, 3], "yaw": 90, "wait_s": 0}}"#);
+        let (conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        s.message(conn, ToServer::Respawn);
+        assert_eq!(trips_in(&received(&mut rx)), vec![(":7784".to_string(), [1.0, 2.0, 3.0])]);
+    }
+
+    #[test]
+    fn respawn_is_automatic_after_auto_s_and_only_once() {
+        let mut s = open_with_settings("respawn-auto", r#"{"limbo": true, "respawn": {"url": ":7784", "auto_s": 0}}"#);
+        let (_conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        // limbo_step looks once a second: pretend the last look was long ago
+        s.limbo_at = Instant::now().checked_sub(Duration::from_secs(2)).expect("a clock that far back");
+        s.limbo_step();
+        assert_eq!(trips_in(&received(&mut rx)), vec![(":7784".to_string(), [0.0; 3])]);
+        s.limbo_at = Instant::now().checked_sub(Duration::from_secs(2)).expect("a clock that far back");
+        s.limbo_step();
+        assert!(trips_in(&received(&mut rx)).is_empty(), "sent on once");
+    }
+
+    #[test]
+    fn respawn_elsewhere_goes_to_limbo() {
+        let mut s = open("respawn-elsewhere");
+        s.cfg.limbo = Some(":7780".into());
+        let (conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        s.message(conn, ToServer::Respawn);
+        assert_eq!(trips_in(&received(&mut rx)), vec![(":7780".to_string(), [0.0; 3])]);
+    }
+
+    #[test]
+    fn respawn_without_limbo_goes_to_spawn() {
+        let mut s = open("respawn-spawn");
+        let (conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        s.message(conn, ToServer::Respawn);
+        let spawn = s.spawn;
+        let got = received(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::Correct { at } if *at == spawn)), "back at the spawn");
+        assert!(trips_in(&got).is_empty(), "no Limbo, no trip");
+    }
+
+    #[test]
+    fn falling_out_goes_to_limbo() {
+        let mut s = open("falling-out");
+        s.cfg.limbo = Some(":7780".into());
+        let (conn, mut rx) = join(&mut s, AT);
+        received(&mut rx);
+        let below = s.cfg.bounds.lo[1] as f32 - 65.0;
+        s.message(conn, ToServer::Pose { at: [AT[0], below, AT[2]], blob: vec![] });
+        assert_eq!(trips_in(&received(&mut rx)), vec![(":7780".to_string(), [0.0; 3])]);
+        // still below: the same fall is not sent on again
+        s.message(conn, ToServer::Pose { at: [AT[0], below - 1.0, AT[2]], blob: vec![] });
+        assert!(trips_in(&received(&mut rx)).is_empty(), "once per fall");
+    }
+
+    #[test]
+    fn build_false_refuses_edits() {
+        let mut s = open_with_settings("build-false-edit", r#"{"build": false}"#);
+        let (conn, mut rx) = join(&mut s, AT);
+        edit(&mut s, conn, [1, 0, 1], 1);
+        assert_eq!(s.world.get([1, 0, 1]), 0, "the block stays");
+        let got = received(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::Refused { id: 0, why: Why::Outside })));
+    }
+
+    #[test]
+    fn build_false_refuses_fills() {
+        let mut s = open_with_settings("build-false-fill", r#"{"build": false}"#);
+        // a guest is an editor on a local `--editors-all` world, so only the setting refuses this fill
+        s.cfg.editors_all = true;
+        let (tx, mut rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Guest".into(), vec![], None, Some(AT), None);
+        s.message(1, ToServer::Fill { id: 50, min: [0, 1, 0], max: [3, 4, 3], block: 1, mode: edit::FillMode::Solid });
+        assert!(s.builds.is_empty(), "nothing is queued");
+        assert_eq!(s.world.get([0, 1, 0]), 0);
+        let got = received(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 50, why: EntityWhy::Unavailable })));
     }
 
     #[test]
@@ -4711,6 +6598,69 @@ fn chunk_y(bounds: Bounds) -> std::ops::RangeInclusive<i32> {
     bounds.lo[1].div_euclid(c)..=(bounds.hi[1] - 1).div_euclid(c)
 }
 
+#[cfg(test)]
+mod far_measure {
+    use super::*;
+
+    /// A measurement, not a check: the far tiles of one planet column (seed 7, a 200 x 200 map, tile
+    /// [39, 154], where the yard stands), for the tile's neighbours to the west, east, north and south.
+    /// The yard's own column is `[0, 0]`. It prints each tile's encoded bytes at each depth 1 to 9
+    /// (what a remote tile is held as, `far::encode_tile`), the total, and the time. A
+    /// column's first time includes its fill, and no places are laid (the yard's level is not read
+    /// here). Run in release:
+    /// `cargo test -p vox-server --release measure_planet_column -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement: cargo test -p vox-server --release measure_planet_column -- --ignored --nocapture"]
+    fn measure_planet_column() {
+        let planet = std::sync::Arc::new(
+            vox_core::planet::Planet::new(7, [200, 200], vox_core::planet::Params::default()).unwrap(),
+        );
+        let at = [39, 154];
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json")).unwrap();
+        let palette = vox_core::palette_names(&text).unwrap();
+        let classes = vox_core::octree::Classes::from_blocks_json(&text).unwrap();
+        // an assumed world height: from below the ocean floor to above the planet's top
+        let bounds = Bounds { lo: [-(1 << 20), -1024, -(1 << 20)], hi: [1 << 20, 3072, 1 << 20] };
+        for kz in [-1, 0, 1] {
+            for kx in [-1, 0, 1, 2] {
+                let keys: Vec<TileKey> = (-1..=2)
+                    .map(|ky| [kx, ky, kz])
+                    .filter(|k| !far_tile_is_empty(&planet, at, bounds, *k))
+                    .collect();
+                if keys.is_empty() {
+                    eprintln!("column {kx},{kz}: every tile empty");
+                    continue;
+                }
+                let job = FarJob {
+                    column: [kx, kz],
+                    keys: keys.clone(),
+                    planet: planet.clone(),
+                    at,
+                    scratch: column_scratch(&planet, at, &keys, bounds),
+                    own: Vec::new(),
+                    places: Vec::new(),
+                    palette: palette.clone(),
+                    classes: classes.clone(),
+                    chunk_y: chunk_y(bounds),
+                };
+                let started = Instant::now();
+                let mut last = started;
+                build_far_column(job, |key, made| {
+                    let now = Instant::now();
+                    let sizes: Vec<usize> = made.depths.iter().map(Vec::len).collect();
+                    eprintln!(
+                        "far tile {key:?}: bytes at depth 1..=9 {sizes:?}, {} in all, in {:?}",
+                        made.total_bytes(),
+                        now - last
+                    );
+                    last = now;
+                });
+                eprintln!("column {kx},{kz}: {} tiles in {:?}", keys.len(), started.elapsed());
+            }
+        }
+    }
+}
+
 /// The ground a settings' `floor` gives, scaled by the block size (as it always was).
 fn ground_of(set: &serde_json::Value, block_size: f32) -> f32 {
     set.get("floor").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32 * block_size
@@ -4728,16 +6678,74 @@ fn sun_for(set: &serde_json::Value) -> f32 {
 /// simulate or send), else the weather with the sun the settings give, the air settled before
 /// anyone arrives. The settling is `VOX_WEATHER_PRESTEP` seconds (default 120, at most 3600): a
 /// test knob, so a shot can start with the weather already in its state (`tools/dev/state_shots.sh`).
-fn weather_from(climate: Climate, set: &serde_json::Value, seed: u32) -> Option<Weather> {
+/// A planet's tile takes the planet's air over its grid (`planet_forcing`); other worlds keep one climate.
+fn weather_from(climate: Climate, set: &serde_json::Value, seed: u32, tile: Option<&vox_core::terrain::Tile>) -> Option<Weather> {
     let airless = set.get("weather").and_then(|v| v.as_str()) == Some("none");
     (!airless).then(|| {
         let mut weather = Weather::new(climate, seed);
         weather.sun = sun_for(set);
+        // before the first step: the targets are set and the air starts at them, as a new weather does
+        if let Some(forcing) = tile.and_then(|t| planet_forcing(t, weather.origin)) {
+            weather.set_forcing(Some(forcing));
+        }
         // one step: Weather::step cuts it into pieces of 2 s itself (exact in time, unlike
         // a loop of odd-sized steps, which leaves the clock a rounding short of its total)
         weather.step(prestep_secs());
+        // the forcing's zero was set before the prestep moved the weather's clock on: put it back, so
+        // the sky is read at the planet's time now (t0 + time), not a prestep ahead of the wall clock
+        if let (Some(planet), Some(f)) = (tile.and_then(|t| t.planet.as_ref()), weather.forcing.as_mut()) {
+            let unix_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+            f.t0 = vox_core::planet::planet_time(&planet.params, unix_s) - weather.time;
+        }
         weather
     })
+}
+
+/// A planet tile's forcing for its weather (`vox_core::weather::Forcing`): the planet's sky over the
+/// grid, whose corner is the tile's origin plus the grid's origin (`origin`, in metres; a block is
+/// `BLOCK_M`), and the planet's time now. None for a world that is not a planet's tile.
+fn planet_forcing(tile: &vox_core::terrain::Tile, origin: [f32; 2]) -> Option<vox_core::weather::Forcing> {
+    let planet = tile.planet.as_ref()?;
+    let unix_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let grid = |m: f32| (m / vox_core::BLOCK_M).round() as i32;
+    Some(vox_core::weather::Forcing {
+        sky: planet_sky(planet),
+        // saturating, as `terrain.rs` does: the tile's index comes from its world id, and the sum must not wrap
+        corner: [
+            tile.at[0].saturating_mul(vox_core::terrain::TILE).saturating_add(grid(origin[0])),
+            tile.at[1].saturating_mul(vox_core::terrain::TILE).saturating_add(grid(origin[1])),
+        ],
+        t0: vox_core::planet::planet_time(&planet.params, unix_s),
+        every: 10.0,
+    })
+}
+
+/// A planet tile's catch-up after it was closed (`Weather::catch_up`): the snow and puddles the
+/// planet's weather would have left between `saved_at` (unix seconds, the save's wall time) and
+/// `now`. Nothing for a world that is not a planet's tile, one with no air, or one saved before
+/// `saved_at` was kept.
+fn catch_up_planet(weather: &mut Option<Weather>, tile: Option<&vox_core::terrain::Tile>, saved_at: Option<u64>, now: u64) {
+    let (Some(w), Some(planet), Some(saved)) = (weather.as_mut(), tile.and_then(|t| t.planet.as_ref()), saved_at) else { return };
+    let at = |unix: u64| vox_core::planet::planet_time(&planet.params, unix as f64);
+    w.catch_up(at(saved), at(now));
+}
+
+/// The planet's sky over a tile: the planet's own (`Formula`). A test puts its own sky in place
+/// (`TEST_SKY`), read on the test's thread only.
+fn planet_sky(planet: &std::sync::Arc<vox_core::planet::Planet>) -> std::sync::Arc<dyn vox_core::planet::PlanetWeather> {
+    #[cfg(test)]
+    {
+        if let Some(sky) = TEST_SKY.with(|s| s.borrow().clone()) {
+            return sky;
+        }
+    }
+    std::sync::Arc::new(vox_core::planet::Formula { planet: planet.clone() })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's sky for the planet tiles it opens (see `planet_sky`).
+    static TEST_SKY: std::cell::RefCell<Option<std::sync::Arc<dyn vox_core::planet::PlanetWeather>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The seconds `weather_from` settles the air for: `VOX_WEATHER_PRESTEP`, 120 when unset or not
@@ -4770,6 +6778,121 @@ mod prestep_tests {
     }
 }
 
+#[cfg(test)]
+mod planet_weather_tests {
+    use super::*;
+    use std::sync::Arc;
+    use vox_core::planet::{Params, Planet};
+    use vox_core::terrain::{TILE, Tile, tile_id};
+
+    #[test]
+    fn a_planet_tile_is_forced_at_its_corner_and_a_plain_world_is_not() {
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        let tile = Tile::of_planet(&tile_id("earth", [2, 1]), "earth", planet).unwrap();
+        let settings = serde_json::json!({});
+        let w = weather_from(Climate::default(), &settings, 7, Some(&tile)).unwrap();
+        let f = w.forcing.as_ref().expect("a planet's tile has forcing");
+        // the grid's corner is the tile's origin less the grid's half-width (512 blocks)
+        assert_eq!(f.corner, [2 * TILE - 512, TILE - 512]);
+        let plain = weather_from(Climate::default(), &settings, 7, None).unwrap();
+        assert!(plain.forcing.is_none());
+    }
+}
+
+#[cfg(test)]
+mod catch_up_tests {
+    //! A planet tile that was closed catches up its snow on its next open (`catch_up_planet`): a
+    //! day closed under a snowy sky leaves snow cover on every column. The sky is the test's own
+    //! (`TEST_SKY`), one sky everywhere.
+
+    use super::*;
+    use std::sync::Arc;
+    use vox_core::planet::{Params, Planet, PlanetWeather, Sky};
+    use vox_core::terrain::{Tile, tile_id};
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A sky the same everywhere: `temperature` °C, `rain` mm/h, as snow when `snow`.
+    struct Uniform {
+        temperature: f32,
+        rain: f32,
+        snow: bool,
+    }
+
+    impl PlanetWeather for Uniform {
+        fn sky(&self, _x: i32, _z: i32, _t: f64) -> Sky {
+            let climate = Climate { temperature: self.temperature, ..Default::default() };
+            Sky { climate, cloud: 0.0, rain: self.rain, snow: self.snow, storm: 0.0, blizzard: 0.0, lightning: 0.0, sun: 0.0 }
+        }
+    }
+
+    /// A database file of its own for one test.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-catch-up-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    /// The planet tile at the origin, opened from `path` with the sky `sky` (`None`: the planet's own).
+    fn open_tile(path: &str, sky: Option<Arc<dyn PlanetWeather>>) -> WorldState {
+        TEST_SKY.with(|s| *s.borrow_mut() = sky);
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let mut c = Config::new(path, palette);
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        c.tile = Tile::of_planet(&tile_id("earth", [0, 0]), "earth", planet);
+        let s = WorldState::open(c).unwrap();
+        TEST_SKY.with(|s| *s.borrow_mut() = None);
+        s
+    }
+
+    #[test]
+    fn catch_up_brings_a_reopened_planet_tile_its_snow() {
+        let path = db("catch-up");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        {
+            let mut s = open_tile(&path, Some(Arc::new(Uniform { temperature: 10.0, rain: 0.0, snow: false })));
+            s.flush().unwrap();
+        }
+        // the save's wall time, a day back: the tile was closed a day ago
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let saved = now - 86_400;
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('saved_at', ?1)", [saved.to_string()]).unwrap();
+        }
+        let s = open_tile(&path, Some(Arc::new(Uniform { temperature: -5.0, rain: 1.0, snow: true })));
+        let w = s.weather.as_ref().expect("a planet's tile has air");
+        assert!(w.snow.iter().all(|&v| v > 0.0), "no snow cover after a snowy day: {:?}", w.snow);
+    }
+
+    #[test]
+    fn the_forcing_clock_is_the_wall_clock_after_open() {
+        // the prestep runs after the forcing is made: its zero must be put back by the prestep's length
+        let path = db("clock");
+        let s = open_tile(&path, Some(Arc::new(Uniform { temperature: 10.0, rain: 0.0, snow: false })));
+        let w = s.weather.as_ref().expect("a planet's tile has air");
+        let f = w.forcing.as_ref().expect("a planet's tile has forcing");
+        let planet = Planet::new(7, [4, 3], Params::default()).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let want = vox_core::planet::planet_time(&planet.params, now);
+        assert!((f.t0 + w.time - want).abs() < 2.0, "the sky reads {} against the clock's {want}", f.t0 + w.time);
+    }
+}
+
+#[cfg(test)]
+mod lightning_dice_tests {
+    use super::*;
+
+    #[test]
+    fn lightning_rolls_use_more_than_sixteen_bits() {
+        // a 16-bit roll is below 65,536 always; a weak storm's chance needs the high bits too
+        assert!((0..2000).any(|tick| lightning_roll(7, tick, 0, SALT_STRIKE) >= 65_536));
+    }
+}
+
 /// The seed of a world's weather: a hash of its name, so the same world always starts alike.
 fn name_seed(name: &str) -> u32 {
     name.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
@@ -4788,6 +6911,31 @@ fn env_at(weather: Option<&Weather>, over: Option<sim::Env>, k: ChunkKey, block_
     let at = [0usize, 1, 2].map(|i| (o[i] as f32 + mid) * block_size);
     let a = w.air(at);
     sim::Env::from_air(a.temperature, a.humidity, a.wind, a.rain)
+}
+
+/// The blocks JSON the far classes of a world with content packs read: the base file's blocks
+/// (bases only, so a variant finds its base by name) and the merged list's pack blocks
+/// (`<pack>:<name>`). Without a base file, the merged JSON as it is.
+fn far_classes_json(base: Option<&str>, merged: &str) -> String {
+    let parse = |t: &str| serde_json::from_str::<serde_json::Value>(t).ok();
+    let (Some(mut b), Some(m)) = (base.and_then(parse), parse(merged)) else { return merged.to_string() };
+    let packs: Vec<serde_json::Value> = m
+        .get("blocks")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter(|e| e.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.contains(':'))).cloned().collect())
+        .unwrap_or_default();
+    if let Some(list) = b.get_mut("blocks").and_then(|v| v.as_array_mut()) {
+        list.extend(packs);
+    }
+    b.to_string()
+}
+
+/// The blocks a Build may lay, from `(name, id)` pairs: the base blocks of `blocks_json` (by name)
+/// and pack blocks (`<pack>:<name>`). Shape variants are left out: a Build lays whole blocks, and
+/// vox-art takes at most 255 names. Without a blocks file (tests) every name is kept.
+fn build_blocks(named: Vec<(String, u16)>, blocks_json: Option<&str>) -> Vec<(String, u16)> {
+    let Some(bases) = blocks_json.and_then(|t| vox_core::palette_names(t).ok()) else { return named };
+    named.into_iter().filter(|(n, _)| n.contains(':') || bases.iter().any(|b| b == n)).collect()
 }
 
 /// The reaction rows the config's `reactions_json` gives, checked against the palette (with `air`)
@@ -4814,6 +6962,27 @@ fn reaction_table_for(cfg: &Config, rules: &sim::Rules) -> vox_core::reaction::T
             empty
         }
     }
+}
+
+/// Lightning is rolled once a second of sim time (`sim::TICK_MS` is half a second, so every other tick).
+const LIGHTNING_EVERY: u64 = 1000 / sim::TICK_MS;
+/// Most strikes a second on a tile, so a storm cannot flood one tile's fire.
+const MAX_STRIKES: i32 = 2;
+/// A strike is told to players this near: 64 m, in blocks.
+const LIGHTNING_NEAR: f32 = vox_core::in_blocks(64.0);
+/// A player is told of a strike at most this often: 10 s of sim ticks.
+const LIGHTNING_TELL_TICKS: u64 = 10_000 / sim::TICK_MS;
+/// The salts of lightning's dice (`lightning_roll`), apart from the fire's, snow's and wet's.
+const SALT_STRIKE: u8 = 160;
+const SALT_COL_X: u8 = 161;
+const SALT_COL_Z: u8 = 162;
+
+/// A 32-bit seeded roll for lightning: strike `strike` (0 or 1 in a second) and `which` (its chance,
+/// or its column x or z). Four of the sim's byte rolls, one for each byte, so it is as deterministic
+/// as the fire's rolls. Four bytes, not two: a 16-bit roll could never strike at a chance below one
+/// in 65,536 a second, and a weak storm's chance can be far below that.
+fn lightning_roll(seed: u32, tick: u64, strike: i32, which: u8) -> u32 {
+    (0..4).fold(0u32, |v, b| (v << 8) | u32::from(sim::roll(seed, tick, [strike, b, 0], which)))
 }
 
 /// The plot rule for fire (docs/design/block-state.md §4): fire never enters a cell in a plot its
@@ -4857,6 +7026,57 @@ fn settings_of(ents: &Entities) -> serde_json::Value {
         })
         .unwrap_or("{}");
     serde_json::from_str(json).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+/// May players build here? Only a Settings `"build": false` says no (Limbo, a place to wait and
+/// not to build, ADR 0008 decision 13). Any other value, or none, leaves building on.
+fn building_allowed(applied: &serde_json::Value) -> bool {
+    !matches!(applied.get("build"), Some(serde_json::Value::Bool(false)))
+}
+
+/// What a Limbo sends players on to: its Settings' `respawn` (ADR 0008 decisions 14 to 16).
+#[derive(Debug, Clone, PartialEq)]
+struct Respawn {
+    /// the world to go on to (`:7784`); None: no respawn is possible
+    url: Option<String>,
+    /// where they arrive, in the arriving world's blocks
+    arrive: [f32; 3],
+    /// which way they face on arrival, radians (`Motion::still` takes radians)
+    yaw: f32,
+    /// seconds after joining before a `Respawn` is taken
+    wait_s: f64,
+    /// seconds after joining before the respawn is automatic
+    auto_s: f64,
+}
+
+/// Whether the applied settings make this world a Limbo (`"limbo": true`).
+fn is_limbo(applied: &serde_json::Value) -> bool {
+    matches!(applied.get("limbo"), Some(serde_json::Value::Bool(true)))
+}
+
+/// A Limbo's respawn settings, with safe defaults: wait 5 s, automatic after 60 s, arrive at the
+/// origin, facing 0. A wait or an automatic time that is negative or not a number counts as
+/// missing. An angle may be any finite number (it is turned into a facing as it is).
+fn respawn_of(applied: &serde_json::Value) -> Respawn {
+    let r = applied.get("respawn");
+    let num = |k: &str| r.and_then(|r| r.get(k)).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+    let time = |k: &str, default: f64| num(k).filter(|v| *v >= 0.0).unwrap_or(default);
+    let arrive = r
+        .and_then(|r| r.get("arrive"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| {
+            // finite as f32 too: 1e300 is a finite f64 but an infinite f32
+            let v: Vec<f64> = a.iter().filter_map(|x| x.as_f64()).filter(|x| (*x as f32).is_finite()).collect();
+            (a.len() == 3 && v.len() == 3).then(|| [v[0] as f32, v[1] as f32, v[2] as f32])
+        })
+        .unwrap_or([0.0; 3]);
+    let url = r
+        .and_then(|r| r.get("url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Respawn { url, arrive, yaw: num("yaw").unwrap_or(0.0).to_radians() as f32, wait_s: time("wait_s", 5.0), auto_s: time("auto_s", 60.0) }
 }
 
 /// The world's objective, from its Objective entity (the first, if there are two).
@@ -4942,6 +7162,47 @@ mod seed_tests {
         let list = seed_from_settings(&s);
         assert!(list.iter().any(|c| matches!(c, Component::Settings(_))));
         assert!(!list.iter().any(|c| matches!(c, Component::Portal(_))));
+    }
+}
+
+#[cfg(test)]
+mod seed_world_tests {
+    use super::*;
+    use vox_format::level::Level;
+
+    const BLOCKS: &str = include_str!("../../../data/blocks.json");
+    const YARD: &str = include_str!("../../../data/levels/yard.json");
+
+    /// A fresh world at a temp database, seeded as `seed` says.
+    fn open_seeded(name: &str, seed: impl FnOnce(&mut Config)) -> WorldState {
+        let dir = std::env::temp_dir().join(format!("vox-seed-world-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let mut c = Config::new(p.to_str().unwrap(), palette);
+        c.name = "seeded".into();
+        seed(&mut c);
+        WorldState::open(c).unwrap()
+    }
+
+    fn portals(s: &WorldState) -> usize {
+        s.entities.map.values().filter(|(_, c)| matches!(c, Component::Portal(_))).count()
+    }
+
+    #[test]
+    fn seed_world_fills_and_sets_entities() {
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let folder = Level::from_json(YARD, &palette).unwrap();
+        let json = open_seeded("json", |c| c.seed = Some(YARD.into()));
+        let from_folder = open_seeded("folder", |c| c.seed_world = Some(std::sync::Arc::new(folder)));
+
+        assert!(json.world.count() > 0, "the yard has blocks");
+        assert_eq!(from_folder.world.count(), json.world.count());
+        assert_eq!(from_folder.cfg.bounds, json.cfg.bounds);
+        assert_eq!(from_folder.settings, json.settings);
+        assert!(portals(&json) > 0, "the yard has portals");
+        assert_eq!(portals(&from_folder), portals(&json));
     }
 }
 
@@ -5681,6 +7942,137 @@ mod fire_tests {
 }
 
 #[cfg(test)]
+mod lightning_tests {
+    //! Lightning from a planet tile's sky (`lightning_one`): strikes light what burns, no lightning
+    //! lights nothing, and no plot ever burns from it. The sky is a fake with the same lightning
+    //! everywhere; the air is pinned to dry, so only the strikes change anything.
+
+    use super::*;
+    use std::sync::Arc;
+    use vox_core::planet::{Params, Planet, PlanetWeather, Sky};
+    use vox_core::terrain::{Tile, tile_id};
+    use vox_core::weather::Forcing;
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+    /// A storm: 100 000 strikes per km² a minute, so two strikes a second (the most).
+    const STORM: f32 = 100_000.0;
+
+    /// A sky with the same lightning everywhere and no other weather.
+    struct Sheet(f32);
+
+    impl PlanetWeather for Sheet {
+        fn sky(&self, _x: i32, _z: i32, _t: f64) -> Sky {
+            Sky { climate: Climate::default(), cloud: 0.0, rain: 0.0, snow: false, storm: 0.0, blizzard: 0.0, lightning: self.0, sun: 0.0 }
+        }
+    }
+
+    /// A database file of its own for one test.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-lightning-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    /// A world 32 by 8 by 32 blocks (x and z -16..16) that is the planet tile at the origin, with fire
+    /// on, dry air, and the sky `lightning`.
+    fn storm(name: &str, lightning: f32) -> WorldState {
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let mut c = Config::new(db(name), palette);
+        c.name = "unit".into();
+        c.blocks_json = Some(BLOCKS.into());
+        c.fire = true;
+        c.bounds = vox_core::Bounds { lo: [-16, 0, -16], hi: [16, 8, 16] };
+        let mut s = WorldState::open(c).unwrap();
+        s.sim_env_override = Some(sim::Env::dry());
+        let planet = Arc::new(Planet::new(7, [4, 3], Params::default()).unwrap());
+        s.cfg.tile = Tile::of_planet(&tile_id("earth", [0, 0]), "earth", planet);
+        let w = s.weather.as_mut().expect("a world with air");
+        w.set_forcing(Some(Forcing { sky: Arc::new(Sheet(lightning)), corner: [-512, -512], t0: 0.0, every: 10.0 }));
+        s
+    }
+
+    fn id(s: &WorldState, name: &str) -> u16 {
+        (s.cfg.palette.iter().position(|n| n == name).unwrap() + 1) as u16
+    }
+
+    /// The whole patch is leaves on the floor at y 0: every strike lands on something that burns.
+    fn leaves_floor(s: &mut WorldState) -> u16 {
+        let leaves = id(s, "leaves");
+        for x in -16..16 {
+            for z in -16..16 {
+                s.world.set([x, 0, z], leaves);
+            }
+        }
+        leaves
+    }
+
+    /// Whether every cell of the patch's floor is still leaves.
+    fn floor_is(s: &WorldState, leaves: u16) -> bool {
+        (-16..16).all(|x| (-16..16).all(|z| s.world.get([x, 0, z]) == leaves))
+    }
+
+    #[test]
+    fn a_strike_lights_leaves_on_a_planet_tile() {
+        let mut s = storm("strike", STORM);
+        leaves_floor(&mut s);
+        let mut burned = false;
+        for _ in 0..200 {
+            s.sim_run(1);
+            burned |= !s.fire.is_empty();
+        }
+        assert!(burned, "no strike lit the leaves in 200 ticks");
+    }
+
+    #[test]
+    fn no_lightning_lights_nothing() {
+        let mut s = storm("dark", 0.0);
+        let leaves = leaves_floor(&mut s);
+        for _ in 0..200 {
+            s.sim_run(1);
+            assert!(s.fire.is_empty(), "fire with no lightning");
+        }
+        assert!(floor_is(&s, leaves));
+    }
+
+    #[test]
+    fn lightning_never_burns_a_plot() {
+        let mut s = storm("plot", STORM);
+        let leaves = leaves_floor(&mut s);
+        // a plot of someone else's covering the whole patch: no one but builders 99 may burn in it
+        s.plots = vec![Plot { x0: -16, z0: -16, x1: 16, z1: 16, builders: vec![99] }];
+        for _ in 0..200 {
+            s.sim_run(1);
+            assert!(s.fire.is_empty(), "lightning lit a plot");
+        }
+        assert!(floor_is(&s, leaves), "a plot's leaves changed");
+    }
+
+    #[test]
+    fn players_near_a_strike_are_told_once_in_ten_seconds() {
+        let mut s = storm("notice", STORM);
+        leaves_floor(&mut s);
+        let (tx, mut rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], Some(7), Some([0.5, 1.5, 0.5]), None);
+        for _ in 0..200 {
+            s.sim_run(1);
+        }
+        let mut told = 0;
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                let got: ToClient = wire::decode(&b).unwrap();
+                if matches!(&got, ToClient::Notice { text } if text == "Lightning struck nearby") {
+                    told += 1;
+                }
+            }
+        }
+        // 200 ticks is 100 s: at most one line every 10 s, and at least one at all
+        assert!((1..=11).contains(&told), "told {told} times");
+    }
+}
+
+#[cfg(test)]
 mod snow_tests {
     //! Snow on the world thread without a socket: what cold snowfall builds on a leaf, what a
     //! reopen keeps, what an edit clears, what a fire takes away, and what `--snow off` does. The
@@ -6374,5 +8766,501 @@ mod circuit_tests {
         s.sim_run(5);
         assert_eq!(s.circuit_refused, 3 * 6, "the solver offers the refused cells again each tick");
         assert_eq!(s.world.states(chunk).unwrap().len(), MAX_STATES_PER_CHUNK);
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    //! A world with content packs on the world thread, without a socket: the pack's blocks take ids
+    //! from 2048, an edit or fill may name only a defined id, Build gets the defined blocks, and a
+    //! pack left out of the Settings keeps its range in the `packs` row (docs/design/content-packs.md,
+    //! d and e).
+
+    use super::*;
+    use std::path::Path;
+
+    const BLOCKS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json"));
+
+    /// A fresh folder for one test's database and packs.
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("vox-packs-unit-{}", std::process::id())).join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Unpacks a content pack of `blocks` into `packs/<blake3>/` and returns that name.
+    fn make_pack(packs: &Path, id: &str, blocks: &[&str]) -> String {
+        let entries: Vec<_> = blocks.iter().map(|n| serde_json::json!({ "name": n, "top": n })).collect();
+        let blocks_json = serde_json::json!({ "blocks": entries }).to_string();
+        let manifest = serde_json::json!({
+            "schema": 1, "id": id, "version": "1.0.0", "kind": "content", "name": "Test pack",
+            "protocol": { "min": 1, "max": 99 },
+            "files": [{ "path": "blocks.json", "sha256": vox_dist::sha256_hex(blocks_json.as_bytes()), "size": blocks_json.len() }],
+        })
+        .to_string();
+        let hash = vox_dist::pack::pack_hash(manifest.as_bytes());
+        let folder = packs.join(&hash);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("pack.json"), manifest).unwrap();
+        std::fs::write(folder.join("blocks.json"), blocks_json).unwrap();
+        hash
+    }
+
+    /// A new world whose level requires `required` (pack id, blake3), with a floor of stone.
+    fn config(d: &Path, required: &[(&str, &str)]) -> Config {
+        let list: Vec<_> = required.iter().map(|(id, h)| serde_json::json!({ "id": id, "blake3": h })).collect();
+        let level = serde_json::json!({
+            "world": { "packs": list },
+            "boxes": [{ "block": "stone", "from": [-8, -1, -8], "to": [8, -1, 8] }],
+        });
+        let mut c = Config::new(d.join("w.db").to_str().unwrap(), vox_core::palette_names(BLOCKS).unwrap());
+        c.name = "unit".into();
+        c.seed = Some(level.to_string());
+        c.blocks_json = Some(BLOCKS.into());
+        c.packs = Some(d.join("packs"));
+        c.editors_all = true;
+        c
+    }
+
+    fn join(s: &mut WorldState) -> mpsc::Receiver<Message> {
+        let (tx, rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Ann".into(), vec![], Some(7), Some([0.5, 3.0, 0.5]), None);
+        rx
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                out.push(wire::decode(&b).unwrap());
+            }
+        }
+        out
+    }
+
+    fn finish(s: &mut WorldState) {
+        for _ in 0..10_000 {
+            if s.builds.is_empty() {
+                return;
+            }
+            s.build_step();
+        }
+        panic!("the queue did not empty");
+    }
+
+    #[test]
+    fn a_world_without_packs_is_the_base_alone() {
+        let d = dir("none");
+        let mut c = config(&d, &[]);
+        c.packs = None;
+        let s = WorldState::open(c).unwrap();
+        assert!(s.packs.is_none());
+        assert_eq!(s.world.kinds as usize, s.cfg.palette.len());
+        assert!(s.build_palette.is_some());
+    }
+
+    #[test]
+    fn a_packs_blocks_take_ids_from_256() {
+        let d = dir("ids");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
+        let s = WorldState::open(config(&d, &[("cave-stone", &hash)])).unwrap();
+        let p = s.packs.as_ref().expect("packs");
+        assert_eq!(p.merged.names[2047], "cave-stone:slate");
+        assert_eq!(p.merged.names[2048], "cave-stone:chalk");
+        // `kinds` is the highest reserved id (the range's last), not the last defined one
+        assert_eq!(s.world.kinds, 2302);
+        // the base alone goes to clients in Welcome
+        assert_eq!(s.cfg.palette, vox_core::palette_names(BLOCKS).unwrap());
+        // the burn rules are sized to the merged ids
+        assert!(s.rules.burn(2048).is_none());
+        let (_, ids) = s.build_palette.as_ref().expect("a merged palette builds");
+        assert_eq!((ids["cave-stone:slate"], ids["cave-stone:chalk"]), (2048, 2049));
+        assert!(!ids.contains_key(""));
+        assert_eq!(ids.len(), s.cfg.palette.len() + 2);
+    }
+
+    #[test]
+    fn an_edit_may_name_a_defined_pack_id_and_not_a_hole() {
+        let d = dir("edit");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
+        let mut s = WorldState::open(config(&d, &[("cave-stone", &hash)])).unwrap();
+        let mut rx = join(&mut s);
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 2048 });
+        assert_eq!(s.world.get([1, 2, 1]), 2048, "a defined pack id is accepted");
+        // 258 is in the pack's range but past its two blocks: a hole
+        s.message(1, ToServer::Edit { id: 2, cell: [2, 2, 1], block: 258 });
+        assert_eq!(s.world.get([2, 2, 1]), 0);
+        // so is a base id that no block has
+        s.message(1, ToServer::Edit { id: 3, cell: [3, 2, 1], block: 200 });
+        assert_eq!(s.world.get([3, 2, 1]), 0);
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::Refused { id: 2, why: Why::NoSuchBlock })));
+        assert!(got.iter().any(|m| matches!(m, ToClient::Refused { id: 3, why: Why::NoSuchBlock })));
+        assert!(!got.iter().any(|m| matches!(m, ToClient::Refused { id: 1, .. })));
+
+        // fills are held to the same ids
+        s.message(1, ToServer::Fill { id: 10, min: [0, 1, 0], max: [1, 1, 1], block: 2049, mode: edit::FillMode::Solid });
+        s.message(1, ToServer::Fill { id: 11, min: [0, 3, 0], max: [1, 3, 1], block: 258, mode: edit::FillMode::Solid });
+        finish(&mut s);
+        assert_eq!(s.world.get([0, 1, 0]), 2049);
+        assert_eq!(s.world.get([0, 3, 0]), 0);
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::FillDone { id: 10, changed: 4, .. })));
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 11, why: EntityWhy::Invalid })));
+    }
+
+    #[test]
+    fn a_pack_missing_from_the_folder_stops_the_world() {
+        let d = dir("missing");
+        std::fs::create_dir_all(d.join("packs")).unwrap();
+        let err = WorldState::open(config(&d, &[("cave-stone", &"0".repeat(64))])).err().expect("refused");
+        assert!(err.contains("cave-stone") && err.contains("not found"), "{err}");
+        // and so does a required list with no --packs folder at all
+        let mut c = config(&d, &[("cave-stone", &"0".repeat(64))]);
+        c.packs = None;
+        let err = WorldState::open(c).err().expect("refused");
+        assert!(err.contains("--packs"), "{err}");
+    }
+
+    #[test]
+    fn a_pack_whose_files_do_not_match_its_pin_stops_the_world() {
+        let d = dir("tampered");
+        let packs = d.join("packs");
+        let hash = make_pack(&packs, "cave-stone", &["slate"]);
+        std::fs::write(packs.join(&hash).join("blocks.json"), r#"{"blocks":[{"name":"evil"}]}"#).unwrap();
+        let err = WorldState::open(config(&d, &[("cave-stone", &hash)])).err().expect("refused");
+        assert!(err.contains("cave-stone"), "{err}");
+    }
+
+    #[test]
+    fn a_pack_left_out_of_the_settings_keeps_its_range() {
+        let d = dir("removed");
+        let packs = d.join("packs");
+        let a = make_pack(&packs, "cave-stone", &["slate"]);
+        let b = make_pack(&packs, "lunar-dust", &["dust"]);
+        let mut s = WorldState::open(config(&d, &[("cave-stone", &a)])).unwrap();
+        s.flush().unwrap();
+        let row = saved_row(&s);
+        assert_eq!(row.iter().map(|e| (e.id.as_str(), e.offset, e.state)).collect::<Vec<_>>(), [("cave-stone", 2048, packs::State::Required)]);
+        assert_eq!(row[0].names, ["slate"]);
+        assert_eq!((row[0].version.as_str(), row[0].blake3.as_str()), ("1.0.0", a.as_str()));
+        drop(s);
+
+        // the owner takes cave-stone out and adds lunar-dust; the world starts with it
+        let settings = Component::Settings(Settings { json: serde_json::json!({ "packs": [{ "id": "lunar-dust", "blake3": b }] }).to_string() });
+        let db = rusqlite::Connection::open(d.join("w.db")).unwrap();
+        db.execute("UPDATE entities SET data = ?1 WHERE name = 'vox::Settings'", [wire::encode(&settings)]).unwrap();
+        drop(db);
+        let mut s = WorldState::open(config(&d, &[])).unwrap();
+        let p = s.packs.as_ref().expect("packs");
+        assert_eq!(p.merged.names[2047], "", "cave-stone's range is a hole");
+        assert_eq!(p.merged.names[2302], "lunar-dust:dust", "lunar-dust took the next range, 2303");
+        assert!(!p.merged.is_defined(2048));
+        assert!(p.merged.is_defined(2303));
+        assert_eq!(s.world.kinds, 2557);
+        s.flush().unwrap();
+        let row = saved_row(&s);
+        assert_eq!(
+            row.iter().map(|e| (e.id.as_str(), e.offset, e.state)).collect::<Vec<_>>(),
+            [("cave-stone", 2048, packs::State::Removed), ("lunar-dust", 2303, packs::State::Required)]
+        );
+        assert_eq!(row[0].names, ["slate"], "a removed pack's names are kept");
+        // the removed pack's id is no longer placeable
+        let mut rx = join(&mut s);
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 2048 });
+        assert_eq!(s.world.get([1, 2, 1]), 0);
+        assert!(drain(&mut rx).iter().any(|m| matches!(m, ToClient::Refused { why: Why::NoSuchBlock, .. })));
+        // and a Build palette has no placeholder in it
+        assert_eq!(s.build_palette.as_ref().unwrap().1.len(), s.cfg.palette.len() + 1);
+    }
+
+    /// The `packs` row as the database holds it.
+    fn saved_row(s: &WorldState) -> Vec<packs::Entry> {
+        let row: String = s.db.query_row("SELECT value FROM meta WHERE key = 'packs'", [], |r| r.get(0)).unwrap();
+        packs::read_row(Some(&row)).unwrap()
+    }
+
+    /// Changes the closed world's Settings entity to require `required`, as the editor would.
+    fn set_required(d: &Path, required: &[(&str, &str)]) {
+        let list: Vec<_> = required.iter().map(|(id, h)| serde_json::json!({ "id": id, "blake3": h })).collect();
+        let settings = Component::Settings(Settings { json: serde_json::json!({ "packs": list }).to_string() });
+        let db = rusqlite::Connection::open(d.join("w.db")).unwrap();
+        db.execute("UPDATE entities SET data = ?1 WHERE name = 'vox::Settings'", [wire::encode(&settings)]).unwrap();
+    }
+
+    /// Opens a world requiring `required`, saves it and closes it.
+    fn made(d: &Path, required: &[(&str, &str)]) {
+        let mut s = WorldState::open(config(d, required)).unwrap();
+        s.flush().unwrap();
+    }
+
+    fn set_meta(d: &Path, key: &str, value: &str) {
+        let db = rusqlite::Connection::open(d.join("w.db")).unwrap();
+        db.execute("UPDATE meta SET value = ?1 WHERE key = ?2", [value, key]).unwrap();
+    }
+
+    #[test]
+    fn a_saved_palette_that_is_not_a_prefix_of_the_merge_stops_the_world() {
+        let d = dir("stale-palette");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        made(&d, &[("cave-stone", &hash)]);
+        let mut names = vox_core::palette_names(BLOCKS).unwrap();
+        names.reverse();
+        set_meta(&d, "palette", &serde_json::to_string(&names).unwrap());
+        let err = WorldState::open(config(&d, &[])).err().expect("refused");
+        assert!(err.contains("saved palette"), "{err}");
+    }
+
+    #[test]
+    fn a_packs_row_that_does_not_read_stops_the_world() {
+        let d = dir("corrupt-row");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        made(&d, &[("cave-stone", &hash)]);
+        for bad in ["{}", "not json", r#"[{"id":"cave-stone","offset":2048}]"#] {
+            set_meta(&d, "packs", bad);
+            let err = WorldState::open(config(&d, &[])).err().expect("refused");
+            assert!(err.contains("packs row"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_pack_added_again_after_its_removal_gets_its_old_range() {
+        let d = dir("readded");
+        let packs = d.join("packs");
+        let a = make_pack(&packs, "cave-stone", &["slate"]);
+        let b = make_pack(&packs, "lunar-dust", &["dust"]);
+        made(&d, &[("cave-stone", &a)]);
+        // removed (lunar-dust takes the next range) ...
+        set_required(&d, &[("lunar-dust", &b)]);
+        made(&d, &[]);
+        // ... and required again, with both
+        set_required(&d, &[("lunar-dust", &b), ("cave-stone", &a)]);
+        let s = WorldState::open(config(&d, &[])).unwrap();
+        let row = saved_row(&s);
+        assert_eq!(
+            row.iter().map(|e| (e.id.as_str(), e.offset, e.state)).collect::<Vec<_>>(),
+            [("cave-stone", 2048, packs::State::Required), ("lunar-dust", 2303, packs::State::Required)]
+        );
+        let p = s.packs.as_ref().unwrap();
+        assert_eq!(p.merged.names[2047], "cave-stone:slate");
+        assert!(p.merged.is_defined(2048));
+    }
+
+    #[test]
+    fn a_new_version_may_append_blocks_and_not_rename_them() {
+        let d = dir("upgrade");
+        let packs = d.join("packs");
+        let v1 = make_pack(&packs, "cave-stone", &["slate"]);
+        made(&d, &[("cave-stone", &v1)]);
+        // appending: accepted, and the row follows the new pack
+        let v2 = make_pack(&packs, "cave-stone", &["slate", "chalk"]);
+        set_required(&d, &[("cave-stone", &v2)]);
+        let s = WorldState::open(config(&d, &[])).unwrap();
+        let row = saved_row(&s);
+        assert_eq!(row[0].names, ["slate", "chalk"]);
+        assert_eq!(row[0].blake3, v2);
+        assert_eq!(s.packs.as_ref().unwrap().merged.names[2048], "cave-stone:chalk");
+        drop(s);
+        // renaming a block the world has saved, removing one or reordering: refused, naming the pack
+        for blocks in [&["stone2", "chalk"][..], &["slate"][..], &["chalk", "slate"][..]] {
+            let bad = make_pack(&packs, "cave-stone", blocks);
+            set_required(&d, &[("cave-stone", &bad)]);
+            let err = WorldState::open(config(&d, &[])).err().expect("refused");
+            assert!(err.contains("cave-stone") && err.contains("append"), "{blocks:?}: {err}");
+        }
+        // the refusals changed nothing: the row still holds the accepted version
+        set_required(&d, &[("cave-stone", &v2)]);
+        assert_eq!(saved_row(&WorldState::open(config(&d, &[])).unwrap())[0].blake3, v2);
+    }
+
+    #[test]
+    fn a_start_saves_the_row_it_changed() {
+        let d = dir("row-at-start");
+        let packs = d.join("packs");
+        let v1 = make_pack(&packs, "cave-stone", &["slate"]);
+        made(&d, &[("cave-stone", &v1)]);
+        set_required(&d, &[]);
+        // the editor changed the settings while the world ran, so the settings row already says so
+        // and the start has nothing else to flush: only the open-time write can save the packs row
+        set_meta(&d, "settings", &serde_json::json!({ "packs": [] }).to_string());
+        // opened and closed with no flush in between
+        drop(WorldState::open(config(&d, &[])).unwrap());
+        let s = WorldState::open(config(&d, &[])).unwrap();
+        assert_eq!(saved_row(&s)[0].state, packs::State::Removed);
+    }
+
+    #[test]
+    fn packs_come_after_welcome_and_before_the_first_chunk() {
+        let d = dir("wire");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
+        let mut s = WorldState::open(config(&d, &[("cave-stone", &hash)])).unwrap();
+        let mut rx = join(&mut s);
+        let got = drain(&mut rx);
+        let at = |f: &dyn Fn(&ToClient) -> bool| got.iter().position(f);
+        let welcome = at(&|m| matches!(m, ToClient::Welcome { .. })).expect("welcome");
+        let packs = at(&|m| matches!(m, ToClient::Packs { .. })).expect("packs");
+        let chunk = at(&|m| matches!(m, ToClient::Chunk { .. })).expect("a chunk");
+        assert!(welcome < packs && packs < chunk, "{welcome} {packs} {chunk}");
+        let ToClient::Packs { required } = &got[packs] else { unreachable!() };
+        assert_eq!(
+            required,
+            &[wire::PackRef { id: "cave-stone".into(), version: "1.0.0".into(), blake3: hash, offset: 2048, count: 2 }]
+        );
+        assert!(wire::sane_packs(required));
+        assert_eq!(got.iter().filter(|m| matches!(m, ToClient::Packs { .. })).count(), 1);
+    }
+
+    #[test]
+    fn a_world_without_packs_sends_none() {
+        let d = dir("wire-none");
+        let mut c = config(&d, &[]);
+        c.packs = None;
+        let mut s = WorldState::open(c).unwrap();
+        let got = drain(&mut join(&mut s));
+        assert!(got.iter().any(|m| matches!(m, ToClient::Welcome { .. })));
+        assert!(!got.iter().any(|m| matches!(m, ToClient::Packs { .. })));
+        drop(s);
+        // nor does a world whose packs were all removed: no list to send
+        let d = dir("wire-removed");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        made(&d, &[("cave-stone", &hash)]);
+        set_required(&d, &[]);
+        let mut s = WorldState::open(config(&d, &[])).unwrap();
+        assert!(!drain(&mut join(&mut s)).iter().any(|m| matches!(m, ToClient::Packs { .. })));
+    }
+
+    /// A world holding `cave-stone` (ids 2048, 2049) with snapshots, a stone floor, pack blocks at
+    /// two cells and a char state on one of them; saved and closed. Returns the pack's hash.
+    fn with_pack_cells(d: &Path) -> String {
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
+        let mut c = config(d, &[("cave-stone", &hash)]);
+        c.snapshots = Some(d.join("snaps"));
+        let mut s = WorldState::open(c).unwrap();
+        let _rx = join(&mut s);
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 2048 });
+        s.message(1, ToServer::Edit { id: 2, cell: [2, 2, 1], block: 2049 });
+        s.world.set_state([1, 2, 1], vox_core::state::Kind::Char, 3).unwrap();
+        s.state_dirty.insert(ChunkKey::of([1, 2, 1]));
+        s.flush().unwrap();
+        hash
+    }
+
+    fn with_snaps(d: &Path, required: &[(&str, &str)]) -> Config {
+        let mut c = config(d, required);
+        c.snapshots = Some(d.join("snaps"));
+        c
+    }
+
+    #[test]
+    fn dropping_a_pack_is_refused_without_snapshots_or_while_required() {
+        let d = dir("drop-refused");
+        let hash = with_pack_cells(&d);
+        // still required
+        let err = drop_pack(with_snaps(&d, &[("cave-stone", &hash)]), "cave-stone").unwrap_err();
+        assert!(err.contains("still required"), "{err}");
+        set_required(&d, &[]);
+        // no snapshot store
+        let mut c = config(&d, &[]);
+        c.snapshots = None;
+        let err = drop_pack(c, "cave-stone").unwrap_err();
+        assert!(err.contains("snapshots"), "{err}");
+        // a pack the world never held
+        let err = drop_pack(with_snaps(&d, &[]), "lunar-dust").unwrap_err();
+        assert!(err.contains("never held"), "{err}");
+        // nothing changed
+        let s = WorldState::open(with_snaps(&d, &[])).unwrap();
+        assert_eq!(s.world.get([1, 2, 1]), 2048);
+        assert_eq!(saved_row(&s)[0].state, packs::State::Removed);
+    }
+
+    #[test]
+    fn a_dropped_pack_is_air_with_its_range_kept() {
+        let d = dir("drop");
+        let hash = with_pack_cells(&d);
+        set_required(&d, &[]);
+        let what = drop_pack(with_snaps(&d, &[]), "cave-stone").unwrap();
+        assert!(what.contains("2 cells in 1 chunks"), "{what}");
+
+        let s = WorldState::open(with_snaps(&d, &[])).unwrap();
+        // the pack's cells are air, the base's floor is not, and the state went with the block
+        assert_eq!(s.world.get([1, 2, 1]), 0);
+        assert_eq!(s.world.get([2, 2, 1]), 0);
+        assert_ne!(s.world.get([0, -1, 0]), 0);
+        assert_eq!(s.world.state([1, 2, 1], vox_core::state::Kind::Char), 0);
+        let rows: i64 = s.db.query_row("SELECT COUNT(*) FROM chunk_state", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+        // the row says dropped and keeps the range and the names
+        let row = saved_row(&s);
+        assert_eq!((row[0].id.as_str(), row[0].offset, row[0].state), ("cave-stone", 2048, packs::State::Dropped));
+        assert_eq!(row[0].names, ["slate", "chalk"]);
+        // dropping again changes nothing
+        drop(s);
+        let again = drop_pack(with_snaps(&d, &[]), "cave-stone").unwrap();
+        assert!(again.contains("already dropped"), "{again}");
+
+        // a snapshot was taken before the drop: the oldest still holds the pack's block
+        let snaps = vox_format::Snapshots::new(SnapStore::open(&d.join("snaps"), None).unwrap());
+        let list = snaps.list().unwrap();
+        assert!(list.len() >= 2, "{} snapshots", list.len());
+        let ids_in = |m: &vox_format::Manifest| -> Vec<u16> {
+            let mut ids = Vec::new();
+            for z in snaps.zones(m).unwrap() {
+                for (_, c) in z.decode_chunks().unwrap() {
+                    ids.push(c.get([1, 2, 1]));
+                }
+            }
+            ids
+        };
+        assert!(ids_in(&list[0]).contains(&2048));
+        assert!(!ids_in(list.last().unwrap()).contains(&2048));
+
+        // the pack required again takes its old range back
+        set_required(&d, &[("cave-stone", &hash)]);
+        let s = WorldState::open(with_snaps(&d, &[("cave-stone", &hash)])).unwrap();
+        let row = saved_row(&s);
+        assert_eq!((row[0].offset, row[0].state), (2048, packs::State::Required));
+        assert_eq!(s.world.get([1, 2, 1]), 0);
+    }
+
+    #[test]
+    fn a_shape_variant_takes_its_bases_far_class_in_a_pack_world() {
+        const SHAPES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/shapes.json"));
+        let d = dir("far-variant");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate"]);
+        let mut c = config(&d, &[("cave-stone", &hash)]);
+        // the expanded palette, as main and the host give it: the bases, then the shape variants
+        c.palette = vox_core::palette_names_with(BLOCKS, SHAPES).unwrap();
+        let s = WorldState::open(c).unwrap();
+        let at = |name: &str| s.cfg.palette.iter().position(|n| n == name).map(|i| i as u16 + 1).unwrap();
+        let stair = at("planks_stairs_n_bottom");
+        assert_eq!(s.cfg.far_classes.base(stair), at("planks"), "a variant counts as its base");
+        assert_eq!(s.cfg.far_classes.base(2048), 2048, "a pack block is its own base");
+    }
+
+    #[test]
+    fn a_snapshot_of_a_pack_world_restores_pack_ids() {
+        let d = dir("snapshot");
+        let hash = make_pack(&d.join("packs"), "cave-stone", &["slate", "chalk"]);
+        let mut c = config(&d, &[("cave-stone", &hash)]);
+        c.snapshots = Some(d.join("snaps"));
+        let mut s = WorldState::open(c).unwrap();
+        let _rx = join(&mut s);
+        s.message(1, ToServer::Edit { id: 1, cell: [1, 2, 1], block: 2048 });
+        s.flush().unwrap();
+        s.snapshot().unwrap();
+        let taken = s.snap_prev.clone().expect("a snapshot");
+        assert!(taken.packs.is_some(), "the manifest records the pack identity");
+        assert_eq!(taken.packs, s.packs.as_ref().unwrap().identity());
+        // a later edit, then back to the snapshot
+        s.message(1, ToServer::Edit { id: 2, cell: [2, 2, 1], block: 2049 });
+        assert_eq!(s.world.get([2, 2, 1]), 2049);
+        s.restore(&Restore::Snapshot(taken.id.clone())).unwrap();
+        assert_eq!(s.world.get([1, 2, 1]), 2048, "the pack's id came back");
+        assert_eq!(s.world.get([2, 2, 1]), 0);
+        // the world holds the merged ids after a restore, so a pack id can still be placed
+        assert_eq!(s.world.kinds, 2302);
+        s.message(1, ToServer::Edit { id: 3, cell: [3, 2, 1], block: 2049 });
+        assert_eq!(s.world.get([3, 2, 1]), 2049);
     }
 }

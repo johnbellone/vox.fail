@@ -30,7 +30,7 @@ use std::{
         OnceLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -43,7 +43,57 @@ use axum::{
 use futures_util::future::join_all;
 use serde::Deserialize;
 use tokio::sync::Mutex;
+use vox_core::planet::{PlaceShape, Planet};
+use vox_format::level::Level;
 use vox_server::{Config, Server};
+
+mod packs;
+
+/// A world's seed, read from disk: a world folder (`data/worlds/<id>/`) or a JSON level file
+/// (`data/levels/<id>.json`). Where both exist the folder is preferred (ADR 0008 decision 12).
+#[derive(Clone)]
+pub enum Seed {
+    Json(String),
+    Folder(Arc<Level>),
+}
+
+impl Seed {
+    /// Put this seed where a new world is filled from. The other kind is cleared, so a config
+    /// can't seed from both.
+    pub fn into_config(self, cfg: &mut Config) {
+        match self {
+            Seed::Json(text) => {
+                cfg.seed = Some(text);
+                cfg.seed_world = None;
+            }
+            Seed::Folder(level) => {
+                cfg.seed = None;
+                cfg.seed_world = Some(level);
+            }
+        }
+    }
+}
+
+/// Where world `id` is seeded from: `explicit` when a `=<path>` named one (a file or a folder),
+/// else `<game>/worlds/<id>/` when that is a folder, else `<game>/levels/<id>.json`.
+pub fn seed_path(game: &std::path::Path, id: &str, explicit: Option<&std::path::Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    let folder = game.join("worlds").join(id);
+    if folder.is_dir() { folder } else { game.join("levels").join(format!("{id}.json")) }
+}
+
+/// Read the seed at `path`: a folder is read as a world folder, anything else as a JSON level.
+/// The error names the path.
+pub fn read_seed(path: &std::path::Path) -> Result<Seed, String> {
+    if path.is_dir() {
+        let level = Level::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Seed::Folder(Arc::new(level)))
+    } else {
+        std::fs::read_to_string(path).map(Seed::Json).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
 
 /// The config a world takes from the command line: what `vox-host` builds for each `--world`, for
 /// each instance's template and for each atlas. The shared flags in `args` (`--max-players`,
@@ -101,22 +151,66 @@ pub struct Atlas {
     pub data: PathBuf,
     /// snapshots next to each tile's database
     pub snapshots: bool,
+    /// the planet this atlas maps, when it is one (a planet folder given as `--world`): the tiles
+    /// take its ground and places, and `name`, `seed` and `size` come from it
+    pub planet: Option<Arc<Planet>>,
+    /// the places set into the planet's ground, each with its level, in the order `world.ron` lists them
+    pub places: Vec<(PlaceShape, Arc<Level>)>,
+    /// the tile a planet's names lead to: its first place's tile
+    pub landing: Option<[i32; 2]>,
+    /// the names that mean the landing tile: the planet's id and its old port (`@<port>`); empty
+    /// for a plain atlas
+    pub aliases: Vec<String>,
+    /// keep the landing tile running with the worlds (`--keep <planet>`)
+    pub keep: bool,
 }
 
 impl Atlas {
-    /// The world for `id`, if it's one of this atlas's tiles.
+    /// The world for `id`, if it's one of this atlas's tiles. A planet's tiles take the planet's
+    /// ground and places; the landing tile is kept when the atlas says so.
     fn world(&self, id: &str) -> Option<World> {
-        let tile = vox_core::terrain::Tile::from_id(id, &self.name, self.seed, self.size)?;
+        let tile = match &self.planet {
+            Some(p) => vox_core::terrain::Tile::of_planet(id, &self.name, p.clone())?,
+            None => vox_core::terrain::Tile::from_id(id, &self.name, self.seed, self.size)?,
+        };
         let dir = self.data.join(format!("atlas-{}", self.name));
         let mut cfg = self.base.clone();
         cfg.name = id.to_string();
         cfg.db = dir.join(format!("{}-{}.db", tile.at[0], tile.at[1]));
+        cfg.tile_dir = Some(dir.clone());
         cfg.snapshots = self.snapshots.then(|| dir.join(format!("{}-{}.db.snapshots", tile.at[0], tile.at[1])));
         cfg.seed = None;
+        cfg.seed_world = None;
         cfg.level = format!("atlas-{}", self.name);
+        cfg.places = self.places.clone();
+        let keep = self.keep && self.landing == Some(tile.at);
         cfg.tile = Some(tile);
-        Some(World::new(id.to_string(), vec![], false, None, cfg))
+        Some(World::new(id.to_string(), vec![], keep, None, cfg))
     }
+
+    /// The file listing the tiles made on this atlas: `<data>/atlas-<name>.db`.
+    fn list_path(&self) -> PathBuf {
+        self.data.join(format!("atlas-{}.db", self.name))
+    }
+
+    /// Lists a tile as made. start.sh restores each listed tile from R2 after a restart, so a
+    /// tile missing from the list would be lost with the disk.
+    fn record(&self, id: &str) -> Result<(), String> {
+        let db = rusqlite::Connection::open(self.list_path()).map_err(|e| e.to_string())?;
+        db.execute("CREATE TABLE IF NOT EXISTS tiles (id TEXT PRIMARY KEY, made INTEGER NOT NULL)", []).map_err(|e| e.to_string())?;
+        let made = SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0);
+        db.execute("INSERT OR IGNORE INTO tiles (id, made) VALUES (?1, ?2)", rusqlite::params![id, made]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// The ids of the tiles in a tile list (`<data>/atlas-<name>.db`), in order. Opened read-only, so
+/// a missing list is an error rather than a new empty one.
+pub fn list_tiles(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut stmt = db.prepare("SELECT id FROM tiles ORDER BY id").map_err(|e| e.to_string())?;
+    let ids = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    Ok(ids)
 }
 
 /// Making instances of dungeons.
@@ -124,7 +218,8 @@ pub struct Instances {
     /// what an instance's world is configured from (the shared flags: sign-in, the directory);
     /// its name, level and seed are the instance's own, and it keeps nothing on disk
     pub base: Config,
-    /// the dungeons' levels: `<templates>/<template>.json`
+    /// the dungeons' levels: a folder `<templates>/<template>/` (a world folder), else
+    /// `<templates>/<template>.json`
     pub templates: PathBuf,
     /// what the directory shows to ask for one (the world secret)
     pub secret: String,
@@ -211,6 +306,8 @@ impl World {
         let cfg = self.cfg.clone();
         self.state.store(STARTING, Ordering::Release);
         let mut starting = Starting(&self.state, false);
+        // its packs are in place before it opens; a failure returns here, and the guard puts it back to stopped
+        packs::ready(&cfg).await?;
         // opening its database and loading its chunks is blocking work
         let server = tokio::task::spawn_blocking(move || Server::start(cfg)).await.map_err(|e| e.to_string())??;
         self.state.store(RUNNING, Ordering::Release);
@@ -341,14 +438,15 @@ impl Host {
     /// again (and saved) and the error names the world. Call from inside a tokio runtime.
     pub async fn start(specs: Vec<Spec>, options: Options) -> Result<Host, String> {
         let mut seen = HashSet::new();
-        for s in &specs {
-            for n in std::iter::once(&s.id).chain(&s.aliases) {
-                if !valid_id(n) {
-                    return Err(format!("\"{n}\" can't name a world: lower-case letters, digits, - and _ only"));
-                }
-                if !seen.insert(n.clone()) {
-                    return Err(format!("two worlds are called \"{n}\""));
-                }
+        // an atlas's aliases (a planet's id and its old port) name its landing tile, so they count
+        // as names of worlds too
+        let names = specs.iter().flat_map(|s| std::iter::once(&s.id).chain(&s.aliases)).chain(options.atlases.iter().flat_map(|a| a.aliases.iter()));
+        for n in names {
+            if !valid_id(n) {
+                return Err(format!("\"{n}\" can't name a world: lower-case letters, digits, - and _ only"));
+            }
+            if !seen.insert(n.clone()) {
+                return Err(format!("two worlds are called \"{n}\""));
             }
         }
         let idle = options.idle;
@@ -384,7 +482,17 @@ impl Host {
             instances: host.instances.as_ref().map(Arc::downgrade),
             atlases: Arc::downgrade(&host.atlases),
         });
+        // a planet's landing tile, when it is kept, is made now and kept with the worlds below
+        let kept: Vec<String> = host.atlases.iter().filter(|a| a.keep).filter_map(|a| a.landing.map(|at| vox_core::terrain::tile_id(&a.name, at))).collect();
+        for id in kept {
+            host.world_or_tile(&id);
+        }
         for w in host.all().into_iter().filter(|w| w.keep) {
+            // a world whose packs can't be had stays stopped, with its reason logged; the others start
+            if let Err(e) = packs::ready(&w.cfg).await {
+                eprintln!("vox-host: \"{}\" not started: {e}", w.id);
+                continue;
+            }
             if let Err(e) = w.ensure().await {
                 host.shutdown().await;
                 return Err(format!("world \"{}\": {e}", w.id));
@@ -432,33 +540,54 @@ impl Host {
         self.worlds.read().unwrap_or_else(|e| e.into_inner()).order.clone()
     }
 
-    fn world(&self, name: &str) -> Option<Arc<World>> {
-        self.worlds.read().unwrap_or_else(|e| e.into_inner()).names.get(name).cloned()
+    /// The name a request means: an alias of an atlas (a planet's id, or its old port) leads to
+    /// its landing tile. Any other name is itself.
+    fn resolve(&self, name: &str) -> String {
+        self.atlases
+            .iter()
+            .find(|a| a.aliases.iter().any(|n| n == name))
+            .and_then(|a| a.landing.map(|at| vox_core::terrain::tile_id(&a.name, at)))
+            .unwrap_or_else(|| name.to_string())
     }
 
-    /// A world by name, or (the first time it's asked for) a tile of an atlas, made now.
+    fn world(&self, name: &str) -> Option<Arc<World>> {
+        let name = self.resolve(name);
+        self.worlds.read().unwrap_or_else(|e| e.into_inner()).names.get(&name).cloned()
+    }
+
+    /// A world by name, or (the first time it's asked for) a tile of an atlas, made now. A tile
+    /// made here is added to its atlas's list.
     fn world_or_tile(&self, name: &str) -> Option<Arc<World>> {
-        if let Some(w) = self.world(name) {
+        let name = self.resolve(name);
+        if let Some(w) = self.world(&name) {
             return Some(w);
         }
-        let made = self.atlases.iter().find_map(|a| a.world(name))?;
+        let (atlas, made) = self.atlases.iter().find_map(|a| Some((a, a.world(&name)?)))?;
         if let Some(dir) = made.cfg.db.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut ws = self.worlds.write().unwrap_or_else(|e| e.into_inner());
-        // asked for twice at once: the first one made it
-        if let Some(w) = ws.names.get(name) {
-            return Some(w.clone());
+        let w = {
+            let mut ws = self.worlds.write().unwrap_or_else(|e| e.into_inner());
+            // asked for twice at once: the first one made it
+            if let Some(w) = ws.names.get(&name) {
+                return Some(w.clone());
+            }
+            let w = Arc::new(made);
+            ws.names.insert(name.clone(), w.clone());
+            ws.order.push(w.clone());
+            w
+        };
+        // outside the lock: it's a file write
+        if let Err(e) = atlas.record(&name) {
+            eprintln!("vox-host: couldn't list tile {name}: {e}");
         }
-        let w = Arc::new(made);
-        ws.names.insert(name.to_string(), w.clone());
-        ws.order.push(w.clone());
         Some(w)
     }
 
     /// Is this the name of an atlas's tile (made or not)?
     fn is_tile(&self, name: &str) -> bool {
-        self.atlases.iter().any(|a| vox_core::terrain::Tile::from_id(name, &a.name, a.seed, a.size).is_some())
+        let name = self.resolve(name);
+        self.atlases.iter().any(|a| vox_core::terrain::Tile::from_id(&name, &a.name, a.seed, a.size).is_some())
     }
 }
 
@@ -508,6 +637,8 @@ async fn link(State(host): State<Host>, Path(name): Path<String>, ws: WebSocketU
 
 /// A world's status, without starting it.
 async fn status(State(host): State<Host>, Path(name): Path<String>) -> Response {
+    // the planet's name shows as its landing tile's
+    let name = host.resolve(&name);
     let Some(w) = host.world(&name) else {
         // a tile nobody has been to yet: there, but not made
         if host.is_tile(&name) {
@@ -584,16 +715,26 @@ async fn make_instance(State(host): State<Host>, h: HeaderMap, Json(m): Json<Mak
     if !m.make {
         return (StatusCode::GONE, "not here").into_response();
     }
-    let seed = match std::fs::read_to_string(inst.templates.join(format!("{}.json", m.template))) {
+    // a world folder first (ADR 0008 decision 12), else the JSON level; the template is a valid
+    // id (checked above), so neither path leaves the templates folder
+    let folder = inst.templates.join(&m.template);
+    let path = if folder.is_dir() { folder } else { inst.templates.join(format!("{}.json", m.template)) };
+    let seed = match read_seed(&path) {
         Ok(s) => s,
-        Err(_) => return (StatusCode::NOT_FOUND, "no such dungeon").into_response(),
+        Err(e) => {
+            // a broken folder looks like a missing dungeon to the directory, so say which here
+            if path.is_dir() {
+                eprintln!("vox-host: dungeon {}: {e}", m.template);
+            }
+            return (StatusCode::NOT_FOUND, "no such dungeon").into_response();
+        }
     };
     let lasts = Duration::from_secs(u64::from(m.minutes) * 60).min(LONGEST_INSTANCE);
     let mut cfg = inst.base.clone();
     cfg.name = m.id.clone();
     cfg.db = ":memory:".into();
     cfg.snapshots = None;
-    cfg.seed = Some(seed);
+    seed.into_config(&mut cfg);
     cfg.level = m.template.clone();
     cfg.max_players = inst.players;
     let w = Arc::new(World::new(m.id.clone(), vec![], false, Some(Instant::now() + lasts), cfg));
@@ -644,6 +785,40 @@ mod tests {
     fn secrets() {
         assert!(same("s3cret", "s3cret"));
         assert!(!same("s3cret", "s3creT") && !same("s3cret", "s3cre") && !same("", "x"));
+    }
+
+    /// A world folder is preferred over the JSON level when it is there; with no folder, or an
+    /// explicit path, the JSON (or the path named) is read as before.
+    #[test]
+    fn seed_folder_is_preferred() {
+        const BLOCKS: &str = include_str!("../../../data/blocks.json");
+        const YARD: &str = include_str!("../../../data/levels/yard.json");
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let game = std::env::temp_dir().join(format!("vox-host-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&game);
+        std::fs::create_dir_all(game.join("levels")).unwrap();
+        std::fs::write(game.join("levels/yard.json"), YARD).unwrap();
+
+        // no folder yet: the JSON level
+        assert_eq!(seed_path(&game, "yard", None), game.join("levels/yard.json"));
+        assert!(matches!(read_seed(&seed_path(&game, "yard", None)), Ok(Seed::Json(_))));
+
+        // a folder is there: it is preferred
+        Level::from_json(YARD, &palette).unwrap().write_dir(&game.join("worlds/yard")).unwrap();
+        assert_eq!(seed_path(&game, "yard", None), game.join("worlds/yard"));
+        let mut cfg = hosted_config(":memory:", palette.clone(), BLOCKS, &[], "127.0.0.1:7790").unwrap();
+        read_seed(&seed_path(&game, "yard", None)).unwrap().into_config(&mut cfg);
+        assert!(cfg.seed_world.is_some() && cfg.seed.is_none(), "the folder seeds the world");
+
+        // an explicit path wins over the folder
+        let explicit = game.join("levels/yard.json");
+        assert_eq!(seed_path(&game, "yard", Some(&explicit)), explicit);
+
+        // a folder that doesn't read is an error that names it
+        std::fs::write(game.join("worlds/yard/world.ron"), "not ron").unwrap();
+        let err = read_seed(&seed_path(&game, "yard", None)).err().expect("a bad folder");
+        assert!(err.contains("world.ron"), "{err}");
+        let _ = std::fs::remove_dir_all(&game);
     }
 
     /// The production flags (deploy/docker/host.args) reach a normal world and a dungeon instance:

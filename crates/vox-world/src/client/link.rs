@@ -5,8 +5,9 @@ use super::*;
 
 /// `ws://host:port` as given, or with `/ws` added; `http(s)://` becomes `ws(s)://`.
 /// A portal's address: `:7781` is the world on port 7781 of the same host as `current`, or,
-/// behind a proxy that puts worlds at `/w/<port>/ws` (as vox.fail does), the same host's
-/// `/w/7781/ws`. `/some/path` is a path on the same host. Anything else is a full address.
+/// behind a proxy that puts worlds at `/w/<name>/ws` (as vox.fail does, by port or by a named
+/// world such as an atlas tile), the same host's `/w/7781/ws`. `/some/path` is a path on the same
+/// host. Anything else is a full address.
 pub fn portal_url(current: Option<&str>, target: &str) -> String {
     let t = target.trim();
     let cur = current.unwrap_or("ws://127.0.0.1:7780/ws");
@@ -16,11 +17,9 @@ pub fn portal_url(current: Option<&str>, target: &str) -> String {
         return format!("{scheme}://{hostport}{t}");
     }
     let Some(port) = t.strip_prefix(':') else { return t.to_string() };
-    // worlds behind a proxy, by port in the path
-    if let Some(p) = path.strip_prefix("w/") {
-        if p.split('/').next().is_some_and(|n| n.parse::<u16>().is_ok()) {
-            return format!("{scheme}://{hostport}/w/{port}/ws");
-        }
+    // worlds behind a proxy, by name or port in the path: the same kind of path leads on
+    if path.strip_prefix("w/").and_then(|p| p.split('/').next()).is_some_and(|n| !n.is_empty()) {
+        return format!("{scheme}://{hostport}/w/{port}/ws");
     }
     // the host without its port (an IPv6 address keeps its brackets)
     let host = match hostport.rfind(':') {
@@ -76,5 +75,19 @@ impl vox_link::Dial<()> for WorldDial {
     }
     fn drop_stale(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_port_portal_from_a_named_world_path_stays_on_the_proxy() {
+        // from a planet's tile, the world is named in the path, not by a port
+        assert_eq!(portal_url(Some("wss://vox.fail/w/atlas-home-39-154/ws"), ":7781"), "wss://vox.fail/w/7781/ws");
+        assert_eq!(portal_url(Some("wss://vox.fail/w/7780/ws"), ":7781"), "wss://vox.fail/w/7781/ws");
+        // a plain path is still a path on the same host
+        assert_eq!(portal_url(Some("wss://vox.fail/w/atlas-home-39-154/ws"), "/yard/ws"), "wss://vox.fail/yard/ws");
     }
 }

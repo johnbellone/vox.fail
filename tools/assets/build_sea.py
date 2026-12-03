@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The Dark Sea: black water under a gale, rolling in big swells to the edge of the fog.
 
-    the Landing      a basalt island where you arrive, with the Tide Door (back to the void)
-                     and the Sky Door (up to the station in orbit)
+    the Landing      a basalt island where you arrive, with the Sky Door (up to the station in
+                     orbit)
     the Pier         planks on log posts running north, lanterns burning along it
     the Lighthouse   a stone tower on a rock at the pier's end, its lamp lit
     the Stacks       jagged basalt pillars standing out of the sea, one pair joined in an arch
@@ -124,15 +124,10 @@ def main():
         x, z = math.cos(a) * 14.5, math.sin(a) * 14.5
         if abs(x) < 4 and z < 0:  # leave the pier's way clear
             continue
-        if x < -5 and abs(z) < 7:  # and the door's
+        if x < -5 and abs(z) < 7:  # and the west side, where the old void door stood: kept clear
             continue
         disc("basalt", x, z, 2, 1.4)
         disc("basalt", x, z, 3, 0.8)
-    # the Tide Door, west, back to the void; braziers either side
-    doorway(-8, 0, w=8, h=14, block="obsidian", y=2)
-    for dz in (-7, 6):
-        box("basalt", (-8, 2, dz), (-8, 3, dz))
-        box("fire", (-8, 4, dz), (-8, 4, dz))
     # the Sky Door, east, up to the station in orbit: pale metal, lights climbing its posts
     doorway(8, 0, w=8, h=14, block="metal", y=2)
     for y in (2, 6, 10, 14):
@@ -221,10 +216,11 @@ def main():
     level = {
         "name": "The Dark Sea",
         "about": "Black water under a gale, rolling in big swells to the edge of the fog. The Landing "
-                 "(where you arrive) with the Tide Door back to the void and the Sky Door up to orbit; a lantern-lit pier north to the "
+                 "(where you arrive) with the Sky Door up to the station in orbit; a lantern-lit pier north to the "
                  "Lighthouse; stacks of basalt standing out of the sea, an arch, and a wreck in the shallows "
                  "to the east. Made by tools/assets/build_sea.py.",
         "world": {
+            "biome": "sea",
             "sky": "sea",
             "time": 0.0,
             # natural ground dips a few centimetres (docs/design/ground-relief.md)
@@ -236,8 +232,6 @@ def main():
             # seabed (deep and dark: all of it)
             "water": {"colour": [0.07, 0.11, 0.13], "swell": 1.5, "opacity": 1.0},
             "portals": [
-                {"name": "void", "at": [-7.5, 2 - DROP, 0], "axis": "x", "size": [8, 14], "level": "void",
-                 "url": ":7780", "arrive": [38.5, 0, 0], "yaw": 90},
                 {"name": "orbit", "at": [8.5, 2 - DROP, 0], "axis": "x", "size": [8, 14], "level": "orbit",
                  "url": ":7784", "arrive": [-11.5, 0, 0], "yaw": 90},
             ],

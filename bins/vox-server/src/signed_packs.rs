@@ -2221,7 +2221,7 @@ mod welcome {
             panic!("the world sent no message first");
         };
         match wire::decode::<ToClient>(&first).unwrap() {
-            ToClient::Welcome { packs, .. } => assert_eq!(packs, expected),
+            ToClient::Welcome { signed_packs, .. } => assert_eq!(signed_packs, expected),
             _ => panic!("the first message is not a Welcome"),
         }
         let _ = std::fs::remove_dir_all(&dir);
