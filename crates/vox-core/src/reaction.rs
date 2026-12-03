@@ -24,6 +24,10 @@ pub const MAX_ROWS: usize = 256;
 pub const MIN_SALT: u8 = 100;
 /// The longest a row's id may be.
 const MAX_ID: usize = 64;
+/// The rows fire reads its `wet` thresholds from (`sim.rs`: `WET_OUT_ROW`, `WET_NO_CATCH_ROW`). Their
+/// `near` minimum must be 1 or more: a minimum of 0 would match every cell, so fire would put out
+/// every fire, or refuse to catch anywhere.
+const FIRE_WET_ROWS: [&str; 2] = ["water_puts_out_fire", "wet_blocks_fire"];
 
 /// What a predicate names: one block by its name, or every block with a tag. In the file a tag
 /// is written with the prefix `tag:` (`"block": "tag:burnable"`); a block name never has it.
@@ -335,7 +339,14 @@ fn row_from(r: RowFile, block_names: &[String], tags: &[String]) -> Result<Row, 
         return Err(format!("reaction \"{id}\": then has no actions"));
     }
     let when = pred_from(when, block_names, tags).map_err(|e| format!("reaction \"{id}\" when: {e}"))?;
+    // a state alone with min 0 matches a cell with no state too (it reads as 0): every cell
+    if when.block.is_none() && when.state.is_some_and(|s| s.min == 0) {
+        return Err(format!("reaction \"{id}\" when: a state alone needs min 1 or more; min 0 matches every cell"));
+    }
     let near = near_from(near, block_names, tags).map_err(|e| format!("reaction \"{id}\" near: {e}"))?;
+    if FIRE_WET_ROWS.contains(&id.as_str()) && near.pred.state.is_some_and(|s| s.min == 0) {
+        return Err(format!("reaction \"{id}\": fire's wet minimum must be 1 or more; 0 matches every cell"));
+    }
     let then = then
         .into_iter()
         .map(|a| action_from(a, block_names))
@@ -349,7 +360,8 @@ impl Table {
     /// condition may use); `tags` is the list of known tags. Refused: a file over 64 KiB, a version
     /// other than 1, more than [`MAX_ROWS`] rows, a repeated id or salt, a salt under [`MIN_SALT`],
     /// a chance of 0, an empty `then`, an unknown name, tag or state, a count past the place's
-    /// size, and any action that writes or clears `Charged`.
+    /// size, any action that writes or clears `Charged`, a state-only `when` with min 0, and a
+    /// min 0 on fire's two wet rows ([`FIRE_WET_ROWS`]).
     pub fn parse(text: &str, block_names: &[String], tags: &[String]) -> Result<Table, String> {
         if text.len() > MAX_JSON {
             return Err(format!("reactions file is over {MAX_JSON} bytes"));
@@ -546,6 +558,34 @@ mod tests {
         // min above max is still refused
         let bad = dry.replace("\"min\":0,\"max\":0", "\"min\":1,\"max\":0");
         assert!(parse(&bad).unwrap_err().contains("min 1 is more than max 0"));
+    }
+
+    #[test]
+    fn reaction_state_only_when_min_zero_refused() {
+        // a missing state reads as 0, so `min 0` on its own would match every cell
+        let text = MAGMA.replace("\"when\":{\"block\":\"magma\"}", "\"when\":{\"state\":\"charged\",\"min\":0}");
+        let err = parse(&text).unwrap_err();
+        assert!(err.contains("min 0 matches every cell"), "{err}");
+        // with a block named, min 0 restricts nothing and is fine
+        let named = MAGMA.replace("\"when\":{\"block\":\"magma\"}", "\"when\":{\"block\":\"magma\",\"state\":\"charged\",\"min\":0}");
+        assert!(parse(&named).is_ok());
+        // and a state alone at the default minimum (1) is fine
+        let one = MAGMA.replace("\"when\":{\"block\":\"magma\"}", "\"when\":{\"state\":\"charged\"}");
+        assert!(parse(&one).is_ok());
+    }
+
+    #[test]
+    fn reaction_fire_wet_min_zero_refused() {
+        for id in ["water_puts_out_fire", "wet_blocks_fire"] {
+            let text = format!(
+                r#"{{"version":1,"reactions":[{{"id":"{id}","salt":100,"chance":255,
+                "when":{{"state":"burning"}},
+                "near":{{"where":"self","state":"wet","min":0}},
+                "then":[{{"clear":"burning"}}]}}]}}"#
+            );
+            let err = parse(&text).unwrap_err();
+            assert!(err.contains(id) && err.contains("wet minimum"), "{err}");
+        }
     }
 
     #[test]

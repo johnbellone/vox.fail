@@ -22,7 +22,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use vox_core::reaction::{On, Outcome, Pred, Row, Table, Where, matches};
 use vox_core::state::Kind;
-use vox_core::world::{CHUNK, Cell, Chunk, ChunkKey, World};
+use vox_core::world::{CHUNK, Cell, ChunkKey, World};
 
 use crate::sim::{self, Fire, Rules};
 
@@ -116,45 +116,68 @@ impl Reactions {
         if rows.is_empty() {
             return;
         }
-        // the block ids a row's `when` can match. A row with no block name matches any block, so
-        // only a cell of a block no row names is skipped; its states cannot make it match.
+        // A row names a block (or a tag) in its `when`, or it is state-only. A block row reads only
+        // the cells of a block some block row names. A state-only row reads only the cells its chunk
+        // lists in its states: `Table::parse` refuses a state-only `when` with min 0, so a cell with
+        // no state never matches one, and no row reads every cell.
+        let block_rows: Vec<&Row> = rows.iter().copied().filter(|r| r.when.block.is_some()).collect();
+        let state_rows: Vec<&Row> = rows.iter().copied().filter(|r| r.when.block.is_none()).collect();
+        // the block ids a block row's `when` can match, by name and tags (its state is not read here)
         let candidate: Vec<bool> = (0..=view.palette.len())
             .map(|i| {
                 let Ok(id) = u16::try_from(i) else { return false };
                 let (name, tags) = (block_name(view.palette, id), view.rules.tags(id));
-                rows.iter().any(|r| matches(&Pred { block: r.when.block.clone(), state: None }, name, tags, |_| 0))
+                block_rows.iter().any(|r| matches(&Pred { block: r.when.block.clone(), state: None }, name, tags, |_| 0))
             })
             .collect();
-        // chunks with blocks, and chunks with states (a state can sit on air); a chunk with neither is air
+        // chunks with blocks, and chunks with states (a state can sit on air)
         let mut keys: Vec<ChunkKey> = view.world.keys();
         keys.extend(view.world.state_chunks());
         keys.sort();
         keys.dedup();
         for key in keys {
-            let chunk = view.world.chunk(key);
-            // an empty chunk is all air: it is read only when a row's `when` can match air
-            if chunk.is_none_or(Chunk::is_empty) && !candidate.first().copied().unwrap_or(false) {
-                continue;
-            }
             let origin = key.origin();
-            for x in 0..CHUNK {
-                for y in 0..CHUNK {
-                    for z in 0..CHUNK {
-                        let cell = offset(origin, [x, y, z]);
-                        let id = chunk.map_or(0, |c| c.get(cell));
-                        // an id the palette does not know is not skipped: the full check decides
-                        if !candidate.get(usize::from(id)).copied().unwrap_or(true) {
-                            continue;
-                        }
-                        if rows.iter().any(|r| near_matched(view, r, cell).is_some()) {
-                            self.awake.insert(cell);
-                            while self.awake.len() > MAX_AWAKE {
-                                self.awake.pop_last();
+            let chunk = view.world.chunk(key);
+            // Chunk exposes no palette, so a chunk with blocks is read cell by cell, one lookup each;
+            // only a candidate cell gets the rows. An empty chunk is all air: it is read only when
+            // air is a candidate.
+            let has_blocks = chunk.is_some_and(|c| !c.is_empty());
+            if !block_rows.is_empty() && (has_blocks || candidate.first().copied().unwrap_or(false)) {
+                for x in 0..CHUNK {
+                    for y in 0..CHUNK {
+                        for z in 0..CHUNK {
+                            let cell = offset(origin, [x, y, z]);
+                            let id = chunk.map_or(0, |c| c.get(cell));
+                            // an id the palette does not know is not skipped: the full check decides
+                            if !candidate.get(usize::from(id)).copied().unwrap_or(true) {
+                                continue;
+                            }
+                            if block_rows.iter().any(|r| near_matched(view, r, cell).is_some()) {
+                                self.keep(cell);
                             }
                         }
                     }
                 }
             }
+            // the state-only rows: the cells this chunk lists in its states, each once
+            if let Some(states) = view.world.states(key).filter(|_| !state_rows.is_empty()) {
+                let mut cells: Vec<Cell> = states.iter().map(|(idx, _, _)| cell_in(origin, idx)).collect();
+                cells.sort();
+                cells.dedup();
+                for cell in cells {
+                    if state_rows.iter().any(|r| near_matched(view, r, cell).is_some()) {
+                        self.keep(cell);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Add a cell found by `rebuild`. Past `MAX_AWAKE` the largest cell goes, as in `wake`.
+    fn keep(&mut self, cell: Cell) {
+        self.awake.insert(cell);
+        while self.awake.len() > MAX_AWAKE {
+            self.awake.pop_last();
         }
     }
 
@@ -229,9 +252,18 @@ impl Reactions {
     }
 }
 
+// Calls to `near_matched` on this thread. The cost test reads it: a rebuild over terrain must make
+// none, so the count says how many cells were looked at, without timing anything.
+#[cfg(test)]
+thread_local! {
+    static NEAR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The cells `row`'s neighbourhood check finds, when the cell's own condition and the check both
 /// hold; `None` otherwise. The matched cells are those that hold the row's predicate.
 fn near_matched(view: &View, row: &Row, cell: Cell) -> Option<Vec<Cell>> {
+    #[cfg(test)]
+    NEAR_CALLS.with(|n| n.set(n.get() + 1));
     if !pred_holds(view, &row.when, cell) {
         return None;
     }
@@ -318,6 +350,13 @@ fn block_id(palette: &[String], name: &str) -> Option<u16> {
         return Some(0);
     }
     palette.iter().position(|p| p == name).and_then(|i| u16::try_from(i + 1).ok())
+}
+
+/// The cell at index `idx` of the chunk at `origin`: `y*1024 + z*32 + x`, as `vox_core::state` numbers
+/// a chunk's states.
+fn cell_in(origin: Cell, idx: u16) -> Cell {
+    let i = i32::from(idx);
+    offset(origin, [i % CHUNK, i / (CHUNK * CHUNK), (i / CHUNK) % CHUNK])
 }
 
 /// `c` moved by `d`.
@@ -791,6 +830,60 @@ mod tests {
         drop(first);
         let second = open_at(&path);
         assert_eq!(second.reactions.awake.iter().copied().collect::<Vec<Cell>>(), vec![sat], "open woke other than the saturated dirt top");
+    }
+
+    /// Fill chunk `k` (along x) with stone.
+    fn stone_chunk(s: &mut WorldState, k: i32) {
+        let stone = id(s, "stone");
+        for x in 0..CHUNK {
+            for y in 0..CHUNK {
+                for z in 0..CHUNK {
+                    s.world.set([k * CHUNK + x, y, z], stone);
+                }
+            }
+        }
+    }
+
+    /// Terrain of no candidate block and no state: rebuild makes no row check on any cell. Counted,
+    /// not timed, so it does not depend on the machine.
+    #[test]
+    fn reactions_rebuild_runs_no_row_on_stone_terrain() {
+        let mut s = open("rebuild_stone");
+        for k in 0..8 {
+            stone_chunk(&mut s, k);
+        }
+        NEAR_CALLS.with(|n| n.set(0));
+        let mut r = Reactions::default();
+        r.rebuild(&View { world: &s.world, palette: &s.cfg.palette, rules: &s.rules, table: &s.reaction_table });
+        assert!(r.is_empty(), "stone terrain woke a cell at open");
+        assert_eq!(NEAR_CALLS.with(|n| n.get()), 0, "rebuild ran a row on a cell of stone");
+    }
+
+    /// Rebuild checks a candidate block's cells and a state's cells, and no other: a magma under water
+    /// wakes, a charged wire beside planks wakes, and a charged wire beside stone does not. The count is
+    /// a few checks, not the 32768 cells of the stone chunk.
+    #[test]
+    fn reactions_rebuild_checks_candidate_and_state_cells_only() {
+        let mut s = open("rebuild_reads");
+        stone_chunk(&mut s, 0);
+        let (magma_id, water_id, wire_id, planks_id, stone_id) =
+            (id(&s, "magma"), id(&s, "water"), id(&s, "wire"), id(&s, "planks"), id(&s, "stone"));
+        let (magma, wire, wire_far) = ([4, 10, 4], [40, 10, 4], [72, 10, 4]);
+        s.world.set(magma, magma_id);
+        s.world.set([4, 11, 4], water_id);
+        s.world.set(wire, wire_id);
+        s.world.set([41, 10, 4], planks_id);
+        s.world.set(wire_far, wire_id);
+        s.world.set([73, 10, 4], stone_id);
+        assert!(s.world.set_state(wire, Kind::Charged, 5).is_ok());
+        assert!(s.world.set_state(wire_far, Kind::Charged, 5).is_ok());
+        NEAR_CALLS.with(|n| n.set(0));
+        let mut r = Reactions::default();
+        r.rebuild(&View { world: &s.world, palette: &s.cfg.palette, rules: &s.rules, table: &s.reaction_table });
+        let awake: Vec<Cell> = r.awake.iter().copied().collect();
+        assert_eq!(awake, vec![magma, wire], "rebuild woke the wrong cells");
+        let calls = NEAR_CALLS.with(|n| n.get());
+        assert!(calls > 0 && calls < 100, "rebuild made {calls} row checks; expected a few");
     }
 
     #[test]
