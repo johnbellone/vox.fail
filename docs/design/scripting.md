@@ -28,12 +28,16 @@ design:
   strike is forgiven every 36,000 script ticks (an hour). The owner of a pack binding is its pack
   trigger, so the strikes of its bindings add up. A switch-off clears the owner's strikes, and the
   map holds at most 1,024 owners (`world.rs`, `overran`, `script_too_slow`; `triggers::Strikes`).
-  The CPU clock is read at every charge for real work and at every 16th interrupt point (it is a
-  system call). Chunks are loaded as text only (`ChunkMode::Text`), never bytecode.
+  The CPU clock is read at every charge for real work, at every 16th interrupt point (it is a
+  system call), and at any point once a millisecond of wall time has passed since the last read, so
+  the stride cannot stretch a call by more than about a millisecond of work. Chunks are loaded as text only (`ChunkMode::Text`), never bytecode.
 - **What a hostile script can still cost** (the bounds these rules leave). Each owner can hold two
   strikes, so a trigger may stall the world thread for up to about 0.2 s twice, then about once an
   hour: with at most 4 script packs of 64 triggers and 256 world triggers (512 owners), that is a
-  burst of about 200 s once and under 3% of the thread after it. A trigger that overruns by less
+  burst of about 200 s once per world start (strikes are kept in memory, and an editor who
+  re-enables or re-creates a world trigger starts it with none) and under 3% of the thread after it.
+  A call far over (more than 200 ms of CPU past its deadline) is switched off at once; it can still
+  run one long straight-line stretch, about 0.3 s with 2 MiB strings, before it is. A trigger that overruns by less
   than 20 ms gets no strike; the hog rule (out of budget on 40 of the last 50 ticks) caps that at
   about 39 ticks in 50, so a pack can keep roughly 17% of the thread (39 x 22 ms in 5 s) without
   being switched off. Both are far from the unbounded stalls before these rules.
@@ -58,7 +62,7 @@ design:
     memory, so the memory limit bounds that step.
   - `table.concat` counts each number as 32 bytes against the 64 KiB cap.
 - **The tick.** All calls of a tick share a 2 ms deadline (`SCRIPT_TICK_BUDGET` in `world.rs`),
-  read at every interrupt point. At most 32 calls run a tick. A call the deadline refuses goes
+  read at every 16th interrupt point and once a millisecond (see "Too slow" above). At most 32 calls run a tick. A call the deadline refuses goes
   on a carry list and is called first on the next tick (the index adds its own events only while
   the list is under 32). The first-call rule: a call that began the tick (no call before it had
   reached a script) and still overran counts as a failure of its trigger; any other refused call

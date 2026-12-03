@@ -11179,7 +11179,7 @@ mod switch_off_tests {
         assert!(trigger_of(&s, id).enabled, "one strike switched it off");
         s.script_too_slow(id, bad);
         assert!(trigger_of(&s, id).enabled, "two strikes switched it off");
-        // 6,000 ticks on, one of the two strikes is forgiven: this one makes two, not three
+        // 36,000 ticks on, one of the two strikes is forgiven: this one makes two, not three
         s.script_tick += crate::triggers::STRIKE_DECAY_TICKS;
         s.script_too_slow(id, bad);
         assert!(trigger_of(&s, id).enabled, "a decayed strike still counted");

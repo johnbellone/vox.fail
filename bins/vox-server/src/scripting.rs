@@ -76,6 +76,8 @@ pub(crate) const PACK_MEMORY: usize = 4 * 1024 * 1024;
 
 /// How many interrupt points pass between two reads of the CPU clock (see `Meter::charge`).
 const CLOCK_STRIDE: u64 = 16;
+/// The most wall time that may pass between two reads of the CPU clock (see `Meter::charge`).
+const CLOCK_WALL_GATE: Duration = Duration::from_millis(1);
 
 /// The points one call may charge, host and C work included (scripting.md, Budgets and caps).
 #[allow(dead_code)]
@@ -418,6 +420,10 @@ struct Meter {
     points: AtomicU64,
     budget: AtomicU64,
     deadline: Mutex<Option<Deadline>>,
+    /// when the CPU clock was last read (wall time, which is cheap to read): a skipped interrupt
+    /// point still reads the CPU clock once a millisecond has passed since, so the stride cannot
+    /// stretch one call by much (see `charge`)
+    last_read: Mutex<std::time::Instant>,
     // the `Stop` as a number, since an atomic holds no enum: 0 none, 1 budget, 2 deadline
     stop: AtomicU8,
 }
@@ -429,6 +435,7 @@ impl Meter {
             points: AtomicU64::new(0),
             budget: AtomicU64::new(u64::MAX),
             deadline: Mutex::new(None),
+            last_read: Mutex::new(std::time::Instant::now()),
             stop: AtomicU8::new(0),
         }
     }
@@ -459,6 +466,7 @@ impl Meter {
         self.set_stop(Stop::None);
         self.budget.store(budget, Ordering::Relaxed);
         *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = deadline;
+        *self.last_read.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
     }
 
     /// Ends a run: the stop it ended with and the points it charged. The limits are lifted
@@ -487,9 +495,14 @@ impl Meter {
         }
         // the thread's CPU clock is a system call on Linux, so a plain interrupt point (one point)
         // reads it only every 16th point; a charge for real work (more than one point) always does
-        if n == 1 && total % CLOCK_STRIDE != 0 {
+        // and once a millisecond of wall time has passed since the last read, so a script that lines
+        // its points up with the stride cannot run many straight-line stretches between two reads
+        let mut last = self.last_read.lock().unwrap_or_else(|e| e.into_inner());
+        if n == 1 && total % CLOCK_STRIDE != 0 && last.elapsed() < CLOCK_WALL_GATE {
             return Ok(());
         }
+        *last = std::time::Instant::now();
+        drop(last);
         let due = *self.deadline.lock().unwrap_or_else(|e| e.into_inner());
         if due.is_some_and(|d| d.passed()) {
             self.set_stop(Stop::Deadline);
@@ -2107,6 +2120,19 @@ mod tests {
             assert!(vm.compiled(&format!("h{i}"), "local x = = 1").is_err());
         }
         assert!(vm.failed.lock().unwrap().len() <= FAILED_CAP, "the cache grew past its cap");
+    }
+
+    #[test]
+    fn scripting_a_skipped_point_still_reads_the_clock_after_a_millisecond() {
+        // a plain interrupt point off the stride is skipped, but not once a millisecond has passed
+        // since the last read: the deadline (already passed) is then seen
+        let vm = Vm::new(MEMORY).expect("vm");
+        let ran = vm.run(u64::MAX, Some(Deadline::after(Duration::ZERO)), || {
+            std::thread::sleep(Duration::from_millis(3));
+            assert!(vm.meter.charge(1).is_err(), "a point a while after the last read is checked");
+            Ok(())
+        });
+        assert_eq!(ran.stop, Stop::Deadline);
     }
 
     #[test]
