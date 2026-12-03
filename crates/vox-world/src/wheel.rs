@@ -336,9 +336,14 @@ fn all_pages(w: &WorldClient, blocks: &Blocks, menu: &ShapeMenu) -> Vec<Vec<Entr
         .palette
         .as_ref()
         .map_or_else(HashMap::new, |p| p.defs.iter().map(|d| (d.name.as_str(), d.group.as_deref())).collect());
+    // the hidden blocks (`BlockDef::hidden`) are not on the wheel; a block the palette does not name is shown
+    let hidden: HashSet<&str> = blocks
+        .palette
+        .as_ref()
+        .map_or_else(HashSet::new, |p| p.defs.iter().filter(|d| d.hidden).map(|d| d.name.as_str()).collect());
     let grouped: Vec<(u16, &str, Option<&str>)> = w
         .block_ids()
-        .filter(|id| !w.is_liquid(*id))
+        .filter(|id| !w.is_liquid(*id) && !hidden.contains(w.block_name(*id)))
         .map(|id| {
             let name = w.block_name(id);
             (id, name, groups.get(name).copied().flatten())

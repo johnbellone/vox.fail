@@ -32,8 +32,9 @@ pub enum Name {
     Tag(String),
 }
 
-/// A state kind with the range its value must fall in. Both ends are inclusive. `min` is at least
-/// 1, so a missing state never matches; `max` defaults to the largest `u16`, which covers fire's
+/// A state kind with the range its value must fall in. Both ends are inclusive. `min` defaults to
+/// 1, so a missing state never matches; the file may say 0, and then a missing state (read as 0)
+/// matches, so `min 0, max 0` means "dry". `max` defaults to the largest `u16`, which covers fire's
 /// tick-valued `Burning`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateRange {
@@ -242,8 +243,8 @@ fn pred_from(p: PredFile, block_names: &[String], tags: &[String]) -> Result<Pre
             let kind = kind_named(&s).ok_or_else(|| format!("unknown state \"{s}\""))?;
             let min = min.unwrap_or(1);
             let max = max.unwrap_or(u16::MAX);
-            if min == 0 || min > max {
-                return Err(format!("state \"{s}\": min {min} and max {max} (min is 1 or more, at most max)"));
+            if min > max {
+                return Err(format!("state \"{s}\": min {min} is more than max {max}"));
             }
             Some(StateRange { kind, min, max })
         }
@@ -424,12 +425,28 @@ mod tests {
     fn reaction_empty_table_loads() {
         let t = parse(r#"{"version":1,"reactions":[]}"#).unwrap();
         assert!(t.rows.is_empty());
-        // the shipped file loads against the real palette (plus air) and its seven starting rows
+        // the shipped file loads against the real palette (plus air) and holds its starting rows.
+        // Checked by id, not by count, so adding a row does not break this test.
         let mut names = crate::palette_names(include_str!("../../../data/blocks.json")).unwrap();
         names.push("air".to_string());
         let tags: Vec<String> = ["heat", "burnable", "cold", "liquid"].iter().map(|s| s.to_string()).collect();
         let shipped = Table::parse(include_str!("../../../data/reactions.json"), &names, &tags).unwrap();
-        assert_eq!(shipped.rows.len(), 7);
+        let ids: Vec<&str> = shipped.rows.iter().map(|r| r.id.as_str()).collect();
+        for expected in [
+            "magma_meets_water_above",
+            "magma_meets_water_beside",
+            "snow_melts_by_heat",
+            "snow_melts_by_flame",
+            "ice_melts",
+            "dense_ice_melts",
+            "charge_ignites",
+            "water_puts_out_fire",
+            "wet_blocks_fire",
+            "dirt_turns_to_mud",
+            "mud_dries_to_dirt",
+        ] {
+            assert!(ids.contains(&expected), "shipped table is missing row {expected}: {ids:?}");
+        }
     }
 
     #[test]
@@ -512,6 +529,22 @@ mod tests {
             "when":{"block":"magma"},"near":{"where":"faces","state":"wet","min":9,"max":8},
             "then":[{"ignite":true}]}]}"#;
         assert!(parse(bad_range).is_err());
+    }
+
+    #[test]
+    fn reaction_min_zero_means_dry() {
+        // `min 0, max 0` is accepted and matches a missing state (read as 0) and a state of 0
+        let dry = r#"{"version":1,"reactions":[{"id":"mud_dries_to_dirt","salt":109,"chance":16,
+            "when":{"block":"magma"},"near":{"where":"self","state":"wet","min":0,"max":0},
+            "then":[{"set_block":"basalt"}]}]}"#;
+        let t = parse(dry).unwrap();
+        let pred = &t.rows[0].near.pred;
+        assert_eq!(pred.state, Some(StateRange { kind: Kind::Wet, min: 0, max: 0 }));
+        assert!(matches(pred, "magma", &[], |_| 0), "a missing state is dry");
+        assert!(!matches(pred, "magma", &[], |k| if k == Kind::Wet { 1 } else { 0 }), "wet 1 is not dry");
+        // min above max is still refused
+        let bad = dry.replace("\"min\":0,\"max\":0", "\"min\":1,\"max\":0");
+        assert!(parse(&bad).unwrap_err().contains("min 1 is more than max 0"));
     }
 
     #[test]

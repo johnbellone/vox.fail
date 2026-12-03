@@ -380,6 +380,98 @@ mod tests {
         assert!(s.reactions.is_empty(), "a cell whose conditions never held stayed awake");
     }
 
+    /// Give `cell` a `Wet` value of `value` and wake it, as the wet sweep's change does.
+    fn wet(s: &mut WorldState, cell: Cell, value: u16) {
+        assert!(s.world.set_state(cell, Kind::Wet, value).is_ok(), "the wet state was refused");
+        s.reactions.wake(cell);
+    }
+
+    /// Rain at 1 mm/h over air at 10 C, as `wet.rs` tests it. The sweep holds a top at its soak
+    /// under rain; in dry air it dries a sixteenth a tick, faster than a roll of 1 in 16 turns a top.
+    fn rain() -> sim::Env {
+        sim::Env { temp_dc: 100, humidity: 90, wind_dms: [0, 0], rain_tenths: 10, snowing: false }
+    }
+
+    #[test]
+    fn reactions_saturated_dirt_top_turns_to_mud_and_keeps_its_wet() {
+        let mut s = open("dirt_sat");
+        // the saturation a dirt top reaches: its soak (0.6) times 16 in blocks.json
+        let sat = s.rules.soak_hold(id(&s, "dirt"));
+        assert_eq!(sat, 10, "dirt's soak is 0.6, so 10 sixteenths");
+        let cell = [4, 10, 4];
+        place(&mut s, cell, "dirt");
+        wet(&mut s, cell, u16::from(sat));
+        s.sim_env_override = Some(rain());
+        s.sim_run(400);
+        assert_eq!(s.world.get(cell), id(&s, "sodden_dirt"), "a saturated dirt top did not turn to mud");
+        assert_eq!(s.world.state(cell, Kind::Wet), u16::from(sat), "the turn lost the cell's wetness");
+    }
+
+    #[test]
+    fn reactions_dirt_below_saturation_and_grass_at_saturation_do_not_turn() {
+        let mut s = open("dirt_not_sat");
+        let (dirt, grass) = ([4, 10, 4], [8, 10, 4]);
+        place(&mut s, dirt, "dirt");
+        wet(&mut s, dirt, 9);
+        place(&mut s, grass, "grass");
+        wet(&mut s, grass, 10);
+        s.sim_run(300);
+        assert_eq!(s.world.get(dirt), id(&s, "dirt"), "dirt below saturation turned");
+        assert_eq!(s.world.get(grass), id(&s, "grass"), "grass at saturation turned");
+    }
+
+    #[test]
+    fn reactions_placed_mud_never_changes() {
+        let mut s = open("mud_stays");
+        let (wet_mud, dry_mud) = ([4, 10, 4], [8, 10, 4]);
+        place(&mut s, wet_mud, "mud");
+        wet(&mut s, wet_mud, 10);
+        place(&mut s, dry_mud, "mud");
+        s.sim_run(400);
+        assert_eq!(s.world.get(wet_mud), id(&s, "mud"), "a placed mud block turned");
+        assert_eq!(s.world.get(dry_mud), id(&s, "mud"), "a dry placed mud block changed");
+    }
+
+    #[test]
+    fn reactions_sodden_dirt_dries_back_to_dirt_only_at_wet_zero() {
+        let mut s = open("sodden_dries");
+        let cell = [4, 10, 4];
+        place(&mut s, cell, "sodden_dirt");
+        wet(&mut s, cell, 10);
+        s.sim_env_override = Some(rain());
+        s.sim_run(200);
+        assert_eq!(s.world.get(cell), id(&s, "sodden_dirt"), "sodden dirt dried while still wet");
+        assert_eq!(s.world.state(cell, Kind::Wet), 10, "rain did not hold the sodden top at its soak");
+        // dry air: the sweep dries it a sixteenth a tick; the change to 0 wakes the cell, and the row fires
+        s.sim_env_override = Some(sim::Env::dry());
+        s.sim_run(400);
+        assert_eq!(s.world.get(cell), id(&s, "dirt"), "dry sodden dirt did not go back to dirt");
+    }
+
+    #[test]
+    fn reactions_same_seed_same_mud_turns() {
+        let layout = |s: &mut WorldState| {
+            for x in 0..8 {
+                place(s, [x, 10, 0], "dirt");
+                wet(s, [x, 10, 0], 10);
+            }
+        };
+        let mut a = open("mud_seed_a");
+        let mut b = open("mud_seed_b");
+        layout(&mut a);
+        layout(&mut b);
+        a.sim_env_override = Some(rain());
+        b.sim_env_override = Some(rain());
+        a.sim_run(60);
+        b.sim_run(60);
+        assert!((0..8).any(|x| a.world.get([x, 10, 0]) == id(&a, "sodden_dirt")), "no dirt turned in 60 ticks");
+        for x in 0..8 {
+            let cell = [x, 10, 0];
+            assert_eq!(a.world.get(cell), b.world.get(cell), "cell {cell:?} differs");
+            assert_eq!(a.world.state(cell, Kind::Wet), b.world.state(cell, Kind::Wet), "wet at {cell:?} differs");
+        }
+    }
+
     #[test]
     fn reactions_same_seed_same_result() {
         // two worlds with the same name (so the same seed) and the same ice and fire layout

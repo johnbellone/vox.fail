@@ -103,6 +103,10 @@ pub struct BlockDef {
     /// one group, and a block without one comes first
     #[serde(default)]
     pub group: Option<String>,
+    /// not on the block wheel (`wheel::all_pages`): a block the rules make and a player does not
+    /// pick, such as the wet dirt a reaction turns a dirt top into. It can still be placed by id.
+    #[serde(default)]
+    pub hidden: bool,
     /// a shape variant's shape (`vox_core::shape`); None for a base block, and for a variant the
     /// built-in shapes do not give one (gate). Not in the file: `Palette::load` sets it.
     #[serde(skip)]
@@ -1668,6 +1672,20 @@ mod tests {
         assert_eq!(b.tags, vec!["metal".to_string()]);
         let plain: BlockDef = serde_json::from_str(r#"{"name": "x", "top": "x"}"#).expect("parses");
         assert!(plain.material.is_none() && plain.tint.is_none() && plain.tags.is_empty());
+    }
+
+    #[test]
+    fn block_def_hidden_flag_and_sodden_dirt_looks_like_mud() {
+        let f: BlocksFile = serde_json::from_str(include_str!("../../../data/blocks.json")).expect("data/blocks.json parses");
+        let find = |n: &str| f.blocks.iter().find(|b| b.name == n).expect("block in blocks.json");
+        let (sodden, mud) = (find("sodden_dirt"), find("mud"));
+        assert!(sodden.hidden, "sodden_dirt is not on the wheel");
+        assert!(!mud.hidden && !find("dirt").hidden, "mud and dirt stay on the wheel");
+        assert_eq!(sodden.material, mud.material);
+        assert_eq!((sodden.roughness, sodden.bump, sodden.relief), (mud.roughness, mud.bump, mud.relief));
+        assert!(sodden.group.is_none() && sodden.tags.is_empty());
+        let plain: BlockDef = serde_json::from_str(r#"{"name": "x", "top": "x"}"#).expect("parses");
+        assert!(!plain.hidden);
     }
 
     #[test]

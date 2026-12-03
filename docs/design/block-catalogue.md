@@ -755,6 +755,11 @@ server maps an outcome to its own `Change`. A row looks like:
 | ice melts | `ice`, `dense_ice` (tag `cold`) | a `heat` neighbour | set `water` |
 | magma meets water | `magma` | `water` neighbour | set `obsidian` when the water is above, `basalt` when beside (**recommendation**; the owner said "obsidian or basalt") |
 | charge ignites | `Charged` | `burnable` neighbour | `ignite` (the solver alone spreads charge: section 8) |
+| dirt turns to mud | `dirt` | `Wet` at 10 (dirt's soak, 0.6 times 16) on the cell itself | set `sodden_dirt` (a hidden block, off the block wheel, that looks like `mud`; its `Wet` stays on the cell) |
+| mud dries to dirt | `sodden_dirt` | `Wet` at 0 on the cell itself (`min 0, max 0`; a missing state reads as 0) | set `dirt` |
+
+A `near` minimum of 0 is allowed so that "dry" can be written; `min` above `max` is still refused. A block
+change clears the cell's states, but a reaction's change keeps its `Wet` when the new block has a soak.
 
 **As built (P8.5, P8.9).** The fire rows are `water_puts_out_fire` (salt 107) and `wet_blocks_fire`
 (salt 108). Fire owns both: `reactions.rs` skips them (`sim::owns_row`), so each change is applied

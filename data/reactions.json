@@ -38,6 +38,14 @@
     { "id": "wet_blocks_fire", "salt": 108, "chance": 255,
       "when": { "block": "tag:burnable" },
       "near": { "where": "self", "state": "wet", "min": 4 },
-      "then": [ { "clear": "burning" } ] }
+      "then": [ { "clear": "burning" } ] },
+    { "id": "dirt_turns_to_mud", "salt": 109, "chance": 16,
+      "when": { "block": "dirt" },
+      "near": { "where": "self", "state": "wet", "min": 10 },
+      "then": [ { "set_block": "sodden_dirt" } ] },
+    { "id": "mud_dries_to_dirt", "salt": 110, "chance": 16,
+      "when": { "block": "sodden_dirt" },
+      "near": { "where": "self", "state": "wet", "min": 0, "max": 0 },
+      "then": [ { "set_block": "dirt" } ] }
   ]
 }

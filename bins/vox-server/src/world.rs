@@ -1397,7 +1397,13 @@ impl WorldState {
             match change {
                 reactions::Change::Block { cell, block } => {
                     let key = ChunkKey::of(cell);
+                    // a block change clears the cell's states (`World::set`); wetness goes on with the
+                    // block when the new one can hold it, so a dirt top that turns to mud stays wet
+                    let wet = self.world.state(cell, Kind::Wet);
                     let Ok(old) = self.world.edit(cell, block) else { continue };
+                    if wet > 0 && block != 0 && self.rules.soak_hold(block) > 0 {
+                        self.set_cell_state(cell, Kind::Wet, wet);
+                    }
                     self.flora.invalidate_column(cell[0], cell[2]);
                     self.seq += 1;
                     self.log.push((self.seq, now_unix(), "reaction".into(), None, cell, old, block));

@@ -28,6 +28,7 @@
     { "name": "lumen", "material": "lumen_plaster", "top": "lumen_plaster", "roughness": 0.3, "bump": 0.2, "glow": 2.2 },
     { "name": "gritty_dirt", "material": "dirt_gritty", "top": "dirt_gritty", "roughness": 0.95, "bump": 1.2, "relief": 1.0, "soak": 0.6, "group": "natural" },
     { "name": "mud", "material": "mud_wet", "top": "mud_wet", "roughness": 0.7, "bump": 0.9, "relief": 0.8, "soak": 0.6, "group": "natural" },
+    { "name": "sodden_dirt", "material": "mud_wet", "top": "mud_wet", "roughness": 0.7, "bump": 0.9, "relief": 0.8, "soak": 0.6, "hidden": true },
     { "name": "clay", "material": "clay_smooth", "top": "clay_smooth", "roughness": 0.85, "bump": 0.7, "relief": 0.8, "soak": 0.6, "group": "natural" },
     { "name": "red_sand", "material": "sand_red", "top": "sand_red", "roughness": 0.97, "bump": 0.6, "relief": 0.6, "soak": 0.8, "group": "natural" },
     { "name": "sandstone", "material": "sandstone_pale", "top": "sandstone_pale", "roughness": 0.9, "bump": 0.9, "group": "natural" },
