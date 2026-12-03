@@ -526,7 +526,8 @@ GC and blames the trigger instance **whose retained memory grew most**, not whoe
 - **GC time counts.** GC runs from Rust between calls, outside the interrupt, so the runtime
   times it and adds it to the tick's 2 ms and to the "hogging" tally (Failure and switch-off). A
   pack that keeps its VM just over half full therefore costs one GC a tick, charged to the tick
-  budget, and not one per call.
+  budget, and not one per call. GC time is split among the instances that GC charged, as the
+  growth is.
 - On a memory error: full GC; the instance with the largest charge is switched off (`out of
   memory`) and its environment is dropped; the running call fails and counts one failure. With no
   charges (a single huge allocation), the running instance is blamed.
@@ -879,7 +880,7 @@ after B1a, because B1a adds the two plain `edit.rs` arms that the new `Component
 | **B10b2** `ToServer::Use` | B10b1 | the arm (replacing B1c's stub): reach from the checked position, the per-player use rate, raise `use` events; its test | `world.rs:4252-4285`; `edit.rs:30-40` | `world.rs`; new `bins/vox-server/tests/use_event.rs` | `cargo test -p vox-server --test use_event` |
 | **B10b3** Extract `apply_block_edit` | | the Edit arm's block step moved to a function, no behaviour change | `world.rs:4483-4560` | `world.rs` | `cargo test -p vox-server` (existing tests, unchanged) |
 | **B10b4** Block, prop, channel, notice actions | B2b, B8b, B10b1, B10b3 | apply a judged batch: blocks through `apply_block_edit` (logged as `script:<name>`, no `net.count`, per-authority and world buckets), `set_state`, `channel.send` and its `signal`, notices (rate) | `world.rs:4108-4215, 4483-4560`; `script_host.rs` | `world.rs`; `script_host.rs` | `cargo test -p vox-server` and the new `cargo test -p vox-server --test script_actions` |
-| **B10b5** Move, doorway, objective actions | B10b4 | `players.move` (as Respawn without Limbo), `send_through` (`Door::carry`, `send_on`), `objective.complete` and `reset` | `world.rs:1409-1430, 2036-2060, 4265-4285` | `world.rs` | `cargo test -p vox-server --test script_actions` |
+| **B10b5** Move, doorway, objective actions | B10b4 | `players.move` (as Respawn without Limbo), `send_through` (`Door::carry`, `send_on`), `objective.complete` and `reset` (`reach` takes `Option<&str>`, the script's name winning over the entity's) | `world.rs:1409-1430, 2036-2060, 4265-4285` | `world.rs` | `cargo test -p vox-server --test script_actions` |
 | **B11a** Switch-off | B10b1 | the failure window, the reasons (truncated to 160), `Entities::put` as `"script"`, notice to the owner, re-enable re-owns | `world.rs:3149-3172`; `triggers.rs` | `triggers.rs`; `world.rs` | `cargo test -p vox-server switch_off` (5 errors; memory blame; re-enable) |
 | **B11b** Owner recheck | B11a | the new `Event` variant, the 60 s recheck against the editor endpoint (`connection.rs:398`), fail closed (first answer, 10 minute pause), local-play exemption | `connection.rs:380-420`; `world.rs:988-995`; `lib.rs:100-112` | `world.rs`; `connection.rs`; `lib.rs` | `cargo test -p vox-server owner_recheck` (revoked owner; no answer pauses; no directory runs) |
 | **B12a** Prop origin | B6 | `PropLibrary` records each hash's origin (base or pack); `pack_only(hash) -> Option<pack>` | `bins/vox-server/src/props.rs:90-160`; `bins/vox-server/src/packs.rs:128-200` | `bins/vox-server/src/props.rs`; `bins/vox-server/src/packs.rs` | `cargo test -p vox-server props` |
@@ -951,3 +952,6 @@ Round 2: **PASS WITH FIXES**; fixes applied (by finding number).
   `trigger_state` key uses the trigger name.
 
 Round 3 is for the oracle (findings 1 to 4 only).
+
+Round 3: **PASS** (opus oracle). Its two optional notes are applied: GC time is split among the
+instances charged, and B10b5 changes `reach` to take the script's name.
