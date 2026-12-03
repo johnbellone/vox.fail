@@ -1,6 +1,12 @@
 # Design: signed resource packs
 
-Status: **proposed** · 2026-12-01 · nothing here is built. A lead turns each step into a bead for
+Status: **built** · 2026-12-01, built on the branch released as 0.4.0 · `vox_core::pack`, the
+`vox-pack` tool, packs in the world server and the client (protocol 15), the signed official packs
+(`data/packs/vox.signed` and `data/packs/vox-textures.signed`, version 2), the edge's `/packs/<hash>`
+and the Steam depots are in. What is left out: the 128 px PNG tiles of the browser's fallback are not
+moved onto the pack; a pack's blocks get no circuit or reaction rows; uploading a signed pack to R2 is
+the owner's step (`deploy/README.md`, "Resource packs"); one texture index per world (section 12). The
+text below is the design as it was written, with its phases. A lead turns each step into a bead for
 `vox-writer` (see [AGENTS.md](../../AGENTS.md), "Models and subagents"). Every step below is sized
 as one bead: at most eight files to read, a few to change, one acceptance command.
 

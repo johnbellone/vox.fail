@@ -14,8 +14,8 @@ follow the streamer into a world.
 ## Why Vox
 
 Building together in a world of blocks is one of the largest audiences in games, and two closed
-platforms own it: Roblox has reported 123 million daily users, and Microsoft 155 million monthly
-Minecraft players. Both ask for an install and an account before anyone can join. Vox goes after
+platforms own it: Roblox has reported 123 million daily users, and Microsoft has counted 155 million
+monthly players of its best-known block game. Both ask for an install and an account before anyone can join. Vox goes after
 the moment before that: someone shares a link, often during a live stream, and the viewer is in
 the world in a browser tab, building next to the person who sent it. There is room for new block
 worlds too: Hytale passed a million players in the first days of an unfinished early access.
@@ -51,6 +51,16 @@ roof edges.
 you the world is drawn block by block, out to 128 m on the desktop and 64 m in the browser.
 Beyond that a simpler copy of the land carries on into the distance, drawn as rings of coarser
 mesh (or, as an option that is off by default, ray-marched).
+
+**Blocks with photo textures, and blocks that work.** There are 160 base blocks (plus a hidden one
+for soaked dirt) in groups: natural, stone, wood, ores, sixteen colours of cloth, stucco and clay,
+glass, and working blocks. Their looks come from 148 CC0 photo materials with their own normals,
+roughness and glow, in texture arrays sized to the device: 512 px on the desktop, 256 in the
+browser, 128 on mobile. Many blocks come as slabs, stairs, fences, walls, panes, carpets, doors
+and trapdoors. Levers, buttons, pressure plates, doors and lamps work, and wire carries charge
+between them on the server. Magma and water make obsidian or basalt, heat melts snow and ice, and wet blocks
+put out fire. A pack of art and block data is a signed file that a world names and any host can
+serve ([help: blocks and circuits](docs/help/blocks-and-circuits.md)).
 
 **The server decides, and costs nothing when empty.** The server puts every edit in order. Your
 game shows your own edits at once using the same rules, and the server corrects a move that
@@ -91,8 +101,8 @@ is a visual-test reference, refreshed with `tools/test/visual_test.py --update`.
 
 ## Where it stands
 
-The latest version is 0.3.0 (see its [release notes](docs/releases/0.3.0.md)). Earlier:
-[0.2.1](docs/releases/0.2.1.md) and [0.2.0](docs/releases/0.2.0.md); each lists what changes for
+The latest version is 0.4.0 (see its [release notes](docs/releases/0.4.0.md)). Earlier:
+[0.3.0](docs/releases/0.3.0.md), [0.2.1](docs/releases/0.2.1.md) and [0.2.0](docs/releases/0.2.0.md); each lists what changes for
 players, server runners and developers. Tagging a version builds the desktop game for Windows and Linux and deploys vox.fail.
 
 **What you can do today.** Walk through five worlds (the Void, the yard, the floating islands,
@@ -106,8 +116,8 @@ for plots and doorways.
 
 - **Goals.** Vox is a place to build, not yet a game with something to win or lose. There is no
   health, nothing to collect and nothing that fights back, and the one dungeon is a short walk.
-- **Things you can use.** Props light up and move, but doors, switches, seats and signs are
-  designed, not built.
+- **Things you can use.** Doors, gates, levers, buttons, pressure plates and lamps work. Props
+  light up and move, but cannot be used; seats and signs are designed, not built.
 - **Copy and paste.** The editor fills, hollows and replaces boxes; copying, pasting, turning and
   mirroring a box are planned.
 - **Crowds.** A world should be comfortable with a few dozen players at once. That is an
@@ -135,8 +145,8 @@ If a port is taken by a leftover server, `pkill vox-server`.
 
 | Folder | What |
 | --- | --- |
-| `crates/vox-core` | The rules every part shares, with no game engine: blocks and chunks, edits, raycasts, walking, levels, the messages between game and server, sign-in tokens, weather, generated ground and its kinds of land, the far view's data |
-| `crates/vox-world` | A world on screen (Bevy): drawing blocks near and far, sky, doorways, the link to the server, input, the on-screen display, menus, voice, the editor's in-world side |
+| `crates/vox-core` | The rules every part shares, with no game engine: blocks and chunks, edits, raycasts, walking, levels, the messages between game and server, sign-in tokens, weather, block shapes, circuits, reactions between blocks, signed resource packs, generated ground and its kinds of land, the far view's data |
+| `crates/vox-world` | A world on screen (Bevy): drawing blocks near and far (photo materials), sky, doorways, resource packs, the link to the server, input, the on-screen display, menus, voice, the editor's in-world side |
 | `crates/vox-format` | How a world is saved: compressed pieces named by their contents, grouped into areas; snapshots kept a week, in a folder or in Oxen |
 | `crates/vox-art`, `crates/vox-graph` | Building things from recipes with no game engine: props, plants and structures; a world laid out as a graph of parts that expand into blocks |
 | `crates/vox-voice`, `crates/avatar-voice` | Voice chat's sound coding and packets; Block Avatar's voice analysis (lip sync, laughter, singing) |
@@ -147,10 +157,11 @@ If a port is taken by a leftover server, `pkill vox-server`.
 | `bins/vox-directory` | Accounts, characters, the economy, and what the web pages ask for |
 | `bins/vox-relay` | Passes network shows along for the avatar app |
 | `bins/vox-props` | Builds the accepted props from their recipes |
+| `bins/vox-pack` | Builds, signs and checks resource packs; prints the upload commands (it never uploads) |
 | `bins/block-avatar` | The streaming avatar app |
 | `apps/site` | The vox.fail pages (React, Mantine, Bun), including the editor |
 | `apps/edge` | vox.fail's front door on Cloudflare: serves the pages and wakes the servers when someone needs them |
-| `assets/`, `data/` | Models, props, sets, sounds, fonts, shaders; blocks, characters, wardrobe, kinds of land, plants, levels |
+| `assets/`, `data/` | Models, props, sets, sounds, fonts, shaders, block materials; blocks, shapes, working blocks, circuits, reactions, signed packs, characters, wardrobe, kinds of land, plants, levels |
 | `tools/assets`, `tools/dev`, `tools/test`, `tools/review` | Asset builders; dev scripts (local play, the browser build, this page's pictures); test drivers; avatar review |
 | `deploy/` | vox.fail on Cloudflare; files for hosting it yourself (systemd, a container image, a Helm chart); the desktop game on Steam (`deploy/steam`) |
 | `docs/` | `help/` (player help), `vox/` (playing and running worlds), `avatar/` (the avatar app's manual), `design/` (design documents), `decisions/` (decision records), `screenshots/` (the pictures above) |
@@ -189,7 +200,7 @@ contributors and AI agents, and where the project's long-term notes are kept, is
   by doorways, the far view, kinds of land, props, the editor, controls, hosting.
 - [docs/decisions](docs/decisions/README.md): decisions that are hard to undo, and why they were
   made.
-- [docs/releases](docs/releases): release notes, latest [0.3.0](docs/releases/0.3.0.md), then [0.2.1](docs/releases/0.2.1.md) and [0.2.0](docs/releases/0.2.0.md).
+- [docs/releases](docs/releases): release notes, latest [0.4.0](docs/releases/0.4.0.md), then [0.3.0](docs/releases/0.3.0.md), [0.2.1](docs/releases/0.2.1.md) and [0.2.0](docs/releases/0.2.0.md).
 - [AGENTS.md](AGENTS.md): for contributors and AI agents: layout, commands, conventions.
 
 ## Sources
@@ -197,5 +208,5 @@ contributors and AI agents, and where the project's long-term notes are kept, is
 Market figures come from third parties and vary by method.
 
 - Roblox's users and bookings: [Nasdaq, earnings call highlights](https://www.nasdaq.com/articles/roblox-q2-earnings-call-highlights).
-- Minecraft's 155 million monthly players, as counted by Microsoft: [DemandSage, Minecraft statistics](https://demandsage.com/minecraft-statistics/).
+- The 155 million monthly players of Microsoft's block game, as counted by Microsoft: DemandSage's statistics page for that game (demandsage.com).
 - Hytale's early access: [Notebookcheck, over a million players](https://www.notebookcheck.net/Hytale-s-Early-Access-surges-past-1-Million-players-as-19-99-sandbox-RPG-returns-from-the-brink.1206095.0.html); [Massively Overpowered, the early access launch](https://massivelyop.com/2026/01/13/hytale-has-officially-opened-its-early-access-to-hungry-pixel-mmo-players-today/).

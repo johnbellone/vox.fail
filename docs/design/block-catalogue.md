@@ -1,6 +1,13 @@
 # Design: the block catalogue (photo textures, shapes, working blocks, circuits)
 
-Status: **proposed** · 2026-12-01 · nothing here is built. A lead turns each phase into beads for
+Status: **built** · 2026-12-01, built on the branch released as 0.4.0 · phases P1 to P9 are in:
+the texture pipeline, the 160 base blocks with 148 CC0 materials, shapes, working blocks, circuits,
+`Charged` and the reaction table, protocol 15. What is left out: the PNG tiles of the 128 px browser
+fallback are not moved onto the pack (they stay in git and in the page); `Chunk` has no palette
+accessor yet (section 9); blocks that a pack adds get no circuit or reaction rows; the block wheel is
+off, so the Blocks screen and the nine quick slots are the way to choose; the measurements of P9.3
+are in `docs/design/block-catalogue-measurements.md`, written by the lead. The text below is the
+design as it was written, with its phases. A lead turns each phase into beads for
 `vox-writer` (see [AGENTS.md](../../AGENTS.md), "Models and subagents"). Every step below is sized
 as one bead: at most eight files to read, a few to change, one acceptance command.
 
