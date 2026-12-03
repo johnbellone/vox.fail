@@ -22,6 +22,7 @@
 //! quality to draw at. Lights it wants the sun to drive are marked [`KeyLight`].
 
 pub mod ambience;
+pub mod appdir;
 pub mod works_sound;
 pub mod biomes;
 pub mod blocks;

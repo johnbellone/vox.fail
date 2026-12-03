@@ -1,10 +1,19 @@
-//! Where the app keeps your files, and its log.
+//! Where Vox Avatar keeps your files, and its log.
 //!
-//! Your settings, questions, clips, gags and sounds live in one folder:
-//! - next to the program when that folder is writable (a portable copy, or running from source);
-//! - otherwise (an installed copy in Program Files) in the old `%APPDATA%\Block Avatar` folder on
-//!   Windows, or `~/.local/share/block-avatar` elsewhere (both kept from before the rename, so
-//!   existing files stay put). `VOX_AVATAR_HOME` overrides both; the old `BLOCK_AVATAR_HOME` still works.
+//! Vox Avatar uses the Vox folder the game uses (`vox_world::appdir`), in an `Avatar` folder inside
+//! it, so the game's `vox.log` and settings never share a file with the avatar's:
+//! - next to the program when that folder is writable, the install is not managed (a portable
+//!   copy, or running from source) and `VOX_HOME` is not set: the files go there, as before;
+//! - otherwise `%APPDATA%\Vox\Avatar` on Windows, `~/Library/Application Support/Vox/Avatar` on
+//!   macOS, and `$XDG_DATA_HOME/vox/Avatar` (or `~/.local/share/vox/Avatar`) elsewhere.
+//!
+//! Your settings, questions, clips, gags and sounds live in that folder. `VOX_AVATAR_HOME` overrides
+//! all of these and is the folder itself (the old `BLOCK_AVATAR_HOME` still works). `VOX_HOME`
+//! moves the Vox folder, and so the `Avatar` folder in it, as it does for the game.
+//!
+//! The older Block Avatar folder (`%APPDATA%\Block Avatar`, or `~/.local/share/block-avatar`) is
+//! moved into `Avatar` the first time that folder is chosen and the old one exists (see
+//! `vox_world::appdir::migrate`). A folder that already has files is never written to.
 //!
 //! Everything the app reports goes to `avatar.log` there (the previous run's is kept as
 //! `avatar.prev.log`), so the windowless Windows build still has a record; the latest problems
@@ -16,40 +25,70 @@ use std::{
     path::PathBuf,
     sync::{Mutex, OnceLock},
 };
+use vox_world::appdir::{self, Migration};
 
-fn writable(dir: &std::path::Path) -> bool {
-    let probe = dir.join(".vox-avatar-write-test");
-    let ok = std::fs::write(&probe, b"ok").is_ok();
-    let _ = std::fs::remove_file(probe);
-    ok
-}
+/// What the folder move did, for the log (which opens after the folder is chosen): whether it is
+/// a problem, and the text. Set once, by [`user_dir`].
+static MOVE_NOTE: OnceLock<(bool, String)> = OnceLock::new();
 
 /// The folder for your settings and everything the app saves.
 pub fn user_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        if let Some(h) = vox_world::files::env_var_renamed("VOX_AVATAR_HOME", "BLOCK_AVATAR_HOME") {
-            let p = PathBuf::from(h);
-            let _ = std::fs::create_dir_all(&p);
-            return p;
-        }
-        let base = crate::asset_base();
-        if writable(&base) {
-            return base;
-        }
-        let p = if cfg!(windows) {
-            std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Block Avatar")) // from before the rename
-        } else {
-            std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-                .map(|d| d.join("block-avatar")) // from before the rename
-        }
-        .unwrap_or(base);
+    DIR.get_or_init(choose_dir).clone()
+}
+
+/// Chooses the folder (once, see [`user_dir`]). Does not log: the log opens through this function.
+fn choose_dir() -> PathBuf {
+    if let Some(h) = vox_world::files::env_var_renamed("VOX_AVATAR_HOME", "BLOCK_AVATAR_HOME") {
+        let p = PathBuf::from(h);
         let _ = std::fs::create_dir_all(&p);
-        p
-    })
-    .clone()
+        return p;
+    }
+    let base = crate::asset_base();
+    let exe = std::env::current_exe().ok();
+    let managed = appdir::is_managed_here(exe.as_deref());
+    // as the game does: `VOX_HOME` names the Vox folder even over a writable program folder
+    let vox_home = std::env::var_os("VOX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    // a portable copy, or running from source: the program's folder, as before
+    if vox_home.is_none() && !managed && appdir::writable(&base) {
+        return base;
+    }
+    // the Vox folder the game uses, with the avatar's own folder inside it
+    let dir = appdir::vox_dir_from_env(vox_home, &base, managed).join("Avatar");
+    let mut chosen = dir.clone();
+    if let Some(old) = old_dir() {
+        let note = match appdir::migrate(&old, &dir) {
+            Migration::Unchanged => None,
+            Migration::Moved | Migration::Copied => Some((false, format!("Moved your Block Avatar files from {} to {}", old.display(), dir.display()))),
+            Migration::CopiedOldKept => Some((
+                false,
+                format!("Copied your Block Avatar files from {} to {}; the old folder could not be removed (see MOVED-TO-VOX.txt there)", old.display(), dir.display()),
+            )),
+            Migration::UseOld(why) => {
+                chosen = old.clone();
+                Some((true, format!("Could not move {} to {} ({why}); using the old folder", old.display(), dir.display())))
+            }
+        };
+        if let Some(n) = note {
+            let _ = MOVE_NOTE.set(n);
+        }
+    }
+    let _ = std::fs::create_dir_all(&chosen);
+    chosen
+}
+
+/// The folder the older Block Avatar kept its files in, from before the rename and before the
+/// shared Vox folder: `%APPDATA%\Block Avatar` on Windows, and `$XDG_DATA_HOME/block-avatar` (or
+/// `~/.local/share/block-avatar`) elsewhere, macOS included.
+fn old_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Block Avatar"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .map(|d| d.join("block-avatar"))
+    }
 }
 
 struct Log {
@@ -63,10 +102,15 @@ fn log() -> &'static Mutex<Log> {
         let dir = user_dir();
         let path = dir.join("avatar.log");
         let _ = std::fs::rename(&path, dir.join("avatar.prev.log"));
-        Mutex::new(Log {
+        let mut l = Log {
             file: std::fs::File::create(path).ok(),
             problems: VecDeque::new(),
-        })
+        };
+        // user_dir ran just above, so a note from the folder move is ready now
+        if let Some((problem, msg)) = MOVE_NOTE.get() {
+            record(&mut l, *problem, msg);
+        }
+        Mutex::new(l)
     })
 }
 
@@ -86,19 +130,20 @@ pub fn write(problem: bool, msg: &str) {
         println!("{msg}");
     }
     if let Ok(mut l) = log().lock() {
-        let line = format!(
-            "{} {}{msg}\n",
-            stamp(),
-            if problem { "PROBLEM " } else { "" }
-        );
-        if let Some(f) = l.file.as_mut() {
-            let _ = f.write_all(line.as_bytes());
-        }
-        if problem {
-            l.problems.push_back(format!("{} {msg}", stamp()));
-            while l.problems.len() > 12 {
-                l.problems.pop_front();
-            }
+        record(&mut l, problem, msg);
+    }
+}
+
+/// Appends one line to `avatar.log`; a problem also goes on the control page's list.
+fn record(l: &mut Log, problem: bool, msg: &str) {
+    let line = format!("{} {}{msg}\n", stamp(), if problem { "PROBLEM " } else { "" });
+    if let Some(f) = l.file.as_mut() {
+        let _ = f.write_all(line.as_bytes());
+    }
+    if problem {
+        l.problems.push_back(format!("{} {msg}", stamp()));
+        while l.problems.len() > 12 {
+            l.problems.pop_front();
         }
     }
 }
