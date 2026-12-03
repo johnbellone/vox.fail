@@ -777,8 +777,10 @@ dropped on its first examination, so a live run and a restarted one examine the 
 change. No database format changed. **Not exact past the cap:** while
 the awake set is larger than `--reaction-cap` per tick, the rotating window starts again at the
 first cell after a reopen, so a change can come on a different tick, though each roll is the same.
-Open reads every loaded block once when reactions are on, skipping empty chunks, and returns at once
-when no row runs (no palette skip yet: `Chunk` has no palette accessor). **Charged is not covered:** it is cleared on open by design (section 8), so a
+Open reads each loaded block's id once when reactions are on (skipping empty chunks; returning at once
+when no row runs) and runs a row's check only on a cell whose block a row names, or, for a row whose
+`when` is a state alone, only on the cells a chunk lists states for; a state-only `when` must ask for
+1 or more. A chunk's ids are still read cell by cell: `Chunk` has no palette accessor yet. **Charged is not covered:** it is cleared on open by design (section 8), so a
 charged wire pending at a restart resumes only once circuits solve it again; the restart test leaves
 it out.
 
