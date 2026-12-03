@@ -33,6 +33,8 @@ mod packs;
 pub mod required;
 mod props;
 mod rescale;
+// the world's Luau VM (ADR 0003); a spike, not yet wired into the world
+mod scripting;
 // the fire rules and the scheduler's core (docs/design/block-state.md §3 and §4), run by the world
 // thread (`world::sim_step`)
 mod sim;
