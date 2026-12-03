@@ -35,6 +35,9 @@ mod props;
 mod rescale;
 // the world's Luau VM (ADR 0003); a spike, not yet wired into the world
 mod scripting;
+// the event index of the scripts' triggers (scripting.md, How events are found); pure, not yet
+// wired into the world (B10b1)
+mod triggers;
 // the fire rules and the scheduler's core (docs/design/block-state.md §3 and §4), run by the world
 // thread (`world::sim_step`)
 mod sim;
