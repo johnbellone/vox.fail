@@ -612,11 +612,253 @@ fn check_code(state: i64) -> Result<(), Denied> {
     if (0..=i64::from(MAX_PROP_CODE)).contains(&state) { Ok(()) } else { Err(Denied::BadState) }
 }
 
+/// Most triggers a level file may declare in `world.triggers` (scripting.md, Level files).
+pub const MAX_LEVEL_TRIGGERS: usize = 64;
+
+/// A trigger as a level file declares it. It names its script by file stem; the level's loader
+/// turns the stem into the script's hash (`level::entities_with`), since this crate reads no files.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelTrigger {
+    pub name: String,
+    pub watch: Watch,
+    pub on: Vec<On>,
+    /// a file stem, `[a-z0-9_]{1,32}`, naming `<level>.scripts/<stem>.luau`
+    pub script: String,
+    /// the global function of the script to call
+    pub func: String,
+    /// a JSON object as text (`{}` when the level gives none)
+    pub params: String,
+}
+
+/// Whether `s` is a script's file stem: `[a-z0-9_]`, 1 to 32 characters.
+pub fn is_stem(s: &str) -> bool {
+    (1..=32).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Parses a level's `world.triggers`: a list of at most [`MAX_LEVEL_TRIGGERS`] objects. Each has
+/// `name`, `script` (a stem), `fn` and `watch` (one of `{"box": {"from", "to"}}`,
+/// `{"channel": n}`, `{"timer": {"every_s": n}}`), and optionally `on` (a list of `enter`,
+/// `leave`, `signal`, `tick`; by default the events the watch gives) and `params` (an object).
+/// Any other key is an error, so a typo cannot quietly turn a trigger into nothing. The values
+/// are checked later, by [`Trigger::validate`], once the script's hash is known.
+pub fn parse_level(list: &serde_json::Value) -> Result<Vec<LevelTrigger>, String> {
+    let serde_json::Value::Array(items) = list else {
+        return Err("world.triggers must be a list".into());
+    };
+    if items.len() > MAX_LEVEL_TRIGGERS {
+        return Err(format!("a level has at most {MAX_LEVEL_TRIGGERS} triggers"));
+    }
+    items.iter().enumerate().map(|(i, t)| parse_one(t).map_err(|why| format!("trigger {}: {why}", i + 1))).collect()
+}
+
+fn parse_one(t: &serde_json::Value) -> Result<LevelTrigger, String> {
+    use serde_json::Value;
+    let Value::Object(map) = t else {
+        return Err("it must be an object".into());
+    };
+    only_keys(map, &["name", "script", "fn", "watch", "on", "params"], "a trigger")?;
+    let name = map.get("name").and_then(Value::as_str).ok_or("it needs a name, as text")?;
+    let script = map.get("script").and_then(Value::as_str).ok_or("it needs a script, a file stem")?;
+    if !is_stem(script) {
+        return Err(format!("script `{script}` is not a file stem ([a-z0-9_], 1 to 32 characters)"));
+    }
+    let func = map.get("fn").and_then(Value::as_str).ok_or("it needs fn, the script's function, as text")?;
+    let watch = parse_watch(map.get("watch").ok_or("it needs a watch")?)?;
+    let on = match map.get("on") {
+        None => default_on(&watch),
+        Some(Value::Array(list)) if list.is_empty() => return Err("on must name at least one event".into()),
+        Some(Value::Array(list)) => list.iter().map(parse_on).collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("on must be a list of event names".into()),
+    };
+    let params = match map.get("params") {
+        None => "{}".to_string(),
+        Some(v @ Value::Object(_)) => v.to_string(),
+        Some(_) => return Err("params must be an object".into()),
+    };
+    Ok(LevelTrigger { name: name.into(), watch, on, script: script.into(), func: func.into(), params })
+}
+
+fn parse_watch(w: &serde_json::Value) -> Result<Watch, String> {
+    use serde_json::Value;
+    let Value::Object(map) = w else {
+        return Err("watch must be an object".into());
+    };
+    let mut entries = map.iter();
+    let (Some((kind, body)), None) = (entries.next(), entries.next()) else {
+        return Err("watch needs exactly one of box, channel or timer".into());
+    };
+    match kind.as_str() {
+        "box" => {
+            let Value::Object(b) = body else {
+                return Err("box must be an object with from and to".into());
+            };
+            only_keys(b, &["from", "to"], "box")?;
+            Ok(Watch::Box { min: cell(b.get("from"), "box from")?, max: cell(b.get("to"), "box to")? })
+        }
+        "channel" => Ok(Watch::Channel { channel: int(body, "channel")? }),
+        "timer" => {
+            let Value::Object(t) = body else {
+                return Err("timer must be an object with every_s".into());
+            };
+            only_keys(t, &["every_s"], "timer")?;
+            let every = t.get("every_s").ok_or("timer needs every_s")?;
+            Ok(Watch::Timer { every_s: int(every, "every_s")? })
+        }
+        "prop" => Err("a level cannot watch a prop: levels declare no props".into()),
+        other => Err(format!("unknown watch `{other}`")),
+    }
+}
+
+/// The events a watch gives when a level does not name them.
+fn default_on(w: &Watch) -> Vec<On> {
+    match w {
+        Watch::Box { .. } => vec![On::Enter, On::Leave],
+        Watch::Channel { .. } => vec![On::Signal],
+        Watch::Timer { .. } => vec![On::Tick],
+        // a level makes no prop watch (`parse_watch` refuses one)
+        Watch::Prop { .. } => Vec::new(),
+    }
+}
+
+fn parse_on(v: &serde_json::Value) -> Result<On, String> {
+    match v.as_str() {
+        Some("enter") => Ok(On::Enter),
+        Some("leave") => Ok(On::Leave),
+        Some("use") => Ok(On::Use),
+        Some("state") => Ok(On::State),
+        Some("signal") => Ok(On::Signal),
+        Some("tick") => Ok(On::Tick),
+        _ => Err(format!("unknown event {v}")),
+    }
+}
+
+/// Refuses any key of `map` not in `allowed`.
+fn only_keys(map: &serde_json::Map<String, serde_json::Value>, allowed: &[&str], what: &str) -> Result<(), String> {
+    match map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(k) => Err(format!("unknown key `{k}` in {what}")),
+        None => Ok(()),
+    }
+}
+
+/// A whole number that fits `T`, else an error naming `what`.
+fn int<T: TryFrom<i64>>(v: &serde_json::Value, what: &str) -> Result<T, String> {
+    v.as_i64().and_then(|n| T::try_from(n).ok()).ok_or_else(|| format!("{what} must be a whole number in range"))
+}
+
+/// Three whole numbers, a cell, else an error naming `what`.
+fn cell(v: Option<&serde_json::Value>, what: &str) -> Result<[i32; 3], String> {
+    let a = v
+        .and_then(serde_json::Value::as_array)
+        .filter(|a| a.len() == 3)
+        .ok_or_else(|| format!("{what} must be three whole numbers"))?;
+    Ok([int(&a[0], what)?, int(&a[1], what)?, int(&a[2], what)?])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::entity::Component;
     use crate::wire::{decode, encode};
+
+    fn level(json: &str) -> Result<Vec<LevelTrigger>, String> {
+        parse_level(&serde_json::from_str(json).unwrap())
+    }
+
+    #[test]
+    fn trigger_level_parses_the_design_example() {
+        let got = level(
+            r#"[{ "name": "altar", "script": "altar", "fn": "on_enter",
+                "watch": { "box": { "from": [-6, 0, -22], "to": [6, 6, -10] } },
+                "on": ["enter"], "params": { "message": "The altar hums." } }]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![LevelTrigger {
+                name: "altar".into(),
+                watch: Watch::Box { min: [-6, 0, -22], max: [6, 6, -10] },
+                on: vec![On::Enter],
+                script: "altar".into(),
+                func: "on_enter".into(),
+                params: r#"{"message":"The altar hums."}"#.into(),
+            }]
+        );
+        // no list at all is no triggers
+        assert_eq!(level("[]").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn trigger_level_on_and_params_have_defaults() {
+        let box_ = level(r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"box": {"from": [0,0,0], "to": [1,1,1]}}}]"#).unwrap();
+        assert_eq!(box_[0].on, vec![On::Enter, On::Leave]);
+        assert_eq!(box_[0].params, "{}");
+        let channel = level(r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"channel": 3}}]"#).unwrap();
+        assert_eq!(channel[0].watch, Watch::Channel { channel: 3 });
+        assert_eq!(channel[0].on, vec![On::Signal]);
+        let timer = level(r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"timer": {"every_s": 5}}}]"#).unwrap();
+        assert_eq!(timer[0].watch, Watch::Timer { every_s: 5 });
+        assert_eq!(timer[0].on, vec![On::Tick]);
+    }
+
+    #[test]
+    fn trigger_level_names_a_script_by_stem() {
+        assert!(is_stem("altar"));
+        assert!(is_stem("a_2"));
+        assert!(is_stem(&"a".repeat(32)));
+        assert!(!is_stem(""));
+        assert!(!is_stem(&"a".repeat(33)));
+        assert!(!is_stem("Altar"));
+        assert!(!is_stem("altar.luau"));
+        assert!(!is_stem("a-b"));
+    }
+
+    #[test]
+    fn trigger_level_refuses_bad_shapes() {
+        let ok = |extra: &str| format!(r#"[{{"name": "a", "script": "a", "fn": "f", "watch": {{"channel": 1}}{extra}}}]"#);
+        assert!(level(&ok("")).is_ok());
+        let bad = [
+            r#"{"name": "a"}"#,                                                       // not a list
+            r#"[1]"#,                                                                     // not an object
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"channel": 1}, "enabled": true}]"#, // unknown key
+            r#"[{"script": "a", "fn": "f", "watch": {"channel": 1}}]"#,              // no name
+            r#"[{"name": "a", "script": "Altar", "fn": "f", "watch": {"channel": 1}}]"#, // bad stem
+            r#"[{"name": "a", "script": "altar.luau", "fn": "f", "watch": {"channel": 1}}]"#,
+            r#"[{"name": "a", "script": "a", "watch": {"channel": 1}}]"#,                 // no fn
+            r#"[{"name": "a", "script": "a", "fn": "f"}]"#,                              // no watch
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"channel": 1, "timer": {"every_s": 1}}}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"prop": {"id": 1}}}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"radius": 3}}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"channel": -1}}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"channel": 70000}}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"box": {"from": [0, 0], "to": [1, 1, 1]}}}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"box": {"from": [0, 0, 0.5], "to": [1, 1, 1]}}}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"box": {"from": [0, 0, 0], "to": [1, 1, 1], "size": 2}}}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"timer": {"every_s": 1, "x": 2}}}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"timer": 5}}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"channel": 1}, "on": []}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"channel": 1}, "on": "signal"}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"channel": 1}, "on": ["touch"]}]"#,
+            r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"channel": 1}, "params": [1]}]"#,
+        ];
+        for text in bad {
+            assert!(level(text).is_err(), "should refuse {text}");
+        }
+    }
+
+    #[test]
+    fn trigger_level_refuses_more_than_64() {
+        let one = r#"{"name": "a", "script": "a", "fn": "f", "watch": {"channel": 1}}"#;
+        let many = |n: usize| format!("[{}]", vec![one; n].join(","));
+        assert_eq!(level(&many(MAX_LEVEL_TRIGGERS)).unwrap().len(), MAX_LEVEL_TRIGGERS);
+        let err = level(&many(MAX_LEVEL_TRIGGERS + 1)).unwrap_err();
+        assert!(err.contains("at most 64"), "{err}");
+    }
+
+    #[test]
+    fn trigger_level_names_the_trigger_in_its_error() {
+        let err = level(r#"[{"name": "a", "script": "a", "fn": "f", "watch": {"channel": 1}}, {"name": "b", "script": "Bad", "fn": "f", "watch": {"channel": 1}}]"#).unwrap_err();
+        assert!(err.starts_with("trigger 2:"), "{err}");
+    }
 
     fn trigger(watch: Watch, on: Vec<On>) -> Trigger {
         Trigger {
