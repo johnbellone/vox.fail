@@ -847,6 +847,11 @@ impl WorldState {
             script_failures: std::collections::BTreeMap::new(),
             script_log_at: Instant::now(),
             script_unsaved: 0,
+            script_buckets: Default::default(),
+            script_after: Vec::new(),
+            script_after_next: 0,
+            script_failed_calls: 0,
+            script_dropped_batches: 0,
         };
         // the entities are the source of truth: where the stored settings differ from them, the
         // world takes the entities' (a change made while it was closed)
@@ -4165,9 +4170,6 @@ impl WorldState {
             Edit::Put { entity, expect, component } => {
                 // the values first: the zone and plot helpers below read the component's position
                 component.validate()?;
-                if let Component::Trigger(t) = component {
-                    self.check_trigger(*entity, component, t)?;
-                }
                 let old = match entity {
                     None => None,
                     Some(id) => Some(self.held(*id, *expect)?),
@@ -4197,6 +4199,10 @@ impl WorldState {
                     reach: &reach,
                 };
                 edit::check_put(&ctx, old, component)?;
+                // the script and the caps come after the place and the rights, so a refusal names the first thing wrong
+                if let Component::Trigger(t) = component {
+                    self.check_trigger(*entity, old, component, t)?;
+                }
                 // a tile's Settings may close its edges (see over_edge), but may name only the
                 // ways this tile has; bad JSON is already refused by `validate` above
                 if let Component::Settings(s) = component
@@ -8408,14 +8414,25 @@ const MAX_TIMERS_PER_WORLD: usize = 64;
 const MAX_HOST_RESULTS: usize = 64;
 /// How often refused script events are logged.
 const SCRIPT_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// Rate buckets kept at once: one per authority for block cells. A new key past the cap is refused
+/// while every kept bucket still owes tokens; a bucket that has refilled is dropped first (it is the
+/// same as a fresh one), so the map does not stay full for good.
+const MAX_SCRIPT_BUCKETS: usize = 256;
+/// Notice buckets kept at once: one per player who has been sent a script's notice. Pruned as
+/// `MAX_SCRIPT_BUCKETS` is.
+const MAX_NOTICE_BUCKETS: usize = 256;
 
-/// The world as a script call reads it (scripting.md, Host API). Reads only: it borrows the
-/// world for one call, and the actions a call asks for are not in here.
+/// The world as a script call reads it (scripting.md, Host API). It borrows the world for one call:
+/// the reads, the judge of a call's actions, and the rate buckets `spend` takes from. The actions a
+/// call asks for are not in here.
 struct ScriptView<'a> {
     world: &'a World,
-    palette: &'a [String],
+    /// the world itself, for what the judge takes from it (packs, props, plots, portals, buckets)
+    state: &'a WorldState,
     players: &'a [(script_host::PlayerInfo, Option<[f32; 3]>)],
     entities: &'a Entities,
+    /// whose rights judge the call's actions (scripting.md, Authority)
+    auth: &'a vox_core::trigger::Authority,
     tick: u64,
     time: f64,
     /// the box of the trigger being called, if it watches one
@@ -8423,13 +8440,161 @@ struct ScriptView<'a> {
 }
 
 impl ScriptView<'_> {
-    /// The name of block `id`. Block 0 is air, and `palette[i]` is block `i + 1` (`palette_names`).
+    /// The name of block `id`. Block 0 is air, and `names[i]` is block `i + 1`; a hole in the merged
+    /// palette (an empty name) is no block.
     fn block_name(&self, id: u16) -> Option<&str> {
         if id == 0 {
             return Some("air");
         }
-        self.palette.get(usize::from(id) - 1).map(String::as_str)
+        self.state.block_names().get(usize::from(id) - 1).map(String::as_str).filter(|n| !n.is_empty())
     }
+
+    /// The id of the block called `name`: the inverse of `block_name`.
+    fn block_id(&self, name: &str) -> Option<u16> {
+        if name == "air" {
+            return Some(0);
+        }
+        let i = self.state.block_names().iter().position(|n| !n.is_empty() && n == name)?;
+        u16::try_from(i + 1).ok()
+    }
+
+    /// A prop as the judge sees it: its position in blocks, and whether only a pack defines it.
+    fn prop_spot(&self, id: vox_core::entity::EntityId) -> Option<vox_core::trigger::PropSpot> {
+        match self.entities.map.get(&id) {
+            Some((_, Component::Prop(p))) => {
+                let per = f64::from(vox_core::entity::PROP_UNITS_PER_BLOCK);
+                // only the Pack authority's own pack counts: a prop only another pack defines is not
+                // one this pack's trigger may watch
+                let only_pack = matches!(self.auth, vox_core::trigger::Authority::Pack { pack }
+                    if self.state.props.pack_only(&p.prop) == Some(pack.as_str()));
+                Some(vox_core::trigger::PropSpot {
+                    at: p.at.map(|c| (f64::from(c) / per) as f32),
+                    only_pack,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The rate buckets the scripts draw on (scripting.md, Block edits and Notices): one per authority
+/// for block cells (`None` is the World's), one world-wide for cells, and one per player for notices.
+/// They are sized as a player's own, so a script cannot outrun a player.
+#[derive(Default)]
+pub(crate) struct ScriptBuckets {
+    authority: std::collections::BTreeMap<Option<u64>, Kept>,
+    world: Option<Kept>,
+    notices: std::collections::BTreeMap<u32, Kept>,
+}
+
+/// A rate bucket, when it was last taken from, and how long it takes to refill to its burst. Once
+/// `refill` seconds have passed since `last`, it holds its burst: the same as a fresh one.
+#[derive(Clone)]
+struct Kept {
+    bucket: Bucket,
+    last: f64,
+    refill: f64,
+}
+
+impl Kept {
+    fn new(bucket: Bucket, refill: f64) -> Kept {
+        Kept { bucket, last: f64::NEG_INFINITY, refill }
+    }
+
+    /// Whether it still owes tokens at `now` (so it must be kept in its map).
+    fn owing(&self, now: f64) -> bool {
+        now - self.last < self.refill
+    }
+
+    /// Takes `n` tokens at `now`, all or none, as `Bucket::take_n` does.
+    fn take_n(&mut self, now: f64, n: f32) -> bool {
+        self.last = now;
+        self.bucket.take_n(now, n)
+    }
+}
+
+impl ScriptBuckets {
+    /// Takes `cells` block cells from `who`'s bucket and the world's, and `notices` (a count per
+    /// player) from each player's. All or none: when any bucket lacks the room, nothing is taken.
+    pub(crate) fn take(&mut self, now: f64, who: Option<u64>, cells: u64, notices: &std::collections::BTreeMap<u32, u32>) -> Result<(), vox_core::trigger::Denied> {
+        use vox_core::trigger::Denied;
+        // a bucket that has refilled is the same as a fresh one, so it goes first: a full map then
+        // holds only buckets that still owe tokens
+        self.authority.retain(|_, k| k.owing(now));
+        self.notices.retain(|_, k| k.owing(now));
+        // copies, kept only once every one of them has had the room
+        let mut kept_cells = None;
+        if cells > 0 {
+            let new_key = usize::from(!self.authority.contains_key(&who));
+            if self.authority.len() + new_key > MAX_SCRIPT_BUCKETS {
+                return Err(Denied::Rate);
+            }
+            let mut auth = self.authority.get(&who).cloned().unwrap_or_else(cell_bucket);
+            let mut world = self.world.clone().unwrap_or_else(cell_bucket);
+            let n = cells as f32;
+            if !auth.take_n(now, n) || !world.take_n(now, n) {
+                return Err(Denied::Rate);
+            }
+            kept_cells = Some((auth, world));
+        }
+        // every player not yet in the map needs a new key, counted before any is made
+        let new_people = notices.keys().filter(|id| !self.notices.contains_key(id)).count();
+        if self.notices.len() + new_people > MAX_NOTICE_BUCKETS {
+            return Err(Denied::Rate);
+        }
+        let mut people = Vec::with_capacity(notices.len());
+        for (&id, &n) in notices {
+            let mut b = self.notices.get(&id).cloned().unwrap_or_else(notice_bucket);
+            if !b.take_n(now, n as f32) {
+                return Err(Denied::Rate);
+            }
+            people.push((id, b));
+        }
+        if let Some((auth, world)) = kept_cells {
+            self.authority.insert(who, auth);
+            self.world = Some(world);
+        }
+        self.notices.extend(people);
+        Ok(())
+    }
+}
+
+/// Block cells: a player's fill rate and burst (`FILL_CELLS_PER_MINUTE`, `MAX_FILL_CELLS`). The
+/// bucket is full again `burst / rate` seconds after its last take.
+fn cell_bucket() -> Kept {
+    let rate = FILL_CELLS_PER_MINUTE as f32 / 60.0;
+    Kept::new(Bucket::new(rate, MAX_FILL_CELLS as f32), f64::from(MAX_FILL_CELLS as f32) / f64::from(rate))
+}
+
+/// Notices: 2 a second to any one player, all scripts together (scripting.md, Limits). Its burst is
+/// 2, so it is full again 1 second after its last take.
+fn notice_bucket() -> Kept {
+    Kept::new(Bucket::new(2.0, 2.0), 1.0)
+}
+
+/// A `vox.after` call waiting for its due tick (scripting.md, The tick, item 1). Kept in the world
+/// only: a restart drops it, as the document says.
+pub(crate) struct ScriptAfter {
+    trigger: EntityId,
+    /// the script tick it is called at, or after
+    due: u64,
+    /// the enqueue sequence number: the second part of its order, and part of its seed
+    seq: u64,
+    /// the event's depth: one deeper than the call that asked for it
+    depth: u8,
+    /// the global function of the trigger's script to call (`vox.after`'s `fn`)
+    func: String,
+    arg: Option<script_host::Arg>,
+}
+
+/// What one call is made for: the trigger, the event's sequence number and depth, the function to
+/// call (`None`: the trigger's own) and the event.
+struct Call {
+    trigger: EntityId,
+    seq: u64,
+    depth: u8,
+    func: Option<String>,
+    event: script_host::Event,
 }
 
 impl script_host::Host for ScriptView<'_> {
@@ -8507,6 +8672,67 @@ impl script_host::Host for ScriptView<'_> {
             .collect();
         script_host::Scan { found, scanned: self.entities.map.len() as u64 }
     }
+
+    /// Phase one (scripting.md, Host API): the whole batch judged under `auth` by `check_batch`, over
+    /// the world's own state. The rate is asked by `spend`, so `rate_ok` says yes here.
+    fn judge(&self, auth: &vox_core::trigger::Authority, actions: &[vox_core::trigger::Action]) -> Result<(), (usize, vox_core::trigger::Denied)> {
+        let plots: Vec<vox_core::edit::PlotArea> = self.state.plots.iter().map(Plot::area).collect();
+        let block_defined = |name: &str| self.block_id(name).is_some_and(|id| self.state.block_defined(id));
+        // standing room reads any block but air as solid, as the entity judge does (`WorldState::judge`):
+        // glass and water count too, so standing room here is never looser than the server's own check
+        let ground = |c: vox_core::world::Cell| self.world.bounds.contains(c) && self.world.get(c) != 0;
+        let block_at = |c: vox_core::world::Cell| self.block_name(self.world.get(c)).unwrap_or("").to_owned();
+        let solid = |name: &str| self.block_id(name).is_some_and(|id| id != 0);
+        let prop = |id: vox_core::entity::EntityId| self.prop_spot(id);
+        let player = |id: u32| self.players.iter().find(|(p, _)| p.id == id).and_then(|(_, at)| *at);
+        let portal = |name: &str| self.entities.map.values().any(|(_, c)| matches!(c, Component::Portal(p) if p.name == name && self.state.portal_leads(p)));
+        let rate_ok = |_: &vox_core::trigger::Action| true;
+        let ctx = vox_core::trigger::ActionCtx {
+            bounds: self.world.bounds,
+            plots: &plots,
+            block_defined: &block_defined,
+            ground: &ground,
+            block_at: &block_at,
+            solid: &solid,
+            prop: &prop,
+            // a script's trigger is an entity, not bound to a prop, so a pack's reach fails closed
+            anchor: None,
+            player: &player,
+            portal: &portal,
+            box_trigger: self.boxed.is_some(),
+            rate_ok: &rate_ok,
+        };
+        vox_core::trigger::check_batch(auth, actions, &ctx)
+    }
+
+    /// Phase two: the rate asked once for a judged batch, all or none (`Denied::Rate` refuses it, and
+    /// charges nothing). A crowd notice (no player) is one for each player inside the box.
+    fn spend(&self, spend: &script_host::Spend) -> Result<(), vox_core::trigger::Denied> {
+        use vox_core::trigger::{Authority, Denied};
+        let who = match self.auth {
+            Authority::World => None,
+            Authority::Account(id) => Some(*id),
+            // a pack edits no blocks, so a judged batch from it has no cells to charge
+            Authority::Pack { .. } if spend.cells > 0 => return Err(Denied::NotAllowed),
+            Authority::Pack { .. } => None,
+        };
+        let mut to: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        for n in &spend.notices {
+            match n {
+                Some(id) => *to.entry(*id).or_insert(0) += 1,
+                None => {
+                    let Some((min, max)) = self.boxed else { return Err(Denied::NoPlayer) };
+                    for (p, at) in self.players {
+                        if at.is_some_and(|at| cell_in_box(at, min, max)) {
+                            *to.entry(p.id).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let now = self.state.started.elapsed().as_secs_f64();
+        self.state.script_buckets.borrow_mut().take(now, who, spend.cells, &to)
+    }
 }
 
 /// A prop as a script sees it: its position in blocks (the entity keeps 5 cm units).
@@ -8545,6 +8771,23 @@ fn script_failure(msg: &str) -> crate::scripting::Failure {
 }
 
 impl WorldState {
+    /// The block names by id: the packs' merged palette when packs are active (its holes are empty),
+    /// else the palette.
+    fn block_names(&self) -> &[String] {
+        self.packs.as_ref().map_or(self.cfg.palette.as_slice(), |p| p.merged.names.as_slice())
+    }
+
+    /// Whether a trip through this portal can go anywhere: its travel answer has a url, as a
+    /// `Through` reads it.
+    fn portal_leads(&self, p: &Portal) -> bool {
+        self.travel_of(p).is_some_and(|(url, _)| url.is_some())
+    }
+
+    /// The view a call of a trigger owned by `auth` reads, with the players it is given.
+    fn script_view<'a>(&'a self, auth: &'a vox_core::trigger::Authority, players: &'a [(script_host::PlayerInfo, Option<[f32; 3]>)], boxed: Option<([i32; 3], [i32; 3])>) -> ScriptView<'a> {
+        ScriptView { world: &self.world, state: self, players, entities: &self.entities, auth, tick: self.script_tick, time: self.script_time(), boxed }
+    }
+
     /// The players as scripts see them, by id, each with its checked position (None until one is
     /// known).
     fn script_players(&self) -> Vec<(script_host::PlayerInfo, Option<[f32; 3]>)> {
@@ -8582,7 +8825,12 @@ impl WorldState {
         if old.as_ref().map(|t| t.script) != new.as_ref().map(|t| t.script) {
             self.script_insts.remove(&id);
         }
-        self.script_carry.retain(|e| e.trigger != id);
+        // a queued enter or leave survives an edit that leaves an enabled box (the index keeps them
+        // too, since the players were already told); everything else queued for it was for what it was
+        let boxed = |t: &vox_core::trigger::Trigger| t.enabled && matches!(t.watch, vox_core::trigger::Watch::Box { .. });
+        let keeps = matches!((&old, &new), (Some(o), Some(n)) if boxed(o) && boxed(n));
+        self.script_carry.retain(|e| e.trigger != id || (keeps && matches!(e.fire, crate::triggers::Fire::Enter | crate::triggers::Fire::Leave)));
+        self.script_after.retain(|a| a.trigger != id);
         self.script_index.set_trigger(self.script_tick, id, new.as_ref());
         match new {
             Some(t) => {
@@ -8618,8 +8866,11 @@ impl WorldState {
     /// Checks a trigger's Put beyond its own values (scripting.md, Where it lives): its script is
     /// one the world holds, and the caps on triggers per zone, per world and on timers hold. `own`
     /// is the entity being replaced, which is not counted against itself.
-    fn check_trigger(&self, own: Option<EntityId>, component: &Component, t: &vox_core::trigger::Trigger) -> Result<(), EntityWhy> {
-        if self.scripts.script(&t.script).is_none() {
+    fn check_trigger(&self, own: Option<EntityId>, old: Option<&Component>, component: &Component, t: &vox_core::trigger::Trigger) -> Result<(), EntityWhy> {
+        // a pause (the same trigger with `enabled` turned off, and nothing else) names the script it
+        // already has, so the script is not checked again
+        let pause = matches!(old, Some(Component::Trigger(o)) if o.enabled && !t.enabled && vox_core::trigger::Trigger { enabled: false, ..o.clone() } == *t);
+        if !pause && self.scripts.script(&t.script).is_none() {
             return Err(EntityWhy::NoSuchScript);
         }
         let others: Vec<(&vox_core::trigger::Trigger, vox_format::ZoneKey)> = self
@@ -8669,9 +8920,8 @@ impl WorldState {
     /// deadline like a call does.
     fn script_load(&mut self, id: EntityId, t: &vox_core::trigger::Trigger, deadline: Instant) -> Result<(), crate::scripting::Failure> {
         let source = self.scripts.script(&t.script).ok_or_else(|| script_failure("no such script"))?;
-        let host = self.script_vm.lua().create_table().map_err(|e| script_failure(&e.to_string()))?;
         let hash: String = t.script.iter().map(|b| format!("{b:02x}")).collect();
-        let (inst, _) = crate::scripting::Instance::load(&self.script_vm, &hash, source, crate::scripting::CALL_POINTS, deadline, &host)?;
+        let (inst, _) = crate::scripting::Instance::load(&self.script_vm, &hash, source, crate::scripting::CALL_POINTS, deadline)?;
         self.script_insts.insert(id, (t.script, inst));
         Ok(())
     }
@@ -8702,70 +8952,110 @@ impl WorldState {
     /// failed). A refused call is not counted, since the deadline only defers it, unless it began
     /// with the whole tick to itself (`whole`).
     fn script_call(&mut self, ev: &crate::triggers::Event, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)], deadline: Instant, whole: bool) -> Option<bool> {
-        let id = ev.trigger;
+        // an event nothing raises yet (a use, a state change, a signal) has no call: None
+        let event = self.script_event(ev, players)?;
+        let call = Call { trigger: ev.trigger, seq: ev.seq, depth: ev.depth, func: None, event };
+        self.script_call_with(call, players, deadline, whole)
+    }
+
+    /// Calls `call`'s function of its trigger's instance (scripting.md, The call). The return is as
+    /// `script_call`'s: None when nothing ran, Some(true) when the deadline put the call back, and
+    /// Some(false) when a script ran (even if it failed).
+    fn script_call_with(&mut self, call: Call, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)], deadline: Instant, whole: bool) -> Option<bool> {
+        let id = call.trigger;
         let t = self.script_mirror.get(&id).filter(|t| t.enabled).cloned()?;
         let key = format!("e{}", id.0);
-        let event = self.script_event(ev, players)?;
         if self.scripts.script(&t.script).is_none() {
             // a restore can drop a script a trigger still names: the trigger fails, and its instance goes
             self.script_insts.remove(&id);
-            return Some(self.script_failed(id, &key, &t.name, script_failure("no such script"), whole));
+            return Some(self.script_failed(id, &key, script_failure("no such script"), whole));
         }
         if !self.script_insts.get(&id).is_some_and(|(hash, _)| *hash == t.script) {
             self.script_insts.remove(&id);
             if let Err(f) = self.script_load(id, &t, deadline) {
                 // a load is the first use of a script: if it ran out of the tick it is put back
                 // like a call, unless it began the tick (then it is a failure)
-                return Some(self.script_failed(id, &key, &t.name, f, whole));
+                return Some(self.script_failed(id, &key, f, whole));
             }
         }
         let stored = self.scripts.state(&key).map_or_else(|| "{}".to_owned(), |s| s.data.clone());
-        let view = ScriptView {
-            world: &self.world,
-            palette: &self.cfg.palette,
-            players,
-            entities: &self.entities,
-            tick: self.script_tick,
-            time: self.script_time(),
-            boxed: box_of(&t),
-        };
+        // whose rights judge the actions: the trigger's owner's, or the World's when nobody has changed it
+        let auth = t.owner.map_or(vox_core::trigger::Authority::World, vox_core::trigger::Authority::Account);
+        let view = self.script_view(&auth, players, box_of(&t));
         let input = script_host::Input {
-            func: &t.func,
+            func: call.func.as_deref().unwrap_or(&t.func),
             name: &t.name,
             key: &key,
             params: &t.params,
             state: &stored,
-            event: &event,
+            event: &call.event,
             sim_seed: self.sim_seed,
-            sequence: ev.seq,
+            sequence: call.seq,
+            auth: &auth,
+            queued: script_host::Queued {
+                trigger: self.script_after.iter().filter(|a| a.trigger == id).count(),
+                world: self.script_after.len(),
+            },
         };
         let (_, inst) = self.script_insts.get(&id)?;
         match script_host::call(inst, &self.script_vm, &view, &input, crate::scripting::CALL_POINTS, deadline) {
             Ok((done, _)) => {
-                // judging and applying actions is B10b4; until then a judged batch is dropped, noted
+                // applying actions is B10b4: until then a judged, spent batch is dropped, and counted
+                // for the log line a minute (script_step)
                 if !done.actions.is_empty() {
-                    eprintln!("trigger {}: {} action(s) dropped (applying actions is not wired yet)", t.name, done.actions.len());
+                    self.script_dropped_batches = self.script_dropped_batches.saturating_add(1);
                 }
                 if done.state != stored {
                     self.script_save(&key, Some(&done.state), None);
                 }
+                self.script_queue_after(id, &key, call.depth, done.after);
                 Some(false)
             }
-            Err(f) => Some(self.script_failed(id, &key, &t.name, f, whole)),
+            Err(f) => Some(self.script_failed(id, &key, f, whole)),
         }
+    }
+
+    /// Queues the `vox.after` calls a call asked for, each due after its delay in ticks (scripting.md,
+    /// The tick). Such a call is one event deeper than the call that asked. A call already at the
+    /// deepest depth may not ask: its requests are dropped and count as a failure of the trigger.
+    fn script_queue_after(&mut self, id: EntityId, key: &str, depth: u8, asked: Vec<script_host::After>) {
+        if asked.is_empty() {
+            return;
+        }
+        if depth >= crate::triggers::MAX_DEPTH {
+            let n = self.script_failures.entry(id).or_insert(0);
+            *n = n.saturating_add(1);
+            self.script_save(key, None, Some("an event chain went too deep"));
+            return;
+        }
+        for a in asked {
+            // 0.1 s is one tick (`TICKS_PER_SECOND`); a request is at least one tick away
+            let ticks = (a.seconds * crate::triggers::TICKS_PER_SECOND as f64).ceil().max(1.0) as u64;
+            let seq = self.script_after_next;
+            self.script_after_next += 1;
+            self.script_after.push(ScriptAfter { trigger: id, due: self.script_tick + ticks, seq, depth: depth + 1, func: a.func, arg: a.arg });
+        }
+    }
+
+    /// The index in `script_after` of the due call that is called first: the earliest due, then the
+    /// lowest sequence number.
+    fn script_after_due(&self, now: u64) -> Option<usize> {
+        self.script_after.iter().enumerate().filter(|(_, a)| a.due <= now).min_by_key(|(_, a)| (a.due, a.seq)).map(|(i, _)| i)
     }
 
     /// Records a failed call (scripting.md, Failure and switch-off): counted per trigger (B11a
     /// switches it off past the limit), its message kept as the trigger's last error, and logged.
     /// Returns true when the call is put back (the deadline refused it, and it did not begin the tick).
-    fn script_failed(&mut self, id: EntityId, key: &str, name: &str, f: crate::scripting::Failure, whole: bool) -> bool {
+    fn script_failed(&mut self, id: EntityId, key: &str, f: crate::scripting::Failure, whole: bool) -> bool {
         if matches!(f.kind, crate::scripting::FailureKind::Deadline) && !whole {
             return true;
         }
         let msg = f.to_string();
         let n = self.script_failures.entry(id).or_insert(0);
         *n = n.saturating_add(1);
-        eprintln!("trigger {name} failed: {msg}");
+        // counted and logged a minute (script_step), so a failing script cannot flood the log; the
+        // message is kept as the trigger's last error
+        self.script_failed_calls = self.script_failed_calls.saturating_add(1);
         self.script_save(key, None, Some(&msg));
         false
     }
@@ -8785,6 +9075,14 @@ impl WorldState {
             let dropped = self.script_index.take_dropped();
             if dropped > 0 {
                 eprintln!("{dropped} script event(s) refused by a cap in the last minute");
+            }
+            let failed = std::mem::take(&mut self.script_failed_calls);
+            if failed > 0 {
+                eprintln!("{failed} script call(s) failed in the last minute (each is kept as its trigger's last error)");
+            }
+            let dropped_batches = std::mem::take(&mut self.script_dropped_batches);
+            if dropped_batches > 0 {
+                eprintln!("{dropped_batches} script action batch(es) dropped in the last minute (applying actions is not wired yet)");
             }
             let unsaved = std::mem::take(&mut self.script_unsaved);
             if unsaved > 0 {
@@ -8817,6 +9115,30 @@ impl WorldState {
         let at: Vec<(u32, Option<[f32; 3]>)> = players.iter().map(|(p, at)| (p.id, *at)).collect();
         self.script_index.advance(now);
         self.script_index.scan_boxes(now, &at);
+        // the due `vox.after` calls go first (scripting.md, The tick, item 1). They share the call cap
+        // and the deadline with the index's events; one put back waits for the next tick, as they do
+        let mut calls = 0usize;
+        let mut stopped = false;
+        while let Some(i) = self.script_after_due(now) {
+            let a = self.script_after.remove(i);
+            if stopped || calls >= crate::triggers::MAX_CALLS_PER_TICK || Instant::now() >= deadline {
+                self.script_after.insert(i, a);
+                stopped = true;
+                break;
+            }
+            let whole = calls == 0;
+            let event = script_host::Event { kind: script_host::Kind::After, tick: now, player: None, prop: None, state: None, channel: None, arg: a.arg.clone() };
+            let call = Call { trigger: a.trigger, seq: a.seq, depth: a.depth, func: Some(a.func.clone()), event };
+            match self.script_call_with(call, players, deadline, whole) {
+                None => {}
+                Some(true) => {
+                    self.script_after.insert(i, a);
+                    stopped = true;
+                    break;
+                }
+                Some(false) => calls += 1,
+            }
+        }
         // what the last tick put back is called first, then what the index holds; the index hands
         // out no more than the call cap, so the carried list stays short
         let mut queue = std::mem::take(&mut self.script_carry);
@@ -8824,8 +9146,6 @@ impl WorldState {
             queue.extend(self.script_index.drain(now));
         }
         let mut carry = Vec::new();
-        let mut calls = 0usize;
-        let mut stopped = false;
         for ev in queue {
             if stopped || calls >= crate::triggers::MAX_CALLS_PER_TICK || Instant::now() >= deadline {
                 stopped = true;
@@ -8944,10 +9264,13 @@ mod script_index_tests {
     #[test]
     fn a_put_naming_no_script_is_refused() {
         let mut s = open(&db("no-script"));
-        let edit = |script| Edit::Put { entity: None, expect: None, component: Component::Trigger(trigger(script, vec![On::Enter])) };
-        assert!(matches!(s.judge(&edit([9; 16]), Role::Editor, None, None, None), Err(EntityWhy::NoSuchScript)));
+        // the editor who makes it is its owner (scripting.md, decision 8)
+        let edit = |script| Edit::Put { entity: None, expect: None, component: Component::Trigger(Trigger { owner: Some(1), ..trigger(script, vec![On::Enter]) }) };
+        // a signed-in editor, with the place in reach: the script is checked after the place and the rights
+        let at = Some([0.5, 3.0, 0.5]);
+        assert!(matches!(s.judge(&edit([9; 16]), Role::Editor, Some(1), at, None), Err(EntityWhy::NoSuchScript)));
         let hash = s.scripts.add_script(EVENTS_SRC.as_bytes()).unwrap();
-        assert!(!matches!(s.judge(&edit(hash), Role::Editor, None, None, None), Err(EntityWhy::NoSuchScript)));
+        assert!(!matches!(s.judge(&edit(hash), Role::Editor, Some(1), at, None), Err(EntityWhy::NoSuchScript)));
     }
 
     #[test]
@@ -9018,6 +9341,126 @@ mod script_index_tests {
         }
         assert_eq!(s.script_tick, 0, "the script tick moved with no trigger");
         assert!(s.script_insts.is_empty() && s.script_carry.is_empty());
+    }
+
+    #[test]
+    fn judge_refuses_an_account_edit_in_someone_elses_plot() {
+        use crate::script_host::Host;
+        use vox_core::trigger::{Action, Authority, Denied};
+        let mut s = open(&db("judge-plot"));
+        s.plots = vec![Plot { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![7] }];
+        let stone = vec![Action::SetBlock { cell: [1, 1, 1], name: "stone".into() }];
+        let (owner, other) = (Authority::Account(7), Authority::Account(8));
+        assert_eq!(s.script_view(&other, &[], None).judge(&other, &stone), Err((0, Denied::NotYours)));
+        assert_eq!(s.script_view(&owner, &[], None).judge(&owner, &stone), Ok(()));
+        // the World has no account, so every plot is someone else's to it; outside a plot it may edit
+        assert_eq!(s.script_view(&Authority::World, &[], None).judge(&Authority::World, &stone), Err((0, Denied::NotYours)));
+        let outside = vec![Action::SetBlock { cell: [20, 1, 20], name: "stone".into() }];
+        assert_eq!(s.script_view(&Authority::World, &[], None).judge(&Authority::World, &outside), Ok(()));
+    }
+
+    #[test]
+    fn spend_refuses_past_the_bucket_and_charges_nothing_on_refusal() {
+        use crate::script_host::{Host, Spend};
+        use vox_core::trigger::{Authority, Denied};
+        let s = open(&db("spend"));
+        let world = Authority::World;
+        let view = s.script_view(&world, &[], None);
+        // three notices to one player are past its two a second: the whole batch is refused
+        let greedy = Spend { cells: 10, notices: vec![Some(5), Some(5), Some(5)] };
+        assert_eq!(view.spend(&greedy), Err(Denied::Rate));
+        // the refused batch took none of its 10 cells, so a full fill's worth still fits
+        assert_eq!(view.spend(&Spend { cells: MAX_FILL_CELLS as u64, notices: vec![] }), Ok(()));
+        // nor any of its notices: the player still has both of the two a second
+        assert_eq!(view.spend(&Spend { cells: 0, notices: vec![Some(5), Some(5)] }), Ok(()));
+    }
+
+    /// A pack folder in the temp dir with one prop `crate` (one cell, colliding); returns the folder
+    /// and the prop's hash. The caller removes the folder.
+    fn one_prop_pack(tag: &str) -> (std::path::PathBuf, [u8; 16]) {
+        let folder = std::env::temp_dir().join(format!("vox-world-pack-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("props")).unwrap();
+        let def: vox_art::prop::PropDef = serde_json::from_str(
+            r#"{ "id": "crate", "name": "crate", "scale": "prop", "size": [4, 4, 4], "pivot": [1, 0, 1],
+                 "place": { "on": ["floor"], "footprint": [[0, 0]], "height": 2 }, "collide": "footprint", "palette_version": 1 }"#,
+        )
+        .unwrap();
+        let mut grid = vox_art::VoxelGrid::new(def.scale.scale(), def.size).unwrap();
+        grid.set([1, 0, 1], 1).unwrap();
+        let (bytes, hash) = vox_format::prop::PropBlob { def, grid }.encode().unwrap();
+        std::fs::write(folder.join("props").join(format!("{}.voxp", hash.hex())), bytes).unwrap();
+        let mut cat = vox_format::prop::Catalogue::default();
+        cat.props.insert("crate".to_string(), vox_format::prop::CatalogueEntry { hash, name: "crate".to_string(), tags: vec![] });
+        std::fs::write(folder.join("props/catalogue.json"), cat.encode().unwrap()).unwrap();
+        (folder, hash.0)
+    }
+
+    #[test]
+    fn only_pack_is_the_authoritys_own_pack_alone() {
+        use vox_core::entity::Prop;
+        use vox_core::trigger::Authority;
+        let (folder, hash) = one_prop_pack("only-pack");
+        let mut s = open(&db("only-pack"));
+        s.props = props::PropLibrary::load(std::path::Path::new("/no/such/props"));
+        s.props.add_pack("cave-stone", &folder);
+        let prop = Prop { prop: hash, at: [0, 0, 0], yaw: 0, variant: 0, state: 0, channel: None, text: None, owner: None };
+        let id = s.entities.put(1, 0, "p".into(), None, None, Component::Prop(prop)).unwrap();
+        let only = |s: &WorldState, auth: &Authority| s.script_view(auth, &[], None).prop_spot(id).unwrap().only_pack;
+        let cave = Authority::Pack { pack: "cave-stone".into() };
+        assert!(only(&s, &cave), "the one pack that defines the prop may watch it");
+        assert!(!only(&s, &Authority::Pack { pack: "sea-glass".into() }), "another pack may not");
+        assert!(!only(&s, &Authority::World));
+        assert!(!only(&s, &Authority::Account(7)));
+        // a second pack defining the same prop makes it no pack's alone
+        s.props.add_pack("sea-glass", &folder);
+        assert!(!only(&s, &cave), "two packs define it, so neither owns it");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_full_notice_map_frees_the_players_who_have_refilled() {
+        use vox_core::trigger::Denied;
+        let one = |id: u32| std::collections::BTreeMap::from([(id, 1u32)]);
+        let mut b = ScriptBuckets::default();
+        for id in 0..MAX_NOTICE_BUCKETS as u32 {
+            assert_eq!(b.take(0.0, None, 0, &one(id)), Ok(()));
+        }
+        assert_eq!(b.take(0.5, None, 0, &one(1000)), Err(Denied::Rate), "all of them still owe tokens");
+        assert_eq!(b.take(2.0, None, 0, &one(1000)), Ok(()), "a second later each holds its burst again");
+        assert!(b.notices.len() <= MAX_NOTICE_BUCKETS);
+    }
+
+    #[test]
+    fn a_full_authority_map_frees_the_authorities_that_have_refilled() {
+        use vox_core::trigger::Denied;
+        let none = std::collections::BTreeMap::new();
+        let mut b = ScriptBuckets::default();
+        for id in 0..MAX_SCRIPT_BUCKETS as u64 {
+            assert_eq!(b.take(0.0, Some(id), 1, &none), Ok(()));
+        }
+        assert_eq!(b.take(0.0, Some(9999), 1, &none), Err(Denied::Rate), "all of them still owe cells");
+        // a cell bucket refills its burst (64^3 cells) at FILL_CELLS_PER_MINUTE: about 60 seconds
+        assert_eq!(b.take(20.0, Some(9999), 1, &none), Err(Denied::Rate), "not yet refilled at 20 seconds");
+        assert_eq!(b.take(61.0, Some(9999), 1, &none), Ok(()), "after the refill time each holds its burst");
+    }
+
+    /// A script that asks for a call of `later` one tenth of a second on, and passes its argument on.
+    const AFTER_SRC: &str = "function on_event(ev, ctx)\n  if ev.kind == \"enter\" then\n    vox.after(0.1, \"later\", \"hi\")\n  end\nend\nfunction later(ev, ctx)\n  ctx.state.later = ev.arg\n  ctx.state.kind = ev.kind\nend\n";
+
+    #[test]
+    fn a_vox_after_call_runs_when_due() {
+        let mut s = open(&db("after"));
+        let hash = s.scripts.add_script(AFTER_SRC.as_bytes()).unwrap();
+        let id = put(&mut s, trigger(hash, vec![On::Enter]));
+        let _rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        s.script_step();
+        assert!(state_of(&s, id).get("later").is_none(), "the call ran before it was due");
+        assert_eq!(s.script_after.len(), 1, "the request is queued");
+        s.script_step();
+        assert_eq!(state_of(&s, id)["later"], "hi", "the call did not run when due");
+        assert_eq!(state_of(&s, id)["kind"], "after");
+        assert!(s.script_after.is_empty(), "a called request is taken off the queue");
     }
 }
 
@@ -9217,6 +9660,7 @@ mod persist_tests {
         let s = WorldState::open(cfg()).unwrap();
         assert_eq!(s.scripts.held(), vec![a], "a reopened world keeps the restored scripts");
     }
+
 }
 
 #[cfg(test)]

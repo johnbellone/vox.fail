@@ -189,8 +189,6 @@ impl PropLibrary {
     /// The one content pack that defines this hash, when the world's own catalogue does not and no
     /// other pack does. None otherwise, and for a hash nothing defines. A pack's trigger may watch
     /// only such a prop (content-packs.md, l).
-    // Nothing outside the tests asks yet: the triggers that watch a pack's props are not built.
-    #[allow(dead_code)]
     pub fn pack_only(&self, hash: &[u8; 16]) -> Option<&str> {
         let origins = self.origins.get(hash)?;
         if origins.base || origins.packs.len() != 1 {

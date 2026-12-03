@@ -900,6 +900,15 @@ struct WorldState {
     script_log_at: Instant,
     /// trigger states the store refused since the last log line (counted, logged a minute)
     script_unsaved: u64,
+    /// the rate buckets the scripts' block cells and notices draw on (world.rs, `ScriptBuckets`)
+    script_buckets: std::cell::RefCell<world::ScriptBuckets>,
+    /// the `vox.after` calls waiting for their due tick (world.rs, `ScriptAfter`), and the sequence
+    /// number the next one is given
+    script_after: Vec<world::ScriptAfter>,
+    script_after_next: u64,
+    /// refused calls and dropped action batches since the last log line (counted, logged a minute)
+    script_failed_calls: u64,
+    script_dropped_batches: u64,
     /// when the next sim tick is due (`sim_step` advances it by one tick at a time)
     sim_at: Instant,
     /// the seed the fire's dice are rolled from: the world's name, as the weather's is

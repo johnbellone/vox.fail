@@ -184,8 +184,8 @@ impl Vm {
         self.meter.points()
     }
 
-    /// The VM's Lua state, for the tables the host makes for it (the world's stand-in `vox` table
-    /// for `Instance::load`) and for the tests.
+    /// The VM's Lua state, for the tests.
+    #[cfg(test)]
     pub(crate) fn lua(&self) -> &Lua {
         &self.lua
     }
