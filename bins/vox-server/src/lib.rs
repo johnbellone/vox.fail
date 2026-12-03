@@ -103,6 +103,9 @@ const VOICE_BURST: f32 = 100.0;
 const HELLO_WITHIN: Duration = Duration::from_secs(10);
 /// Entity edits (`Put`, `Remove`) per second per player, and the burst allowed.
 const EDIT_RATE: f32 = 10.0;
+/// Uses of props (`ToServer::Use`) per second per player, and the burst allowed. A rate of its
+/// own, so a player spamming `Use` cannot drain their edit rate or flood the trigger queue.
+const USES_PER_SECOND: f32 = 4.0;
 /// Cells a player's box fills may touch per minute, on average (one full-size fill, 64 × 64 × 64,
 /// a minute); a small fill costs little of it and the bucket's burst is one full-size fill.
 pub(crate) const FILL_CELLS_PER_MINUTE: u32 = 262_144;
@@ -666,6 +669,8 @@ struct Player {
     edits: Bucket,
     /// cells of box fills they may still touch (`FILL_CELLS_PER_MINUTE`), a fill's cost in cells
     fill_cells: Bucket,
+    /// uses of props they may still make (`USES_PER_SECOND`)
+    uses: Bucket,
     /// the entity edit held while the directory answers on advanced rights (one at a time)
     pending: Option<Pending>,
     /// a box fill held while the directory answers on their rights (one at a time): its request

@@ -1429,12 +1429,13 @@ impl WorldState {
         let voice = Bucket::new(MAX_VOICE_PER_SECOND, VOICE_BURST);
         let edits = Bucket::new(EDIT_RATE, EDIT_RATE);
         let fill_cells = Bucket::new(FILL_CELLS_PER_MINUTE as f32 / 60.0, MAX_FILL_CELLS as f32);
+        let uses = Bucket::new(USES_PER_SECOND, USES_PER_SECOND);
         // the builds this account kept before it left, if it is signed in and left with some
         let kept = match account {
             Some(a) => self.take_away(a),
             None => VecDeque::new(),
         };
-        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None, joined_at: now, auto_sent: false, fell: false, struck_told: None, last_pose: None, velocity: [0.0; 3], prepared: HashMap::new() });
+        self.players.insert(conn, Player { id, name: name.clone(), avatar, tx, at: start, moves, corrected_at: -1.0, bucket, voice, account, reported_at: None, edits, fill_cells, uses, pending: None, pending_fill: None, kept, doors: HashMap::new(), interest, far, last_rights: None, joined_at: now, auto_sent: false, fell: false, struck_told: None, last_pose: None, velocity: [0.0; 3], prepared: HashMap::new() });
         // their rights, after the world (so after `Welcome`). A signed-in account whose role is not
         // known is asked of the directory now, so the answer (`editor_answer`) comes soon.
         let ask = account.filter(|&a| self.role_of(a).is_none());
@@ -4347,8 +4348,27 @@ impl WorldState {
         let mut lit_by: Option<([i32; 3], Option<u64>)> = None;
         match msg {
             ToServer::Hello { .. } | ToServer::Watch { .. } => {}
-            // using a prop (protocol 17) is not made yet: B10b2 fills this arm in
-            ToServer::Use { .. } => {}
+            // a player uses a prop they aim at (protocol 17). It must be within reach of where the
+            // player stands, as checked, and the player's own use rate must allow it; a refused Use
+            // is dropped with no reply, as there is nothing for the client to fix. Reach is judged
+            // first, so a far prop costs the player no token.
+            ToServer::Use { prop } => {
+                let spot = match self.entities.map.get(&prop) {
+                    Some((_, Component::Prop(q))) => Some(q.at.map(|c| c as f32 / vox_core::entity::PROP_UNITS_PER_BLOCK as f32)),
+                    _ => None,
+                };
+                let near = match (spot, p.at) {
+                    (Some(s), Some(a)) => {
+                        let eye = [a[0], a[1] + EYES, a[2]];
+                        let d2: f32 = (0..3).map(|i| (s[i] - eye[i]).powi(2)).sum();
+                        d2 <= REACH * REACH
+                    }
+                    _ => false,
+                };
+                if near && p.uses.take(now) {
+                    self.script_index.use_prop(self.script_tick, prop, p.id);
+                }
+            }
             ToServer::Put { id, entity, expect, component } => {
                 self.entity_edit(conn, id, Edit::Put { entity, expect, component });
             }
@@ -8926,7 +8946,7 @@ impl WorldState {
         Ok(())
     }
 
-    /// The event a call is made for, or None for a kind nothing raises yet (a use is B10b2, an
+    /// The event a call is made for, or None for a kind nothing raises yet (an
     /// action's signal and state change are B10b4). A player who has left is named from the last
     /// tick that saw them.
     fn script_event(&self, ev: &crate::triggers::Event, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)]) -> Option<script_host::Event> {
@@ -8937,13 +8957,19 @@ impl WorldState {
                 .map(|(p, _)| p.clone())
                 .or_else(|| self.script_seen.get(&id).cloned())
         };
+        // a use names the prop it was raised for: the trigger's own watch (its prop)
+        let prop = match (&ev.fire, self.script_mirror.get(&ev.trigger).map(|t| &t.watch)) {
+            (crate::triggers::Fire::Use, Some(vox_core::trigger::Watch::Prop { prop })) => Some(prop.0),
+            _ => None,
+        };
         let (kind, player) = match ev.fire {
             crate::triggers::Fire::Enter => (script_host::Kind::Enter, Some(who(ev.player?)?)),
             crate::triggers::Fire::Leave => (script_host::Kind::Leave, Some(who(ev.player?)?)),
             crate::triggers::Fire::Tick => (script_host::Kind::Tick, None),
-            crate::triggers::Fire::Use | crate::triggers::Fire::State { .. } | crate::triggers::Fire::Signal { .. } => return None,
+            crate::triggers::Fire::Use => (script_host::Kind::Use, Some(who(ev.player?)?)),
+            crate::triggers::Fire::State { .. } | crate::triggers::Fire::Signal { .. } => return None,
         };
-        Some(script_host::Event { kind, tick: self.script_tick, player, prop: None, state: None, channel: None, arg: None })
+        Some(script_host::Event { kind, tick: self.script_tick, player, prop, state: None, channel: None, arg: None })
     }
 
     /// Calls the trigger of `ev` (scripting.md, The call). Returns None when nothing ran (the
