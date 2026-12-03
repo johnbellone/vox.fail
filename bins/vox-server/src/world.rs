@@ -718,6 +718,7 @@ impl WorldState {
         if build_palette.is_none() {
             eprintln!("{}: Build is refused: vox-art does not take this world's block names (at most 255 blocks)", cfg.name);
         }
+        let block_ids = block_ids_of(names);
         let rules = sim::Rules::from_palette(names, required.as_ref().map_or(cfg.blocks_json.as_deref(), |a| Some(a.merged.blocks_json.as_str())));
         let sim_seed = name_seed(&cfg.name);
         // a fire that was burning when the world closed goes on: its states are woken here (the
@@ -851,7 +852,8 @@ impl WorldState {
             script_after: Vec::new(),
             script_after_next: 0,
             script_failed_calls: 0,
-            script_dropped_batches: 0,
+            script_unapplied: 0,
+            block_ids,
         };
         // the entities are the source of truth: where the stored settings differ from them, the
         // world takes the entities' (a change made while it was closed)
@@ -8471,11 +8473,7 @@ impl ScriptView<'_> {
 
     /// The id of the block called `name`: the inverse of `block_name`.
     fn block_id(&self, name: &str) -> Option<u16> {
-        if name == "air" {
-            return Some(0);
-        }
-        let i = self.state.block_names().iter().position(|n| !n.is_empty() && n == name)?;
-        u16::try_from(i + 1).ok()
+        self.state.block_of(name)
     }
 
     /// A prop as the judge sees it: its position in blocks, and whether only a pack defines it.
@@ -8785,6 +8783,33 @@ fn box_of(t: &vox_core::trigger::Trigger) -> Option<([i32; 3], [i32; 3])> {
     }
 }
 
+/// The player number of the edits a script makes. No real player has it, and it is neither a
+/// watcher's (`u32::MAX`) nor fire's (`wire::FIRE_PLAYER`), so a client never takes it for its own.
+const SCRIPT_PLAYER: u32 = u32::MAX - 2;
+
+/// The block ids by palette name, the first id for a name. A hole (an empty name) is no block.
+fn block_ids_of(names: &[String]) -> HashMap<String, u16> {
+    let mut ids = HashMap::new();
+    for (i, n) in names.iter().enumerate() {
+        if let (false, Ok(id)) = (n.is_empty(), u16::try_from(i + 1)) {
+            ids.entry(n.clone()).or_insert(id);
+        }
+    }
+    ids
+}
+
+/// A prop or channel state a script gave, as a prop's code: 0 to `MAX_PROP_CODE`, or none.
+fn prop_code(state: i64) -> Option<u8> {
+    u8::try_from(state).ok().filter(|s| *s <= vox_core::entity::MAX_PROP_CODE)
+}
+
+/// The cells of a fill's box, each with whether it gets the block (solid mode, as the judge reads
+/// them). A box that is not valid is refused.
+fn script_fill_cells(min: [i32; 3], max: [i32; 3]) -> Result<Vec<([i32; 3], bool)>, String> {
+    let (lo, hi) = vox_core::edit::fill_box(min, max).ok_or_else(|| "a fill's box is not valid".to_owned())?;
+    Ok(vox_core::edit::fill_cells(lo, hi, vox_core::edit::FillMode::Solid).collect())
+}
+
 /// A failure a call did not get to run into: a load that could not start, or no script.
 fn script_failure(msg: &str) -> crate::scripting::Failure {
     crate::scripting::Failure { kind: crate::scripting::FailureKind::Error(msg.to_owned()), gc: std::time::Duration::ZERO }
@@ -8946,10 +8971,17 @@ impl WorldState {
         Ok(())
     }
 
-    /// The event a call is made for, or None for a kind nothing raises yet (an
-    /// action's signal and state change are B10b4). A player who has left is named from the last
-    /// tick that saw them.
+    /// The event a call is made for, or None when it can't be made (a player who is gone and no
+    /// longer remembered). A player who has left is named from the last tick that saw them.
     fn script_event(&self, ev: &crate::triggers::Event, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)]) -> Option<script_host::Event> {
+        // a signal names the channel its trigger watches, and the state it was sent with
+        if let crate::triggers::Fire::Signal { state } = ev.fire {
+            let channel = match self.script_mirror.get(&ev.trigger).map(|t| &t.watch) {
+                Some(vox_core::trigger::Watch::Channel { channel }) => Some(*channel),
+                _ => None,
+            };
+            return Some(script_host::Event { kind: script_host::Kind::Signal, tick: self.script_tick, player: None, prop: None, state: u8::try_from(state).ok(), channel, arg: None });
+        }
         let who = |id: u32| {
             players
                 .iter()
@@ -8959,7 +8991,7 @@ impl WorldState {
         };
         // a use names the prop it was raised for: the trigger's own watch (its prop)
         let prop = match (&ev.fire, self.script_mirror.get(&ev.trigger).map(|t| &t.watch)) {
-            (crate::triggers::Fire::Use, Some(vox_core::trigger::Watch::Prop { prop })) => Some(prop.0),
+            (crate::triggers::Fire::Use | crate::triggers::Fire::State { .. }, Some(vox_core::trigger::Watch::Prop { prop })) => Some(prop.0),
             _ => None,
         };
         let (kind, player) = match ev.fire {
@@ -8967,7 +8999,12 @@ impl WorldState {
             crate::triggers::Fire::Leave => (script_host::Kind::Leave, Some(who(ev.player?)?)),
             crate::triggers::Fire::Tick => (script_host::Kind::Tick, None),
             crate::triggers::Fire::Use => (script_host::Kind::Use, Some(who(ev.player?)?)),
-            crate::triggers::Fire::State { .. } | crate::triggers::Fire::Signal { .. } => return None,
+            // a prop's state change names the state it changed to
+            crate::triggers::Fire::State { to, .. } => {
+                return Some(script_host::Event { kind: script_host::Kind::State, tick: self.script_tick, player: None, prop, state: Some(to), channel: None, arg: None });
+            }
+            // a signal was answered above
+            crate::triggers::Fire::Signal { .. } => return None,
         };
         Some(script_host::Event { kind, tick: self.script_tick, player, prop, state: None, channel: None, arg: None })
     }
@@ -8978,7 +9015,7 @@ impl WorldState {
     /// failed). A refused call is not counted, since the deadline only defers it, unless it began
     /// with the whole tick to itself (`whole`).
     fn script_call(&mut self, ev: &crate::triggers::Event, players: &[(script_host::PlayerInfo, Option<[f32; 3]>)], deadline: Instant, whole: bool) -> Option<bool> {
-        // an event nothing raises yet (a use, a state change, a signal) has no call: None
+        // an event nothing calls yet (a use, a prop's state change) has no call: None
         let event = self.script_event(ev, players)?;
         let call = Call { trigger: ev.trigger, seq: ev.seq, depth: ev.depth, func: None, event };
         self.script_call_with(call, players, deadline, whole)
@@ -9026,14 +9063,19 @@ impl WorldState {
         let (_, inst) = self.script_insts.get(&id)?;
         match script_host::call(inst, &self.script_vm, &view, &input, crate::scripting::CALL_POINTS, deadline) {
             Ok((done, _)) => {
-                // applying actions is B10b4: until then a judged, spent batch is dropped, and counted
-                // for the log line a minute (script_step)
-                if !done.actions.is_empty() {
-                    self.script_dropped_batches = self.script_dropped_batches.saturating_add(1);
+                // the call judged and spent its batch; the world's own checks are made again here, on
+                // the world as it is now, so a refusal applies nothing and fails the call (scripting.md, Apply).
+                // The rate the judge spent is not given back on a refusal: that is the conservative side.
+                if let Err(msg) = self.script_check_apply(&done.actions) {
+                    return Some(self.script_failed(id, &key, script_failure(&msg), whole));
                 }
                 if done.state != stored {
                     self.script_save(&key, Some(&done.state), None);
                 }
+                let inside: Vec<u32> = box_of(&t).map_or_else(Vec::new, |(min, max)| {
+                    players.iter().filter(|(_, at)| at.is_some_and(|at| cell_in_box(at, min, max))).map(|(p, _)| p.id).collect()
+                });
+                self.script_apply(id, &t.name, call.depth, &auth, &done.actions, &inside);
                 self.script_queue_after(id, &key, call.depth, done.after);
                 Some(false)
             }
@@ -9106,15 +9148,199 @@ impl WorldState {
             if failed > 0 {
                 eprintln!("{failed} script call(s) failed in the last minute (each is kept as its trigger's last error)");
             }
-            let dropped_batches = std::mem::take(&mut self.script_dropped_batches);
-            if dropped_batches > 0 {
-                eprintln!("{dropped_batches} script action batch(es) dropped in the last minute (applying actions is not wired yet)");
+            let unapplied = std::mem::take(&mut self.script_unapplied);
+            if unapplied > 0 {
+                eprintln!("{unapplied} script action(s) not applied in the last minute (move, doorway and objective actions are not wired yet)");
             }
             let unsaved = std::mem::take(&mut self.script_unsaved);
             if unsaved > 0 {
                 eprintln!("{unsaved} trigger state(s) not saved in the last minute: the state store refused them");
             }
         }
+    }
+
+    /// The id of the block called `name` in this world (`air` is 0), from the map built at open.
+    fn block_of(&self, name: &str) -> Option<u16> {
+        if name == "air" {
+            return Some(0);
+        }
+        self.block_ids.get(name).copied()
+    }
+
+    /// Checks a call's block and prop changes against the world as it is now, before any is applied
+    /// (scripting.md, Apply): the palette and bounds (`block_known`), a solid block where a prop
+    /// stands (`block_clear`), a prop that exists, a state in range. The batch's earlier block changes
+    /// are followed, so a cell is checked as the apply will find it; a cell that already holds its
+    /// block is not refused. Moves, doorways and objectives are left to their own bead (B10b5), so
+    /// they pass here.
+    fn script_check_apply(&self, actions: &[vox_core::trigger::Action]) -> Result<(), String> {
+        use vox_core::trigger::Action;
+        // the cells the batch has changed so far, as the apply will find them
+        let mut now: HashMap<[i32; 3], u16> = HashMap::new();
+        for a in actions {
+            match a {
+                Action::SetBlock { cell, name } => self.check_block_change(*cell, name, &mut now)?,
+                Action::Fill { min, max, name } => {
+                    for (cell, set) in script_fill_cells(*min, *max)? {
+                        if set {
+                            self.check_block_change(cell, name, &mut now)?;
+                        }
+                    }
+                }
+                Action::SetPropState { prop, state } => {
+                    if !matches!(self.entities.map.get(prop), Some((_, Component::Prop(_)))) {
+                        return Err(format!("prop {} is not in the world", prop.0));
+                    }
+                    prop_code(*state).ok_or_else(|| format!("prop state {state} is out of range"))?;
+                }
+                Action::ChannelSend { state, .. } => {
+                    prop_code(*state).ok_or_else(|| format!("channel state {state} is out of range"))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// One block change a script asks for, checked as `script_check_apply` says. `now` holds the
+    /// batch's earlier changes; a cell that already holds the block (after them) is no change.
+    fn check_block_change(&self, cell: [i32; 3], name: &str, now: &mut HashMap<[i32; 3], u16>) -> Result<(), String> {
+        let block = self.block_of(name).ok_or_else(|| format!("{name} is not a block of this world"))?;
+        let held = match now.get(&cell) {
+            Some(b) => Some(*b),
+            None if self.world.bounds.contains(cell) => Some(self.world.get(cell)),
+            None => None,
+        };
+        if held == Some(block) {
+            return Ok(());
+        }
+        self.block_known(cell, block).map_err(|why| format!("the block at {cell:?} is refused: {why:?}"))?;
+        self.block_clear(cell, block).map_err(|why| format!("the block at {cell:?} is refused: {why:?}"))?;
+        now.insert(cell, block);
+        Ok(())
+    }
+
+    /// Applies a judged, spent and checked batch in its order (scripting.md, Apply; B10b4). Blocks go
+    /// through `apply_block_edit` as the trigger's script (`script:<name>`, the owner's account, and
+    /// never `net.count`, which is the player's Authority accounting). Prop states and channel sends
+    /// go through the same path a prop's change takes and raise their events one deeper than the
+    /// call. Notices go to their players. Moves, doorways and objectives are not applied yet: they
+    /// are counted for the log line.
+    fn script_apply(&mut self, id: EntityId, trigger: &str, depth: u8, auth: &vox_core::trigger::Authority, actions: &[vox_core::trigger::Action], inside: &[u32]) {
+        use vox_core::trigger::{Action, Authority};
+        let account = match auth {
+            Authority::Account(a) => Some(*a),
+            Authority::World | Authority::Pack { .. } => None,
+        };
+        let by = format!("script:{trigger}");
+        let cause = crate::triggers::Cause::Call { raiser: id, depth };
+        for a in actions {
+            match a {
+                Action::SetBlock { cell, name } => self.script_set_block(*cell, name, &by, account),
+                Action::Fill { min, max, name } => {
+                    // checked by `script_check_apply`, so the box is valid
+                    if let Ok(cells) = script_fill_cells(*min, *max) {
+                        for (cell, set) in cells {
+                            if set {
+                                self.script_set_block(cell, name, &by, account);
+                            }
+                        }
+                    }
+                }
+                Action::SetPropState { prop, state } => {
+                    if let Some(code) = prop_code(*state) {
+                        self.script_set_prop(*prop, code, &by, account, cause);
+                    }
+                }
+                Action::ChannelSend { channel, state } => {
+                    if let Some(code) = prop_code(*state) {
+                        self.script_channel(*channel, code, *state, &by, account, cause);
+                    }
+                }
+                Action::Notice { text, player } => {
+                    // control characters are stripped, as the judge reads the text
+                    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+                    // with no player, the crowd inside the box (`inside`, empty for a trigger with no box)
+                    let to: &[u32] = match player {
+                        Some(p) => std::slice::from_ref(p),
+                        None => inside,
+                    };
+                    for &p in to {
+                        if let Some(tx) = self.players.values().find(|q| q.id == p).map(|q| q.tx.clone()) {
+                            let _ = Self::send_to(&tx, &ToClient::Notice { text: text.clone() });
+                        }
+                    }
+                }
+                Action::Move { .. } | Action::Through { .. } | Action::ObjectiveComplete { .. } | Action::ObjectiveReset => {
+                    self.script_unapplied = self.script_unapplied.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    /// One block a script changes. A cell that already holds the block is left alone. The change is
+    /// `apply_block_edit` without the player's counting, followed by what a broken block leaves
+    /// (`drop_unsupported`) and a fire block placed (`ignite_around`), as a player's edit is.
+    fn script_set_block(&mut self, cell: [i32; 3], name: &str, by: &str, account: Option<u64>) {
+        let Some(block) = self.block_of(name) else { return };
+        if self.world.bounds.contains(cell) && self.world.get(cell) == block {
+            return;
+        }
+        let editor = Editor { name: by.to_owned(), account, player: SCRIPT_PLAYER, request: 0 };
+        match self.apply_block_edit(cell, block, editor) {
+            Ok(fx) => {
+                if let Some((by, account, cell)) = fx.broke {
+                    self.drop_unsupported(&by, account, vec![cell]);
+                }
+                if let Some((cell, account)) = fx.lit_by {
+                    self.ignite_around(cell, account);
+                }
+            }
+            // `check_block_change` passed it, so this does not happen; the cell is left as it is
+            Err(why) => eprintln!("{}: a script's block at {cell:?} was refused after it was checked: {why:?}", self.cfg.name),
+        }
+    }
+
+    /// A prop's state, changed by a script. It is stored, versioned and broadcast as a `Put` of the
+    /// prop is (`commit_edit`), and the change raises `state` for the triggers watching the prop. No
+    /// change is no edit and no event.
+    fn script_set_prop(&mut self, prop: EntityId, state: u8, by: &str, account: Option<u64>, cause: crate::triggers::Cause) {
+        let old = match self.entities.map.get(&prop) {
+            Some((_, c @ Component::Prop(_))) => c.clone(),
+            _ => return,
+        };
+        let Component::Prop(p) = &old else { return };
+        let from = p.state;
+        if from == state {
+            return;
+        }
+        let component = Component::Prop(Prop { state, ..p.clone() });
+        let seq = self.seq + 1;
+        let Some(id) = self.entities.put(seq, now_unix(), by.to_owned(), account, Some(prop), component.clone()) else { return };
+        self.seq = seq;
+        self.props.index_change(id, Some(&old), Some(&component));
+        self.script_sync(id);
+        self.snap_changed.extend([entities::zone_key(&old), entities::zone_key(&component)]);
+        self.broadcast_entities(vec![EntityChange { seq, entity: id, component: Some(component) }]);
+        self.script_index.prop_state(self.script_tick, prop, from, state, cause);
+    }
+
+    /// `vox.channel.send`: every prop on `channel` takes `state` (the switch rule, props.md), then the
+    /// channel's `signal` events are raised, one deeper than the call.
+    fn script_channel(&mut self, channel: u16, code: u8, state: i64, by: &str, account: Option<u64>, cause: crate::triggers::Cause) {
+        let props: Vec<EntityId> = self
+            .entities
+            .map
+            .iter()
+            .filter_map(|(id, (_, c))| match c {
+                Component::Prop(p) if p.channel == Some(channel) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for id in props {
+            self.script_set_prop(id, code, by, account, cause);
+        }
+        self.script_index.signal(self.script_tick, channel, state, cause);
     }
 
     /// Keeps the players a `leave` can still be named by (`script_event`): everyone present now,
@@ -9272,6 +9498,43 @@ mod script_index_tests {
         s.flush().unwrap();
         drop(s);
         assert_eq!(state_of(&open(&path), id), serde_json::json!({"last": "enter", "n": 1}), "the state did not survive a reopen");
+    }
+
+    /// Sets stone at (1, 1, 1), inside the trigger's box: the one edit the judge tests.
+    const SET_STONE_SRC: &str = "function on_event(ev, ctx)\n  vox.blocks.set(1, 1, 1, \"stone\")\nend\n";
+
+    #[test]
+    fn a_script_edit_in_someone_elses_plot_is_refused_and_applies_nothing() {
+        let path = db("plot-refused");
+        let mut s = open(&path);
+        s.plots = vec![Plot { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![7] }];
+        let hash = s.scripts.add_script(SET_STONE_SRC.as_bytes()).unwrap();
+        let mut t = trigger(hash, vec![On::Enter]);
+        t.owner = Some(8);
+        let id = put(&mut s, t);
+        let _rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        let seq = s.seq;
+        s.script_step();
+        assert_eq!(s.script_failures.get(&id), Some(&1), "the judge refuses the call");
+        assert_eq!(s.world.get([1, 1, 1]), 0, "a refused call applies nothing");
+        assert_eq!(s.seq, seq, "no edit was made");
+    }
+
+    #[test]
+    fn a_script_edit_by_a_builder_is_logged_as_the_script_and_not_counted() {
+        let path = db("builder-edit");
+        let mut s = open(&path);
+        s.plots = vec![Plot { x0: 0, z0: 0, x1: 10, z1: 10, builders: vec![7] }];
+        let hash = s.scripts.add_script(SET_STONE_SRC.as_bytes()).unwrap();
+        let mut t = trigger(hash, vec![On::Enter]);
+        t.owner = Some(7);
+        put(&mut s, t);
+        let _rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        s.script_step();
+        assert_eq!(s.world.get([1, 1, 1]), 2, "the stone is set");
+        let (_, _, name, account, cell, old, block) = s.log.last().unwrap().clone();
+        assert_eq!((name.as_str(), account, cell, old, block), ("script:gate", Some(7), [1, 1, 1], 0, 2));
+        assert_eq!(s.net.get(7), 0, "a script's edit is not the player's Authority count");
     }
 
     #[test]
@@ -9487,6 +9750,107 @@ mod script_index_tests {
         assert_eq!(state_of(&s, id)["later"], "hi", "the call did not run when due");
         assert_eq!(state_of(&s, id)["kind"], "after");
         assert!(s.script_after.is_empty(), "a called request is taken off the queue");
+    }
+
+    /// The first cell near the origin that a solid block may take as far as the world is concerned,
+    /// but where a colliding prop stands (`block_clear`), or None.
+    fn cell_under_prop(s: &WorldState) -> Option<[i32; 3]> {
+        (-2..4).flat_map(|x| (0..4).flat_map(move |y| (-2..4).map(move |z| [x, y, z]))).find(|c| s.block_known(*c, 2).is_ok() && s.block_clear(*c, 2).is_err())
+    }
+
+    /// Everything waiting in a player's channel, the entity batches' changes only.
+    fn entity_changes(rx: &mut mpsc::Receiver<Message>) -> Vec<EntityChange> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            let Message::Binary(b) = m else { continue };
+            if let ToClient::Entities(batch) = vox_core::wire::decode(&b).unwrap() {
+                out.extend(batch);
+            }
+        }
+        out
+    }
+
+    /// A prop of the test pack, put and indexed as an edit puts it. The folder is the caller's to remove.
+    fn put_prop(s: &mut WorldState, tag: &str) -> (std::path::PathBuf, EntityId) {
+        use vox_core::entity::Prop;
+        let (folder, hash) = one_prop_pack(tag);
+        s.props = props::PropLibrary::load(std::path::Path::new("/no/such/props"));
+        s.props.add_pack("cave-stone", &folder);
+        let prop = Component::Prop(Prop { prop: hash, at: [0, 0, 0], yaw: 0, variant: 0, state: 0, channel: None, text: None, owner: None });
+        let id = s.entities.put(1, 0, "p".into(), None, None, prop.clone()).unwrap();
+        s.props.index_change(id, None, Some(&prop));
+        (folder, id)
+    }
+
+    #[test]
+    fn a_refused_script_batch_applies_nothing_and_fails_the_call() {
+        let mut s = open(&db("refused-batch"));
+        let (folder, _) = put_prop(&mut s, "refused-batch");
+        let blocked = cell_under_prop(&s).expect("the prop covers a cell");
+        // the first two cells are free; the third is under the prop, so the whole batch is refused
+        let src = format!(
+            "function on_event(ev, ctx)\n  vox.blocks.set(8, 1, 8, \"stone\")\n  vox.blocks.set(8, 2, 8, \"stone\")\n  vox.blocks.set({}, {}, {}, \"stone\")\nend\n",
+            blocked[0], blocked[1], blocked[2]
+        );
+        let hash = s.scripts.add_script(src.as_bytes()).unwrap();
+        let id = put(&mut s, trigger(hash, vec![On::Enter]));
+        let _rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        let seq = s.seq;
+        s.script_step();
+        assert_eq!(s.script_failures.get(&id), Some(&1), "the world's check refuses the call");
+        let err = s.scripts.state(&format!("e{}", id.0)).and_then(|t| t.last_error.clone()).unwrap_or_default();
+        assert!(err.contains("refused"), "the failure is the block check: {err}");
+        assert_eq!(s.world.get([8, 1, 8]), 0, "an earlier block of the batch was applied");
+        assert_eq!(s.world.get([8, 2, 8]), 0, "an earlier block of the batch was applied");
+        assert_eq!(s.world.get(blocked), 0, "the refused block was applied");
+        assert_eq!(s.seq, seq, "an edit was made");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_script_sets_a_prop_state_and_it_is_broadcast() {
+        let mut s = open(&db("set-state"));
+        let (folder, pid) = put_prop(&mut s, "set-state");
+        let src = format!("function on_event(ev, ctx)\n  vox.props.set_state({}, 3)\nend\n", pid.0);
+        let hash = s.scripts.add_script(src.as_bytes()).unwrap();
+        let id = put(&mut s, trigger(hash, vec![On::Enter]));
+        let mut rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        // the join's own snapshot is not the change under test
+        let _ = entity_changes(&mut rx);
+        let seq = s.seq;
+        s.script_step();
+        assert_eq!(s.script_failures.get(&id), None, "the call failed");
+        assert_eq!(s.seq, seq + 1, "the state change is one edit");
+        assert!(matches!(s.entities.map.get(&pid), Some((_, Component::Prop(p))) if p.state == 3), "the prop's state did not change");
+        let sent = entity_changes(&mut rx);
+        assert!(sent.iter().any(|c| c.entity == pid && matches!(&c.component, Some(Component::Prop(p)) if p.state == 3)), "the new state was not broadcast");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_signal_chain_stops_at_the_deepest_depth() {
+        let mut s = open(&db("signal-depth"));
+        // each call sends on the channel it listens to: the chain goes one deeper each call
+        let src = "function on_event(ev, ctx)\n  ctx.state.n = (ctx.state.n or 0) + 1\n  vox.channel.send(3, 1)\nend\n";
+        let hash = s.scripts.add_script(src.as_bytes()).unwrap();
+        let t = Trigger {
+            name: "loop".into(),
+            watch: Watch::Channel { channel: 3 },
+            on: vec![On::Signal],
+            script: hash,
+            func: "on_event".into(),
+            params: "{}".into(),
+            owner: None,
+            enabled: true,
+            off: None,
+        };
+        let id = put(&mut s, t);
+        s.script_index.signal(s.script_tick, 3, 1, crate::triggers::Cause::Fact);
+        for _ in 0..12 {
+            s.script_step();
+        }
+        assert_eq!(state_of(&s, id)["n"], 5, "the calls at depths 0 to 4 ran, and the one past the deepest did not");
+        assert_eq!(s.script_failures.get(&id), Some(&1), "the raise past the deepest depth is the raiser's failure");
     }
 }
 

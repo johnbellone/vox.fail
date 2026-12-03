@@ -26,73 +26,55 @@ use crate::scripting::{Failure, Instance, Outcome, Points, Vm, freeze_deep};
 use crate::sim::mix;
 
 /// Cells a call may read in all, every count added up (scripting.md, Budgets and caps).
-#[allow(dead_code)]
 pub(crate) const MAX_CELLS: u64 = 65_536;
 
 /// Cells per point a `count` charges (scripting.md, Budgets and caps).
-#[allow(dead_code)]
 const CELLS_PER_POINT: u64 = 256;
 
 /// Entities per point a search charges, for the entities it scanned (scripting.md, Budgets).
-#[allow(dead_code)]
 const ENTITIES_PER_POINT: u64 = 16;
 
 /// Most players or props one read returns (scripting.md, Host API).
-#[allow(dead_code)]
 const MAX_RESULTS: usize = 64;
 
 /// Most blocks from the centre a search reaches: `in_blocks(32.0)` (32 m), scripting.md.
-#[allow(dead_code)]
 const MAX_RADIUS: f64 = 128.0;
 
 /// Largest `hi - lo` that `vox.random.int` takes (scripting.md, Host API).
-#[allow(dead_code)]
 const MAX_SPAN: i128 = 1 << 31;
 
 /// The largest whole number a script may pass: 2^53, where every whole number is exact as a Luau
 /// number.
-#[allow(dead_code)]
 const MAX_WHOLE: f64 = 9_007_199_254_740_992.0;
 
 /// The same bound for an integer value (`Value::Integer`), so a Rust-made integer is held to it too.
-#[allow(dead_code)]
 const MAX_WHOLE_INT: i64 = 1 << 53;
 
 /// Most actions one call may buffer, `vox.after` included (scripting.md, Limits: 32 a call).
-#[allow(dead_code)]
 const MAX_ACTIONS: usize = 32;
 
 /// Most block cells one call may ask to set: a `set` is one cell, a `fill` its box (scripting.md:
 /// "block cells 512"). It must be the same as `MAX_FILL_CALL`, the judge's own cap on a fill.
-#[allow(dead_code)]
 pub(crate) const MAX_BLOCK_CELLS: u64 = 512;
 const _: () = assert!(MAX_BLOCK_CELLS as i64 == MAX_FILL_CALL);
 
 /// Most `vox.log` lines one call keeps, and the most characters of each (scripting.md, Limits).
-#[allow(dead_code)]
 const MAX_LOG_LINES: usize = 8;
-#[allow(dead_code)]
 const MAX_LOG_CHARS: usize = 200;
 
 /// `vox.after`'s delay, in seconds (scripting.md, Host API: 0.1 to 3600).
-#[allow(dead_code)]
 const MIN_AFTER_S: f64 = 0.1;
-#[allow(dead_code)]
 const MAX_AFTER_S: f64 = 3600.0;
 
 /// Most bytes of `vox.after`'s string argument (scripting.md, Host API).
-#[allow(dead_code)]
 const MAX_AFTER_ARG: usize = 64;
 
 /// Most `vox.after` calls pending for one trigger, and for one world (scripting.md, Limits).
-#[allow(dead_code)]
 pub(crate) const MAX_AFTER_TRIGGER: usize = 8;
-#[allow(dead_code)]
 pub(crate) const MAX_AFTER_WORLD: usize = 256;
 
 /// A player as a script sees one: no account id (scripting.md, The call). `at` is in blocks.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct PlayerInfo {
     pub(crate) id: u32,
     pub(crate) name: String,
@@ -101,7 +83,6 @@ pub(crate) struct PlayerInfo {
 
 /// A prop as a script sees one (`vox.props.get`, `vox.props.find`). `at` is in blocks.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct PropInfo {
     pub(crate) id: u32,
     pub(crate) state: u8,
@@ -112,7 +93,6 @@ pub(crate) struct PropInfo {
 
 /// What a search found, and how many entities it looked at: the search is charged by the latter.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct Scan<T> {
     pub(crate) found: Vec<T>,
     pub(crate) scanned: u64,
@@ -120,7 +100,6 @@ pub(crate) struct Scan<T> {
 
 /// `vox.props.find`'s filter once checked: a channel, and a sphere (centre and radius in blocks).
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct PropFilter {
     pub(crate) channel: Option<u16>,
     pub(crate) near: Option<([f64; 3], f64)>,
@@ -129,7 +108,6 @@ pub(crate) struct PropFilter {
 /// The world, as a call may read it (scripting.md, Host API). The world implements it; the
 /// reads are the only way a script sees the world, and the call holds it read-only. Positions are
 /// in blocks. A search returns at most what the caller caps, sorted by id by the caller.
-#[allow(dead_code)]
 pub(crate) trait Host {
     /// The script tick (`vox.world.tick()`).
     fn tick(&self) -> u64;
@@ -161,7 +139,6 @@ pub(crate) trait Host {
 
 /// What a judged batch asks of the rate limits, summed over the batch (see `Host::spend`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct Spend {
     /// the block cells the batch changes (a cell that already holds the block is not one)
     pub(crate) cells: u64,
@@ -171,11 +148,13 @@ pub(crate) struct Spend {
 
 /// What a trigger is called for (scripting.md, `ev.kind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum Kind {
     Enter,
     Leave,
+    // use and state events are not called yet (the world does not call them), so nothing builds these
+    #[allow(dead_code)]
     Use,
+    #[allow(dead_code)]
     State,
     Signal,
     Tick,
@@ -183,7 +162,6 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    #[allow(dead_code)]
     fn as_str(self) -> &'static str {
         match self {
             Kind::Enter => "enter",
@@ -199,7 +177,6 @@ impl Kind {
 
 /// `ev.arg`: a boolean, a number or a string (`vox.after`'s argument, scripting.md).
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) enum Arg {
     Bool(bool),
     Number(f64),
@@ -208,7 +185,6 @@ pub(crate) enum Arg {
 
 /// One event a call is made for: `ev` in the script (scripting.md, The call).
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct Event {
     pub(crate) kind: Kind,
     pub(crate) tick: u64,
@@ -223,7 +199,6 @@ pub(crate) struct Event {
 /// saved state (both JSON object text), the event, and the seed's other inputs: the world's
 /// `sim_seed` and the event's enqueue sequence number (scripting.md, Determinism).
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) struct Input<'a> {
     pub(crate) func: &'a str,
     pub(crate) name: &'a str,
@@ -241,7 +216,6 @@ pub(crate) struct Input<'a> {
 
 /// The `vox.after` calls the caller's queue already holds (scripting.md, Limits).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct Queued {
     pub(crate) trigger: usize,
     pub(crate) world: usize,
@@ -249,7 +223,6 @@ pub(crate) struct Queued {
 
 /// A `vox.after` request, for the caller to queue with its due time (scripting.md, Host API).
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct After {
     /// the delay in seconds, 0.1 to 3600
     pub(crate) seconds: f64,
@@ -262,7 +235,6 @@ pub(crate) struct After {
 /// caller applies them; a call that fails hands back nothing), its `vox.after` requests and its
 /// `vox.log` lines, and the state it leaves, checked, as JSON text.
 #[derive(Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct Done {
     pub(crate) actions: Vec<Action>,
     pub(crate) after: Vec<After>,
@@ -274,7 +246,6 @@ pub(crate) struct Done {
 /// of the trigger key, the script tick and the event's sequence number, folded through `mix` one
 /// after another as `sim::roll` folds its inputs. A zero state never moves, so it becomes a fixed
 /// non-zero one.
-#[allow(dead_code)]
 pub(crate) fn seed(sim_seed: u32, key: &str, tick: u64, sequence: u64) -> u64 {
     let mut h = mix(u64::from(sim_seed));
     h = mix(h ^ key_hash(key));
@@ -284,7 +255,6 @@ pub(crate) fn seed(sim_seed: u32, key: &str, tick: u64, sequence: u64) -> u64 {
 }
 
 /// A hash of a trigger key: its length, then each byte through `mix`.
-#[allow(dead_code)]
 fn key_hash(key: &str) -> u64 {
     let mut h = mix(key.len() as u64);
     for b in key.bytes() {
@@ -294,7 +264,6 @@ fn key_hash(key: &str) -> u64 {
 }
 
 /// The next value of xorshift64*, the generator behind `vox.random` (scripting.md, Determinism).
-#[allow(dead_code)]
 fn next_u64(state: &std::cell::Cell<u64>) -> u64 {
     let mut x = state.get();
     x ^= x >> 12;
@@ -307,7 +276,6 @@ fn next_u64(state: &std::cell::Cell<u64>) -> u64 {
 /// What the functions of one call share: the host, the run's points, the generator, the cells
 /// read so far, the block cells asked to change, what the queue holds, and what the call has
 /// asked for: its actions, its `vox.after` requests and its log lines.
-#[allow(dead_code)]
 struct Call<'a> {
     host: &'a dyn Host,
     points: Points<'a>,
@@ -325,7 +293,6 @@ struct Call<'a> {
 /// it, on success and on failure. On success the state is read back and checked, and the actions
 /// judged and their rate asked, while the budget is still armed. Nothing is applied here: a call
 /// that fails hands back no actions, and the caller applies `Done.actions` only on `Ok`.
-#[allow(dead_code)]
 pub(crate) fn call(
     inst: &Instance,
     vm: &Vm,
@@ -382,7 +349,6 @@ pub(crate) fn call(
 
 /// Sets (or removes) `vox` in the instance's environment. The environment is frozen, so its own
 /// read-only flag is cleared for the write and set again, and nothing else's is touched.
-#[allow(dead_code)]
 fn set_vox(env: &Table, vox: Value) -> mlua::Result<()> {
     env.set_readonly(false);
     let set = env.raw_set("vox", vox);
@@ -392,7 +358,6 @@ fn set_vox(env: &Table, vox: Value) -> mlua::Result<()> {
 
 /// Phase one for a call's actions: the host judges the whole batch, then asks the rate once for
 /// it. The first refusal fails the call, and the message names that action's function.
-#[allow(dead_code)]
 fn judge_and_spend(host: &dyn Host, auth: &Authority, actions: &[Action]) -> mlua::Result<()> {
     if let Err((i, why)) = host.judge(auth, actions) {
         let what = actions.get(i).map_or("vox", describe);
@@ -404,7 +369,6 @@ fn judge_and_spend(host: &dyn Host, auth: &Authority, actions: &[Action]) -> mlu
 
 /// What a judged batch asks of the rate: the block cells it changes, judged in order over the
 /// call's own earlier changes (as `check_batch` does), and the player of each notice.
-#[allow(dead_code)]
 fn spend_of(host: &dyn Host, actions: &[Action]) -> Spend {
     let mut spend = Spend::default();
     let mut pending: HashMap<Cell, String> = HashMap::new();
@@ -430,7 +394,6 @@ fn spend_of(host: &dyn Host, actions: &[Action]) -> Spend {
 }
 
 /// Counts one cell a batch would change, unless it already holds the block by then.
-#[allow(dead_code)]
 fn set_change(
     host: &dyn Host,
     pending: &mut HashMap<Cell, String>,
@@ -446,7 +409,6 @@ fn set_change(
 }
 
 /// The function a judged action came from, for a refusal's message.
-#[allow(dead_code)]
 fn describe(a: &Action) -> &'static str {
     match a {
         Action::SetBlock { .. } => "vox.blocks.set",
@@ -463,7 +425,6 @@ fn describe(a: &Action) -> &'static str {
 
 /// The caps every action shares: 32 a call, `vox.after` included. Asked before an action is
 /// buffered, so an action past the cap fails the call (scripting.md, Limits).
-#[allow(dead_code)]
 fn room(call: &Call<'_>, what: &str) -> mlua::Result<()> {
     if call.actions.borrow().len() + call.after.borrow().len() >= MAX_ACTIONS {
         return Err(refused(what, "more than 32 actions in one call"));
@@ -472,7 +433,6 @@ fn room(call: &Call<'_>, what: &str) -> mlua::Result<()> {
 }
 
 /// Buffers one action, after the caps for it: the room, and 4 notices, moves or doorways a call.
-#[allow(dead_code)]
 fn buffer(call: &Call<'_>, what: &str, a: Action) -> mlua::Result<()> {
     room(call, what)?;
     if matches!(
@@ -496,7 +456,6 @@ fn buffer(call: &Call<'_>, what: &str, a: Action) -> mlua::Result<()> {
 }
 
 /// Charges `n` block cells against the call's 512, before the action that asks for them.
-#[allow(dead_code)]
 fn block_cells(call: &Call<'_>, what: &str, n: u64) -> mlua::Result<()> {
     let total = call.block_cells.get().saturating_add(n);
     if total > MAX_BLOCK_CELLS {
@@ -507,14 +466,12 @@ fn block_cells(call: &Call<'_>, what: &str, n: u64) -> mlua::Result<()> {
 }
 
 /// A refusal: the message names the function, so the script's error says which call failed.
-#[allow(dead_code)]
 fn refused(what: &str, why: &str) -> mlua::Error {
     mlua::Error::runtime(format!("{what}: {why}"))
 }
 
 /// A table argument that a script gave: refused when it has a metatable, so that no script code
 /// runs from reading it (scripting.md, "Rust reads script tables raw").
-#[allow(dead_code)]
 fn plain(t: &Table, what: &str) -> mlua::Result<()> {
     if t.metatable().is_some() {
         return Err(refused(what, "a table with a metatable"));
@@ -523,7 +480,6 @@ fn plain(t: &Table, what: &str) -> mlua::Result<()> {
 }
 
 /// The table in `v`, which must be a plain table.
-#[allow(dead_code)]
 fn table_arg(v: &Value, what: &str) -> mlua::Result<Table> {
     let Value::Table(t) = v else {
         return Err(refused(what, "expected a table"));
@@ -533,7 +489,6 @@ fn table_arg(v: &Value, what: &str) -> mlua::Result<Table> {
 }
 
 /// A real number: a finite number, not a string.
-#[allow(dead_code)]
 fn real(v: &Value, what: &str) -> mlua::Result<f64> {
     let x = match v {
         Value::Number(n) => *n,
@@ -547,7 +502,6 @@ fn real(v: &Value, what: &str) -> mlua::Result<f64> {
 }
 
 /// A whole number, up to 2^53 in size.
-#[allow(dead_code)]
 fn whole(v: &Value, what: &str) -> mlua::Result<i64> {
     match v {
         Value::Integer(i) if (-MAX_WHOLE_INT..=MAX_WHOLE_INT).contains(i) => Ok(*i),
@@ -559,19 +513,16 @@ fn whole(v: &Value, what: &str) -> mlua::Result<i64> {
 }
 
 /// A whole number of blocks, as one axis of a `Cell`.
-#[allow(dead_code)]
 fn axis(v: &Value, what: &str) -> mlua::Result<i32> {
     i32::try_from(whole(v, what)?).map_err(|_| refused(what, "a whole number of blocks"))
 }
 
 /// A `Cell` from three values, each a whole number of blocks.
-#[allow(dead_code)]
 fn cell3(x: &Value, y: &Value, z: &Value, what: &str) -> mlua::Result<Cell> {
     Ok([axis(x, what)?, axis(y, what)?, axis(z, what)?])
 }
 
 /// A `Cell` from a script's `{ x, y, z }` table, read raw.
-#[allow(dead_code)]
 fn cell_arg(v: &Value, what: &str) -> mlua::Result<Cell> {
     let t = table_arg(v, what)?;
     cell3(
@@ -583,7 +534,6 @@ fn cell_arg(v: &Value, what: &str) -> mlua::Result<Cell> {
 }
 
 /// A `Vec3` from a script's `{ x, y, z }` table, read raw, as finite numbers.
-#[allow(dead_code)]
 fn vec3_arg(v: &Value, what: &str) -> mlua::Result<[f64; 3]> {
     let t = table_arg(v, what)?;
     Ok([
@@ -594,7 +544,6 @@ fn vec3_arg(v: &Value, what: &str) -> mlua::Result<[f64; 3]> {
 }
 
 /// A search radius in blocks: from 0 to `MAX_RADIUS`.
-#[allow(dead_code)]
 fn radius_arg(v: &Value, what: &str) -> mlua::Result<f64> {
     let r = real(v, what)?;
     if !(0.0..=MAX_RADIUS).contains(&r) {
@@ -604,22 +553,19 @@ fn radius_arg(v: &Value, what: &str) -> mlua::Result<f64> {
 }
 
 /// An id: a whole number from 0 to 2^32 - 1.
-#[allow(dead_code)]
 fn id_arg(v: &Value, what: &str) -> mlua::Result<u32> {
     u32::try_from(whole(v, what)?).map_err(|_| refused(what, "an id from 0 to 4294967295"))
 }
 
 /// A channel: a whole number from 0 to 65535.
-#[allow(dead_code)]
 fn channel_arg(v: &Value, what: &str) -> mlua::Result<u16> {
     u16::try_from(whole(v, what)?).map_err(|_| refused(what, "a channel from 0 to 65535"))
 }
 
-/// A string argument, read as text.
-#[allow(dead_code)]
 /// The longest string an action takes (in bytes).
 const MAX_NAME_ARG: usize = 1024;
 
+/// A string argument, read as text.
 fn name_arg(v: &Value, what: &str) -> mlua::Result<String> {
     let Value::String(s) = v else {
         return Err(refused(what, "expected a string"));
@@ -637,7 +583,6 @@ fn name_arg(v: &Value, what: &str) -> mlua::Result<String> {
 
 /// The number of cells in the box `lo..=hi`, or `None` when it is empty (on some axis `hi` is
 /// below `lo`). The product saturates: a box that big is refused by the cap anyway.
-#[allow(dead_code)]
 fn box_cells(lo: Cell, hi: Cell) -> Option<u64> {
     let mut n: u64 = 1;
     for (l, h) in lo.iter().zip(hi.iter()) {
@@ -652,7 +597,6 @@ fn box_cells(lo: Cell, hi: Cell) -> Option<u64> {
 
 /// The `vox` table for one call: its functions are made in `scope`, so they expire when the
 /// scope ends (a kept reference fails on the next call). It is frozen as it is made.
-#[allow(dead_code)]
 fn vox_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -747,7 +691,6 @@ fn vox_table<'s, 'e: 's>(
 }
 
 /// `vox.channel`: `send`.
-#[allow(dead_code)]
 fn channel_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -765,7 +708,6 @@ fn channel_table<'s, 'e: 's>(
 }
 
 /// `vox.objective`: `complete` and `reset`.
-#[allow(dead_code)]
 fn objective_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -789,7 +731,6 @@ fn objective_table<'s, 'e: 's>(
 }
 
 /// `vox.blocks`: `get` and `count`.
-#[allow(dead_code)]
 fn blocks_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -858,7 +799,6 @@ fn blocks_table<'s, 'e: 's>(
 }
 
 /// `vox.players`: `inside` and `near`.
-#[allow(dead_code)]
 fn players_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -907,7 +847,6 @@ fn players_table<'s, 'e: 's>(
 }
 
 /// `vox.props`: `get` and `find`.
-#[allow(dead_code)]
 fn props_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -967,7 +906,6 @@ fn props_table<'s, 'e: 's>(
 }
 
 /// `vox.world`: `tick` and `time_of_day`.
-#[allow(dead_code)]
 fn world_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -982,7 +920,6 @@ fn world_table<'s, 'e: 's>(
 }
 
 /// `vox.random`: `float` and `int`, from the call's seeded generator.
-#[allow(dead_code)]
 fn random_table<'s, 'e: 's>(
     lua: &Lua,
     scope: &'s Scope<'s, 'e>,
@@ -1016,7 +953,6 @@ fn random_table<'s, 'e: 's>(
 }
 
 /// A player's table: `{ id, name, x, y, z }`, with no account id (scripting.md, The call).
-#[allow(dead_code)]
 fn player_table(lua: &Lua, p: &PlayerInfo) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.raw_set("id", f64::from(p.id))?;
@@ -1028,7 +964,6 @@ fn player_table(lua: &Lua, p: &PlayerInfo) -> mlua::Result<Table> {
 }
 
 /// A prop's table: `{ id, state, variant, channel?, x, y, z }` (`vox.props.get`).
-#[allow(dead_code)]
 fn prop_table(lua: &Lua, p: &PropInfo) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.raw_set("id", f64::from(p.id))?;
@@ -1045,7 +980,6 @@ fn prop_table(lua: &Lua, p: &PropInfo) -> mlua::Result<Table> {
 
 /// A list of players, sorted by id and cut to `MAX_RESULTS`, as an array table. The sort makes
 /// the answer the same whatever order the host gave them in.
-#[allow(dead_code)]
 fn players_out(lua: &Lua, mut found: Vec<PlayerInfo>) -> mlua::Result<Table> {
     found.sort_by_key(|p| p.id);
     found.truncate(MAX_RESULTS);
@@ -1057,7 +991,6 @@ fn players_out(lua: &Lua, mut found: Vec<PlayerInfo>) -> mlua::Result<Table> {
 }
 
 /// A list of props, sorted by id and cut to `MAX_RESULTS`, as an array table.
-#[allow(dead_code)]
 fn props_out(lua: &Lua, mut found: Vec<PropInfo>) -> mlua::Result<Table> {
     found.sort_by_key(|p| p.id);
     found.truncate(MAX_RESULTS);
@@ -1069,7 +1002,6 @@ fn props_out(lua: &Lua, mut found: Vec<PropInfo>) -> mlua::Result<Table> {
 }
 
 /// The `ev` table: `{ kind, tick, player?, prop?, state?, channel?, arg? }`, frozen.
-#[allow(dead_code)]
 fn event_table(lua: &Lua, e: &Event) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.raw_set("kind", e.kind.as_str())?;
@@ -1099,7 +1031,6 @@ fn event_table(lua: &Lua, e: &Event) -> mlua::Result<Table> {
 /// The `ctx` table: `{ trigger, params (frozen), state }`, with `ctx` itself frozen and `state`
 /// left writable. Returns `ctx` and `state`. The params and the state are checked first; the
 /// state is copied from its saved JSON.
-#[allow(dead_code)]
 fn ctx_table(lua: &Lua, input: &Input<'_>) -> mlua::Result<(Table, Table)> {
     check_params(input.params).map_err(|why| match why {
         EntityWhy::TooBig => refused("ctx.params", "too big"),
@@ -1139,7 +1070,6 @@ fn ctx_table(lua: &Lua, input: &Input<'_>) -> mlua::Result<(Table, Table)> {
 }
 
 /// A JSON value as a Luau value: objects and arrays as tables (arrays from 1), `null` as nil.
-#[allow(dead_code)]
 fn json_value(lua: &Lua, v: &serde_json::Value) -> mlua::Result<Value> {
     Ok(match v {
         serde_json::Value::Null => Value::Nil,
@@ -1167,7 +1097,6 @@ fn json_value(lua: &Lua, v: &serde_json::Value) -> mlua::Result<Value> {
 /// metatable, a nested table, a non-string key or a value that is not a number, boolean or string
 /// is refused, and so is anything `check_state_json` refuses. At most 33 keys are read: the 33rd
 /// is the refusal, so a huge state costs no more than the cap.
-#[allow(dead_code)]
 fn read_state(state: &Table) -> mlua::Result<String> {
     plain(state, "ctx.state")?;
     let mut map = serde_json::Map::new();
