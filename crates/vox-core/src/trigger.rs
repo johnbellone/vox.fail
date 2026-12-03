@@ -7,10 +7,12 @@
 //! As with the other entities, the variant order of [`Watch`] and [`On`] is part of the format:
 //! add new ones at the end.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::edit::PlotArea;
-use crate::entity::{EntityId, EntityWhy, MAX_NAME, strip_control, text};
+use crate::edit::{FillMode, PlotArea, fill_box, fill_cells, standing_room};
+use crate::entity::{EntityId, EntityWhy, MAX_NAME, MAX_PROP_CODE, MAX_PROP_TEXT, strip_control, text};
 use crate::world::{Bounds, Cell};
 
 /// Most characters in a script's function name (its first character plus 31 more).
@@ -290,6 +292,7 @@ pub struct PropSpot {
 
 /// What judging an action reads. The caller gathers it from the world; nothing here does I/O or
 /// reads a clock, so the judge stays pure and wasm-safe (as `edit::Ctx` does).
+#[derive(Clone, Copy)]
 pub struct ActionCtx<'a> {
     /// the blocks a world may use: lo inclusive, hi exclusive
     pub bounds: Bounds,
@@ -299,6 +302,12 @@ pub struct ActionCtx<'a> {
     pub block_defined: &'a dyn Fn(&str) -> bool,
     /// whether a cell is solid (see `edit::standing_room`)
     pub ground: &'a dyn Fn(Cell) -> bool,
+    /// the name of the block at a cell inside the bounds; the caller answers from the world. A
+    /// block edit that asks for the block already there is no change, so it is not refused.
+    pub block_at: &'a dyn Fn(Cell) -> String,
+    /// whether a block name is solid: a move's standing room reads the ground through it, so a
+    /// block set earlier in the same call counts
+    pub solid: &'a dyn Fn(&str) -> bool,
     /// a prop by id, or `None` if there is no such prop
     pub prop: &'a dyn Fn(EntityId) -> Option<PropSpot>,
     /// the trigger's own bound prop's position: a Pack's 16 m rule is measured from it. `None`
@@ -310,7 +319,9 @@ pub struct ActionCtx<'a> {
     pub portal: &'a dyn Fn(&str) -> bool,
     /// whether the trigger is a box trigger (its notices with no player go to the players inside)
     pub box_trigger: bool,
-    /// whether the rate limits have room for this action now (the caller's buckets)
+    /// whether the rate limits have room for this action now (the caller's buckets). Asked only
+    /// of an action that would change a cell or send a notice; a fill's action carries its whole
+    /// box, so the caller counts the cells it would change itself.
     pub rate_ok: &'a dyn Fn(&Action) -> bool,
 }
 
@@ -346,6 +357,9 @@ pub enum Denied {
     Name,
     /// the rate limit (notices, block cells) has no room now
     Rate,
+    /// more than one call may hold: a fill past [`MAX_FILL_CALL`] cells, or more than
+    /// [`MAX_PER_CALL`] notices, moves or throughs in one call
+    TooBig,
 }
 
 impl std::fmt::Display for Denied {
@@ -366,6 +380,7 @@ impl std::fmt::Display for Denied {
             Denied::NoPlayer => "no such player",
             Denied::Name => "name too long",
             Denied::Rate => "rate limit",
+            Denied::TooBig => "too big for one call",
         };
         f.write_str(why)
     }
@@ -373,6 +388,229 @@ impl std::fmt::Display for Denied {
 
 /// How far a script may move a player from where the player is: 128 m, held in blocks.
 pub const MAX_MOVE: f32 = crate::in_blocks(128.0);
+/// How far a pack's trigger reaches from its bound prop: 16 m, held in blocks.
+pub const PACK_REACH: f32 = crate::in_blocks(16.0);
+/// Most cells one `vox.blocks.fill` may touch (scripting.md: "at most 512 cells a call").
+pub const MAX_FILL_CALL: i64 = 512;
+/// Most notices, moves or throughs one call may make (scripting.md: "4 a call").
+pub const MAX_PER_CALL: usize = 4;
+
+/// Judges one action under an authority (scripting.md, Authority and the Host API). Nothing is
+/// applied. The build switch is not in [`ActionCtx`], so it is never consulted: a world that stops
+/// players building still lets its own scripts rebuild it.
+pub fn check_action(auth: &Authority, a: &Action, w: &ActionCtx) -> Result<(), Denied> {
+    let pack = matches!(auth, Authority::Pack { .. });
+    // a plot is someone else's unless the account builds in it; the World has no account, so every
+    // plot is someone else's (the same `claimed` rule the server uses for a player's edit)
+    let account = match auth {
+        Authority::Account(id) => Some(*id),
+        Authority::World | Authority::Pack { .. } => None,
+    };
+    match a {
+        Action::SetBlock { cell, name } => {
+            if pack {
+                return Err(Denied::NotAllowed);
+            }
+            if judge_cell(account, *cell, name, w)? && !(w.rate_ok)(a) {
+                return Err(Denied::Rate);
+            }
+            Ok(())
+        }
+        Action::Fill { min, max, name } => {
+            if pack {
+                return Err(Denied::NotAllowed);
+            }
+            let (lo, hi) = fill_box(*min, *max).ok_or(Denied::TooBig)?;
+            let cells: i64 = (0..3).map(|i| i64::from(hi[i]) - i64::from(lo[i]) + 1).product();
+            if cells > MAX_FILL_CALL {
+                return Err(Denied::TooBig);
+            }
+            // a cell that already holds the block is skipped, not refused, so a fill over part
+            // of a box that is already built still passes
+            let mut changed = false;
+            for (cell, _) in fill_cells(lo, hi, FillMode::Solid) {
+                changed |= judge_cell(account, cell, name, w)?;
+            }
+            if changed && !(w.rate_ok)(a) {
+                return Err(Denied::Rate);
+            }
+            Ok(())
+        }
+        Action::SetPropState { prop, state } => {
+            let spot = (w.prop)(*prop).ok_or(Denied::NoProp)?;
+            // a pack changes only props whose hash its own pack defines
+            if pack && !spot.only_pack {
+                return Err(Denied::NoProp);
+            }
+            check_code(*state)?;
+            if pack {
+                near_anchor(w, spot.at)?;
+            }
+            Ok(())
+        }
+        Action::ChannelSend { state, .. } => {
+            if pack {
+                return Err(Denied::NotAllowed);
+            }
+            check_code(*state)
+        }
+        Action::Notice { text: raw, player } => {
+            // control characters are stripped before the length is judged, as the notice is shown
+            let body = strip_control(raw);
+            if body.is_empty() || body.chars().count() > MAX_PROP_TEXT {
+                return Err(Denied::Text);
+            }
+            match player {
+                Some(p) => {
+                    let feet = (w.player)(*p).ok_or(Denied::NoPlayer)?;
+                    if pack {
+                        near_anchor(w, feet)?;
+                    }
+                }
+                // with no player, only a box trigger has a crowd inside it to speak to
+                None => {
+                    if pack || !w.box_trigger {
+                        return Err(Denied::NoPlayer);
+                    }
+                }
+            }
+            if !(w.rate_ok)(a) {
+                return Err(Denied::Rate);
+            }
+            Ok(())
+        }
+        Action::Move { player, at } => {
+            if pack {
+                return Err(Denied::NotAllowed);
+            }
+            let feet = (w.player)(*player).ok_or(Denied::NoPlayer)?;
+            if !at.iter().all(|v| v.is_finite()) {
+                return Err(Denied::NotFinite);
+            }
+            let cell = [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32];
+            if !w.bounds.contains(cell) {
+                return Err(Denied::Outside);
+            }
+            standing_room(w.ground, *at).map_err(|_| Denied::Blocked)?;
+            if dist2(feet, *at) > MAX_MOVE * MAX_MOVE {
+                return Err(Denied::TooFar);
+            }
+            Ok(())
+        }
+        Action::Through { player, portal } => {
+            if pack {
+                return Err(Denied::NotAllowed);
+            }
+            if (w.player)(*player).is_none() {
+                return Err(Denied::NoPlayer);
+            }
+            if !(w.portal)(portal.as_str()) {
+                return Err(Denied::NoPortal);
+            }
+            Ok(())
+        }
+        Action::ObjectiveComplete { name } => {
+            if pack {
+                return Err(Denied::NotAllowed);
+            }
+            if name.as_ref().is_some_and(|n| n.chars().count() > MAX_NAME) {
+                return Err(Denied::Name);
+            }
+            Ok(())
+        }
+        Action::ObjectiveReset => {
+            if pack {
+                return Err(Denied::NotAllowed);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Judges a whole call's actions, in order, as the two-phase rule says (scripting.md, Host API):
+/// each is judged against the start state plus the earlier actions of the call, and a refusal
+/// anywhere refuses the call, with the index of the first refused action. Nothing is applied here;
+/// the caller applies the actions only on `Ok`.
+pub fn check_batch(auth: &Authority, actions: &[Action], w: &ActionCtx) -> Result<(), (usize, Denied)> {
+    // the block changes the earlier actions would make; later actions see them as applied
+    let mut pending: HashMap<Cell, String> = HashMap::new();
+    let (mut notices, mut moves, mut throughs) = (0usize, 0usize, 0usize);
+    for (i, a) in actions.iter().enumerate() {
+        {
+            let block_at = |c: Cell| pending.get(&c).cloned().unwrap_or_else(|| (w.block_at)(c));
+            let ground = |c: Cell| pending.get(&c).map_or_else(|| (w.ground)(c), |n| (w.solid)(n.as_str()));
+            let ctx = ActionCtx { block_at: &block_at, ground: &ground, ..*w };
+            check_action(auth, a, &ctx).map_err(|d| (i, d))?;
+        }
+        let per_call = match a {
+            Action::Notice { .. } => Some(&mut notices),
+            Action::Move { .. } => Some(&mut moves),
+            Action::Through { .. } => Some(&mut throughs),
+            _ => None,
+        };
+        if let Some(n) = per_call {
+            *n += 1;
+            if *n > MAX_PER_CALL {
+                return Err((i, Denied::TooBig));
+            }
+        }
+        match a {
+            Action::SetBlock { cell, name } => {
+                pending.insert(*cell, name.clone());
+            }
+            Action::Fill { min, max, name } => {
+                if let Some((lo, hi)) = fill_box(*min, *max) {
+                    for (cell, _) in fill_cells(lo, hi, FillMode::Solid) {
+                        pending.insert(cell, name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Judges one cell of a block edit: `Ok(false)` when the cell already holds the block (no change,
+/// which is no refusal: `World::check`'s `Why::NoChange`), `Ok(true)` when it would change.
+fn judge_cell(account: Option<u64>, cell: Cell, name: &str, w: &ActionCtx) -> Result<bool, Denied> {
+    if !w.bounds.contains(cell) {
+        return Err(Denied::Outside);
+    }
+    if !(w.block_defined)(name) {
+        return Err(Denied::Undefined);
+    }
+    if (w.block_at)(cell) == name {
+        return Ok(false);
+    }
+    let theirs = w
+        .plots
+        .iter()
+        .any(|p| p.holds(cell[0], cell[2]) && !account.is_some_and(|a| p.builders.contains(&a)));
+    if theirs {
+        return Err(Denied::NotYours);
+    }
+    Ok(true)
+}
+
+/// A pack's reach: within [`PACK_REACH`] of its bound prop. A trigger with no bound prop reaches
+/// nothing, so it fails closed.
+fn near_anchor(w: &ActionCtx, at: [f32; 3]) -> Result<(), Denied> {
+    match w.anchor {
+        Some(anchor) if dist2(anchor, at) <= PACK_REACH * PACK_REACH => Ok(()),
+        _ => Err(Denied::TooFar),
+    }
+}
+
+/// Squared distance between two points, in blocks.
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
+}
+
+/// A prop state or channel state must be 0 to [`MAX_PROP_CODE`].
+fn check_code(state: i64) -> Result<(), Denied> {
+    if (0..=i64::from(MAX_PROP_CODE)).contains(&state) { Ok(()) } else { Err(Denied::BadState) }
+}
 
 #[cfg(test)]
 mod tests {
@@ -588,12 +826,289 @@ mod tests {
         let reasons = [
             Denied::NotAllowed, Denied::Outside, Denied::NotFinite, Denied::Undefined, Denied::NotYours,
             Denied::NoProp, Denied::BadState, Denied::TooFar, Denied::Blocked, Denied::NoPortal,
-            Denied::Text, Denied::NoPlayer, Denied::Name, Denied::Rate,
+            Denied::Text, Denied::NoPlayer, Denied::Name, Denied::Rate, Denied::TooBig,
         ];
         for r in reasons {
             assert!(!r.to_string().is_empty());
         }
         assert_eq!(Denied::Rate.to_string(), "rate limit");
         assert_eq!(Action::ObjectiveReset, Action::ObjectiveReset);
+    }
+
+    /// A world for the judge's tests: stone at y 0, air above, all in bounds. One plot (x and z 0
+    /// to 15) that account 7 builds in. Prop 1 is the base's; prop 2 is the pack's alone; prop 3 is
+    /// the pack's and 98 blocks from prop 2. Player 1 stands at (8, 1, 8) and player 2 at (-400, 1,
+    /// 8). The portal "door" leads somewhere. Block names: stone, air, glass; lava is not defined.
+    fn judge<R>(anchor: Option<[f32; 3]>, box_trigger: bool, rate: bool, f: impl FnOnce(&ActionCtx) -> R) -> R {
+        let plots = [PlotArea { x0: 0, z0: 0, x1: 16, z1: 16, builders: vec![7] }];
+        let block_defined = |n: &str| matches!(n, "stone" | "air" | "glass");
+        let block_at = |c: Cell| String::from(if c[1] == 0 { "stone" } else { "air" });
+        let ground = |c: Cell| c[1] == 0;
+        let solid = |n: &str| n == "stone";
+        let prop = |id: EntityId| match id.0 {
+            1 => Some(PropSpot { at: [2.0, 1.0, 2.0], only_pack: false }),
+            2 => Some(PropSpot { at: [2.0, 1.0, 2.0], only_pack: true }),
+            3 => Some(PropSpot { at: [100.0, 1.0, 2.0], only_pack: true }),
+            _ => None,
+        };
+        let player = |p: u32| match p {
+            1 => Some([8.0, 1.0, 8.0]),
+            2 => Some([-400.0, 1.0, 8.0]),
+            _ => None,
+        };
+        let portal = |name: &str| name == "door";
+        let rate_ok = |_: &Action| rate;
+        let ctx = ActionCtx {
+            bounds: Bounds::default(),
+            plots: &plots[..],
+            block_defined: &block_defined,
+            block_at: &block_at,
+            ground: &ground,
+            solid: &solid,
+            prop: &prop,
+            anchor,
+            player: &player,
+            portal: &portal,
+            box_trigger,
+            rate_ok: &rate_ok,
+        };
+        f(&ctx)
+    }
+
+    /// One action under a plain world: a box trigger, rates with room, no bound prop.
+    fn check(auth: &Authority, a: &Action) -> Result<(), Denied> {
+        judge(None, true, true, |c| check_action(auth, a, c))
+    }
+
+    fn check_in(auth: &Authority, a: &Action, anchor: Option<[f32; 3]>, box_trigger: bool, rate: bool) -> Result<(), Denied> {
+        judge(anchor, box_trigger, rate, |c| check_action(auth, a, c))
+    }
+
+    fn batch(auth: &Authority, actions: &[Action]) -> Result<(), (usize, Denied)> {
+        judge(None, true, true, |c| check_batch(auth, actions, c))
+    }
+
+    fn set(cell: Cell, name: &str) -> Action {
+        Action::SetBlock { cell, name: name.into() }
+    }
+
+    fn fill(min: Cell, max: Cell, name: &str) -> Action {
+        Action::Fill { min, max, name: name.into() }
+    }
+
+    fn notice(text: &str, player: Option<u32>) -> Action {
+        Action::Notice { text: text.into(), player }
+    }
+
+    fn mv(player: u32, at: [f32; 3]) -> Action {
+        Action::Move { player, at }
+    }
+
+    #[test]
+    fn trigger_check_action_each_row_under_each_authority() {
+        // the pack's anchor is the prop at (2, 1, 2); every row is judged with a box trigger
+        let anchor = Some([2.0, 1.0, 2.0]);
+        let auths = [Authority::World, Authority::Account(7), Authority::Account(8), Authority::Pack { pack: "bell".into() }];
+        let rows: Vec<(Action, [Result<(), Denied>; 4])> = vec![
+            // blocks: outside every plot, World and both accounts may; a pack may not
+            (set([20, 1, 20], "glass"), [Ok(()), Ok(()), Ok(()), Err(Denied::NotAllowed)]),
+            (fill([20, 1, 20], [21, 1, 21], "glass"), [Ok(()), Ok(()), Ok(()), Err(Denied::NotAllowed)]),
+            // inside plot 7: the World has no account, so every plot is someone else's
+            (set([3, 1, 3], "glass"), [Err(Denied::NotYours), Ok(()), Err(Denied::NotYours), Err(Denied::NotAllowed)]),
+            // props: the base's prop is not a pack's to change; the pack's own prop is
+            (Action::SetPropState { prop: EntityId(1), state: 3 }, [Ok(()), Ok(()), Ok(()), Err(Denied::NoProp)]),
+            (Action::SetPropState { prop: EntityId(2), state: 3 }, [Ok(()), Ok(()), Ok(()), Ok(())]),
+            (Action::ChannelSend { channel: 4, state: 3 }, [Ok(()), Ok(()), Ok(()), Err(Denied::NotAllowed)]),
+            (notice("hi", Some(1)), [Ok(()), Ok(()), Ok(()), Ok(())]),
+            (mv(1, [9.5, 1.0, 9.5]), [Ok(()), Ok(()), Ok(()), Err(Denied::NotAllowed)]),
+            (Action::Through { player: 1, portal: "door".into() }, [Ok(()), Ok(()), Ok(()), Err(Denied::NotAllowed)]),
+            (Action::ObjectiveComplete { name: None }, [Ok(()), Ok(()), Ok(()), Err(Denied::NotAllowed)]),
+            (Action::ObjectiveReset, [Ok(()), Ok(()), Ok(()), Err(Denied::NotAllowed)]),
+        ];
+        for (a, expect) in &rows {
+            for (auth, want) in auths.iter().zip(expect) {
+                let got = judge(anchor, true, true, |c| check_action(auth, a, c));
+                assert_eq!(&got, want, "{a:?} under {auth:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn trigger_check_action_block_refusals_and_no_change() {
+        // outside the world, an undefined name, and a plot that is not the account's
+        assert_eq!(check(&Authority::World, &set([600, 1, 0], "glass")), Err(Denied::Outside));
+        assert_eq!(check(&Authority::World, &set([20, 1, 20], "lava")), Err(Denied::Undefined));
+        assert_eq!(check(&Authority::Account(7), &set([20, 1, 20], "lava")), Err(Denied::Undefined));
+        assert_eq!(check(&Authority::Account(8), &set([3, 1, 3], "glass")), Err(Denied::NotYours));
+        // a cell that already holds the block is not a refusal, even in someone else's plot
+        assert_eq!(check(&Authority::Account(8), &set([3, 0, 3], "stone")), Ok(()));
+        assert_eq!(check(&Authority::World, &set([20, 0, 20], "stone")), Ok(()));
+        // the rate limit: a change needs room, no change does not
+        assert_eq!(check_in(&Authority::World, &set([20, 1, 20], "glass"), None, true, false), Err(Denied::Rate));
+        assert_eq!(check_in(&Authority::World, &set([20, 0, 20], "stone"), None, true, false), Ok(()));
+        // a notice's rate is the same room
+        assert_eq!(check_in(&Authority::World, &notice("hi", Some(1)), None, true, false), Err(Denied::Rate));
+    }
+
+    #[test]
+    fn trigger_check_action_fill_skips_unchanged_cells_and_caps_the_box() {
+        // a fill of what is already there changes nothing: it passes even in someone else's plot
+        assert_eq!(check(&Authority::Account(8), &fill([0, 0, 0], [1, 0, 1], "stone")), Ok(()));
+        // a fill that changes a cell in that plot is refused; the same fill passes for its builder
+        assert_eq!(check(&Authority::Account(8), &fill([0, 0, 0], [1, 1, 1], "glass")), Err(Denied::NotYours));
+        assert_eq!(check(&Authority::Account(7), &fill([0, 0, 0], [1, 1, 1], "glass")), Ok(()));
+        // the rate is asked once, and only when a cell would change
+        assert_eq!(check_in(&Authority::Account(7), &fill([0, 0, 0], [1, 1, 1], "glass"), None, true, false), Err(Denied::Rate));
+        assert_eq!(check_in(&Authority::Account(7), &fill([0, 0, 0], [1, 0, 1], "stone"), None, true, false), Ok(()));
+        // 512 cells in one call is the most: 8 x 8 x 8 passes, 9 x 9 x 9 does not
+        assert_eq!(check(&Authority::World, &fill([20, 1, 20], [27, 8, 27], "glass")), Ok(()));
+        assert_eq!(check(&Authority::World, &fill([20, 1, 20], [28, 9, 28], "glass")), Err(Denied::TooBig));
+        // a side past 64 blocks is too big before any cell is judged
+        assert_eq!(check(&Authority::World, &fill([0, 1, 0], [64, 1, 0], "glass")), Err(Denied::TooBig));
+        // a box outside the world is refused by its cells
+        assert_eq!(check(&Authority::World, &fill([-600, 1, 0], [-590, 1, 0], "glass")), Err(Denied::Outside));
+    }
+
+    #[test]
+    fn trigger_check_action_props_and_channels() {
+        let state = |prop: u32, state: i64| Action::SetPropState { prop: EntityId(prop), state };
+        assert_eq!(check(&Authority::World, &state(1, 3)), Ok(()));
+        assert_eq!(check(&Authority::World, &state(1, 7)), Ok(()));
+        assert_eq!(check(&Authority::World, &state(9, 3)), Err(Denied::NoProp));
+        assert_eq!(check(&Authority::World, &state(1, 8)), Err(Denied::BadState));
+        assert_eq!(check(&Authority::World, &state(1, -1)), Err(Denied::BadState));
+        // the pack's own prop, within 16 m of its bound prop; a prop with no bound prop is too far
+        let pack = Authority::Pack { pack: "bell".into() };
+        assert_eq!(check_in(&pack, &state(2, 3), Some([2.0, 1.0, 2.0]), false, true), Ok(()));
+        assert_eq!(check_in(&pack, &state(2, 3), None, false, true), Err(Denied::TooFar));
+        assert_eq!(check_in(&pack, &state(3, 3), Some([2.0, 1.0, 2.0]), false, true), Err(Denied::TooFar));
+        assert_eq!(check_in(&pack, &state(1, 3), Some([2.0, 1.0, 2.0]), false, true), Err(Denied::NoProp));
+        // channels: any channel, state 0 to 7
+        let send = |state: i64| Action::ChannelSend { channel: 9, state };
+        assert_eq!(check(&Authority::Account(7), &send(0)), Ok(()));
+        assert_eq!(check(&Authority::World, &send(7)), Ok(()));
+        assert_eq!(check(&Authority::World, &send(8)), Err(Denied::BadState));
+    }
+
+    #[test]
+    fn trigger_check_action_notice_text_player_and_box() {
+        let w = Authority::World;
+        // with a player, or with no player from a box trigger
+        assert_eq!(check(&w, &notice("hi", None)), Ok(()));
+        assert_eq!(check_in(&w, &notice("hi", None), None, false, true), Err(Denied::NoPlayer));
+        assert_eq!(check_in(&w, &notice("hi", Some(1)), None, false, true), Ok(()));
+        assert_eq!(check(&w, &notice("hi", Some(9))), Err(Denied::NoPlayer));
+        // text: empty (after stripping) or past 140 characters is refused; control characters go
+        assert_eq!(check(&w, &notice("", Some(1))), Err(Denied::Text));
+        assert_eq!(check(&w, &notice("\u{7}", Some(1))), Err(Denied::Text));
+        assert_eq!(check(&w, &notice("a\u{7}b", Some(1))), Ok(()));
+        assert_eq!(check(&w, &notice(&"x".repeat(MAX_PROP_TEXT), Some(1))), Ok(()));
+        assert_eq!(check(&w, &notice(&"x".repeat(MAX_PROP_TEXT + 1), Some(1))), Err(Denied::Text));
+        // a pack's notice reaches players within 16 m of its prop only; with no player it has no crowd
+        let pack = Authority::Pack { pack: "bell".into() };
+        let anchor = Some([2.0, 1.0, 2.0]);
+        assert_eq!(check_in(&pack, &notice("hi", Some(1)), anchor, false, true), Ok(()));
+        assert_eq!(check_in(&pack, &notice("hi", Some(2)), anchor, false, true), Err(Denied::TooFar));
+        assert_eq!(check_in(&pack, &notice("hi", None), anchor, false, true), Err(Denied::NoPlayer));
+    }
+
+    #[test]
+    fn trigger_check_action_move_room_and_reach() {
+        let w = Authority::World;
+        assert_eq!(check(&w, &mv(1, [9.5, 1.0, 9.5])), Ok(()));
+        assert_eq!(check(&w, &mv(9, [9.5, 1.0, 9.5])), Err(Denied::NoPlayer));
+        assert_eq!(check(&w, &mv(1, [f32::NAN, 1.0, 9.5])), Err(Denied::NotFinite));
+        // feet at y 0 would stand on air at y -1, which is not solid
+        assert_eq!(check(&w, &mv(1, [9.5, 0.0, 9.5])), Err(Denied::Blocked));
+        assert_eq!(check(&w, &mv(1, [600.0, 1.0, 8.0])), Err(Denied::Outside));
+        // 392 blocks is inside 128 m (512 blocks); player 2 is 800 blocks from the far side
+        assert_eq!(check(&w, &mv(1, [400.0, 1.0, 8.0])), Ok(()));
+        assert_eq!(check(&w, &mv(2, [400.0, 1.0, 8.0])), Err(Denied::TooFar));
+    }
+
+    #[test]
+    fn trigger_check_action_through_and_objective() {
+        let w = Authority::World;
+        let through = |player: u32, portal: &str| Action::Through { player, portal: portal.into() };
+        assert_eq!(check(&w, &through(1, "door")), Ok(()));
+        assert_eq!(check(&w, &through(1, "nowhere")), Err(Denied::NoPortal));
+        assert_eq!(check(&w, &through(9, "door")), Err(Denied::NoPlayer));
+        let complete = |name: Option<String>| Action::ObjectiveComplete { name };
+        assert_eq!(check(&w, &complete(None)), Ok(()));
+        assert_eq!(check(&w, &complete(Some("a".repeat(MAX_NAME)))), Ok(()));
+        assert_eq!(check(&w, &complete(Some("a".repeat(MAX_NAME + 1)))), Err(Denied::Name));
+        assert_eq!(check(&w, &Action::ObjectiveReset), Ok(()));
+    }
+
+    #[test]
+    fn trigger_check_action_pack_limits_hold() {
+        let pack = Authority::Pack { pack: "bell".into() };
+        let anchor = Some([2.0, 1.0, 2.0]);
+        // no block edits anywhere, not even outside every plot
+        for a in [set([20, 1, 20], "glass"), fill([20, 1, 20], [20, 1, 20], "glass")] {
+            assert_eq!(check_in(&pack, &a, anchor, true, true), Err(Denied::NotAllowed));
+        }
+        // no moves, doorways, channels or objectives
+        assert_eq!(check_in(&pack, &mv(1, [9.5, 1.0, 9.5]), anchor, true, true), Err(Denied::NotAllowed));
+        assert_eq!(check_in(&pack, &Action::Through { player: 1, portal: "door".into() }, anchor, true, true), Err(Denied::NotAllowed));
+        assert_eq!(check_in(&pack, &Action::ChannelSend { channel: 1, state: 0 }, anchor, true, true), Err(Denied::NotAllowed));
+        assert_eq!(check_in(&pack, &Action::ObjectiveReset, anchor, true, true), Err(Denied::NotAllowed));
+        // 16 m is 64 blocks from the bound prop: 63 blocks is in reach, 65 is not
+        assert_eq!(crate::in_blocks(16.0), 64.0);
+        assert_eq!(check_in(&pack, &state_of(2, 1), Some([65.0, 1.0, 2.0]), false, true), Ok(()));
+        assert_eq!(check_in(&pack, &state_of(2, 1), Some([67.0, 1.0, 2.0]), false, true), Err(Denied::TooFar));
+    }
+
+    fn state_of(prop: u32, state: i64) -> Action {
+        Action::SetPropState { prop: EntityId(prop), state }
+    }
+
+    #[test]
+    fn trigger_check_batch_third_of_four_refused_refuses_the_call() {
+        let four = [set([3, 1, 3], "glass"), set([4, 1, 3], "glass"), set([5, 1, 3], "lava"), set([6, 1, 3], "glass")];
+        assert_eq!(batch(&Authority::Account(7), &four), Err((2, Denied::Undefined)));
+        // the same four, with the third fine, pass
+        let good = [set([3, 1, 3], "glass"), set([4, 1, 3], "glass"), set([5, 1, 3], "stone"), set([6, 1, 3], "glass")];
+        assert_eq!(batch(&Authority::Account(7), &good), Ok(()));
+        // a refusal in the first action is index 0; an empty call passes
+        assert_eq!(batch(&Authority::World, &four), Err((0, Denied::NotYours)));
+        assert_eq!(batch(&Authority::World, &[]), Ok(()));
+    }
+
+    #[test]
+    fn trigger_check_batch_fill_over_unchanged_cells_passes() {
+        // the bottom row is stone already; the row above is air, so the fill changes only that
+        assert_eq!(batch(&Authority::Account(7), &[fill([0, 0, 0], [1, 1, 1], "stone")]), Ok(()));
+        // all unchanged: nothing to refuse, even in someone else's plot
+        assert_eq!(batch(&Authority::Account(8), &[fill([0, 0, 0], [1, 0, 1], "stone")]), Ok(()));
+        assert_eq!(batch(&Authority::Account(8), &[fill([0, 0, 0], [1, 1, 1], "glass")]), Err((0, Denied::NotYours)));
+    }
+
+    #[test]
+    fn trigger_check_batch_later_actions_see_earlier_ones() {
+        // a block set in this call is solid for the move after it: no room to stand
+        let blocked = [set([9, 1, 9], "stone"), mv(1, [9.5, 1.0, 9.5])];
+        assert_eq!(batch(&Authority::Account(7), &blocked), Err((1, Denied::Blocked)));
+        // a glass block is not solid, and the move alone has room
+        let open = [set([9, 1, 9], "glass"), mv(1, [9.5, 1.0, 9.5])];
+        assert_eq!(batch(&Authority::Account(7), &open), Ok(()));
+        assert_eq!(batch(&Authority::Account(7), &[mv(1, [9.5, 1.0, 9.5])]), Ok(()));
+        // a fill is overlaid the same way as a set
+        let fill_then_move = [fill([9, 1, 9], [9, 1, 9], "stone"), mv(1, [9.5, 1.0, 9.5])];
+        assert_eq!(batch(&Authority::Account(7), &fill_then_move), Err((1, Denied::Blocked)));
+    }
+
+    #[test]
+    fn trigger_check_batch_per_call_caps() {
+        let notices: Vec<Action> = (0..MAX_PER_CALL).map(|_| notice("hi", Some(1))).collect();
+        assert_eq!(batch(&Authority::World, &notices), Ok(()));
+        let mut five = notices.clone();
+        five.push(notice("hi", Some(1)));
+        assert_eq!(batch(&Authority::World, &five), Err((MAX_PER_CALL, Denied::TooBig)));
+        // moves and throughs have their own count of four
+        let moves: Vec<Action> = (0..=MAX_PER_CALL).map(|_| mv(1, [9.5, 1.0, 9.5])).collect();
+        assert_eq!(batch(&Authority::World, &moves), Err((MAX_PER_CALL, Denied::TooBig)));
+        let throughs: Vec<Action> = (0..=MAX_PER_CALL).map(|_| Action::Through { player: 1, portal: "door".into() }).collect();
+        assert_eq!(batch(&Authority::World, &throughs), Err((MAX_PER_CALL, Denied::TooBig)));
     }
 }
