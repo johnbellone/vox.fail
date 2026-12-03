@@ -107,6 +107,12 @@ module, later its own folder per [repo-structure.md](repo-structure.md)). Game c
 
 The owner's decision: the hotbar goes; two wheels held open by the bumpers replace it.
 
+> **Changed (2026-12):** the hotbar is back and the block wheel is off (`wheel::BLOCK_WHEEL`, no
+> button). The nine quick blocks are picked with 1 to 9 and stepped with the bumpers (LB, RB). The
+> emote wheel is held with B, or D-pad left on a controller (`input/bindings.rs`). The Blocks screen
+> lists the props, six to a page, and puts one in hand the way the Props sector did. The text below
+> describes the wheels as decided.
+
 - **The block wheel** (hold the **left bumper**; **Tab** on the keyboard).
   - **The top** holds the world's quick blocks: the nine the hotbar held. Each world's `hotbar`
     setting gives them, and the inventory screen changes them.
@@ -151,7 +157,8 @@ d-pad) is replaced by the above.
 
 ## HUD
 
-Drawn in `bevy_ui` in the pixel style (the Press Start 2P font, the game's palette):
+Drawn in `bevy_ui` in the game's palette, in Barlow Semi Condensed (Bebas Neue for titles and the
+block name, Material Symbols for icons; `assets/fonts/README.md`):
 
 - **Crosshair** in the centre (exists; becomes a sprite).
 - **Hotbar** at the bottom centre: nine slots with block icons rendered from the block tiles,

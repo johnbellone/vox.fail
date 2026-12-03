@@ -4,7 +4,7 @@
 //! - the **block wheel** (off for now, see [`BLOCK_WHEEL`]; it was the left bumper or Tab): the world's quick blocks round the top, and two
 //!   sectors at the bottom, *All blocks* and *Props*, each opening a second wheel of every block
 //!   in the world (by group) or every prop it accepts, sixteen to a page;
-//! - the **emote wheel** (right bumper, G): see [`crate::emote`].
+//! - the **emote wheel** (B, or D-pad left on a controller): see [`crate::emote`].
 //!
 //! One wheel is open at a time ([`Wheels`]); while it is, the player doesn't look round, walk or
 //! build (`client::controls` reads [`Wheels`]). Each wheel's controller describes what to show
@@ -298,7 +298,7 @@ pub struct PropMenu {
 
 impl PropMenu {
     /// Read the catalogue if it is here; in the browser, ask for it the first time.
-    fn refresh(&mut self) {
+    pub fn refresh(&mut self) {
         if self.read {
             return;
         }
@@ -676,7 +676,7 @@ fn spawn_wheel(mut commands: Commands, style: Res<HintStyle>) {
             .with_children(|ring| {
                 ring.spawn((
                     Text::new(""),
-                    font(11.0),
+                    font(15.0),
                     TextColor(Color::srgb(0.98, 0.98, 1.0)),
                     crate::input::hints::pixel_shadow(),
                     TextLayout::justify(Justify::Center),
@@ -716,7 +716,7 @@ fn spawn_wheel(mut commands: Commands, style: Res<HintStyle>) {
                         ));
                         slot.spawn((
                             Text::new(""),
-                            font(7.0),
+                            font(11.0),
                             TextColor(Color::srgb(0.98, 0.98, 1.0)),
                             crate::input::hints::pixel_shadow(),
                             TextLayout::justify(Justify::Center),
@@ -725,7 +725,7 @@ fn spawn_wheel(mut commands: Commands, style: Res<HintStyle>) {
                     });
                 }
             });
-            r.spawn((Text::new(""), font(8.0), TextColor(Color::srgba(1.0, 1.0, 1.0, 0.85)), crate::input::hints::pixel_shadow(), WheelHint));
+            r.spawn((Text::new(""), font(12.0), TextColor(Color::srgba(1.0, 1.0, 1.0, 0.85)), crate::input::hints::pixel_shadow(), WheelHint));
         });
 }
 

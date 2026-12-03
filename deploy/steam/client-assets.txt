@@ -33,8 +33,18 @@ assets/blocks/materials/
 # is in deploy/steam/README.md.
 ?assets/blocks/packs/
 
-# The pixel font for the controls' button hints (crates/vox-world/src/input/hints.rs), and its
-# licence, which goes with the font (SIL Open Font License).
+# The UI's fonts (crates/vox-world/src/input/hints.rs, HintStyle: the HUD, menus and hints in
+# Barlow Semi Condensed; titles and the block name in Bebas Neue; the icons in Material Symbols,
+# drawn by codepoint from crates/vox-world/src/icons.rs), each with its licence (SIL Open Font
+# License; Apache-2.0 for the icons). Their sources and checksums are in assets/fonts/README.md.
+assets/fonts/BarlowSemiCondensed-SemiBold.ttf
+assets/fonts/BarlowSemiCondensed-Bold.ttf
+assets/fonts/BarlowSemiCondensed-OFL.txt
+assets/fonts/BebasNeue-Regular.ttf
+assets/fonts/BebasNeue-OFL.txt
+assets/fonts/MaterialSymbolsRounded-Filled.ttf
+assets/fonts/MaterialSymbols-LICENSE.txt
+# The pixel font, Block Avatar's (bins/block-avatar), with its licence.
 assets/fonts/PressStart2P-Regular.ttf
 assets/fonts/PressStart2P-OFL.txt
 

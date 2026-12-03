@@ -65,8 +65,8 @@ pub enum Action {
     TabPrev,
     /// menus: a second action on what has focus (split a stack, reset a binding)
     Alternate,
-    /// hold for the block wheel: point at a quick block (right stick or mouse), let go to take
-    /// it; its two lower sectors open a second wheel of every block or every prop
+    /// the block wheel: hold, point at a quick block, let go to take it. Off for now
+    /// (`wheel::BLOCK_WHEEL`) and unbound; the hotbar (1 to 9, the bumpers) takes its place.
     QuickWheel,
     /// hold to talk to the people you can hear (nearby, or your raid party)
     PushToTalk,

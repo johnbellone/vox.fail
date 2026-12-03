@@ -118,7 +118,8 @@ struct Shown {
 }
 
 fn spawn(mut commands: Commands, style: Res<HintStyle>) {
-    let font = |px: f32| TextFont { font: style.font.clone().into(), font_size: bevy::text::FontSize::Px(px), ..default() };
+    let bold = |px: f32| TextFont { font: style.bold.clone().into(), font_size: bevy::text::FontSize::Px(px), ..default() };
+    let title = |px: f32| TextFont { font: style.title.clone().into(), font_size: bevy::text::FontSize::Px(px), ..default() };
     // bottom centre: the hints, then the name of what is in your hand, then the hotbar
     commands
         .spawn((
@@ -148,7 +149,7 @@ fn spawn(mut commands: Commands, style: Res<HintStyle>) {
                     row.spawn((hint_node(), Hint::new(a)));
                 }
             });
-            col.spawn((Text::new(""), font(12.0), TextColor(Color::srgb(0.98, 0.98, 1.0)), crate::input::hints::pixel_shadow(), HotbarName));
+            col.spawn((Text::new(""), title(32.0), TextColor(Color::srgb(0.98, 0.98, 1.0)), crate::input::hints::pixel_shadow(), HotbarName));
             col.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), ..default() }).with_children(|bar| {
                 for i in 0..9 {
                     bar.spawn((
@@ -173,7 +174,7 @@ fn spawn(mut commands: Commands, style: Res<HintStyle>) {
                         ));
                         slot.spawn((
                             Text::new(format!("{}", i + 1)),
-                            font(8.0),
+                            bold(12.0),
                             TextColor(Color::srgba(1.0, 1.0, 1.0, 0.8)),
                             crate::input::hints::pixel_shadow(),
                             Node { position_type: PositionType::Absolute, top: Val::Px(2.0), left: Val::Px(3.0), ..default() },
@@ -347,7 +348,7 @@ fn spawn_voice_mark(mut commands: Commands, style: Res<HintStyle>) {
     let label = || {
         (
             Text::new(""),
-            TextFont { font: style.font.clone().into(), font_size: bevy::text::FontSize::Px(12.0), ..default() },
+            TextFont { font: style.font.clone().into(), font_size: bevy::text::FontSize::Px(16.0), ..default() },
             TextColor(Color::srgb(0.98, 0.98, 1.0)),
             crate::input::hints::pixel_shadow(),
             Node {

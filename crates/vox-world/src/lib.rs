@@ -37,6 +37,7 @@ pub mod files;
 pub mod fluid;
 pub mod hud;
 pub mod icicles;
+pub mod icons;
 pub mod input;
 pub mod materials;
 pub mod menu;
