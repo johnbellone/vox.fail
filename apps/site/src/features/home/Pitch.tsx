@@ -7,18 +7,14 @@ export function Pitch() {
   return (
     <Stack gap="md">
       <Wordmark />
-      <Text fz="xl" fw={700} c="moon.9">
-        A world built from blocks, shared with everyone in it. What you build stays.
+      <Text fz={{ base: "xl", sm: 26 }} fw={700} c="moon.9" lh={1.25}>
+        One world of blocks, shared by everyone in it. What you build stays.
       </Text>
-      <Text c="moon.5">
-        Everyone starts in Limbo, an endless white space, then goes on to a station in orbit. From its hub,
-        doorways open onto other places as you walk up to them.
+      <Text c="moon.6" fz="lg">
+        Start in Limbo, rise to a station in orbit, then fall to the planet below. Build with friends, claim land,
+        open portals to new worlds and lead raids into dungeons.
       </Text>
-      <Text c="moon.5">
-        Time spent building earns authority, the standing every world recognises. Spend it on feats: claim a plot
-        that only you and your group can build in, open a portal to another world, give a world you own its own coin,
-        or lead your friends on a raid.
-      </Text>
+      <Text c="moon.5">Free to play, in your browser or on the desktop.</Text>
     </Stack>
   );
 }

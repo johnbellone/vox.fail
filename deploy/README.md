@@ -222,8 +222,11 @@ editing a copy outside would be overwritten by the next restore from R2.
   can't answer a challenge.
 
 The desktop client goes to Limbo at vox.fail by default: `vox-client --token <launch code>`.
-Downloads on the start page are the directory's `--download "Label=url"` flags; a release image
-adds that tag's GitHub release files. Each `v*` tag attaches the desktop game
+The start page's download buttons are the launcher's: `/download/windows`, `/download/macos`,
+`/download/linux` and `/download/linux-deb` on the edge Worker redirect to the installer of the
+launcher release `launcher/latest.json` names (on GitHub), or to the releases page before the
+first one. A self-hosted directory can still list other files with `--download "Label=url"`
+(the API returns them; the site no longer shows them). Each `v*` tag attaches the desktop game
 (`vox-client-<tag>-windows-x64.zip`, `vox-client-<tag>-linux-x64.tar.gz`, the macOS build and
 their signed `SHA256SUMS.txt`, from `steam.yml`) and the servers (from `servers.yml`) to its
 GitHub release. Each `avatar-v*` tag attaches vox-avatar (from `avatar.yml`) to its own.

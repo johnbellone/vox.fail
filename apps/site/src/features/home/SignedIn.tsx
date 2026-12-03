@@ -4,14 +4,14 @@ import { Anchor, Avatar, Button, CopyButton, Divider, Group, Stack, Text, Title 
 import { useEffect, useState } from "react";
 import { api, findCast, messageOf, post } from "../../api/client";
 import { useApi } from "../../api/hooks";
-import type { Catalogue, Me, Token, Wallet, Worlds } from "../../api/types";
+import type { Catalogue, Me, Token, Wallet } from "../../api/types";
 import { Devices } from "./Devices";
+import { DownloadButtons } from "./Downloads";
 import { NameChange } from "./NameChange";
 import { SITES } from "./SignIn";
 
 export function SignedIn({ me, onSignOut, onChanged }: { me: Me; onSignOut: () => void; onChanged: () => void }) {
   const cat = useApi<Catalogue>("/api/catalogue");
-  const worlds = useApi<Worlds>("/api/worlds");
   const [authority, setAuthority] = useState<number>();
   useEffect(() => {
     api<Wallet>("/api/wallet")
@@ -21,7 +21,6 @@ export function SignedIn({ me, onSignOut, onChanged }: { me: Me; onSignOut: () =
   const c = findCast(cat.data, me.character?.model);
   const offered = me.sign_in_with ?? [];
   const linked = me.linked ?? [];
-  const downloads = worlds.data?.downloads ?? [];
 
   return (
     <Stack gap="lg">
@@ -61,19 +60,10 @@ export function SignedIn({ me, onSignOut, onChanged }: { me: Me; onSignOut: () =
           Play on your desktop
         </Title>
         <Text c="moon.5" fz="sm">
-          {downloads.length
-            ? "The desktop app looks better and runs faster. Download it, then copy your launch code and paste it after --token when you start it."
-            : "Running the desktop app from source? Copy your launch code and start it with: vox-client --token <code>"}
+          The desktop game draws further and runs faster. Install the launcher; it signs you in through this page
+          and keeps the game up to date.
         </Text>
-        {downloads.length > 0 && (
-          <Group gap="xs">
-            {downloads.map((d) => (
-              <Button key={d.url} component="a" href={d.url} variant="default" size="xs">
-                Download for {d.label}
-              </Button>
-            ))}
-          </Group>
-        )}
+        <DownloadButtons size="xs" />
         {/* keyed by name: after a rename, a code copied earlier carries the old name */}
         <LaunchCode key={me.name} />
       </Stack>
@@ -149,9 +139,6 @@ function LaunchCode() {
             Copy launch code
           </Button>
         )}
-        <Anchor href="/help#launcher" fz="sm">
-          Or use the desktop launcher
-        </Anchor>
         {code && (
           <Text c="moon.5" fz="sm">
             It works for a day.
@@ -159,7 +146,7 @@ function LaunchCode() {
         )}
       </Group>
       <Text c="moon.5" fz="sm">
-        Run the game with vox-client --token &lt;code&gt;. The desktop launcher signs you in by itself.
+        Only for a game started by hand, without the launcher: vox-client --token &lt;code&gt;.
       </Text>
       {note && (
         <Text c="moon.5" fz="sm">

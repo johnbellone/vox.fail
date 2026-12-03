@@ -13,8 +13,21 @@ You can play Vox in the browser or on the desktop.
 
 ## On the desktop
 
-Run the local worlds from the repository root. This starts Limbo, the yard, the islands, the Dark Sea and
-orbit on your machine, with guests allowed, and opens the client in Limbo:
+1. On the start page, under **Get the Vox launcher**, download the launcher for your system: an
+   installer for Windows, a disk image for macOS, or an AppImage (or `.deb`) for Linux. The button
+   for your own system comes first. To check the file is genuine, see
+   [Checking a download](verify-downloads.md).
+2. Install and open the launcher. It installs the game and keeps it up to date.
+3. Press **Sign in**. The launcher opens this site in your browser; press **Allow** to let it in.
+4. Pick a profile and press **Play**.
+
+More in [The Vox launcher](launcher.md).
+
+## Running from source
+
+Developers can run the local worlds from the repository root. This starts Limbo, the yard, the
+islands, the Dark Sea and orbit on your machine, with guests allowed, and opens the client in
+Limbo:
 
 ```bash
 tools/dev/play-local.sh
@@ -30,7 +43,7 @@ cause. Clear it with:
 pkill vox-server
 ```
 
-To join with a sign-in code from the start page instead, copy the code and run:
+A client started by hand can join with a launch code from the start page instead:
 
 ```bash
 vox-client --token <code>

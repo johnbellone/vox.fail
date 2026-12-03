@@ -678,3 +678,55 @@ describe("downloads under /dl/", () => {
     expect(forwarded).toEqual([]);
   });
 });
+
+describe("the launcher's installers at /download/<platform>", () => {
+  function pointer(latest: string | undefined): Env {
+    return {
+      ...env,
+      DL: {
+        async get(key) {
+          if (key !== "launcher/latest.json" || latest === undefined) return null;
+          return { size: latest.length, httpEtag: '"l"', body: new Response(latest).body };
+        },
+        async head() {
+          return null;
+        },
+      },
+    };
+  }
+
+  test("each platform goes to the installer of the version latest.json names", async () => {
+    const seen = servers(200);
+    const withLatest = pointer('{"version":"0.2.0","platforms":{}}');
+    const base = "https://github.com/johnbellone/vox.fail/releases/download/launcher-v0.2.0/vox-launcher-v0.2.0-";
+    for (const [platform, file] of [
+      ["windows", "windows-x64-setup.exe"],
+      ["macos", "macos-universal.dmg"],
+      ["linux", "linux-x64.AppImage"],
+      ["linux-deb", "linux-x64.deb"],
+    ] as const) {
+      const r = await worker.fetch(get(`/download/${platform}`), withLatest);
+      expect(r.status).toBe(302);
+      expect(r.headers.get("location")).toBe(base + file);
+      expect(r.headers.get("cache-control")).toBe("public, max-age=60");
+    }
+    expect(seen).toEqual([]);
+  });
+
+  test("with no launcher released yet, or a pointer that doesn't read, the releases page", async () => {
+    servers(200);
+    for (const e of [env, pointer(undefined), pointer("not json"), pointer('{"version":"../x"}'), pointer("{}")]) {
+      const r = await worker.fetch(get("/download/windows"), e);
+      expect(r.status).toBe(302);
+      expect(r.headers.get("location")).toBe("https://github.com/johnbellone/vox.fail/releases");
+    }
+  });
+
+  test("an unknown platform is a 404, and only GET and HEAD are taken", async () => {
+    servers(200);
+    const withLatest = pointer('{"version":"0.2.0"}');
+    expect((await worker.fetch(get("/download/amiga"), withLatest)).status).toBe(404);
+    const post = await worker.fetch(new Request("https://vox.fail/download/windows", { method: "POST" }), withLatest);
+    expect(post.status).toBe(405);
+  });
+});

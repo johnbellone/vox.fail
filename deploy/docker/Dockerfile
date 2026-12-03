@@ -93,15 +93,13 @@ COPY --from=oxen /out/oxen /opt/vox/bin/oxen
 COPY --from=litestream /out/litestream /opt/vox/bin/litestream
 COPY --chmod=755 deploy/docker/start.sh deploy/docker/vox-supervise /opt/vox/bin/
 COPY deploy/docker/litestream.yml deploy/docker/directory.args deploy/docker/host.args /opt/vox/etc/
-# A release's image (release.yml passes its tag) lists that release's desktop builds on the site:
-# the files steam.yml attaches to the same tag's GitHub release, so the client people download
-# matches these servers. Without a version, nothing is listed.
+# A release's image (release.yml passes its tag) names that release to the directory (--release).
+# The site no longer lists the game client's zips: its download buttons go to the launcher
+# (/download/<platform> on the edge Worker, apps/edge/src/worker.ts), which installs the client.
 ARG VOX_VERSION=""
 RUN if [ -n "$VOX_VERSION" ]; then \
       echo "$VOX_VERSION" | grep -Eq '^v[A-Za-z0-9._-]{1,63}$' || { echo "odd VOX_VERSION: $VOX_VERSION"; exit 1; }; \
-      base="https://github.com/johnbellone/vox.fail/releases/download/$VOX_VERSION/vox-client-$VOX_VERSION"; \
-      printf -- '--download\nWindows=%s-windows-x64.zip\n--download\nLinux=%s-linux-x64.tar.gz\n--release\n%s\n' "$base" "$base" "$VOX_VERSION" \
-        >> /opt/vox/etc/directory.args; \
+      printf -- '--release\n%s\n' "$VOX_VERSION" >> /opt/vox/etc/directory.args; \
     fi
 COPY assets /opt/vox/assets
 COPY data /opt/vox/data

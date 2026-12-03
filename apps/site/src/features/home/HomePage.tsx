@@ -1,13 +1,15 @@
-// The start: what Vox is, the door (sign in, or go in), and the desktop app.
+// The start: what Vox is, the door (sign in, or go in), what you do there, and the launcher.
 
 import { Container, Loader, Paper, SimpleGrid } from "@mantine/core";
 import { useEffect } from "react";
 import { useApi } from "../../api/hooks";
 import type { Me, Worlds } from "../../api/types";
+import { Footer } from "../../components/Footer";
 import { LiveWorld } from "../../components/LiveWorld";
 import { Problem } from "../../components/Problem";
 import { pendingLink } from "../launcher/link";
 import { Downloads } from "./Downloads";
+import { Features } from "./Features";
 import { Pitch } from "./Pitch";
 import { SignIn } from "./SignIn";
 import { SignedIn } from "./SignedIn";
@@ -46,8 +48,10 @@ export function HomePage() {
         </Paper>
       </SimpleGrid>
     </Container>
+    <Features />
     {/* signed in, the same buttons sit beside the launch code */}
-    {!me.loading && !me.data?.name && <Downloads downloads={worlds.data?.downloads ?? []} />}
+    {!me.loading && !me.data?.name && <Downloads />}
+    <Footer />
     </>
   );
 }
