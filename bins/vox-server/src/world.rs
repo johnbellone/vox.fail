@@ -4244,6 +4244,50 @@ impl WorldState {
         }
     }
 
+    /// The world's own checks on a block: it is in the palette the required packs define, and the
+    /// edit fits the world (bounds, and it is not already that block). Scripts use these too.
+    pub(super) fn block_known(&self, cell: [i32; 3], block: u16) -> Result<(), Why> {
+        // a pack's block that no required pack defines is refused as an unknown block
+        let defined = block == 0 || self.packs.as_ref().is_none_or(|k| k.merged.is_defined(block));
+        let known = if defined { self.world.check(cell, block) } else { Err(Why::NoSuchBlock) };
+        known.map(|_| ())
+    }
+
+    /// A solid block may not go where a colliding prop stands (breaking one is not refused here: a
+    /// prop that loses its support is removed after it, see `drop_unsupported`).
+    pub(super) fn block_clear(&self, cell: [i32; 3], block: u16) -> Result<(), Why> {
+        let in_prop = block != 0
+            && self.props.covers_cell(cell, |id| match self.entities.map.get(&id) {
+                Some((_, Component::Prop(q))) => Some(q),
+                _ => None,
+            });
+        if in_prop { Err(Why::Blocked) } else { Ok(()) }
+    }
+
+    /// The block step of an edit, once it is allowed: makes the change, then the flora, the log, the
+    /// chunks to save and send, the far field, and the broadcast. The player's own counting stays
+    /// with the caller: scripts must not count.
+    pub(super) fn apply_block_edit(&mut self, cell: [i32; 3], block: u16, by: Editor) -> Result<BlockEffects, Why> {
+        let old = self.world.edit(cell, block)?;
+        self.flora.invalidate_column(cell[0], cell[2]);
+        self.seq += 1;
+        let a = Applied { seq: self.seq, player: by.player, id: by.request, cell, block };
+        self.log.push((self.seq, now_unix(), by.name.clone(), by.account, cell, old, block));
+        // `mark_dirty`, inlined: a method would borrow all of self while the player is held
+        let k = ChunkKey::of(cell);
+        self.dirty.insert(k);
+        if self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) && !margin_dirs(k).is_empty() {
+            self.border_dirty.insert(k);
+        }
+        let now_secs = self.started.elapsed().as_secs_f64();
+        self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
+        self.snap_changed.insert(vox_format::zone_of(ChunkKey::of(cell)));
+        let lit_by = (block != 0 && block == self.rules.fire_block && self.cfg.fire).then_some((cell, by.account));
+        let broke = (old != 0).then_some((by.name, by.account, cell));
+        self.broadcast_edits(vec![a]);
+        Ok(BlockEffects { old, broke, lit_by })
+    }
+
     pub(super) fn message(&mut self, conn: u64, msg: ToServer) {
         let now = self.started.elapsed().as_secs_f64();
         let Some(p) = self.players.get_mut(&conn) else { return };
@@ -4495,62 +4539,36 @@ impl WorldState {
                 } else if !p.bucket.take(now) {
                     Err(Why::TooFast)
                 } else {
+                    Ok(())
+                };
+                // the player's fields, copied out: the checks and the edit below borrow all of `self`
+                let (tx, account, at) = (p.tx.clone(), p.account, p.at);
+                let by = Editor { name: p.name.clone(), account, player: p.id, request: id };
+                let checked = checked.and_then(|_| {
                     // the world's own checks first (bounds, palette), then reach, then plots
-                    let account = p.account;
                     let claimed = self.plots.iter().any(|pl| pl.holds(cell) && !account.is_some_and(|a| pl.builders.contains(&a)));
-                    // a pack's block that no required pack defines is refused as an unknown block
-                    let defined = block == 0 || self.packs.as_ref().is_none_or(|k| k.merged.is_defined(block));
-                    let known = if defined { self.world.check(cell, block) } else { Err(Why::NoSuchBlock) };
-                    known.and_then(|_| {
-                        // a solid block may not go where a colliding prop stands (breaking one is
-                        // not refused here: a prop that loses its support is removed after it,
-                        // see `drop_unsupported`)
-                        let in_prop = block != 0
-                            && self.props.covers_cell(cell, |id| match self.entities.map.get(&id) {
-                                Some((_, Component::Prop(q))) => Some(q),
-                                _ => None,
-                            });
-                        if !within_reach(p.at, cell) {
+                    self.block_known(cell, block).and_then(|_| {
+                        if !within_reach(at, cell) {
                             Err(Why::TooFar)
                         } else if claimed {
                             Err(Why::Claimed)
-                        } else if in_prop {
-                            Err(Why::Blocked)
                         } else {
-                            self.world.edit(cell, block)
+                            self.block_clear(cell, block)
                         }
                     })
-                };
-                match checked {
+                });
+                match checked.and_then(|_| self.apply_block_edit(cell, block, by)) {
                     Err(why) => {
-                        if !Self::send_to(&p.tx, &ToClient::Refused { id, why }) {
+                        if !Self::send_to(&tx, &ToClient::Refused { id, why }) {
                             self.leave(conn);
                         }
                     }
-                    Ok(old) => {
-                        self.flora.invalidate_column(cell[0], cell[2]);
-                        if let Some(a) = p.account {
-                            self.net.count(a, old, block);
+                    Ok(fx) => {
+                        if let Some(a) = account {
+                            self.net.count(a, fx.old, block);
                         }
-                        self.seq += 1;
-                        let a = Applied { seq: self.seq, player: p.id, id, cell, block };
-                        self.log.push((self.seq, now_unix(), p.name.clone(), p.account, cell, old, block));
-                        // `mark_dirty`, inlined: a method would borrow all of self while `p` is held
-                        let k = ChunkKey::of(cell);
-                        self.dirty.insert(k);
-                        if self.cfg.tile.as_ref().is_some_and(|t| t.planet.is_some()) && !margin_dirs(k).is_empty() {
-                            self.border_dirty.insert(k);
-                        }
-                        let now_secs = self.started.elapsed().as_secs_f64();
-                        self.far.edit(cell, |c| self.world.get(c), &self.cfg.far_classes, now_secs);
-                        self.snap_changed.insert(vox_format::zone_of(ChunkKey::of(cell)));
-                        if old != 0 {
-                            broke = Some((p.name.clone(), p.account, cell));
-                        }
-                        if block != 0 && block == self.rules.fire_block && self.cfg.fire {
-                            lit_by = Some((cell, p.account));
-                        }
-                        self.broadcast_edits(vec![a]);
+                        broke = fx.broke;
+                        lit_by = fx.lit_by;
                     }
                 }
             }
@@ -4562,6 +4580,24 @@ impl WorldState {
             self.ignite_around(cell, account);
         }
     }
+}
+
+/// Who makes a block edit, as the block step needs them: the log keeps `name` and `account`; the
+/// broadcast names `player` and the player's own number for the edit, `request`.
+pub(super) struct Editor {
+    pub name: String,
+    pub account: Option<u64>,
+    pub player: u32,
+    pub request: u32,
+}
+
+/// What a block edit leaves for the caller once the player is no longer borrowed: the block that
+/// was there, a block that held something (`drop_unsupported`), and a fire block placed
+/// (`ignite_around`).
+pub(super) struct BlockEffects {
+    pub old: u16,
+    pub broke: Option<(String, Option<u64>, [i32; 3])>,
+    pub lit_by: Option<([i32; 3], Option<u64>)>,
 }
 
 /// The body of a directory `Make` call for a new portal: where, which way, how big, and where it
