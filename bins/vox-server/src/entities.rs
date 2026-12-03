@@ -335,6 +335,8 @@ pub(crate) struct ScriptStore {
     scripts: BTreeMap<[u8; 16], String>,
     /// scripts added since the last write
     scripts_dirty: BTreeSet<[u8; 16]>,
+    /// scripts removed since the last write (a restore replaces the set); written as deletes
+    scripts_gone: BTreeSet<[u8; 16]>,
     states: BTreeMap<String, TriggerState>,
     /// keys changed or removed since the last write; a key not in `states` is deleted
     states_dirty: BTreeSet<String>,
@@ -344,7 +346,13 @@ pub(crate) struct ScriptStore {
 #[allow(dead_code)]
 impl ScriptStore {
     pub(crate) fn new() -> ScriptStore {
-        ScriptStore { scripts: BTreeMap::new(), scripts_dirty: BTreeSet::new(), states: BTreeMap::new(), states_dirty: BTreeSet::new() }
+        ScriptStore {
+            scripts: BTreeMap::new(),
+            scripts_dirty: BTreeSet::new(),
+            scripts_gone: BTreeSet::new(),
+            states: BTreeMap::new(),
+            states_dirty: BTreeSet::new(),
+        }
     }
 
     /// Reads the scripts and the trigger states. A row that doesn't check is named on stderr and
@@ -438,6 +446,40 @@ impl ScriptStore {
         self.scripts.get(name).map(String::as_str)
     }
 
+    /// The names of the scripts the world holds, in order.
+    pub(crate) fn held(&self) -> Vec<[u8; 16]> {
+        self.scripts.keys().copied().collect()
+    }
+
+    /// Makes the world's scripts exactly `set` (a restore's scripts). A script not in `set` is
+    /// removed, and its row goes at the next write; one in `set` is added if it is not held.
+    /// Refused, and nothing changes, when `set` has more than `MAX_SCRIPTS` or a source doesn't check.
+    pub(crate) fn replace_scripts(&mut self, set: &BTreeMap<[u8; 16], String>) -> Result<(), String> {
+        if set.len() > MAX_SCRIPTS {
+            return Err(format!("{} scripts, more than the {MAX_SCRIPTS} a world holds", set.len()));
+        }
+        for (name, text) in set {
+            vox_format::script::check(text.as_bytes()).map_err(|e| e.to_string())?;
+            if vox_format::script::hash(text.as_bytes()).0 != *name {
+                return Err("a script's source doesn't match its name".into());
+            }
+        }
+        let gone: Vec<[u8; 16]> = self.scripts.keys().filter(|n| !set.contains_key(*n)).copied().collect();
+        for name in gone {
+            self.scripts.remove(&name);
+            self.scripts_dirty.remove(&name);
+            self.scripts_gone.insert(name);
+        }
+        for (name, text) in set {
+            if !self.scripts.contains_key(name) {
+                self.scripts.insert(*name, text.clone());
+                self.scripts_dirty.insert(*name);
+                self.scripts_gone.remove(name);
+            }
+        }
+        Ok(())
+    }
+
     /// Saves a trigger's state under `key`. Refused (and named on stderr) when the data or the
     /// reason it is off is over its cap, or when the row would be one past `MAX_STATES`; a last
     /// error over `MAX_LAST_ERROR` characters is cut to that length.
@@ -479,7 +521,7 @@ impl ScriptStore {
 
     /// Whether anything is waiting to be written.
     pub(crate) fn changed(&self) -> bool {
-        !self.scripts_dirty.is_empty() || !self.states_dirty.is_empty()
+        !self.scripts_dirty.is_empty() || !self.scripts_gone.is_empty() || !self.states_dirty.is_empty()
     }
 
     /// Writes the new scripts and the changed trigger states (deleting the removed ones), inside
@@ -490,6 +532,9 @@ impl ScriptStore {
             if let Some(text) = self.scripts.get(name) {
                 tx.execute("INSERT OR REPLACE INTO scripts(hash, source) VALUES (?1, ?2)", params![&name[..], text.as_bytes()]).map_err(e)?;
             }
+        }
+        for name in &self.scripts_gone {
+            tx.execute("DELETE FROM scripts WHERE hash = ?1", params![&name[..]]).map_err(e)?;
         }
         for key in &self.states_dirty {
             match self.states.get(key) {
@@ -511,6 +556,7 @@ impl ScriptStore {
     /// Forgets what was written. Call only after the transaction committed.
     pub(crate) fn written(&mut self) {
         self.scripts_dirty.clear();
+        self.scripts_gone.clear();
         self.states_dirty.clear();
     }
 }
@@ -755,5 +801,47 @@ mod tests {
         // an explicit id still lands, and the counter stays put (no wrap, no reuse)
         assert_eq!(e.put(2, 0, "Ann".into(), None, Some(EntityId(9)), portal("here", [0.0, 0.0, 0.0])), Some(EntityId(9)));
         assert_eq!(e.put(3, 0, "Ann".into(), None, None, portal("again", [0.0, 0.0, 0.0])), None);
+    }
+
+    #[test]
+    fn persist_replace_scripts_writes_and_deletes_rows() {
+        let mut db = Connection::open_in_memory().unwrap();
+        create_tables(&db).unwrap();
+        let (a, b) = (b"-- a\n".as_slice(), b"-- b\n".as_slice());
+        let (na, nb) = (vox_format::script::hash(a).0, vox_format::script::hash(b).0);
+        let mut s = ScriptStore::new();
+        s.add_script(a).unwrap();
+        let set = |items: &[(&[u8; 16], &[u8])]| -> BTreeMap<[u8; 16], String> {
+            items.iter().map(|(n, src)| (**n, String::from_utf8(src.to_vec()).unwrap())).collect()
+        };
+        // a set with `b` only: `a` goes (never written, so it leaves no row), `b` comes
+        s.replace_scripts(&set(&[(&nb, b)])).unwrap();
+        assert_eq!(s.held(), vec![nb]);
+        assert!(s.script(&na).is_none());
+        let t = db.transaction().unwrap();
+        s.write(&t).unwrap();
+        t.commit().unwrap();
+        s.written();
+        assert!(!s.changed());
+        // a set with `a` again: `a` is written, `b` is deleted
+        s.replace_scripts(&set(&[(&na, a)])).unwrap();
+        assert!(s.changed());
+        let t = db.transaction().unwrap();
+        s.write(&t).unwrap();
+        t.commit().unwrap();
+        s.written();
+        let rows: Vec<Vec<u8>> = db.prepare("SELECT hash FROM scripts").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(rows, vec![na.to_vec()]);
+        // a set that doesn't check changes nothing
+        assert!(s.replace_scripts(&set(&[(&nb, a)])).is_err(), "a name that is not the source's hash was taken");
+        assert_eq!(s.held(), vec![na]);
+        let over: BTreeMap<[u8; 16], String> = (0..=MAX_SCRIPTS)
+            .map(|i| {
+                let text = format!("-- {i}\n");
+                (vox_format::script::hash(text.as_bytes()).0, text)
+            })
+            .collect();
+        assert!(s.replace_scripts(&over).is_err());
+        assert_eq!(s.held(), vec![na]);
     }
 }

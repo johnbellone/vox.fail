@@ -669,6 +669,13 @@ impl WorldState {
             }
             seed.push(Component::Spawn(Spawn { at: spawn, yaw: 0.0 }));
             ents.seed(seed);
+            // a fresh world seeded from a folder takes the folder's scripts with its triggers (the
+            // same choice as the entities above: a tile takes its own settings, not a folder)
+            if fresh && cfg.tile.is_none() && let Some(folder) = &cfg.seed_world {
+                for source in folder.scripts.values() {
+                    scripts.add_script(source.as_bytes()).map_err(|e| format!("{}: a level's script: {e}", cfg.name))?;
+                }
+            }
         }
         // a planet's tile puts its `planet` and `atlas` keys into its Settings entity on every open
         // (a stored one may be from an older planet). The change is an edit like any other: it takes
@@ -6700,6 +6707,38 @@ mod seed_world_tests {
         assert!(portals(&json) > 0, "the yard has portals");
         assert_eq!(portals(&from_folder), portals(&json));
     }
+
+    const ALTAR_LEVEL: &str = r#"{"name": "altar level", "world": {"triggers": [{"name": "altar",
+        "script": "altar", "fn": "on_enter", "watch": {"box": {"from": [-6, 0, -22], "to": [6, 6, -10]}},
+        "on": ["enter"], "params": {"message": "The altar hums."}}]}, "boxes": []}"#;
+    const ALTAR_SRC: &str = "function on_enter(who)\n\treturn who\nend\n";
+
+    #[test]
+    fn persist_a_level_seeds_its_scripts_and_triggers() {
+        let dir = std::env::temp_dir().join(format!("vox-seed-scripts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("altar.luau"), ALTAR_SRC).unwrap();
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let level = std::sync::Arc::new(Level::from_json_in(ALTAR_LEVEL, &palette, &dir).unwrap());
+        let name = vox_format::script::hash(ALTAR_SRC.as_bytes()).0;
+        let db = dir.join("seeded-scripts.db");
+        let _ = std::fs::remove_file(&db);
+        let open = |level: &std::sync::Arc<Level>| {
+            let mut c = Config::new(db.to_str().unwrap(), palette.clone());
+            c.name = "seeded".into();
+            c.seed_world = Some(level.clone());
+            WorldState::open(c).unwrap()
+        };
+        let mut s = open(&level);
+        assert_eq!(s.scripts.script(&name), Some(ALTAR_SRC), "the level's script is held");
+        assert!(s.entities.map.values().any(|(_, c)| matches!(c, Component::Trigger(_))), "the level's trigger is an entity");
+        s.flush().unwrap();
+        drop(s);
+        // after a reopen the script is read back from the table, and not seeded again
+        let s = open(&level);
+        assert_eq!(s.scripts.script(&name), Some(ALTAR_SRC), "the script did not survive the reopen");
+        assert_eq!(s.scripts.held(), vec![name]);
+    }
 }
 
 #[cfg(test)]
@@ -8486,6 +8525,47 @@ mod persist_tests {
         }
         let s = open(&path);
         assert!(s.scripts.state("p1/a/1").is_some(), "the new table did not keep its row");
+    }
+
+    /// A snapshot names the world's scripts, and a restore puts them back: a script removed after
+    /// the snapshot comes back, one added after it goes. The rows follow, and a reopen keeps them.
+    #[test]
+    fn snapshot_keeps_scripts_through_a_restore() {
+        let dir = std::env::temp_dir().join(format!("vox-snap-scripts-{}", std::process::id())).join("restore");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("w.db");
+        let cfg = || {
+            let mut c = Config::new(db.to_str().unwrap(), vec!["grass".into(), "stone".into()]);
+            c.name = "unit".into();
+            c.snapshots = Some(dir.join("snaps"));
+            c
+        };
+        let rows = || -> i64 {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.query_row("SELECT COUNT(*) FROM scripts", [], |r| r.get(0)).unwrap()
+        };
+        let mut s = WorldState::open(cfg()).unwrap();
+        let a = s.scripts.add_script(b"-- a\n").unwrap();
+        s.flush().unwrap();
+        s.snapshot().unwrap();
+        let first = s.snap_prev.clone().expect("a snapshot");
+        assert_eq!(first.scripts, vec![vox_format::Hash(a)], "the snapshot names the script");
+        // `a` is removed after the snapshot, and written
+        s.scripts.replace_scripts(&std::collections::BTreeMap::new()).unwrap();
+        s.flush().unwrap();
+        assert_eq!(rows(), 0, "the removed script's row was kept");
+        // `b` is added after the snapshot
+        let b = s.scripts.add_script(b"-- b\n").unwrap();
+        s.flush().unwrap();
+        assert_eq!(rows(), 1);
+        s.restore(&Restore::Snapshot(first.id.clone())).unwrap();
+        assert_eq!(s.scripts.held(), vec![a], "the removed script came back and the added one went");
+        assert!(s.scripts.script(&b).is_none());
+        assert_eq!(rows(), 1, "the table holds the restored set");
+        drop(s);
+        let s = WorldState::open(cfg()).unwrap();
+        assert_eq!(s.scripts.held(), vec![a], "a reopened world keeps the restored scripts");
     }
 }
 
