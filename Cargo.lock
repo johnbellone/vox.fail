@@ -7270,6 +7270,7 @@ dependencies = [
  "vox-format",
  "vox-graph",
  "vox-link",
+ "vox-props",
  "vox-voice",
 ]
 

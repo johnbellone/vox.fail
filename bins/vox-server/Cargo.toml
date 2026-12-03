@@ -24,6 +24,8 @@ reqwest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 
 [dev-dependencies]
+# the pack script test builds source/packs/crate-counter's prop (pack_script.rs)
+vox-props = { path = "../vox-props" }
 # the end-to-end voice test plays a real recording through the server
 avatar-voice.workspace = true
 vox-voice.workspace = true
