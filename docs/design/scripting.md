@@ -18,6 +18,14 @@ action checks), `crates/vox-format/src/script.rs` (script blobs), and in `bins/v
 `data/scripting/vox.d.luau`. The protocol is 17. Where the built code settles or differs from the
 design:
 
+- **"Too slow" for a straight-line stretch** (the final security review). Luau reads the clock
+  only at interrupt points, so a call without loops (thousands of comparisons of long strings) can
+  run far past the tick's 2 ms. A call that ends more than 100 budgets (200 ms) past its deadline
+  switches its trigger off at once; one more than 10 budgets (20 ms) past is dropped (not put
+  back), and a second within 600 script ticks switches it off. One host stall alone does not
+  (`world.rs`, `overran`, `script_too_slow`). Chunks are loaded as text only
+  (`ChunkMode::Text`), never bytecode.
+
 - **Levels with triggers.** `vox_format::level::from_json_in(text, palette, &Path)` reads each
   script a trigger names from the level's `<stem>.scripts/` folder. It is native only (it has no
   wasm32 build). `Level::from_json` refuses a level with triggers, as does
