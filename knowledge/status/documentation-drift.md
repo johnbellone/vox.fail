@@ -34,13 +34,13 @@ Read-only reviewers checked the operator docs, AGENTS.md and the design document
 
 | Statement in docs | Reality |
 | --- | --- |
-| PROJECT.md: "about 12,800 lines in 26 files" for the app | 23,881 lines in 70 files (`bins/block-avatar`), plus 2,167 in `avatar-voice` |
+| PROJECT.md: "about 12,800 lines in 26 files" for the app | 23,881 lines in 70 files (`bins/vox-avatar`), plus 2,167 in `avatar-voice` |
 | PROJECT.md: 200 tests | 256 pass (+1 ignored) |
 | PROJECT.md: "Not a git repository" (risk 14) | Git repo with a GitHub remote |
-| PROJECT.md: `main.rs` 2,260 lines, flat `src/` module table | Folders under `bins/block-avatar/src/`; `main()` about 60 lines |
+| PROJECT.md: `main.rs` 2,260 lines, flat `src/` module table | Folders under `bins/vox-avatar/src/`; `main()` about 60 lines |
 | PROJECT.md: Caddyfile deployment | Cloudflare (`deploy/`) |
 | PROJECT.md: no position checks (risk 22); relay has no limits (risk 16) | Move checks and relay limits exist |
-| manual.md says `cargo run --release` | Broken in a virtual workspace; use `cargo run --release -p block_avatar` |
+| manual.md says `cargo run --release` | Broken in a virtual workspace; use `cargo run --release -p vox_avatar` |
 | `visual.yml`/`windows.yml` use `lfs: true` | No `.gitattributes`; LFS not in use |
 
 ## Maintenance rule

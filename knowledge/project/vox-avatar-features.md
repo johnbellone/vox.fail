@@ -1,13 +1,13 @@
 ---
 type: Fact
-title: "Block Avatar: Feature Inventory"
+title: "Vox Avatar: Feature Inventory"
 description: "The roughly 45 user-facing features of the streaming app, grouped by area, with the source file that owns each."
-tags: [block-avatar, features, streaming]
+tags: [vox-avatar, features, streaming]
 generated: { by: agent/mcp, at: "2026-11-26T15:49:37Z" }
 status: stable
 ---
 
-# Block Avatar: Feature Inventory
+# Vox Avatar: Feature Inventory
 
 Almost every feature can be triggered from four places: a key in the avatar window, a control-page button, an HTTP `GET /cmd/<command>`, or (for audience features) chat. See `architecture/control-surfaces`.
 

@@ -1,11 +1,11 @@
 ---
 type: Architecture
 title: "Deployment: vox.fail on Cloudflare Tunnel, and Windows Packaging"
-description: "How vox.fail is hosted (one Linux box, systemd, Cloudflare Tunnel with no open ports) and how Block Avatar is packaged for Windows."
+description: "How vox.fail is hosted (one Linux box, systemd, Cloudflare Tunnel with no open ports) and how Vox Avatar is packaged for Windows."
 tags: [deployment, cloudflare, systemd, windows, installer]
 generated: { by: agent/mcp, at: "2026-12-01T04:41:01Z" }
 status: stable
-code_refs: [deploy/, bins/block-avatar/installer/block-avatar.nsi, .github/workflows/avatar.yml]
+code_refs: [deploy/, bins/vox-avatar/installer/vox-avatar.nsi, .github/workflows/avatar.yml]
 ---
 
 # Deployment
@@ -29,8 +29,8 @@ Directory flags in production: `--secure --behind-proxy --public-url https://vox
 ## Cloudflare dashboard settings that matter
 SSL: Always Use HTTPS. WebSockets on. **Rocket Loader off** and Email Obfuscation off (they rewrite scripts the content policy then blocks). **Bot Fight Mode off** or skipped for `/w/` (desktop client cannot answer a challenge). One cache rule: path starting `/pkg/`, `/assets/` or `/data/` eligible for cache (Cloudflare does not cache `.wasm`, `.glb`, `.json` by default; the wasm is ~11 MB compressed). `deploy/purge-cache.sh` empties the cache after a release.
 
-## Block Avatar on Windows
-`.github/workflows/avatar.yml` runs on every `avatar-v*` tag (Vox's `v*` tags no longer build it; issue #42): `cargo test --release`, `cargo build --release`, the app ships as **vox-avatar**: NSIS installer (`bins/block-avatar/installer/block-avatar.nsi`, `vox-avatar-v<version>-windows-x64-setup.exe`), a Windows zip and a native Linux tar.gz, each packed by `tools/release/pack.py` with a `MANIFEST.sha256`, listed in a cosign-signed SHA256SUMS and attested (`docs/help/verify-downloads.md`); a `steam` job uploads the Windows build to vox-avatar's own Steam app once `STEAM_AVATAR_APP_ID` is set. `servers.yml` on `v*` tags ships `vox-server-<tag>-linux-{x64,arm64}.tar.gz` the same way. Installed copy keeps user files in `%APPDATA%\Block Avatar`. The installer (Program Files, Start menu, optional desktop shortcut and a firewall rule for 7778 that has no effect, see risk 3) is only ~2.5 MB.
+## Vox Avatar on Windows
+`.github/workflows/avatar.yml` runs on every `avatar-v*` tag (Vox's `v*` tags no longer build it; issue #42): `cargo test --release`, `cargo build --release`, the app ships as **vox-avatar**: NSIS installer (`bins/vox-avatar/installer/vox-avatar.nsi`, `vox-avatar-v<version>-windows-x64-setup.exe`), a Windows zip and a native Linux tar.gz, each packed by `tools/release/pack.py` with a `MANIFEST.sha256`, listed in a cosign-signed SHA256SUMS and attested (`docs/help/verify-downloads.md`); a `steam` job uploads the Windows build to vox-avatar's own Steam app once `STEAM_AVATAR_APP_ID` is set. `servers.yml` on `v*` tags ships `vox-server-<tag>-linux-{x64,arm64}.tar.gz` the same way. Installed copy keeps user files in `%APPDATA%\Vox Avatar`. The installer (Program Files, Start menu, optional desktop shortcut and a firewall rule for 7778 that has no effect, see risk 3) is only ~2.5 MB.
 **This workflow has never run**, and nothing has ever run on Windows. The exe and installer are unsigned (SmartScreen will warn).
 
 ## Relay

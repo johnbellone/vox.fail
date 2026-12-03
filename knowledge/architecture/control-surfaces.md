@@ -5,7 +5,7 @@ description: "The local control page and HTTP API, the single text command langu
 tags: [architecture, control, api, commands, settings]
 generated: { by: agent/mcp, at: "2026-11-26T15:57:58Z" }
 status: stable
-code_refs: [bins/block-avatar/src/controls/control.rs, bins/block-avatar/src/controls/commands.rs, bins/block-avatar/src/controls/hotkeys.rs, bins/block-avatar/src/app/applog.rs]
+code_refs: [bins/vox-avatar/src/controls/control.rs, bins/vox-avatar/src/controls/commands.rs, bins/vox-avatar/src/controls/hotkeys.rs, bins/vox-avatar/src/app/applog.rs]
 ---
 
 # Control Surfaces
@@ -22,7 +22,7 @@ Every action is a text command `verb` or `verb:argument`, parsed once (`commands
 `key=value` lines in the user folder (~59 keys: `model`, `lip_mode`, `background`, `gate_db`, `twitch_channel`, `whisper_model`, `ask_*`, `cohost_*`, `webcam*`, `vowels`, ...). Absence means first run. `save_keys` updates given keys and keeps the rest.
 
 ## User folder (`applog.rs`)
-Chosen in order: `BLOCK_AVATAR_HOME`, the program folder if writable (source or portable run), then `%APPDATA%\Block Avatar` or `~/.local/share/block-avatar`. Holds settings, `avatar.log` (+ `avatar.prev.log`), `hotkeys.txt`, `gags.txt`, `sounds/`, `questions/`, `clips/`, `whisper/`, `presets.json`, `levels/`.
+Chosen in order: `VOX_AVATAR_HOME`, the program folder if writable (source or portable run), then `%APPDATA%\Vox Avatar` or `~/.local/share/vox-avatar`. Holds settings, `avatar.log` (+ `avatar.prev.log`), `hotkeys.txt`, `gags.txt`, `sounds/`, `questions/`, `clips/`, `whisper/`, `presets.json`, `levels/`.
 
 ## Global hotkeys (Windows, `hotkeys.rs`)
 Combos in `hotkeys.txt` each run one command, registered with Win32 `RegisterHotKey` on a worker thread; defaults are Ctrl+Alt+... Known issue: Ctrl+Alt is AltGr on many European layouts, so defaults steal characters.
@@ -36,5 +36,5 @@ Five steps at `/?setup`: mic, character, vowel tuning, Twitch channel, dependenc
 Related: `architecture/audience-interaction`, `architecture/viewer-questions`.
 
 # Related Concepts
-- [Block Avatar: Feature Inventory](../project/block-avatar-features.md): features reachable by commands
-- [Decision: Block Avatar Is Local-First, Voice-First, One Binary](../decisions/local-first-single-binary-avatar.md): design principles behind one command path
+- [Vox Avatar: Feature Inventory](../project/vox-avatar-features.md): features reachable by commands
+- [Decision: Vox Avatar Is Local-First, Voice-First, One Binary](../decisions/local-first-single-binary-avatar.md): design principles behind one command path

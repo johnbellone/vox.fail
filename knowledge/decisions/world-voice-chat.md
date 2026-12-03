@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: "Decision: Voice Chat in Worlds (Nearby and Raid Party), Relayed by vox-server"
-description: "World voice reuses Block Avatar's IMA ADPCM voice in a new pure crate vox-voice, travels as droppable wire messages (PROTOCOL 7), and the world server alone decides who hears each packet."
+description: "World voice reuses Vox Avatar's IMA ADPCM voice in a new pure crate vox-voice, travels as droppable wire messages (PROTOCOL 7), and the world server alone decides who hears each packet."
 tags: [decision, voice, networking, vox-server, vox-client]
 generated: { by: agent/mcp, at: "2026-11-27T11:17:07Z" }
 status: stable
@@ -12,7 +12,7 @@ status: stable
 Players in a Vox world can talk to **nearby** players and to their **raid party**. Questions, shorts, webcam, Twitch and merging vox-relay are out of scope.
 
 ## Where the code lives
-- New crate `crates/vox-voice`: pure Rust, no Bevy, no threads, no clocks, wasm32-safe. It holds the IMA ADPCM codec, the resampler, the jitter buffer, the 20 ms packetizer and the silence gate with its hangover, all moved out of `bins/block-avatar/src/sound/netvoice.rs`. `block_avatar` depends on it (no copy stays).
+- New crate `crates/vox-voice`: pure Rust, no Bevy, no threads, no clocks, wasm32-safe. It holds the IMA ADPCM codec, the resampler, the jitter buffer, the 20 ms packetizer and the silence gate with its hangover, all moved out of `bins/vox-avatar/src/sound/netvoice.rs`. `vox_avatar` depends on it (no copy stays).
 - `avatar-voice` stays as the analysis crate (lip sync, pitch, formants); `vox-world` depends on both.
 - Device code (cpal capture and playback) stays in the apps and `vox-world`, behind `cfg(not(target_arch = "wasm32"))`.
 
@@ -53,7 +53,7 @@ Reusing the proven ADPCM voice keeps bandwidth at about 8 KB/s per talker. Compu
 
 
 # As built (2026-11-26)
-- `crates/vox-voice` (adpcm, resample, jitter, packet) holds the shared code; `block_avatar` uses it.
+- `crates/vox-voice` (adpcm, resample, jitter, packet) holds the shared code; `vox_avatar` uses it.
 - Wire: `VoicePacket` has `pub` fields; `ToServer::Voice` and `ToClient::Voice` are last in their enums; PROTOCOL 7 (6 was travel, which landed on main first; voice goes after `Through` and `Travel`).
 - Server: `voice_audience` (pure, unit-tested), per-player bucket 60/s burst 100, per-connection cap 120/s and size check, `--voice-radius` (default 32). The directory rules carry `parties` (newest 500 parties, 24 members each, refreshed every 30 s).
 - Client: input actions PushToTalk (B, D-pad right) and VoiceChannel (N, keyboard only: every pad button already had a game action). The client fades nearby voices over a fixed 32 blocks (a server with another radius mismatches).
@@ -71,5 +71,5 @@ Brought onto main (Bevy 0.20.1) and landed, with three of the known gaps closed:
 # Tried on real devices (2026-11-27)
 The real `vox-client` with voice on (PipeWire, laptop speakers and microphone), against a scratch world, with a scripted player sending and hearing `LJ001-0004.wav`:
 - **Speakers**: the client's output stream, captured straight from PipeWire, matched the recording (correlation 0.974, panned right for a speaker two blocks to the right).
-- **Microphone**: with open mic in a quiet room the client sent every packet (500 in 10 s). The laptop mic carries a DC offset of about -0.26 and a hiss near the fixed threshold, and the gate measured both as speech. Fixed in `vox_voice::packet::Packetizer`, so the game and Block Avatar both get it: a DC blocker (one-pole high-pass near 13 Hz, below any voice, so the voice is not changed) before the gate and coder, and a gate that opens only 12 dB over the room's noise floor, which it follows (falls at once, rises at most 0.5% a packet, capped at 0.05). Measured on the recorded room: 6% of quiet packets sent instead of 92%; speech at normal levels all sent. After the fix: nothing sent in 10 s of quiet, and the recording fed into the client's capture stream reached a listener at correlation 0.992.
+- **Microphone**: with open mic in a quiet room the client sent every packet (500 in 10 s). The laptop mic carries a DC offset of about -0.26 and a hiss near the fixed threshold, and the gate measured both as speech. Fixed in `vox_voice::packet::Packetizer`, so the game and Vox Avatar both get it: a DC blocker (one-pole high-pass near 13 Hz, below any voice, so the voice is not changed) before the gate and coder, and a gate that opens only 12 dB over the room's noise floor, which it follows (falls at once, rises at most 0.5% a packet, capped at 0.05). Measured on the recorded room: 6% of quiet packets sent instead of 92%; speech at normal levels all sent. After the fix: nothing sent in 10 s of quiet, and the recording fed into the client's capture stream reached a listener at correlation 0.992.
 - Not tried: the acoustic loop (speakers into the mic), as the speakers were muted. A voice exactly beside you plays in one ear only (equal-power pan, no floor in the far ear).

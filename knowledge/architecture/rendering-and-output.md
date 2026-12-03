@@ -5,7 +5,7 @@ description: "How the avatar app renders to the window, the virtual webcam and t
 tags: [architecture, rendering, webcam, shorts, lighting]
 generated: { by: agent/mcp, at: "2026-11-26T15:57:58Z" }
 status: stable
-code_refs: [bins/block-avatar/src/scene/stage.rs, bins/block-avatar/src/scene/lighting.rs, bins/block-avatar/src/character/bevel/, bins/block-avatar/src/output/webcam.rs, bins/block-avatar/src/output/clips.rs, bins/block-avatar/src/output/cards.rs, bins/block-avatar/src/scene/camera.rs]
+code_refs: [bins/vox-avatar/src/scene/stage.rs, bins/vox-avatar/src/scene/lighting.rs, bins/vox-avatar/src/character/bevel/, bins/vox-avatar/src/output/webcam.rs, bins/vox-avatar/src/output/clips.rs, bins/vox-avatar/src/output/cards.rs, bins/vox-avatar/src/scene/camera.rs]
 ---
 
 # Rendering, Cameras and Outputs

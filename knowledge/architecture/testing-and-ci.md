@@ -22,7 +22,7 @@ tools/dev/play-local.sh                 # run three local worlds and join as a g
 Linux needs `libasound2-dev libudev-dev`; CI also uses `libwayland-dev libxkbcommon-dev mesa-vulkan-drivers xvfb python3-pil`.
 
 ## Counts (2026-11-26, main at `7c4e517`: all passed, 2 min 20 s warm)
-256 passed, 0 failed, 1 ignored. block_avatar 85, vox-world 48, vox-core 51, avatar-voice 21 (+1 ignored), vox-server 16, vox-relay 13, vox-directory 12, vox-format 7, vox-link 2, vox-client 1. Site: 1 test file (not run).
+256 passed, 0 failed, 1 ignored. vox_avatar 85, vox-world 48, vox-core 51, avatar-voice 21 (+1 ignored), vox-server 16, vox-relay 13, vox-directory 12, vox-format 7, vox-link 2, vox-client 1. Site: 1 test file (not run).
 
 ## What the tests pin
 - **Voice**: real-voice regression (`crates/avatar-voice/src/tests_real.rs`): pitch vs Praat, vowels, no false tilts; laugh/sing on real recordings. Fixtures in `testdata/real/`.
@@ -40,8 +40,8 @@ Rendering and Bevy systems are verified by headless runs and screenshots, not as
 Tests write into the project folder; `web_e2e.py` is not in CI; no test of the control page's JavaScript; no macOS, real GPU or Windows run.
 
 ## CI (`.github/workflows/`)
-- **visual.yml**: push to `main`, pull requests, manual. Ubuntu 24.04, Mesa software Vulkan, Xvfb, `cargo build --release -p block_avatar`, `visual_test.py`; uploads the report. References came from Linux software rendering.
-- **avatar.yml** (was windows.yml): on `avatar-v*` tags (vox-avatar has its own releases; Vox uses `v*`): `cargo test --release -p block_avatar`, Windows build and NSIS installer, Linux build in the Steam Linux Runtime SDK, signed and attested release files, optional Steam upload. Never run.
+- **visual.yml**: push to `main`, pull requests, manual. Ubuntu 24.04, Mesa software Vulkan, Xvfb, `cargo build --release -p vox_avatar`, `visual_test.py`; uploads the report. References came from Linux software rendering.
+- **avatar.yml** (was windows.yml): on `avatar-v*` tags (vox-avatar has its own releases; Vox uses `v*`): `cargo test --release -p vox_avatar`, Windows build and NSIS installer, Linux build in the Steam Linux Runtime SDK, signed and attested release files, optional Steam upload. Never run.
 - **servers.yml**: on `v*` tags, the self-hosting servers for linux x64 and arm64. Never run.
 - **Release packaging** in CI's docs job: `tools/release/test_pack.py` and `tools/ci/release_dry_run.sh`.
 - **ci.yml (the pull request gate)**: every pull request, every push to `main`, manual. Jobs `rust` (`cargo test --workspace --locked` after touching avatar-voice, `cargo check --workspace`, the wasm32 `vox-client` check, and `tools/ci/clippy_new.sh`: cargo's JSON clippy output intersected with the lines the PR adds, so old warnings do not block), `site` (site typecheck, tests and build; the edge Worker's tests, typecheck and build), `docs` (link check, `okf validate knowledge --strict --drift`, actionlint, `bash -n` of the scripts; okf v0.9.0 and actionlint v1.7.12 pinned by sha256), and `gate`, which passes only when the three passed. The owner must require `gate` on `main` in branch protection; until then it is advisory. Proved on GitHub: green on the real PR, red on a scratch branch with a failing test, red on one with a planted clippy warning.

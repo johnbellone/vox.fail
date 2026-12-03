@@ -5,12 +5,12 @@ description: How the avatar app streams a live show through vox-relay so viewers
 tags: [architecture, networking, relay, voice, protocol]
 generated: { by: agent/cli, at: "2026-11-26T23:26:41Z" }
 status: stable
-code_refs: [bins/vox-relay/src/, bins/block-avatar/src/network/net.rs, bins/block-avatar/src/sound/netvoice.rs, crates/vox-world/src/proto.rs, crates/vox-world/src/pose.rs]
+code_refs: [bins/vox-relay/src/, bins/vox-avatar/src/network/net.rs, bins/vox-avatar/src/sound/netvoice.rs, crates/vox-world/src/proto.rs, crates/vox-world/src/pose.rs]
 ---
 
 # Shows over the Network
 
-Code: `bins/vox-relay/` (`vox-relay`), `bins/block-avatar/src/network/net.rs`, `bins/block-avatar/src/sound/netvoice.rs`, `crates/vox-world/src/proto.rs`, `crates/vox-world/src/pose.rs`.
+Code: `bins/vox-relay/` (`vox-relay`), `bins/vox-avatar/src/network/net.rs`, `bins/vox-avatar/src/sound/netvoice.rs`, `crates/vox-world/src/proto.rs`, `crates/vox-world/src/pose.rs`.
 
 ## Roles
 - **Host** (`net:host`): registers a show with the relay (`POST /sessions {title, character, public}` returns id, join code, host token), then streams.

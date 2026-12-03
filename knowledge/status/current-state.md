@@ -18,7 +18,7 @@ Pre-release. No git tags, no GitHub releases, no open GitHub issues (public repo
 ## Metrics
 | Measure | Value |
 | --- | --- |
-| Rust | about 45k lines (block-avatar 23.9k, vox-world 8.7k, directory 3.1k, vox-core 2.5k, avatar-voice 2.2k, server 1.8k, relay 1.1k, format 0.7k, client 0.7k, link 0.2k) |
+| Rust | about 45k lines (vox-avatar 23.9k, vox-world 8.7k, directory 3.1k, vox-core 2.5k, avatar-voice 2.2k, server 1.8k, relay 1.1k, format 0.7k, client 0.7k, link 0.2k) |
 | Site (TypeScript) | about 2.6k lines, 1 test file |
 | Python tools | about 4.3k lines |
 | Tests | 256 pass, 0 fail, 1 ignored (ran 2026-11-26, 2 min 20 s warm) |

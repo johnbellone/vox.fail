@@ -9,7 +9,7 @@ status: stable
 
 # Decision
 
-`vox-client` gets `steamworks = 0.13` (optional, non-wasm only) behind the cargo feature `steam`, and `ureq = 3` (non-wasm only, already in Cargo.lock through block_avatar) for the one HTTP POST to `/api/steam/ticket` (issue #36, beads vox-9re, vox-cx8).
+`vox-client` gets `steamworks = 0.13` (optional, non-wasm only) behind the cargo feature `steam`, and `ureq = 3` (non-wasm only, already in Cargo.lock through vox_avatar) for the one HTTP POST to `/api/steam/ticket` (issue #36, beads vox-9re, vox-cx8).
 
 - Optional and off by default: the default build, the wasm build and the workspace check do not compile the Steam SDK.
 - Only the Steam build enables it. `steam.yml` does not pass `--features steam` yet.

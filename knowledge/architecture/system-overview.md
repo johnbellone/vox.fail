@@ -12,7 +12,7 @@ status: stable
 ```mermaid
 flowchart LR
   subgraph PC["Streamer PC"]
-    BA["block-avatar (Bevy app)"]
+    BA["vox-avatar (Bevy app)"]
     CP["Control page 127.0.0.1:7777"]
     AP["Ask page 127.0.0.1:7778"]
   end
@@ -39,13 +39,13 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-  block-avatar --> vox-core
-  block-avatar --> vox-world
-  block-avatar --> avatar-voice
-  block-avatar --> vox-voice
+  vox-avatar --> vox-core
+  vox-avatar --> vox-world
+  vox-avatar --> avatar-voice
+  vox-avatar --> vox-voice
   vox-world --> vox-voice
   vox-world --> avatar-voice
-  block-avatar --> vox-link
+  vox-avatar --> vox-link
   vox-client --> vox-world
   vox-client --> vox-core
   vox-world --> vox-core
@@ -63,7 +63,7 @@ flowchart TD
 - **vox-format** stores worlds as region blobs and snapshots (server side; decodes in wasm too).
 - **vox-link** keeps a WebSocket open on its own thread with backoff (desktop only).
 - **avatar-voice** is the pure-Rust voice analysis (lip sync, pitch, formants) used by the avatar app and by `vox-world` for mouths.
-- **vox-voice** is the pure-Rust voice transport: IMA ADPCM, resampler, jitter buffer, packetizer. `vox-world` (world voice chat) and `block_avatar` use it; no engine, wasm-safe.
+- **vox-voice** is the pure-Rust voice transport: IMA ADPCM, resampler, jitter buffer, packetizer. `vox-world` (world voice chat) and `vox_avatar` use it; no engine, wasm-safe.
 - **vox-relay** knows nothing about Vox types; it forwards bytes and lists shows.
 - Services are small axum servers; each keeps state in SQLite (worlds also keep snapshot files).
 
@@ -86,7 +86,7 @@ flowchart TD
 See `architecture/avatar-app-runtime`, `architecture/vox-server`, `architecture/vox-directory`, `architecture/wire-protocol`, `architecture/deployment`.
 
 # Related Concepts
-- [Block Avatar Runtime: Bevy Schedule, Threads and State](avatar-app-runtime.md): how the avatar app runs
+- [Vox Avatar Runtime: Bevy Schedule, Threads and State](avatar-app-runtime.md): how the avatar app runs
 - [vox-core: Shared Rules, Wire Format and Tokens](vox-core.md): shared rules crate
 - [vox-world: Drawing a World (Blocks, Sky, Portals, Players)](vox-world.md): world rendering crate
 - [vox-server: One Persistent World](vox-server.md): world server

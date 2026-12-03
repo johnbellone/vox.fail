@@ -17,7 +17,7 @@ One source means the repository and the website cannot drift apart. Pages stay o
 
 # Notes
 
-- Controls come from `crates/vox-world/src/input/bindings.rs`; the code wins over older prose. Chat is bound but does nothing yet, so it is not documented. Weather and `world:` commands work only from the Block Avatar control page.
+- Controls come from `crates/vox-world/src/input/bindings.rs`; the code wins over older prose. Chat is bound but does nothing yet, so it is not documented. Weather and `world:` commands work only from the Vox Avatar control page.
 - `tools/dev/check_links.sh` checks relative links in README, AGENTS.md, docs/help and docs/vox/README.md.
 
 # Related Concepts

@@ -508,3 +508,6 @@
 * **Creation** [2026-11-26T15:49:37Z]: Documented concept `project/history.md` (Project History and Timeline). — Initial analysis of the repository (2026-11-26)
 * **Creation** [2026-11-26T15:49:37Z]: Documented concept `project/overview.md` (vox.fail: Project Overview). — Initial analysis of the repository (2026-11-26)
 * **Creation**: Initialized OKF v0.3 project memory.
+
+## 2026-12-03 vox-avatar rename
+- Block Avatar renamed Vox Avatar: crate vox_avatar in bins/vox-avatar; concepts updated (project/block-avatar-features moved to project/vox-avatar-features); user files in the shared Vox folder's Avatar subfolder (vox_world::appdir).

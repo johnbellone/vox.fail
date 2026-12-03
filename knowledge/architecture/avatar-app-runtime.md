@@ -1,16 +1,16 @@
 ---
 type: Architecture
-title: "Block Avatar Runtime: Bevy Schedule, Threads and State"
+title: "Vox Avatar Runtime: Bevy Schedule, Threads and State"
 description: "How the streaming app is organised: the ordered Bevy system chains, worker threads, shared state, and the 120 Hz fixed simulation."
-tags: [architecture, bevy, block-avatar, threads, schedule]
+tags: [architecture, bevy, vox-avatar, threads, schedule]
 generated: { by: agent/mcp, at: "2026-11-26T17:38:54Z" }
 status: stable
-code_refs: [bins/block-avatar/src/main.rs, bins/block-avatar/src/app/sim.rs, bins/block-avatar/src/character/jiggle.rs]
+code_refs: [bins/vox-avatar/src/main.rs, bins/vox-avatar/src/app/sim.rs, bins/vox-avatar/src/character/jiggle.rs]
 ---
 
-# Block Avatar Runtime: Bevy Plugins, Threads and State
+# Vox Avatar Runtime: Bevy Plugins, Threads and State
 
-`bins/block-avatar/`, one Rust process on Bevy 0.20.1. The ECS main loop owns all state. **Named worker threads** do blocking work (mic, WAV feeder, IRC, control server, viewer server, Whisper, question transcription, clip encoder, short export, ffmpeg check, webcam, audio playback, hotkeys) and reach the main loop only through `Arc<Mutex<_>>` and `mpsc`. **No async runtime** in the app. Mutex locks recover from poisoning (`unwrap_or_else(|e| e.into_inner())`).
+`bins/vox-avatar/`, one Rust process on Bevy 0.20.1. The ECS main loop owns all state. **Named worker threads** do blocking work (mic, WAV feeder, IRC, control server, viewer server, Whisper, question transcription, clip encoder, short export, ffmpeg check, webcam, audio playback, hotkeys) and reach the main loop only through `Arc<Mutex<_>>` and `mpsc`. **No async runtime** in the app. Mutex locks recover from poisoning (`unwrap_or_else(|e| e.into_inner())`).
 
 ## Startup (`main.rs`, about 50 lines)
 Parses the CLI (`cli.rs`), reads settings (`settings.rs`), builds resources in `app/configure.rs`, adds Bevy default plugins plus `AvatarPlugins`.
@@ -31,7 +31,7 @@ Parses the CLI (`cli.rs`), reads settings (`settings.rs`), builds resources in `
 `app/` (configure, plugins, sim, startup, applog), `audience/` (ask, chat, guest, questions, streamchat, poll, events, cohost), `character/` (bevel 5 files, face, facecap, jiggle, puppet, wardrobe 753), `controls/` (commands 967, control 691, hotkeys), `network/net.rs` 902, `output/` (clips 994, webcam 711, cards, snapshot), `scene/` (particles 906, lighting 855, bubbles 722, crowd 580, stage 554, camera, show, sets, fx), `sound/` (audio, netvoice, voicefx). Voice analysis moved to `crates/avatar-voice/`. Windows-only: hotkeys, webcam driver, console attach.
 
 ## Build-time
-`build.rs` embeds the Windows icon via `winresource`. Optional feature `whisper`. `winchk` cfg lets Windows code be type-checked on Linux: `RUSTFLAGS="--cfg winchk" cargo check -p block_avatar`.
+`build.rs` embeds the Windows icon via `winresource`. Optional feature `whisper`. `winchk` cfg lets Windows code be type-checked on Linux: `RUSTFLAGS="--cfg winchk" cargo check -p vox_avatar`.
 
 ## Smells already known
 Resource tuples remain; duplicated helpers (xorshift, value noise, child-spawning) are listed in AGENTS.md. The big `main.rs` risk is largely fixed (`status/risks-and-open-issues`).
