@@ -467,7 +467,8 @@ mod tests {
     fn entities_of(path: &str) -> Vec<Component> {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let text = std::fs::read_to_string(base.join(path)).unwrap();
-        entities(&text).unwrap_or_else(|e| panic!("{path}: {e}"))
+        // the Crypt's trigger names the script `altar`, which only the file system can hash
+        entities_with(&text, &resolve_altar).unwrap_or_else(|e| panic!("{path}: {e}"))
     }
 
     #[test]
@@ -502,15 +503,20 @@ mod tests {
     }
 
     #[test]
-    fn the_crypt_has_its_altar_and_a_doorway() {
+    fn the_crypt_has_its_altar_trigger_and_a_doorway() {
+        use crate::trigger::{On, Watch};
         let all = entities_of("data/levels/dungeons/crypt.json");
-        let objective = all.iter().find_map(|c| match c {
-            Component::Objective(o) => Some(o),
+        // the altar is a script now: the Crypt has no Objective entity
+        assert!(!all.iter().any(|c| matches!(c, Component::Objective(_))));
+        let trigger = all.iter().find_map(|c| match c {
+            Component::Trigger(t) => Some(t),
             _ => None,
         });
-        let objective = objective.expect("an objective");
-        assert_eq!(objective.name, "the altar");
-        assert_eq!(objective.radius, 6.0);
+        let trigger = trigger.expect("the altar trigger");
+        assert_eq!(trigger.name, "altar");
+        assert_eq!(trigger.func, "on_enter");
+        assert_eq!(trigger.watch, Watch::Box { min: [-6, 0, -22], max: [6, 6, -10] });
+        assert_eq!(trigger.on, vec![On::Enter]);
         assert!(all.iter().any(|c| matches!(c, Component::Portal(_))));
     }
 
@@ -565,7 +571,7 @@ mod tests {
                 let v: Value = serde_json::from_str(&text).unwrap();
                 let world = v.get("world").cloned().unwrap_or(Value::Null);
                 let doors = crate::portal::parse(&world);
-                let all = entities(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                let all = entities_with(&text, &resolve_altar).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 let portals: Vec<&Portal> = all
                     .iter()
                     .filter_map(|c| match c {

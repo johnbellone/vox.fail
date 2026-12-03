@@ -313,7 +313,8 @@ mod tests {
         for json in found {
             let rel = json.strip_prefix(&levels).unwrap().with_extension("");
             let text = std::fs::read_to_string(&json).unwrap();
-            let fresh = Level::from_json(&text, &palette).unwrap();
+            // a level's triggers need their scripts, read from the folder `convert` uses
+            let fresh = Level::from_json_in(&text, &palette, &scripts_dir(&json).unwrap()).unwrap();
             let committed = Level::read_dir(&root.join("data/worlds").join(&rel))
                 .unwrap_or_else(|e| panic!("data/worlds/{}: {e} (run vox-convert --all)", rel.display()));
             assert!(canonical(&fresh) == canonical(&committed), "data/worlds/{} is stale: run cargo run -p vox-convert -- --all", rel.display());

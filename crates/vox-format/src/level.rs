@@ -845,7 +845,9 @@ mod tests {
             let text = fs::read_to_string(&path).unwrap();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let started = std::time::Instant::now();
-            let level = Level::from_json(&text, &pal).unwrap_or_else(|e| panic!("{name}: {e}"));
+            // a level's triggers name scripts in its `<stem>.scripts/` folder (as vox-convert reads them)
+            let scripts = path.with_file_name(format!("{}.scripts", path.file_stem().unwrap().to_string_lossy()));
+            let level = Level::from_json_in(&text, &pal, &scripts).unwrap_or_else(|e| panic!("{name}: {e}"));
             let dir = TempDir::new(&name);
             level.write_dir(&dir.0).unwrap_or_else(|e| panic!("{name}: {e}"));
             let back = Level::read_dir(&dir.0).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -869,7 +871,12 @@ mod tests {
             back.fill(&mut from_dir, &pal).unwrap();
             same_blocks(&direct, &from_dir);
 
-            assert_eq!(back.components(), json_level::entities(&text).unwrap(), "{name}: components");
+            // a trigger's script is the hash of its file, which `from_json_in` took the same way
+            let resolve = |stem: &str| -> Result<[u8; 16], String> {
+                let src = fs::read(scripts.join(format!("{stem}.luau"))).map_err(|e| e.to_string())?;
+                Ok(script::hash(&src).0)
+            };
+            assert_eq!(back.components(), json_level::entities_with(&text, &resolve).unwrap(), "{name}: components");
             // a converted level is not a planet, so its folder says nothing of one
             assert!(back.params.is_none() && back.file.generator.is_none() && back.file.places.is_empty(), "{name}: planet keys");
             assert_eq!(back.file.name, serde_json::from_str::<Value>(&text).unwrap()["name"].as_str().unwrap_or(""));
