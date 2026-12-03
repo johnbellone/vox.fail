@@ -833,6 +833,11 @@ fn parse_pack_one(t: &serde_json::Value) -> Result<PackTrigger, String> {
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err(format!("name must be 1 to {MAX_NAME} characters, with no control characters"));
     }
+    // the name is a part of the saved state's key `p<pack>/<name>/<prop>`, so a '/' could make two
+    // triggers' keys the same
+    if name.contains('/') {
+        return Err("name must not contain '/' (the saved state is keyed by it)".into());
+    }
     let script = map.get("script").and_then(Value::as_str).ok_or("it needs a script, a file stem")?;
     if !is_stem(script) {
         return Err("script must be a file stem ([a-z0-9_], 1 to 32 characters)".into());
@@ -1669,6 +1674,9 @@ mod tests {
         assert!(pack(&with("")).is_err());
         assert!(pack(&with("a\\nb")).is_err());
         assert!(pack(&with("a\\u0007b")).is_err());
+        // a '/' would make two triggers' saved keys the same (`trigger` names are keys' parts)
+        assert!(pack(&with("a/b")).unwrap_err().contains("'/'"));
+        assert!(pack(&with("/")).is_err());
         // 32 characters of two bytes each are still 32 characters
         assert!(pack(&with(&"é".repeat(32))).is_ok());
         assert!(pack(&with(&"é".repeat(33))).is_err());

@@ -500,16 +500,27 @@ impl ScriptStore {
         self.states.get(key)
     }
 
+    /// Drops the state saved under `key`; its row goes at the next write.
+    pub(crate) fn remove_state(&mut self, key: &str) {
+        if self.states.remove(key).is_some() {
+            self.states_dirty.insert(key.to_owned());
+        }
+    }
+
     /// Drops the state of every entity trigger (`e<id>`) whose entity is gone or is no longer a
-    /// trigger. A pack's rows (`p...`) are left alone: a pack the world no longer requires keeps
-    /// its state for when it is required again.
-    pub(crate) fn prune(&mut self, ents: &Entities) {
+    /// trigger, and of every pack prop row (`p<pack>/<name>/<prop>`) of a pack in `required` whose
+    /// prop is gone or is no longer a prop. A row of a pack not in `required` is left alone: a pack
+    /// the world no longer requires keeps its state for when it is required again.
+    pub(crate) fn prune(&mut self, ents: &Entities, required: &[String]) {
         let orphans: Vec<String> = self
             .states
             .keys()
             .filter(|key| match key.strip_prefix('e') {
                 Some(n) => !matches!(n.parse::<u32>().ok().and_then(|id| ents.map.get(&EntityId(id))), Some((_, Component::Trigger(_)))),
-                None => false,
+                None => match pack_prop_row(key) {
+                    Some((pack, prop)) => required.iter().any(|r| r == pack) && !matches!(ents.map.get(&EntityId(prop)), Some((_, Component::Prop(_)))),
+                    None => false,
+                },
             })
             .cloned()
             .collect();
@@ -559,6 +570,15 @@ impl ScriptStore {
         self.scripts_gone.clear();
         self.states_dirty.clear();
     }
+}
+
+/// The pack and prop of a pack prop's row `p<pack>/<name>/<prop>`. A pack id has no '/' and a
+/// trigger name has none either (`PackTriggers::parse`), so the row splits in one place; a pack's
+/// own row `p<pack>/<name>` has no second '/' and gives none.
+fn pack_prop_row(key: &str) -> Option<(&str, u32)> {
+    let (head, prop) = key.strip_prefix('p')?.rsplit_once('/')?;
+    let (pack, _name) = head.split_once('/')?;
+    Some((pack, prop.parse().ok()?))
 }
 
 /// Whether a trigger state fits its caps. Used on load (a row over a cap is left out) and on save.

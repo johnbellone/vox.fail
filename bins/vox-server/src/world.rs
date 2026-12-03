@@ -813,7 +813,7 @@ impl WorldState {
                 }
             }
         }
-        scripts.prune(&ents);
+        scripts.prune(&ents, &required.as_ref().map_or_else(Vec::new, |a| a.required_ids()));
         let mut props = props::PropLibrary::load(&cfg.props);
         // a required pack's props are accepted too, under the pack's name; a pack not required has none
         for (id, dir) in required.iter().flat_map(|a| &a.prop_folders) {
@@ -1167,7 +1167,8 @@ impl WorldState {
         self.last_flush = Instant::now();
         // a trigger state whose entity has gone is dropped here, so its row is deleted in this
         // transaction (scripting.md, Persistence)
-        self.scripts.prune(&self.entities);
+        let required = self.packs.as_ref().map_or_else(Vec::new, |a| a.required_ids());
+        self.scripts.prune(&self.entities, &required);
         // a burning fire keeps the sim tick moving, so it is written too (the tick is in the meta rows)
         if self.dirty.is_empty() && self.state_dirty.is_empty() && self.log.is_empty() && !self.entities.changed() && !self.scripts.changed() && !self.settings_unsaved && !self.clear_state_table && self.fire.is_empty() && self.script_tick == self.script_tick_saved && self.seq > 0 {
             return Ok(());
@@ -9738,6 +9739,12 @@ impl WorldState {
             }
         }
         let have = a.runtime.bindings.triggers_of(prop);
+        // a binding that goes takes its prop's state row with it, so a prop that is gone leaves none
+        // (scripting.md, Persistence)
+        let dropped: Vec<String> = have.iter().filter(|t| !want.iter().any(|(w, _)| w == *t)).filter_map(|t| self.pack_trig(*t)).map(|p| p.prop_key(prop)).collect();
+        for key in dropped {
+            self.scripts.remove_state(&key);
+        }
         let Some(rt) = self.packs.as_mut().map(|a| &mut a.runtime) else { return };
         for t in have.iter().filter(|t| !want.iter().any(|(w, _)| w == *t)) {
             if let Some(vid) = rt.bindings.unbind(*t, prop) {
@@ -9803,7 +9810,7 @@ impl WorldState {
             Some((_, Component::Prop(p))) => p.at.map(|c| (f64::from(c) / per) as f32),
             _ => return None,
         };
-        let key = format!("{pack_key}/{}", prop.0);
+        let key = pt.prop_key(prop);
         let Some(source) = pt.scripts.sources.get(&t.script) else {
             self.script_count(pt_id, &pack_key, "no such script");
             self.pack_switch_off(pt_id, "its script is missing".to_owned());
@@ -11245,6 +11252,114 @@ mod pack_script_tests {
         // the counter keeps running for its prop
         use_prop(&mut s, g);
         assert_eq!(n_of(&s, &format!("pgood-pack/count-uses/{}", g.0)), Some(2), "the counter stopped");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Sets the state of prop `prop` to name `target` (the call's `ctx.state.target`), so a test
+    /// can aim the call at another prop.
+    fn aim(s: &mut WorldState, key_pack: &str, prop: EntityId, target: EntityId) {
+        let key = format!("p{key_pack}/reach/{}", prop.0);
+        s.scripts.set_state(&key, &format!(r#"{{"target": {}}}"#, target.0), None, None).unwrap();
+    }
+
+    /// Sets the state of `target` to 2 through the call on `ev.prop`, aimed by `aim`.
+    const PULL: &str = "function on_use(ev, ctx)\n  vox.props.set_state(ctx.state.target, 2)\nend\n";
+
+    #[test]
+    fn pack_script_refuses_a_prop_more_than_16_m_from_its_anchor() {
+        let d = dir("reach");
+        let (mut files, hash, hex) = tally_prop();
+        files.push(triggers(&[("reach", "pull", &hex)]));
+        files.push(("scripts/pull.luau".into(), PULL.as_bytes().to_vec()));
+        let pack = unpack(&d.join("packs"), "reach-pack", files);
+        let mut s = start(&d, "reach-pack", &pack);
+        let _rx = join(&mut s);
+        // 5 prop units make a block (a quarter metre): 10 units are 0.5 m, 410 units are 20.5 m
+        let a = place(&mut s, hash, 10);
+        let far = place(&mut s, hash, 410);
+        let near = place(&mut s, hash, 20);
+        // `b` starts at 0 (as `a` did), so a set that went through would show as 2
+        let b = place(&mut s, hash, 12);
+        // the control: a prop within reach is set
+        aim(&mut s, "reach-pack", near, a);
+        use_prop(&mut s, near);
+        assert_eq!(state_of(&s, a), Some(2), "the control call within reach did not set the prop");
+        assert_eq!(s.script_failures.get(&first(&s)), None, "the control call failed");
+        // the call from `far` names `b`, 20 m away: refused, so the call fails and nothing changes
+        aim(&mut s, "reach-pack", far, b);
+        use_prop(&mut s, far);
+        assert_eq!(state_of(&s, b), Some(0), "a prop 20 m away was set");
+        assert_eq!(s.script_failures.get(&first(&s)), Some(&1), "the refused call did not fail");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pack_script_refuses_another_packs_prop_and_sets_its_own() {
+        let d = dir("other");
+        let (mut good_files, good_hash, good_hex) = named_prop("tally");
+        good_files.push(triggers(&[("reach", "pull", &good_hex)]));
+        good_files.push(("scripts/pull.luau".into(), PULL.as_bytes().to_vec()));
+        let good = unpack(&d.join("packs"), "good-pack", good_files);
+        let (other_files, other_hash, _) = named_prop("bell");
+        let other = unpack(&d.join("packs"), "other-pack", other_files);
+        let mut s = start_with(&d, &[("good-pack", &good), ("other-pack", &other)]);
+        let _rx = join(&mut s);
+        let caller = place(&mut s, good_hash, 10);
+        let theirs = place(&mut s, other_hash, 20);
+        let own = place(&mut s, good_hash, 30);
+        // `theirs` is the other pack's own prop: good-pack's trigger may not change it
+        aim(&mut s, "good-pack", caller, theirs);
+        use_prop(&mut s, caller);
+        assert_eq!(state_of(&s, theirs), Some(0), "a pack changed another pack's prop");
+        assert_eq!(s.script_failures.get(&first(&s)), Some(&1), "the refused call did not fail");
+        // the same call aimed at the pack's own prop, in reach, sets it
+        aim(&mut s, "good-pack", caller, own);
+        use_prop(&mut s, caller);
+        assert_eq!(state_of(&s, own), Some(2), "the pack could not set its own prop");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pack_script_a_removed_prop_leaves_no_state_row_now_or_at_reopen() {
+        let d = dir("rows");
+        let (mut files, hash, hex) = tally_prop();
+        files.push(triggers(&[("count-uses", "count", &hex)]));
+        files.push(("scripts/count.luau".into(), COUNT.as_bytes().to_vec()));
+        let pack = unpack(&d.join("packs"), "rows-pack", files);
+        let key = |p: EntityId| format!("prows-pack/count-uses/{}", p.0);
+        let path = d.join("w.db");
+        let path = path.to_str().unwrap().to_owned();
+        let row = |key: &str| -> i64 {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.query_row("SELECT COUNT(*) FROM trigger_state WHERE key = ?1", [key], |r| r.get(0)).unwrap()
+        };
+        let gone;
+        {
+            let mut s = start(&d, "rows-pack", &pack);
+            let _rx = join(&mut s);
+            let a = place(&mut s, hash, 10);
+            use_prop(&mut s, a);
+            assert_eq!(n_of(&s, &key(a)), Some(1), "the prop's state was not kept");
+            s.flush().unwrap();
+            assert_eq!(row(&key(a)), 1, "the prop's state row was not written");
+            s.seq += 1;
+            let seq = s.seq;
+            s.entities.remove(seq, 0, "p".into(), None, a);
+            s.script_sync(a);
+            assert!(s.scripts.state(&key(a)).is_none(), "a removed prop's state was kept in memory");
+            s.flush().unwrap();
+            assert_eq!(row(&key(a)), 0, "a removed prop's state row was kept");
+            gone = a;
+        }
+        // at reopen: no row for the prop, and a row left for it by hand (the prop is not there) goes
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute("INSERT OR REPLACE INTO trigger_state(key, data, last_error, off) VALUES (?1, '{\"n\":9}', NULL, NULL)", [key(gone)]).unwrap();
+        }
+        assert_eq!(row(&key(gone)), 1);
+        let s = start(&d, "rows-pack", &pack);
+        assert!(s.scripts.state(&key(gone)).is_none(), "a stale prop row survived the reopen");
+        assert_eq!(row(&key(gone)), 0, "a stale prop row's row survived the reopen");
         let _ = std::fs::remove_dir_all(d);
     }
 }

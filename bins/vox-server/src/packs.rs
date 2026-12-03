@@ -105,6 +105,11 @@ pub(crate) struct Active {
 }
 
 impl Active {
+    /// The ids of the packs the world requires now (`prune` keeps their pack prop rows).
+    pub fn required_ids(&self) -> Vec<String> {
+        self.entries.iter().filter(|e| e.state == State::Required).map(|e| e.id.clone()).collect()
+    }
+
     /// The `packs` row as the world saves it.
     pub fn row(&self) -> Result<String, String> {
         let list: Vec<serde_json::Value> = self
@@ -528,6 +533,11 @@ impl PackTrig {
     /// The key its switch-off and last error are kept under in `trigger_state`: `p<pack>/<name>`.
     pub(crate) fn key(&self) -> String {
         format!("p{}/{}", self.pack(), self.trigger().name)
+    }
+
+    /// The key its state for one bound prop is kept under: `p<pack>/<name>/<prop>`.
+    pub(crate) fn prop_key(&self, prop: EntityId) -> String {
+        format!("{}/{}", self.key(), prop.0)
     }
 }
 
