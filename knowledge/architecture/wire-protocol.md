@@ -1,9 +1,9 @@
 ---
 type: Architecture
-title: World Wire Protocol (PROTOCOL = 12)
-description: "The message set between a world server and its players, how it is encoded, and what each protocol version added (12: streaming by view, View before Hello and FarTile)."
+title: World Wire Protocol (PROTOCOL = 17)
+description: "The message set between a world server and its players, how it is encoded, and what each protocol version added (12: streaming by view; 15: content packs; 17: triggers and ToServer::Use)."
 tags: [architecture, protocol, networking, postcard]
-generated: { by: agent/mcp, at: "2026-11-28T13:54:52Z" }
+generated: { by: agent/mcp, at: "2026-12-03T10:21:57Z" }
 status: stable
 governance: constraint
 code_refs: [crates/vox-core/src/wire.rs, crates/vox-world/src/proto.rs]
@@ -11,7 +11,7 @@ code_refs: [crates/vox-core/src/wire.rs, crates/vox-world/src/proto.rs]
 
 # World Wire Protocol
 
-Defined in `crates/vox-core/src/wire.rs` (`pub const PROTOCOL: u32 = 12`). Each WebSocket **binary** message is one postcard-encoded value. Bump the constant whenever messages change in a way old players cannot read; the server refuses a wrong version.
+Defined in `crates/vox-core/src/wire.rs` (`pub const PROTOCOL: u32 = 17`). Each WebSocket **binary** message is one postcard-encoded value. Bump the constant whenever messages change in a way old players cannot read; the server refuses a wrong version.
 
 ## Messages
 **ToServer**:
@@ -89,6 +89,14 @@ Shows (host, guest, viewers) use a different format in `crates/vox-world/src/pro
 - Poses are opaque to the server: it only needs where the player stands.
 - The server orders everything; clients predict and reconcile (`vox-core::predict`).
 - Known protocol gap: the hello carries the model only, so other players do not see what you wear. Fixing it needs a version bump (risk 29).
+
+## Later versions (13-17)
+From the history comment on `PROTOCOL` in `wire.rs`:
+- **13**: per-block state (`ToClient::ChunkState`, `ToClient::State`, `Keyframe::snow`).
+- **14**: box fills and rights (`ToServer::Fill`, `ToClient::FillDone`, `ToClient::Rights`).
+- **15**: content packs (`ToClient::Packs`, `PackRef`, a trailing `packs` list on `Travel` and `Prepare`; a hard bump).
+- **16**: respawning (`ToServer::Respawn`).
+- **17**: scripting (ADR 0003): `Component::Trigger` (clients store triggers but never run them), `ToServer::Use { prop }` (sent once per press on a prop within reach; the server checks reach and a 4-a-second use bucket and raises `use` events), `EntityWhy::NoSuchScript`.
 
 # Related Concepts
 - [Decision: The World Editor](../decisions/world-editor.md): why the entity messages exist
