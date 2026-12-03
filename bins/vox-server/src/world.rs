@@ -3052,7 +3052,12 @@ impl WorldState {
             },
             _ => None,
         };
-        let edit = stamp_prop_owner(edit, account.or_else(|| self.cfg.editors_all.then(|| guest_account(conn))), kept);
+        let judged = account.or_else(|| self.cfg.editors_all.then(|| guest_account(conn)));
+        let old_trigger = match &edit {
+            Edit::Put { entity: Some(id), .. } => self.entities.map.get(id).map(|(_, c)| c),
+            _ => None,
+        };
+        let edit = stamp_trigger_owner(stamp_prop_owner(edit, judged, kept), judged, old_trigger);
         // a guest is judged as a builder, which the rules refuse; on a local `--editors-all`
         // world (no directory) a guest is an editor, judged as its local account (`guest_account`)
         let Some(account) = account else {
@@ -4249,6 +4254,8 @@ impl WorldState {
         let mut lit_by: Option<([i32; 3], Option<u64>)> = None;
         match msg {
             ToServer::Hello { .. } | ToServer::Watch { .. } => {}
+            // using a prop (protocol 17) is not made yet: B10b2 fills this arm in
+            ToServer::Use { .. } => {}
             ToServer::Put { id, entity, expect, component } => {
                 self.entity_edit(conn, id, Edit::Put { entity, expect, component });
             }
@@ -4611,6 +4618,26 @@ fn stamp_prop_owner(mut edit: Edit, judged: Option<u64>, kept: Option<Option<u64
         (Edit::Put { entity: None, component: Component::Prop(p), .. }, Some(account), _) => p.owner = Some(account),
         (Edit::Put { entity: Some(_), component: Component::Prop(p), .. }, _, Some(owner)) => p.owner = owner,
         _ => {}
+    }
+    edit
+}
+
+/// A trigger's owner is the editor who last changed it, whatever owner the client named. This is
+/// the owner rule `vox_core::edit::check_put` enforces (scripting.md, decision 8): a pause, or a
+/// Put that changes nothing, keeps the owner the trigger has; any other change makes `judged` the
+/// owner. It runs before the judge, so the owner that is checked is the one stored.
+fn stamp_trigger_owner(mut edit: Edit, judged: Option<u64>, old: Option<&Component>) -> Edit {
+    if let Edit::Put { component: Component::Trigger(t), .. } = &mut edit {
+        // compare without the client's owner: it is replaced below
+        let mut probe = t.clone();
+        t.owner = match old {
+            Some(Component::Trigger(o)) => {
+                probe.owner = o.owner;
+                let pausing = o.enabled && !probe.enabled && probe == vox_core::trigger::Trigger { enabled: false, ..o.clone() };
+                if probe == *o || pausing { o.owner } else { judged }
+            }
+            _ => judged,
+        };
     }
     edit
 }
