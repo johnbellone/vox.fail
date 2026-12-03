@@ -14,7 +14,8 @@
 // tests use it, so the items are dead outside the tests.
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
 
 use vox_core::entity::EntityId;
 use vox_core::trigger::{On, Trigger, Watch};
@@ -31,6 +32,14 @@ pub const MAX_PENDING_PER_TRIGGER: usize = 8;
 pub const MAX_PENDING: usize = 256;
 /// Most events called in one tick (scripting.md: 32 calls per tick); the rest wait in the queue.
 pub const MAX_CALLS_PER_TICK: usize = 32;
+/// Failures of one trigger that switch it off, when that many fall in [`FAILURE_WINDOW`] ticks
+/// (scripting.md, Failure and switch-off: 5 in 600 script ticks, 60 s).
+pub const MAX_FAILURES: usize = 5;
+/// The ticks a failure window spans: the fifth failure must come within this many of the first.
+pub const FAILURE_WINDOW: u64 = 600;
+/// Ticks in a row the 2 ms budget may run out before the trigger that used the most time in them
+/// is switched off (`hogged`; scripting.md, Failure and switch-off: `too slow`).
+pub const HOG_TICKS: u32 = 50;
 
 /// What a trigger is told.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +129,11 @@ pub(crate) struct Index {
     failures: BTreeMap<EntityId, u32>,
     /// events refused by a cap since the last `take_dropped`
     dropped: u64,
+    /// the script ticks of each trigger's last failures, oldest first: at most [`MAX_FAILURES`]
+    recent: BTreeMap<EntityId, VecDeque<u64>>,
+    /// ticks in a row the budget ran out, and the time each trigger's calls took in them
+    hog_ticks: u32,
+    hog_time: BTreeMap<EntityId, Duration>,
 }
 
 impl Index {
@@ -366,6 +380,56 @@ impl Index {
     /// each. The caller counts each as a failure of that trigger.
     pub fn take_failures(&mut self) -> Vec<(EntityId, u32)> {
         std::mem::take(&mut self.failures).into_iter().collect()
+    }
+
+    /// Records a failure of trigger `id` at script tick `now`. True when it is the
+    /// [`MAX_FAILURES`]th within [`FAILURE_WINDOW`] ticks, so the caller switches it off. Only the
+    /// last [`MAX_FAILURES`] are kept.
+    pub fn record_failure(&mut self, now: u64, id: EntityId) -> bool {
+        let q = self.recent.entry(id).or_default();
+        q.push_back(now);
+        while q.len() > MAX_FAILURES {
+            q.pop_front();
+        }
+        q.len() == MAX_FAILURES
+            && q.front()
+                .is_some_and(|first| now.saturating_sub(*first) < FAILURE_WINDOW)
+    }
+
+    /// Starts trigger `id`'s failure window again: an editor enabled it, or it was removed.
+    pub fn forget_failures(&mut self, id: EntityId) {
+        self.recent.remove(&id);
+    }
+
+    /// One script tick's budget: `out_of_time` when the tick's 2 ms ran out, and `spent` the time
+    /// each trigger's calls took. Returns the trigger to switch off once the budget ran out
+    /// [`HOG_TICKS`] ticks in a row: the one that used the most time in them. Then the streak and
+    /// the times start again; a tick that did not run out ends the streak.
+    pub fn hogged(
+        &mut self,
+        out_of_time: bool,
+        spent: &[(EntityId, Duration)],
+    ) -> Option<EntityId> {
+        if !out_of_time {
+            self.hog_ticks = 0;
+            self.hog_time.clear();
+            return None;
+        }
+        for (id, d) in spent {
+            *self.hog_time.entry(*id).or_default() += *d;
+        }
+        self.hog_ticks += 1;
+        if self.hog_ticks < HOG_TICKS {
+            return None;
+        }
+        self.hog_ticks = 0;
+        let mut worst: Option<(EntityId, Duration)> = None;
+        for (id, d) in std::mem::take(&mut self.hog_time) {
+            if worst.is_none_or(|(_, w)| d > w) {
+                worst = Some((id, d));
+            }
+        }
+        worst.map(|(id, _)| id)
     }
 
     /// How many events a cap refused since the last call. The caller logs one line a minute.

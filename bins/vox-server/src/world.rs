@@ -8810,6 +8810,17 @@ fn script_fill_cells(min: [i32; 3], max: [i32; 3]) -> Result<Vec<([i32; 3], bool
     Ok(vox_core::edit::fill_cells(lo, hi, vox_core::edit::FillMode::Solid).collect())
 }
 
+/// A switch-off's reason: `head`, and the message in brackets when there is one. The message is cut
+/// first, so the whole stays within `MAX_OFF` characters (scripting.md, Failure and switch-off), and
+/// control characters are left out, as the trigger's own text may not have them.
+fn switch_reason(head: &str, message: Option<&str>) -> String {
+    let Some(message) = message else { return head.to_owned() };
+    let message: String = message.chars().filter(|c| !c.is_control()).collect();
+    let room = vox_core::trigger::MAX_OFF.saturating_sub(head.chars().count() + " ()".len());
+    let cut: String = message.chars().take(room).collect();
+    format!("{head} ({cut})")
+}
+
 /// A failure a call did not get to run into: a load that could not start, or no script.
 fn script_failure(msg: &str) -> crate::scripting::Failure {
     crate::scripting::Failure { kind: crate::scripting::FailureKind::Error(msg.to_owned()), gc: std::time::Duration::ZERO }
@@ -8877,6 +8888,12 @@ impl WorldState {
         self.script_carry.retain(|e| e.trigger != id || (keeps && matches!(e.fire, crate::triggers::Fire::Enter | crate::triggers::Fire::Leave)));
         self.script_after.retain(|a| a.trigger != id);
         self.script_index.set_trigger(self.script_tick, id, new.as_ref());
+        // an editor's Put that enables a switched-off trigger starts its failure window again, and a
+        // removed trigger has none (scripting.md, Failure and switch-off)
+        let reenabled = matches!((&old, &new), (Some(o), Some(n)) if !o.enabled && n.enabled);
+        if reenabled || new.is_none() {
+            self.script_index.forget_failures(id);
+        }
         match new {
             Some(t) => {
                 self.script_mirror.insert(id, t);
@@ -9029,13 +9046,24 @@ impl WorldState {
         let t = self.script_mirror.get(&id).filter(|t| t.enabled).cloned()?;
         let key = format!("e{}", id.0);
         if self.scripts.script(&t.script).is_none() {
-            // a restore can drop a script a trigger still names: the trigger fails, and its instance goes
+            // a restore can drop a script a trigger still names: the trigger can never run again, so
+            // it is switched off at once (scripting.md, Failure and switch-off), and its instance goes
             self.script_insts.remove(&id);
-            return Some(self.script_failed(id, &key, script_failure("no such script"), whole));
+            self.script_count(id, &key, "no such script");
+            self.script_switch_off(id, "its script is missing".to_owned());
+            return Some(false);
         }
         if !self.script_insts.get(&id).is_some_and(|(hash, _)| *hash == t.script) {
             self.script_insts.remove(&id);
             if let Err(f) = self.script_load(id, &t, deadline) {
+                // a script that does not load (a compile error, or an error in its top level) is
+                // switched off at once: it would fail the same way on every call
+                if let crate::scripting::FailureKind::Error(msg) = &f.kind {
+                    let msg = msg.clone();
+                    self.script_count(id, &key, &msg);
+                    self.script_switch_off(id, switch_reason("would not compile", Some(&msg)));
+                    return Some(false);
+                }
                 // a load is the first use of a script: if it ran out of the tick it is put back
                 // like a call, unless it began the tick (then it is a failure)
                 return Some(self.script_failed(id, &key, f, whole));
@@ -9091,9 +9119,8 @@ impl WorldState {
             return;
         }
         if depth >= crate::triggers::MAX_DEPTH {
-            let n = self.script_failures.entry(id).or_insert(0);
-            *n = n.saturating_add(1);
-            self.script_save(key, None, Some("an event chain went too deep"));
+            self.script_count(id, key, "an event chain went too deep");
+            self.script_window(id, "an event chain went too deep");
             return;
         }
         for a in asked {
@@ -9111,21 +9138,77 @@ impl WorldState {
         self.script_after.iter().enumerate().filter(|(_, a)| a.due <= now).min_by_key(|(_, a)| (a.due, a.seq)).map(|(i, _)| i)
     }
 
-    /// Records a failed call (scripting.md, Failure and switch-off): counted per trigger (B11a
-    /// switches it off past the limit), its message kept as the trigger's last error, and logged.
-    /// Returns true when the call is put back (the deadline refused it, and it did not begin the tick).
+    /// Records a failed call (scripting.md, Failure and switch-off): counted per trigger, its
+    /// message kept as the trigger's last error, and checked against the failure window and the
+    /// memory rule. Returns true when the call is put back (the deadline refused it, and it did not
+    /// begin the tick).
     fn script_failed(&mut self, id: EntityId, key: &str, f: crate::scripting::Failure, whole: bool) -> bool {
         if matches!(f.kind, crate::scripting::FailureKind::Deadline) && !whole {
             return true;
         }
         let msg = f.to_string();
+        self.script_count(id, key, &msg);
+        // a memory failure switches off the instance it blames, which may not be the one that ran
+        // (scripting.md, Memory); the running call still counts toward its own window
+        if let crate::scripting::FailureKind::Memory { blamed } = f.kind {
+            let target = self.script_instance_trigger(blamed).unwrap_or(id);
+            self.script_switch_off(target, "out of memory".to_owned());
+        }
+        self.script_window(id, &msg);
+        false
+    }
+
+    /// Counts one failure of trigger `id` and keeps `msg` as its last error. Counted and logged a
+    /// minute (script_step), so a failing script cannot flood the log.
+    fn script_count(&mut self, id: EntityId, key: &str, msg: &str) {
         let n = self.script_failures.entry(id).or_insert(0);
         *n = n.saturating_add(1);
-        // counted and logged a minute (script_step), so a failing script cannot flood the log; the
-        // message is kept as the trigger's last error
         self.script_failed_calls = self.script_failed_calls.saturating_add(1);
-        self.script_save(key, None, Some(&msg));
-        false
+        self.script_save(key, None, Some(msg));
+    }
+
+    /// Adds a failure of trigger `id` to its window (`triggers::Index::record_failure`). The fifth in
+    /// the window switches it off with its last error as the reason.
+    fn script_window(&mut self, id: EntityId, msg: &str) {
+        if self.script_index.record_failure(self.script_tick, id) {
+            self.script_switch_off(id, switch_reason("too many errors", Some(msg)));
+        }
+    }
+
+    /// The trigger whose instance has VM id `blamed` (a memory failure's blame), if it still has one.
+    fn script_instance_trigger(&self, blamed: u64) -> Option<EntityId> {
+        self.script_insts.iter().find(|(_, (_, inst))| inst.id() == blamed).map(|(id, _)| *id)
+    }
+
+    /// Switches trigger `id` off with `reason` (scripting.md, Failure and switch-off). It is put
+    /// with `enabled: false` and `off` set, as the player "script", so it is stored, versioned,
+    /// snapshotted and broadcast like any change. Its instance goes, and its index entry (`script_sync`).
+    /// Its owner's players are told, and one line is logged. A trigger that is not enabled (or not a
+    /// trigger) is left alone.
+    fn script_switch_off(&mut self, id: EntityId, reason: String) {
+        let (was, owner, name, script) = match self.entities.map.get(&id) {
+            Some((_, Component::Trigger(t))) if t.enabled => (t.clone(), t.owner, t.name.clone(), t.script),
+            _ => return,
+        };
+        // the reason is cut to MAX_OFF by `switch_reason`; this keeps the Put valid whatever it was given
+        let reason: String = reason.chars().take(vox_core::trigger::MAX_OFF).collect();
+        let old = Component::Trigger(was.clone());
+        let component = Component::Trigger(vox_core::trigger::Trigger { enabled: false, off: Some(reason.clone()), ..was });
+        let seq = self.seq + 1;
+        let Some(entity) = self.entities.put(seq, now_unix(), "script".to_owned(), None, Some(id), component.clone()) else { return };
+        self.seq = seq;
+        self.script_sync(entity);
+        self.script_insts.remove(&entity);
+        self.snap_changed.extend([entities::zone_key(&old), entities::zone_key(&component)]);
+        self.broadcast_entities(vec![EntityChange { seq, entity, component: Some(component) }]);
+        if let Some(owner) = owner {
+            let text = format!("Trigger '{name}' was switched off: {reason}");
+            for p in self.players.values().filter(|p| p.account == Some(owner)) {
+                let _ = Self::send_to(&p.tx, &ToClient::Notice { text: text.clone() });
+            }
+        }
+        let hash: String = script.iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("{}: trigger '{name}' (script {hash}) was switched off: {reason}", self.cfg.name);
     }
 
     /// One script step, once per `Event::Tick` (scripting.md, How events are found). The players'
@@ -9371,6 +9454,9 @@ impl WorldState {
         // and the deadline with the index's events; one put back waits for the next tick, as they do
         let mut calls = 0usize;
         let mut stopped = false;
+        // the time each trigger's calls took this tick: the one that used the most in a streak of
+        // ticks that ran out of budget is switched off (`triggers::Index::hogged`)
+        let mut spent: Vec<(EntityId, std::time::Duration)> = Vec::new();
         while let Some(i) = self.script_after_due(now) {
             let a = self.script_after.remove(i);
             if stopped || calls >= crate::triggers::MAX_CALLS_PER_TICK || Instant::now() >= deadline {
@@ -9381,7 +9467,10 @@ impl WorldState {
             let whole = calls == 0;
             let event = script_host::Event { kind: script_host::Kind::After, tick: now, player: None, prop: None, state: None, channel: None, arg: a.arg.clone() };
             let call = Call { trigger: a.trigger, seq: a.seq, depth: a.depth, func: Some(a.func.clone()), event };
-            match self.script_call_with(call, players, deadline, whole) {
+            let started = Instant::now();
+            let done = self.script_call_with(call, players, deadline, whole);
+            spent.push((a.trigger, started.elapsed()));
+            match done {
                 None => {}
                 Some(true) => {
                     self.script_after.insert(i, a);
@@ -9407,7 +9496,10 @@ impl WorldState {
             // only a call that reaches a script counts against the cap and the budget: one that
             // does not costs nothing, so the first call that does still began the tick whole
             let whole = calls == 0;
-            match self.script_call(&ev, players, deadline, whole) {
+            let started = Instant::now();
+            let done = self.script_call(&ev, players, deadline, whole);
+            spent.push((ev.trigger, started.elapsed()));
+            match done {
                 None => {}
                 Some(true) => {
                     stopped = true;
@@ -9421,6 +9513,15 @@ impl WorldState {
             let total = self.script_failures.entry(id).or_insert(0);
             *total = total.saturating_add(n);
             self.script_save(&format!("e{}", id.0), None, Some("an event chain went too deep"));
+            // each one is in the window; the fifth switches the trigger off, and the rest then do nothing
+            for _ in 0..n.min(crate::triggers::MAX_FAILURES as u32) {
+                self.script_window(id, "an event chain went too deep");
+            }
+        }
+        // the budget ran out when the tick ended at or past its deadline (`triggers::Index::hogged`)
+        let out_of_time = Instant::now() >= deadline;
+        if let Some(id) = self.script_index.hogged(out_of_time, &spent) {
+            self.script_switch_off(id, "too slow".to_owned());
         }
     }
 }
@@ -10108,5 +10209,235 @@ mod trigger_owner_tests {
         assert_eq!(owner_after(&old, trigger(Some(5), true, "bell"), Some(9)), Some(9), "a foreign owner was kept");
         // a pause that also edits is a change, not a pause
         assert_eq!(owner_after(&old, trigger(Some(5), false, "bell"), Some(9)), Some(9), "a pause with an edit kept the owner");
+    }
+}
+
+#[cfg(test)]
+mod switch_off_tests {
+    //! The switch-off (scripting.md, "Failure and switch-off"; B11a): a trigger with too many
+    //! failures, a script that does not load, a memory bomb, or a tick that runs out of budget is
+    //! switched off by a Put as "script"; an editor's Put that enables it again starts afresh.
+
+    use super::*;
+    use vox_core::trigger::{On, Trigger, Watch};
+
+    /// A database for one test, in a directory of its own.
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-switch-off-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    fn open(db: &str) -> WorldState {
+        let mut c = Config::new(db, vec!["grass".into(), "stone".into()]);
+        c.name = "unit".into();
+        WorldState::open(c).unwrap()
+    }
+
+    /// A trigger that calls its script every second (10 script ticks).
+    fn timer(name: &str, script: [u8; 16]) -> Trigger {
+        Trigger {
+            name: name.into(),
+            watch: Watch::Timer { every_s: 1 },
+            on: vec![On::Tick],
+            script,
+            func: "on_event".into(),
+            params: "{}".into(),
+            owner: None,
+            enabled: true,
+            off: None,
+        }
+    }
+
+    /// Puts a trigger entity and syncs the index, as an edit does.
+    fn put(s: &mut WorldState, t: Trigger) -> EntityId {
+        let id = s.entities.put(1, 0, "t".into(), None, None, Component::Trigger(t)).unwrap();
+        s.script_sync(id);
+        id
+    }
+
+    /// An editor's Put of trigger `id` as `t`, the way an edit lands (`script_sync` after the put).
+    fn edit(s: &mut WorldState, id: EntityId, t: Trigger) {
+        let seq = s.seq + 1;
+        s.seq = seq;
+        s.entities.put(seq, 0, "editor".into(), Some(1), Some(id), Component::Trigger(t)).unwrap();
+        s.script_sync(id);
+    }
+
+    /// The trigger's saved state, as its script left it (`{}` before any call that succeeded).
+    fn state_of(s: &WorldState, id: EntityId) -> serde_json::Value {
+        let data = s.scripts.state(&format!("e{}", id.0)).map_or_else(|| "{}".to_owned(), |t| t.data.clone());
+        serde_json::from_str(&data).unwrap()
+    }
+
+    fn trigger_of(s: &WorldState, id: EntityId) -> Trigger {
+        match s.entities.map.get(&id) {
+            Some((_, Component::Trigger(t))) => t.clone(),
+            other => panic!("not a trigger: {}", other.is_some()),
+        }
+    }
+
+    fn failures(s: &WorldState, id: EntityId) -> u32 {
+        s.script_failures.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Steps the script tick until `done` holds, at most 2000 steps.
+    fn steps_until(s: &mut WorldState, what: &str, done: impl Fn(&WorldState) -> bool) {
+        for _ in 0..2000 {
+            if done(s) {
+                return;
+            }
+            s.script_step();
+        }
+        panic!("{what} never happened");
+    }
+
+    const FAIL_SRC: &str = "function on_event(ev, ctx)\n  error(\"boom\")\nend\n";
+    const COUNT_SRC: &str = "function on_event(ev, ctx)\n  ctx.state.n = (ctx.state.n or 0) + 1\nend\n";
+    // big tables made in one step each (the sandbox caps table.create at 4096), so the VM's 8 MB runs
+    // out within a few calls, well inside a call's 2 ms (small entries are too slow in a debug build)
+    const BOMB_SRC: &str = "local cache = {}\nfunction on_event(ev, ctx)\n  for i = 1, 100 do\n    cache[#cache + 1] = table.create(4096, 1)\n  end\nend\n";
+
+    #[test]
+    fn switch_off_five_errors_in_a_row_switch_the_trigger_off() {
+        let mut s = open(&db("five-errors"));
+        let hash = s.scripts.add_script(FAIL_SRC.as_bytes()).unwrap();
+        let id = put(&mut s, timer("altar", hash));
+        steps_until(&mut s, "the fifth failure", |s| failures(s, id) >= 5);
+        let t = trigger_of(&s, id);
+        assert!(!t.enabled, "the trigger is still on");
+        let off = t.off.clone().unwrap_or_default();
+        assert!(off.starts_with("too many errors (") && off.ends_with(')'), "reason: {off}");
+        assert!(off.contains("boom"), "the last error is not in the reason: {off}");
+        assert!(!s.script_insts.contains_key(&id), "the instance was kept");
+        // it stops running: no more calls, no more failures
+        let before = failures(&s, id);
+        for _ in 0..50 {
+            s.script_step();
+        }
+        assert_eq!(failures(&s, id), before, "the switched-off trigger still ran");
+    }
+
+    #[test]
+    fn switch_off_a_script_that_does_not_load_switches_off_at_once() {
+        let mut s = open(&db("compile"));
+        let hash = s.scripts.add_script("error(\"nope\")\nfunction on_event(ev, ctx) end\n".as_bytes()).unwrap();
+        let id = put(&mut s, timer("gate", hash));
+        steps_until(&mut s, "the switch-off", |s| !trigger_of(s, id).enabled);
+        let off = trigger_of(&s, id).off.unwrap_or_default();
+        assert!(off.starts_with("would not compile (") && off.contains("nope"), "reason: {off}");
+        assert_eq!(failures(&s, id), 1, "a load that fails is one failure");
+    }
+
+    #[test]
+    fn switch_off_a_memory_bomb_switches_off_only_the_blamed_trigger() {
+        let mut s = open(&db("bomb"));
+        let bomb = s.scripts.add_script(BOMB_SRC.as_bytes()).unwrap();
+        let count = s.scripts.add_script(COUNT_SRC.as_bytes()).unwrap();
+        let bad = put(&mut s, timer("bomb", bomb));
+        let good = put(&mut s, timer("counter", count));
+        steps_until(&mut s, "the bomb's switch-off", |s| !trigger_of(s, bad).enabled);
+        assert_eq!(trigger_of(&s, bad).off.as_deref(), Some("out of memory"));
+        assert!(trigger_of(&s, good).enabled, "the other trigger was switched off too");
+        // the other trigger keeps running after the bomb is gone
+        let n0 = state_of(&s, good)["n"].as_u64().unwrap_or(0);
+        for _ in 0..40 {
+            s.script_step();
+        }
+        let n1 = state_of(&s, good)["n"].as_u64().unwrap_or(0);
+        assert!(n1 > n0, "the other trigger stopped running ({n0} to {n1})");
+    }
+
+    #[test]
+    fn switch_off_a_re_enable_resets_the_failure_window() {
+        let mut s = open(&db("re-enable"));
+        let hash = s.scripts.add_script(FAIL_SRC.as_bytes()).unwrap();
+        let id = put(&mut s, timer("altar", hash));
+        steps_until(&mut s, "the first switch-off", |s| !trigger_of(s, id).enabled);
+        let base = failures(&s, id);
+        let mut t = trigger_of(&s, id);
+        t.enabled = true;
+        t.off = None;
+        edit(&mut s, id, t);
+        assert!(trigger_of(&s, id).enabled, "the Put did not enable it");
+        // four more failures are inside a fresh window, so the trigger stays on
+        steps_until(&mut s, "four failures after the re-enable", |s| failures(s, id) >= base + 4);
+        assert!(trigger_of(&s, id).enabled, "the window was not reset: switched off after four");
+        steps_until(&mut s, "the second switch-off", |s| !trigger_of(s, id).enabled);
+        assert!(failures(&s, id) >= base + 5, "it did not run again");
+    }
+
+    #[test]
+    fn switch_off_the_reason_is_never_longer_than_max_off() {
+        let mut s = open(&db("long"));
+        let hash = s.scripts.add_script("function on_event(ev, ctx)\n  error(string.rep(\"x\", 300))\nend\n".as_bytes()).unwrap();
+        let id = put(&mut s, timer("long", hash));
+        steps_until(&mut s, "the switch-off", |s| !trigger_of(s, id).enabled);
+        let t = trigger_of(&s, id);
+        let off = t.off.clone().unwrap_or_default();
+        assert!(off.chars().count() <= vox_core::trigger::MAX_OFF, "{} characters", off.chars().count());
+        assert!(off.starts_with("too many errors (script:") && off.contains("xxx"), "reason: {off}");
+        assert_eq!(t.validate(), Ok(()), "validate would refuse the runtime's own Put");
+        // the cut is on the message, never on the head
+        let long = switch_reason("would not compile", Some(&"y".repeat(500)));
+        assert_eq!(long.chars().count(), vox_core::trigger::MAX_OFF);
+        assert!(long.starts_with("would not compile (y"));
+        assert_eq!(switch_reason("too slow", None), "too slow");
+    }
+
+    #[test]
+    fn switch_off_is_versioned_and_told_to_the_owners_players() {
+        let mut s = open(&db("owner"));
+        let hash = s.scripts.add_script(FAIL_SRC.as_bytes()).unwrap();
+        let mut t = timer("altar", hash);
+        t.owner = Some(7);
+        let id = put(&mut s, t);
+        let (tx, mut rx) = mpsc::channel(16_384);
+        s.join(1, tx, PROTOCOL, "Owner".into(), vec![], Some(7), Some([0.5, 3.0, 0.5]), None);
+        let seq = s.seq;
+        steps_until(&mut s, "the switch-off", |s| !trigger_of(s, id).enabled);
+        assert!(s.seq > seq, "the switch-off was not a change");
+        let mut told = Vec::new();
+        while let Ok(Message::Binary(b)) = rx.try_recv() {
+            if let ToClient::Notice { text } = wire::decode(&b).unwrap() {
+                told.push(text);
+            }
+        }
+        assert!(told.iter().any(|t| t.starts_with("Trigger 'altar' was switched off: too many errors (")), "told: {told:?}");
+    }
+
+    #[test]
+    fn switch_off_failures_outside_the_window_do_not_count() {
+        let mut ix = crate::triggers::Index::default();
+        let id = EntityId(9);
+        // five failures 600 ticks apart from the first do not make a window (the window is 600 ticks)
+        for t in [0, 1, 2, 3] {
+            assert!(!ix.record_failure(t, id));
+        }
+        assert!(!ix.record_failure(600, id), "a fifth failure 600 ticks after the first counted");
+        assert!(!ix.record_failure(601, id));
+        assert!(!ix.record_failure(602, id));
+        assert!(!ix.record_failure(603, id));
+        assert!(ix.record_failure(604, id), "five within the window did not count");
+    }
+
+    #[test]
+    fn switch_off_hogging_needs_fifty_ticks_in_a_row_and_picks_the_heaviest() {
+        let mut ix = crate::triggers::Index::default();
+        let (light, heavy) = (EntityId(1), EntityId(2));
+        let ms = std::time::Duration::from_millis;
+        for _ in 0..49 {
+            assert_eq!(ix.hogged(true, &[(light, ms(1)), (heavy, ms(2))]), None);
+        }
+        // a tick that stays in budget starts the streak again
+        assert_eq!(ix.hogged(false, &[]), None);
+        for _ in 0..49 {
+            assert_eq!(ix.hogged(true, &[(light, ms(3)), (heavy, ms(1))]), None);
+        }
+        // the fiftieth tick: light used 49 × 4 ms, heavy 49 × 3 ms in this streak
+        assert_eq!(ix.hogged(true, &[(light, ms(1)), (heavy, ms(1))]), Some(light));
+        assert_eq!(ix.hogged(true, &[]), None, "the streak started again");
     }
 }
