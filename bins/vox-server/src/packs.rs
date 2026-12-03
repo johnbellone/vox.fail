@@ -10,11 +10,29 @@
 //! A pack that is missing, whose bytes do not match its name, or that does not pass the checks
 //! stops the world from starting: its ids would mean nothing, and the world would save them.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use vox_core::pack::{self, Merged, PackBlocks, RangeTable};
+use vox_core::trigger::{MAX_OFF, MAX_PACK_TRIGGERS_FILE, PackTrigger, PackTriggers, is_stem};
 use vox_dist::pack::{PackKind, PackManifest, check_dir};
+
+use crate::scripting::{CALL_POINTS, Instance, PACK_MEMORY, Vm};
+
+/// Script packs one world loads (scripting.md, The VMs). A script pack after the fourth still
+/// loads its props; its triggers are not bound.
+pub(crate) const MAX_SCRIPT_PACKS: usize = 4;
+
+/// Most `.luau` files one pack's `scripts/` may hold (content-packs.md, l).
+pub(crate) const MAX_SCRIPTS: usize = 32;
+
+/// How long one script's top level may run at start. Loads happen at start, not on a tick, so
+/// this is a backstop against a loop, not a budget.
+const LOAD_TIME: Duration = Duration::from_secs(1);
 
 /// Packs one world may require (content-packs.md, f).
 pub(crate) const MAX_REQUIRED: usize = 16;
@@ -77,6 +95,10 @@ pub(crate) struct Active {
     /// the unpacked folder of each pack the world requires now, by pack id: where its
     /// `props/catalogue.json` and `props/<hash>.voxp` are read (`PropLibrary::add_pack`)
     pub prop_folders: Vec<(String, std::path::PathBuf)>,
+    /// the scripts of each script pack the world binds (at most `MAX_SCRIPT_PACKS`), in the
+    /// order the required list gives them (bound by B12b2)
+    #[allow(dead_code)]
+    pub scripts: Vec<Arc<PackScripts>>,
 }
 
 impl Active {
@@ -282,6 +304,7 @@ pub(crate) fn resolve(
     let table = table_of(&entries)?.with_required(&ids)?;
     let mut blocks = Vec::with_capacity(required.len());
     let mut prop_folders = Vec::new();
+    let mut scripts = Vec::new();
     if !required.is_empty() {
         let Some(dir) = dir else {
             return Err(format!("it requires {} pack(s) but there is no --packs folder", required.len()));
@@ -289,6 +312,16 @@ pub(crate) fn resolve(
         for r in required {
             let (b, version) = load(dir, r)?;
             prop_folders.push((r.id.clone(), dir.join(&r.blake3)));
+            // a pack with triggers.json is a script pack; past the cap its props load and its
+            // triggers are left unbound, and the log says so
+            let folder = dir.join(&r.blake3);
+            if folder.join("triggers.json").is_file() {
+                if scripts.len() < MAX_SCRIPT_PACKS {
+                    scripts.push(Arc::new(load_scripts(&folder, &r.id)?));
+                } else {
+                    eprintln!("pack `{}` is not bound: a world binds scripts from at most {MAX_SCRIPT_PACKS} packs", r.id);
+                }
+            }
             match entries.iter_mut().find(|e| e.id == r.id) {
                 Some(e) => {
                     if e.blake3 == r.blake3 {
@@ -319,7 +352,130 @@ pub(crate) fn resolve(
     }
     entries.sort_by_key(|e| e.offset);
     let merged = pack::merge(base_json, &table, &blocks)?;
-    Ok(Some(Active { merged, entries, prop_folders }))
+    Ok(Some(Active { merged, entries, prop_folders, scripts }))
+}
+
+/// A script pack's triggers and scripts, checked at start (content-packs.md, l). Its triggers are
+/// kept for binding to props; a trigger whose script does not compile is listed in `off`.
+#[allow(dead_code)]
+pub(crate) struct PackScripts {
+    /// the pack's id
+    pub(crate) pack: String,
+    /// the pack's own VM, of `PACK_MEMORY` (scripting.md, The VMs): a pack can hurt only itself
+    pub(crate) vm: Vm,
+    /// the triggers of `triggers.json`, in file order
+    pub(crate) triggers: Vec<PackTrigger>,
+    /// the sources of the scripts that passed `script::check`, by stem
+    pub(crate) sources: BTreeMap<String, String>,
+    /// the reason each trigger that is off at load, by trigger name
+    pub(crate) off: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for PackScripts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // the VM has no Debug; the rest says what the pack holds
+        f.debug_struct("PackScripts")
+            .field("pack", &self.pack)
+            .field("triggers", &self.triggers.len())
+            .field("off", &self.off)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Loads a script pack from its unpacked `folder` (already checked by `load`): its
+/// `triggers.json`, size-capped and parsed, and its `scripts/`, each checked and compiled in the
+/// pack's own VM. A trigger whose script is refused or does not compile is switched off, and the
+/// others stay on. A `triggers.json` that is too large or does not parse stops the world.
+fn load_scripts(folder: &Path, id: &str) -> Result<PackScripts, String> {
+    let fail = |why: String| format!("pack `{id}`: {why}");
+    let bytes = read_capped(&folder.join("triggers.json"), MAX_PACK_TRIGGERS_FILE as u64).map_err(&fail)?;
+    let parsed = PackTriggers::parse(&bytes).map_err(&fail)?;
+    let vm = Vm::new(PACK_MEMORY).map_err(|e| fail(e.to_string()))?;
+    let mut sources = BTreeMap::new();
+    let mut refused = BTreeMap::new();
+    for (stem, read) in read_scripts(&folder.join("scripts")).map_err(&fail)? {
+        match read {
+            Ok(text) => {
+                sources.insert(stem, text);
+            }
+            Err(why) => {
+                refused.insert(stem, why);
+            }
+        }
+    }
+    // one verdict per script, however many triggers name it: its top level runs once
+    let mut verdicts: BTreeMap<String, Result<(), String>> = BTreeMap::new();
+    let mut off = BTreeMap::new();
+    for t in &parsed.triggers {
+        if !verdicts.contains_key(&t.script) {
+            let verdict = match (sources.get(&t.script), refused.get(&t.script)) {
+                (Some(text), _) => compile(&vm, text),
+                (None, Some(why)) => Err(switch_off("not a script", why)),
+                (None, None) => Err("no such script".to_owned()),
+            };
+            verdicts.insert(t.script.clone(), verdict);
+        }
+        if let Err(why) = &verdicts[&t.script] {
+            eprintln!("pack {id}: trigger {} is switched off: {why}", t.name);
+            off.insert(t.name.clone(), why.clone());
+        }
+    }
+    Ok(PackScripts { pack: id.to_owned(), vm, triggers: parsed.triggers, sources, off })
+}
+
+/// Makes an instance of `text` in `vm` and drops it, so that a compile error, or an error in the
+/// top level, is found at start. The compiled function is kept by the VM (per hash), so the
+/// instances that bind later do not compile again.
+fn compile(vm: &Vm, text: &str) -> Result<(), String> {
+    let hash = vox_format::script::hash(text.as_bytes()).hex();
+    Instance::load(vm, &hash, text, CALL_POINTS, Instant::now() + LOAD_TIME)
+        .map(|_| ())
+        .map_err(|e| switch_off("would not compile", &e.to_string()))
+}
+
+/// The `scripts/` folder read by stem: each file's source, or the reason it is refused (too
+/// large, not UTF-8, or a control character), so that only the triggers naming it are switched
+/// off. A file that is not `<stem>.luau`, or more than `MAX_SCRIPTS` files, is a malformed pack.
+fn read_scripts(dir: &Path) -> Result<BTreeMap<String, Result<String, String>>, String> {
+    let mut out = BTreeMap::new();
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    let shown = |e: std::io::Error| format!("{}: {e}", dir.display());
+    for entry in fs::read_dir(dir).map_err(shown)? {
+        let entry = entry.map_err(shown)?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stem = name
+            .strip_suffix(".luau")
+            .filter(|s| is_stem(s))
+            .ok_or_else(|| format!("scripts/{name} is not a `<stem>.luau` file"))?
+            .to_owned();
+        if out.len() >= MAX_SCRIPTS {
+            return Err(format!("it has more than {MAX_SCRIPTS} scripts"));
+        }
+        // the size is read first, so a huge file is refused without being loaded
+        let len = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+        let read = if len > vox_format::script::MAX_SCRIPT as u64 {
+            Err(vox_format::script::ScriptError::TooLarge { len: usize::try_from(len).unwrap_or(usize::MAX) }.to_string())
+        } else {
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            vox_format::script::check(&bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|()| String::from_utf8(bytes).map_err(|e| e.to_string()))
+        };
+        out.insert(stem, read);
+    }
+    Ok(out)
+}
+
+/// A switch-off's reason: `head`, and the message in brackets. The message loses its control
+/// characters and the whole is cut to `MAX_OFF` characters (scripting.md, Failure and switch-off).
+fn switch_off(head: &str, message: &str) -> String {
+    let message: String = message.chars().filter(|c| !c.is_control()).collect();
+    let room = MAX_OFF.saturating_sub(head.chars().count() + " ()".len());
+    let cut: String = message.chars().take(room).collect();
+    format!("{head} ({cut})")
 }
 
 /// The defined blocks of a merged palette as `(name, id)` pairs, for `build_palette`.
@@ -371,6 +527,7 @@ mod tests {
             merged: pack::merge("{\"blocks\":[]}", &RangeTable::default(), &[]).unwrap(),
             entries: vec![entry("cave-stone", 256, &["slate", "chalk"], State::Required), entry("lunar-dust", 511, &[], State::Removed)],
             prop_folders: Vec::new(),
+            scripts: Vec::new(),
         };
         let row = a.row().unwrap();
         assert_eq!(read_row(Some(&row)).unwrap(), a.entries);
@@ -393,6 +550,7 @@ mod tests {
                 entry("props-gone", 766, &[], State::Removed),
             ],
             prop_folders: Vec::new(),
+            scripts: Vec::new(),
         };
         let refs = a.refs();
         assert_eq!(refs.iter().map(|r| (r.id.as_str(), r.offset, r.count)).collect::<Vec<_>>(), [("cave-stone", 256, 1), ("props-only", 0, 0)]);
@@ -452,5 +610,123 @@ mod tests {
     #[test]
     fn nothing_required_and_nothing_saved_is_no_packs() {
         assert!(resolve(Some("{}"), None, &[], None).unwrap().is_none());
+    }
+
+    const BASE: &str = "{\"blocks\":[]}";
+    const GOOD: &str = "local uses = 0\nfunction on_use(ctx)\n\tuses = uses + 1\nend\n";
+    // a function whose parameter list is never closed: a compile error
+    const BROKEN: &str = "function on_use(ctx\n  return\n";
+
+    fn pack_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vox-packs-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A content pack's folder under `dir`: its `pack.json` lists `files`, as a pack's does, and
+    /// its BLAKE3 names the folder. Returns the required entry for it.
+    fn write_pack(dir: &Path, id: &str, files: &[(&str, &[u8])]) -> Required {
+        let listed: Vec<_> = files
+            .iter()
+            .map(|(p, b)| serde_json::json!({ "path": p, "sha256": vox_dist::sha256_hex(b), "size": b.len() }))
+            .collect();
+        let manifest = serde_json::json!({
+            "schema": 1, "id": id, "version": "1.0.0", "kind": "content", "name": id,
+            "protocol": { "min": 17, "max": 99 }, "files": listed,
+        })
+        .to_string();
+        let hash = vox_dist::pack::pack_hash(manifest.as_bytes());
+        let folder = dir.join(&hash);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("pack.json"), manifest).unwrap();
+        for (path, bytes) in files {
+            let file = folder.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        Required { id: id.into(), blake3: hash }
+    }
+
+    /// A `triggers.json` with one trigger per (name, script stem), all watching one prop.
+    fn triggers_file(list: &[(&str, &str)]) -> String {
+        let items: Vec<_> = list
+            .iter()
+            .map(|(name, script)| {
+                serde_json::json!({
+                    "name": name, "script": script, "fn": "on_use", "on": ["use"],
+                    "watch": { "prop": "0123456789abcdef0123456789abcdef" },
+                })
+            })
+            .collect();
+        serde_json::json!({ "triggers": items }).to_string()
+    }
+
+    #[test]
+    fn pack_vm_a_script_pack_loads_with_its_own_vm() {
+        let dir = pack_dir("pack-vm-loads");
+        let triggers = triggers_file(&[("count-uses", "count")]);
+        let req = write_pack(&dir, "count-pack", &[("triggers.json", triggers.as_bytes()), ("scripts/count.luau", GOOD.as_bytes())]);
+        let a = resolve(Some(BASE), None, &[req], Some(&dir)).unwrap().expect("active");
+        assert_eq!(a.scripts.len(), 1);
+        let ps = &a.scripts[0];
+        assert_eq!(ps.pack, "count-pack");
+        assert_eq!(ps.triggers.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["count-uses"]);
+        assert_eq!(ps.sources.get("count").map(String::as_str), Some(GOOD));
+        assert!(ps.off.is_empty(), "{:?}", ps.off);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pack_vm_a_bad_script_switches_off_only_its_trigger() {
+        let dir = pack_dir("pack-vm-bad");
+        let triggers = triggers_file(&[("good-one", "count"), ("also-good", "count"), ("bad-one", "broken"), ("gone-one", "nothing")]);
+        let files: [(&str, &[u8]); 3] = [
+            ("triggers.json", triggers.as_bytes()),
+            ("scripts/count.luau", GOOD.as_bytes()),
+            ("scripts/broken.luau", BROKEN.as_bytes()),
+        ];
+        let req = write_pack(&dir, "mixed-pack", &files);
+        let a = resolve(Some(BASE), None, &[req], Some(&dir)).unwrap().expect("active");
+        let ps = &a.scripts[0];
+        assert_eq!(ps.triggers.len(), 4);
+        assert_eq!(ps.off.keys().map(String::as_str).collect::<Vec<_>>(), ["bad-one", "gone-one"]);
+        assert!(ps.off["bad-one"].starts_with("would not compile ("), "{}", ps.off["bad-one"]);
+        assert_eq!(ps.off["gone-one"], "no such script");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pack_vm_a_fifth_script_pack_is_not_bound() {
+        let dir = pack_dir("pack-vm-fifth");
+        let triggers = triggers_file(&[("count-uses", "count")]);
+        let reqs: Vec<Required> = (1..=5)
+            .map(|i| write_pack(&dir, &format!("script-pack-{i}"), &[("triggers.json", triggers.as_bytes()), ("scripts/count.luau", GOOD.as_bytes())]))
+            .collect();
+        let a = resolve(Some(BASE), None, &reqs, Some(&dir)).unwrap().expect("active");
+        let bound: Vec<&str> = a.scripts.iter().map(|s| s.pack.as_str()).collect();
+        assert_eq!(bound, ["script-pack-1", "script-pack-2", "script-pack-3", "script-pack-4"]);
+        // the fifth pack's props still load; only its triggers are left out
+        assert_eq!(a.prop_folders.len(), 5);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pack_vm_caps_refuse_an_oversized_triggers_file() {
+        let dir = pack_dir("pack-vm-caps");
+        let big = vec![b' '; MAX_PACK_TRIGGERS_FILE + 1];
+        let req = write_pack(&dir, "big-triggers", &[("triggers.json", big.as_slice()), ("scripts/count.luau", GOOD.as_bytes())]);
+        let why = load_scripts(&dir.join(&req.blake3), "big-triggers").expect_err("refused");
+        assert!(why.contains("the limit is"), "{why}");
+        assert!(resolve(Some(BASE), None, &[req], Some(&dir)).is_err());
+
+        // a script over the source cap is refused, and only the trigger naming it is off
+        let huge = vec![b'a'; vox_format::script::MAX_SCRIPT + 1];
+        let triggers = triggers_file(&[("too-big", "huge"), ("fine", "count")]);
+        let files: [(&str, &[u8]); 3] = [("triggers.json", triggers.as_bytes()), ("scripts/huge.luau", huge.as_slice()), ("scripts/count.luau", GOOD.as_bytes())];
+        let req = write_pack(&dir, "huge-script", &files);
+        let ps = load_scripts(&dir.join(&req.blake3), "huge-script").expect("loads");
+        assert_eq!(ps.off.keys().map(String::as_str).collect::<Vec<_>>(), ["too-big"]);
+        assert!(ps.off["too-big"].starts_with("not a script ("), "{}", ps.off["too-big"]);
+        let _ = fs::remove_dir_all(dir);
     }
 }
