@@ -255,8 +255,11 @@ fn effective_px_on(px: u32, fmt: PackFormat, browser: bool) -> u32 {
 /// The most packs one list holds: three maps for each of the sizes and formats that exist.
 const MAX_PACKS: usize = 3 * SIZES.len() * 3;
 
-/// The largest pack file. Packs are fetched whole, so a list that names a bigger one is refused.
-const MAX_PACK_BYTES: u64 = 64 << 20;
+/// The largest pack file: the pack format's own limit for this build (256 MiB native, 128 MiB in the
+/// browser, `vox_core::pack::max_file_bytes`). Packs are read whole, so a list that names a bigger one
+/// is refused. A 1024 px array of all 79 layers is about 90 MB on disk (zstd), so a lower limit
+/// here refused the desktop's whole list.
+const MAX_PACK_BYTES: u64 = vox_core::pack::max_file_bytes();
 
 /// The map a pack holds, as `packs.json` names it. Colour is read as sRGB; the other two are data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -1391,8 +1394,11 @@ mod tests {
         let short = PACKS.replace("22987a949869783969dcafb36bd3c7a55900b23fea368c92cde74dfc79ccf6a7", "22987a94");
         assert!(PackList::parse(&short).unwrap_err().contains("hex"));
         // a file larger than the limit, and an empty one
-        let huge = PACKS.replace("\"bytes\": 98820", "\"bytes\": 67108865");
+        let huge = PACKS.replace("\"bytes\": 98820", &format!("\"bytes\": {}", MAX_PACK_BYTES + 1));
         assert!(PackList::parse(&huge).unwrap_err().contains("bytes"));
+        // a 90 MB array (1024 px, 79 layers) is within it
+        let big = PACKS.replace("\"bytes\": 98820", "\"bytes\": 90284975");
+        assert!(PackList::parse(&big).is_ok());
         let empty = PACKS.replace("\"bytes\": 98820", "\"bytes\": 0");
         assert!(PackList::parse(&empty).is_err());
         // a size and a map and a format outside the known sets
