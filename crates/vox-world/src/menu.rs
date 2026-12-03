@@ -21,7 +21,7 @@ use crate::{
     blocks::Blocks,
     client::WorldClient,
     hud::{BlockIcons, pretty},
-    wheel::PropMenu,
+    wheel::{PropMenu, hidden_names},
     input::{
         Action, ActiveDevice, Actions, InputSettings, UiMode,
         bindings::{self, Bindings, Input},
@@ -502,7 +502,7 @@ fn build(
                 Screen::Inventory => {
                     panel.spawn(text("Choose a block to put in your hand. Every block is yours to build with.", &style, 14.0, QUIET));
                     // a page of blocks at a time, as the props have: a full grid runs off the panel at 1280x720
-                    let ids = inventory_ids(&w);
+                    let ids = inventory_ids(&w, &blocks);
                     let per_row = 9;
                     let pages = pages_of(ids.len(), BLOCKS_PER_PAGE);
                     let page = menus.block_page.min(pages - 1);
@@ -791,6 +791,7 @@ fn choose(
     mut voice: Option<ResMut<VoiceSettings>>,
     emotes: (Option<ResMut<EmoteSettings>>, Option<Res<crate::LocalAvatar>>),
     mut w: ResMut<WorldClient>,
+    blocks: Res<Blocks>,
     active: Res<ActiveDevice>,
     time: Res<Time<Real>>,
     mut exit: MessageWriter<AppExit>,
@@ -867,7 +868,7 @@ fn choose(
             menus.dirty = true;
         }
         Choice::BlockPage(step) => {
-            let pages = pages_of(inventory_ids(&w).len(), BLOCKS_PER_PAGE);
+            let pages = pages_of(inventory_ids(&w, &blocks).len(), BLOCKS_PER_PAGE);
             menus.block_page = page_step(menus.block_page, step, pages);
             menus.dirty = true;
         }
@@ -995,9 +996,16 @@ const PROPS_PER_PAGE: usize = 6;
 /// grid ran past its bottom edge.
 const BLOCKS_PER_PAGE: usize = 18;
 
-/// The blocks the Blocks screen lists: every block but the liquids, in the order the world gives them.
-fn inventory_ids(w: &WorldClient) -> Vec<u16> {
-    w.block_ids().filter(|id| !w.is_liquid(*id)).collect()
+/// The blocks the Blocks screen lists, in the order the world gives them (see [`inventory_shows`]).
+fn inventory_ids(w: &WorldClient, blocks: &Blocks) -> Vec<u16> {
+    let hidden = hidden_names(blocks.palette.as_ref());
+    w.block_ids().filter(|id| inventory_shows(w.block_name(*id), w.is_liquid(*id), &hidden)).collect()
+}
+
+/// Whether the Blocks screen lists a block: not a liquid, and not hidden (`BlockDef::hidden`), the
+/// same rule as the block wheel.
+fn inventory_shows(name: &str, liquid: bool, hidden: &HashSet<&str>) -> bool {
+    !liquid && !hidden.contains(name)
 }
 
 /// How many pages `n` items take at `per_page` each (at least one, so an empty list still has a page).
@@ -1186,6 +1194,21 @@ mod tests {
         assert_eq!(page_step(0, -1, 3), 0, "no page before the first");
         assert_eq!(page_step(0, 1, 3), 1);
         assert_eq!(page_step(2, 1, 3), 2, "no page after the last");
+    }
+
+    #[test]
+    fn the_blocks_screen_skips_liquids_and_hidden_blocks() {
+        use crate::blocks::{BlockDef, Palette};
+        let def = |json: &str| -> BlockDef { serde_json::from_str(json).expect("a block def parses") };
+        let palette = Palette {
+            size: 0.25,
+            defs: vec![def(r#"{"name": "sodden_dirt", "top": "mud", "hidden": true}"#), def(r#"{"name": "mud", "top": "mud"}"#)],
+        };
+        let hidden = hidden_names(Some(&palette));
+        assert!(!inventory_shows("sodden_dirt", false, &hidden), "a hidden block is off the Blocks screen");
+        assert!(inventory_shows("mud", false, &hidden));
+        assert!(!inventory_shows("water", true, &hidden), "a liquid is off it too");
+        assert!(inventory_shows("anything", false, &hidden_names(None)), "no palette: nothing is hidden");
     }
 
     #[test]

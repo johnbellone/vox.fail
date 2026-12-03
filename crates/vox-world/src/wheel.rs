@@ -339,6 +339,12 @@ fn steer(pointer: Vec2, actions: &Actions) -> Vec2 {
     p
 }
 
+/// The names of the palette's hidden blocks (`BlockDef::hidden`). They are off the block wheel and
+/// off the Blocks screen; a block the palette does not name is shown.
+pub fn hidden_names(palette: Option<&Palette>) -> HashSet<&str> {
+    palette.map_or_else(HashSet::new, |p| p.defs.iter().filter(|d| d.hidden).map(|d| d.name.as_str()).collect())
+}
+
 /// The pages of the All blocks wheel: every block of this world you can hold (not water and the
 /// like), grouped by the palette's `group` (see [`block_pages`]).
 fn all_pages(w: &WorldClient, blocks: &Blocks, menu: &ShapeMenu) -> Vec<Vec<Entry>> {
@@ -347,11 +353,7 @@ fn all_pages(w: &WorldClient, blocks: &Blocks, menu: &ShapeMenu) -> Vec<Vec<Entr
         .palette
         .as_ref()
         .map_or_else(HashMap::new, |p| p.defs.iter().map(|d| (d.name.as_str(), d.group.as_deref())).collect());
-    // the hidden blocks (`BlockDef::hidden`) are not on the wheel; a block the palette does not name is shown
-    let hidden: HashSet<&str> = blocks
-        .palette
-        .as_ref()
-        .map_or_else(HashSet::new, |p| p.defs.iter().filter(|d| d.hidden).map(|d| d.name.as_str()).collect());
+    let hidden = hidden_names(blocks.palette.as_ref());
     let grouped: Vec<(u16, &str, Option<&str>)> = w
         .block_ids()
         .filter(|id| !w.is_liquid(*id) && !hidden.contains(w.block_name(*id)))

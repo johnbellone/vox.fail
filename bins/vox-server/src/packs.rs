@@ -821,6 +821,11 @@ pub fn to_use(r: &Resolved) -> PackUse {
 /// section 1, item 5), already in every palette, so it adds none.
 const BASE_PACK: &str = "vox";
 
+/// The largest `blocks` file a pack may hold, from its manifest's length. A block list is a few
+/// kilobytes; the file cap for any pack is 256 MiB, and a publisher's list parsed into a JSON value
+/// at that size would cost the server far more memory than its blocks need.
+const MAX_BLOCKS_FILE_BYTES: u64 = 1 << 20;
+
 /// The block definitions a loaded pack adds to the palette (resource-packs.md section 7): every
 /// `blocks` file's `blocks` list, each named `<pack>:<name>`. The base pack adds none. A file that
 /// does not read as `{"blocks": [...]}` refuses the pack.
@@ -831,6 +836,10 @@ pub fn pack_block_defs(got: &Loaded) -> Result<Vec<serde_json::Value>, String> {
     }
     let mut defs = Vec::new();
     for e in m.entries.iter().filter(|e| e.kind == pack::Kind::Blocks) {
+        // refused from the manifest's length, before the file is read or parsed
+        if e.len > MAX_BLOCKS_FILE_BYTES {
+            return Err(format!("{}: a blocks file is larger than {MAX_BLOCKS_FILE_BYTES} bytes", e.path));
+        }
         let bytes = got.file(&e.path)?;
         let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", e.path))?;
         let list = v
@@ -2429,7 +2438,7 @@ mod list {
 
 #[cfg(test)]
 mod palette {
-    use super::tests::{official, put, scratch, set_head};
+    use super::tests::{official, put, reference, scratch, set_head, trust_for};
     use super::*;
     use crate::{Config, WorldState};
     use vox_core::auth::SigningKey;
@@ -2519,6 +2528,29 @@ mod palette {
         assert!(colon.unwrap_err().contains("not a bare name"));
         assert!(name_blocks("vox-castle", defs(r#"{"blocks":[{"name":""}]}"#)).is_err());
         assert!(name_blocks("vox-castle", defs(r#"{"blocks":[{"tags":[]}]}"#)).is_err());
+    }
+
+    #[test]
+    fn a_blocks_file_over_the_cap_is_refused_before_it_is_parsed() {
+        let packs = scratch("blocks-cap");
+        let key = official();
+        let head = br#"{"blocks":[{"name":"tower"}]}"#;
+        // the cap's size, the JSON padded with spaces so that only the size decides
+        let mut at_cap = head.to_vec();
+        at_cap.resize(MAX_BLOCKS_FILE_BYTES as usize, b' ');
+        let mut over = head.to_vec();
+        over.resize(MAX_BLOCKS_FILE_BYTES as usize + 1, b' ');
+        blocks_pack(&packs, &key, "vox-castle", &at_cap);
+        let mut store = PackStore::open(&packs).unwrap();
+        let got = store.load(&reference(&key, "vox-castle"), &trust_for(&key)).unwrap();
+        assert_eq!(pack_block_defs(&got).unwrap().len(), 1);
+        fs::remove_dir_all(&packs).unwrap();
+
+        blocks_pack(&packs, &key, "vox-castle", &over);
+        let mut store = PackStore::open(&packs).unwrap();
+        let got = store.load(&reference(&key, "vox-castle"), &trust_for(&key)).unwrap();
+        assert!(pack_block_defs(&got).unwrap_err().contains("larger"));
+        fs::remove_dir_all(&packs).unwrap();
     }
 
     #[test]

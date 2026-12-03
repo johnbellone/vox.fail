@@ -175,6 +175,9 @@ fn check(m: &Manifest) -> Result<(), String> {
         if url.is_empty() || url.len() > MAX_MIRROR_BYTES || url.chars().any(char::is_control) {
             return Err(format!("a mirror must be 1 to {MAX_MIRROR_BYTES} bytes with no control characters"));
         }
+        // a mirror is fetched like a reference's url, so it gets the same address rule: https to a
+        // plain host, no credentials. The fetch makes the address checks on top of this.
+        check_ref_url(url)?;
     }
     if m.entries.len() > MAX_ENTRIES {
         return Err(format!("a pack holds at most {MAX_ENTRIES} entries"));
@@ -1131,6 +1134,22 @@ mod manifest {
             assert!(check_name(name).is_ok(), "{name} was refused");
         }
         assert!(check_name(&"a".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn a_mirror_must_be_a_plain_https_address() {
+        for mirror in [
+            "http://mirror.test/packs",
+            "https://user:pw@mirror.test/packs",
+            "https://vox.fail@evil.example/",
+            "https://Mirror.test/packs",
+            "https://",
+        ] {
+            let m = Manifest { mirrors: vec![mirror.into()], ..manifest(vec![]) };
+            assert!(refused(&m).contains("https"), "{mirror} was accepted");
+        }
+        let good = Manifest { mirrors: vec!["https://mirror.example:8443/packs".into()], ..manifest(vec![]) };
+        assert!(decode(&encode(&good)).is_ok());
     }
 
     #[test]

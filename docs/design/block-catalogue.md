@@ -50,13 +50,16 @@ These are fixed. Do not reopen them in a bead; ask the lead.
    the reference we match by function, never as a source of names or art.
 4. **One photo texture covers 1 m.** A block is 0.25 m, so a texture spans 4 x 4 blocks. UVs
    come from the place in the world and carry across merged faces.
-5. **The current 25 blocks keep their ids and names** and are retextured with photos. New blocks
-   are only ever appended to `data/blocks.json` (an id is the block's index + 1;
-   `vox_core::palette_names`), and a name is never renamed, removed or reordered. A saved world
-   does not depend on the file's order, because it keeps its own palette by name: the server
-   stores the palette in the world's database (the `meta` key `palette`, read in `WorldState::open`
-   in `bins/vox-server/src/world.rs`), appends each name it lacks at the end and keeps the ids in
-   its chunks; the client maps the names in `Welcome` to its own ids by name (`remap` in
+5. **The current 25 blocks keep their ids and names** and are retextured with photos. The first
+   25 names keep their places in `data/blocks.json` (an id is the block's index + 1;
+   `vox_core::palette_names`), and the test in `crates/vox-core/src/lib.rs` pins them in order. A
+   name is never renamed or removed. Past the first 25, a new block may sit anywhere in the file,
+   because a saved world does not depend on the file's order: it keeps its own palette by name. A
+   block with `"hidden": true` (`sodden_dirt`, for one) is in the palette like any other, but stays
+   off the block wheel and the Blocks screen (`hidden_names` in `crates/vox-world/src/wheel.rs`).
+   The server stores the palette in the world's database (the `meta` key `palette`, read in
+   `WorldState::open` in `bins/vox-server/src/world.rs`), appends each name it lacks at the end and
+   keeps the ids in its chunks; the client maps the names in `Welcome` to its own ids by name (`remap` in
    `crates/vox-world/src/client/mod.rs`, an unknown name draws as `stone`). So a later addition,
    base or variant, never moves an id in an existing world. Step P4.9 pins this with tests. In a
    fresh world the ids follow the expanded list: the bases in file order, then the variants
@@ -553,7 +556,7 @@ The price of id variants is a longer palette. Variants are **generated, not writ
 `data/shapes.json` lists the families (section 3.8) and which base blocks get which; a pure
 function in `vox-core` expands `data/blocks.json` plus the families into the full ordered name
 list (`<base>_<family>` and a suffix for the variant, for example `_n_bottom`), the same on the
-server and the clients. Base blocks stay in `data/blocks.json`, append-only. The expanded list is
+server and the clients. Base blocks stay in `data/blocks.json` (never renamed or removed; section 1, item 5). The expanded list is
 the bases in file order, then the variants in a fixed order (the families in the order of
 `data/shapes.json`, each family's bases in file order, each base's variants in the order the
 family lists them). That order sets ids only in a fresh world. A saved world keeps its own
@@ -832,8 +835,9 @@ lists do not overlap and neither depends on the other.
 
 Standing rules for every step:
 
-1. `data/blocks.json` is **append-only**: no block is renamed, removed or reordered. Step P4.1 adds
-   the test that enforces it; step P4.9 tests that a saved world keeps its ids (section 1, item 5).
+1. In `data/blocks.json` no block is renamed or removed, and the first 25 keep their places (the
+   test in `crates/vox-core/src/lib.rs`, step P4.1). Saved worlds keep their palette by name, so a
+   later block may be inserted (step P4.9 tests that a saved world keeps its ids; section 1, item 5).
 2. Run `cargo check --workspace` and `cargo clippy -p <crate>` (no new warnings) before reporting
    a Rust step done.
 3. Prose uses plain, short sentences and says "you" to players.

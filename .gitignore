@@ -29,3 +29,7 @@ apps/edge/.env*
 
 # built block packs (tools/assets/build_materials.py pack): served from R2 and shipped in the Steam depot, never in git
 /assets/blocks/packs/
+
+# pi goal state (local to this checkout)
+/.pi/goals/
+/.pi/.goals-pool-snapshot.json
