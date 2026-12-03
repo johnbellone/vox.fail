@@ -12,8 +12,10 @@ account** with a name and password. Then pick your character and choose **Play**
 
 ## How do I play on the desktop?
 
-Copy your launch code from the start page and run `vox-client --token <code>`. The code lasts
-a day. To connect to another server, add `--world ws://host:7780/ws`.
+Download the Vox launcher from the start page (Windows, macOS or Linux), sign in from it, and
+press **Play**. It installs the game and keeps it up to date. See
+[The Vox launcher](launcher.md). A client started by hand takes a launch code from the start page
+instead: `vox-client --token <code>`.
 
 ## Where are worlds saved?
 

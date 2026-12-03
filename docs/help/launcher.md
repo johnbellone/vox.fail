@@ -6,7 +6,10 @@ need the launcher: Steam installs and updates the game itself.
 
 ## Getting it
 
-The launcher is on Vox's [GitHub releases](https://github.com/johnbellone/vox.fail/releases), as
+Download it from the start page, under **Get the Vox launcher**: the button for your own system
+comes first. The buttons always fetch the newest launcher (`https://vox.fail/download/windows`,
+`/download/macos`, `/download/linux`, and `/download/linux-deb` for the `.deb`). The same files are
+on Vox's [GitHub releases](https://github.com/johnbellone/vox.fail/releases), as
 `vox-launcher-<version>-<platform>` files: a `setup.exe` for Windows, a `.dmg` for macOS, and an
 AppImage and a `.deb` for Linux.
 

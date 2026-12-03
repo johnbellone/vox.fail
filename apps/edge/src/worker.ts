@@ -368,6 +368,56 @@ async function download(req: Request, env: Env, path: string): Promise<Response>
   });
 }
 
+// /download/<platform>: a stable address for the launcher's installer, for the site's buttons.
+// The current version is the one launcher/latest.json names (launcher.yml writes it on every
+// launcher release that isn't a pre-release), and the file is the one that release attached on
+// GitHub (tools/release/publish.sh), so the buttons never need a new site when a launcher ships.
+// Before the first launcher release, or when the pointer can't be read, they go to the releases
+// page instead of a broken link.
+const DOWNLOAD_PATH = /^\/download\/([a-z-]{1,16})\/?$/;
+export const RELEASES_PAGE = "https://github.com/johnbellone/vox.fail/releases";
+/** The installer each platform gets: the file suffix after "vox-launcher-<version>-". */
+export const INSTALLERS: Record<string, string> = {
+  windows: "windows-x64-setup.exe",
+  macos: "macos-universal.dmg",
+  linux: "linux-x64.AppImage",
+  "linux-deb": "linux-x64.deb",
+};
+const LATEST_KEY = "launcher/latest.json";
+/** The version shape latest.json holds (no leading v; launcher_latest.py strips it). */
+const LAUNCHER_VERSION = /^[A-Za-z0-9._-]{1,63}$/;
+
+/** The launcher version latest.json names, without its v; undefined when there is none to read. */
+async function latestLauncher(env: Env): Promise<string | undefined> {
+  if (!env.DL) return undefined;
+  try {
+    const obj = await env.DL.get(LATEST_KEY);
+    if (!obj?.body) return undefined;
+    const doc = (await new Response(obj.body).json()) as { version?: unknown } | null;
+    const v = doc?.version;
+    return typeof v === "string" && LAUNCHER_VERSION.test(v) ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The GitHub address of a launcher release's installer for `platform`. */
+export function installerUrl(version: string, platform: string): string {
+  const tag = `launcher-v${version}`;
+  return `${RELEASES_PAGE}/download/${tag}/vox-launcher-v${version}-${INSTALLERS[platform]}`;
+}
+
+async function installer(req: Request, env: Env, platform: string): Promise<Response> {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response("method not allowed", { status: 405, headers: { ...SECURITY, allow: "GET, HEAD" } });
+  }
+  if (!(platform in INSTALLERS)) return new Response("not found", { status: 404, headers: SECURITY });
+  const version = await latestLauncher(env);
+  const to = version ? installerUrl(version, platform) : RELEASES_PAGE;
+  // short: the pointer moves with each launcher release
+  return new Response(null, { status: 302, headers: { ...SECURITY, location: to, "cache-control": "public, max-age=60" } });
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
@@ -376,6 +426,8 @@ export default {
       return Response.json({ error: "not found" }, { status: 404, headers: { ...SECURITY, "cache-control": "no-store" } });
     }
     if (path.startsWith(DL_PATH)) return download(req, env, path);
+    const wanted = DOWNLOAD_PATH.exec(path);
+    if (wanted?.[1]) return installer(req, env, wanted[1]);
     if (path === WORLDS_PATH && req.method === "GET" && url.search === "") return worldsList(req, env, url);
     if (path === ME_PATH && req.method === "GET") {
       const me = await signedOutMe(req, env, url);

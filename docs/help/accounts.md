@@ -42,7 +42,11 @@ The browser needs WebGPU. Current Chrome, Edge, Safari and Firefox have it.
 
 ## Play on the desktop
 
-On the start page, copy your launch code. Then run the desktop client with it:
+Install the Vox launcher from the start page and press **Sign in** in it. It opens this site so
+you can let it in, then keeps you signed in (see [The Vox launcher](launcher.md)).
+
+A desktop client started by hand, without the launcher, takes a launch code instead. Copy it on
+the start page, then run:
 
 ```bash
 vox-client --token <code>
