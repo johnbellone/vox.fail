@@ -2454,7 +2454,7 @@ impl WorldState {
         self.cfg.palette.get(usize::from(b) - 1).map(String::as_str)
     }
 
-    /// A `Use` (protocol 15). Reach comes first, as an edit's (`Why::TooFar`). A block that is not
+    /// A `UseBlock` (protocol 17). Reach comes first, as an edit's (`Why::TooFar`). A block that is not
     /// usable (`works.rs`) does nothing and says nothing. A lever needs the build rights an edit
     /// needs; doors, gates and trapdoors do not (the lead's decision, P7.2). A door panel opens or
     /// shuts its whole grid of panels, each set to the used panel's new state. The changes are
@@ -10024,9 +10024,9 @@ fn box_of(t: &vox_core::trigger::Trigger) -> Option<([i32; 3], [i32; 3])> {
     }
 }
 
-/// The player number of the edits a script makes. No real player has it, and it is neither a
-/// watcher's (`u32::MAX`) nor fire's (`wire::FIRE_PLAYER`), so a client never takes it for its own.
-const SCRIPT_PLAYER: u32 = u32::MAX - 2;
+/// The player number of the edits a script makes: `wire::SCRIPT_PLAYER`, apart from every other
+/// reserved number (fire, circuits, reactions, watchers).
+const SCRIPT_PLAYER: u32 = wire::SCRIPT_PLAYER;
 
 /// The block ids by palette name, the first id for a name. A hole (an empty name) is no block.
 fn block_ids_of(names: &[String]) -> HashMap<String, u16> {

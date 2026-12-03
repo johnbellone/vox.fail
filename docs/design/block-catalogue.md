@@ -623,7 +623,7 @@ checks reach (as an edit does, `Why::TooFar`), that the cell holds a usable bloc
 reach them; levers need the same build rights as an edit, since they change a circuit lastingly;
 `bins/vox-server/src/works.rs`). It then acts: flips a door or gate open or shut, flips a lever,
 presses a button that is up (not one already down, and not with `--circuits off`); a plate is never used by hand. The result comes back as ordinary `Edits` (the id changed) and `State` (power).
-`Use` is a new variant at the end of `ToServer` (older messages keep their numbers).
+`UseBlock` is a new variant at the end of `ToServer`, after the scripts' `Use { prop }` (older messages keep their numbers; protocol 17).
 
 **Toggles are block id swaps.** Door open, lever on, button pressed are different ids (section 7).
 Because `World::set` clears a cell's states when the id changes, the solver sets `Charged` again right

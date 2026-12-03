@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 /// scripting, ADR 0003; and the block catalogue and signed packs: `Welcome` carries the world's
 /// signed packs (`ToClient::Welcome`'s `signed_packs`; docs/design/signed-packs.md section 6),
 /// `ToServer::UseBlock` (a lever, door or button used; docs/design/block-catalogue.md section 8),
-/// the reserved players [`CIRCUIT_PLAYER`] and [`REACTION_PLAYER`], and `state::Kind::Charged`.
+/// the reserved players [`CIRCUIT_PLAYER`], [`REACTION_PLAYER`] and [`SCRIPT_PLAYER`], and `state::Kind::Charged`.
 pub const PROTOCOL: u32 = 17;
 
 /// The player number of the edits fire makes (a block burnt, a leaf gone to air). No real player
@@ -62,6 +62,9 @@ pub const CIRCUIT_PLAYER: u32 = u32::MAX - 2;
 /// The player number of the edits a reaction makes (a block burnt by a rule in
 /// `data/reactions.json`). Logged as "reaction". Like [`FIRE_PLAYER`], no real player has it.
 pub const REACTION_PLAYER: u32 = u32::MAX - 3;
+/// The player number of the edits a script makes (docs/design/scripting.md). Logged under the
+/// script's name. Like [`FIRE_PLAYER`], no real player has it.
+pub const SCRIPT_PLAYER: u32 = u32::MAX - 4;
 /// Most [`StateChange`]s in one [`ToClient::State`]. The receivers' cap: a longer one is refused
 /// whole. (At most 13 bytes an entry, so this stays under [`MAX_MESSAGE`].)
 pub const MAX_STATE_CHANGES: usize = 4096;
@@ -799,7 +802,8 @@ mod tests {
     fn reserved_players_are_distinct_and_not_the_watchers() {
         assert_eq!(CIRCUIT_PLAYER, u32::MAX - 2);
         assert_eq!(REACTION_PLAYER, u32::MAX - 3);
-        let reserved = [FIRE_PLAYER, CIRCUIT_PLAYER, REACTION_PLAYER];
+        assert_eq!(SCRIPT_PLAYER, u32::MAX - 4);
+        let reserved = [FIRE_PLAYER, CIRCUIT_PLAYER, REACTION_PLAYER, SCRIPT_PLAYER];
         for (i, a) in reserved.iter().enumerate() {
             assert_ne!(*a, u32::MAX, "u32::MAX is the watchers' number");
             for b in &reserved[i + 1..] {
