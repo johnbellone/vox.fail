@@ -633,7 +633,7 @@ fn queue_admits(count: usize, bytes: usize, size: usize) -> bool {
 /// hex digits). The test `the_official_pack_is_the_committed_signed_file` checks it against that file,
 /// so a new signed file (resource-packs.md, R6.2) changes this with it.
 #[cfg(any(target_arch = "wasm32", test))]
-const OFFICIAL_VOX_PACK: &str = "0c48829eda128b3df68b36a97bead60a0bc2d625f32cadeaf51ffc28e7010eda";
+const OFFICIAL_VOX_PACK: &str = "7c703a87e8e7b44f8063d82afcc9ef856480d3533747beb1a5f43c926010ebe7";
 
 /// The entry of the manifest `m` for `path`, if the pack holds that file. Its hash names where the
 /// file is fetched from.
@@ -1166,7 +1166,7 @@ mod tests {
 
     #[test]
     fn the_official_pack_is_the_committed_signed_file() {
-        use vox_core::pack::{official_key, pack_id, verify};
+        use vox_core::pack::{check_file, official_key, pack_id, verify};
         // the id names the committed file, and the file verifies with the built-in official key
         let signed: &[u8] = include_bytes!("../../../data/packs/vox.signed");
         assert_eq!(pack_id(signed).to_hex(), OFFICIAL_VOX_PACK);
@@ -1175,6 +1175,30 @@ mod tests {
         // the files the browser names at start-up are in it, so they come by hash
         for p in ["data/blocks.json", "data/materials.json", "data/head_fit.json", "data/bare_heads.json", "data/wardrobe.json"] {
             assert!(entry_for(&v.manifest, p).is_some(), "{p} is in the official pack");
+        }
+        // and what it holds is what the repository holds: the browser takes these files from the
+        // pack, so a data or font edit that was not re-signed (tools/assets/pack_official.sh, then
+        // vox-pack sign) would leave it on the old file. Fonts are lower-cased in the pack.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fonts: Vec<std::path::PathBuf> = std::fs::read_dir(root.join("assets/fonts"))
+            .expect("assets/fonts")
+            .map(|e| e.expect("a font entry").path())
+            .collect();
+        for e in &v.manifest.entries {
+            let file = if e.path.starts_with("data/") && !e.path.ends_with("readme.md") {
+                root.join(&e.path)
+            } else if let Some(name) = e.path.strip_prefix("fonts/") {
+                let found = fonts.iter().find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_lowercase() == name));
+                found.unwrap_or_else(|| panic!("{} has no file in assets/fonts", e.path)).clone()
+            } else {
+                continue;
+            };
+            let bytes = std::fs::read(&file).unwrap_or_else(|_| panic!("{} is in the pack but not at {}", e.path, file.display()));
+            assert!(
+                check_file(e, &bytes).is_ok(),
+                "{} differs from the signed pack: rebuild it (tools/assets/pack_official.sh) and sign it",
+                e.path
+            );
         }
     }
 
