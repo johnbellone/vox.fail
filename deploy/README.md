@@ -38,6 +38,7 @@ browser ──► Worker vox-edge (vox.fail/*, apps/edge)
    - the DNS records;
    - the R2 bucket `vox-data` and its token;
    - the R2 buckets `vox-packs` and `vox-originals` (see "Signed packs" below);
+   - the private R2 buckets `vox-support` (support bundles, deleted after 30 days) and `vox-symbols` (the desktop client's debug info; see "Debug symbols" below);
    - the Worker's secrets:
      - `VOX_DIRECTORY_KEY`, the signing key: never change it once set, or everyone is signed out;
      - `VOX_WORLD_SECRET`;

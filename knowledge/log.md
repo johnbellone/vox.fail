@@ -1,3 +1,7 @@
+## 2026-12-04
+* **Update** [2026-12-04T08:44:16Z]: Updated concept `status/current-state.md`. — 0.4.1 folded into 0.4.0: support bundles, far cache, editor scripts; ops done
+* **Creation** [2026-12-04T07:19:10Z]: Documented concept `decisions/support-bundles.md` (Support bundles: private crash reports the player reads and sends). — 0.4.0: support bundles S1-S6 built (owner answers 2026-12-03)
+
 ## 2026-12-03
 * **Update** [2026-12-03T16:09:16Z]: Updated concept `status/current-state.md`. — Snapshot for release 0.4.0
 * **Update** [2026-12-03T16:09:16Z]: Updated concept `status/roadmap.md`. — Release 0.4.0: what ships, and the owner's steps before the tag

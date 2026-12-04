@@ -325,7 +325,7 @@ pub enum Authority {
     as a level's is. A world holds at most `MAX_SCRIPTS` (64) scripts: a new one past that is
     `TooMany`, and a script it already holds is answered as kept. The page sends `put_script` and
     hears `script_done` or `script_refused` (`crates/vox-world/src/editor/bridge.rs`). The page's
-    panel that offers the upload is not built yet (the rest of `vox-n4k.5`).
+    Scripts panel offers the upload (see "Editor panel (as built)" below).
   - A Put of a **Trigger** can name a script the world already holds: a level's, an uploaded one, or
     one of a required pack's (the server adds a required pack's scripts to the world's *known* set
     at start). Else the Put is refused with `EntityWhy::NoSuchScript`. **An editor's trigger that
