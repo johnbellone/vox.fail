@@ -3,6 +3,8 @@
 //!
 //! - [`ambience`]: the biome's sound round you (loops of real recordings, blended).
 //! - [`works_sound`]: the click or creak when a door, lever, button or plate changes, near you.
+//! - [`bevel`]: the bevelled edges, seams and beard, hair and cloth detail on voxel models (a
+//!   normal-map atlas, and the pass that puts it on the meshes).
 //! - [`biomes`]: the biome round the camera, blended: tints for the sky and haze, the weather shifted
 //! - [`blocks`]: block definitions, the texture atlas, meshing, and the block, water and flame
 //!   materials.
@@ -24,6 +26,7 @@
 
 pub mod ambience;
 pub mod appdir;
+pub mod bevel;
 pub mod works_sound;
 pub mod biomes;
 pub mod blocks;

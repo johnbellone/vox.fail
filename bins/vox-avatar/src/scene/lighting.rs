@@ -32,9 +32,9 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 
-/// Corner shading strength and surface roughness while studio lighting is on.
-pub const CORNER_AO: f32 = 0.75;
-pub const ROUGHNESS: f32 = 0.5;
+/// The bevel pass's corner shading and roughness: they live in vox-world now, re-exported here.
+#[allow(unused_imports)]
+pub use vox_world::bevel::{CORNER_AO, ROUGHNESS};
 
 pub use vox_world::{FillLight, KeyLight, Level, RimLight};
 
@@ -533,6 +533,15 @@ impl Default for EventState {
             next_flash: 0.0,
             flash_at: f32::NEG_INFINITY,
         }
+    }
+}
+
+/// Hands the studio's state to the bevel pass. It runs right before `bevel::apply` in PostUpdate,
+/// so the pass sees the studio as it is in that frame.
+pub fn fill_bevel(studio: Res<Studio>, mut inputs: ResMut<vox_world::bevel::BevelInputs>) {
+    if inputs.studio_on != studio.on || inputs.level != studio.level {
+        inputs.studio_on = studio.on;
+        inputs.level = studio.level;
     }
 }
 

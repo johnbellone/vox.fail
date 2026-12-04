@@ -47,6 +47,8 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 
+use crate::Level;
+
 /// Pixels per tile edge, and tiles per atlas edge: 16 edge combinations per row, one row per
 /// surface variant (plain, 4 stubble, 4 hair down v, 4 hair down u, cloth).
 const TILE: usize = 64;
@@ -55,6 +57,11 @@ const GROUPS: usize = 14;
 const ATLAS: usize = TILE * TILES;
 /// Mip levels: down to 1 pixel per tile (the tiles never mix below that).
 const MIPS: u32 = 7;
+
+/// Corner shading strength and surface roughness while studio lighting is on (the host app's
+/// studio rig sets them; the avatar's `scene/lighting.rs` re-exports them).
+pub const CORNER_AO: f32 = 0.75;
+pub const ROUGHNESS: f32 = 0.5;
 
 /// Which edges of a voxel face are outside edges: bit 0 = +u side, 1 = -u, 2 = +v, 3 = -v.
 pub type EdgeMask = u8;
@@ -151,6 +158,21 @@ struct Cell {
     uv0: [[f32; 2]; 4],
 }
 
+/// What the host app's lighting tells the bevel pass each frame. The avatar fills it from its
+/// studio before [`apply`]; `apply` reads it and never looks at the app's own types.
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct BevelInputs {
+    /// studio lighting is on: corner shading in the meshes, a sheen on the materials
+    pub studio_on: bool,
+    /// bevels are off at Low
+    pub level: Level,
+}
+
+/// Marks the meshes a filtered [`apply`] works on (`apply::<With<Bevellable>>`, the game's
+/// choice). The avatar passes `()`, so every mesh without [`NoBevel`] takes part.
+#[derive(Component, Default, Clone, Copy)]
+pub struct Bevellable;
+
 #[derive(Resource)]
 pub struct Bevel {
     pub on: bool,
@@ -205,7 +227,7 @@ pub fn parse_surfaces(text: &str) -> HashMap<String, HashMap<[u8; 3], Surface>> 
 impl Bevel {
     pub fn new(on: bool, look: Look) -> Self {
         let surfaces = parse_surfaces(
-            &std::fs::read_to_string(crate::asset_base().join("data/surfaces.json"))
+            &crate::files::read_string(&crate::files::base().join("data/surfaces.json"))
                 .unwrap_or_default(),
         );
         Bevel {
@@ -275,7 +297,7 @@ impl Bevel {
 }
 
 /// On meshes that aren't voxel models (block levels, the sky): left alone.
-pub use vox_world::NoBevel;
+pub use crate::NoBevel;
 
 /// On an entity whose mesh has been looked at: the originals, to swap back.
 #[derive(Component)]

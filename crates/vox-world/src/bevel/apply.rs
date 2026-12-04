@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use bevy::ecs::query::QueryFilter;
 
 /// The palette image of a material as (width, height, RGBA bytes), when it's readable.
 pub(super) fn palette_of(images: &Assets<Image>, mat: &StandardMaterial) -> Option<(usize, usize, Vec<u8>)> {
@@ -60,9 +61,10 @@ pub(super) fn make_mesh(
 pub(super) const GLOW: f32 = 3.0;
 
 /// Swaps every voxel mesh in the scene for its bevelled rebuild (PostUpdate, so scenes spawned
-/// this frame are done before they are drawn).
+/// this frame are done before they are drawn). `F` narrows which meshes take part: `()` for the
+/// avatar (every mesh without [`NoBevel`]), `With<Bevellable>` for the game.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub fn apply(
+pub fn apply<F: QueryFilter + 'static>(
     mut bevel: ResMut<Bevel>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -75,7 +77,7 @@ pub fn apply(
             &MeshMaterial3d<StandardMaterial>,
             Option<&Name>,
         ),
-        (Without<Bevelled>, Without<NoBevel>),
+        (Without<Bevelled>, Without<NoBevel>, F),
     >,
     mut done: Query<(
         Entity,
@@ -85,15 +87,15 @@ pub fn apply(
     )>,
     mut commands: Commands,
     mut was_on: Local<Option<bool>>,
-    studio: Res<crate::lighting::Studio>,
+    studio: Res<BevelInputs>,
 ) {
     let bevel = &mut *bevel;
     // studio lighting: corner shading in the meshes, a little plastic sheen on the materials
-    if bevel.studio != Some(studio.on) {
+    if bevel.studio != Some(studio.studio_on) {
         let first = bevel.studio.is_none();
-        bevel.studio = Some(studio.on);
-        bevel.look.ao = if studio.on {
-            crate::lighting::CORNER_AO
+        bevel.studio = Some(studio.studio_on);
+        bevel.look.ao = if studio.studio_on {
+            CORNER_AO
         } else {
             0.0
         };
@@ -101,8 +103,8 @@ pub fn apply(
             if *glossy {
                 continue;
             }
-            let rough = if studio.on && !bevel.matte.contains(orig) {
-                crate::lighting::ROUGHNESS
+            let rough = if studio.studio_on && !bevel.matte.contains(orig) {
+                ROUGHNESS
             } else {
                 mats.get(*orig)
                     .map(|m| m.perceptual_roughness)
@@ -141,7 +143,7 @@ pub fn apply(
     }
     let (atlas, occlusion, albedo) = bevel.atlas.clone().expect("made above");
     // bevels are off at Low quality
-    let on = bevel.on && studio.level != crate::lighting::Level::Low;
+    let on = bevel.on && studio.level != Level::Low;
     if bevel.rebuild {
         // rebuild in place: the new mesh goes straight in, with no plain-looking frame between
         bevel.rebuild = false;
@@ -245,8 +247,8 @@ pub fn apply(
                         m.reflectance = 0.9;
                     } else if is_set {
                         bevel.matte.insert(mat.0.id());
-                    } else if studio.on {
-                        m.perceptual_roughness = crate::lighting::ROUGHNESS;
+                    } else if studio.studio_on {
+                        m.perceptual_roughness = ROUGHNESS;
                     }
                     m.occlusion_texture = Some(occlusion.clone());
                     m.occlusion_channel = UvChannel::Uv1;

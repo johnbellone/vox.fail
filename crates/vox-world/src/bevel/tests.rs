@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(a.len(), 2, "bad colours and unknown surfaces are skipped");
         // the real file parses and names the lead's beard
         let real = parse_surfaces(
-            &std::fs::read_to_string(crate::asset_base().join("data/surfaces.json")).unwrap(),
+            &crate::files::read_string(&crate::files::base().join("data/surfaces.json")).unwrap(),
         );
         assert_eq!(
             real["models/scene_all.glb"].get(&[0xb4, 0x80, 0x5e]),

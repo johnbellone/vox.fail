@@ -391,6 +391,7 @@ pub(crate) fn configure(app: &mut App, args: &Args) {
             st
         })
         .init_resource::<lighting::Cues>()
+        .init_resource::<vox_world::bevel::BevelInputs>()
         .insert_resource({
             let mut fc = facecap::FaceCap::new(
                 saved.get("face_capture").map(|v| v != "false").unwrap_or(true),

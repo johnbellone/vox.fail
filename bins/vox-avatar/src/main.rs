@@ -44,7 +44,7 @@ use sound::{audio, netvoice, voicefx};
 // the voice analysis is its own crate (pure Rust, quick to test)
 use avatar_voice::{detect, lipsync, voice};
 mod character;
-use character::{face, facecap, wardrobe, jiggle, puppet, bevel};
+use character::{face, facecap, wardrobe, jiggle, puppet};
 mod scene;
 use scene::{camera, lighting, stage, sets, show, particles, fx, bubbles, crowd};
 mod audience;
@@ -55,7 +55,7 @@ mod output;
 use output::{webcam, clips, cards, snapshot};
 mod network;
 use network::net;
-pub use vox_world::{blocks, outdoors, portals, proto};
+pub use vox_world::{bevel, blocks, outdoors, portals, proto};
 pub use vox_world::client as world;
 
 use std::{
