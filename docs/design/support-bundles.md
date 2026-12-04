@@ -160,7 +160,10 @@ of a few counters a frame.
 1. The home folder, the Vox folder, the temp folder and `%USERPROFILE%` become `~`, `<vox>`,
    `<tmp>`. Both separators and both cases are matched, since a Windows path may reach the code on
    any system (the same reasoning as `is_managed_install`, `applog.rs:43-52`). This also fixes the
-   `[log] <path>` line (`applog.rs:223`).
+   `[log] <path>` line (`applog.rs:223`). The limit: only the Vox, temp and home folders and the
+   `/home/<name>`, `/Users/<name>` and `X:\Users\<name>` forms are known. A name under
+   `/media/<name>/`, `/run/media/<name>/` or another drive's folder (`D:\Games\<name>\`) stays unless
+   it is under the Vox folder, so a player's own user name can survive in a path.
 2. The launcher's rule: control characters become spaces and a query string is cut from anything
    that looks like a URL (`bins/vox-launcher/src/lib.rs:72-88`). A pair whose name has a secret word
    loses its value, to `name=[removed]` (as `scrubText` does, `context.ts:100-103`), whether it is
@@ -172,7 +175,8 @@ of a few counters a frame.
    nested after a label (`Error: token: x`) reads as the label's value and is kept: a known gap,
    since widening the rule would scrub prose; the preview is the safeguard.
    `Bearer <x>` becomes `Bearer [removed]`. A `ws://` or `wss://` address keeps its
-   scheme and loses its host (`ws://[host]`).
+   scheme and loses its host (`ws://[host]`). A URL's userinfo (`user:pass@`) is removed, whatever
+   the scheme, and its host is kept (`scrub.rs` `userinfo`, ported to `scrub.ts`).
 3. Anything shaped like a token is dropped: the sign-in token is `v1.<claims>.<signature>` and a
    ticket is `t1.<...>.<...>` (`vox_core::auth::sign` and `sign_ticket`; both parts are base64url, so
    they hold no dot), the Steam id is a 17-digit number, any run of 32 or more hex digits, and an
@@ -180,6 +184,9 @@ of a few counters a frame.
    time (`10:00:00`) are not addresses and stay.
 4. `settings.json` is built from a list of keys (graphics, window, detail), not by copying the
    file.
+5. The manifest's strings (version, target, profile, OS, architecture) go through the same rules.
+   Its `commit` must be seven to forty lower-case hex digits, the shape `tools/dev/symbolicate.sh`
+   accepts, or `unknown`; any other commit is written as `unknown` (`bundle.rs` `clean_manifest`).
 
 A path in a backtrace from a release build is the build machine's, not the player's
 (`C:\Users\runneradmin\.cargo\…` in issue #83), so a backtrace needs only rule 1 for its few local
@@ -413,7 +420,7 @@ checked for `*.debug`, `*.pdb`, `*.dSYM` and `*.o` before it is packed or upload
 program for `debug_` sections. The `symbols` job uploads the files to the private `vox-symbols` bucket
 (made by `deploy/cloudflare-setup.sh`) under `<commit>/<target>/`, with the `R2_SYM_ACCESS_KEY_ID` and
 `R2_SYM_SECRET_ACCESS_KEY` secrets; without them it gives a notice and the files stay as run artifacts
-for 90 days.
+for 7 days only, so a crash older than that cannot be symbolicated until the store's keys are set.
 
 The tie between a crash and its symbols is the commit and the target. The record's `commit` is the
 build's commit (`VOX_BUILD`, else `GITHUB_SHA`, as `build.rs` reads them; `unknown` when neither is
@@ -619,6 +626,17 @@ their names in no entry or zip byte; every secret flag named in `flags.rs` remov
   workflow's steps (the Linux container build, the macOS `dwarfdump` and `nm` checks, the Windows PDB step).
 
 Links: `tools/dev/check_links.sh` runs on the repository's docs after each step.
+
+**End to end.** `tools/dev/support_e2e.sh` runs the whole path on one machine: a local yard world on
+`127.0.0.1:7791` and a local directory on `127.0.0.1:7792` (the script stops before it starts if either
+port is already taken, and checks its own process before it trusts a port), a client killed with `kill -9`
+after 15 s (no panic), then the one-time Send a report screen. No log line marks that screen opening, so
+the script checks the crash record that makes it due and saves the screen to `prompt.png`, which a person
+must look at. Then `--support-bundle`, and the upload and the moderator's read through the real Worker
+(`apps/edge/src/worker.ts`, driven by `tools/dev/support_e2e.ts`). The client's own Send button is not
+exercised: the upload goes through the Worker code from `support_e2e.ts`. The script checks that the
+bundle holds no player name, home folder or loopback address. Its files go under
+`$HOME/.cache/voxtmp/support-e2e/`; it needs a display.
 
 ## 12. Risks and open points
 
