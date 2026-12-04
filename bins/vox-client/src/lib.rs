@@ -372,7 +372,7 @@ fn screenshot(
         if let Ok(list) = std::env::var("VOX_SCREENSHOT_DO") {
             w.cmds.extend(list.split(';').map(str::trim).filter(|c| !c.is_empty()).map(String::from));
         }
-        // VOX_SCREENSHOT_MENU=pause|blocks|controls|settings|emotes-screen|wheel|emotes: with that
+        // VOX_SCREENSHOT_MENU=pause|blocks|controls|settings|emotes-screen|wheel|emotes (or report-text, below): with that
         // menu or wheel open
         use vox_world::wheel::WheelKind;
         match std::env::var("VOX_SCREENSHOT_MENU").as_deref() {
@@ -393,6 +393,14 @@ fn screenshot(
         }
         now
     });
+    // VOX_SCREENSHOT_MENU=report-text: the Send a report screen's Show everything, once the
+    // one-time report screen is up with its files read
+    if std::env::var("VOX_SCREENSHOT_MENU").as_deref() == Ok("report-text")
+        && menus.top() == Some(Screen::Report)
+        && !menus.report.texts.is_empty()
+    {
+        menus.open_text();
+    }
     match shot.taken {
         None if now - ready >= shot.after => {
             commands.spawn(Screenshot::primary_window()).observe(save_to_disk(shot.path.clone()));

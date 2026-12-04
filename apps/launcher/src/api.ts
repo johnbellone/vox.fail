@@ -125,10 +125,18 @@ export interface SupportFile {
   bytes: number;
 }
 
+/** One file of a support bundle as text, for "Show everything". `cut` means the text stops short (Save and Send keep all of it). */
+export interface SupportFileText {
+  name: string;
+  text: string;
+  cut: boolean;
+}
+
 /** A support bundle as the player is shown it before it is saved or sent. */
 export interface SupportPreview {
   summary: string;
   files: SupportFile[];
+  texts: SupportFileText[];
 }
 
 /** The banner's state, or null when there is no record newer than the last dismissal. */

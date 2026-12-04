@@ -328,6 +328,7 @@ function SupportBanner({
   const [saved, setSaved] = useState<string | null>(null);
   const [sent, setSent] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [everything, setEverything] = useState(false);
 
   async function showContents() {
     try {
@@ -380,7 +381,7 @@ function SupportBanner({
       <Stack gap="xs">
         <Text size="sm">
           This is what we would send. It has your operating system, your processor's design and how many
-          processors you have, the game's log and the crash. It does not have your password, your account, your chat or your voice.
+          processors you have, the game's log and the crash. You can read every file before you send it. We remove what we can (passwords, tokens, addresses, your home folder name); read it and do not send if you see something private.
         </Text>
         {preview === null ? (
           <Button variant="default" size="xs" onClick={showContents} w="fit-content">
@@ -394,6 +395,21 @@ function SupportBanner({
                 {f.name} ({f.bytes} bytes)
               </Text>
             ))}
+            <Button variant="default" size="xs" w="fit-content" onClick={() => setEverything((on) => !on)}>
+              {everything ? "Hide everything" : "Show everything"}
+            </Button>
+            {everything &&
+              preview.texts.map((f) => (
+                <Stack gap="xs" key={f.name}>
+                  <Text size="sm" fw={600}>
+                    {f.name}
+                    {f.cut ? " (cut short here; Save and Send keep all of it)" : ""}
+                  </Text>
+                  <ScrollArea h={260} type="auto">
+                    <pre style={{ margin: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontSize: 12 }}>{f.text}</pre>
+                  </ScrollArea>
+                </Stack>
+              ))}
           </>
         )}
         {saved && <Text size="sm">Saved to {saved}</Text>}

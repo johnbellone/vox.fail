@@ -566,15 +566,58 @@ fn support_pending(app: AppHandle, shown: tauri::State<SupportShown>) -> Result<
     }))
 }
 
-/// Builds the support bundle and answers with what it holds (the summary and each file with its
-/// size), so the page shows it before anything is saved.
+/// Largest text the page is sent per file for "Show everything". A log is kept to 256 KiB
+/// (`bundle::LOG_CAP`), so this only bounds what a damaged bundle could send over the bridge.
+const TEXT_CAP: usize = 1024 * 1024;
+
+/// One file of the bundle as text, for "Show everything". `cut` says the text stops at `TEXT_CAP`;
+/// Save and Send still carry the whole file.
+#[derive(serde::Serialize)]
+struct FileText {
+    name: String,
+    text: String,
+    cut: bool,
+}
+
+/// What the page is shown before anything is saved or sent: the preview (summary and file sizes)
+/// and each file's text, all read from the same bytes.
+#[derive(serde::Serialize)]
+struct SupportView {
+    #[serde(flatten)]
+    preview: vox_support::bundle::Preview,
+    texts: Vec<FileText>,
+}
+
+/// Each file of `bytes` as text, read back with the checked reader.
+fn file_texts(bytes: &[u8]) -> Result<Vec<FileText>, String> {
+    let bundle = vox_support::bundle::read(bytes).map_err(|e| format!("the support bundle does not read back: {e:?}"))?;
+    Ok(bundle
+        .entries
+        .into_iter()
+        .map(|(name, data)| {
+            let (text, cut) = capped_text(&data, TEXT_CAP);
+            FileText { name, text, cut }
+        })
+        .collect())
+}
+
+/// The first `cap` bytes of `bytes` as text (a byte that is not UTF-8 shows as the replacement
+/// character), and whether anything was left out.
+fn capped_text(bytes: &[u8], cap: usize) -> (String, bool) {
+    let cut = bytes.len() > cap;
+    (String::from_utf8_lossy(&bytes[..bytes.len().min(cap)]).into_owned(), cut)
+}
+
+/// Builds the support bundle and answers with what it holds (the summary, each file with its
+/// size, and each file's text), so the page shows it before anything is saved.
 #[tauri::command(async)]
-fn support_preview(app: AppHandle, shown: tauri::State<SupportShown>) -> Result<vox_support::bundle::Preview, String> {
+fn support_preview(app: AppHandle, shown: tauri::State<SupportShown>) -> Result<SupportView, String> {
     let home = game_home(&app)?;
     let bytes = game::support_bundle(&home)?;
     let preview = vox_support::bundle::preview(&bytes).map_err(|e| format!("the support bundle does not read back: {e:?}"))?;
+    let texts = file_texts(&bytes)?;
     *shown.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
-    Ok(preview)
+    Ok(SupportView { preview, texts })
 }
 
 /// Saves the support bundle to `support/vox-support-<time>.zip` in the player's folder, and
@@ -1051,6 +1094,26 @@ mod tests {
     fn the_report_link_carries_a_checked_support_id_only() {
         assert_eq!(report_url_with_support("https://vox.fail/", "S-0123ABCD"), "https://vox.fail/?report=bug&support=S-0123ABCD");
         assert!(game::parse_support_id("S-0123ABCD&x=1").is_none());
+    }
+
+    #[test]
+    fn the_text_cap_cuts_and_says_so() {
+        assert_eq!(capped_text(b"abc", 2), ("ab".to_string(), true));
+        assert_eq!(capped_text(b"abc", 3), ("abc".to_string(), false));
+    }
+
+    #[test]
+    fn the_shown_texts_are_the_bundle_files_as_text() {
+        let home = std::env::temp_dir().join(format!("vox-launcher-texts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("vox.log"), "10:00:00 started\n").unwrap();
+        let texts = file_texts(&game::support_bundle(&home).unwrap()).unwrap();
+        let log = texts.iter().find(|t| t.name == "log.txt").expect("the log is in the bundle");
+        assert_eq!(log.text, "10:00:00 started\n");
+        assert!(!log.cut);
+        assert!(texts.iter().any(|t| t.name == "manifest.json" && t.text.starts_with('{')));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

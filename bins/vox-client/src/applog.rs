@@ -503,6 +503,8 @@ pub struct SupportJobs {
 pub struct Built {
     preview: bundle::Preview,
     bytes: Vec<u8>,
+    /// each file's name and text, read back from `bytes` (Show everything)
+    texts: Vec<(String, String)>,
 }
 
 /// Runs `job` on the async compute pool. A later frame takes its result with `finished`.
@@ -579,6 +581,7 @@ pub fn support_report(
             Ok(built) => {
                 menus.report.summary = built.preview.summary;
                 menus.report.files = built.preview.files.into_iter().map(|f| (f.name, f.bytes)).collect();
+                menus.report.texts = std::sync::Arc::new(built.texts);
                 menus.report.error = None;
                 menus.report.shown = true;
                 // a new bundle is a new report: an id kept for the old one does not describe it
@@ -623,7 +626,14 @@ pub fn support_report(
 fn build(dir: &Path) -> Result<Built, String> {
     let bytes = support_bytes(dir)?;
     let preview = bundle::preview(&bytes).map_err(|e| format!("the support bundle does not read back: {e:?}"))?;
-    Ok(Built { preview, bytes })
+    // the same bytes, read back for Show everything; a byte that is not UTF-8 shows as the replacement character
+    let texts = bundle::read(&bytes)
+        .map_err(|e| format!("the support bundle does not read back: {e:?}"))?
+        .entries
+        .into_iter()
+        .map(|(name, data)| (name, String::from_utf8_lossy(&data).into_owned()))
+        .collect();
+    Ok(Built { preview, bytes, texts })
 }
 
 /// Writes `bytes` to `support/vox-support-<time>.zip` in `dir`, the game's folder, and answers with
@@ -1021,6 +1031,9 @@ mod tests {
         assert!(!built.preview.summary.is_empty());
         // the screen's summary is read back from the same bytes that Save would write
         assert_eq!(bundle::preview(&built.bytes).unwrap(), built.preview);
+        // Show everything reads the same bytes: the summary file's text is what the preview says
+        let summary = built.texts.iter().find(|(name, _)| name == bundle::SUMMARY).expect("a summary");
+        assert_eq!(summary.1, built.preview.summary);
     }
 
     #[test]

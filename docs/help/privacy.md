@@ -25,14 +25,18 @@ it after you send it.
 Before a bundle is made, the program removes what should not leave your computer. We remove the
 name of your home folder (it becomes `~`), the paths of the Vox and temp folders, sign-in tokens
 and tickets, the values after words such as token, key, secret, password or session, Steam ids,
-long strings of hex digits, IP addresses, the host part of a server address, and anything after `?`
-or `#` in a web address. We try to remove everything that could identify you, but we cannot know
-every name or number that a log may hold.
+long strings of hex digits, numeric IP addresses, the host of a game-server (ws) address, and anything
+after `?` or `#` in a web address. Folder names outside the usual home folders stay: for example
+`/media/<you>` or `D:\Games\<you>` may stay in a file, and you can see them in Show everything. We try
+to remove everything that could identify you, but we cannot know every name or number that a log may
+hold.
 
 ## When it is sent
 
 Only when you press **Send** after you have seen what is in it. Vox does not send a bundle by
-itself.
+itself. Before you send, you can press **Show everything** to read the text of each file (in the game's Send a report
+screen, one file at a time; in the launcher's support banner, all of them in a list). Read it first, and
+do not send if you see something private.
 
 ## What happens after you send it
 
