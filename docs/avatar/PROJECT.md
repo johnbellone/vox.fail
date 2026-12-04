@@ -219,7 +219,7 @@ Every action is a text command. Keys map to `Cmd` values directly. The control p
 | `face.rs` | 773 | 2 | Expressions, emotes and their poses, idle life, emote crossfades, `drive_face` | `Emote`, `Pose`, `emote_pose`, `idle_life`, `drive_face` |
 | `camera.rs` | 55 | 0 | Framing, wide shot for big moments, camera shake | `update_camera` |
 | `lighting.rs` | 727 | 3 | Three-point light, per-set presets, glow (bloom), event lighting, drop shadow, quality levels and auto quality | `Studio`, `preset_for`, `Cues`, `update` |
-| `bevel.rs` | 1,765 | 3 | Hand-made bevels, seams and corner AO; pixel-art beard, hair and cloth detail; glossy eyes; emissive glow masks | `Look`, `Surface`, `rebuild`, `Bevel`, `apply` |
+| `bevel.rs` | 1,765 | 3 | Moved to `crates/vox-world/src/bevel/` (the game draws it too behind `vox-client --bevel on`). Hand-made bevels, seams and corner AO; pixel-art beard, hair and cloth detail; glossy eyes; emissive glow masks | `Look`, `Surface`, `rebuild`, `Bevel`, `apply` |
 | `jiggle.rs` | 240 | 3 | Spring swing for hats and tails, in 1/120 s substeps | `Jiggle`, `update` |
 | `crowd.rs` | 567 | 2 | Recent chatters on stage with name signs | `Crowd`, `slot_pos`, `signs` |
 | `streamchat.rs` | 520 | 4 | YouTube Data API live-chat polling and Kick Pusher websocket, both into `Chat` | `start_youtube`, `start_kick`, `youtube_page`, `kick_frame` |
@@ -613,7 +613,7 @@ Please work through these in order and report each as confirmed, refuted or uncl
   wall 2 m behind blurs by a set fraction of the image height. Turning it on exposed a NaN pixel
   on the night set: the wobbled normals weren't square to the tangents; tangents are now
   orthogonalised, and block corners are snapped and welded so neighbouring faces share them
-  bit for bit (`bevel::real_models` checks every model for this).
+  bit for bit (`bevel::tests::real_models` in `crates/vox-world/src/bevel/tests.rs` checks every model for this).
 - **Blocks and levels:** `blocks.rs` (block definitions from `data/blocks.json`, a texture atlas
   packed at start from `assets/blocks/tiles/*.png` with wrapped borders, normal maps from height
   maps, roughness/metal maps and a glow map, all with mipmaps; a level loader for box-based JSON

@@ -19,6 +19,10 @@
 //! - [`detail`]: how much a desktop, a browser or a phone draws and keeps.
 //! - [`wheel`] and [`emote`]: the block wheel and the emote wheel, held open by the bumpers.
 //! - [`wardrobe`]: where a hat, a face piece or a held item sits on a character (its head fit).
+//! - [`clips`]: one animation-graph builder for the avatar, the puppets and the game's character.
+//! - [`voice`]: voice chat; `voice::cpal_io` finds and opens the microphone and speaker for the
+//!   game and for Vox Avatar.
+//! - [`appdir`]: the Vox folder both desktop apps keep their files in, and the log's shared sink.
 //!
 //! What the host app provides: a camera marked [`WorldCamera`], a [`LocalAvatar`] describing
 //! the player's own character (and acting on its `walking`), and a [`WorldRender`] with the
