@@ -168,7 +168,9 @@ of a few counters a frame.
    `Debug` print). A secret word is a whole word of the name, split on `_`, `-`, `.` and on camel
    case (`accessToken`, `sessionId`, `APIKey`); a name in one case (`sessionid`) is one word and is
    not caught, a gap the rule accepts. A colon pair counts only at the start of a line or a list, or
-   after a log's time stamp (`10:00:01 password: x`); prose such as `launch code: x` stays.
+   after a log's time stamp (`10:00:01 password: x`); prose such as `launch code: x` stays. A pair
+   nested after a label (`Error: token: x`) reads as the label's value and is kept: a known gap,
+   since widening the rule would scrub prose; the preview is the safeguard.
    `Bearer <x>` becomes `Bearer [removed]`. A `ws://` or `wss://` address keeps its
    scheme and loses its host (`ws://[host]`).
 3. Anything shaped like a token is dropped: the sign-in token is `v1.<claims>.<signature>` and a
@@ -398,6 +400,35 @@ The browser's `wasm-release` is already stripped (`Cargo.toml:54-59`); its panic
 the console's own handler. S6 also decides whether to keep the `.wasm`'s name section or a
 source map aside; it does not change the deployed file without the owner's say.
 
+**As built (S6).** The owner's decision: debug info stays out of the shipped program, and the split
+files go to a private store. `Cargo.toml` has a `release-sym` profile (the release profile with
+`debug = "line-tables-only"`). steam.yml builds vox-client with it and takes the debug info out:
+on Windows the PDB stays beside the program (`vox-client.pdb`); on Linux the build runs in the Steam
+Linux Runtime SDK container with the commit passed in as `VOX_BUILD`, `objcopy --only-keep-debug`
+makes `vox-client.debug`, the program gets `--strip-debug` and a `.gnu_debuglink`, and both carry a
+GNU build id (`-Wl,--build-id=sha1`), which the job compares; on macOS `dsymutil` makes a `.dSYM`,
+`strip -S` takes the debug map out, and the job checks that the `.dSYM` and the program have the same
+UUID for each architecture (`dwarfdump --uuid`) and that no debug map is left (`nm -a`). Each depot is
+checked for `*.debug`, `*.pdb`, `*.dSYM` and `*.o` before it is packed or uploaded, and the Linux
+program for `debug_` sections. The `symbols` job uploads the files to the private `vox-symbols` bucket
+(made by `deploy/cloudflare-setup.sh`) under `<commit>/<target>/`, with the `R2_SYM_ACCESS_KEY_ID` and
+`R2_SYM_SECRET_ACCESS_KEY` secrets; without them it gives a notice and the files stay as run artifacts
+for 90 days.
+
+The tie between a crash and its symbols is the commit and the target. The record's `commit` is the
+build's commit (`VOX_BUILD`, else `GITHUB_SHA`, as `build.rs` reads them; `unknown` when neither is
+set). The bundle's `manifest.json` names the build's target triple, which `tools/dev/symbolicate.sh`
+maps to the store's folder (`x86_64-unknown-linux-gnu` to `linux-x64`, and the two macOS triples to
+`macos-universal`). Neither a crash record nor the manifest carries a build id, so the script cannot
+check that a symbol file comes from the build that crashed; it trusts the commit and the target.
+`tools/dev/symbolicate.sh --symbols <dir> <bundle.zip>` names a bundle's frames from a local copy of the
+store; `--target` overrides the manifest's, and a bare crash record needs it. It reads Linux `.debug`
+files only (addr2line, or llvm-symbolizer when addr2line is absent); the PDB and the `.dSYM` are kept
+but not read by it. Frame 0 is looked up at its offset and the other frames one byte back, since they
+are return addresses. The offset is the file's address only for a PIE module (Rust's default on
+x86_64 Linux); the script does not adjust for other modules. A record with an `unknown` commit is
+skipped. The shipped program's size with the split is not measured yet.
+
 ## 8. Security and abuse
 
 An upload is an untrusted file from anyone on the internet. The review points:
@@ -534,6 +565,15 @@ big). The server side (the Worker's route, the directory's admit route, the buck
 - **Acceptance:** `cd apps/site && bun test && bun run build` passes;
   `cargo check -p vox-client --target wasm32-unknown-unknown` is clean.
 
+**Status (browser, as built).** The page keeps a ring of 64 lines and 32 KiB of console errors and
+warnings and uncaught errors (`apps/site/src/report/ring.ts`); each line is scrubbed and cut to 500
+characters. A panic in the client reaches the ring through the console (Bevy's `PanicHandlerPlugin`, in `DefaultPlugins`, installs `console_error_panic_hook` on wasm), not a hook of its own. The
+client exports `build_info()` (version, commit, protocol, target, profile; no player data). The
+scrubber is a TypeScript port of `scrub.rs` (`apps/site/src/report/scrub.ts`, one test per rule), not
+a wasm export of the crate. "Attach diagnostics" is off by default; the form shows the exact text,
+which goes after the reporter's words in the description, fenced, within the directory's limits
+(the directory has no attachment field).
+
 ### S5: servers
 
 - **Read:** `bins/vox-server/src/main.rs` (the flags), `bins/vox-host/src/main.rs`,
@@ -545,6 +585,20 @@ big). The server side (the Worker's route, the directory's admit route, the buck
 - **Do:** the bundle has no player data: a test that a world with players, chat and entities
   produces a bundle with none of their names; the flags' list drops every secret.
 - **Acceptance:** `cargo test -p vox-server support && cargo test -p vox-host support` passes.
+
+**Status (servers, as built).** The three servers write a crash record into their data folder
+(`<db folder>/crash/`, or `--data` for `vox-host`) from a panic hook (`vox_support::server`). The
+bundle is `--support-bundle <out.zip>` on `vox-server`, `vox-host` and `vox-directory`, run with the
+world closed, and `GET /api/host/support-bundle` on `vox-host`, guarded by `VOX_WORLD_SECRET`. It
+holds `manifest.json`, `summary.txt`, `flags.txt` (new: the command line, one flag a line, every
+secret value `<removed>`) and the newest crash records. Differences from the plan above: a server
+keeps no run marker, so its `last_exit` is `unknown` unless a record exists; there is no log tail
+(a server's stderr is not read back, since it can name players); the target is `<arch>-<os>`, not
+the triple; the commit comes from `crates/vox-support/build.rs`. `vox-supervise` tees its output to
+`$VOX_DATA/logs/supervise.log`, cut once per start at 8 MiB (not replicated; one run may pass the cap).
+The bundle path reads no database. Tests: `vox-server` `tests/support.rs` (a world with two players,
+their names in no entry or zip byte; every secret flag named in `flags.rs` removed), `vox-host`
+`tests/support.rs` (401 without the secret, the secret not in the zip).
 
 ### S6: symbols
 
@@ -558,6 +612,11 @@ big). The server side (the Worker's route, the directory's admit route, the buck
   symbols for; the symbol files never go into the release files or the Steam depot.
 - **Acceptance:** `tools/dev/symbolicate.sh --self-test` prints the expected names for a canned
   frame list; `actionlint` on the workflow is clean.
+- **Status:** built (bead vox-5b3.19), as in section 7's "As built". Not yet run: a tagged build's
+  upload to `vox-symbols`, and the steam.yml steps themselves (no runner here). The self-test runs
+  `objcopy --only-keep-debug` and addr2line on a canned program, with a manifest that names the target
+  (so no `--target`), a return-address frame, a stale record and an over-size entry; it does not run the
+  workflow's steps (the Linux container build, the macOS `dwarfdump` and `nm` checks, the Windows PDB step).
 
 Links: `tools/dev/check_links.sh` runs on the repository's docs after each step.
 

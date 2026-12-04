@@ -34,6 +34,13 @@ name: Steam
 # and a new index.json signed with the release key. It runs on a v* tag only when VOX_DL_BUCKET is
 # set, after the three builds, in its own environment; it doesn't touch Steam or the release. Its
 # variables, secrets and key: deploy/steam/README.md (Launcher downloads).
+#
+# Debug info is not shipped. Each build is made with the release-sym profile (Cargo.toml), and its
+# debug info is taken out of the program into symbols/: a PDB beside the program on Windows, a
+# <module>.debug file (objcopy) on Linux, a .dSYM folder (dsymutil) on macOS. Each depot is checked
+# for those files before it is packed or uploaded. The symbols job puts them in the private
+# vox-symbols bucket under <commit>/<target>/ on a v* tag, when its keys are set. See
+# docs/design/support-bundles.md (section 7) and tools/dev/symbolicate.sh.
 
 on:
   push:
@@ -65,14 +72,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --release --locked -p vox-client
+        run: cargo build --profile release-sym --locked -p vox-client
+      - name: Keep the debug info aside
+        shell: bash
+        run: |
+          # MSVC keeps the debug info in a PDB beside the program; the program keeps only a pointer to it
+          shopt -s nullglob
+          pdbs=(target/release-sym/*.pdb)
+          [ "${#pdbs[@]}" = 1 ] || { echo "expected one PDB in target/release-sym, found ${#pdbs[@]}"; exit 1; }
+          mkdir -p symbols/windows-x64
+          cp "${pdbs[0]}" symbols/windows-x64/vox-client.pdb
       - name: Stage the depot
         shell: bash
-        run: bash deploy/steam/stage.sh target/release/vox-client.exe steam/windows
+        run: bash deploy/steam/stage.sh target/release-sym/vox-client.exe steam/windows
+      - name: Check the depot has no debug files
+        shell: bash
+        run: |
+          left=$(find steam/windows \( -name '*.debug' -o -name '*.pdb' -o -name '*.dSYM' -o -name '*.o' \) -print)
+          [ -z "$left" ] || { echo "debug files in the depot:"; echo "$left"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: vox-client-windows
           path: steam/windows/
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vox-symbols-windows-x64
+          path: symbols/windows-x64/
           if-no-files-found: error
           retention-days: 90
 
@@ -95,18 +122,37 @@ jobs:
           restore-keys: sniper-crates-
       - name: Build in the Steam Linux Runtime SDK
         run: |
+          # the container has no GITHUB_SHA: pass the commit in as VOX_BUILD, which build.rs reads, so the
+          # crash records of this build name the commit its symbols are kept under
           docker run --rm -v "$PWD:/src" -w /src \
             -e CARGO_HOME=/src/.steam-build/cargo -e RUSTUP_HOME=/src/.steam-build/rustup \
+            -e VOX_BUILD="$GITHUB_SHA" \
             "$SNIPER_SDK" bash -euo pipefail -c '
               # the libraries the client links (cpal: ALSA; gilrs: udev; winit: Wayland) must come from the runtime
               pkg-config --exists alsa libudev wayland-client || { echo "the SDK image lacks the ALSA, udev or Wayland headers"; exit 1; }
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-              "$CARGO_HOME/bin/cargo" build --release --locked -p vox-client
+              # the build id (--build-id) ties the program to its debug file, checked below
+              RUSTFLAGS="-C link-arg=-Wl,--build-id=sha1" "$CARGO_HOME/bin/cargo" build --profile release-sym --locked -p vox-client
               # the newest glibc symbol the binary uses, i.e. the oldest glibc it runs on (the runtime has 2.31)
-              { objdump -T target/release/vox-client | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1; } || echo "(could not read the glibc versions)"
-              bash deploy/steam/stage.sh target/release/vox-client steam/linux
-              chown -R "$(stat -c %u:%g /src)" steam target .steam-build
+              { objdump -T target/release-sym/vox-client | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1; } || echo "(could not read the glibc versions)"
+              # the debug info moves to a file of its own, for the symbol store; the program keeps a link
+              # to that file and no debug sections
+              mkdir -p symbols/linux-x64
+              objcopy --only-keep-debug target/release-sym/vox-client symbols/linux-x64/vox-client.debug
+              objcopy --strip-debug --add-gnu-debuglink=symbols/linux-x64/vox-client.debug target/release-sym/vox-client
+              buildid() { readelf -n "$1" | sed -n "s/.*Build ID: //p"; }
+              [ -n "$(buildid target/release-sym/vox-client)" ] && [ "$(buildid target/release-sym/vox-client)" = "$(buildid symbols/linux-x64/vox-client.debug)" ] \
+                || { echo "the program and its debug file have no matching GNU build id"; exit 1; }
+              bash deploy/steam/stage.sh target/release-sym/vox-client steam/linux
+              chown -R "$(stat -c %u:%g /src)" steam symbols target .steam-build
             '
+      - name: Check the depot has no debug files
+        run: |
+          left=$(find steam/linux \( -name '*.debug' -o -name '*.pdb' -o -name '*.dSYM' -o -name '*.o' \) -print)
+          [ -z "$left" ] || { echo "debug files in the depot:"; echo "$left"; exit 1; }
+          # the program itself: objcopy --strip-debug leaves no debug_ section (.gnu_debuglink is not one)
+          n=$(readelf -S steam/linux/vox-client | grep -c 'debug_' || true)
+          [ "$n" = 0 ] || { echo "the program still has $n debug sections"; exit 1; }
       # artifacts don't keep file modes, so the program goes up as a tar to stay executable
       - name: Pack the depot
         run: tar -C steam -cf vox-client-linux.tar linux
@@ -114,6 +160,12 @@ jobs:
         with:
           name: vox-client-linux
           path: vox-client-linux.tar
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vox-symbols-linux-x64
+          path: symbols/linux-x64/
           if-no-files-found: error
           retention-days: 90
 
@@ -130,14 +182,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build for both Macs
         run: |
-          cargo build --release --locked -p vox-client --target aarch64-apple-darwin
-          cargo build --release --locked -p vox-client --target x86_64-apple-darwin
+          cargo build --profile release-sym --locked -p vox-client --target aarch64-apple-darwin
+          cargo build --profile release-sym --locked -p vox-client --target x86_64-apple-darwin
       - name: Join them into a universal binary
         run: |
           mkdir -p target/universal
           lipo -create -output target/universal/vox-client \
-            target/aarch64-apple-darwin/release/vox-client target/x86_64-apple-darwin/release/vox-client
+            target/aarch64-apple-darwin/release-sym/vox-client target/x86_64-apple-darwin/release-sym/vox-client
           lipo -archs target/universal/vox-client
+      # the debug info stays in the object files cargo made (its default on macOS); dsymutil gathers
+      # it into a .dSYM folder, then strip -S takes the debug map out of the program
+      - name: Keep the debug info aside
+        run: |
+          mkdir -p symbols/macos-universal
+          dsymutil target/universal/vox-client -o symbols/macos-universal/vox-client.dSYM
+          strip -S target/universal/vox-client
+          # the .dSYM must be for this program: the same UUID for each architecture (the Mach-O build id)
+          uuids() { dwarfdump --uuid "$1" | awk '/^UUID:/ { print $2, $3 }' | sort; }
+          [ -n "$(uuids target/universal/vox-client)" ] && [ "$(uuids target/universal/vox-client)" = "$(uuids symbols/macos-universal/vox-client.dSYM)" ] \
+            || { echo "the program and its .dSYM have different UUIDs"; exit 1; }
+          # strip -S takes the debug map out: nm -a lists its entries with type '-'
+          if nm -a target/universal/vox-client | grep -q ' - '; then echo "debug map left in the program"; exit 1; fi
       # stage.sh uses GNU tools (cp --parents, realpath -m), and macOS has the BSD ones, so the
       # Homebrew GNU coreutils go first on PATH for the steps after this one
       - name: Use GNU coreutils for the staging script
@@ -157,6 +222,10 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: bash deploy/steam/macos/make-app.sh "$REF_NAME" steam/macos
+      - name: Check the depot has no debug files
+        run: |
+          left=$(find steam/macos \( -name '*.debug' -o -name '*.pdb' -o -name '*.dSYM' -o -name '*.o' \) -print)
+          [ -z "$left" ] || { echo "debug files in the depot:"; echo "$left"; exit 1; }
       # artifacts don't keep file modes, so the app goes up as a tar to stay executable
       - name: Pack the depot
         run: tar -C steam -cf vox-client-macos.tar macos
@@ -164,6 +233,12 @@ jobs:
         with:
           name: vox-client-macos
           path: vox-client-macos.tar
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vox-symbols-macos-universal
+          path: symbols/macos-universal/
           if-no-files-found: error
           retention-days: 90
 
@@ -392,3 +467,46 @@ jobs:
             --platform linux-x64=steam/linux:vox-client \
             --platform windows-x64=steam/windows:vox-client.exe \
             --platform macos-universal=steam/macos:Vox.app/Contents/MacOS/vox-client
+
+  symbols:
+    # the debug info of each build, in the private symbol store (vox-symbols): never a release file
+    # or a depot. Only on a v* tag, after the three builds.
+    needs: [windows, linux, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vox-symbols-windows-x64
+          path: symbols/windows-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: vox-symbols-linux-x64
+          path: symbols/linux-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: vox-symbols-macos-universal
+          path: symbols/macos-universal
+      - name: Upload to the symbol store
+        env:
+          SHA: ${{ github.sha }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_SYM_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SYM_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          # newer aws CLI builds add checksums R2 may not accept; only when an API needs them
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          # without the store's keys and endpoint the symbols stay in this run's artifacts (90 days)
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ] || [ -z "$R2_ENDPOINT" ]; then
+            echo "::notice::no symbol store set (R2_SYM_ACCESS_KEY_ID, R2_SYM_SECRET_ACCESS_KEY, vars.R2_ENDPOINT): the symbols are kept as artifacts only"
+            exit 0
+          fi
+          for t in windows-x64 linux-x64 macos-universal; do
+            # <commit>/<target>/<file>, the layout tools/dev/symbolicate.sh reads
+            aws --endpoint-url "$R2_ENDPOINT" s3 cp --recursive "symbols/$t" "s3://vox-symbols/$SHA/$t/"
+          done

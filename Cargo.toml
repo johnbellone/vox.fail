@@ -54,6 +54,13 @@ opt-level = 3
 [profile.release]
 codegen-units = 16
 
+# The release build with its debug info (line tables) kept aside: steam.yml builds vox-client with
+# it, moves the debug info to the private symbol store (docs/design/support-bundles.md, section 7)
+# and ships the program without it.
+[profile.release-sym]
+inherits = "release"
+debug = "line-tables-only"
+
 # The browser client: smaller and a little slower to build.
 [profile.wasm-release]
 inherits = "release"

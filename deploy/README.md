@@ -225,6 +225,16 @@ or `admin grant "Name" 50`. The world flags are the `--world` lines in
 container (`wrangler containers ssh` needs SSH set up in `wrangler.jsonc`, which it isn't), and
 editing a copy outside would be overwritten by the next restore from R2.
 
+### Debug symbols (`vox-symbols`)
+
+The desktop client's debug info is not shipped: steam.yml builds it with the `release-sym` profile and
+keeps the split files in the private `vox-symbols` bucket under `<commit>/<target>/`, uploaded on a
+v* tag with the `R2_SYM_ACCESS_KEY_ID` and `R2_SYM_SECRET_ACCESS_KEY` secrets and the `R2_ENDPOINT`
+variable (without them the files stay as run artifacts). `deploy/cloudflare-setup.sh` makes the bucket
+without a public URL. To read a player's crash bundle, `tools/dev/symbolicate.sh --symbols <dir> <bundle.zip>`
+names its frames from a local copy of the bucket; the commit and the target come from the bundle
+(docs/design/support-bundles.md, section 7).
+
 ### Zone settings (`deploy/cloudflare-setup.sh` sets these)
 
 - **Always Use HTTPS:** on.
@@ -314,6 +324,12 @@ the container image in `docker/`, or the Helm chart in `helm/` for Kubernetes (s
    After a release, `deploy/purge-cache.sh` clears Cloudflare's cached files.
 6. **Back up `/var/lib/vox`:** the directory's accounts, key, wallets and ledger, and every
    world's blocks.
+
+**A server's crash, for a bug report.** A panic writes `crash/<time>.json` in the folder of the
+server's database (`/var/lib/vox/crash/`). `sudo -u vox /opt/vox/bin/vox-host --data /var/lib/vox --support-bundle /tmp/host.zip`
+(the same flags as the service) writes a zip of those records, the command line with secrets
+removed, and no player data; with `VOX_WORLD_SECRET` set, the running host also serves it at
+`/api/host/support-bundle` (not through the public address).
 
 **From the Void.** The Void is now Limbo (ADR 0008). Limbo starts new from its own level (`data/levels/limbo.json`): a world is seeded only once, so the Void's saved world would keep its pillars and doorways and none of Limbo's settings. The Void's copy in R2 (`void.db`) is left as a backup. The directory renames its stored world ids from `void` to `limbo` once, the first time it starts on this code (`bins/vox-directory/src/rename.rs`). Self-hosting is the same: a `void.db` stays put, and a `limbo.db` starts new.
 
