@@ -62,6 +62,7 @@ use crate::detail::Detail;
 use crate::client::{LightKind, WorldClient};
 use crate::props::{PropCache, light_spots};
 use crate::entities::WorldEntities;
+use vox_core::noise::value_noise_periodic;
 use vox_core::weather::Weather;
 use vox_core::biome::{PlanetBelow, Source};
 use vox_core::planet::{Column, Params, Planet, PlanetWeather, Sky, declination_deg, planet_time};
@@ -972,23 +973,7 @@ fn angle(a: Vec3, b: Vec3) -> f32 {
 
 /// Value noise that repeats every `period` cells across x and z.
 fn tiled_noise(x: f32, y: f32, z: f32, period: i32, seed: u32) -> f32 {
-    let hash = |i: i32, j: i32, k: i32| {
-        let (i, k) = (i.rem_euclid(period), k.rem_euclid(period));
-        let mut h = (i as u32).wrapping_mul(0x8da6b343) ^ (j as u32).wrapping_mul(0xd8163841) ^ (k as u32).wrapping_mul(0xcb1ab31f) ^ seed;
-        h ^= h >> 13;
-        h = h.wrapping_mul(0x5bd1e995);
-        h ^= h >> 15;
-        (h & 0xffff) as f32 / 65535.0
-    };
-    let (i, j, k) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
-    let f = |v: f32| {
-        let t = v - v.floor();
-        t * t * (3.0 - 2.0 * t)
-    };
-    let (u, v, w) = (f(x), f(y), f(z));
-    let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let c = |dj: i32, dk: i32| l(hash(i, j + dj, k + dk), hash(i + 1, j + dj, k + dk), u);
-    l(l(c(0, 0), c(1, 0), v), l(c(0, 1), c(1, 1), v), w)
+    value_noise_periodic(x, y, z, period, seed)
 }
 
 /// The fog volume's texture: texels across x, up, across z.
@@ -2130,6 +2115,22 @@ pub fn relief_to_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiled_noise_matches_the_recorded_values() {
+        // recorded before the move into vox_core::noise (bits, so any drift shows)
+        let cases: [(f32, f32, f32, i32, u32); 5] = [
+            (0.5, 0.25, 0.75, 4, 17),
+            (-1.5, 2.3, -0.2, 8, 18),
+            (7.9, 1.0, 3.4, 4, 17),
+            (3.999, -0.5, 15.5, 16, 19),
+            (12.25, 0.0, -7.125, 8, 0),
+        ];
+        let want: [u32; 5] = [1057046269, 1056042820, 1053806183, 1057305593, 1055362348];
+        for ((x, y, z, p, s), bits) in cases.into_iter().zip(want) {
+            assert_eq!(tiled_noise(x, y, z, p, s).to_bits(), bits, "at {:?}", (x, y, z, p, s));
+        }
+    }
 
     #[test]
     fn the_swell_fades_out_where_full_detail_ends() {

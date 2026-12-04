@@ -32,6 +32,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::BLOCK_M;
+use crate::noise::value_noise_periodic;
 
 const G: f32 = 9.81;
 /// latent heat of vaporisation, J/kg
@@ -323,29 +324,9 @@ pub struct Weather {
     seed: u32,
 }
 
-fn hash(i: i32, j: i32, k: i32, seed: u32) -> f32 {
-    let mut h = (i as u32).wrapping_mul(0x8da6_b343) ^ (j as u32).wrapping_mul(0xd816_3841) ^ (k as u32).wrapping_mul(0xcb1a_b31f) ^ seed;
-    h ^= h >> 13;
-    h = h.wrapping_mul(0x5bd1_e995);
-    h ^= h >> 15;
-    (h & 0xffff) as f32 / 65535.0
-}
-
 /// Smooth value noise, -1..1, periodic in x and z with `period` lattice cells.
 fn noise(x: f32, y: f32, z: f32, period: i32, seed: u32) -> f32 {
-    let (i, j, k) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
-    let s = |v: f32| {
-        let t = v - v.floor();
-        t * t * (3.0 - 2.0 * t)
-    };
-    let (a, b, c) = (s(x), s(y), s(z));
-    let h = |di: i32, dj: i32, dk: i32| hash((i + di).rem_euclid(period), j + dj, (k + dk).rem_euclid(period), seed);
-    let l = |p: f32, q: f32, t: f32| p + (q - p) * t;
-    let x00 = l(h(0, 0, 0), h(1, 0, 0), a);
-    let x10 = l(h(0, 1, 0), h(1, 1, 0), a);
-    let x01 = l(h(0, 0, 1), h(1, 0, 1), a);
-    let x11 = l(h(0, 1, 1), h(1, 1, 1), a);
-    l(l(x00, x10, b), l(x01, x11, b), c) * 2.0 - 1.0
+    value_noise_periodic(x, y, z, period, seed) * 2.0 - 1.0
 }
 
 impl Weather {
@@ -1107,6 +1088,22 @@ mod tests {
 
     fn small(c: Climate) -> Weather {
         Weather::with_grid(c, 7, [16, 8, 16], [8.0, 5.0, 8.0], [-64.0, -64.0])
+    }
+
+    #[test]
+    fn noise_matches_the_recorded_values() {
+        // recorded before the move into vox_core::noise (bits, so any drift shows)
+        let cases: [(f32, f32, f32, i32, u32); 5] = [
+            (0.5, 0.25, 0.75, 4, 17),
+            (-1.5, 2.3, -0.2, 8, 18),
+            (7.9, 1.0, 3.4, 4, 17),
+            (3.999, -0.5, 15.5, 16, 19),
+            (12.25, 0.0, -7.125, 8, 0),
+        ];
+        let want: [u32; 5] = [1008696960, 3177253824, 3191916132, 1025933088, 3183711904];
+        for ((x, y, z, p, s), bits) in cases.into_iter().zip(want) {
+            assert_eq!(noise(x, y, z, p, s).to_bits(), bits, "at {:?}", (x, y, z, p, s));
+        }
     }
 
     #[test]
