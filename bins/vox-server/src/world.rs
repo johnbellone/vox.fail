@@ -506,6 +506,16 @@ struct FarJob {
     palette: Vec<String>,
     classes: vox_core::octree::Classes,
     chunk_y: std::ops::RangeInclusive<i32>,
+    /// the host's far-tile cache and each tile's key in it, aligned with `keys`: None where the tile may
+    /// not be cached (no cache, or an edit lies under it, see `far::CacheKey::new`)
+    cache: Vec<Option<(far::FarCache, far::CacheKey)>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tiles `build_far_column` built on this thread, not served from the cache. The cache tests count
+    /// them; a column's build runs on the calling thread, so each test sees only its own.
+    static FAR_TILES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The map's rows in a planet tile's frame, as z from `north` up to `south` (exclusive). The map does
@@ -564,6 +574,20 @@ fn column_scratch(planet: &vox_core::planet::Planet, at: [i32; 2], keys: &[TileK
 /// tile past the world's bounds is held without one.
 fn build_far_column(job: FarJob, mut done: impl FnMut(TileKey, far::Encodings)) {
     use vox_core::terrain::TILE;
+    // a tile the host's cache holds is handed over as it is, so the planet is filled only for the rest
+    let mut todo = Vec::new();
+    for (i, &key) in job.keys.iter().enumerate() {
+        match job.cache.get(i).and_then(Option::as_ref) {
+            Some((cache, ck)) => match cache.get(ck) {
+                Some(made) => done(key, (*made).clone()),
+                None => todo.push(i),
+            },
+            None => todo.push(i),
+        }
+    }
+    if todo.is_empty() {
+        return;
+    }
     let mut scratch = World::new(job.scratch, job.palette.len() as u16);
     job.planet.fill(&mut scratch, job.at, &job.palette);
     // a far tile's box is 1024 blocks in the tile's own frame, which the planet's tiles (1024 wide,
@@ -587,9 +611,16 @@ fn build_far_column(job: FarJob, mut done: impl FnMut(TileKey, far::Encodings)) 
     for (k, c) in job.own {
         scratch.put_chunk(k, c);
     }
-    for &key in &job.keys {
+    for i in todo {
+        let key = job.keys[i];
         let tile = vox_core::octree::Tile::build(key, |k| scratch.chunk(k), job.chunk_y.clone(), &job.classes);
-        done(key, far::encode_tile(&tile));
+        let made = far::encode_tile(&tile);
+        #[cfg(test)]
+        FAR_TILES_BUILT.with(|n| n.set(n.get() + 1));
+        if let Some((cache, ck)) = job.cache.get(i).and_then(Option::as_ref) {
+            cache.put(ck.clone(), made.clone());
+        }
+        done(key, made);
     }
 }
 
@@ -959,6 +990,13 @@ impl WorldState {
                 }
             }
         }
+        // the far-tile cache's identity of this config: the palette and the classes are final here, after
+        // the packs have joined them, and nothing later changes them (`far::identity`)
+        let far_id = cfg
+            .tile
+            .as_ref()
+            .and_then(|t| t.planet.as_deref())
+            .map_or(0, |p| far::identity(p, cfg.bounds, &cfg.places, &cfg.palette, &cfg.far_classes));
         let mut s = WorldState {
             cfg,
             db,
@@ -970,6 +1008,7 @@ impl WorldState {
             watcher_far: HashMap::new(),
             far: far::FarField::default(),
             far_events: None,
+            far_id,
             borrowed: HashMap::new(),
             neighbour_chunks: HashMap::new(),
             border_dirty: HashSet::new(),
@@ -3660,6 +3699,17 @@ impl WorldState {
         for &k in &keys {
             self.far.begin_build(k);
         }
+        // a tile whose ground may hold edits (the world's own stored chunks in its box, or a neighbour's
+        // edited chunks) is built by this world and never cached (`far::CacheKey::new`)
+        let edited: Vec<ChunkKey> = own.iter().map(|(k, _)| *k).chain(self.neighbour_chunks.keys().copied()).collect();
+        let cache: Vec<Option<(far::FarCache, far::CacheKey)>> = keys
+            .iter()
+            .map(|&k| {
+                let shared = self.cfg.far_cache.as_ref()?;
+                let ck = far::CacheKey::new(planet.seed, planet.size, self.far_id, tile.at, k, edited.iter().copied())?;
+                Some((shared.clone(), ck))
+            })
+            .collect();
         let job = FarJob {
             column: [key[0], key[2]],
             keys: keys.clone(),
@@ -3671,6 +3721,7 @@ impl WorldState {
             palette: self.cfg.palette.clone(),
             classes: self.cfg.far_classes.clone(),
             chunk_y: chunk_y(bounds),
+            cache,
         };
         let spawned = std::thread::Builder::new().name(format!("far-{}", self.cfg.name)).spawn(move || {
             // the slot is given back when this closure ends, however it ends
@@ -6895,6 +6946,92 @@ fn chunk_y(bounds: Bounds) -> std::ops::RangeInclusive<i32> {
 mod far_measure {
     use super::*;
 
+    /// Two worlds on one planet share the host's far-tile cache: a generated tile is built once, and the
+    /// second world is handed the same encodings. With no key (an edit lies under the tile) it is built
+    /// again and nothing is stored.
+    #[test]
+    fn two_worlds_sharing_a_far_cache_build_a_generated_tile_once() {
+        let planet = std::sync::Arc::new(vox_core::planet::Planet::new(7, [4, 3], vox_core::planet::Params::default()).unwrap());
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json")).unwrap();
+        let palette = vox_core::palette_names(&text).unwrap();
+        let classes = vox_core::octree::Classes::from_blocks_json(&text).unwrap();
+        let bounds = Bounds { lo: [-(1 << 20), -1024, -(1 << 20)], hi: [1 << 20, 3072, 1 << 20] };
+        let (at, key): ([i32; 2], TileKey) = ([0, 1], [0, 0, 0]);
+        let scratch = column_scratch(&planet, at, &[key], bounds);
+        let job = |cache: Vec<Option<(far::FarCache, far::CacheKey)>>| FarJob {
+            column: [key[0], key[2]],
+            keys: vec![key],
+            planet: planet.clone(),
+            at,
+            scratch,
+            own: Vec::new(),
+            places: Vec::new(),
+            palette: palette.clone(),
+            classes: classes.clone(),
+            chunk_y: chunk_y(bounds),
+            cache,
+        };
+        let run = |j: FarJob| {
+            let mut out = Vec::new();
+            build_far_column(j, |k, m| {
+                assert_eq!(k, key);
+                out = m.depths;
+            });
+            out
+        };
+        let built = || FAR_TILES_BUILT.with(std::cell::Cell::get);
+        let shared = far::FarCache::host();
+        let id = far::identity(&planet, bounds, &[], &palette, &classes);
+        let keyed = || vec![far::CacheKey::new(planet.seed, planet.size, id, at, key, []).map(|ck| (shared.clone(), ck))];
+        FAR_TILES_BUILT.with(|n| n.set(0));
+        let first = run(job(keyed()));
+        let second = run(job(keyed()));
+        assert_eq!(built(), 1, "the second world is served from the cache");
+        assert_eq!(first, second, "the same encodings");
+        assert!(far::CacheKey::new(planet.seed, planet.size, id, at, key, [ChunkKey([0, 0, 0])]).is_none(), "an edit under the tile: no key");
+        run(job(vec![None]));
+        assert_eq!(built(), 2, "without a key the tile is built, not served");
+    }
+
+    /// A far tile is keyed by its planet tile, not its own key: two worlds one planet tile apart make other
+    /// ground (so other encodings), and a tile that is the same planet tile in another world's frame makes
+    /// the same ground (the planet wraps east to west, `Planet::u_of`), so it shares the entry.
+    #[test]
+    fn a_far_tile_is_made_from_its_planet_tile() {
+        let planet = std::sync::Arc::new(vox_core::planet::Planet::new(7, [4, 3], vox_core::planet::Params::default()).unwrap());
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json")).unwrap();
+        let palette = vox_core::palette_names(&text).unwrap();
+        let classes = vox_core::octree::Classes::from_blocks_json(&text).unwrap();
+        let bounds = Bounds { lo: [-(1 << 20), -1024, -(1 << 20)], hi: [1 << 20, 3072, 1 << 20] };
+        let id = far::identity(&planet, bounds, &[], &palette, &classes);
+        // the encodings of far tile `key` of a world on tile `at`, built with no cache
+        let made = |at: [i32; 2], key: TileKey| {
+            let job = FarJob {
+                column: [key[0], key[2]],
+                keys: vec![key],
+                planet: planet.clone(),
+                at,
+                scratch: column_scratch(&planet, at, &[key], bounds),
+                own: Vec::new(),
+                places: Vec::new(),
+                palette: palette.clone(),
+                classes: classes.clone(),
+                chunk_y: chunk_y(bounds),
+                cache: vec![None],
+            };
+            let mut out = Vec::new();
+            build_far_column(job, |_, m| out = m.depths);
+            out
+        };
+        let key = |at: [i32; 2], tile: TileKey| far::CacheKey::new(planet.seed, planet.size, id, at, tile, []).unwrap();
+        // tile [0,0,0] of a world on tile [0,1] is planet tile (0, 1); on [1,1] it is (1, 1)
+        assert_ne!(key([0, 1], [0, 0, 0]), key([1, 1], [0, 0, 0]), "the same local key, another planet tile");
+        assert_ne!(made([0, 1], [0, 0, 0]), made([1, 1], [0, 0, 0]), "the same local key, other ground");
+        // tile [-1,0,0] of a world on [1,1] is planet tile (0, 1), the same as tile [0,0,0] of one on [0,1]
+        assert_eq!(key([0, 1], [0, 0, 0]), key([1, 1], [-1, 0, 0]), "the same planet tile, from another frame");
+        assert_eq!(made([0, 1], [0, 0, 0]), made([1, 1], [-1, 0, 0]), "the same planet tile, the same encodings");
+    }
+
     /// A measurement, not a check: the far tiles of one planet column (seed 7, a 200 x 200 map, tile
     /// [39, 154], where the yard stands), for the tile's neighbours to the west, east, north and south.
     /// The yard's own column is `[0, 0]`. It prints each tile's encoded bytes at each depth 1 to 9
@@ -6935,6 +7072,7 @@ mod far_measure {
                     palette: palette.clone(),
                     classes: classes.clone(),
                     chunk_y: chunk_y(bounds),
+                    cache: vec![None; keys.len()],
                 };
                 let started = Instant::now();
                 let mut last = started;

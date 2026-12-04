@@ -45,7 +45,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use vox_core::planet::{PlaceShape, Planet};
 use vox_format::level::Level;
-use vox_server::{Config, Server};
+use vox_server::{Config, FarCache, Server};
 
 mod packs;
 
@@ -469,8 +469,11 @@ impl Host {
             }
         }
         let mut atlases = options.atlases;
+        // one far-tile cache for the whole host: its entries are keyed by planet, so planets never mix
+        let far_cache = FarCache::host();
         for a in &mut atlases {
             a.base.ways = Some(dyn_ways.clone());
+            a.base.far_cache = Some(far_cache.clone());
         }
         let instances = options.instances.map(|mut i| {
             i.base.ways = Some(dyn_ways.clone());
@@ -779,6 +782,25 @@ mod tests {
         for bad in ["", "Void", "../x", "a/b", "a b", "a~b", &"x".repeat(65)] {
             assert!(!valid_id(bad), "{bad}");
         }
+    }
+
+    /// The tiles of an atlas (and so of a planet) all hold the host's one far-tile cache.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tiles_share_one_far_cache() {
+        const BLOCKS: &str = include_str!("../../../data/blocks.json");
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let dir = std::env::temp_dir().join(format!("vox-host-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = hosted_config(":memory:", palette, BLOCKS, &[], "127.0.0.1:7790").unwrap();
+        let atlas = Atlas { name: "earth".into(), seed: 1, size: [2, 1], base, data: dir.clone(), snapshots: false, planet: None, places: Vec::new(), landing: None, aliases: Vec::new(), keep: false };
+        let options = Options { idle: Some(Duration::from_secs(60)), atlases: vec![atlas], ..Default::default() };
+        let host = Host::start(Vec::new(), options).await.unwrap();
+        let a = host.world_or_tile("atlas-earth-0-0").expect("tile 0,0");
+        let b = host.world_or_tile("atlas-earth-1-0").expect("tile 1,0");
+        let (ca, cb) = (a.cfg.far_cache.as_ref().expect("a cache"), b.cfg.far_cache.as_ref().expect("a cache"));
+        assert!(ca.same_as(cb), "two tiles of one host, one cache");
+        host.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -60,6 +60,7 @@ pub use world::*;
 pub use neighbours::Neighbour;
 // the toggle table a Config holds; the binaries read data/works.json into it (see works.rs)
 pub use works::Works;
+pub use far::FarCache;
 pub use snapshot::{Restore, SnapStore, list_snapshots, restore};
 // the world format, so a host reads world folders with the same version this server writes them
 pub use vox_format;
@@ -213,6 +214,10 @@ pub struct Config {
     /// which block ids let light through (glass, liquid, flame), for the far tiles' octrees; read
     /// from `data/blocks.json` in the same order as `palette`. The default says none do.
     pub far_classes: vox_core::octree::Classes,
+    /// the host's far-tile cache (`far::FarCache`): a planet tile's far tiles over generated ground
+    /// alone are read from it and stored in it, shared with the host's other worlds. None: each world
+    /// builds its own. Set by `vox-host`.
+    pub far_cache: Option<far::FarCache>,
     /// where this world's host answers, for dialling its neighbours (`ws://127.0.0.1:7790`): a
     /// lone server's own `--listen`, a host's. None: no links to neighbours. Links also need
     /// `world_secret`, which both ends prove they know.
@@ -301,6 +306,7 @@ impl Config {
             view_radius_m: 128.0,
             view_rings: 3,
             far_classes: vox_core::octree::Classes::all_solid(),
+            far_cache: None,
             link_base: None,
             link_hosted: false,
             fire: true,
@@ -823,6 +829,9 @@ struct WorldState {
     /// the world's own channel, so a far tile built on a thread can come back to it (`Event::FarBuilt`).
     /// None only where no server runs the world (the unit tests): a far tile is then built here
     far_events: Option<mpsc::Sender<Event>>,
+    /// this world's identity for the host's far-tile cache (`far::identity`), read once it opens; 0 when
+    /// it is not a planet tile. Keys every cached far tile this world asks for (`far::CacheKey::new`).
+    far_id: u128,
     /// a planet tile's ground beyond its own bounds, made for the views that want it (`world.rs`,
     /// `stream_borrowed`): None where the ground is empty. Never saved, and never edited (edits
     /// beyond the bounds are refused), so a chunk here is what the neighbouring tile makes.

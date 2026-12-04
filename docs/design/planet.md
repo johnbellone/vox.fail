@@ -200,7 +200,7 @@ river, ice), `chunk.rs` (`Planet::chunk`, `Planet::fill`). What settled:
   the map's rows) are held empty, never built. The figures are from the ignored
   `measure_planet_column` test in `vox-server/src/world.rs` (release, on the developer's
   machine): about 3.5 s for a column's first tile, 0.3 s for the next, and about 1-2.4 MB of
-  encodings for a busy tile. Generation is per world: there is no shared cache in `vox-host` yet.
+  encodings for a busy tile. `vox-host` holds one far-tile cache for its planets (`far::FarCache`, 256 MB for the host, LRU). Its key is the planet's seed, generator version, map size, an identity of the world's configuration (`far::identity`: the planet's params, the height, the places with their levels, the palette and the classes), and the tile's key in the planet's frame (its own key plus its tile `at`, x wrapped round the map). A world asks it before generating a far tile and fills it after. Only tiles wholly outside the world's own bounds, with no neighbour's edit under them, are cached: a tile that overlaps the bounds may hold the world's own chunks, so its world builds it and never caches it. A tile's generated ground is then built once per host.
 - **Client:** keeps and draws chunks and far tiles past the bounds and collides with them (you
   walk to the edge on the neighbour's ground); no break, place or hover target is offered past
   the bounds. Biomes come from the planet (vox-pln.4.6), so they continue across.
