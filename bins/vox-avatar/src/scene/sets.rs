@@ -3,7 +3,7 @@
 
 use bevy::prelude::*;
 
-use crate::blocks::{Blocks, LevelRoot, Meshes, level_path, load_level_world, mesh_world};
+use crate::blocks::{Blocks, LevelRoot, MeshPart, Meshes, PartMaterials, insert_part, level_path, load_level_world, mesh_world};
 
 /// A level that just became the set: read it, mesh it, put it in place (with a sky behind).
 pub fn build(
@@ -35,21 +35,20 @@ pub fn build(
         let Meshes { opaque, glass: clear, water, flame } = mesh_world(&cells, pal, &blocks.rects, &blocks.materials);
         crate::note!("[blocks] level {}: {} blocks, {} faces", root.0, cells.count(), opaque.faces() + clear.faces() + water.faces());
         commands.entity(e).with_children(|c| {
-            // solid blocks are drawn with the material arrays (`world_solid`), so they take the
-            // packed form; that copy lives only on the GPU, hence the bounds set by hand
-            let aabb = opaque.bounds();
-            let mut solid = c.spawn((Mesh3d(meshes.add(opaque.into_packed_mesh())), MeshMaterial3d(blocks.world_solid.clone()), crate::bevel::NoBevel, Name::new("level")));
-            if let Some(b) = aabb {
-                solid.insert(b);
-            }
+            let parts = PartMaterials::of(&blocks);
+            let mut solid = c.spawn(Name::new("level"));
+            insert_part(&mut solid, &parts, &mut meshes, MeshPart::Solid, opaque);
             if clear.faces() > 0 {
-                c.spawn((Mesh3d(meshes.add(clear.into_mesh())), MeshMaterial3d(blocks.glass.clone()), crate::bevel::NoBevel, Name::new("level glass")));
+                let mut e = c.spawn(Name::new("level glass"));
+                insert_part(&mut e, &parts, &mut meshes, MeshPart::Glass, clear);
             }
             if water.faces() > 0 {
-                c.spawn((Mesh3d(meshes.add(water.into_mesh())), MeshMaterial3d(blocks.water.clone()), crate::bevel::NoBevel, Name::new("level water")));
+                let mut e = c.spawn(Name::new("level water"));
+                insert_part(&mut e, &parts, &mut meshes, MeshPart::Water, water);
             }
             if flame.faces() > 0 {
-                c.spawn((Mesh3d(meshes.add(flame.into_mesh())), MeshMaterial3d(blocks.flame.clone()), crate::bevel::NoBevel, Name::new("level fire")));
+                let mut e = c.spawn(Name::new("level fire"));
+                insert_part(&mut e, &parts, &mut meshes, MeshPart::Flame, flame);
             }
             // a sky: a big gradient far behind, lit by nothing
             c.spawn((
