@@ -7,7 +7,7 @@
 //! mouse works on the same screens: hovering focuses, clicking chooses. While a menu is open
 //! [`UiMode::Menu`] tells the game to leave the input alone.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bevy::{
     input::gamepad::Gamepad,
@@ -21,7 +21,7 @@ use crate::{
     blocks::Blocks,
     client::WorldClient,
     hud::{BlockIcons, pretty},
-    wheel::{PropMenu, hidden_names},
+    wheel::{Entry, PropMenu, ShapeMenu, all_blocks, block_entries, hidden_names},
     input::{
         Action, ActiveDevice, Actions, InputSettings, UiMode,
         bindings::{self, Bindings, Input},
@@ -67,8 +67,12 @@ pub struct Menus {
     last: Vec<(Screen, Choice)>,
     /// the page of props the Blocks screen shows
     prop_page: usize,
-    /// the page of blocks the Blocks screen shows
+    /// the page of the group's blocks the Blocks screen shows
     block_page: usize,
+    /// the group (tab) the Blocks screen shows; any number, wrapped to the groups there are when drawn
+    block_group: i32,
+    /// the base block whose shape families the Blocks screen shows in a row under its grid
+    block_base: Option<u16>,
 }
 
 impl Menus {
@@ -95,6 +99,13 @@ impl Menus {
             *t = s;
             self.dirty = true;
         }
+    }
+    /// Step the Blocks screen's group tab by `step`, back to its first page.
+    fn step_group(&mut self, step: i32) {
+        self.block_group = self.block_group.wrapping_add(step);
+        self.block_page = 0;
+        self.block_base = None;
+        self.dirty = true;
     }
 }
 
@@ -126,8 +137,12 @@ pub enum Choice {
     VoiceStep(VoiceItem, i8),
     /// mute or hear one player (their number), by the Voice screen's rows
     Mute(u32),
-    /// put this block in your hand (the current quick slot)
+    /// put this block in your hand (the current quick slot), and show its shape families
     Block(u16),
+    /// put this shape family (its index in the base's list) of a base block in your hand
+    Family(u16, usize),
+    /// show this group of blocks on the Blocks screen (its tab)
+    BlockGroup(usize),
     /// put this prop in your hand, as the block wheel's Props sector does (the Blocks screen)
     Prop(usize),
     /// step the Blocks screen's props by this many pages
@@ -243,9 +258,11 @@ pub fn open_close(
     } else if actions.just_pressed(Action::Menu) || (actions.just_pressed(Action::Inventory) && menus.top() == Some(Screen::Inventory)) {
         menus.close();
     } else if actions.just_pressed(Action::TabNext) || actions.just_pressed(Action::TabPrev) {
+        let step = if actions.just_pressed(Action::TabNext) { 1 } else { -1 };
         match menus.top() {
             Some(Screen::Controls) => menus.switch(Screen::Settings),
             Some(Screen::Settings) => menus.switch(Screen::Controls),
+            Some(Screen::Inventory) => menus.step_group(step),
             _ => {}
         }
     }
@@ -257,8 +274,8 @@ pub fn open_close(
 
 // ---- drawing
 
-/// The voice and emote settings and the props, for `build`: one parameter, to stay within Bevy's sixteen.
-type Extra<'w> = (Option<Res<'w, VoiceSettings>>, Option<Res<'w, EmoteSettings>>, Option<ResMut<'w, PropMenu>>);
+/// The voice and emote settings, the props and the shape families, for `build`: one parameter, to stay within Bevy's sixteen.
+type Extra<'w> = (Option<Res<'w, VoiceSettings>>, Option<Res<'w, EmoteSettings>>, Option<ResMut<'w, PropMenu>>, Option<ResMut<'w, ShapeMenu>>);
 
 #[allow(clippy::too_many_arguments)]
 fn build(
@@ -279,7 +296,7 @@ fn build(
     choices: Query<(Entity, &Choice)>,
     mut seen: Local<Seen>,
 ) {
-    let (voice, emotes, mut props) = extra;
+    let (voice, emotes, mut props, mut shapes) = extra;
     // the controls screen shows the device in use: redraw when it changes
     let device_changed = seen.device != Some(active.generation);
     seen.device = Some(active.generation);
@@ -313,6 +330,12 @@ fn build(
         focus.clear();
         return;
     };
+    // the shape families are read once the palette is here (the wheel does this too, when it opens)
+    if screen == Screen::Inventory
+        && let (Some(p), Some(s)) = (blocks.palette.as_ref(), shapes.as_deref_mut())
+    {
+        s.refresh(p);
+    }
     let gamepad = active.is_gamepad();
     visible.0 = gamepad;
     let want_focus = menus.last.iter().find(|(s, _)| *s == screen).map(|(_, c)| *c);
@@ -344,7 +367,8 @@ fn build(
             Node {
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
-                row_gap: Val::Px(14.0),
+                // the Blocks screen packs its rows closer, so the shape families fit under its grid at 720p
+                row_gap: Val::Px(if screen == Screen::Inventory { 10.0 } else { 14.0 }),
                 padding: UiRect::all(Val::Px(24.0)),
                 border: UiRect::all(Val::Px(2.0)),
                 border_radius: BorderRadius::all(Val::Px(8.0)),
@@ -504,12 +528,46 @@ fn build(
                 }
                 Screen::Inventory => {
                     panel.spawn(text("Choose a block to put in your hand. Every block is yours to build with.", &style, 14.0, QUIET));
-                    // a page of blocks at a time, as the props have: a full grid runs off the panel at 1280x720
-                    let ids = inventory_ids(&w, &blocks);
+                    // the groups are tabs (TabNext and TabPrev step through them too). A group's bases show a page
+                    // at a time, as the props do: a full grid runs off the panel at 1280x720. A base's shape families
+                    // are a row under the grid, for the base chosen last; the families are not grid entries of their own.
+                    let groups = inventory_groups(&w, &blocks, shapes.as_deref().unwrap_or(&ShapeMenu::default()));
+                    // the props are a tab of their own after the groups (not on this screen's grid), when the world has any
+                    let list = props.as_deref_mut().map(|p| { p.refresh(); p.props.clone() }).unwrap_or_default();
+                    let on_props = !list.is_empty();
+                    let group = wrap_group(menus.block_group, groups.len() + usize::from(on_props));
+                    menus.block_group = group as i32;
+                    let on_blocks = group < groups.len();
+                    let (name, bases) = groups.get(group).map_or((None, &[][..]), |(g, ids)| (*g, ids.as_slice()));
+                    panel
+                        .spawn(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, justify_content: JustifyContent::Center, column_gap: Val::Px(4.0), row_gap: Val::Px(4.0), ..default() })
+                        .with_children(|tabs| {
+                            for (i, (g, _)) in groups.iter().enumerate() {
+                                let c = Choice::BlockGroup(i);
+                                let e = tabs
+                                    .spawn((choice(c, button_node()), Outline::new(Val::Px(2.0), Val::Px(2.0), if i == group { Color::WHITE } else { Color::NONE })))
+                                    .with_children(|b| {
+                                        b.spawn(text(tab_label(*g), &style, 15.0, INK));
+                                    })
+                                    .id();
+                                note(e, c);
+                            }
+                            if on_props {
+                                let c = Choice::BlockGroup(groups.len());
+                                let e = tabs
+                                    .spawn((choice(c, button_node()), Outline::new(Val::Px(2.0), Val::Px(2.0), if group == groups.len() { Color::WHITE } else { Color::NONE })))
+                                    .with_children(|b| {
+                                        b.spawn(text("Props", &style, 15.0, INK));
+                                    })
+                                    .id();
+                                note(e, c);
+                            }
+                        });
                     let per_row = 9;
-                    let pages = pages_of(ids.len(), BLOCKS_PER_PAGE);
+                    let pages = pages_of(bases.len(), BLOCKS_PER_PAGE);
                     let page = menus.block_page.min(pages - 1);
-                    let shown: Vec<u16> = ids.iter().skip(page * BLOCKS_PER_PAGE).take(BLOCKS_PER_PAGE).copied().collect();
+                    menus.block_page = page;
+                    let shown: Vec<u16> = bases.iter().skip(page * BLOCKS_PER_PAGE).take(BLOCKS_PER_PAGE).copied().collect();
                     panel
                         .spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(4.0), ..default() })
                         .with_children(|grid| {
@@ -537,36 +595,40 @@ fn build(
                                 b.spawn(text("Previous page", &style, 15.0, INK));
                             }).id();
                             note(prev, Choice::BlockPage(-1));
-                            r.spawn(text(format!("Blocks, page {} of {}", page + 1, pages), &style, 15.0, QUIET));
+                            r.spawn(text(format!("{}, page {} of {}", tab_label(name), page + 1, pages), &style, 15.0, QUIET));
                             let next = r.spawn(choice(Choice::BlockPage(1), button_node())).with_children(|b| {
                                 b.spawn(text("Next page", &style, 15.0, INK));
                             }).id();
                             note(next, Choice::BlockPage(1));
                         });
                     }
-                    panel.spawn(text("The hotbar: 1 to 9 pick a block. The bumpers (LB, RB) step through them.", &style, 15.0, QUIET));
-                    panel.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
-                        for i in 0..9 {
-                            let c = Choice::Slot(i);
-                            let icon = w.hotbar().get(i).and_then(|id| icons.get(*id, &w, &blocks, &assets));
-                            let picked = i == w.slot;
-                            let e = r
-                                .spawn((
-                                    choice(c, Node { width: Val::Px(52.0), height: Val::Px(52.0), padding: UiRect::all(Val::Px(5.0)), ..button_node() }),
-                                    Outline::new(Val::Px(2.0), Val::Px(2.0), if picked { Color::WHITE } else { Color::NONE }),
-                                ))
-                                .with_children(|b| {
-                                    if let Some((h, tint)) = icon {
-                                        b.spawn((ImageNode { color: tint, ..ImageNode::new(h) }, Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
+                    // the shape families of the base chosen last: one button each, in hand as that family
+                    let no_shapes = ShapeMenu::default();
+                    let shapes_now = shapes.as_deref().unwrap_or(&no_shapes);
+                    if let Some(base) = menus.block_base.filter(|_| on_blocks) {
+                        let base_name = w.block_name(base).to_string();
+                        let families = shapes_now.families_of(&base_name);
+                        if !families.is_empty() {
+                            panel
+                                .spawn(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, justify_content: JustifyContent::Center, align_items: AlignItems::Center, column_gap: Val::Px(4.0), row_gap: Val::Px(4.0), ..default() })
+                                .with_children(|r| {
+                                    // the label shares the row, so the families take one row's height
+                                    r.spawn(text("Shapes:", &style, 15.0, QUIET));
+                                    for (i, fam) in families.iter().enumerate() {
+                                        let c = Choice::Family(base, i);
+                                        let e = r
+                                            .spawn(choice(c, button_node()))
+                                            .with_children(|b| {
+                                                b.spawn(text(pretty(fam), &style, 15.0, INK));
+                                            })
+                                            .id();
+                                        note(e, c);
                                     }
-                                })
-                                .id();
-                            note(e, c);
+                                });
                         }
-                    });
+                    }
                     // the props, as the block wheel's Props sector gave them: a page at a time, in hand the same way
-                    let list = props.as_deref_mut().map(|p| { p.refresh(); p.props.clone() }).unwrap_or_default();
-                    if !list.is_empty() {
+                    if !on_blocks && on_props {
                         let pages = pages_of(list.len(), PROPS_PER_PAGE);
                         let page = menus.prop_page.min(pages - 1);
                         panel.spawn(text(format!("Props, page {} of {}: put one in your hand", page + 1, pages), &style, 15.0, QUIET));
@@ -598,9 +660,37 @@ fn build(
                             });
                         }
                     }
+                    panel.spawn(text("The hotbar: 1 to 9 pick a block. The bumpers (LB, RB) step through them.", &style, 15.0, QUIET));
+                    panel.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
+                        for i in 0..9 {
+                            let c = Choice::Slot(i);
+                            let icon = w.hotbar().get(i).and_then(|id| icons.get(*id, &w, &blocks, &assets));
+                            let picked = i == w.slot;
+                            let e = r
+                                .spawn((
+                                    choice(c, Node { width: Val::Px(52.0), height: Val::Px(52.0), padding: UiRect::all(Val::Px(5.0)), ..button_node() }),
+                                    Outline::new(Val::Px(2.0), Val::Px(2.0), if picked { Color::WHITE } else { Color::NONE }),
+                                ))
+                                .with_children(|b| {
+                                    if let Some((h, tint)) = icon {
+                                        b.spawn((ImageNode { color: tint, ..ImageNode::new(h) }, Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
+                                    }
+                                })
+                                .id();
+                            note(e, c);
+                        }
+                    });
                     let name = match &w.hand_prop {
                         Some(p) => p.name.clone(),
-                        None => w.hotbar().get(w.slot).map(|b| pretty(w.block_name(*b))).unwrap_or_default(),
+                        None => {
+                            let held = w.hotbar().get(w.slot).copied();
+                            let base = held.map(|b| pretty(w.block_name(b))).unwrap_or_default();
+                            // a shape family in hand (a stair, a slab) says so, not just its base
+                            match shapes_now.held.as_ref().filter(|(b, _)| Some(*b) == held) {
+                                Some((_, family)) => format!("{base} {family}"),
+                                None => base,
+                            }
+                        }
                     };
                     panel.spawn(text(format!("In your hand: {name}"), &style, 15.0, INK));
                 }
@@ -618,7 +708,7 @@ fn build(
                     if screen == Screen::Controls {
                         bar.spawn((hint_node(), Hint::with_label(Action::Alternate, "Reset")));
                     }
-                    if matches!(screen, Screen::Controls | Screen::Settings) {
+                    if matches!(screen, Screen::Controls | Screen::Settings | Screen::Inventory) {
                         bar.spawn((hint_node(), Hint::with_label(Action::TabNext, "Next tab")));
                     }
                     bar.spawn((hint_node(), Hint::with_label(Action::Back, "Back")));
@@ -794,7 +884,7 @@ fn choose(
     mut voice: Option<ResMut<VoiceSettings>>,
     emotes: (Option<ResMut<EmoteSettings>>, Option<Res<crate::LocalAvatar>>),
     mut w: ResMut<WorldClient>,
-    blocks: Res<Blocks>,
+    mut shapes: Option<ResMut<ShapeMenu>>,
     active: Res<ActiveDevice>,
     time: Res<Time<Real>>,
     mut exit: MessageWriter<AppExit>,
@@ -861,6 +951,29 @@ fn choose(
             let slot = w.slot;
             w.set_hotbar(slot, id);
             w.hand_prop = None;
+            if let Some(s) = shapes.as_deref_mut() {
+                s.held = None;
+            }
+            menus.block_base = Some(id);
+            menus.dirty = true;
+        }
+        Choice::Family(base, i) => {
+            // a family holds its base in the slot and remembers the family, which a place click then builds
+            let fam = shapes.as_deref().and_then(|s| s.families_of(w.block_name(base)).get(i).cloned());
+            if let Some(fam) = fam {
+                let slot = w.slot;
+                w.set_hotbar(slot, base);
+                w.hand_prop = None;
+                if let Some(s) = shapes.as_deref_mut() {
+                    s.held = Some((base, fam));
+                }
+            }
+            menus.dirty = true;
+        }
+        Choice::BlockGroup(i) => {
+            menus.block_group = i as i32;
+            menus.block_page = 0;
+            menus.block_base = None;
             menus.dirty = true;
         }
         Choice::Prop(k) => {
@@ -875,14 +988,18 @@ fn choose(
             menus.dirty = true;
         }
         Choice::BlockPage(step) => {
-            let pages = pages_of(inventory_ids(&w, &blocks).len(), BLOCKS_PER_PAGE);
-            menus.block_page = page_step(menus.block_page, step, pages);
+            // (the Blocks screen keeps the page to the group's pages when it draws)
+            menus.block_page = (menus.block_page as i64 + i64::from(step)).max(0) as usize;
             menus.dirty = true;
         }
         Choice::Slot(i) => {
             if i < w.hotbar().len() {
                 w.slot = i;
                 w.hand_prop = None;
+                // a family in hand is the slot's, so the slot changing takes it away (as the wheel's quick pick does)
+                if let Some(s) = shapes.as_deref_mut() {
+                    s.held = None;
+                }
             }
             menus.dirty = true;
         }
@@ -1003,11 +1120,51 @@ const PROPS_PER_PAGE: usize = 6;
 /// grid ran past its bottom edge.
 const BLOCKS_PER_PAGE: usize = 18;
 
-/// The blocks the Blocks screen lists, in the order the world gives them (see [`inventory_shows`]).
-fn inventory_ids(w: &WorldClient, blocks: &Blocks) -> Vec<u16> {
+/// The Blocks screen's groups (its tabs), read from the world's blocks: see [`group_bases`].
+fn inventory_groups<'a>(w: &WorldClient, blocks: &'a Blocks, shapes: &ShapeMenu) -> Vec<(Option<&'a str>, Vec<u16>)> {
     let hidden = hidden_names(blocks.palette.as_ref());
+    // the groups by name, from the palette (the server's ids are its own: see `wheel::ShapeMenu`)
+    let groups: HashMap<&str, Option<&'a str>> =
+        blocks.palette.as_ref().map_or_else(HashMap::new, |p| p.defs.iter().map(|d| (d.name.as_str(), d.group.as_deref())).collect());
     // the All blocks wheel's list (no liquid, no hole of a pack's range), less the hidden blocks
-    crate::wheel::all_blocks(w).into_iter().filter(|id| inventory_shows(w.block_name(*id), w.is_liquid(*id), &hidden)).collect()
+    let listed: Vec<(u16, &str, Option<&'a str>)> = all_blocks(w)
+        .into_iter()
+        .filter(|id| inventory_shows(w.block_name(*id), w.is_liquid(*id), &hidden))
+        .map(|id| {
+            let name = w.block_name(id);
+            (id, name, groups.get(name).copied().flatten())
+        })
+        .collect();
+    group_bases(&listed, shapes)
+}
+
+/// The Blocks screen's groups from `(id, name, group)` in id order (liquids and hidden blocks already
+/// left out), in the block wheel's order (see `wheel::block_pages`): the blocks without a group first,
+/// then each group in the order its first block appears. A group lists its bases only: a variant is
+/// in no group, and a base's shape families are reached through the base (`block_entries`).
+fn group_bases<'a>(listed: &[(u16, &str, Option<&'a str>)], shapes: &ShapeMenu) -> Vec<(Option<&'a str>, Vec<u16>)> {
+    let mut groups: Vec<(Option<&'a str>, Vec<u16>)> = Vec::new();
+    for (entry, group) in block_entries(listed, shapes) {
+        // a family's entry is listed beside its base, so only the bases (the block entries) count here
+        let Entry::Block(id) = entry else { continue };
+        match groups.iter_mut().find(|(g, _)| *g == group) {
+            Some((_, ids)) => ids.push(id),
+            None => groups.push((group, vec![id])),
+        }
+    }
+    // a stable sort keeps first-appearance order, and `None` sorts first
+    groups.sort_by_key(|(g, _)| g.is_some());
+    groups
+}
+
+/// The name of a group's tab: the palette's group name, or "Other" for the blocks without one.
+fn tab_label(group: Option<&str>) -> String {
+    group.map_or_else(|| "Other".to_string(), pretty)
+}
+
+/// The tab a stored group index means, wrapped round the `n` groups there are (round the ends).
+fn wrap_group(group: i32, n: usize) -> usize {
+    group.rem_euclid(n.max(1) as i32) as usize
 }
 
 /// Whether the Blocks screen lists a block: not a liquid, and not hidden (`BlockDef::hidden`), the
@@ -1225,6 +1382,54 @@ mod tests {
         assert_eq!(pages_of(BLOCKS_PER_PAGE + 1, BLOCKS_PER_PAGE), 2);
         assert_eq!(BLOCKS_PER_PAGE % 9, 0, "whole rows of nine");
         assert_eq!(BLOCKS_PER_PAGE / 9, 2, "two rows");
+    }
+
+    #[test]
+    fn blocks_groups_list_in_first_appearance_order_ungrouped_first() {
+        let listed: Vec<(u16, &str, Option<&str>)> = vec![(1, "a", Some("stone")), (2, "b", None), (3, "c", Some("wood")), (4, "d", Some("stone")), (5, "e", None)];
+        assert_eq!(group_bases(&listed, &ShapeMenu::default()), vec![(None, vec![2, 5]), (Some("stone"), vec![1, 4]), (Some("wood"), vec![3])]);
+    }
+
+    #[test]
+    fn blocks_tabs_wrap_round_the_groups() {
+        assert_eq!(wrap_group(0, 8), 0);
+        assert_eq!(wrap_group(8, 8), 0, "past the last tab is the first");
+        assert_eq!(wrap_group(-1, 8), 7, "before the first is the last");
+        assert_eq!(wrap_group(3, 0), 0, "no groups: no tab");
+        assert_eq!(tab_label(None), "Other");
+        assert_eq!(tab_label(Some("ore")), "Ore");
+    }
+
+    #[test]
+    fn blocks_groups_of_the_real_palette_fit_three_pages_and_list_no_variant() {
+        use vox_core::shape::{Families, variant_of};
+        let base = crate::files::base();
+        let blocks_json = std::fs::read_to_string(base.join("data/blocks.json")).expect("data/blocks.json");
+        let shapes_json = std::fs::read_to_string(base.join("data/shapes.json")).expect("data/shapes.json");
+        let pal = crate::blocks::Palette::load(&base.join("data/blocks.json")).expect("the palette");
+        let menu = ShapeMenu::from_palette(&pal, &blocks_json, &shapes_json).expect("the families");
+        let hidden = hidden_names(Some(&pal));
+        let listed: Vec<(u16, &str, Option<&str>)> = pal
+            .defs
+            .iter()
+            .filter(|d| inventory_shows(&d.name, false, &hidden))
+            .map(|d| (pal.id(&d.name).expect("a palette name has an id"), d.name.as_str(), d.group.as_deref()))
+            .collect();
+        let groups = group_bases(&listed, &menu);
+        assert!(groups.len() > 2, "the palette has several groups");
+        let names = vox_core::palette_names(&blocks_json).expect("the base names");
+        let fams = Families::parse(&shapes_json, &names).expect("the families");
+        let mut bases = 0;
+        for (group, ids) in &groups {
+            assert!(pages_of(ids.len(), BLOCKS_PER_PAGE) <= 3, "{group:?} has {} bases", ids.len());
+            for id in ids {
+                let name = pal.def(*id).expect("a def").name.as_str();
+                assert!(variant_of(name, &fams, &names).is_none(), "{name} is a variant, not a top-level entry");
+                bases += 1;
+            }
+        }
+        let expected = listed.iter().filter(|(_, n, _)| variant_of(n, &fams, &names).is_none()).count();
+        assert_eq!(bases, expected, "every base is in a group, once");
     }
 
     #[test]
