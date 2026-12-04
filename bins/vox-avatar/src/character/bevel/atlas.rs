@@ -13,11 +13,11 @@ pub fn detail_heights(group: usize) -> Option<Vec<f32>> {
     match group {
         // stubble: lots of tiny round bumps
         1..=4 => {
-            let mut r = Rng(0x5eed_0001 + group as u32 * 7919);
+            let mut r = vox_art::Rng::new(u64::from(0x5eed_0001 + group as u32 * 7919));
             for _ in 0..40 {
                 let (cx, cy, rad, ht) = (
-                    r.next(),
-                    r.next(),
+                    r.unit(),
+                    r.unit(),
                     r.range(0.05, 0.09),
                     r.range(0.012, 0.025),
                 );
@@ -40,11 +40,12 @@ pub fn detail_heights(group: usize) -> Option<Vec<f32>> {
         // hair: short strands running along v (rows 5-8) or u (rows 9-12, the same painted sideways)
         5..=12 => {
             let along_u = group >= 9;
-            let mut r = Rng(0x4a1f_0002 + ((group - 5) % 4) as u32 * 104_729);
+            let mut r =
+                vox_art::Rng::new(u64::from(0x4a1f_0002 + ((group - 5) % 4) as u32 * 104_729));
             for _ in 0..18 {
                 let (x0, y0, len, slant, w, ht) = (
-                    r.next(),
-                    r.next(),
+                    r.unit(),
+                    r.unit(),
                     r.range(0.5, 1.0),
                     r.range(-0.1, 0.1),
                     r.range(0.035, 0.06),
@@ -197,10 +198,10 @@ pub fn detail_occlusion(group: usize) -> Option<Vec<f32>> {
             for (i, v) in h.iter().enumerate() {
                 o[i] = 1.0 - 0.35 * (1.0 - (v - hmin) / (hmax - hmin));
             }
-            let mut r = Rng(0xd07_0003 + group as u32 * 31337);
+            let mut r = vox_art::Rng::new(u64::from(0xd07_0003 + group as u32 * 31337));
             for _ in 0..34 {
                 let (cx, cy, rad, dark) =
-                    (r.next(), r.next(), r.range(0.03, 0.055), r.range(0.55, 0.8));
+                    (r.unit(), r.unit(), r.range(0.03, 0.055), r.range(0.55, 0.8));
                 for py in 0..n {
                     for px in 0..n {
                         let (dx, dy) = (
@@ -245,10 +246,10 @@ pub fn detail_albedo(group: usize, look: Look) -> Option<Vec<f32>> {
             for (i, v) in h.iter().enumerate() {
                 a[i] = 1.0 + 0.25 * k * ((v - hmin) / (hmax - hmin) - 0.3);
             }
-            let mut r = Rng(0xd07_0003 + group as u32 * 31337);
+            let mut r = vox_art::Rng::new(u64::from(0xd07_0003 + group as u32 * 31337));
             for _ in 0..90 {
                 let (cx, cy, rad, dark) =
-                    (r.next(), r.next(), r.range(0.018, 0.035), r.range(0.3, 0.5));
+                    (r.unit(), r.unit(), r.range(0.018, 0.035), r.range(0.3, 0.5));
                 for py in 0..n {
                     for px in 0..n {
                         let (dx, dy) = (

@@ -123,21 +123,6 @@ fn group_of(surface: Surface, variant: usize, along_u: bool) -> usize {
     }
 }
 
-/// A tiny deterministic random source for painting.
-struct Rng(u32);
-
-impl Rng {
-    fn next(&mut self) -> f32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        (self.0 & 0xFF_FFFF) as f32 / 16_777_216.0
-    }
-    fn range(&mut self, a: f32, b: f32) -> f32 {
-        a + (b - a) * self.next()
-    }
-}
-
 fn hash3(k: [i32; 3], salt: u32) -> f32 {
     let mut h = (k[0] as u32).wrapping_mul(0x9E37_79B1)
         ^ (k[1] as u32).wrapping_mul(0x85EB_CA77)
