@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 
 use super::*;
+use crate::blocks::{MeshPart, PartMaterials, insert_part};
 
 /// The order the chunks waiting for a remesh are done in: nearest the camera first, ties by key.
 /// `WorldClient::dirty` stays the source of truth (other code inserts into it); this only keeps
@@ -357,41 +358,20 @@ pub(super) fn spawn_chunk(
             Name::new(format!("chunk {:?}", k.0)),
         ))
         .id();
+    // (the parts' data lives only on the GPU, so their bounds are taken from the data: `insert_part`)
+    let mats = PartMaterials::of(blocks);
     commands.entity(e).with_children(|c| {
         if opaque.faces() > 0 {
-            // (its data lives only on the GPU, so its bounds are given, not worked out from it)
-            let aabb = opaque.bounds();
-            let mut e = c.spawn((Mesh3d(meshes.add(opaque.into_packed_mesh())), MeshMaterial3d(blocks.world_solid.clone()), crate::NoBevel));
-            if let Some(b) = aabb {
-                e.insert(b);
-            }
+            insert_part(&mut c.spawn_empty(), &mats, meshes, MeshPart::Solid, opaque);
         }
-        // (these parts' data lives only on the GPU too, so their bounds are given as well)
         if glass.faces() > 0 {
-            let aabb = glass.bounds();
-            let mut e = c.spawn((Mesh3d(meshes.add(glass.into_gpu_mesh())), MeshMaterial3d(blocks.glass.clone()), crate::NoBevel));
-            if let Some(b) = aabb {
-                e.insert(b);
-            }
+            insert_part(&mut c.spawn_empty(), &mats, meshes, MeshPart::Glass, glass);
         }
         if flame.faces() > 0 {
-            let aabb = flame.bounds();
-            let mut e = c.spawn((Mesh3d(meshes.add(flame.into_gpu_mesh())), MeshMaterial3d(blocks.flame.clone()), crate::NoBevel));
-            if let Some(b) = aabb {
-                e.insert(b);
-            }
+            insert_part(&mut c.spawn_empty(), &mats, meshes, MeshPart::Flame, flame);
         }
         if water.faces() > 0 {
-            let aabb = water.bounds();
-            let mut e = c.spawn((
-                Mesh3d(meshes.add(water.into_water_mesh())),
-                MeshMaterial3d(blocks.water.clone()),
-                bevy::light::NotShadowCaster,
-                crate::NoBevel,
-            ));
-            if let Some(b) = aabb {
-                e.insert(b);
-            }
+            insert_part(&mut c.spawn_empty(), &mats, meshes, MeshPart::Water, water);
         }
     });
     Some(e)
