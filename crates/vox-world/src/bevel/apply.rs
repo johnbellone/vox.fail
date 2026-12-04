@@ -2,7 +2,7 @@
 
 #[allow(unused_imports)]
 use super::*;
-use bevy::ecs::query::QueryFilter;
+use bevy::{ecs::query::QueryFilter, world_serialization::WorldInstanceReady};
 
 /// The palette image of a material as (width, height, RGBA bytes), when it's readable.
 pub(super) fn palette_of(images: &Assets<Image>, mat: &StandardMaterial) -> Option<(usize, usize, Vec<u8>)> {
@@ -120,7 +120,8 @@ pub fn apply<F: QueryFilter + 'static>(
     }
     // a repaint is a new pair of images, handed to every bevelled material (a material doesn't
     // pick up an image changed in place)
-    if bevel.atlas.is_none() || bevel.repaint {
+    // the first paint waits for a marked mesh, so a game with the bevels off never pays for it
+    if bevel.repaint || (bevel.atlas.is_none() && !fresh.is_empty()) {
         bevel.repaint = false;
         let (nb, ob) = atlas_pair(bevel.look);
         let set = (
@@ -141,7 +142,10 @@ pub fn apply<F: QueryFilter + 'static>(
             images.remove(&c);
         }
     }
-    let (atlas, occlusion, albedo) = bevel.atlas.clone().expect("made above");
+    // no atlas yet means no mesh has been marked: nothing to rebuild or swap
+    let Some((atlas, occlusion, albedo)) = bevel.atlas.clone() else {
+        return;
+    };
     // bevels are off at Low quality
     let on = bevel.on && studio.level != Level::Low;
     if bevel.rebuild {
@@ -197,6 +201,8 @@ pub fn apply<F: QueryFilter + 'static>(
         }
         *was_on = Some(on);
     }
+    // rebuilds left for this frame; a mesh past the cap waits (it is still unmarked) for the next
+    let mut budget = studio.rebuilds_per_frame;
     for (e, mesh, mat, name) in &fresh {
         let Some(original) = mats.get(&mat.0).cloned() else {
             continue;
@@ -213,6 +219,10 @@ pub fn apply<F: QueryFilter + 'static>(
         let rebuilt = match bevel.meshes.get(&mesh.0.id()) {
             Some(r) => r.clone(),
             None => {
+                if budget == 0 {
+                    continue;
+                }
+                budget -= 1;
                 let Some(r) = make_mesh(bevel, &mut meshes, &images, &assets, &mesh.0, &original)
                 else {
                     continue;
@@ -299,5 +309,22 @@ pub fn apply<F: QueryFilter + 'static>(
             }
         }
         commands.entity(e).insert(tag);
+    }
+}
+
+/// The `WorldInstanceReady` observer for a character's scene root: marks every mesh under it
+/// [`Bevellable`], so the game's `apply::<With<Bevellable>>` takes them. It is attached to the
+/// characters only (the local player, remote players, worn items), never to block-world scenes,
+/// whose meshes must stay plain.
+pub fn mark_bevellable(
+    ready: On<WorldInstanceReady>,
+    children: Query<&Children>,
+    meshes: Query<(), With<Mesh3d>>,
+    mut commands: Commands,
+) {
+    for e in children.iter_descendants(ready.entity) {
+        if meshes.contains(e) {
+            commands.entity(e).insert(Bevellable);
+        }
     }
 }

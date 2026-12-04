@@ -160,12 +160,26 @@ struct Cell {
 
 /// What the host app's lighting tells the bevel pass each frame. The avatar fills it from its
 /// studio before [`apply`]; `apply` reads it and never looks at the app's own types.
-#[derive(Resource, Default, Clone, Copy, Debug)]
+#[derive(Resource, Clone, Copy, Debug)]
 pub struct BevelInputs {
     /// studio lighting is on: corner shading in the meshes, a sheen on the materials
     pub studio_on: bool,
     /// bevels are off at Low
     pub level: Level,
+    /// how many meshes a frame of [`apply`] builds for models that come into view (each
+    /// distinct mesh is built once, on the main thread). The game caps it so a new model does
+    /// not take one long frame; the avatar keeps the default, which is no cap.
+    pub rebuilds_per_frame: usize,
+}
+
+impl Default for BevelInputs {
+    fn default() -> Self {
+        BevelInputs {
+            studio_on: false,
+            level: Level::default(),
+            rebuilds_per_frame: usize::MAX,
+        }
+    }
 }
 
 /// Marks the meshes a filtered [`apply`] works on (`apply::<With<Bevellable>>`, the game's

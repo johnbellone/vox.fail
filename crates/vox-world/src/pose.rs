@@ -279,7 +279,11 @@ pub fn load_remotes(
                 let Some(scene) = gltf.default_scene.clone().or_else(|| gltf.scenes.first().cloned()) else {
                     continue;
                 };
-                let inner = commands.spawn((WorldAssetRoot(scene), Transform::default(), ChildOf(e))).id();
+                // the marker is inert unless the game runs the bevel pass (`--bevel on`)
+                let inner = commands
+                    .spawn((WorldAssetRoot(scene), Transform::default(), ChildOf(e)))
+                    .observe(crate::bevel::mark_bevellable)
+                    .id();
                 r.inner = Some(inner);
             }
             Some(inner) => {

@@ -6,7 +6,8 @@
 //! ws://127.0.0.1:7780/ws` for one on this machine). `--detail browser` or `--detail mobile`
 //! draws and keeps as little as a browser or a phone would (`vox_world::detail`), to try them.
 //! `--quality <low|medium|high|auto>` sets the draw level; `auto` steps down by itself while the
-//! frame rate stays low, and never up.
+//! frame rate stays low, and never up. `--bevel on` draws the characters bevelled (the block
+//! rig's bevels, `vox_world::bevel`); off by default, and `--bevel off` says so outright.
 //! `--far-<key> <value>` (or `--far-<key>=<value>`) overrides one of its far-field numbers, such
 //! as `--far-march 0` or `--far-march_m 1500`; `VOX_FAR_<KEY>` in the environment does the same,
 //! and the command line wins. The keys are in `vox_world::detail::OVERRIDE_KEYS`.
@@ -101,6 +102,7 @@ fn main() {
         // `low`, `medium`, `high` or `auto` (vox_client `auto_quality`); unset keeps the platform's level
         quality: arg("--quality"),
         far: far_with_defaults(&graphics, far_overrides(&args)),
+        bevel: bevel_flag(arg("--bevel").as_deref()),
         intro: intro_on(args.iter().any(|a| a == "--no-intro"), std::env::var("VOX_NO_INTRO").ok().as_deref(), graphics.intro),
         // the desktop's directory (the browser build uses its page's origin instead)
         #[cfg(not(target_arch = "wasm32"))]
@@ -139,6 +141,19 @@ fn far_with_defaults(graphics: &vox_settings::Graphics, given: Vec<String>) -> V
     let mut far = graphics.far_pairs();
     far.extend(given);
     far
+}
+
+/// Whether the characters are drawn bevelled: `--bevel on` says so. Off, or no value, leaves them
+/// plain; any other value is logged and taken as off.
+fn bevel_flag(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("off") => false,
+        Some("on") => true,
+        Some(other) => {
+            vox_world::note!("[bevel] {other:?} is not on or off; using off");
+            false
+        }
+    }
 }
 
 /// Whether the intro plays. `--no-intro` leaves it out; so does `VOX_NO_INTRO` set to anything but
@@ -314,6 +329,15 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_bevel_is_off_unless_asked() {
+        assert!(!bevel_flag(None));
+        assert!(!bevel_flag(Some("off")));
+        assert!(bevel_flag(Some("on")));
+        assert!(bevel_flag(Some(" ON ")));
+        assert!(!bevel_flag(Some("yes")));
     }
 
     #[test]

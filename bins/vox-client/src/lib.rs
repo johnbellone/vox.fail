@@ -119,6 +119,10 @@ pub struct Start {
     /// `--no-intro` (or `VOX_NO_INTRO`) or `--watch`; the browser never plays it
     #[serde(default)]
     pub intro: bool,
+    /// draw the characters bevelled (`vox_world::bevel`): the desktop sets it from `--bevel on`;
+    /// off by default, and the browser leaves it off
+    #[serde(default)]
+    pub bevel: bool,
     /// the directory (`https://vox.fail`), where the signed publisher list is read
     /// (signed-packs.md section 5). The desktop sets it from `--directory`; the browser leaves it
     /// out and uses the page's own origin, which is the directory
@@ -199,6 +203,7 @@ pub fn app(start: Start, assets: String) -> App {
     let start_edit = start.edit;
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     let start_intro = start.intro && !start.watch;
+    let bevel_on = start.bevel;
     let default_level = if cfg!(target_arch = "wasm32") { Level::Medium } else { Level::High };
     // `auto` is opt-in: the default's budgets do not move unless it is asked for
     let quality = start.quality.as_deref().map(|q| q.trim().to_ascii_lowercase());
@@ -316,6 +321,13 @@ pub fn app(start: Start, assets: String) -> App {
     app.add_systems(Update, (web::fetch_wanted, web::fetch_packs, web::remember_position.after(world::controls)));
     if auto_quality_on {
         app.add_systems(Update, auto_quality);
+    }
+    // bevelled characters are opt-in (`--bevel on`): without it the bevel pass is not registered,
+    // and no atlas is painted (the pass paints it on the first marked mesh)
+    if bevel_on {
+        app.insert_resource(vox_world::bevel::Bevel::new(true, vox_world::bevel::Look::default()))
+            .insert_resource(vox_world::bevel::BevelInputs { studio_on: true, level, rebuilds_per_frame: BEVEL_REBUILDS_PER_FRAME })
+            .add_systems(PostUpdate, (bevel_level, vox_world::bevel::apply::<With<vox_world::bevel::Bevellable>>).chain().after(vox_world::fluid::adopt));
     }
     // the editor talks to a page, so it exists only in the browser: its commands come in before
     // the editor acts, its events go out after it
@@ -545,11 +557,24 @@ fn load_me(
     me.walk = me.clips.get("Walk").copied();
     me.graph = Some(graphs.add(graph));
     local.clips = names.iter().filter(|n| vox_world::emote::is_emote(n)).map(|n| n.to_string()).collect();
-    let root = commands.spawn((WorldAssetRoot(scene), Transform::default(), Name::new("me"))).observe(on_ready).id();
+    let root = commands.spawn((WorldAssetRoot(scene), Transform::default(), Name::new("me"))).observe(on_ready).observe(vox_world::bevel::mark_bevellable).id();
     local.root = Some(root);
     local.gltf = Some(h);
     local.can_walk = me.walk.is_some();
     me.spawned = true;
+}
+
+/// Most meshes the bevel pass builds in one frame for models that come into view (`--bevel on`).
+/// A distinct model's rebuild is a whole mesh on the main thread, so one a frame keeps the frame
+/// budget; the cost is a few frames' delay before a new model is bevelled.
+const BEVEL_REBUILDS_PER_FRAME: usize = 1;
+
+/// Keeps the bevel pass's level in step with the draw level: auto quality can step down to Low,
+/// where bevels are off. Runs only with `--bevel on`.
+fn bevel_level(render: Res<WorldRender>, mut inputs: ResMut<vox_world::bevel::BevelInputs>) {
+    if inputs.level != render.level {
+        inputs.level = render.level;
+    }
 }
 
 /// Your character is in the world: start its animation; its bare head (if it has one) stays
@@ -673,7 +698,7 @@ fn dress(
         let placed = Fit { top: hat_top(&fit, bare_top, bare_head.is_some()), ..fit };
         let (at, scale) = placement(kind, id.as_str(), &placed);
         let Some(p) = parent else { continue };
-        commands.spawn((WorldAssetRoot(scene), Transform::from_translation(at).with_scale(Vec3::splat(scale)), ChildOf(p)));
+        commands.spawn((WorldAssetRoot(scene), Transform::from_translation(at).with_scale(Vec3::splat(scale)), ChildOf(p))).observe(vox_world::bevel::mark_bevellable);
     }
     // under a hat, the capped head gives way to the bare one
     if start.wear.iter().any(|id| items.iter().any(|i| i.get("id").and_then(|v| v.as_str()) == Some(id) && i.get("slot").and_then(|v| v.as_str()) == Some("hat"))) && bare_head.is_some() && bare.get(&file).is_some()
