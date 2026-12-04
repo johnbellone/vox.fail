@@ -609,7 +609,8 @@ pub fn receive(
                         }
                         if net.player.is_none() {
                             let p = crate::netvoice::Player::open(net.voice_output.as_deref());
-                            debug(|| p.status.clone());
+                            // the device's outcome is logged once it is known (Player::report_open)
+                            debug(|| "opening voice output".to_string());
                             net.player = Some(p);
                         }
                         if let Some(p) = &net.player {

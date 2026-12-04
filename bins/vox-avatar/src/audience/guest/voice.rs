@@ -3,6 +3,8 @@
 #[allow(unused_imports)]
 use super::*;
 
+use vox_world::voice::cpal_io::find_output;
+
 // ------------------------------------------------------------------------------------------
 pub struct Playback {
     pos: Arc<AtomicU64>,
@@ -95,7 +97,6 @@ impl Drop for Playback {
     }
 }
 
-#[allow(deprecated)]
 pub(super) fn open_output(
     samples: Arc<Vec<f32>>,
     rate: u32,
@@ -103,23 +104,8 @@ pub(super) fn open_output(
     pos: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 ) -> Result<(cpal::Stream, String), String> {
-    let host = cpal::default_host();
-    let device = match &want {
-        Some(w) => host
-            .output_devices()
-            .ok()
-            .and_then(|mut it| {
-                it.find(|d| {
-                    d.name()
-                        .map(|n| n.to_lowercase().contains(&w.to_lowercase()))
-                        .unwrap_or(false)
-                })
-            })
-            .or_else(|| host.default_output_device()),
-        None => host.default_output_device(),
-    }
-    .ok_or("no output device")?;
-    let name = device.name().unwrap_or_else(|_| "output".into());
+    // the named speaker, or the default when it isn't there; `name` is the one really opened
+    let (device, name) = find_output(want.as_deref())?;
     let config = device.default_output_config().map_err(|e| e.to_string())?;
     let (dev_rate, ch) = (config.sample_rate() as f64, config.channels() as usize);
     let step = rate as f64 / dev_rate;

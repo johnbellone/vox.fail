@@ -75,8 +75,15 @@ impl Playback {
     /// Starts opening the output device named `device` (a case-insensitive part of its name),
     /// or the default output when it is `None` or not found. Returns at once: [`Self::status`]
     /// says when it is open and under which device's name (the default's, after a fallback), or
-    /// why it couldn't be (no output at all, say).
+    /// why it couldn't be (no output at all, say). A stream error is logged with `note!`.
     pub fn start(device: Option<&str>) -> Result<Playback, String> {
+        Self::start_reporting(device, note_line)
+    }
+
+    /// [`Self::start`], but a stream error (the device lost mid-play, say) goes to `report` in
+    /// place of `note!`. The avatar passes a function that writes to its problem list, so the
+    /// streamer sees it on the control page.
+    pub fn start_reporting(device: Option<&str>, report: fn(&str)) -> Result<Playback, String> {
         let shared = Arc::new(Mutex::new(Shared {
             volume: 1.0,
             ..Default::default()
@@ -84,7 +91,7 @@ impl Playback {
         let stop = Arc::new(AtomicBool::new(false));
         let (s, want) = (shared.clone(), device.map(str::to_string));
         let slot = device::spawn("voice-out", stop.clone(), move || {
-            open_stream(s, want.as_deref())
+            open_stream(s, want.as_deref(), report)
         })?;
         Ok(Playback { shared, stop, slot })
     }
@@ -169,11 +176,23 @@ pub fn output_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The default place a stream error is logged: the game's `note!`.
+fn note_line(s: &str) {
+    crate::note!("{s}");
+}
+
+/// The stream error callback: says what happened through `report`. A plain fn pointer, so the
+/// callback is `Send` and `'static` and the device thread can own it.
+fn stream_error_hook(report: fn(&str)) -> impl FnMut(cpal::StreamError) + Send + 'static {
+    move |e: cpal::StreamError| report(&format!("[voice] output error: {e}"))
+}
+
 /// Opens the speaker `want` names (or the default) and starts it. Returns the stream and the
 /// name of the device it opened.
 fn open_stream(
     shared: Arc<Mutex<Shared>>,
     want: Option<&str>,
+    report: fn(&str),
 ) -> Result<(cpal::Stream, String), String> {
     let (device, name) = find_output(want)?;
     let config = device.default_output_config().map_err(|e| e.to_string())?;
@@ -182,7 +201,7 @@ fn open_stream(
     let cfg: cpal::StreamConfig = config.config();
     // Voices run at the wire rate; the callback steps through them at the device's rate.
     let step = RATE as f64 / out_rate as f64;
-    let err = |e: cpal::StreamError| crate::note!("[voice] output error: {e}");
+    let err = stream_error_hook(report);
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => build::<f32>(&device, &cfg, ch, step, shared, |v| v, err),
         cpal::SampleFormat::I16 => build::<i16>(
@@ -249,6 +268,19 @@ fn build<T: cpal::SizedSample + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_errors_go_to_the_reporter() {
+        // a plain fn cannot capture, so the test counts its calls in a static
+        static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn count(s: &str) {
+            assert!(s.starts_with("[voice] output error: "), "{s}");
+            LINES.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut err = stream_error_hook(count);
+        err(cpal::StreamError::DeviceNotAvailable);
+        assert_eq!(LINES.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn muting_drops_what_was_queued_at_once() {

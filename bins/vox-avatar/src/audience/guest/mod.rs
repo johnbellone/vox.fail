@@ -30,7 +30,7 @@ use bevy::{
     prelude::*,
     world_serialization::{WorldAssetRoot, WorldInstanceReady},
 };
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 
 use crate::lipsync::{Analyzer, Frame, LipMode, LipSync, Mouth, PickerSettings, level01};
 use crate::questions::{Question, Queue, Status, parse_wav_mono16};

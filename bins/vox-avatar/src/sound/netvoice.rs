@@ -14,122 +14,83 @@
 //! Use headphones: a voice from the speakers would reach your mic and echo back.
 
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use vox_voice::uplink::Uplink;
-use vox_voice::{Packet, Packetizer, RATE, jitter::Jitter};
+use vox_voice::{Packet, Packetizer};
+use vox_world::voice::device::Status;
+use vox_world::voice::playback::Playback;
 
 use crate::proto::{self, Msg};
 
-/// Everything waiting to be played, one buffer per voice (host, guest).
-pub type Mix = Arc<Mutex<[Jitter; 2]>>;
-
-/// The speakers: an output stream pulling from the mix.
+/// The speakers: a [`Playback`] that plays the host's voice (speaker 0) and the guest's (speaker
+/// 1), each at full gain. The device opens on its own thread, so a slow device never stalls the
+/// network thread that calls [`Player::hear`].
 pub struct Player {
-    pub mix: Mix,
-    _stream: Option<cpal::Stream>,
-    pub status: String,
+    /// `Err` only if the playback's thread could not start; that counts as a failed open.
+    playback: Result<Playback, String>,
+    /// Whether the open's outcome has been logged, so it is logged once.
+    reported: AtomicBool,
 }
 
-// cpal streams aren't Send on every platform; the player stays on the main thread's resource
-// but is only touched there.
-unsafe impl Send for Player {}
-unsafe impl Sync for Player {}
-
 impl Player {
-    #[allow(deprecated)]
+    /// Starts opening `want` (or the default output, when it is `None` or not found). Returns at
+    /// once.
     pub fn open(want: Option<&str>) -> Player {
-        let mix: Mix = Arc::new(Mutex::new(Default::default()));
-        let (stream, status) = match open_stream(mix.clone(), want) {
-            Ok((s, name)) => (Some(s), format!("Voices play on {name}")),
-            Err(e) => (None, format!("No sound output for voices: {e}")),
-        };
-        Player { mix, _stream: stream, status }
+        Player {
+            playback: Playback::start_reporting(want, problem_line),
+            reported: AtomicBool::new(false),
+        }
     }
 
-    /// A voice packet arrived.
+    /// Still opening, open on the device it names (the default's name after a fallback), or failed.
+    pub fn status(&self) -> Status {
+        match &self.playback {
+            Ok(p) => p.status(),
+            Err(why) => Status::Failed(why.clone()),
+        }
+    }
+
+    /// Logs the open's outcome once it is known. A failure also goes to the control page's
+    /// problem list, so the streamer sees that nobody can hear the show.
+    fn report_open(&self) {
+        if self.reported.load(Ordering::Relaxed) {
+            return;
+        }
+        match self.status() {
+            Status::Starting => {}
+            Status::Ready(name) => {
+                self.reported.store(true, Ordering::Relaxed);
+                vox_world::pose::debug(|| format!("voices play on {name}"));
+            }
+            Status::Failed(why) => {
+                self.reported.store(true, Ordering::Relaxed);
+                crate::problem!("[voice] No sound output for voices: {why}");
+            }
+        }
+    }
+
+    /// A voice packet arrived. Only the host (0) and the guest (1) have a voice here; anything
+    /// else, or a codec other than ADPCM, is dropped.
     pub fn hear(&self, v: &proto::Voice) {
+        self.report_open();
         if v.codec != proto::ADPCM || v.who > 1 {
             return;
         }
-        // a packet with the wrong sizes or an index the codec does not have is dropped, not decoded
-        let Some(pcm) = from_wire(v).decode() else {
-            return;
-        };
-        if let Ok(mut m) = self.mix.lock() {
-            m[v.who as usize].push(v.seq, &pcm);
+        // Playback::hear drops a packet that fails to decode (wrong sizes, an index the codec lacks).
+        if let Ok(p) = &self.playback {
+            p.hear(v.who as u32, &from_wire(v), (1.0, 1.0));
         }
     }
 }
 
-#[allow(deprecated)]
-fn open_stream(mix: Mix, want: Option<&str>) -> Result<(cpal::Stream, String), String> {
-    let host = cpal::default_host();
-    let device = match want {
-        Some(w) => host
-            .output_devices()
-            .ok()
-            .and_then(|mut it| {
-                it.find(|d| d.name().map(|n| n.to_lowercase().contains(&w.to_lowercase())).unwrap_or(false))
-            })
-            .or_else(|| host.default_output_device()),
-        None => host.default_output_device(),
-    }
-    .ok_or("no output device")?;
-    let name = device.name().unwrap_or_else(|_| "output".into());
-    let config = device.default_output_config().map_err(|e| e.to_string())?;
-    let ch = config.channels() as usize;
-    let out_rate = config.sample_rate();
-    // the mix runs at the wire rate; step through it at the device's
-    let step = RATE as f64 / out_rate as f64;
-    let mut at = 0.0f64;
-    let (mut a, mut b) = (0.0f32, 0.0f32);
-    let mut next = move || -> f32 {
-        at += step;
-        while at >= 1.0 {
-            at -= 1.0;
-            a = b;
-            b = mix
-                .lock()
-                .map(|mut m| (m[0].pull() + m[1].pull()).clamp(-1.0, 1.0))
-                .unwrap_or(0.0);
-        }
-        a + (b - a) * at as f32
-    };
-    let err = |e: cpal::StreamError| crate::problem!("[voice] output error: {e}");
-    let cfg: cpal::StreamConfig = config.config();
-    let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => device.build_output_stream(
-            &cfg,
-            move |d: &mut [f32], _: &_| {
-                for fr in d.chunks_mut(ch) {
-                    let v = next();
-                    fr.iter_mut().for_each(|x| *x = v);
-                }
-            },
-            err,
-            None,
-        ),
-        cpal::SampleFormat::I16 => device.build_output_stream(
-            &cfg,
-            move |d: &mut [i16], _: &_| {
-                for fr in d.chunks_mut(ch) {
-                    let v = (next() * 32767.0) as i16;
-                    fr.iter_mut().for_each(|x| *x = v);
-                }
-            },
-            err,
-            None,
-        ),
-        other => return Err(format!("unsupported output format {other:?}")),
-    }
-    .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, name))
+/// A stream error from [`Playback`] (the device lost mid-show, say): the control page's problem
+/// list, not just the log, so the streamer sees that the show is silent.
+fn problem_line(s: &str) {
+    crate::problem!("{s}");
 }
 
 /// The relay's message for one packet. `who` is 0 for the host, 1 for a guest.
