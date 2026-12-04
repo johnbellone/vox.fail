@@ -48,7 +48,8 @@ use serde::{Deserialize, Serialize};
 /// scripting, ADR 0003; and the block catalogue and signed packs: `Welcome` carries the world's
 /// signed packs (`ToClient::Welcome`'s `signed_packs`; docs/design/signed-packs.md section 6),
 /// `ToServer::UseBlock` (a lever, door or button used; docs/design/block-catalogue.md section 8),
-/// the reserved players [`CIRCUIT_PLAYER`], [`REACTION_PLAYER`] and [`SCRIPT_PLAYER`], and `state::Kind::Charged`.
+/// the reserved players [`CIRCUIT_PLAYER`], [`REACTION_PLAYER`] and [`SCRIPT_PLAYER`], and `state::Kind::Charged`;
+/// the editor's script upload (`ToServer::PutScript`, `ToClient::ScriptDone`; docs/design/scripting.md).
 pub const PROTOCOL: u32 = 17;
 
 /// The player number of the edits fire makes (a block burnt, a leaf gone to air). No real player
@@ -318,6 +319,13 @@ pub enum ToServer {
     /// open a door, press a button. The server checks reach, rights and that the block is usable
     /// there. Added last, so older messages keep their numbers.
     UseBlock { id: u16, cell: Cell },
+    /// Upload a script (protocol 17, docs/design/scripting.md, How a script gets there): the world
+    /// checks it, compiles it once and keeps it. Answered under `id` with [`ToClient::ScriptDone`],
+    /// or refused with [`ToClient::EntityRefused`]: `NotYours` for a player who is not an editor,
+    /// `Invalid` for a script that does not check or compile, `TooMany` past the world's cap. Only
+    /// an editor may send it, and it takes the sender's edit rate. Added last, so older messages
+    /// keep their numbers.
+    PutScript { id: u32, source: String },
 }
 
 /// A player's view: see [`ToServer::View`].
@@ -451,6 +459,10 @@ pub enum ToClient {
     /// [`sane_packs`]. A client that lacks one refuses to join. Added last, so older messages
     /// keep their numbers.
     Packs { required: Vec<PackRef> },
+    /// A [`ToServer::PutScript`] was kept: `hash` is the script's name (the first 16 bytes of its
+    /// BLAKE3 hash, as zones and props are named), which a Trigger names. Sent to the sender only.
+    /// Added last, so older messages keep their numbers.
+    ScriptDone { id: u32, hash: [u8; 16] },
 }
 
 /// Whether a far tile from the network is one to read: not too deep, and no bigger than a frame.
@@ -542,6 +554,7 @@ mod tests {
             ]),
             ToClient::EntityRefused { id: 5, why: EntityWhy::Changed },
             ToClient::EntityDone { id: 6, entity: EntityId(3), seq: (1 << 40) | 2 },
+            ToClient::ScriptDone { id: 9, hash: [7; 16] },
             ToClient::Prepare { url: "/w/sea/ws".into(), ticket: None, frame: Frame::moved([0.0, -8000.0, 0.0]), packs: vec![] },
             ToClient::Prepare { url: "/w/sea/ws".into(), ticket: None, frame: Frame::SAME, packs: vec![source("lunar-dust")] },
             ToClient::DoorState { portal: "Down Gate".into(), state: DoorState::Restricted(crate::travel::Restriction::Party) },
@@ -587,6 +600,7 @@ mod tests {
             ToServer::Use { prop: EntityId(12) },
             ToServer::UseBlock { id: 65535, cell: [-3, 0, 12] },
             ToServer::UseBlock { id: 1, cell: [0, 0, 0] },
+            ToServer::PutScript { id: 13, source: "print('hi')\n".into() },
         ];
         for m in msgs {
             assert_eq!(decode::<ToServer>(&encode(&m)).unwrap(), m);
@@ -688,6 +702,8 @@ mod tests {
         assert_eq!(encode(&ToServer::Use { prop: EntityId(0) })[0], 14);
         assert_eq!(encode(&ToClient::Packs { required: vec![] })[0], 24);
         assert_eq!(encode(&ToServer::UseBlock { id: 0, cell: [0; 3] })[0], 15);
+        assert_eq!(encode(&ToServer::PutScript { id: 0, source: String::new() })[0], 16);
+        assert_eq!(encode(&ToClient::ScriptDone { id: 0, hash: [0; 16] })[0], 25);
     }
 
     #[test]

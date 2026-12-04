@@ -389,6 +389,8 @@ pub(crate) enum Edit {
     Remove { entity: EntityId, expect: Option<u64> },
     /// build the node `node`: its recipe's blocks are applied a tick at a time (`world.rs`)
     Build { node: EntityId },
+    /// keep a script: its source is checked and compiled, then stored by its name (`store_script`)
+    Script { source: String },
 }
 
 /// A build accepted and not yet finished: the blocks still to apply, in order, and who asked

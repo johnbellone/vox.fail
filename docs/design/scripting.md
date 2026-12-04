@@ -312,15 +312,27 @@ pub enum Authority {
   - A **pack's** scripts are not in the world's table or snapshots: the pack is required by hash
     and is loaded from `--packs` at each start, as pack props are (`props.rs:126`). They are
     compiled in the pack's own VM (below) and their hashes join the world's *known* set.
-- **How a script gets there today.** A **level** brings its scripts (below). The **editor's** own
-  uploads need a message and a panel; they are the editor bead's (`vox-n4k.5`). Until then an
-  editor's `Put` of a `Trigger` can only name a script the world already holds: a level's, or one
-  of a required pack's (the server adds a required pack's scripts to the world's *known* set at
-  start). Else the Put is refused with `EntityWhy::NoSuchScript`. **An editor's trigger that
-  names a pack's script runs that source in the world's VM with the editor's rights**, not the
-  pack's: the pack's code has been reviewed for content only (content-packs.md, h), and the editor
-  who chooses it takes it on as their own code. The later editor panel must say so when it offers
-  one. This is how a world owner reuses a pack's script outside its props.
+- **How a script gets there.** Three ways:
+  - A **level** brings its scripts (below).
+  - An **editor** uploads one: `ToServer::PutScript { id, source }` (protocol 17), answered with
+    `ToClient::ScriptDone { id, hash }` when kept, or `EntityRefused` (`crates/vox-core/src/wire.rs`).
+    Only an editor may send it: a builder is refused `NotYours`, and advanced rights are asked of
+    the directory as for any edit. It takes the sender's edit rate (`TooFast`). The world checks the
+    source (`vox_format::script::check`: at most `MAX_SCRIPT` bytes, and in practice a little less, since the whole message must fit `wire::MAX_MESSAGE` (64 KiB); UTF-8, no control characters
+    but tab, newline and carriage return; else `Invalid`, with no notice), then compiles it once in
+    its VM (`Vm::compile`). A script that does not compile is `Invalid` and is not kept; the sender
+    also gets a notice with the first line of the error, its paths removed. A kept script is stored
+    as a level's is. A world holds at most `MAX_SCRIPTS` (64) scripts: a new one past that is
+    `TooMany`, and a script it already holds is answered as kept. The page sends `put_script` and
+    hears `script_done` or `script_refused` (`crates/vox-world/src/editor/bridge.rs`). The page's
+    panel that offers the upload is not built yet (the rest of `vox-n4k.5`).
+  - A Put of a **Trigger** can name a script the world already holds: a level's, an uploaded one, or
+    one of a required pack's (the server adds a required pack's scripts to the world's *known* set
+    at start). Else the Put is refused with `EntityWhy::NoSuchScript`. **An editor's trigger that
+    names a pack's script runs that source in the world's VM with the editor's rights**, not the
+    pack's: the pack's code has been reviewed for content only (content-packs.md, h), and the editor
+    who chooses it takes it on as their own code. The later editor panel must say so when it offers
+    one. This is how a world owner reuses a pack's script outside its props.
 
 ## Level files
 

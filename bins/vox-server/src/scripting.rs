@@ -285,6 +285,13 @@ impl Vm {
         self.run(budget, None, f).result
     }
 
+    /// Compiles `source` (named by `hash`) into the VM's cache without running it, so an uploaded
+    /// script that does not compile is refused before it is kept, and a trigger that names it later
+    /// loads from the cache. The error is the root cause's first line, as a failure's message is.
+    pub(crate) fn compile(&self, hash: &str, source: &str) -> Result<(), String> {
+        self.compiled(hash, source).map(|_| ()).map_err(|e| message(&e).lines().next().unwrap_or_default().to_owned())
+    }
+
     /// Starts a new tick: the next call that takes the VM over half its limit runs the full GC
     /// again (scripting.md, Memory: once per VM per tick).
     pub(crate) fn new_tick(&self) {

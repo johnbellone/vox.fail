@@ -134,6 +134,10 @@ pub enum Command {
         #[serde(rename = "ref", default)]
         r#ref: Option<u32>,
     },
+    /// upload a script the editor wrote: the world checks it, compiles it and keeps it (an editor's
+    /// own code, scripting.md, How a script gets there). The page hears `ScriptDone` with its name,
+    /// or `ScriptRefused`; the world's first error line comes as a notice.
+    PutScript { source: String },
 }
 
 /// One entity's change: its new component, or None when it was removed.
@@ -229,6 +233,14 @@ pub enum Event {
     /// only in the portal's first minute. Sent when any of them changes, once after the editor
     /// starts, and again after a reset.
     History { undo: u32, redo: u32, undo_buys: bool, undo_takes_back: bool, redo_buys: bool, redo_takes_back: bool },
+    /// the world kept the script the page sent: its name, as a Trigger names it (32 hex characters)
+    ScriptDone {
+        #[serde(with = "prop_hash")]
+        hash: [u8; 16],
+    },
+    /// the world did not keep the script the page sent: `why` is the reason's name (as `Refused`'s)
+    /// and `message` the sentence for it
+    ScriptRefused { why: String, message: String },
 }
 
 /// Parses a command from the page. Refuses it over [`MAX_COMMAND_BYTES`] before reading it,
@@ -506,5 +518,19 @@ mod tests {
 
         let objective = r#"{"type":"set","entity":1,"component":{"Objective":{"name":"altar","at":[0,0,0],"radius":0}},"expect":null}"#;
         assert_eq!(parse_command(objective), Err("that isn't a valid value".to_string()));
+    }
+
+    #[test]
+    fn script_upload_messages_have_the_names_the_page_uses() {
+        let put = parse_command(r#"{"type":"put_script","source":"print('hi')\n"}"#).unwrap();
+        assert_eq!(put, Command::PutScript { source: "print('hi')\n".into() });
+        let done = Event::ScriptDone { hash: SAMPLE_PROP };
+        let text = serde_json::to_string(&done).unwrap();
+        assert_eq!(text, r#"{"type":"script_done","hash":"0102030405060708090a0b0c0d0e0f10"}"#);
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), done);
+        let refused = Event::ScriptRefused { why: "NotYours".into(), message: "that's not yours".into() };
+        let text = serde_json::to_string(&refused).unwrap();
+        assert_eq!(text, r#"{"type":"script_refused","why":"NotYours","message":"that's not yours"}"#);
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), refused);
     }
 }
