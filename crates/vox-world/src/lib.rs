@@ -16,6 +16,7 @@
 //! - [`files`]: reading the game's files from disk, or (in the browser) from what was fetched.
 //! - [`detail`]: how much a desktop, a browser or a phone draws and keeps.
 //! - [`wheel`] and [`emote`]: the block wheel and the emote wheel, held open by the bumpers.
+//! - [`wardrobe`]: where a hat, a face piece or a held item sits on a character (its head fit).
 //!
 //! What the host app provides: a camera marked [`WorldCamera`], a [`LocalAvatar`] describing
 //! the player's own character (and acting on its `walking`), and a [`WorldRender`] with the
@@ -52,6 +53,7 @@ pub mod props;
 pub mod proto;
 pub mod ui_fonts;
 pub mod voice;
+pub mod wardrobe;
 pub mod wheel;
 
 use bevy::{gltf::Gltf, prelude::*};

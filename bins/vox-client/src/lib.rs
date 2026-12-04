@@ -22,6 +22,7 @@ use serde::Deserialize;
 use vox_world::{
     KeyLight, Level, LocalAvatar, WorldCamera, WorldRender, blocks, client as world, materials, outdoors, portals, pose,
 };
+use vox_world::wardrobe::{DEFAULT_FIT, Fit, Slot, hat_top, load_bare, load_fits, placement};
 
 /// The studio intro: the one the desktop game plays at its start (`intro::ink_drop`), and the lab
 /// its candidates were made in, each an example (docs/design/studio-intro.md).
@@ -585,10 +586,10 @@ fn dress(
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             .unwrap_or_default()
     };
-    let (fits, bare, wardrobe) = (json("data/head_fit.json"), json("data/bare_heads.json"), json("data/wardrobe.json"));
-    let fit = |k: &str, d: f32| fits.get(&file).and_then(|f| f.get(k)).and_then(|v| v.as_f64()).map_or(d, |v| v as f32);
-    let (top, width, front, eye_y, mouth_y) = (fit("top", 0.62), fit("width", 0.7), fit("front", 0.31), fit("eye_y", 0.25), fit("mouth_y", 0.07));
-    let head_scale = (width / 0.62).clamp(0.85, 1.35);
+    let wardrobe = json("data/wardrobe.json");
+    let fit: Fit = load_fits().get(&file).copied().unwrap_or(DEFAULT_FIT);
+    let bare = load_bare();
+    let bare_top = bare.get(&file).copied();
     let mut head = None;
     let mut hand = None;
     let mut bare_head = None;
@@ -606,28 +607,20 @@ fn dress(
         let slot = it.get("slot").and_then(|v| v.as_str()).unwrap_or("");
         let Some(path) = it.get("file").and_then(|v| v.as_str()) else { continue };
         let scene = assets.load(GltfAssetLabel::Scene(0).from_asset(path.to_string()));
-        let (parent, at, scale) = match slot {
-            "hat" => {
-                // a character with its own cap takes it off for a hat
-                let bare_top = bare.get(&file).and_then(|v| v.as_f64()).map(|v| v as f32);
-                if let (Some(t), Some(b)) = (bare_top, bare_head) {
-                    if let Ok(mut v) = vis.get_mut(b) {
-                        *v = Visibility::Inherited;
-                    }
-                    let _ = t;
-                }
-                (head, Vec3::new(0.0, bare_top.filter(|_| bare_head.is_some()).unwrap_or(top) - 0.01, 0.0), head_scale)
-            }
-            "face" => {
-                let y = match id.as_str() {
-                    "moustache" => mouth_y + 0.06,
-                    "clown" => (eye_y + mouth_y) / 2.0,
-                    _ => eye_y,
-                };
-                (head, Vec3::new(0.0, y, front + 0.005), head_scale)
-            }
-            _ => (hand, Vec3::new(0.0, -0.25, 0.05), 1.0),
+        let kind = match slot {
+            "hat" => Slot::Hat,
+            "face" => Slot::Face,
+            _ => Slot::Hand,
         };
+        if let (Slot::Hat, Some(_), Some(b)) = (kind, bare_top, bare_head) {
+            // a character with its own cap takes it off for a hat
+            if let Ok(mut v) = vis.get_mut(b) {
+                *v = Visibility::Inherited;
+            }
+        }
+        let parent = if kind == Slot::Hand { hand } else { head };
+        let placed = Fit { top: hat_top(&fit, bare_top, bare_head.is_some()), ..fit };
+        let (at, scale) = placement(kind, id.as_str(), &placed);
         let Some(p) = parent else { continue };
         commands.spawn((WorldAssetRoot(scene), Transform::from_translation(at).with_scale(Vec3::splat(scale)), ChildOf(p)));
     }

@@ -13,28 +13,12 @@ use std::collections::HashMap;
 use bevy::{gltf::GltfAssetLabel, prelude::*, world_serialization::WorldAssetRoot};
 
 use crate::chat::{ChatMsg, Who};
+use vox_world::wardrobe::{DEFAULT_FIT, Fit, hat_top, load_bare, load_fits, placement};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Slot {
-    Hat,
-    Face,
-    Hand,
-}
+/// Where an item goes (shared with the game's dress-up: `vox_world::wardrobe`).
+pub use vox_world::wardrobe::Slot;
 
 pub const SLOTS: [Slot; 3] = [Slot::Hat, Slot::Face, Slot::Hand];
-
-impl Slot {
-    fn i(self) -> usize {
-        self as usize
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Slot::Hat => "hat",
-            Slot::Face => "face",
-            Slot::Hand => "hand",
-        }
-    }
-}
 
 pub struct Item {
     pub name: &'static str,
@@ -225,23 +209,6 @@ pub fn parse_command(text: &str) -> Option<(Slot, Option<usize>)> {
     Some((ITEMS[i].slot, Some(i)))
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Fit {
-    pub top: f32,
-    pub width: f32,
-    pub front: f32,
-    pub eye_y: f32,
-    pub mouth_y: f32,
-}
-
-/// data/bare_heads.json (tools/assets/build_bare_heads.py): model file -> top of the bare head.
-fn load_bare() -> HashMap<String, f32> {
-    std::fs::read_to_string(crate::asset_base().join("data/bare_heads.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<HashMap<String, f32>>(&s).ok())
-        .unwrap_or_default()
-}
-
 /// Marks the head meshes of every loaded character: the usual head, and the bare head (no cap)
 /// that some characters carry for wearing hats.
 #[derive(Component)]
@@ -286,31 +253,6 @@ pub fn swap_heads(
             *v = want;
         }
     }
-}
-
-fn load_fits() -> HashMap<String, Fit> {
-    let path = crate::asset_base().join("data/head_fit.json");
-    let mut m = HashMap::new();
-    if let Ok(v) = std::fs::read_to_string(path)
-        .map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap_or_default())
-    {
-        if let Some(o) = v.as_object() {
-            for (k, f) in o {
-                let g = |n: &str| f.get(n).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-                m.insert(
-                    k.clone(),
-                    Fit {
-                        top: g("top"),
-                        width: g("width"),
-                        front: g("front"),
-                        eye_y: g("eye_y"),
-                        mouth_y: g("mouth_y"),
-                    },
-                );
-            }
-        }
-    }
-    m
 }
 
 /// The host's right forearm (tagged when the character loads).
@@ -422,7 +364,7 @@ impl Wardrobe {
     pub fn put(&mut self, slot: Slot, item: Option<usize>, by: &str, now: f32) -> String {
         match item {
             Some(i) => {
-                self.worn[slot.i()] = Some(On {
+                self.worn[slot as usize] = Some(On {
                     item: i,
                     by: by.to_string(),
                     at: now,
@@ -435,7 +377,7 @@ impl Wardrobe {
                 }
             }
             None => {
-                self.worn[slot.i()] = None;
+                self.worn[slot as usize] = None;
                 if by.is_empty() {
                     format!("{} off", slot.name())
                 } else {
@@ -504,7 +446,7 @@ impl Wardrobe {
     pub fn json(&self) -> String {
         let worn: Vec<serde_json::Value> = SLOTS
             .iter()
-            .map(|s| match &self.worn[s.i()] {
+            .map(|s| match &self.worn[*s as usize] {
                 Some(o) => {
                     serde_json::json!({"slot": s.name(), "item": ITEMS[o.item].name, "by": o.by})
                 }
@@ -562,23 +504,16 @@ pub fn update(
         .next()
         .unwrap_or("")
         .to_string();
-    let mut fit = w.fits.get(&model).copied().unwrap_or(Fit {
-        top: 0.62,
-        width: 0.7,
-        front: 0.31,
-        eye_y: 0.25,
-        mouth_y: 0.07,
-    });
+    let mut fit = w.fits.get(&model).copied().unwrap_or(DEFAULT_FIT);
     // a character with its own cap takes it off for a hat: the hat sits on the bare head
     let bare_top = w.bare.get(&model).copied();
-    let hat_on = w.worn[Slot::Hat.i()].is_some();
+    let hat_on = w.worn[Slot::Hat as usize].is_some();
     w.bare_on = hat_on && bare_top.is_some();
-    if let (true, Some(t)) = (w.bare_on, bare_top) {
-        fit.top = t;
-    }
-    let head_scale = (fit.width / 0.62).clamp(0.85, 1.35);
+    // only a hat reads the top, and it is placed only while one is worn: so the bare head's top
+    // (when the model lists one) can be set here without changing where a hat goes
+    fit.top = hat_top(&fit, bare_top, true);
     for slot in SLOTS {
-        let i = slot.i();
+        let i = slot as usize;
         let parent = if slot == Slot::Hand { hand } else { head };
         let item = if slot == Slot::Hand {
             w.override_hand.or(w.worn[i].as_ref().map(|o| o.item))
@@ -597,20 +532,7 @@ pub fn update(
         }
         w.made_for[i] = want;
         let Some((p, item)) = want else { continue };
-        let (pos, scale) = match slot {
-            Slot::Hat => (Vec3::new(0.0, fit.top - 0.01, 0.0), head_scale),
-            Slot::Face => {
-                let y = if ITEMS[item].name == "moustache" {
-                    fit.mouth_y + 0.06
-                } else if ITEMS[item].name == "clown" {
-                    (fit.eye_y + fit.mouth_y) / 2.0
-                } else {
-                    fit.eye_y
-                };
-                (Vec3::new(0.0, y, fit.front + 0.005), head_scale)
-            }
-            Slot::Hand => (Vec3::new(0.0, -0.25, 0.05), 1.0),
-        };
+        let (pos, scale) = placement(slot, ITEMS[item].name, &fit);
         let e = commands
             .spawn((
                 WorldAssetRoot(assets.load(GltfAssetLabel::Scene(0).from_asset(ITEMS[item].file))),
@@ -743,6 +665,26 @@ mod tests {
             );
             assert!(*top > 0.4 && *top < 0.8, "{m} {top}");
         }
+    }
+
+    #[test]
+    fn items_match_the_generated_catalogue() {
+        // data/wardrobe.json is generated from ITEMS (tools/assets/build_catalogue.py); the game
+        // reads the json, the avatar reads ITEMS, so the two must agree
+        let text = vox_world::files::read_string(&vox_world::files::base().join("data/wardrobe.json"))
+            .expect("data/wardrobe.json");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let listed = v["items"].as_array().expect("items");
+        for i in ITEMS {
+            let e = listed
+                .iter()
+                .find(|e| e["id"].as_str() == Some(i.name))
+                .unwrap_or_else(|| panic!("{} is not in wardrobe.json", i.name));
+            assert_eq!(e["label"].as_str(), Some(i.label), "{}", i.name);
+            assert_eq!(e["slot"].as_str(), Some(i.slot.name()), "{}", i.name);
+            assert_eq!(e["file"].as_str(), Some(i.file), "{}", i.name);
+        }
+        assert_eq!(listed.len(), ITEMS.len());
     }
 
     #[test]
