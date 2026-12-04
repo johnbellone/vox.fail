@@ -7089,6 +7089,7 @@ dependencies = [
  "serde_json",
  "steamworks",
  "ureq",
+ "vox-art",
  "vox-core",
  "vox-dist",
  "vox-settings",
