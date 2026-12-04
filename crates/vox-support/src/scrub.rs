@@ -10,9 +10,11 @@ use regex::{Captures, Regex};
 use std::path::Path;
 use std::sync::LazyLock;
 
-/// Words that make a `name=value` pair secret when they appear in its name. The design's list
-/// (`token`, `ticket`, `code`, `key`, `secret`, `session`, `auth`, `sig`), with `password` added.
-const SECRET_WORDS: [&str; 9] = ["token", "ticket", "code", "key", "secret", "session", "auth", "sig", "password"];
+/// Words that make a `name=value` pair secret when one segment of its name is that word (segments
+/// split on `_`, `-` or `.`: `api_key`, `auth-token`). The design's list (`token`, `ticket`,
+/// `code`, `key`, `secret`, `session`, `auth`, `sig`), with `password` added. A word that only
+/// contains one of them (`codec`, `design`, `author`, `monkey`) is not a secret name.
+const SECRET_WORDS: [&str; 10] = ["token", "ticket", "code", "key", "secret", "session", "auth", "authorization", "sig", "password"];
 
 /// What stands in for a removed secret.
 pub const REMOVED: &str = "[removed]";
@@ -59,7 +61,7 @@ struct Rules {
     ipv4: Regex,
     ipv6_bracketed: Regex,
     /// Group 1 is the character before the address (so a Rust path such as `vox::files` is not
-    /// taken for one), group 2 the address.
+    /// taken for one, and neither is `Add>::add` or `(x)::y`), group 2 the address.
     ipv6: Regex,
 }
 
@@ -76,7 +78,7 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         windows_home: regex(r#"(?i)[a-z]:[\\/]users[\\/][^\\/"'\r\n]+"#),
         unix_home: regex(r#"(?i)/(?:home|users)/[^/\s"']+"#),
         ws_host: regex(r#"\bwss?://[^/\s"']+"#),
-        bearer: regex(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]+"),
+        bearer: regex(r#"(?i)\bbearer\s+(?:"[^"\n]*"?|'[^'\n]*'?|[A-Za-z0-9._~+/=\-]+)"#),
         pair: regex(
             r#"(?P<name>["']?[A-Za-z0-9_.\-]+["']?)(?P<sep>\s*[=:]\s*)(?P<pre>Some\(|Bearer\s+)?(?P<val>"[^"\n]*"?|'[^'\n]*'?|[^\s&;,"'():]*)"#,
         ),
@@ -85,7 +87,7 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         hex: regex(r"\b[0-9a-fA-F]{32,}\b"),
         ipv4: regex(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b"),
         ipv6_bracketed: regex(&format!(r"\[({addr})\]")),
-        ipv6: regex(&format!(r"(^|[^A-Za-z0-9_:])({addr})\b")),
+        ipv6: regex(&format!(r"(^|[^A-Za-z0-9_:>)\]])({addr})\b")),
     }
 });
 
@@ -186,22 +188,95 @@ pub fn secret_bearer(text: &str) -> String {
 /// one ends at its closing quote (or the end of the line, if it is never closed). `auth::sign` is
 /// a Rust path, not a pair, and is left as it is.
 pub fn secret_pairs(text: &str) -> String {
-    RULES
-        .pair
-        .replace_all(text, |caps: &Captures| {
-            let sep = &caps["sep"];
-            let val = &caps["val"];
-            if val.is_empty() && !sep.contains('=') {
-                return caps[0].to_string();
-            }
-            let name = caps["name"].to_ascii_lowercase();
-            if !SECRET_WORDS.iter().any(|w| name.contains(w)) {
-                return caps[0].to_string();
-            }
-            let pre = caps.name("pre").map_or("", |m| m.as_str());
-            format!("{}{sep}{pre}{REMOVED}", &caps["name"])
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for caps in RULES.pair.captures_iter(text) {
+        let whole = caps.get(0).expect("group 0 always matches");
+        let Some(value) = pair_value(&caps, &text[..whole.start()]) else {
+            continue;
+        };
+        out.push_str(&text[last..whole.start()]);
+        out.push_str(&value);
+        last = whole.end();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// What a pair becomes when its name is secret, or `None` to leave it as it is. `before` is the
+/// text ahead of the match.
+fn pair_value(caps: &Captures, before: &str) -> Option<String> {
+    let sep = &caps["sep"];
+    let val = &caps["val"];
+    if val.is_empty() && !sep.contains('=') {
+        return None;
+    }
+    let name = &caps["name"];
+    if !is_secret_name(name) {
+        return None;
+    }
+    // `name: value` is also how prose reads ("launch code: x"), so a colon pair counts only where
+    // a name starts a line or a list. A quoted name (JSON) and an `=` pair always count.
+    let colon = !sep.contains('=');
+    if colon && !name.starts_with(['"', '\'']) && !starts_pair(before) {
+        return None;
+    }
+    let pre = caps.name("pre").map_or("", |m| m.as_str());
+    Some(format!("{name}{sep}{pre}{REMOVED}"))
+}
+
+/// Whether the text ahead of a name starts a list or a line: nothing but spaces before it on its
+/// line, one of `{ ( [ , ;` (a `Debug` print, a list), or a log's time stamp (`10:00:01 password: x`).
+fn starts_pair(before: &str) -> bool {
+    let line = before.rsplit('\n').next().unwrap_or("");
+    let t = line.trim_end_matches([' ', '\t']);
+    t.is_empty() || t.ends_with(['{', '(', '[', ',', ';']) || is_stamp(t)
+}
+
+/// Whether `s` is a log's time stamp: `10:00:01` or `10:00`, with a fraction of the seconds and
+/// optional brackets (`[10:00:01.250]`).
+fn is_stamp(s: &str) -> bool {
+    let s = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')).unwrap_or(s);
+    let parts: Vec<&str> = s.split(':').collect();
+    let last = parts.len().saturating_sub(1);
+    (2..=3).contains(&parts.len())
+        && parts.iter().enumerate().all(|(i, p)| {
+            let whole = if i == last { p.split_once('.').map_or(*p, |(w, _)| w) } else { p };
+            (1..=2).contains(&whole.len()) && whole.bytes().all(|b| b.is_ascii_digit())
         })
-        .into_owned()
+}
+
+/// Whether a pair's name is a secret name: one of its words is one of [`SECRET_WORDS`]
+/// (`api_key`, `auth_token`, `token`, `accessToken`). Quotes around the name do not count.
+fn is_secret_name(name: &str) -> bool {
+    words(name).iter().any(|w| SECRET_WORDS.iter().any(|s| w.eq_ignore_ascii_case(s)))
+}
+
+/// The words of a name. They are split on `_`, `-` and `.`, and on a camel case break: a capital
+/// after a lower-case letter or digit (`accessToken`), or the last capital of an acronym before a
+/// lower-case one (`APIKey`). A name in one case (`sessionid`) is one word.
+fn words(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in name.trim_matches(['"', '\'']).split(['_', '-', '.']) {
+        let chars: Vec<char> = part.chars().collect();
+        let mut word = String::new();
+        for (i, &c) in chars.iter().enumerate() {
+            let prev = i.checked_sub(1).map(|p| chars[p]);
+            let next = chars.get(i + 1).copied();
+            let breaks = c.is_uppercase()
+                && prev.is_some_and(|p| {
+                    p.is_lowercase() || p.is_ascii_digit() || (p.is_uppercase() && next.is_some_and(char::is_lowercase))
+                });
+            if breaks && !word.is_empty() {
+                out.push(std::mem::take(&mut word));
+            }
+            word.push(c);
+        }
+        if !word.is_empty() {
+            out.push(word);
+        }
+    }
+    out
 }
 
 /// Shapes that are secrets wherever they appear: a sign-in token or a ticket (`v1.` or `t1.`),
@@ -286,8 +361,50 @@ mod tests {
     #[test]
     fn a_token_pair_loses_its_value() {
         assert_eq!(scrub("sign-in token=abc123 done", &none()), "sign-in token=[removed] done");
-        assert_eq!(scrub("sessionid=9f2;next", &none()), "sessionid=[removed];next");
+        assert_eq!(scrub("session_id=9f2;next", &none()), "session_id=[removed];next");
         assert_eq!(scrub("name=Sam", &none()), "name=Sam");
+    }
+
+    #[test]
+    fn a_secret_word_is_a_whole_segment_of_the_name() {
+        assert_eq!(scrub("api_key=abc", &none()), "api_key=[removed]");
+        assert_eq!(scrub("auth_token=abc x", &none()), "auth_token=[removed] x");
+        assert_eq!(scrub("auth-token=abc x", &none()), "auth-token=[removed] x");
+        assert_eq!(scrub("auth_token: x", &none()), "auth_token: [removed]");
+        assert_eq!(scrub("token=abc", &none()), "token=[removed]");
+    }
+
+    #[test]
+    fn a_word_that_only_contains_a_secret_word_is_not_scrubbed() {
+        let plain = "codec=h264 decode=1 design=2 signal=3 author=4 monkey=5 keyboard=6";
+        assert_eq!(scrub(plain, &none()), plain);
+        assert_eq!(scrub("launch code: x", &none()), "launch code: x");
+        assert_eq!(scrub("Login { codec: Some(x) }", &none()), "Login { codec: Some(x) }");
+    }
+
+    #[test]
+    fn a_colon_pair_at_a_line_start_or_in_a_list_is_scrubbed() {
+        assert_eq!(scrub("line\ntoken: x", &none()), "line\ntoken: [removed]");
+        assert_eq!(scrub("[token: x ]", &none()), "[token: [removed] ]");
+        assert_eq!(scrub("a, token: x", &none()), "a, token: [removed]");
+    }
+
+    #[test]
+    fn a_colon_pair_after_a_time_stamp_is_scrubbed() {
+        assert_eq!(scrub("10:00:01 password: hunter2", &none()), "10:00:01 password: [removed]");
+        assert_eq!(scrub("[10:00:01.250] token: x", &none()), "[10:00:01.250] token: [removed]");
+        // prose after a time stamp is not a pair
+        assert_eq!(scrub("10:00:01 launch code: x", &none()), "10:00:01 launch code: x");
+    }
+
+    #[test]
+    fn a_camel_case_word_of_a_name_is_a_secret_word() {
+        assert_eq!(scrub("accessToken: x", &none()), "accessToken: [removed]");
+        assert_eq!(scrub("sessionId=abc y", &none()), "sessionId=[removed] y");
+        assert_eq!(scrub("APIKey=abc y", &none()), "APIKey=[removed] y");
+        // a name in one case is one word, and a word that only contains a secret word stays
+        assert_eq!(scrub("sessionid=abc y", &none()), "sessionid=abc y");
+        assert_eq!(scrub("codec=x monkey=y", &none()), "codec=x monkey=y");
     }
 
     #[test]
@@ -384,6 +501,15 @@ mod tests {
         assert_eq!(scrub("addr 2001:db8:0:0:0:0:0:1 x", &none()), "addr [removed] x");
         // an IPv4 tail of an IPv6 address goes too (the colon before it stays)
         assert_eq!(scrub("from ::ffff:203.0.113.7 y", &none()), "from [removed]:[removed] y");
+    }
+
+    #[test]
+    fn a_rust_qualified_path_is_not_an_address() {
+        let frames = "<usize as core::ops::Add>::add";
+        assert_eq!(scrub(frames, &none()), frames);
+        let frames = "<Vec<u8> as core::ops::Index<usize>>::index";
+        assert_eq!(scrub(frames, &none()), frames);
+        assert_eq!(scrub("(x)::y and ]::z", &none()), "(x)::y and ]::z");
     }
 
     #[test]

@@ -108,6 +108,58 @@ export function crashHelpVisible(exit: GameExit | null, running: boolean): boole
   return exit !== null && !running && exit.code !== 0;
 }
 
+/** The newest crash record the player has not seen or dismissed (the support banner's). */
+export interface SupportPending {
+  /** Unix seconds of the record (for a run with no panic, the run's start). */
+  time: number;
+  /** How the run ended: `panic`, `device-lost` or `unknown` (no clean exit and no panic record). */
+  lastExit: string;
+}
+
+/** One file of a support bundle, with its size in bytes. */
+export interface SupportFile {
+  name: string;
+  bytes: number;
+}
+
+/** A support bundle as the player is shown it before it is saved or sent. */
+export interface SupportPreview {
+  summary: string;
+  files: SupportFile[];
+}
+
+/** The banner's state, or null when there is no record newer than the last dismissal. */
+export function supportPending(): Promise<SupportPending | null> {
+  return invoke<SupportPending | null>("support_pending");
+}
+
+/** Builds the bundle and returns its summary and file list (nothing is written). */
+export function supportPreview(): Promise<SupportPreview> {
+  return invoke<SupportPreview>("support_preview");
+}
+
+/** Writes the bundle to the player's folder; answers with the path of the zip. */
+export function supportSave(): Promise<string> {
+  return invoke<string>("support_save");
+}
+
+/** Opens the folder the bundles are saved in. */
+export function supportOpenFolder(): Promise<void> {
+  return invoke<void>("support_open_folder");
+}
+
+/** Remembers the record the banner shows (its `time`) as seen, so the banner is not shown again for it. */
+export function supportDismiss(time: number): Promise<void> {
+  return invoke<void>("support_dismiss", { time });
+}
+
+/** The banner's first line. A run with no panic record may not have crashed, so it says so. */
+export function supportBannerText(pending: SupportPending): string {
+  return pending.lastExit === "unknown"
+    ? "Vox may have stopped unexpectedly last time"
+    : "Vox stopped unexpectedly last time";
+}
+
 /** The last 200 lines of vox.log, in the folder the selected profile uses. */
 export function gameLogTail(): Promise<string> {
   return invoke<string>("game_log_tail");

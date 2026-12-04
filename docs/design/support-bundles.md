@@ -165,7 +165,11 @@ of a few counters a frame.
    that looks like a URL (`bins/vox-launcher/src/lib.rs:72-88`). A pair whose name has a secret word
    loses its value, to `name=[removed]` (as `scrubText` does, `context.ts:100-103`), whether it is
    written `name=value`, `name="a b"`, `"name":"value"`, `name: value` or `name: Some("value")` (a
-   `Debug` print). `Bearer <x>` becomes `Bearer [removed]`. A `ws://` or `wss://` address keeps its
+   `Debug` print). A secret word is a whole word of the name, split on `_`, `-`, `.` and on camel
+   case (`accessToken`, `sessionId`, `APIKey`); a name in one case (`sessionid`) is one word and is
+   not caught, a gap the rule accepts. A colon pair counts only at the start of a line or a list, or
+   after a log's time stamp (`10:00:01 password: x`); prose such as `launch code: x` stays.
+   `Bearer <x>` becomes `Bearer [removed]`. A `ws://` or `wss://` address keeps its
    scheme and loses its host (`ws://[host]`).
 3. Anything shaped like a token is dropped: the sign-in token is `v1.<claims>.<signature>` and a
    ticket is `t1.<...>.<...>` (`vox_core::auth::sign` and `sign_ticket`; both parts are base64url, so
@@ -279,9 +283,10 @@ scrubbed files. There is no "always send" setting.
 
 - **In the game** (step S2). The pause menu (`crates/vox-world/src/menu.rs:363-370`) gets "Send a
   report" beside "Settings". It opens a screen with the summary, the file list and three choices:
-  Send, Save to file, Back. After a crash, the next start shows the same screen once, before the
-  world, if a crash record is waiting (a start that crashes again is the case where the launcher or
-  the flag below matters). A controller can drive it, as the other menu screens (`menu.rs:1-8`).
+  Send, Save to file, Back. After a crash, the next start shows the same screen once, when the player
+  first is in a world (not over the loading screen), if a crash record is waiting. A record is
+  marked seen only when the player leaves a screen that was on show in a world; a screen closed
+  while the world loads, or when the world is lost, marks nothing, so it comes back. A controller can drive it, as the other menu screens (`menu.rs:1-8`).
 - **From the command line.** `vox-client --support-bundle <path>` builds the bundle with no
   window and exits. It is how someone helps a player whose client dies before any screen exists,
   which is what #83 was: it crashed "at the beginning of the splash screen".
@@ -297,8 +302,10 @@ scrubbed files. There is no "always send" setting.
   `lib.rs`, `tauri_plugin_dialog`) or a fixed path `<vox>/support/vox-support-<time>.zip`, which the
   player may attach to a GitHub issue, an email or a chat by hand.
 
-Wording stays plain: "This is what we would send. It has your computer's make and model, the
-game's log and the crash. It does not have your password, your account, your chat or your voice."
+Wording stays plain: "This is what we would send. It has your operating system, your processor's
+design and how many processors you have, the game's log and the crash. It does not have your
+password, your account, your chat or your voice." The bundle holds no make or model, and its build
+version reads `unknown` in the launcher's banner (the launcher does not know the game's version).
 No one is told the bundle is "anonymous"; it holds a GPU name and a time, and the upload sees an
 address (section 6).
 
@@ -482,7 +489,10 @@ acceptance command. A reviewer (`vox-reviewer`) checks each before it closes. St
   Dismiss); `crates/vox-world/src/menu.rs` and `bins/vox-client/src/lib.rs` ("Send a report" screen:
   summary, Save, Back; the same screen once after a crash).
 - **Do:** the banner shows only when a crash record newer than the last dismiss exists; Save writes
-  the zip and shows its path; no network code.
+  the zip and shows its path; no network code. The bundle is built off the main thread, and the
+  bytes last shown are kept (the launcher in `SupportShown`, the game in `SupportJobs`), so Save,
+  and S3's Send, write or send exactly what the player read. The game reads only the end of each
+  log, as the launcher does.
 - **Do not:** add the upload (S3).
 - **Acceptance:** `cd bins/vox-launcher && cargo test` and `cd apps/launcher && bun test` pass;
   `cargo test -p vox-world menu` passes.

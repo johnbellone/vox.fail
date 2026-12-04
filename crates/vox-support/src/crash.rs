@@ -257,6 +257,47 @@ pub fn pid_alive(_pid: u32) -> bool {
     false
 }
 
+/// How long after a marker's start a process may have started and still be the marker's run. The
+/// marker is written a moment after the start, and the boot time is estimated to about a second.
+pub const START_SLACK: u64 = 5;
+
+/// When the process started, in unix seconds, where the system says so (Linux, from `/proc`).
+/// `None` elsewhere: there the start time is not compared (a known limit, see [`marker_running`]).
+#[cfg(target_os = "linux")]
+pub fn process_started(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // the command name is in parentheses and may hold spaces, so the fields count from its last `)`
+    let after = stat.get(stat.rfind(')')? + 1..)?;
+    // after the name come state (field 3), ppid (4) and so on; the start time, in clock ticks since
+    // boot, is field 22
+    let ticks: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
+    let uptime: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+    // SAFETY: sysconf only reads a system constant; it takes no pointers.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return None;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+    Some((now - uptime + ticks as f64 / hz as f64) as u64)
+}
+
+/// See the Linux version.
+#[cfg(not(target_os = "linux"))]
+pub fn process_started(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Whether the marker's run is still going: its process is alive and, where the start time can be
+/// read, it started no later than the marker (plus [`START_SLACK`]). A pid reused by a process
+/// started later (after a reboot, say) is not the run, so the run is stale.
+///
+/// Known limit: where [`process_started`] cannot read the start time (Windows, macOS), a reused
+/// pid looks like a live run. That run is then not recorded until the process ends, so a crash
+/// can be missed after a reboot on those systems.
+fn marker_running(marker: &RunMarker) -> bool {
+    pid_alive(marker.pid) && process_started(marker.pid).is_none_or(|start| start <= marker.started + START_SLACK)
+}
+
 /// The marker's process, when the marker is not this process's and that process is gone: the run
 /// that did not exit cleanly. `None` when there is no marker, or the run is ours or still going.
 /// An unreadable marker counts as a stale run with no start time.
@@ -266,7 +307,7 @@ fn stale_marker(dir: &Path) -> Option<RunMarker> {
         return None;
     }
     let marker = read_marker(&path).unwrap_or_default();
-    (marker.pid != std::process::id() && !pid_alive(marker.pid)).then_some(marker)
+    (marker.pid != std::process::id() && !marker_running(&marker)).then_some(marker)
 }
 
 /// Whether `dir` holds a panic record from `started` on: that record already tells the run's
@@ -290,7 +331,7 @@ pub fn begin_run(dir: &Path, marker: &RunMarker) -> io::Result<bool> {
     let path = dir.join(RUN_FILE);
     if path.exists() {
         let old = read_marker(&path).unwrap_or_default();
-        if old.pid != std::process::id() && pid_alive(old.pid) {
+        if old.pid != std::process::id() && marker_running(&old) {
             return Ok(false);
         }
         if let Some(stale) = stale_marker(dir).filter(|s| !panic_since(dir, s.started)) {
@@ -305,7 +346,7 @@ pub fn begin_run(dir: &Path, marker: &RunMarker) -> io::Result<bool> {
 /// another process still running is left alone (that run is not this one's to clear).
 pub fn end_run(dir: &Path) -> io::Result<()> {
     let path = dir.join(RUN_FILE);
-    if read_marker(&path).is_some_and(|m| m.pid != std::process::id() && pid_alive(m.pid)) {
+    if read_marker(&path).is_some_and(|m| m.pid != std::process::id() && marker_running(&m)) {
         return Ok(());
     }
     match std::fs::remove_file(&path) {
@@ -356,6 +397,31 @@ pub fn pending(dir: &Path) -> Vec<CrashRecord> {
     }
     out.sort_by_key(|r| r.time);
     out
+}
+
+/// `crash/seen.txt`: the unix time of the newest record the player has seen or dismissed. The
+/// launcher's banner and the game's one-time screen both use it, so a dismissal holds for both.
+pub const SEEN_FILE: &str = "seen.txt";
+
+/// The time the player last saw or dismissed a record (0 when never). A record newer than this is
+/// waiting for them.
+pub fn seen_until(dir: &Path) -> u64 {
+    std::fs::read_to_string(dir.join(CRASH_DIR).join(SEEN_FILE)).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Remembers that the records up to `time` were seen or dismissed. The mark only moves forward.
+pub fn mark_seen(dir: &Path, time: u64) -> io::Result<()> {
+    let cdir = dir.join(CRASH_DIR);
+    std::fs::create_dir_all(&cdir)?;
+    let mark = seen_until(dir).max(time);
+    write_atomic(&cdir.join(SEEN_FILE), mark.to_string().as_bytes())
+}
+
+/// The pending records newer than the seen mark, oldest first: the ones the player has not been
+/// shown yet.
+pub fn unseen(dir: &Path) -> Vec<CrashRecord> {
+    let seen = seen_until(dir);
+    pending(dir).into_iter().filter(|r| r.time > seen).collect()
 }
 
 /// The record files in `cdir`, oldest first. Names are `<time>.json` or `<time>-<n>.json`; a
@@ -661,6 +727,35 @@ mod tests {
         r.commit = "/home/jo/build".into();
         let homes = Homes::default();
         assert_eq!(r.scrubbed(&homes).commit, "~/build");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reused_pid_is_not_the_marker_run() {
+        // this process is alive and started before now, so a marker written now names it; a
+        // marker written long before it started names a pid that was reused
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let pid = std::process::id();
+        assert!(process_started(pid).is_some());
+        assert!(marker_running(&RunMarker { started: now, pid, ..Default::default() }));
+        assert!(!marker_running(&RunMarker { started: now - 1000, pid, ..Default::default() }));
+    }
+
+    #[test]
+    fn a_seen_mark_hides_records_up_to_it_and_only_moves_forward() {
+        let dir = temp_dir("seen");
+        write_record(&dir, &record(1_799_999_100)).unwrap();
+        assert_eq!(unseen(&dir).len(), 1);
+        mark_seen(&dir, 1_799_999_100).unwrap();
+        assert_eq!(seen_until(&dir), 1_799_999_100);
+        assert!(unseen(&dir).is_empty(), "a dismissed record is not shown again");
+        mark_seen(&dir, 1_799_999_000).unwrap();
+        assert_eq!(seen_until(&dir), 1_799_999_100, "an older mark does not move it back");
+        write_record(&dir, &record(1_799_999_200)).unwrap();
+        assert_eq!(unseen(&dir).len(), 1, "a newer record is waiting");
+        // the mark file is not a record
+        assert_eq!(pending(&dir).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use serde::Serialize;
+use vox_support::{bundle, crash, manifest, scrub};
 
 /// How many output lines the launcher keeps in memory.
 const KEEP_LINES: usize = 500;
@@ -260,6 +261,64 @@ fn next_line<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<Option<S
     Ok(Some(String::from_utf8_lossy(&line).into_owned()))
 }
 
+/// The support bundle of the player's folder, for the banner (design section 5, "In the
+/// launcher"): the crash records not yet sent, the end of the game's two logs, and the facts the
+/// launcher knows. The game's version is not known here, so the summary says `unknown` for it;
+/// its commit comes from the newest record.
+pub fn support_bundle(home: &Path) -> Result<Vec<u8>, String> {
+    let records = crash::pending(home);
+    let latest = crash::latest(&records);
+    let manifest = manifest::Manifest {
+        schema: manifest::SCHEMA,
+        made: now_secs(),
+        build: manifest::Build {
+            version: "unknown".into(),
+            commit: latest.map_or_else(|| "unknown".into(), |r| r.commit.clone()),
+            protocol: 0,
+            target: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+            profile: if cfg!(debug_assertions) { "debug" } else { "release" }.into(),
+            steam: std::env::var_os("SteamAppId").is_some(),
+        },
+        machine: manifest::Machine {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            cpus: std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX)),
+        },
+        last_exit: latest.map_or(manifest::LastExit::Clean, |r| r.kind.last_exit()),
+        started: None,
+    };
+    let input = bundle::Input {
+        manifest,
+        crashes: records,
+        log: log_end(&home.join("vox.log")),
+        log_prev: log_end(&home.join("vox.prev.log")),
+        homes: scrub::Homes::from_env(home, &std::env::temp_dir()),
+    };
+    bundle::build(&input).map_err(|e| format!("could not build the support bundle: {e}"))
+}
+
+/// Where Save puts a bundle: `support/vox-support-<time>.zip` in the player's folder, the fixed
+/// place design section 5 names, so Save needs no dialog.
+pub fn support_path(home: &Path, made: u64) -> PathBuf {
+    home.join("support").join(format!("vox-support-{made}.zip"))
+}
+
+/// The current unix time in seconds (0 if the clock is before 1970).
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The end of a log file as text, at most the bundle's own cap; a missing file is `None`. The
+/// bundle keeps whole lines only, so a line cut at the front is dropped there.
+fn log_end(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(bundle::LOG_CAP as u64))).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The last `lines` lines of `vox.log` in `dir`, as lossy UTF-8. No file is an empty answer.
 /// Only the end of the file is read.
 pub fn log_tail(dir: &Path, lines: usize) -> Result<String, String> {
@@ -458,5 +517,35 @@ mod tests {
         let mut recent = game.recent();
         recent.sort();
         assert_eq!(recent, ["hello", "oops"]);
+    }
+
+    #[test]
+    fn a_support_bundle_holds_the_pending_record_and_the_end_of_the_logs() {
+        let home = std::env::temp_dir().join(format!("vox-launcher-support-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("vox.log"), "10:00:00 started\n10:00:01 PANIC boom\n").unwrap();
+        let record = vox_support::crash::CrashRecord {
+            kind: vox_support::crash::Kind::Panic,
+            time: 1_800_000_000,
+            commit: "abc1234".into(),
+            thread: "main".into(),
+            message: "boom".into(),
+            location: "src/x.rs:1:1".into(),
+            frames: Vec::new(),
+            backtrace: String::new(),
+            log_tail: Vec::new(),
+        };
+        vox_support::crash::write_record(&home, &record).unwrap();
+        let shown = vox_support::bundle::preview(&support_bundle(&home).unwrap()).unwrap();
+        assert!(shown.summary.starts_with("Vox unknown (commit abc1234, "), "{}", shown.summary);
+        assert!(!shown.summary.contains("protocol"), "the launcher does not know the protocol");
+        assert!(shown.summary.contains("Last exit: panic"), "{}", shown.summary);
+        let names: Vec<&str> = shown.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names[0], "manifest.json");
+        assert!(names.contains(&"crash/1800000000.json"), "{names:?}");
+        assert!(names.contains(&"log.txt"), "{names:?}");
+        assert_eq!(support_path(&home, 5), home.join("support").join("vox-support-5.zip"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

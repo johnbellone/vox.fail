@@ -7,6 +7,7 @@
 use crate::crash::{CrashRecord, KEEP, RECORD_CAP};
 use crate::manifest::Manifest;
 use crate::scrub::{self, Homes};
+use serde::Serialize;
 use std::fmt;
 use std::io::{self, Cursor, Read, Write};
 use zip::write::SimpleFileOptions;
@@ -120,12 +121,18 @@ fn assemble(
     Ok(w.finish().map_err(io::Error::other)?.into_inner())
 }
 
+/// `, protocol N`, or nothing when the protocol is not known (0: the launcher does not link the
+/// wire protocol).
+fn protocol_text(protocol: u32) -> String {
+    if protocol == 0 { String::new() } else { format!(", protocol {protocol}") }
+}
+
 /// The summary, for a person: the build, the machine, how the last run ended and its panic.
 fn summary_text(m: &Manifest, last: Option<&CrashRecord>) -> String {
     let b = &m.build;
     let steam = if b.steam { ", started by Steam" } else { "" };
     let mut lines = vec![
-        format!("Vox {} (commit {}, protocol {}, {}, {}{steam})", b.version, b.commit, b.protocol, b.target, b.profile),
+        format!("Vox {} (commit {}{proto}, {}, {}{steam})", b.version, b.commit, b.target, b.profile, proto = protocol_text(b.protocol)),
         format!("{}, {}, {} logical CPUs", m.machine.os, m.machine.arch, m.machine.cpus),
         format!("Last exit: {}", m.last_exit.word()),
     ];
@@ -198,6 +205,29 @@ fn entry_name<R: Read + io::Seek>(f: &zip::read::ZipFile<'_, R>) -> Result<Strin
         Ok(n) => Ok(n.to_string()),
         Err(_) => Err(ReadError::BadName("(not UTF-8)".into())),
     }
+}
+
+/// What a player is shown before a bundle is saved or sent: the summary text and each file with
+/// its size (design section 5, "show what will be sent, then ask").
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Preview {
+    pub summary: String,
+    pub files: Vec<FileSize>,
+}
+
+/// One entry of a bundle and its size in bytes, as the preview lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FileSize {
+    pub name: String,
+    pub bytes: usize,
+}
+
+/// The preview of a bundle's zip, read back with the checked reader.
+pub fn preview(bytes: &[u8]) -> Result<Preview, ReadError> {
+    let bundle = read(bytes)?;
+    let summary = String::from_utf8_lossy(bundle.get(SUMMARY).unwrap_or_default()).into_owned();
+    let files = bundle.entries.iter().map(|(name, data)| FileSize { name: name.clone(), bytes: data.len() }).collect();
+    Ok(Preview { summary, files })
 }
 
 /// A bundle read back: its entries, checked.
@@ -426,6 +456,19 @@ mod tests {
         let back = read(&build(&inp).unwrap()).unwrap();
         let names: Vec<&str> = back.entries.iter().map(|(n, _)| n.as_str()).filter(|n| n.starts_with("crash/")).collect();
         assert_eq!(names, vec!["crash/1800000003.json", "crash/1800000004.json", "crash/1800000005.json"]);
+    }
+
+    #[test]
+    fn the_preview_shows_the_summary_and_every_file_with_its_size() {
+        let bytes = build(&input(Some("ok\n".into()))).unwrap();
+        let shown = preview(&bytes).unwrap();
+        assert!(shown.summary.starts_with("Vox 0.4.0 (commit abc1234"), "{}", shown.summary);
+        assert!(shown.summary.contains("Last exit: panic"));
+        let names: Vec<&str> = shown.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names[0], MANIFEST);
+        assert!(names.contains(&SUMMARY) && names.contains(&LOG));
+        assert!(shown.files.iter().all(|f| f.bytes > 0));
+        assert!(preview(b"not a zip").is_err());
     }
 
     fn zip_of(names: &[&str]) -> Vec<u8> {

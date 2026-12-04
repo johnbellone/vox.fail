@@ -19,11 +19,19 @@ import {
   playButton,
   selectedProfile,
   startGame,
+  supportBannerText,
+  supportDismiss,
+  supportOpenFolder,
+  supportPending,
+  supportPreview,
+  supportSave,
   versionsState,
   type GameExit,
   type InstallProgress,
   type PackInfo,
   type Profiles,
+  type SupportPending,
+  type SupportPreview,
   type VersionsState,
 } from "./api";
 
@@ -62,6 +70,8 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
   const logBox = useRef<HTMLPreElement>(null);
   const [logTail, setLogTail] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The crash record the banner shows, if the player has not dismissed it.
+  const [support, setSupport] = useState<SupportPending | null>(null);
   // A late answer for another channel must not replace the one on screen.
   const latest = useRef(channel);
 
@@ -83,6 +93,18 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
     void refresh(channel);
   }, [channel, refresh]);
 
+  const refreshSupport = useCallback(async () => {
+    try {
+      setSupport(await supportPending());
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshSupport();
+  }, [refreshSupport]);
+
   const showLog = useCallback(async () => {
     try {
       setLogTail(await gameLogTail());
@@ -103,12 +125,14 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
         const message = describeExit(x);
         setStopped(message);
         if (message) void showLog();
+        // a run that stopped may have left a crash record for the banner
+        void refreshSupport();
       }),
     ];
     return () => {
       for (const u of unlisten) void u.then((off) => off());
     };
-  }, [showLog]);
+  }, [showLog, refreshSupport]);
 
   useEffect(() => {
     onRunning(running);
@@ -207,6 +231,7 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
           <Text size="sm">You are not signed in. Sign in above to play as your character; without it you can join guest worlds only.</Text>
         )}
         {state?.error && state.version && <Text size="sm" c="ember">{state.error}</Text>}
+        {support && <SupportBanner pending={support} onDone={() => setSupport(null)} onError={setError} />}
         {error && <Alert color="ember" title="Something went wrong">{error}</Alert>}
         {offline && <Alert color="ember" title={offline} />}
         {stopped && <Alert color="ember" title={stopped} />}
@@ -277,4 +302,95 @@ function packWarnings(enabled: string[], packs: PackInfo[], protocol: number | n
     if (pack && note) out.push(`${pack.name}: ${note}.`);
   }
   return out;
+}
+
+/**
+ * The banner for a crash record the player has not dismissed. The player sees what the bundle
+ * holds before anything is saved. Save writes the zip to the player's folder. Send waits for the
+ * upload (step S3 of docs/design/support-bundles.md), so it is shown disabled.
+ */
+function SupportBanner({
+  pending,
+  onDone,
+  onError,
+}: {
+  pending: SupportPending;
+  onDone: () => void;
+  onError: (message: string) => void;
+}) {
+  const [preview, setPreview] = useState<SupportPreview | null>(null);
+  const [saved, setSaved] = useState<string | null>(null);
+
+  async function showContents() {
+    try {
+      setPreview(await supportPreview());
+    } catch (e) {
+      onError(String(e));
+    }
+  }
+
+  async function save() {
+    try {
+      setSaved(await supportSave());
+    } catch (e) {
+      onError(String(e));
+    }
+  }
+
+  async function openFolder() {
+    try {
+      await supportOpenFolder();
+    } catch (e) {
+      onError(String(e));
+    }
+  }
+
+  async function dismiss() {
+    try {
+      await supportDismiss(pending.time);
+      onDone();
+    } catch (e) {
+      onError(String(e));
+    }
+  }
+
+  return (
+    <Alert color="ember" title={supportBannerText(pending)}>
+      <Stack gap="xs">
+        <Text size="sm">
+          This is what we would send. It has your operating system, your processor's design and how many
+          processors you have, the game's log and the crash. It does not have your password, your account, your chat or your voice.
+        </Text>
+        {preview === null ? (
+          <Button variant="default" size="xs" onClick={showContents} w="fit-content">
+            Show what is in it
+          </Button>
+        ) : (
+          <>
+            <Code block>{preview.summary}</Code>
+            {preview.files.map((f) => (
+              <Text size="sm" key={f.name}>
+                {f.name} ({f.bytes} bytes)
+              </Text>
+            ))}
+          </>
+        )}
+        {saved && <Text size="sm">Saved to {saved}</Text>}
+        <Group>
+          <Button disabled title="Sending is not built yet">
+            Send (coming soon)
+          </Button>
+          <Button variant="default" onClick={save}>
+            Save
+          </Button>
+          <Button variant="default" onClick={openFolder}>
+            Open folder
+          </Button>
+          <Button variant="default" onClick={dismiss}>
+            Dismiss
+          </Button>
+        </Group>
+      </Stack>
+    </Alert>
+  );
 }

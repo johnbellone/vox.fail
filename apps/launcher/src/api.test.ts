@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   accountName,
+  supportBannerText,
   changedSections,
   crashHelpVisible,
   accountView,
@@ -301,5 +302,16 @@ describe("changedSections", () => {
     expect(changedSections(now, base)).toEqual({ graphics: now.graphics });
     now.voice.ptt = true;
     expect(Object.keys(changedSections(now, base))).toEqual(["graphics", "voice"]);
+  });
+});
+
+describe("supportBannerText", () => {
+  test("says the run stopped when a panic or a lost device was recorded", () => {
+    expect(supportBannerText({ time: 1, lastExit: "panic" })).toBe("Vox stopped unexpectedly last time");
+    expect(supportBannerText({ time: 1, lastExit: "device-lost" })).toBe("Vox stopped unexpectedly last time");
+  });
+
+  test("says it may have stopped when only a stale run was found", () => {
+    expect(supportBannerText({ time: 1, lastExit: "unknown" })).toBe("Vox may have stopped unexpectedly last time");
   });
 });

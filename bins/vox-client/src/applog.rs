@@ -22,6 +22,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use bevy::tasks::{AsyncComputeTaskPool, Task, futures_lite::future, poll_once};
 use vox_support::{bundle, crash, manifest, scrub};
 
 /// The most lines of the log a crash record keeps (design section 3).
@@ -260,9 +261,10 @@ fn machine() -> manifest::Machine {
     }
 }
 
-/// The text of a file, or nothing when it cannot be read (a log that is not there yet).
-fn read_text(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+/// The end of a log, the most the bundle keeps, or nothing when there is no log yet. Only the end
+/// is read: a long log is not read whole just to keep its last part.
+fn log_tail(path: &Path) -> Option<String> {
+    path.exists().then(|| read_tail(path, bundle::LOG_CAP as u64))
 }
 
 /// The last `max` bytes of a file, from a line break on, read without the log's lock: the hook
@@ -447,12 +449,10 @@ pub fn clean_exit() {
     }
 }
 
-/// `--support-bundle <path>`: writes a bundle of this folder's logs and crash records to `out`.
-/// It runs without a window and before the log opens, since opening it moves `vox.log` to
-/// `vox.prev.log`. Returns the bundle's size.
-pub fn support_bundle(out: &Path) -> Result<usize, String> {
-    let dir = user_dir();
-    let records = crash::pending(&dir);
+/// The support bundle of `dir`'s logs and crash records, as the zip's bytes. The game's menu and
+/// `--support-bundle` both build it this way.
+pub fn support_bytes(dir: &Path) -> Result<Vec<u8>, String> {
+    let records = crash::pending(dir);
     let last_exit = crash::latest(&records).map_or(manifest::LastExit::Clean, |r| r.kind.last_exit());
     let input = bundle::Input {
         manifest: manifest::Manifest {
@@ -464,13 +464,152 @@ pub fn support_bundle(out: &Path) -> Result<usize, String> {
             started: None,
         },
         crashes: records,
-        log: read_text(&dir.join("vox.log")),
-        log_prev: read_text(&dir.join("vox.prev.log")),
-        homes: scrub::Homes::from_env(&dir, &std::env::temp_dir()),
+        log: log_tail(&dir.join("vox.log")),
+        log_prev: log_tail(&dir.join("vox.prev.log")),
+        homes: scrub::Homes::from_env(dir, &std::env::temp_dir()),
     };
-    let bytes = bundle::build(&input).map_err(|e| e.to_string())?;
+    bundle::build(&input).map_err(|e| e.to_string())
+}
+
+/// `--support-bundle <path>`: writes a bundle of this folder's logs and crash records to `out`.
+/// It runs without a window and before the log opens, since opening it moves `vox.log` to
+/// `vox.prev.log`. Returns the bundle's size.
+pub fn support_bundle(out: &Path) -> Result<usize, String> {
+    let bytes = support_bytes(&user_dir())?;
     std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(bytes.len())
+}
+
+/// The work the Send a report screen runs off the main thread, and the bytes it last showed.
+#[derive(Default)]
+pub struct SupportJobs {
+    /// whether the first frame has looked for a waiting crash record
+    started: bool,
+    /// the bytes the screen last showed; Save writes these, not a fresh build
+    shown: Option<Vec<u8>>,
+    /// a bundle being built for the screen
+    build: Option<Task<Result<Built, String>>>,
+    /// a file being written by Save
+    save: Option<Task<Result<String, String>>>,
+}
+
+/// A bundle as the screen shows it, with the bytes it was read from.
+pub struct Built {
+    preview: bundle::Preview,
+    bytes: Vec<u8>,
+}
+
+/// Runs `job` on the async compute pool. A later frame takes its result with `finished`.
+fn spawn<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+    AsyncComputeTaskPool::get().spawn(async move { job() })
+}
+
+/// The result of a job that has finished, taken once. A job still running is left for a later
+/// frame, so the main thread never waits for it.
+fn finished<T>(job: &mut Option<Task<T>>) -> Option<T> {
+    let result = future::block_on(poll_once(job.as_mut()?))?;
+    *job = None;
+    Some(result)
+}
+
+/// The Send a report screen's work in the game (docs/design/support-bundles.md, section 5): the
+/// summary and file list it shows, Save, and remembering the records it showed as seen. The bundle
+/// is built and written on a task, and Save writes the bytes the screen showed. A waiting crash
+/// record opens the screen once, when the player is in a world. The menu cannot do these itself,
+/// since it does not know the game's folder or logs, so it asks through `Menus::support_requests`.
+pub fn support_report(
+    mut menus: bevy::prelude::ResMut<vox_world::menu::Menus>,
+    w: bevy::prelude::Res<vox_world::client::WorldClient>,
+    mut jobs: bevy::prelude::Local<SupportJobs>,
+) {
+    use vox_world::menu::SupportRequest;
+    let Some(dir) = RUN_DIR.get().cloned() else {
+        return;
+    };
+    if !jobs.started {
+        jobs.started = true;
+        if !crash::unseen(&dir).is_empty() {
+            menus.report.once = true;
+        }
+    }
+    if menus.take_report_once(vox_world::menu::in_world(&w)) {
+        menus.support_requests.push(SupportRequest::Refresh);
+    }
+    let mut changed = false;
+    for request in std::mem::take(&mut menus.support_requests) {
+        changed = true;
+        match request {
+            SupportRequest::Refresh => {
+                let dir = dir.clone();
+                jobs.build = Some(spawn(move || build(&dir)));
+            }
+            SupportRequest::Save => match jobs.shown.clone() {
+                Some(bytes) => {
+                    let dir = dir.clone();
+                    jobs.save = Some(spawn(move || write_save(&dir, &bytes)));
+                }
+                None => menus.report.error = Some("The report is not ready yet. Try again when its contents show.".into()),
+            },
+            SupportRequest::Seen => {
+                if let Err(e) = remember_seen(&dir) {
+                    vox_world::note!("[crash] {e}");
+                }
+            }
+        }
+    }
+    if let Some(done) = finished(&mut jobs.build) {
+        match done {
+            Ok(built) => {
+                menus.report.summary = built.preview.summary;
+                menus.report.files = built.preview.files.into_iter().map(|f| (f.name, f.bytes)).collect();
+                menus.report.error = None;
+                jobs.shown = Some(built.bytes);
+            }
+            Err(e) => menus.report.error = Some(e),
+        }
+        changed = true;
+    }
+    if let Some(done) = finished(&mut jobs.save) {
+        match done {
+            Ok(path) => {
+                menus.report.saved = Some(path);
+                menus.report.error = None;
+            }
+            Err(e) => menus.report.error = Some(e),
+        }
+        changed = true;
+    }
+    if changed {
+        menus.changed();
+    }
+}
+
+/// Builds the bundle of `dir` and reads it back, for the screen.
+fn build(dir: &Path) -> Result<Built, String> {
+    let bytes = support_bytes(dir)?;
+    let preview = bundle::preview(&bytes).map_err(|e| format!("the support bundle does not read back: {e:?}"))?;
+    Ok(Built { preview, bytes })
+}
+
+/// Writes `bytes` to `support/vox-support-<time>.zip` in `dir`, the game's folder, and answers with
+/// the path, which the screen shows. The bytes are the ones the screen showed, so what is saved is
+/// what the player read.
+fn write_save(dir: &Path, bytes: &[u8]) -> Result<String, String> {
+    let folder = dir.join("support");
+    std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let path = folder.join(format!("vox-support-{}.zip", now_secs()));
+    std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+/// Remembers the newest record the screen showed as seen, so the banner and the game stop asking
+/// about it. Nothing is marked when no record is unseen.
+fn remember_seen(dir: &Path) -> Result<(), String> {
+    let unseen = crash::unseen(dir);
+    match crash::latest(&unseen) {
+        Some(newest) => crash::mark_seen(dir, newest.time).map_err(|e| format!("could not remember the seen record: {e}")),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -718,6 +857,46 @@ mod tests {
         assert!(!dir.join(crash::RUN_FILE).exists());
         assert!(crash::pending(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_writes_the_bytes_the_screen_showed() {
+        let dir = temp_dir("save-shown");
+        let shown = b"shown bytes".to_vec();
+        let path = PathBuf::from(write_save(&dir, &shown).unwrap());
+        assert_eq!(path.parent(), Some(dir.join("support").as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), shown);
+    }
+
+    #[test]
+    fn a_report_is_built_with_the_bytes_it_shows_and_a_missing_log_is_none() {
+        let dir = temp_dir("build-report");
+        assert!(log_tail(&dir.join("vox.log")).is_none());
+        let built = build(&dir).unwrap();
+        assert!(!built.preview.summary.is_empty());
+        // the screen's summary is read back from the same bytes that Save would write
+        assert_eq!(bundle::preview(&built.bytes).unwrap(), built.preview);
+    }
+
+    #[test]
+    fn a_shown_report_marks_its_newest_record_seen() {
+        let dir = temp_dir("seen-report");
+        remember_seen(&dir).unwrap();
+        let record = crash::CrashRecord {
+            kind: crash::Kind::Panic,
+            time: 1_000,
+            commit: "unknown".into(),
+            thread: "main".into(),
+            message: "boom".into(),
+            location: String::new(),
+            frames: Vec::new(),
+            backtrace: String::new(),
+            log_tail: Vec::new(),
+        };
+        crash::write_record(&dir, &record).unwrap();
+        assert_eq!(crash::unseen(&dir).len(), 1);
+        remember_seen(&dir).unwrap();
+        assert!(crash::unseen(&dir).is_empty());
     }
 
     #[test]

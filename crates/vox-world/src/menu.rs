@@ -41,6 +41,8 @@ pub enum Screen {
     Settings,
     Voice,
     Emotes,
+    /// Send a report: the support bundle's summary and files, Save, and (later) Send
+    Report,
 }
 
 impl Screen {
@@ -52,8 +54,36 @@ impl Screen {
             Screen::Settings => "Settings",
             Screen::Voice => "Voice",
             Screen::Emotes => "Emotes",
+            Screen::Report => "Send a report",
         }
     }
+}
+
+/// What the Send a report screen shows. The menu cannot build a bundle (it does not know the
+/// game's folder or logs), so vox-client fills this in from [`SupportRequest`]s.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct SupportReport {
+    /// the bundle's summary, as the player reads it
+    pub summary: String,
+    /// each file of the bundle and its size in bytes
+    pub files: Vec<(String, usize)>,
+    /// where Save wrote the zip, once it has
+    pub saved: Option<String>,
+    /// what went wrong with the last build or Save
+    pub error: Option<String>,
+    /// open the screen once, at the start, because a crash record is waiting
+    pub once: bool,
+}
+
+/// Work the menu asks vox-client to do with the game's folder (see [`SupportReport`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupportRequest {
+    /// the screen opened: build the summary and file list again
+    Refresh,
+    /// Save to file
+    Save,
+    /// the screen was left: the records it showed are seen
+    Seen,
 }
 
 /// The open screens (the top one shows) and what they're in the middle of.
@@ -73,19 +103,58 @@ pub struct Menus {
     block_group: i32,
     /// the base block whose shape families the Blocks screen shows in a row under its grid
     block_base: Option<u16>,
+    /// the Send a report screen's contents, filled in by vox-client
+    pub report: SupportReport,
+    /// requests for vox-client, taken by it each frame
+    pub support_requests: Vec<SupportRequest>,
+    /// the Send a report screen has been on screen while the player was in a world
+    report_shown: bool,
 }
 
 impl Menus {
+    /// Leaving the Send a report screen says the records it showed are seen. That needs the player
+    /// to leave it (`by_player`) and the screen to have been on screen in a world: a screen closed
+    /// while the world loads was never shown.
+    fn report_left(&mut self, by_player: bool) {
+        let shown = std::mem::take(&mut self.report_shown);
+        if by_player && shown && self.top() == Some(Screen::Report) {
+            self.support_requests.push(SupportRequest::Seen);
+        }
+    }
+    /// Opens the Send a report screen once, when a crash record is waiting and the player is in a
+    /// world. Until then the request waits, so the screen is not opened over the loading screen.
+    pub fn take_report_once(&mut self, in_world: bool) -> bool {
+        if in_world && std::mem::take(&mut self.report.once) {
+            self.open(Screen::Report);
+            true
+        } else {
+            false
+        }
+    }
+    /// Redraws the top screen after vox-client changed what it shows.
+    pub fn changed(&mut self) {
+        self.dirty = true;
+    }
     pub fn open(&mut self, s: Screen) {
         self.stack.push(s);
         self.dirty = true;
     }
     pub fn back(&mut self) {
+        self.report_left(true);
         self.stack.pop();
         self.capture = None;
         self.dirty = true;
     }
     pub fn close(&mut self) {
+        self.report_left(true);
+        self.stack.clear();
+        self.capture = None;
+        self.dirty = true;
+    }
+    /// Closes every screen because the player is not in a world (loading, or watching). That is
+    /// not the player leaving, so it marks no record seen.
+    fn close_unplayed(&mut self) {
+        self.report_left(false);
         self.stack.clear();
         self.capture = None;
         self.dirty = true;
@@ -153,6 +222,8 @@ pub enum Choice {
     Slot(usize),
     /// step the emote in this slot of the emote wheel through the character's clips
     Emote(usize, i8),
+    /// ask vox-client to save the support bundle to a file (the Send a report screen)
+    SupportSave,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +303,11 @@ fn choice(c: Choice, node: Node) -> impl Bundle {
 
 // ---- opening and closing
 
+/// Whether the player is in a world: connected, ready, and not only watching it.
+pub fn in_world(w: &WorldClient) -> bool {
+    w.active() && w.ready && !w.watch
+}
+
 /// Open the pause menu or the inventory from the game; back out and close from a menu.
 pub fn open_close(
     actions: Res<Actions>,
@@ -239,10 +315,14 @@ pub fn open_close(
     mut menus: ResMut<Menus>,
     mut mode: ResMut<UiMode>,
 ) {
-    let playing = w.active() && w.ready && !w.watch;
+    let playing = in_world(&w);
+    // the Send a report screen counts as shown once it is on screen in a world
+    if playing && menus.top() == Some(Screen::Report) {
+        menus.report_shown = true;
+    }
     if !playing {
         if !menus.stack.is_empty() {
-            menus.close();
+            menus.close_unplayed();
         }
     } else if menus.capture.is_some() {
         // rebinding: every button is a candidate, not a command
@@ -297,6 +377,8 @@ fn build(
     mut seen: Local<Seen>,
 ) {
     let (voice, emotes, mut props, mut shapes) = extra;
+    // a copy, so the screen's closures do not borrow the menus
+    let report = menus.report.clone();
     // the controls screen shows the device in use: redraw when it changes
     let device_changed = seen.device != Some(active.generation);
     seen.device = Some(active.generation);
@@ -391,8 +473,14 @@ fn build(
                         ("Emotes", Choice::Open(Screen::Emotes)),
                         ("Voice", Choice::Open(Screen::Voice)),
                         ("Settings", Choice::Open(Screen::Settings)),
+                        ("Send a report", Choice::Open(Screen::Report)),
                         ("Leave world", Choice::Leave),
-                    ] {
+                    ]
+                    .into_iter()
+                    // the browser has no game folder to read a report from (its errors go with the
+                    // site's Report form), so the entry is the desktop's only
+                    .filter(|(_, c)| cfg!(not(target_arch = "wasm32")) || !matches!(c, Choice::Open(Screen::Report)))
+                    {
                         let e = panel
                             .spawn(choice(c, Node { width: Val::Px(260.0), ..button_node() }))
                             .with_children(|b| {
@@ -453,6 +541,31 @@ fn build(
                         })
                         .id();
                     note(e, Choice::ResetAll);
+                }
+                Screen::Report => {
+                    if report.summary.is_empty() {
+                        panel.spawn(text("Reading the game's folder...", &style, 16.0, QUIET));
+                    }
+                    for line in report.summary.lines() {
+                        panel.spawn(text(line, &style, 14.0, QUIET));
+                    }
+                    for (name, bytes) in &report.files {
+                        panel.spawn(text(format!("{name}  ({bytes} bytes)"), &style, 13.0, QUIET));
+                    }
+                    if let Some(path) = &report.saved {
+                        panel.spawn(text(format!("Saved to {path}"), &style, 15.0, INK));
+                    }
+                    if let Some(err) = &report.error {
+                        panel.spawn(text(err.clone(), &style, 15.0, INK));
+                    }
+                    let e = panel
+                        .spawn(choice(Choice::SupportSave, Node { width: Val::Px(260.0), ..button_node() }))
+                        .with_children(|b| {
+                            b.spawn(text("Save to file", &style, 18.0, INK));
+                        })
+                        .id();
+                    note(e, Choice::SupportSave);
+                    panel.spawn(text("Send (coming soon)", &style, 18.0, QUIET));
                 }
                 Screen::Settings | Screen::Voice | Screen::Emotes => {
                     let rows: Vec<Row> = if screen == Screen::Emotes {
@@ -913,8 +1026,14 @@ fn choose(
             w.respawn();
             menus.close();
         }
-        Choice::Open(s) => menus.open(s),
+        Choice::Open(s) => {
+            if s == Screen::Report {
+                menus.support_requests.push(SupportRequest::Refresh);
+            }
+            menus.open(s);
+        }
         Choice::Leave => leave(&mut exit),
+        Choice::SupportSave => menus.support_requests.push(SupportRequest::Save),
         Choice::Bind(a) => {
             menus.capture = Some(Capture { action: a, gamepad: active.is_gamepad(), armed: false, started: time.elapsed_secs() });
         }
@@ -1341,6 +1460,64 @@ mod tests {
         assert!(choices.contains(&Choice::VoiceStep(VoiceItem::OutGain, -1)));
         assert!(choices.contains(&Choice::VoiceToggle(VoiceItem::Ptt)));
         assert!(choices.contains(&Choice::VoiceToggle(VoiceItem::Channel)));
+    }
+
+    #[test]
+    fn leaving_the_report_screen_says_its_records_are_seen() {
+        let mut menus = Menus::default();
+        menus.open(Screen::Pause);
+        menus.open(Screen::Report);
+        // open_close marks the screen shown once it is on screen in a world
+        menus.report_shown = true;
+        menus.back();
+        assert_eq!(menus.support_requests, vec![SupportRequest::Seen]);
+        // closing from the report says so too, once
+        menus.open(Screen::Report);
+        menus.report_shown = true;
+        menus.close();
+        assert_eq!(menus.support_requests, vec![SupportRequest::Seen, SupportRequest::Seen]);
+        // leaving another screen says nothing
+        menus.open(Screen::Pause);
+        menus.back();
+        assert_eq!(menus.support_requests.len(), 2);
+    }
+
+    #[test]
+    fn a_report_closed_while_loading_is_not_seen() {
+        let mut menus = Menus::default();
+        // opened and closed before the player was in a world: never shown, never seen
+        menus.open(Screen::Report);
+        menus.close_unplayed();
+        assert_eq!(menus.top(), None);
+        menus.open(Screen::Report);
+        menus.back();
+        assert!(menus.support_requests.is_empty());
+        // shown, then the world is lost: that is not the player leaving, so nothing is marked
+        menus.open(Screen::Report);
+        menus.report_shown = true;
+        menus.close_unplayed();
+        assert!(menus.support_requests.is_empty());
+    }
+
+    #[test]
+    fn a_report_waiting_for_a_record_opens_only_in_a_world() {
+        let mut menus = Menus::default();
+        menus.report.once = true;
+        // not ready yet: nothing opens, the request waits and no record is marked
+        assert!(!menus.take_report_once(false));
+        assert_eq!(menus.top(), None);
+        assert!(menus.report.once);
+        assert!(menus.support_requests.is_empty());
+        // in a world it opens, once
+        assert!(menus.take_report_once(true));
+        assert_eq!(menus.top(), Some(Screen::Report));
+        assert!(!menus.take_report_once(true));
+        assert_eq!(menus.stack.len(), 1);
+    }
+
+    #[test]
+    fn the_report_screen_has_its_title() {
+        assert_eq!(Screen::Report.title(), "Send a report");
     }
 
     #[test]

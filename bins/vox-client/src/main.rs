@@ -119,7 +119,10 @@ fn main() {
         directory: None,
     }
     .from_token();
-    let exit = vox_client::app(start, root.join("assets").to_string_lossy().into_owned()).run();
+    let mut app = vox_client::app(start, root.join("assets").to_string_lossy().into_owned());
+    // the Send a report screen's work in the game's folder (applog::support_report)
+    app.add_systems(bevy::prelude::Update, applog::support_report);
+    let exit = app.run();
     // only a clean exit removes run.json (applog::clean_exit); anything else is a run to report
     if exit.is_success() {
         applog::clean_exit();
