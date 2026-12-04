@@ -106,6 +106,10 @@ pub struct Start {
     /// platform's default.
     #[serde(default)]
     pub detail: Option<String>,
+    /// the draw level: `low`, `medium`, `high` or `auto`. `auto` starts at the platform's level and
+    /// steps down while the frame rate stays low (`auto_quality`); unset means the platform's level
+    #[serde(default)]
+    pub quality: Option<String>,
     /// overrides of the far-field numbers, each `key=value` (keys and rules in
     /// vox_world::detail). The desktop fills them from `--far-<key>` flags and `VOX_FAR_<KEY>`
     /// environment variables; the page may send them too. Bad pairs are logged and ignored.
@@ -195,7 +199,20 @@ pub fn app(start: Start, assets: String) -> App {
     let start_edit = start.edit;
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     let start_intro = start.intro && !start.watch;
-    let level = if cfg!(target_arch = "wasm32") { Level::Medium } else { Level::High };
+    let default_level = if cfg!(target_arch = "wasm32") { Level::Medium } else { Level::High };
+    // `auto` is opt-in: the default's budgets do not move unless it is asked for
+    let quality = start.quality.as_deref().map(|q| q.trim().to_ascii_lowercase());
+    let (level, auto_quality_on) = match quality.as_deref() {
+        None | Some("") => (default_level, false),
+        Some("auto") => (default_level, true),
+        Some(q) => match Level::parse(q) {
+            Some(l) => (l, false),
+            None => {
+                vox_world::note!("[quality] {q:?} is not low, medium, high or auto; using the default");
+                (default_level, false)
+            }
+        },
+    };
     // screenshots at a set size (`VOX_SCREENSHOT_SIZE=960x540`), so pictures stay comparable
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut window = bevy::window::WindowResolution::default();
@@ -297,6 +314,9 @@ pub fn app(start: Start, assets: String) -> App {
     );
     #[cfg(target_arch = "wasm32")]
     app.add_systems(Update, (web::fetch_wanted, web::fetch_packs, web::remember_position.after(world::controls)));
+    if auto_quality_on {
+        app.add_systems(Update, auto_quality);
+    }
     // the editor talks to a page, so it exists only in the browser: its commands come in before
     // the editor acts, its events go out after it
     #[cfg(target_arch = "wasm32")]
@@ -431,6 +451,38 @@ fn spawn_fps(mut commands: Commands) {
         BackgroundColor(Color::srgba(0.05, 0.05, 0.08, 0.55)),
         FpsText,
     ));
+}
+
+/// Auto quality (`--quality auto`): counts the frames in windows of `AUTO_WINDOW_S` real seconds and
+/// steps `WorldRender.level` down one step when a window runs under `AUTO_MIN_FPS` (the rule is
+/// `vox_world::detail::auto_level`). It never raises the level. Shadows and volumetric fog read the
+/// level each frame (`outdoors.rs`, `portals.rs`), so a step takes them too. At `Low` the camera
+/// also loses its bloom and HDR, as the avatar's does.
+fn auto_quality(
+    mut render: ResMut<WorldRender>,
+    real: Res<Time<Real>>,
+    // the real time the window began, and the frames counted in it
+    mut window: Local<(f32, u32)>,
+    cams: Query<Entity, With<WorldCamera>>,
+    mut commands: Commands,
+) {
+    let now = real.elapsed_secs();
+    window.1 += 1;
+    let span = now - window.0;
+    if span < vox_world::detail::AUTO_WINDOW_S {
+        return;
+    }
+    let rate = window.1 as f32 / span;
+    if let Some(next) = vox_world::detail::auto_level(render.level, rate, now) {
+        render.level = next;
+        vox_world::note!("[quality] stepped down to {} ({rate:.0} fps)", next.name());
+        if next == Level::Low {
+            for cam in &cams {
+                commands.entity(cam).remove::<(Bloom, Hdr)>();
+            }
+        }
+    }
+    *window = (now, 0);
 }
 
 fn update_fps(diagnostics: Res<DiagnosticsStore>, mut q: Query<&mut Text, With<FpsText>>) {

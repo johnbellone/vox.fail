@@ -5,6 +5,8 @@
 //! that lets guests in. `--world` defaults to the Void at vox.fail (`--world
 //! ws://127.0.0.1:7780/ws` for one on this machine). `--detail browser` or `--detail mobile`
 //! draws and keeps as little as a browser or a phone would (`vox_world::detail`), to try them.
+//! `--quality <low|medium|high|auto>` sets the draw level; `auto` steps down by itself while the
+//! frame rate stays low, and never up.
 //! `--far-<key> <value>` (or `--far-<key>=<value>`) overrides one of its far-field numbers, such
 //! as `--far-march 0` or `--far-march_m 1500`; `VOX_FAR_<KEY>` in the environment does the same,
 //! and the command line wins. The keys are in `vox_world::detail::OVERRIDE_KEYS`.
@@ -96,6 +98,8 @@ fn main() {
         // the in-world editor is a page feature: only the browser client starts it
         edit: false,
         detail: arg("--detail").or_else(|| graphics.detail.clone()),
+        // `low`, `medium`, `high` or `auto` (vox_client `auto_quality`); unset keeps the platform's level
+        quality: arg("--quality"),
         far: far_with_defaults(&graphics, far_overrides(&args)),
         intro: intro_on(args.iter().any(|a| a == "--no-intro"), std::env::var("VOX_NO_INTRO").ok().as_deref(), graphics.intro),
         // the desktop's directory (the browser build uses its page's origin instead)
