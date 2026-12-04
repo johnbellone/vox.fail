@@ -21,11 +21,14 @@
 
 use std::{
     collections::VecDeque,
-    io::Write,
     path::PathBuf,
     sync::{Mutex, OnceLock},
 };
-use vox_world::appdir::{self, Migration};
+use vox_world::appdir::{self, Migration, Sink};
+
+/// The most `avatar.log` takes before it stops: 8 MB, as the game's log does, so a long session
+/// can't fill the disk.
+const CAP: u64 = 8 * 1024 * 1024;
 
 /// What the folder move did, for the log (which opens after the folder is chosen): whether it is
 /// a problem, and the text. Set once, by [`user_dir`].
@@ -92,7 +95,7 @@ fn old_dir() -> Option<PathBuf> {
 }
 
 struct Log {
-    file: Option<std::fs::File>,
+    sink: Sink,
     problems: VecDeque<String>,
 }
 
@@ -100,10 +103,8 @@ fn log() -> &'static Mutex<Log> {
     static L: OnceLock<Mutex<Log>> = OnceLock::new();
     L.get_or_init(|| {
         let dir = user_dir();
-        let path = dir.join("avatar.log");
-        let _ = std::fs::rename(&path, dir.join("avatar.prev.log"));
         let mut l = Log {
-            file: std::fs::File::create(path).ok(),
+            sink: appdir::open_in(&dir, "avatar.log", "avatar.prev.log", CAP),
             problems: VecDeque::new(),
         };
         // user_dir ran just above, so a note from the folder move is ready now
@@ -134,12 +135,11 @@ pub fn write(problem: bool, msg: &str) {
     }
 }
 
-/// Appends one line to `avatar.log`; a problem also goes on the control page's list.
+/// Appends one line to `avatar.log`; a problem also goes on the control page's list. The line is
+/// the sink's, so control characters in `msg` (text that can come from the network) are removed.
 fn record(l: &mut Log, problem: bool, msg: &str) {
-    let line = format!("{} {}{msg}\n", stamp(), if problem { "PROBLEM " } else { "" });
-    if let Some(f) = l.file.as_mut() {
-        let _ = f.write_all(line.as_bytes());
-    }
+    let text = if problem { format!("PROBLEM {msg}") } else { msg.to_string() };
+    l.sink.push(&stamp(), &text);
     if problem {
         l.problems.push_back(format!("{} {msg}", stamp()));
         while l.problems.len() > 12 {
