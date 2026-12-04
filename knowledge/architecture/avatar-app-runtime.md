@@ -3,7 +3,7 @@ type: Architecture
 title: "Vox Avatar Runtime: Bevy Schedule, Threads and State"
 description: "How the streaming app is organised: the ordered Bevy system chains, worker threads, shared state, and the 120 Hz fixed simulation."
 tags: [architecture, bevy, vox-avatar, threads, schedule]
-generated: { by: agent/mcp, at: "2026-11-26T17:38:54Z" }
+generated: { by: agent/mcp, at: "2026-12-04T08:21:26Z" }
 status: stable
 code_refs: [bins/vox-avatar/src/main.rs, bins/vox-avatar/src/app/sim.rs, bins/vox-avatar/src/character/jiggle.rs]
 ---
@@ -44,3 +44,4 @@ Resource tuples remain; duplicated helpers (xorshift, value noise, child-spawnin
 - [Decision: 120 Hz Fixed Step with Interpolated Drawing](../decisions/fixed-120hz-simulation.md): why effects step at 120 Hz
 - [Bevy 0.20.1: How and Why It Is Used](../technologies/bevy.md): the engine
 - [Decision (done): Restructure into crates/, bins/ and apps/](../decisions/restructure-into-crates-bins-apps.md): why the app is plugins and folders
+- [Decision: Vox Avatar and the Game Share One Codebase (Rename, Data Folder, Dedup)](../decisions/avatar-and-game-shared-code.md): the rename, the shared data folder and the code shared with the game

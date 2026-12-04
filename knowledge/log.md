@@ -1,3 +1,8 @@
+## 2026-12-04
+* **Relate** [2026-12-04T08:21:26Z]: Linked `architecture/avatar-app-runtime.md` to `decisions/avatar-and-game-shared-code.md` (the rename, the shared data folder and the code shared with the game).
+* **Creation** [2026-12-04T08:21:21Z]: Documented concept `decisions/avatar-and-game-shared-code.md` (Decision: Vox Avatar and the Game Share One Codebase (Rename, Data Folder, Dedup)).
+* **Update** [2026-12-04T08:21:05Z]: Updated concept `architecture/rendering-and-output.md`. — Bevel pass moved to vox_world::bevel (S19); the game draws it behind --bevel on (S20); S20b deferred on measured cost.
+
 ## 2026-12-03
 * **Update** [2026-12-03T18:00:00Z]: Renamed Block Avatar to Vox Avatar across concepts; `project/block-avatar-features.md` moved to `project/vox-avatar-features.md`. — Owner request (vox-9xt): crate vox_avatar, files in the shared Vox folder
 * **Update** [2026-12-03T15:16:27Z]: Updated concept `architecture/wire-protocol.md`. — Protocol 17 also carries the block catalogue's UseBlock, signed packs and the reserved players
