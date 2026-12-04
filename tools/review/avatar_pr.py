@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-REPO = "johnbellone/vox.fail"
+REPO = "machineink/vox"
 # clips every character on the block rig has (100 body, 24 face); an avatar's own come after
 SHARED_CLIPS = 124
 FACE_PARTS = {"eyes", "brows", "mouth"}

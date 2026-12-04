@@ -11,7 +11,7 @@ status: stable
 
 | Tool | For | Holds |
 | --- | --- | --- |
-| **GitHub Issues** (johnbellone/vox.fail) | People: users and contributors | Bugs, feature requests, behaviour changes, questions. The public record of *what* and *why*. |
+| **GitHub Issues** (machineink/vox) | People: users and contributors | Bugs, feature requests, behaviour changes, questions. The public record of *what* and *why*. |
 | **beads** (`bd`) | Agents | Implementation tasks, dependencies, follow-ups found during work, hand-off notes. The *how*. Data lives in `.beads/`, committed with the code. |
 | **okf** (`knowledge/`) | Agents and humans | Durable knowledge: decisions, architecture, status. Survives context resets. |
 

@@ -71,5 +71,5 @@ or position.
 
 Send us the bundle's id. It is on the page you sent the bundle from. Put it in a report through
 the site's Report form (https://vox.fail/?report=bug), or as a GitHub issue at
-https://github.com/johnbellone/vox.fail/issues. A maintainer deletes the bundle by that id. Keep
+https://github.com/machineink/vox/issues. A maintainer deletes the bundle by that id. Keep
 the id until you no longer need it, because it is the only thing that names the bundle.

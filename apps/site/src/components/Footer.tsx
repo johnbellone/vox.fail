@@ -3,7 +3,7 @@
 import { Anchor, Container, Divider, Group, Text } from "@mantine/core";
 import { RELEASES } from "../features/home/Downloads";
 
-const SOURCE = "https://github.com/johnbellone/vox.fail";
+const SOURCE = "https://github.com/machineink/vox";
 
 const LINKS: [string, string][] = [
   ["/help", "Help"],

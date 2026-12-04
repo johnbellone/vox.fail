@@ -15,7 +15,7 @@ status: stable
 | **okf MCP server** | Native `okf_*` tools to the agent | `.mcp.json` server `okf-memory` = `okf mcp knowledge`; needs one-time project approval in pi. Seven tools: `okf_search`, `okf_show`, `okf_validate`, `okf_create`, `okf_update`, `okf_relate`, `okf_changes`. |
 | **AGENTS.md** | Project rules for agents (AAG micro-syntax); `CLAUDE.md` symlinks to it; skill in `.agents/skills/okf-memory/` | Present |
 | **beads** (`bd`) | Agent task tracking, git-backed in `.beads/` | **Not installed**; no `.beads/` |
-| **GitHub Issues** | User bugs and features | Repo: johnbellone/vox.fail |
+| **GitHub Issues** | User bugs and features | Repo: machineink/vox |
 | **pi** coding agent | Runs agents here; permissions extension, codemode, MCP adapter | Global config in `~/.pi/agent/`; codemode enabled via `defaultTools` |
 | **Bun** (1.x), TypeScript 7, React 19, Mantine 9 | The site (`apps/site`): `bun install`, `bun run build`, `bun test` | Used on main (not run in this analysis) |
 | **Playwright, Xvfb, Mesa lavapipe** | Headless browser and render tests | Used by `web_e2e.py`, `visual_test.py`, CI |

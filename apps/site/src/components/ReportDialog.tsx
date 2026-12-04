@@ -26,7 +26,7 @@ import { KINDS, collectContext, kindInfo, supportFromSearch, type ReportContext,
 import { diagnosticsText } from "../report/diagnostics";
 
 /** Where people can still go when the form can't send (the servers are down, say). */
-export const ISSUES_URL = "https://github.com/johnbellone/vox.fail/issues/new";
+export const ISSUES_URL = "https://github.com/machineink/vox/issues/new";
 
 // the directory's limits (bins/vox-directory/src/reports.rs: TITLE_MAX, DESCRIPTION_MAX, FIELD_MAX, TOTAL_MAX)
 const TITLE_MAX = 120;

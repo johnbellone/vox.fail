@@ -453,7 +453,7 @@ async function download(req: Request, env: Env, path: string): Promise<Response>
 // Before the first launcher release, or when the pointer can't be read, they go to the releases
 // page instead of a broken link.
 const DOWNLOAD_PATH = /^\/download\/([a-z-]{1,16})\/?$/;
-export const RELEASES_PAGE = "https://github.com/johnbellone/vox.fail/releases";
+export const RELEASES_PAGE = "https://github.com/machineink/vox/releases";
 /** The installer each platform gets: the file suffix after "vox-launcher-<version>-". */
 export const INSTALLERS: Record<string, string> = {
   windows: "windows-x64-setup.exe",

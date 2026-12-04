@@ -9,5 +9,5 @@ version: 0.1.0
 appVersion: "0.1.0"
 home: https://vox.fail
 sources:
-  - https://github.com/johnbellone/vox.fail
+  - https://github.com/machineink/vox
 keywords: [game, voxel, websocket]

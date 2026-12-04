@@ -8,7 +8,7 @@ import remarkGfm from "remark-gfm";
 import { Page } from "../../components/Page";
 import { index, pages } from "./pages";
 
-const REPO_DOCS = "https://github.com/johnbellone/vox.fail/blob/main/docs/";
+const REPO_DOCS = "https://github.com/machineink/vox/blob/main/docs/";
 const HELP_DIR = "/docs/help/";
 // Only used to resolve relative links; the origin is never shown.
 const BASE = "https://help.invalid/docs/help/";

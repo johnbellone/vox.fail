@@ -87,7 +87,7 @@ gets 409.
 
 **Reports and suggestions.** Every page has a **Report / Suggest** button (and the closed
 alpha's banner a link to it): a problem, an idea, a new avatar or a new prop, sent as a GitHub
-issue on johnbellone/vox.fail without a GitHub account. The page, browser, screen, world, the
+issue on machineink/vox without a GitHub account. The page, browser, screen, world, the
 player's position (from the browser client's `position()`) and the page's recent errors go with it (shown before sending); the reporter's name and character
 only if they tick the box. The directory files it with `VOX_GITHUB_TOKEN` (a fine-grained token,
 Issues: read and write, on that repository; `VOX_GITHUB_REPO` sends them elsewhere); without it
