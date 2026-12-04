@@ -502,7 +502,7 @@ jobs:
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         run: |
-          # without the store's keys and endpoint the symbols stay in this run's artifacts (90 days)
+          # without the store's keys and endpoint the symbols stay in this run's artifacts (7 days)
           if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ] || [ -z "$R2_ENDPOINT" ]; then
             echo "::notice::no symbol store set (R2_SYM_ACCESS_KEY_ID, R2_SYM_SECRET_ACCESS_KEY, vars.R2_ENDPOINT): the symbols are kept as artifacts only"
             exit 0
