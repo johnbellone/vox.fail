@@ -10,7 +10,7 @@ it after you send it.
   (the kind of computer the program was built for), the profile (release or debug), and whether
   Steam started Vox.
 - **The machine:** the operating system, the processor's type (for example `x86_64`) and how many
-  processors you have. It does not hold your graphics card.
+  processors you have. It does not hold your graphics card (a report can; see below).
 - **The times:** when the bundle was made and when the last run started.
 - **How the last run ended:** clean, panic, device-lost or unknown.
 - **A crash:** the panic message and where it happened (file and line). The backtrace has, for
@@ -43,6 +43,25 @@ itself.
 - Our upload check keeps your address or your account number in memory for up to a day, to count
   uploads. Cloudflare sees your address, as it does for any page you visit. The stored bundle
   holds only the time we received it and its size.
+
+## Browser diagnostics on a report
+
+The Report form on the site can add diagnostics to a report. This is not the support bundle above.
+It is off until you tick **Attach diagnostics**. Its text is shown to you before you send, and the
+report is a public GitHub issue, so the text is public too. It holds:
+
+- **The client build:** the version, the commit, the wire protocol number, the target and the profile
+  of the browser client, when one runs on the page.
+- **The browser:** its brands and versions, its platform, whether it reports a phone or tablet, the
+  screen size and pixel ratio, the number of processors, and the memory it reports, in gigabytes.
+- **The graphics card:** the WebGPU adapter's vendor, architecture, device and description, and the
+  WebGL2 vendor and renderer. Each is shown only where the browser allows it.
+- **The recent console lines:** the newest errors and warnings from this page (the last 64 are kept,
+  up to 500 characters each). Addresses, secrets and home folders are removed from them, as above.
+  A line can still hold a name or something else we do not recognise, so read the text first.
+
+The whole text is kept to 2,000 characters. The browser lines and the graphics card hold no account
+or position.
 
 ## Asking us to delete it
 

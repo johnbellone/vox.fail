@@ -1058,6 +1058,21 @@ mod web {
         POSITION.with(|p| p.borrow().clone())
     }
 
+    /// The build's facts for the page's diagnostics (`build.rs` and the workspace version): the
+    /// version, the commit (`unknown` when none was given), the wire protocol, the target and the
+    /// profile, as a JSON object. No player data; the page checks it before it shows it.
+    #[wasm_bindgen]
+    pub fn build_info() -> String {
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "commit": env!("VOX_COMMIT"),
+            "protocol": vox_core::wire::PROTOCOL,
+            "target": env!("VOX_TARGET"),
+            "profile": env!("VOX_PROFILE"),
+        })
+        .to_string()
+    }
+
     /// Most events kept for a page that has not installed `vox_editor` yet; the oldest go first.
     const MAX_UNHEARD: usize = 1024;
 

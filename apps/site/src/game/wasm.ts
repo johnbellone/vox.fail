@@ -35,6 +35,17 @@ interface Client {
   editor_command?: (json: string) => void;
   /** where the player stands, as JSON in blocks, or "" before they're in (client/src/lib.rs, `position`) */
   position?: () => string;
+  /** the build's facts as JSON (client/src/lib.rs, `build_info`); no player data */
+  build_info?: () => string;
+}
+
+/** What the running client says about its build, for a report's diagnostics. */
+export interface BuildInfo {
+  version: string;
+  commit: string;
+  protocol: number;
+  target: string;
+  profile: string;
 }
 
 // where the client is served; a variable so the bundler leaves the import alone
@@ -93,6 +104,23 @@ export function playerPosition(get: (() => string) | undefined = loaded?.positio
     const p = JSON.parse(text) as { x?: unknown; y?: unknown; z?: unknown };
     const ok = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
     return ok(p.x) && ok(p.y) && ok(p.z) ? { x: p.x, y: p.y, z: p.z } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The running client's build facts, or undefined when no client runs here, it predates
+ * `build_info`, or the answer is not what we expect. `get` is a parameter so the rule can be tested.
+ */
+export function clientBuildInfo(get: (() => string) | undefined = loaded?.build_info): BuildInfo | undefined {
+  if (!get) return undefined;
+  try {
+    const b = JSON.parse(get()) as Partial<Record<keyof BuildInfo, unknown>>;
+    const str = (v: unknown): v is string => typeof v === "string" && v.length <= 80;
+    if (!str(b.version) || !str(b.commit) || !str(b.target) || !str(b.profile)) return undefined;
+    if (typeof b.protocol !== "number" || !Number.isInteger(b.protocol)) return undefined;
+    return { version: b.version, commit: b.commit, protocol: b.protocol, target: b.target, profile: b.profile };
   } catch {
     return undefined;
   }
