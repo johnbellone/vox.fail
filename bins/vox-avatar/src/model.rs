@@ -77,28 +77,19 @@ pub(super) fn build_graph_when_loaded(
     let Some(gltf) = av.gltf.as_ref().and_then(|h| gltfs.get(h)) else {
         return;
     };
-    // Names by handle, then walk the clips in file order so we know which are the character's own.
-    let by_handle: HashMap<AssetId<AnimationClip>, String> = gltf
-        .named_animations
-        .iter()
-        .map(|(n, h)| (h.id(), n.to_string()))
-        .collect();
+    // Every named clip in file order; the character's own clips are the ones from file index 100.
     let mut graph = AnimationGraph::new();
     let mut clips = HashMap::new();
     let mut own = vec![];
     let mut order = vec![];
-    for (i, h) in gltf.animations.iter().enumerate() {
-        let Some(name) = by_handle.get(&h.id()) else {
-            continue;
-        };
-        let node = graph.add_clip(h.clone(), 1.0, graph.root);
-        clips.insert(name.clone(), (node, h.clone()));
-        if !name.starts_with("Face: ") {
-            order.push(name.clone());
+    for c in vox_world::clips::add_clips(&mut graph, gltf, |_| true) {
+        if !c.name.starts_with("Face: ") {
+            order.push(c.name.clone());
+            if c.index >= 100 {
+                own.push(c.name.clone());
+            }
         }
-        if i >= 100 && !name.starts_with("Face: ") {
-            own.push(name.clone());
-        }
+        clips.insert(c.name, (c.node, c.clip));
     }
     let scene = gltf
         .default_scene

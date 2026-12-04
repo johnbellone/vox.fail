@@ -483,13 +483,12 @@ fn load_me(
     let Some(scene) = gltf.default_scene.clone().or_else(|| gltf.scenes.first().cloned()) else { return };
     // every clip in one graph: standing, walking, and the emotes, which the wheel picks by name
     let mut graph = AnimationGraph::new();
-    let mut names: Vec<&str> = gltf.named_animations.keys().map(|n| n.as_ref()).collect();
-    names.sort();
-    for name in &names {
-        let c = gltf.named_animations[*name].clone();
-        let node = graph.add_clip(c, 1.0, graph.root);
-        me.clips.insert(name.to_string(), node);
+    let mut clips = vox_world::clips::add_clips(&mut graph, gltf, |_| true);
+    clips.sort_by(|a, b| a.name.cmp(&b.name));
+    for c in &clips {
+        me.clips.insert(c.name.clone(), c.node);
     }
+    let names: Vec<&str> = clips.iter().map(|c| c.name.as_str()).collect();
     me.idle = me.clips.get("Idle").copied();
     me.walk = me.clips.get("Walk").copied();
     me.graph = Some(graphs.add(graph));

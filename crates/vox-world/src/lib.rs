@@ -28,6 +28,7 @@ pub mod works_sound;
 pub mod biomes;
 pub mod blocks;
 pub mod client;
+pub mod clips;
 pub mod detail;
 pub mod editor;
 pub mod emote;

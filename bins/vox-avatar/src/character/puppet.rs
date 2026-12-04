@@ -81,11 +81,8 @@ pub fn load(
             continue;
         };
         let mut graph = AnimationGraph::new();
-        for (name, h) in g.named_animations.iter() {
-            if CLIPS.contains(&name.as_ref()) {
-                let n = graph.add_clip(h.clone(), 1.0, graph.root);
-                p.nodes.insert(name.to_string(), n);
-            }
+        for c in vox_world::clips::add_clips(&mut graph, g, |n| CLIPS.contains(&n)) {
+            p.nodes.insert(c.name, c.node);
         }
         p.graph = Some(graphs.add(graph));
         if let Some(scene) = g
