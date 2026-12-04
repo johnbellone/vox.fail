@@ -71,6 +71,7 @@ mod launcher;
 pub mod packs;
 mod rescale;
 pub mod reports;
+mod support;
 mod structures;
 pub mod social;
 pub mod tickets;
@@ -236,6 +237,8 @@ struct Inner {
     packs_busy: tokio::sync::Mutex<()>,
     /// reports sent lately, by who sent them (see `reports::Limiter`)
     sent: Mutex<reports::Limiter>,
+    /// support bundles sent lately, by who sent them (see `support::admit`)
+    support_sent: Mutex<reports::Limiter>,
     tries: Mutex<HashMap<String, (u32, Instant)>>,
     /// password hashes being worked out at once (each takes about 19 MB and a core)
     hashing: tokio::sync::Semaphore,

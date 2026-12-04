@@ -1,0 +1,52 @@
+# Privacy: support bundles
+
+A support bundle is a small zip file. It holds facts about the game and your computer, the game's
+log and, after a crash, the crash record. This page says what it holds today and what happens to
+it after you send it.
+
+## What a bundle holds
+
+- **The build:** the version, the commit it was made from, the wire protocol number, the target
+  (the kind of computer the program was built for), the profile (release or debug), and whether
+  Steam started Vox.
+- **The machine:** the operating system, the processor's type (for example `x86_64`) and how many
+  processors you have. It does not hold your graphics card.
+- **The times:** when the bundle was made and when the last run started.
+- **How the last run ended:** clean, panic, device-lost or unknown.
+- **A crash:** the panic message and where it happened (file and line). The backtrace has, for
+  each frame, its module (the program file it is in), its offset in that file and its function
+  name when the system gives one. Up to 16 KiB of backtrace text is kept. Up to three crashes are
+  kept.
+- **The log:** up to 256 KiB from the end of `vox.log`, and up to 256 KiB from the end of
+  `vox.prev.log` (the run before). The log holds what the game reports and every panic.
+
+## What we remove
+
+Before a bundle is made, the program removes what should not leave your computer. We remove the
+name of your home folder (it becomes `~`), the paths of the Vox and temp folders, sign-in tokens
+and tickets, the values after words such as token, key, secret, password or session, Steam ids,
+long strings of hex digits, IP addresses, the host part of a server address, and anything after `?`
+or `#` in a web address. We try to remove everything that could identify you, but we cannot know
+every name or number that a log may hold.
+
+## When it is sent
+
+Only when you press **Send** after you have seen what is in it. Vox does not send a bundle by
+itself.
+
+## What happens after you send it
+
+- It is kept privately in our storage for **30 days**, then deleted.
+- Only the maintainers of the project and the moderators read it.
+- It is not put in a public GitHub issue. The issue shows only the bundle's id, such as
+  `S-ABCDEFGH`.
+- Our upload check keeps your address or your account number in memory for up to a day, to count
+  uploads. Cloudflare sees your address, as it does for any page you visit. The stored bundle
+  holds only the time we received it and its size.
+
+## Asking us to delete it
+
+Send us the bundle's id. It is on the page you sent the bundle from. Put it in a report through
+the site's Report form (https://vox.fail/?report=bug), or as a GitHub issue at
+https://github.com/johnbellone/vox.fail/issues. A maintainer deletes the bundle by that id. Keep
+the id until you no longer need it, because it is the only thing that names the bundle.

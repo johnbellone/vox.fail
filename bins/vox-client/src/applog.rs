@@ -22,7 +22,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use bevy::tasks::{AsyncComputeTaskPool, Task, futures_lite::future, poll_once};
+use bevy::tasks::{AsyncComputeTaskPool, IoTaskPool, Task, futures_lite::future, poll_once};
 use vox_support::{bundle, crash, manifest, scrub};
 
 /// The most lines of the log a crash record keeps (design section 3).
@@ -491,6 +491,12 @@ pub struct SupportJobs {
     build: Option<Task<Result<Built, String>>>,
     /// a file being written by Save
     save: Option<Task<Result<String, String>>>,
+    /// the bundle being sent (the player pressed Send): the `shown` generation it was, and the id
+    /// the directory answered
+    send: Option<Task<(u64, Result<String, String>)>>,
+    /// counts the bundles the screen has shown, so an answer for an older one is not shown beside
+    /// a newer one's contents
+    generation: u64,
 }
 
 /// A bundle as the screen shows it, with the bytes it was read from.
@@ -555,6 +561,17 @@ pub fn support_report(
                     vox_world::note!("[crash] {e}");
                 }
             }
+            // only the bytes the screen showed go, and only once per screen (`can_send`)
+            SupportRequest::Send => match jobs.shown.clone() {
+                Some(bytes) if vox_world::menu::can_send(&menus.report) => {
+                    menus.report.sending = true;
+                    let generation = jobs.generation;
+                    // a network wait of up to 30 s: the IO pool, not the compute pool builds use
+                    jobs.send = Some(IoTaskPool::get().spawn(async move { (generation, send(&bytes)) }));
+                }
+                Some(_) => {}
+                None => menus.report.error = Some("The report is not ready yet. Try again when its contents show.".into()),
+            },
         }
     }
     if let Some(done) = finished(&mut jobs.build) {
@@ -563,7 +580,25 @@ pub fn support_report(
                 menus.report.summary = built.preview.summary;
                 menus.report.files = built.preview.files.into_iter().map(|f| (f.name, f.bytes)).collect();
                 menus.report.error = None;
+                menus.report.shown = true;
+                // a new bundle is a new report: an id kept for the old one does not describe it
+                menus.report.sent = None;
                 jobs.shown = Some(built.bytes);
+                jobs.generation = jobs.generation.wrapping_add(1);
+            }
+            Err(e) => menus.report.error = Some(e),
+        }
+        changed = true;
+    }
+    if let Some((generation, done)) = finished(&mut jobs.send) {
+        menus.report.sending = false;
+        // the screen has shown another bundle since: this answer is not about what it shows
+        let done = if generation == jobs.generation { done } else { Err("The earlier report was sent; this one was not.".into()) };
+        match done {
+            Ok(id) => {
+                let page = format!("{}/?report=bug&support={id}", vox_world::packs::directory());
+                menus.report.sent = Some(vox_world::menu::SupportSent { id, page });
+                menus.report.error = None;
             }
             Err(e) => menus.report.error = Some(e),
         }
@@ -610,6 +645,70 @@ fn remember_seen(dir: &Path) -> Result<(), String> {
         Some(newest) => crash::mark_seen(dir, newest.time).map_err(|e| format!("could not remember the seen record: {e}")),
         None => Ok(()),
     }
+}
+
+/// How long a send may take from its start to the answer (the same as the launcher's).
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The most of the answer that is read: `{"id":"S-XXXXXXXX"}` is about 20 bytes.
+const ANSWER_MAX: u64 = 4096;
+
+/// The address a bundle is sent to: `<directory>/api/support`. Only https, as the launcher's: a
+/// bundle holds a log and a machine description, and is not sent in the clear.
+pub fn send_url(base: &str) -> Result<String, String> {
+    let base = base.trim_end_matches('/');
+    if !base.starts_with("https://") {
+        return Err("reports are sent only over https".into());
+    }
+    Ok(format!("{base}/api/support"))
+}
+
+/// A support id as the directory makes it: `S-` and eight crockford base32 characters (no I, L, O
+/// or U), upper case. Checked strictly, since the id goes into a URL and into the screen's text.
+pub fn parse_support_id(text: &str) -> Option<String> {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let bytes = text.as_bytes();
+    let ok = bytes.len() == 10 && bytes.starts_with(b"S-") && bytes[2..].iter().all(|b| ALPHABET.contains(b));
+    ok.then(|| text.to_string())
+}
+
+/// The directory's answer to a bundle, in words the screen can show: the id on 200, and the
+/// refusals as design section 6 gives them (413 too big, 429 try later, 415 and 400 not a bundle).
+pub fn support_answer(status: u16, body: &[u8]) -> Result<String, String> {
+    const NOT_AN_ID: &str = "vox.fail's answer was not a support id";
+    match status {
+        200 => {
+            let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| NOT_AN_ID.to_string())?;
+            value.get("id").and_then(|v| v.as_str()).and_then(parse_support_id).ok_or_else(|| NOT_AN_ID.to_string())
+        }
+        413 => Err("The report is too big to send (the limit is 2 MiB). Save it to a file instead.".into()),
+        429 => Err("vox.fail is taking reports from this address too fast. Try again later, or save the file.".into()),
+        400 | 415 => Err("vox.fail did not take this report. Save it to a file instead.".into()),
+        503 => Err("Reports cannot be kept just now. Try again later, or save the file.".into()),
+        other => Err(format!("vox.fail answered {other}. Try again later, or save the file.")),
+    }
+}
+
+/// Sends the bundle the screen showed to the directory (design section 6): `POST /api/support`, the
+/// zip as the body, and the id it answers with. The directory is the one the game reads packs from
+/// (`--directory`, else vox.fail). Runs on a task; nothing is sent unless the player pressed Send.
+fn send(bytes: &[u8]) -> Result<String, String> {
+    let url = send_url(&vox_world::packs::directory())?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        // the bundle and its id go over https only: no redirect may take them elsewhere
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(SEND_TIMEOUT))
+        .build()
+        .into();
+    let mut response = agent
+        .post(&url)
+        .header("Content-Type", "application/zip")
+        .send(bytes)
+        .map_err(|e| format!("could not reach vox.fail: {e}"))?;
+    let status = response.status().as_u16();
+    let body = response.body_mut().with_config().limit(ANSWER_MAX).read_to_vec().unwrap_or_default();
+    support_answer(status, &body)
 }
 
 #[cfg(test)]
@@ -857,6 +956,52 @@ mod tests {
         assert!(!dir.join(crash::RUN_FILE).exists());
         assert!(crash::pending(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_support_id_is_checked_strictly() {
+        assert_eq!(parse_support_id("S-0123ABCD").as_deref(), Some("S-0123ABCD"));
+        assert_eq!(parse_support_id("S-ZZZZZZZZ").as_deref(), Some("S-ZZZZZZZZ"));
+        // lower case, a letter crockford leaves out, the wrong length, a missing prefix
+        for bad in ["S-0123abcd", "S-0123ILOU", "S-0123ABC", "S-0123ABCDE", "X-0123ABCD", "S0123ABCD", ""] {
+            assert!(parse_support_id(bad).is_none(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn an_injected_support_id_is_refused() {
+        for bad in [
+            "S-0123ABCD\n",
+            " S-0123ABCD",
+            "S-0123ABCD&x=1",
+            "S-0123ABCD?report=bug",
+            "S-0123ABCD/../x",
+            "S-0123ABCD\u{0}",
+            "S-0123ABCD\u{e9}",
+        ] {
+            assert!(parse_support_id(bad).is_none(), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn the_answer_is_the_id_or_a_plain_refusal() {
+        assert_eq!(support_answer(200, br#"{"id":"S-0123ABCD"}"#).unwrap(), "S-0123ABCD");
+        // a 200 that does not hold a valid id is an error, not an id
+        for bad in [&br#"{"id":"S-0123abcd"}"#[..], br#"{"id":"x"}"#, br#"{}"#, b"not json", b""] {
+            assert!(support_answer(200, bad).is_err(), "{bad:?}");
+        }
+        assert!(support_answer(413, b"").unwrap_err().contains("too big"));
+        assert!(support_answer(429, b"").unwrap_err().contains("Try again later"));
+        assert!(support_answer(415, b"").is_err());
+        assert!(support_answer(500, b"").unwrap_err().contains("500"));
+    }
+
+    #[test]
+    fn a_bundle_is_sent_only_over_https_to_the_support_route() {
+        assert_eq!(send_url("https://vox.fail").unwrap(), "https://vox.fail/api/support");
+        assert_eq!(send_url("https://vox.fail/").unwrap(), "https://vox.fail/api/support");
+        assert!(send_url("http://vox.fail").is_err());
+        assert!(send_url("ftp://vox.fail").is_err());
     }
 
     #[test]

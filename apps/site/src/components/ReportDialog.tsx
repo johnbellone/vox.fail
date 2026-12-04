@@ -22,7 +22,7 @@ import {
 import { useEffect, useState } from "react";
 import { sentence } from "../api/client";
 import type { Me } from "../api/types";
-import { KINDS, collectContext, kindInfo, type ReportContext, type ReportKind } from "../report/context";
+import { KINDS, collectContext, kindInfo, supportFromSearch, type ReportContext, type ReportKind } from "../report/context";
 
 /** Where people can still go when the form can't send (the servers are down, say). */
 export const ISSUES_URL = "https://github.com/johnbellone/vox.fail/issues/new";
@@ -85,6 +85,7 @@ export function ReportDialog({
   const [includeName, setIncludeName] = useState(true);
   // a field people don't see: bots fill it in, and the directory drops what they send
   const [website, setWebsite] = useState("");
+  const [support] = useState(() => supportFromSearch(window.location.search));
   const [context, setContext] = useState<ReportContext>();
   const [me, setMe] = useState<Me>();
   const [showContext, setShowContext] = useState(false);
@@ -127,6 +128,8 @@ export function ReportDialog({
         include_name: includeName,
         context,
         website,
+        // a bundle the game or the launcher sent (the form opened with ?support=): its id only
+        support: support ?? "",
       });
       if (r.number === undefined) {
         // the directory took it for a bot's (its hidden field was filled, by autofill perhaps)

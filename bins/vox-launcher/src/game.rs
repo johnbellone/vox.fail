@@ -303,6 +303,69 @@ pub fn support_path(home: &Path, made: u64) -> PathBuf {
     home.join("support").join(format!("vox-support-{made}.zip"))
 }
 
+/// How long a send may take, from its start to the answer.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most of the answer that is read: `{"id":"S-XXXXXXXX"}` is about 20 bytes.
+const ANSWER_MAX: u64 = 4096;
+
+/// A support id as the directory makes it: `S-` and eight crockford base32 characters (no I, L, O
+/// or U), upper case. Checked strictly, since the id goes into a URL the browser opens.
+pub fn parse_support_id(text: &str) -> Option<String> {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let bytes = text.as_bytes();
+    let ok = bytes.len() == 10 && bytes.starts_with(b"S-") && bytes[2..].iter().all(|b| ALPHABET.contains(b));
+    ok.then(|| text.to_string())
+}
+
+/// The address a bundle is sent to: `<base>/api/support`. Only https: a bundle is never sent in
+/// the clear, and a redirect is not followed (the Worker answers itself).
+pub fn support_send_url(base: &str) -> Result<String, String> {
+    let base = base.trim_end_matches('/');
+    if !base.starts_with("https://") {
+        return Err("reports are sent only over https".into());
+    }
+    Ok(format!("{base}/api/support"))
+}
+
+/// The directory's answer to a bundle, in words the page can show (design section 6): the id on
+/// 200, and the refusals as the Worker gives them (413 too big, 429 try later, 415 not a bundle).
+pub fn support_answer(status: u16, body: &[u8]) -> Result<String, String> {
+    const NOT_AN_ID: &str = "vox.fail's answer was not a support id";
+    match status {
+        200 => {
+            let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| NOT_AN_ID.to_string())?;
+            value.get("id").and_then(|v| v.as_str()).and_then(parse_support_id).ok_or_else(|| NOT_AN_ID.to_string())
+        }
+        413 => Err("The report is too big to send (the limit is 2 MiB). Save it to a file instead.".into()),
+        429 => Err("vox.fail is taking reports from this address too fast. Try again later, or save the file.".into()),
+        400 | 415 => Err("vox.fail did not take this report. Save it to a file instead.".into()),
+        503 => Err("Reports cannot be kept just now. Try again later, or save the file.".into()),
+        other => Err(format!("vox.fail answered {other}. Try again later, or save the file.")),
+    }
+}
+
+/// Sends the bundle the page was shown to `<base>/api/support` (design section 6): the zip as the
+/// body, `Content-Type: application/zip`, a 30 second limit. Answers with the id.
+pub fn send_support(base: &str, bytes: &[u8]) -> Result<String, String> {
+    let url = support_send_url(base)?;
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(SEND_TIMEOUT)
+        .timeout(SEND_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let mut response = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/zip")
+        .body(bytes.to_vec())
+        .send()
+        .map_err(|e| format!("could not reach vox.fail: {e}"))?;
+    let status = response.status().as_u16();
+    let mut body = Vec::new();
+    response.by_ref().take(ANSWER_MAX).read_to_end(&mut body).map_err(|e| format!("vox.fail's answer: {e}"))?;
+    support_answer(status, &body)
+}
+
 /// The current unix time in seconds (0 if the clock is before 1970).
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -517,6 +580,39 @@ mod tests {
         let mut recent = game.recent();
         recent.sort();
         assert_eq!(recent, ["hello", "oops"]);
+    }
+
+    #[test]
+    fn a_support_id_is_checked_strictly() {
+        assert_eq!(parse_support_id("S-0123ABCD").as_deref(), Some("S-0123ABCD"));
+        assert_eq!(parse_support_id("S-ZZZZZZZZ").as_deref(), Some("S-ZZZZZZZZ"));
+        for bad in ["S-0123abcd", "S-0123ILOU", "S-0123ABC", "S-0123ABCDE", "X-0123ABCD", "S0123ABCD", ""] {
+            assert!(parse_support_id(bad).is_none(), "{bad} should be refused");
+        }
+        // injected text: a line break, a query, a path, a control character
+        for bad in ["S-0123ABCD\n", " S-0123ABCD", "S-0123ABCD&x=1", "S-0123ABCD?report=bug", "S-0123ABCD/../x", "S-0123ABCD\u{0}"] {
+            assert!(parse_support_id(bad).is_none(), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_support_answer_is_the_id_or_a_plain_refusal() {
+        assert_eq!(support_answer(200, br#"{"id":"S-0123ABCD"}"#).unwrap(), "S-0123ABCD");
+        for bad in [&br#"{"id":"S-0123abcd"}"#[..], br#"{"id":"x"}"#, br#"{}"#, b"nope", b""] {
+            assert!(support_answer(200, bad).is_err(), "{bad:?}");
+        }
+        assert!(support_answer(413, b"").unwrap_err().contains("too big"));
+        assert!(support_answer(429, b"").unwrap_err().contains("Try again later"));
+        assert!(support_answer(415, b"").is_err());
+        assert!(support_answer(500, b"").unwrap_err().contains("500"));
+    }
+
+    #[test]
+    fn a_support_bundle_is_sent_only_over_https_to_the_support_route() {
+        assert_eq!(support_send_url("https://vox.fail").unwrap(), "https://vox.fail/api/support");
+        assert_eq!(support_send_url("https://vox.fail/").unwrap(), "https://vox.fail/api/support");
+        assert!(support_send_url("http://vox.fail").is_err());
+        assert!(support_send_url("file:///etc").is_err());
     }
 
     #[test]

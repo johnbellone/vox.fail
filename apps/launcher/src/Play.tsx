@@ -13,6 +13,9 @@ import {
   onGameLine,
   offlineNote,
   onInstallProgress,
+  SUPPORT_CONSENT,
+  SUPPORT_PRIVACY_URL,
+  canSendSupport,
   openReport,
   percent,
   packNote,
@@ -24,7 +27,9 @@ import {
   supportOpenFolder,
   supportPending,
   supportPreview,
+  supportReportUrl,
   supportSave,
+  supportSend,
   versionsState,
   type GameExit,
   type InstallProgress,
@@ -306,8 +311,9 @@ function packWarnings(enabled: string[], packs: PackInfo[], protocol: number | n
 
 /**
  * The banner for a crash record the player has not dismissed. The player sees what the bundle
- * holds before anything is saved. Save writes the zip to the player's folder. Send waits for the
- * upload (step S3 of docs/design/support-bundles.md), so it is shown disabled.
+ * holds before anything is saved or sent. Save writes the zip to the player's folder. Send is
+ * enabled only after the contents show; it uploads those same bytes (step S3 of
+ * docs/design/support-bundles.md) and opens the report form with the id.
  */
 function SupportBanner({
   pending,
@@ -320,6 +326,8 @@ function SupportBanner({
 }) {
   const [preview, setPreview] = useState<SupportPreview | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
+  const [sent, setSent] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
 
   async function showContents() {
     try {
@@ -334,6 +342,19 @@ function SupportBanner({
       setSaved(await supportSave());
     } catch (e) {
       onError(String(e));
+    }
+  }
+
+  async function send() {
+    setSending(true);
+    try {
+      const id = await supportSend(pending.time);
+      setSent(id);
+      await openReport(id);
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setSending(false);
     }
   }
 
@@ -376,9 +397,23 @@ function SupportBanner({
           </>
         )}
         {saved && <Text size="sm">Saved to {saved}</Text>}
+        {preview !== null && (
+          <Text size="sm">
+            {SUPPORT_CONSENT} Privacy: {SUPPORT_PRIVACY_URL}
+          </Text>
+        )}
+        {sent !== null && (
+          <Text size="sm">
+            Sent: {sent}. Your report page should open in your browser. If it does not, open {supportReportUrl(sent)}
+          </Text>
+        )}
         <Group>
-          <Button disabled title="Sending is not built yet">
-            Send (coming soon)
+          <Button
+            onClick={send}
+            disabled={!canSendSupport(preview !== null, sending, sent)}
+            title={preview === null ? "Show what is in it first" : undefined}
+          >
+            {sent !== null ? "Sent" : sending ? "Sending..." : "Send to vox.fail"}
           </Button>
           <Button variant="default" onClick={save}>
             Save

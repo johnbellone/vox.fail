@@ -495,13 +495,26 @@ fn report_url(base: &str) -> String {
     format!("{}/?report=bug", base.trim_end_matches('/'))
 }
 
-/// Opens the site's report form in the system browser, for after a crash.
+/// The report form with a bundle's id on it (`&support=S-XXXXXXXX`; the form reads it, the
+/// directory checks it). The id must already be checked by `game::parse_support_id`.
+fn report_url_with_support(base: &str, id: &str) -> String {
+    format!("{}/?report=bug&support={id}", base.trim_end_matches('/'))
+}
+
+/// Opens the site's report form in the system browser, for after a crash. With a support id (the
+/// page passes the one a send got), the form opens with that bundle on it.
 #[tauri::command]
-fn open_report(app: AppHandle) -> Result<(), String> {
+fn open_report(app: AppHandle, support: Option<String>) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_url(report_url(&dl::base_url()), None::<&str>)
-        .map_err(|e| fail(&app, "report", e))
+    let base = dl::base_url();
+    let url = match support.as_deref() {
+        None => report_url(&base),
+        Some(text) => match game::parse_support_id(text) {
+            Some(id) => report_url_with_support(&base, &id),
+            None => return Err(fail(&app, "report", "not a support id")),
+        },
+    };
+    app.opener().open_url(url, None::<&str>).map_err(|e| fail(&app, "report", e))
 }
 
 /// The folder the selected profile's game uses: where its `vox.log` and its crash records are.
@@ -592,6 +605,26 @@ fn support_open_folder(app: AppHandle) -> Result<(), String> {
     app.opener()
         .open_path(dir.display().to_string(), None::<&str>)
         .map_err(|e| e.to_string())
+}
+
+/// The bundle to send: only the bytes the page was last shown. Nothing is sent that the player has
+/// not read, so no shown bytes is an error and the send does not build a fresh bundle.
+fn shown_for_send(shown: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+    shown.ok_or_else(|| "Open the contents first. Nothing has been shown to send.".to_string())
+}
+
+/// Sends the bundle the page showed to vox.fail (design section 6), when the player presses Send,
+/// and answers with its id. The record the banner showed (`time`) is then marked seen; a failure
+/// to mark it is logged, since the bundle is already kept.
+#[tauri::command(async)]
+fn support_send(app: AppHandle, time: u64, shown: tauri::State<SupportShown>) -> Result<String, String> {
+    let bytes = shown_for_send(shown.0.lock().unwrap_or_else(|e| e.into_inner()).clone())?;
+    let id = game::send_support(&dl::base_url(), &bytes).map_err(|e| fail(&app, "support send", e))?;
+    match game_home(&app).and_then(|home| vox_support::crash::mark_seen(&home, time).map_err(|e| e.to_string())) {
+        Ok(()) => {}
+        Err(e) => log_line(&app, &scrub(&format!("could not remember the sent record: {e}"))),
+    }
+    Ok(id)
 }
 
 /// Dismisses the banner: the record the page shows (its `time`) is remembered as seen, so it is not
@@ -819,6 +852,7 @@ pub fn run() {
             support_save,
             support_open_folder,
             support_dismiss,
+            support_send,
             open_report,
             list_profiles,
             save_profile,
@@ -1011,6 +1045,18 @@ mod tests {
         assert!(err.contains("close the game"), "{err}");
         assert!(!dir.join("settings.toml").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_report_link_carries_a_checked_support_id_only() {
+        assert_eq!(report_url_with_support("https://vox.fail/", "S-0123ABCD"), "https://vox.fail/?report=bug&support=S-0123ABCD");
+        assert!(game::parse_support_id("S-0123ABCD&x=1").is_none());
+    }
+
+    #[test]
+    fn nothing_is_sent_before_the_bundle_was_shown() {
+        assert!(shown_for_send(None).is_err());
+        assert_eq!(shown_for_send(Some(b"zip".to_vec())).unwrap(), b"zip".to_vec());
     }
 
     #[test]

@@ -5,6 +5,8 @@
 // be started, the API answers a JSON 503 that the site turns into the offline page, and a page
 // request gets that page.
 
+import { SUPPORT_ID, SUPPORT_MAX, checkZip } from "./support";
+
 export interface Env {
   /** The site's files (dist/: the pages, pkg/, assets/, data/, _offline/). */
   ASSETS: { fetch(req: Request | string): Promise<Response> };
@@ -23,6 +25,14 @@ export interface Env {
   CACHE?: WorldsCache;
   /** The R2 bucket vox-dl (under /dl/): the launcher's downloads. Read only. */
   DL?: DlBucket;
+  /** The private R2 bucket vox-support (support.ts; docs/design/support-bundles.md): never served as it is. */
+  SUPPORT?: SupportBucket;
+}
+
+/** The part of the private support bucket the Worker uses: a put of a checked zip, and a get by id. */
+export interface SupportBucket {
+  put(key: string, value: Uint8Array, opts?: { customMetadata?: Record<string, string> }): Promise<unknown>;
+  get(key: string): Promise<{ size: number; body?: ReadableStream | null } | null>;
 }
 
 /** The part of an R2 object the downloads use (R2's own objects have these fields). */
@@ -61,7 +71,9 @@ const DYNAMIC = ["/api/", "/auth/", "/w/"];
 const INTERNAL = ["/api/world/", "/api/host/"];
 /** A world's link to its neighbours (`/w/<id>/link`, ADR 0005): between worlds inside the container only. */
 const LINK = /^\/w\/[^/]+\/link\/?$/;
-const internal = (path: string) => starts(path, INTERNAL) || LINK.test(path) || path === "/link";
+/** The directory's support answers (the admit and the moderator check): the Worker asks them itself. */
+const SUPPORT_INTERNAL = /^\/api\/support\/(admit|may-read)\/?$/;
+const internal = (path: string) => starts(path, INTERNAL) || LINK.test(path) || path === "/link" || SUPPORT_INTERNAL.test(path);
 
 // GET /api/worlds: the directory's list of worlds and downloads, the same for every visitor. The
 // home page and the signed-in list ask for it on every visit, so a copy is kept: fresh for a
@@ -484,6 +496,146 @@ async function installer(req: Request, env: Env, platform: string): Promise<Resp
   return new Response(null, { status: 302, headers: { ...SECURITY, location: to, "cache-control": "public, max-age=60" } });
 }
 
+// POST /api/support: a support bundle from the game or the launcher (docs/design/support-bundles.md,
+// section 6). The Worker checks the type and the length, asks the directory whether this sender may
+// send one now (its limiter), then reads the body within the cap, checks the zip's central directory
+// and keeps it in the private bucket SUPPORT under the id the directory gave. Nothing is served back
+// from that bucket, and no address or account is kept with it. GET /api/support/<id> reads one, for a
+// pack moderator only: the directory says yes or no before the bucket is touched.
+const SUPPORT_PATH = "/api/support";
+const SUPPORT_READ = /^\/api\/support\/(S-[0-9A-HJKMNP-TV-Z]{8})\/?$/;
+const SUPPORT_OFFLINE = "support is offline right now; try again later";
+
+function jsonError(status: number, error: string): Response {
+  return Response.json({ error }, { status, headers: { ...SECURITY, "cache-control": "no-store" } });
+}
+
+/**
+ * The directory's refusal, passed on as a JSON error with its own message. A 5xx from the directory
+ * becomes the offline answer (503), as the rest of the API does.
+ */
+async function refusal(res: Response, fallback: string): Promise<Response> {
+  const text = await res.text().catch(() => "");
+  let error = fallback;
+  try {
+    const e = (JSON.parse(text) as { error?: unknown } | null)?.error;
+    if (typeof e === "string" && e) error = e;
+  } catch {
+    // not JSON: the fallback says it
+  }
+  return jsonError(res.status >= 500 ? 503 : res.status, error);
+}
+
+/**
+ * Asks the directory a question inside the container, with the visitor's cookie and address (as
+ * `reach` sends them). Undefined when the servers can't be reached.
+ */
+async function askDirectory(req: Request, env: Env, path: string, body: unknown): Promise<Response | undefined> {
+  const headers = new Headers({ "content-type": "application/json" });
+  const cookie = req.headers.get("cookie");
+  if (cookie) headers.set("cookie", cookie);
+  const ip = req.headers.get("cf-connecting-ip");
+  if (ip) headers.set("cf-connecting-ip", ip);
+  const forward = new Request(new URL(path, "https://vox.fail").toString(), { method: "POST", headers, body: JSON.stringify(body) });
+  try {
+    return await env.SERVERS.get(env.SERVERS.idFromName("vox")).fetch(forward);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The body, read up to `max` bytes. "long" when it is longer (the stream is let go); "broke" when the
+ * client stopped sending (a read that throws, as when a visitor closes the connection mid-upload).
+ */
+async function readCapped(body: ReadableStream<Uint8Array> | null, max: number): Promise<Uint8Array | "long" | "broke"> {
+  if (!body) return new Uint8Array(0);
+  const reader = body.getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const read = await reader.read().catch(() => undefined);
+    if (!read) return "broke";
+    if (read.done) break;
+    total += read.value.byteLength;
+    if (total > max) {
+      reader.cancel().catch(() => {});
+      return "long";
+    }
+    parts.push(read.value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.byteLength;
+  }
+  return out;
+}
+
+async function supportUpload(req: Request, env: Env): Promise<Response> {
+  if (!env.SUPPORT) return jsonError(503, "support bundles are not set up");
+  const type = (req.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+  if (type !== "application/zip") return jsonError(415, "send the bundle as application/zip");
+  // the length is said before the body, so a too-big bundle is refused without being read
+  const length = req.headers.get("content-length");
+  if (length === null) return jsonError(411, "say how long the bundle is (Content-Length)");
+  if (!/^[0-9]{1,10}$/.test(length)) return jsonError(400, "Content-Length is a number of bytes");
+  const size = Number(length);
+  if (size > SUPPORT_MAX) return jsonError(413, "a support bundle is at most 2 MiB");
+  if (size === 0) return jsonError(400, "the bundle is empty");
+
+  // the directory's limiter answers before the body is read: a refused sender costs this one call
+  const admitted = await askDirectory(req, env, "/api/support/admit", { size });
+  if (!admitted) return jsonError(503, SUPPORT_OFFLINE);
+  if (admitted.status !== 200) return refusal(admitted, "support bundles can't be sent just now");
+  const id = ((await admitted.json().catch(() => null)) as { id?: unknown } | null)?.id;
+  if (typeof id !== "string" || !SUPPORT_ID.test(id)) return jsonError(502, "the directory gave no bundle id");
+
+  const bytes = await readCapped(req.body, SUPPORT_MAX);
+  if (bytes === "long") return jsonError(413, "a support bundle is at most 2 MiB");
+  if (bytes === "broke") return jsonError(400, "the upload broke off");
+  if (bytes.byteLength !== size) return jsonError(400, "the bundle is not the length it said");
+  const check = await checkZip(bytes);
+  if (!check.ok) return jsonError(400, `not a support bundle: ${check.why}`);
+  try {
+    await env.SUPPORT.put(id, bytes, { customMetadata: { received: new Date().toISOString(), size: String(size) } });
+  } catch {
+    return jsonError(503, "couldn't keep the bundle just now; try again");
+  }
+  return Response.json({ id }, { headers: { ...SECURITY, "cache-control": "no-store" } });
+}
+
+/** GET /api/support/<id>: a pack moderator's read of a bundle, as an attachment that is never kept. */
+async function supportRead(req: Request, env: Env, id: string): Promise<Response> {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response("method not allowed", { status: 405, headers: { ...SECURITY, allow: "GET, HEAD" } });
+  }
+  if (!env.SUPPORT) return jsonError(503, "support bundles are not set up");
+  const asked = await askDirectory(req, env, "/api/support/may-read", { id });
+  if (!asked) return jsonError(503, SUPPORT_OFFLINE);
+  if (asked.status !== 200) return refusal(asked, "only moderators read support bundles");
+  let obj;
+  try {
+    obj = await env.SUPPORT.get(id);
+  } catch {
+    return jsonError(503, SUPPORT_OFFLINE);
+  }
+  if (!obj) return jsonError(404, "no such bundle (it may have expired)");
+  const headers = {
+    ...SECURITY,
+    "content-type": "application/zip",
+    "content-disposition": `attachment; filename="${id}.zip"`,
+    "content-length": String(obj.size),
+    "cache-control": "no-store",
+  };
+  if (req.method === "HEAD" || !obj.body) {
+    obj.body?.cancel().catch(() => {});
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(obj.body, { status: 200, headers });
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
@@ -494,6 +646,9 @@ export default {
     // ahead of the servers and the site's files: nothing under /packs/ goes anywhere else
     if (path === "/packs" || path.startsWith("/packs/")) return pack(req, env, path);
     if (path.startsWith(DL_PATH)) return download(req, env, path);
+    if (path === SUPPORT_PATH && req.method === "POST") return supportUpload(req, env);
+    const read = SUPPORT_READ.exec(path);
+    if (read?.[1]) return supportRead(req, env, read[1]);
     const wanted = DOWNLOAD_PATH.exec(path);
     if (wanted?.[1]) return installer(req, env, wanted[1]);
     if (path === WORLDS_PATH && req.method === "GET" && url.search === "") return worldsList(req, env, url);

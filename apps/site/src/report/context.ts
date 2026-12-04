@@ -73,6 +73,16 @@ export function reportFromSearch(search: string): ReportKind | null {
   return KINDS.find((k) => k.value === value)?.value ?? null;
 }
 
+/**
+ * The support bundle a link names (`?support=S-XXXXXXXX`), when it is one the server makes: the
+ * launcher's and the game's "Send" open the form this way with the id of the bundle they sent. The
+ * id is only a name for the report's issue line; the bundle itself is private (docs/help/privacy.md).
+ */
+export function supportFromSearch(search: string): string | null {
+  const value = new URLSearchParams(search).get("support") ?? "";
+  return /^S-[0-9A-HJKMNP-TV-Z]{8}$/.test(value) ? value : null;
+}
+
 export const kindInfo = (k: ReportKind): KindInfo => KINDS.find((i) => i.value === k) ?? KINDS[0]!;
 
 export interface ReportContext {

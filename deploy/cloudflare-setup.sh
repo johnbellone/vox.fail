@@ -25,6 +25,7 @@ BUCKET=vox-data
 # PACKS binding in apps/edge/wrangler.jsonc names the same bucket; the originals are never served.
 PACKS_BUCKET="${VOX_PACKS_BUCKET:-vox-packs}"
 ORIGINALS_BUCKET="${VOX_ORIGINALS_BUCKET:-vox-originals}"
+SUPPORT_BUCKET=vox-support
 CF="${CF:-cf}"
 command -v "$CF" >/dev/null || CF="$HOME/.bun/bin/cf"
 command -v "$CF" >/dev/null || { echo "needs the cf command line"; exit 1; }
@@ -134,6 +135,13 @@ r2_bucket "$DL_BUCKET"
 r2_bucket "$BUCKET"
 r2_bucket "$PACKS_BUCKET"
 r2_bucket "$ORIGINALS_BUCKET"
+# the support bundles (docs/design/support-bundles.md section 6): private, written by the Worker
+# (SUPPORT in apps/edge/wrangler.jsonc), read only by a moderator through its GET; kept 30 days
+# (docs/help/privacy.md). The rule replaces the bucket's rules, so running this again changes nothing.
+r2_bucket "$SUPPORT_BUCKET"
+"$CF" r2 buckets lifecycle update "$SUPPORT_BUCKET" -f --rules '[{"id":"expire-30-days","enabled":true,"conditions":{"prefix":""},"deleteObjectsTransition":{"condition":{"type":"Age","maxAge":2592000}}}]'
+"$CF" r2 buckets lifecycle get "$SUPPORT_BUCKET"
+log "R2 bucket $SUPPORT_BUCKET keeps its bundles 30 days"
 
 # ---- the Worker's secrets (read by the container, apps/edge/src/container.ts)
 HAVE="$("$CF" workers secrets list --worker "$WORKER" | q '" ".join(r["name"] for r in rows)')"

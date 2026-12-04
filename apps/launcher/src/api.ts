@@ -93,9 +93,12 @@ export function startGame(): Promise<string | null> {
   return invoke<string | null>("start_game");
 }
 
-/** Opens the site's report form in the system browser. The address is built in Rust. */
-export function openReport(): Promise<void> {
-  return invoke<void>("open_report");
+/**
+ * Opens the site's report form in the system browser. The address is built in Rust. With a support
+ * id (from supportSend), the form opens with that bundle on it.
+ */
+export function openReport(support?: string): Promise<void> {
+  return invoke<void>("open_report", { support: support ?? null });
 }
 
 /** The line shown when a start went ahead without the download index, or null for a normal start. */
@@ -151,6 +154,32 @@ export function supportOpenFolder(): Promise<void> {
 /** Remembers the record the banner shows (its `time`) as seen, so the banner is not shown again for it. */
 export function supportDismiss(time: number): Promise<void> {
   return invoke<void>("support_dismiss", { time });
+}
+
+/**
+ * Sends the bundle the banner last showed to vox.fail, when the player presses Send. Answers with
+ * the id. Rust refuses when nothing was shown; the record (`time`) is marked seen after the id.
+ */
+export function supportSend(time: number): Promise<string> {
+  return invoke<string>("support_send", { time });
+}
+
+/** The consent line shown beside Send: what the send does, in plain words. */
+export const SUPPORT_CONSENT = "Sends these files to vox.fail. Kept privately for 30 days.";
+/** The privacy page: apps/site serves docs/help/privacy.md under /help#privacy. */
+export const SUPPORT_PRIVACY_URL = "https://vox.fail/help#privacy";
+
+/** The report form for a sent bundle: the page the player finishes the report on. */
+export function supportReportUrl(id: string): string {
+  return `https://vox.fail/?report=bug&support=${id}`;
+}
+
+/**
+ * Whether Send may be pressed: the contents were shown, nothing is being sent, and nothing was
+ * sent for this bundle yet. Send is never on before the player has seen what it sends.
+ */
+export function canSendSupport(shown: boolean, sending: boolean, sentId: string | null): boolean {
+  return shown && !sending && sentId === null;
 }
 
 /** The banner's first line. A run with no panic record may not have crashed, so it says so. */

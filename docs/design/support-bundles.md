@@ -342,27 +342,27 @@ this is a new kind of duty for it: **owner.**
    applies a limiter like `reports::Limiter`, with allowances (**proposed**) guest 2 an hour and 5 a day, signed in
    5 and 10, everyone 40 an hour and 100 a day, and answers an id or 429. Auth is optional, as for
    reports; a signed-in player's account id is **not** stored with the bundle.
-4. The Worker streams the body into R2 under the id with a byte counter that stops at the cap,
-   checks the zip's magic and its central directory (entry count at most 16, declared unpacked
-   total at most 8 MiB, names from the fixed list), and deletes it if any check fails.
-   It stores `received`, `schema`, `version` and `size` as R2 custom metadata. It stores no
-   address.
+4. The Worker reads the body up to the cap, checks the zip (one disk; the central directory
+   exactly where the end record says; entry count at most 16; each entry's data inside the file;
+   names from the fixed list; declared unpacked total at most 8 MiB; each deflated entry inflated
+   to count it, and each entry the size it declares), and keeps it only if every check passes.
+   It stores `received` and `size` as R2 custom metadata. It stores no address.
 5. The answer is `{ "id": "S-XXXXXXXX" }`.
 
-`/api/support` is handled by the Worker and never passed on. `/api/support/` (the admit route) is
-added to the Worker's `INTERNAL` list (`worker.ts:61`) so a visitor cannot call it. A
-`worker.test.ts` case checks both.
+`/api/support` is handled by the Worker and never passed on. `/api/support/admit` and
+`/api/support/may-read` are refused by the Worker's `SUPPORT_INTERNAL` check (`worker.ts`), so a
+visitor cannot call them. The checks are tested in `apps/edge/src/support.test.ts`.
 
-**Reading a bundle.** There is **no read route.** A maintainer with the owner's Cloudflare
-login runs `tools/dev/support_fetch.sh S-XXXXXXXX` (step S3), which wraps `wrangler r2 object get`
-and then runs `vox-support check` and `vox-support show` on the file (the checked reader, with its
-caps, on the maintainer's machine). A route would need the directory's session in the Worker
-and a moderator check, and gives the web an endpoint that returns private data. Moderators who
-are not the owner can have the owner or an owner-made token fetch for them. **Owner:** whether
-moderators other than the owner need access, which would mean an owner-only route after all.
+**Reading a bundle (as built, S3; owner decision 2026-12).** Moderators may read a bundle.
+`GET /api/support/<id>` on the Worker first asks the directory, `POST /api/support/may-read` with the
+visitor's cookie, which answers yes only for a pack moderator (the moderators of `packs.rs`, made by
+`--pack-moderator`). Only then does the Worker read the object, and it sends it as
+`attachment` with `cache-control: no-store`. The directory keeps no owner for a bundle (no account
+is stored with it), so the owner's read is the same route as a moderator's, or
+`tools/dev/support_fetch.sh S-XXXXXXXX` with the owner's Cloudflare login, which also checks the names, the count, the unpacked total and each entry's size. Moderators open a bundle with the checked reader in `crates/vox-support` (`bundle::read`), not with `unzip`. There is no list route yet (`GET /api/support?recent=1` was optional and is not built).
 
-**Retention (proposed):** 30 days, by an R2 lifecycle rule on `vox-support` (set in
-`deploy/cloudflare-setup.sh`, which already makes buckets, `cloudflare-setup.sh:125-133`). A
+**Retention (owner decision):** 30 days, by an R2 lifecycle rule on `vox-support` (set in
+`deploy/cloudflare-setup.sh`, which already makes buckets). The privacy wording is in `docs/help/privacy.md`. A
 maintainer may keep a bundle longer by copying it into the issue's private notes. Deletion on
 request: the player gives the id (they have it; the issue shows it) and a maintainer runs
 `wrangler r2 object delete`; `docs/help` says so. **Owner:** the 30 days, and whether the
@@ -510,8 +510,16 @@ acceptance command. A reviewer (`vox-reviewer`) checks each before it closes. St
   (`?support=`).
 - **Do:** the flow of section 6 exactly; tests for 413, 415, a bad zip, a 429, the internal route
   refused from outside, the id shape check in `compose`.
-- **Do not:** add a read route; store an address or an account id; touch the game.
+- **Do not:** store an address or an account id. (As built: the owner chose a moderator-only read route, and the game's and the launcher's Send came in a second S3 bead, vox-5b3.16b.)
 - **Acceptance:** `cd apps/edge && bun test` passes, `cargo test -p vox-directory support` passes.
+
+**Status (desktop, as built).** The game's Send a report screen and the launcher's banner send the
+bundle the player was shown, and nothing else. Send is off until the contents show; it posts the
+zip to `<directory>/api/support` over https with a 30 second limit, reads `{"id":"S-XXXXXXXX"}`
+strictly, and the launcher then opens `/?report=bug&support=<id>` in the browser. The game has no
+browser helper, so it shows the address to type. Errors are shown in words (429 try later, 413 too
+big). The server side (the Worker's route, the directory's admit route, the bucket) is as sections
+6 and 11 describe it; the client change does not alter it.
 
 ### S4: browser diagnostics
 

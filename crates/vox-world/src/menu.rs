@@ -73,6 +73,25 @@ pub struct SupportReport {
     pub error: Option<String>,
     /// open the screen once, at the start, because a crash record is waiting
     pub once: bool,
+    /// the bytes behind the summary are shown, so Send may send them (set with the summary)
+    pub shown: bool,
+    /// a send is on its way
+    pub sending: bool,
+    /// the directory kept the bundle: its id, and the page to finish the report on
+    pub sent: Option<SupportSent>,
+}
+
+/// A bundle the directory kept: its id, and the page the player finishes the report on.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct SupportSent {
+    pub id: String,
+    pub page: String,
+}
+
+/// Whether Send may be pressed: the bundle the screen shows is there, nothing is being sent, and
+/// nothing was sent for it yet. Send is never on before the player has seen the contents.
+pub fn can_send(report: &SupportReport) -> bool {
+    report.shown && !report.sending && report.sent.is_none()
 }
 
 /// Work the menu asks vox-client to do with the game's folder (see [`SupportReport`]).
@@ -82,6 +101,8 @@ pub enum SupportRequest {
     Refresh,
     /// Save to file
     Save,
+    /// Send the bundle the screen showed to vox.fail (only after the player pressed Send)
+    Send,
     /// the screen was left: the records it showed are seen
     Seen,
 }
@@ -224,6 +245,8 @@ pub enum Choice {
     Emote(usize, i8),
     /// ask vox-client to save the support bundle to a file (the Send a report screen)
     SupportSave,
+    /// ask vox-client to send the support bundle to vox.fail (the Send a report screen)
+    SupportSend,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -565,7 +588,23 @@ fn build(
                         })
                         .id();
                     note(e, Choice::SupportSave);
-                    panel.spawn(text("Send (coming soon)", &style, 18.0, QUIET));
+                    panel.spawn(text("Sends these files to vox.fail. Kept privately for 30 days. Privacy: https://vox.fail/help#privacy", &style, 13.0, QUIET));
+                    if let Some(sent) = &report.sent {
+                        panel.spawn(text(format!("Sent: {}", sent.id), &style, 15.0, INK));
+                        panel.spawn(text(format!("To finish your report, open {} in a browser.", sent.page), &style, 14.0, QUIET));
+                    } else if report.sending {
+                        panel.spawn(text("Sending...", &style, 15.0, QUIET));
+                    } else if can_send(&report) {
+                        let e = panel
+                            .spawn(choice(Choice::SupportSend, Node { width: Val::Px(260.0), ..button_node() }))
+                            .with_children(|b| {
+                                b.spawn(text("Send to vox.fail", &style, 18.0, INK));
+                            })
+                            .id();
+                        note(e, Choice::SupportSend);
+                    } else {
+                        panel.spawn(text("Send (after the contents show)", &style, 18.0, QUIET));
+                    }
                 }
                 Screen::Settings | Screen::Voice | Screen::Emotes => {
                     let rows: Vec<Row> = if screen == Screen::Emotes {
@@ -1034,6 +1073,7 @@ fn choose(
         }
         Choice::Leave => leave(&mut exit),
         Choice::SupportSave => menus.support_requests.push(SupportRequest::Save),
+        Choice::SupportSend => menus.support_requests.push(SupportRequest::Send),
         Choice::Bind(a) => {
             menus.capture = Some(Capture { action: a, gamepad: active.is_gamepad(), armed: false, started: time.elapsed_secs() });
         }
@@ -1513,6 +1553,23 @@ mod tests {
         assert_eq!(menus.top(), Some(Screen::Report));
         assert!(!menus.take_report_once(true));
         assert_eq!(menus.stack.len(), 1);
+    }
+
+    #[test]
+    fn send_is_off_until_the_contents_show_and_once_only() {
+        let mut report = SupportReport::default();
+        assert!(!can_send(&report));
+        // a summary alone is not the bytes: Send waits for the shown flag
+        report.summary = "Vox\n".into();
+        assert!(!can_send(&report));
+        report.shown = true;
+        assert!(can_send(&report));
+        // not again while a send is on its way, or after it has an id
+        report.sending = true;
+        assert!(!can_send(&report));
+        report.sending = false;
+        report.sent = Some(SupportSent { id: "S-0123ABCD".into(), page: "https://vox.fail/?report=bug&support=S-0123ABCD".into() });
+        assert!(!can_send(&report));
     }
 
     #[test]
