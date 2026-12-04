@@ -151,8 +151,9 @@ jobs:
         run: |
           left=$(find steam/linux \( -name '*.debug' -o -name '*.pdb' -o -name '*.dSYM' -o -name '*.o' \) -print)
           [ -z "$left" ] || { echo "debug files in the depot:"; echo "$left"; exit 1; }
-          # the program itself: objcopy --strip-debug leaves no debug_ section (.gnu_debuglink is not one)
-          n=$(readelf -S steam/linux/vox-client | grep -c 'debug_' || true)
+          # the program itself: objcopy --strip-debug leaves no DWARF section (.gnu_debuglink is not
+          # one, and .debug_gdb_scripts, which it keeps, is gdb's pretty-printer hint, not debug info)
+          n=$(readelf -SW steam/linux/vox-client | grep -v 'debug_gdb_scripts' | grep -c '\.debug_' || true)
           [ "$n" = 0 ] || { echo "the program still has $n debug sections"; exit 1; }
       # artifacts don't keep file modes, so the program goes up as a tar to stay executable
       - name: Pack the depot
