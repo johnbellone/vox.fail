@@ -2,7 +2,7 @@
 // whose tests are the reference for the rules.
 
 import { expect, test } from "bun:test";
-import { cleanLine, ipv4, ipv6, isSecretName, replaceHomes, scrub, secretBearer, secretPairs, secretShapes, words, wsHosts } from "./scrub";
+import { cleanLine, ipv4, ipv6, isSecretName, replaceHomes, scrub, secretBearer, secretPairs, secretShapes, userinfo, words, wsHosts } from "./scrub";
 
 test("control characters become spaces and a URL or query is cut", () => {
   expect(cleanLine("ok\x1b[2J\rnext")).toBe("ok [2J next");
@@ -22,6 +22,16 @@ test("a home folder becomes ~, whatever the system", () => {
   expect(replaceHomes(String.raw`at C:\Users\Jo Smith\.cargo\x`)).toBe(String.raw`at ~\.cargo\x`);
   expect(replaceHomes("/Users/jo/Library/Logs/vox.log")).toBe("~/Library/Logs/vox.log");
   expect(replaceHomes("/home/jo/.local/share/vox.log")).toBe("~/.local/share/vox.log");
+});
+
+test("a URL loses its userinfo and keeps its host, as the Rust scrubber does", () => {
+  expect(userinfo("--directory-url http://sam:hunter2@vox.example:7700/api x")).toBe("--directory-url http://vox.example:7700/api x");
+  expect(userinfo("get https://deploy@vox.fail/x")).toBe("get https://vox.fail/x");
+  // an address without a scheme is not a URL, and stays
+  expect(userinfo("mail sam@vox.example")).toBe("mail sam@vox.example");
+  // a raw `@` in the password goes with it
+  expect(userinfo("http://sam:p@ss@vox.example/x")).toBe("http://vox.example/x");
+  expect(scrub("http://sam:p@ss@vox.example/x")).toBe("http://vox.example/x");
 });
 
 test("a websocket address loses its host", () => {

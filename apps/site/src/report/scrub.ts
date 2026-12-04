@@ -18,6 +18,8 @@ const ADDR = `(?:${HEX}(?::${HEX})*)?::(?:${HEX}(?::${HEX})*)?|${HEX}(?::${HEX})
 const WINDOWS_HOME = /[a-z]:[\\/]users[\\/][^\\/"'\r\n]+/gi;
 const UNIX_HOME = /\/(?:home|users)\/[^/\s"']+/gi;
 const WS_HOST = /\bwss?:\/\/[^/\s"']+/g;
+// `scheme://user:pass@`: greedy to the last `@` before the path, so a raw `@` in a password goes too
+const USERINFO = /(?<scheme>\b[A-Za-z][A-Za-z0-9+.\-]*:\/\/)[^\/\s"']+@/g;
 const BEARER = /\bbearer\s+(?:"[^"\n]*"?|'[^'\n]*'?|[A-Za-z0-9._~+\/=\-]+)/gi;
 const PAIR = /(?<name>["']?[A-Za-z0-9_.\-]+["']?)(?<sep>\s*[=:]\s*)(?<pre>Some\(|Bearer\s+)?(?<val>"[^"\n]*"?|'[^'\n]*'?|[^\s&;,"'():]*)/g;
 const TOKEN = /\b[vt]1\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}/g;
@@ -52,6 +54,14 @@ export function cleanLine(line: string): string {
 /** Any other home folder (`C:\Users\name`, `/home/name`, `/Users/name`) becomes `~`. */
 export function replaceHomes(text: string): string {
   return text.replace(WINDOWS_HOME, "~").replace(UNIX_HOME, "~");
+}
+
+/**
+ * The userinfo of a URL (`user:pass@` after `scheme://`) is removed, whatever the scheme: a password
+ * in an address is a secret, and the host is kept so the line still says where it went.
+ */
+export function userinfo(text: string): string {
+  return text.replace(USERINFO, "$<scheme>");
 }
 
 /** The host of a `ws://` or `wss://` address becomes `[host]`, as the Rust scrubber writes it. */
@@ -176,7 +186,8 @@ export function ipv6(text: string): string {
 export function scrub(text: string): string {
   const lines = text.split("\n").map(cleanLine).join("\n");
   const out = replaceHomes(lines);
-  const hosts = wsHosts(out);
+  const info = userinfo(out);
+  const hosts = wsHosts(info);
   const bearer = secretBearer(hosts);
   const pairs = secretPairs(bearer);
   const shapes = secretShapes(pairs);

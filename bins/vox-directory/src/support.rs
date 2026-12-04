@@ -45,6 +45,22 @@ pub fn new_id() -> Result<String, String> {
     Ok(out)
 }
 
+/// The key a guest's allowance is counted under. An IPv4 address is its own key. An IPv6 address
+/// is keyed by its /64: a host holds a whole /64 and can rotate through it for nothing, so one
+/// address is not one guest. An IPv4-mapped address (`::ffff:a.b.c.d`) is the IPv4 address.
+pub fn guest_key(visitor: &str) -> String {
+    match visitor.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{}/64", std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        _ => visitor.to_string(),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Admit {
     /// the bundle's length in bytes, as the Worker counted it
@@ -67,7 +83,7 @@ pub(crate) async fn admit(
     let mut keys = vec![("support:everyone".to_string(), EVERYONE)];
     match d.account(&h) {
         Some((id, _)) => keys.push((format!("support:account:{id}"), ACCOUNT)),
-        None => keys.push((format!("support:guest:{}", d.visitor(addr, &h)), GUEST)),
+        None => keys.push((format!("support:guest:{}", guest_key(&d.visitor(addr, &h))), GUEST)),
     }
     if !d.0.support_sent.lock().unwrap_or_else(|e| e.into_inner()).allow(now(), &keys) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "that's a lot of reports: try again later".into()));
@@ -119,6 +135,23 @@ mod tests {
         assert!(!id_ok("S-ABCDEFGU"), "U is not in the alphabet");
         assert!(!id_ok("S-ABCDEF/H"), "a slash");
         assert!(!id_ok("S-ABCDEFG\n"), "a line break");
+    }
+
+    #[test]
+    fn a_guest_ipv6_address_is_counted_by_its_slash_64() {
+        assert_eq!(guest_key("203.0.113.9"), "203.0.113.9", "IPv4 is unchanged");
+        assert_eq!(guest_key("::ffff:203.0.113.9"), "203.0.113.9", "a mapped IPv4 address is the IPv4 address");
+        let a = guest_key("2001:db8:1:2:aaaa:bbbb:cccc:1");
+        assert_eq!(a, "2001:db8:1:2::/64");
+        assert_eq!(a, guest_key("2001:db8:1:2:ffff::7"), "one /64 is one guest");
+        assert_ne!(a, guest_key("2001:db8:1:3::1"), "another /64 is another guest");
+        // the limiter sees the same key for every address in the /64
+        let mut l = reports::Limiter::default();
+        let t = 4_000_000;
+        let keyed = |v: &str| vec![("support:everyone".to_string(), EVERYONE), (format!("support:guest:{}", guest_key(v)), GUEST)];
+        assert!(l.allow(t, &keyed("2001:db8:1:2::1")));
+        assert!(l.allow(t, &keyed("2001:db8:1:2::2")));
+        assert!(!l.allow(t, &keyed("2001:db8:1:2:ffff::3")), "the third in the /64 is over the guest hour");
     }
 
     #[test]

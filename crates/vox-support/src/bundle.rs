@@ -62,13 +62,32 @@ pub fn build_with_flags(input: &Input, flags: &str) -> io::Result<Vec<u8>> {
     build_parts(input, Some(&cap_head(flags, FLAGS_CAP)))
 }
 
+/// The manifest as it is written: its strings are scrubbed, and its commit is checked. The commit
+/// comes from a crash record on disk, which another program could have written, so it keeps only
+/// a commit's shape (lower-case hex, as `tools/dev/symbolicate.sh` checks) or `unknown`.
+fn clean_manifest(m: &Manifest, homes: &Homes) -> Manifest {
+    let mut m = m.clone();
+    let clean = |s: &str| scrub::scrub(s, homes);
+    m.build.version = clean(&m.build.version);
+    m.build.target = clean(&m.build.target);
+    m.build.profile = clean(&m.build.profile);
+    m.machine.os = clean(&m.machine.os);
+    m.machine.arch = clean(&m.machine.arch);
+    let hex = (7..=40).contains(&m.build.commit.len()) && m.build.commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !hex && m.build.commit != "unknown" {
+        m.build.commit = "unknown".into();
+    }
+    m
+}
+
 fn build_parts(input: &Input, flags: Option<&str>) -> io::Result<Vec<u8>> {
-    let manifest = input.manifest.to_json();
+    let manifest_value = clean_manifest(&input.manifest, &input.homes);
+    let manifest = manifest_value.to_json();
     if manifest.len() > MANIFEST_CAP {
         return Err(io::Error::other("the manifest is over its cap"));
     }
     let last = crate::crash::latest(&input.crashes);
-    let summary = cap_head(&scrub::scrub(&summary_text(&input.manifest, last), &input.homes), SUMMARY_CAP);
+    let summary = cap_head(&scrub::scrub(&summary_text(&manifest_value, last), &input.homes), SUMMARY_CAP);
 
     let start = input.crashes.len().saturating_sub(KEEP);
     let mut crashes: Vec<(String, Vec<u8>)> = Vec::new();
@@ -425,6 +444,25 @@ mod tests {
         assert!(!summary.contains("second line"));
         let rec = CrashRecord::from_json(back.get("crash/1800000000.json").unwrap()).unwrap();
         assert_eq!(rec.message, "index out of bounds\nsecond line");
+    }
+
+    #[test]
+    fn the_manifest_strings_are_scrubbed_and_the_commit_is_hex_or_unknown() {
+        let mut m = manifest();
+        m.build.commit = "C:\\Users\\jo\\x".into();
+        m.build.target = "x86_64 from 203.0.113.7".into();
+        m.machine.os = "linux /home/jo".into();
+        let input = Input { manifest: m, crashes: Vec::new(), log: None, log_prev: None, homes: Homes::default() };
+        let back = read(&build(&input).unwrap()).unwrap().manifest().unwrap();
+        assert_eq!(back.build.commit, "unknown", "a commit that is not hex is not written");
+        assert!(!back.build.target.contains("203.0.113.7"), "{}", back.build.target);
+        assert_eq!(back.machine.os, "linux ~");
+        // the shape symbolicate.sh accepts stays: seven to forty lower-case hex digits
+        let mut m = manifest();
+        m.build.commit = "0123456789abcdef0123456789abcdef01234567".into();
+        assert_eq!(clean_manifest(&m, &Homes::default()).build.commit, m.build.commit);
+        m.build.commit = "ABCDEF1".into();
+        assert_eq!(clean_manifest(&m, &Homes::default()).build.commit, "unknown", "upper case is not a commit here");
     }
 
     #[test]

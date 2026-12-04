@@ -101,7 +101,8 @@ jobs:
           name: vox-symbols-windows-x64
           path: symbols/windows-x64/
           if-no-files-found: error
-          retention-days: 90
+          # the private symbol store is the home of these; a short life here limits what a public repo keeps
+          retention-days: 7
 
   linux:
     runs-on: ubuntu-24.04
@@ -167,7 +168,7 @@ jobs:
           name: vox-symbols-linux-x64
           path: symbols/linux-x64/
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 7
 
   macos:
     runs-on: macos-latest
@@ -240,7 +241,7 @@ jobs:
           name: vox-symbols-macos-universal
           path: symbols/macos-universal/
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 7
 
   release:
     # independent of the Steam upload, so a Steam problem never costs a release its files

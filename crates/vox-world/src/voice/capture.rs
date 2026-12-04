@@ -72,7 +72,8 @@ fn find_device(want: Option<&str>) -> Result<cpal::Device, String> {
             host.input_devices()
                 .map_err(|e| format!("can't list microphones: {e}"))?
                 .find(|d| dev_name(d).is_some_and(|n| n.to_lowercase().contains(&w)))
-                .ok_or_else(|| format!("no microphone matches \"{w}\""))
+                // the name the player typed stays out of the message: it is logged, and a bundle may carry the log
+                .ok_or_else(|| "the microphone set in your voice settings was not found".to_string())
         }
     }
 }
