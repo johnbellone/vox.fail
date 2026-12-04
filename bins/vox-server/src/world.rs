@@ -12937,7 +12937,7 @@ mod script_upload_tests {
     }
 
     fn open(name: &str) -> WorldState {
-        let mut c = Config::new(&db(name), vec!["grass".into(), "stone".into()]);
+        let mut c = Config::new(db(name), vec!["grass".into(), "stone".into()]);
         c.name = "unit".into();
         WorldState::open(c).unwrap()
     }

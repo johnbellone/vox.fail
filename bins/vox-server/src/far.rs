@@ -1739,10 +1739,10 @@ mod cache_tests {
     /// What a world does for one far tile: asks the cache under `key` (None when an edit lies under
     /// the tile), and on a miss builds it and stores it under `key`. `builds` counts the builds.
     fn ask(cache: &FarCache, key: Option<CacheKey>, builds: &Cell<u32>, chunk: Option<&Chunk>) -> Encodings {
-        if let Some(k) = &key {
-            if let Some(hit) = cache.get(k) {
-                return (*hit).clone();
-            }
+        if let Some(k) = &key
+            && let Some(hit) = cache.get(k)
+        {
+            return (*hit).clone();
         }
         builds.set(builds.get() + 1);
         let made = made(TILE, chunk);
