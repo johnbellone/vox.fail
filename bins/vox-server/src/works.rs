@@ -206,6 +206,11 @@ impl Presses {
         out
     }
 
+    /// Every plate and button id, pressed or not.
+    pub fn ids(&self) -> impl Iterator<Item = u16> + '_ {
+        self.plates.keys().chain(self.buttons.keys()).copied()
+    }
+
     /// For a plate block: whether it is pressed, and the id of its other state.
     pub fn plate(&self, block: u16) -> Option<(bool, u16)> {
         self.plates.get(&block).copied()
