@@ -4,6 +4,7 @@
 use super::*;
 
 #[cfg(test)]
+#[allow(clippy::module_inception)] // the layout moved here unchanged from the avatar
 mod tests {
     use super::*;
 
