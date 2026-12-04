@@ -901,8 +901,13 @@ impl WorldState {
         let rules_json = required.as_ref().map_or(cfg.blocks_json.as_deref(), |a| Some(a.merged.blocks_json.as_str()));
         let pack_defs: Vec<serde_json::Value> = packs.iter().flat_map(|p| p.blocks.iter().cloned()).collect();
         let mut rules = sim::Rules::from_palette_with(names, rules_json, &pack_defs);
-        let (circuit_rules, circuit_scan) = circuit_rules_for(&cfg);
-        let reaction_table = reaction_table_for(&cfg, &rules);
+        // the packs' circuit parts and reaction rows join the base files in pack order; a pack row
+        // that does not check refuses the open, while a bad base file only logs (signed-packs.md section 7)
+        let circuit_base = cfg.circuits_json.as_deref().unwrap_or(NO_CIRCUITS);
+        let merged_circuits = crate::signed_packs::merged_circuits(circuit_base, &packs)?;
+        let (circuit_rules, circuit_scan) = circuit_rules_for(&cfg, merged_circuits.as_deref())?;
+        let merged_reactions = crate::signed_packs::merged_reactions(cfg.reactions_json.as_deref(), &packs)?;
+        let reaction_table = reaction_table_for(&cfg, merged_reactions.as_deref(), &rules)?;
         // fire's wet thresholds come from the table's fire rows (`sim::WET_OUT_ROW`), else the constants
         rules.take_wet_thresholds(&reaction_table);
         let mut reactions = reactions::Reactions::default();
@@ -5308,22 +5313,32 @@ struct CircuitScan {
     sensors: Vec<[i32; 3]>,
 }
 
-/// The circuit's rules for a world, read from `cfg.circuits_json` against the palette, and the
-/// palette ids the tick scans for (every part but conductors, which nothing lists). A
-/// file that does not read is logged and the world runs with no parts, so a bad file cannot stop
-/// it. `data/blocks.json` names no conducting blocks, so none is passed.
-fn circuit_rules_for(cfg: &Config) -> (circuit::Rules, Vec<u16>) {
-    const EMPTY: &str = r#"{"version": 1, "conducts_tag": "conducts", "parts": []}"#;
-    let text = cfg.circuits_json.as_deref().unwrap_or(EMPTY);
-    let rules = circuit::Rules::from_json(text, &cfg.palette, &[]).unwrap_or_else(|why| {
-        eprintln!("{}: circuits: {why}; the world runs with no circuit parts", cfg.name);
-        circuit::Rules::from_json(EMPTY, &[], &[]).expect("the empty circuits file reads")
-    });
+/// The circuits file a world reads when it has none: no parts.
+const NO_CIRCUITS: &str = r#"{"version": 1, "conducts_tag": "conducts", "parts": []}"#;
+
+/// The circuit's rules for a world, and the palette ids the tick scans for (every part but
+/// conductors, which nothing lists). `merged` is the base file with the signed packs' parts in
+/// (`signed_packs::merged_circuits`), or None for `cfg.circuits_json` alone. A base file that does
+/// not read is logged and the world runs with no parts, so a bad file cannot stop it. Parts from
+/// packs that do not check refuse the open, since the pack's own parts would be lost silently.
+/// `data/blocks.json` names no conducting blocks, so none is passed.
+fn circuit_rules_for(cfg: &Config, merged: Option<&str>) -> Result<(circuit::Rules, Vec<u16>), String> {
+    let rules = match merged {
+        Some(text) => circuit::Rules::from_json(text, &cfg.palette, &[])
+            .map_err(|why| format!("{}: circuits: the packs' parts do not check: {why}", cfg.name))?,
+        None => {
+            let text = cfg.circuits_json.as_deref().unwrap_or(NO_CIRCUITS);
+            circuit::Rules::from_json(text, &cfg.palette, &[]).unwrap_or_else(|why| {
+                eprintln!("{}: circuits: {why}; the world runs with no circuit parts", cfg.name);
+                circuit::Rules::from_json(NO_CIRCUITS, &[], &[]).expect("the empty circuits file reads")
+            })
+        }
+    };
     let scan = (1..=cfg.palette.len())
         .filter_map(|i| u16::try_from(i).ok())
         .filter(|&id| rules.part(id).is_some_and(|p| !matches!(p.kind, circuit::PartKind::Conductor)))
         .collect();
-    (rules, scan)
+    Ok((rules, scan))
 }
 
 /// Who makes a block edit, as the block step needs them: the log keeps `name` and `account`; the
@@ -7216,12 +7231,14 @@ fn build_blocks(named: Vec<(String, u16)>, blocks_json: Option<&str>) -> Vec<(St
     named.into_iter().filter(|(n, _)| n.contains(':') || bases.iter().any(|b| b == n)).collect()
 }
 
-/// The reaction rows the config's `reactions_json` gives, checked against the palette (with `air`)
-/// and the tags its blocks have. A file that does not check leaves the world with no reactions, and
-/// the reason is noted once at open, as the circuits do.
-fn reaction_table_for(cfg: &Config, rules: &sim::Rules) -> vox_core::reaction::Table {
+/// The reaction rows of a world, checked against the palette (with `air`) and the tags its blocks
+/// have. `merged` is `data/reactions.json` with the signed packs' rows in (`signed_packs::merged_reactions`),
+/// or None for `cfg.reactions_json` alone. A base file that does not check leaves the world with no
+/// reactions, and the reason is noted once at open, as the circuits do. Pack rows that do not check
+/// refuse the open.
+fn reaction_table_for(cfg: &Config, merged: Option<&str>, rules: &sim::Rules) -> Result<vox_core::reaction::Table, String> {
     let empty = vox_core::reaction::Table { rows: Vec::new() };
-    let Some(text) = cfg.reactions_json.as_deref() else { return empty };
+    let Some(text) = merged.or(cfg.reactions_json.as_deref()) else { return Ok(empty) };
     let mut names = cfg.palette.clone();
     names.push("air".to_string());
     let mut tags: Vec<String> = Vec::new();
@@ -7234,10 +7251,11 @@ fn reaction_table_for(cfg: &Config, rules: &sim::Rules) -> vox_core::reaction::T
         }
     }
     match vox_core::reaction::Table::parse(text, &names, &tags) {
-        Ok(table) => table,
+        Ok(table) => Ok(table),
+        Err(e) if merged.is_some() => Err(format!("{}: reactions: the packs' rows do not check: {e}", cfg.name)),
         Err(e) => {
             eprintln!("{}: reactions: {e}; the world runs with no reactions", cfg.name);
-            empty
+            Ok(empty)
         }
     }
 }

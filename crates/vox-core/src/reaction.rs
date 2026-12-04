@@ -14,8 +14,9 @@ use serde::Deserialize;
 
 use crate::state::Kind;
 
-/// Longest reactions file [`Table::parse`] reads.
-const MAX_JSON: usize = 64 * 1024;
+/// The most bytes a reactions file may hold ([`Table::parse`] reads no more). A signed pack's
+/// `reactions` files take the same cap.
+pub const MAX_JSON: usize = 64 * 1024;
 /// Most rows a table may hold.
 pub const MAX_ROWS: usize = 256;
 /// The lowest salt a row may use. Salts below it belong to fire, snow and wet: `sim.rs` rolls with

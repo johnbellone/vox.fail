@@ -88,6 +88,9 @@ pub enum Kind {
     Font,
     Image,
     Data,
+    /// a `circuits` file: parts for the circuit solver (signed-packs.md section 7); added after
+    /// `Data` so the earlier indexes keep their meaning
+    Circuits,
 }
 
 /// A pack this one needs: its name, the key that publishes it, and the oldest version it accepts.
@@ -1120,7 +1123,7 @@ mod manifest {
         let kind_at = at + 2;
         assert_eq!(bytes[kind_at], 6, "Kind::Model is index 6");
         let mut bad = bytes.clone();
-        bad[kind_at] = 11; // one past Kind::Data, the last kind
+        bad[kind_at] = 12; // one past Kind::Circuits, the last kind
         assert!(decode(&bad).is_err());
         assert!(decode(&bytes).is_ok());
     }

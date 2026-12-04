@@ -68,7 +68,8 @@ closed list in version 1:
 | --- | --- | --- |
 | `blocks` | block definitions, the shape of `data/blocks.json` | `data/blocks.json` |
 | `shapes` | block shape families (block-catalogue section 7) | not built |
-| `reactions` | reaction rows (block-catalogue section 9) | not built |
+| `reactions` | reaction rows (block-catalogue section 9; a pack's own blocks, section 7) | `data/reactions.json` |
+| `circuits` | circuit parts (block-catalogue section 8; a pack's own blocks, section 7). Appended last: a pack that carries one needs a build that knows the kind (an older one refuses the manifest) | `data/circuits.json` |
 | `materials` | the material index and table (block-catalogue section 5) | not built |
 | `texture` | one texture array file, per size and format | not built |
 | `prop` | a prop blob or the prop catalogue | `data/props/` |
@@ -335,6 +336,16 @@ pack's, `acme-castle:models/fox.glb` is another's. Rules:
 - A world's packs have unique names. No pack overrides another's files; each file has one
   owner. (A pack that re-textures `stone` would need an overlay rule. Not in version 1.)
 - A player's character from a pack their world does not list shows as the default model.
+- A pack may carry `circuits.json` and `reactions.json` next to its `blocks.json` (kinds `circuits`
+  and `reactions`). Each is `{"version": 1, "parts": [...]}` or `{"version": 1, "reactions": [...]}`
+  with no other top-level key, capped at 64 KiB as the base files are; a larger file refuses the
+  pack before it is read. A pack adds rows for its own blocks only: a circuit part's `name` is
+  `<pack>:<name>`; a reaction row's `when.block` and every `set_block` name the pack's own blocks,
+  and its actions act on the cell decided (`on` is `cell` or absent), while its `near` may read
+  base blocks and tags. At world open the server merges the base files with each pack's rows in
+  pack load order. A salt or row id already used by the base or an earlier pack refuses the open
+  and names the owner; a pack row or part that does not check refuses the open, while a bad base
+  file only logs, as before.
 
 ## 8. The tool: `vox-pack`
 
