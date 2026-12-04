@@ -405,7 +405,7 @@ fn screenshot(
         if let Ok(list) = std::env::var("VOX_SCREENSHOT_DO") {
             w.cmds.extend(list.split(';').map(str::trim).filter(|c| !c.is_empty()).map(String::from));
         }
-        // VOX_SCREENSHOT_MENU=pause|blocks|controls|settings|emotes-screen|wheel|emotes: with that
+        // VOX_SCREENSHOT_MENU=pause|blocks|controls|settings|emotes-screen|wheel|emotes (or report-text, below): with that
         // menu or wheel open
         use vox_world::wheel::WheelKind;
         match std::env::var("VOX_SCREENSHOT_MENU").as_deref() {
@@ -426,6 +426,14 @@ fn screenshot(
         }
         now
     });
+    // VOX_SCREENSHOT_MENU=report-text: the Send a report screen's Show everything, once the
+    // one-time report screen is up with its files read
+    if std::env::var("VOX_SCREENSHOT_MENU").as_deref() == Ok("report-text")
+        && menus.top() == Some(Screen::Report)
+        && !menus.report.texts.is_empty()
+    {
+        menus.open_text();
+    }
     match shot.taken {
         None if now - ready >= shot.after => {
             commands.spawn(Screenshot::primary_window()).observe(save_to_disk(shot.path.clone()));
@@ -763,13 +771,15 @@ fn queue_admits(count: usize, bytes: usize, size: usize) -> bool {
 /// hex digits). The test `the_official_pack_is_the_committed_signed_file` checks it against that file,
 /// so a new signed file (signed-packs.md, R6.2) changes this with it.
 #[cfg(any(target_arch = "wasm32", test))]
-const OFFICIAL_VOX_PACK: &str = "e379913dc1da8a2c3e87f4dffd0b49b7e7759ae95b66cd8530a74a16d72720d3";
+const OFFICIAL_VOX_PACK: &str = "dc43a0ab03742c8b122f0ac672dc08db8139f3dc485225f28402fe5ffb8fe378";
 
 /// The entry of the manifest `m` for `path`, if the pack holds that file. Its hash names where the
-/// file is fetched from.
+/// file is fetched from. The pack's paths drop `assets/` (tools/assets/pack_official.sh), so
+/// `assets/blocks/tiles/x.png` is the entry `blocks/tiles/x.png`.
 #[cfg(any(target_arch = "wasm32", test))]
 fn entry_for<'a>(m: &'a vox_core::signed_pack::Manifest, path: &str) -> Option<&'a vox_core::signed_pack::Entry> {
-    m.entries.iter().find(|e| e.path == path)
+    let pack_path = path.strip_prefix("assets/").unwrap_or(path);
+    m.entries.iter().find(|e| e.path == pack_path)
 }
 
 /// The pack driver for this target, with its fetcher (packs.rs; signed-packs.md, step R4.5).
@@ -1125,6 +1135,21 @@ mod web {
         POSITION.with(|p| p.borrow().clone())
     }
 
+    /// The build's facts for the page's diagnostics (`build.rs` and the workspace version): the
+    /// version, the commit (`unknown` when none was given), the wire protocol, the target and the
+    /// profile, as a JSON object. No player data; the page checks it before it shows it.
+    #[wasm_bindgen]
+    pub fn build_info() -> String {
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "commit": env!("VOX_COMMIT"),
+            "protocol": vox_core::wire::PROTOCOL,
+            "target": env!("VOX_TARGET"),
+            "profile": env!("VOX_PROFILE"),
+        })
+        .to_string()
+    }
+
     /// Most events kept for a page that has not installed `vox_editor` yet; the oldest go first.
     const MAX_UNHEARD: usize = 1024;
 
@@ -1318,6 +1343,25 @@ mod tests {
     }
 
     #[test]
+    fn an_assets_path_maps_to_the_pack_path_without_assets() {
+        use vox_core::signed_pack::{Entry, Kind, Manifest, FORMAT};
+        let entry = |path: &str, hash: u8| Entry { path: path.into(), kind: Kind::Image, format: "png".into(), px: 0, len: 1, hash: [hash; 32] };
+        let m = Manifest {
+            format: FORMAT,
+            name: "vox".into(),
+            version: 1,
+            publisher: [7; 32],
+            depends: Vec::new(),
+            entries: vec![entry("blocks/tiles/x.png", 3)],
+            mirrors: Vec::new(),
+        };
+        // the start-up list asks for assets/...; the pack names the same file without assets/
+        assert_eq!(entry_for(&m, "assets/blocks/tiles/x.png").map(|e| e.hash), Some([3; 32]));
+        assert!(entry_for(&m, "blocks/tiles/x.png").is_some());
+        assert!(entry_for(&m, "assets/blocks/tiles/y.png").is_none());
+    }
+
+    #[test]
     fn the_official_pack_is_the_committed_signed_file() {
         use vox_core::signed_pack::{check_file, official_key, pack_id, verify};
         // the id names the committed file, and the file verifies with the built-in official key
@@ -1326,7 +1370,7 @@ mod tests {
         let key = official_key();
         let v = verify(signed, |k| *k == key).expect("the committed manifest verifies");
         // the files the browser names at start-up are in it, so they come by hash
-        for p in ["data/blocks.json", "data/materials.json", "data/head_fit.json", "data/bare_heads.json", "data/wardrobe.json"] {
+        for p in ["data/blocks.json", "data/materials.json", "data/head_fit.json", "data/bare_heads.json", "data/wardrobe.json", "assets/blocks/tiles/ash.png", "assets/blocks/materials/acacia_bark.colour.png"] {
             assert!(entry_for(&v.manifest, p).is_some(), "{p} is in the official pack");
         }
         // and what it holds is what the repository holds: the browser takes these files from the
@@ -1343,6 +1387,9 @@ mod tests {
             } else if let Some(name) = e.path.strip_prefix("fonts/") {
                 let found = fonts.iter().find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_lowercase() == name));
                 found.unwrap_or_else(|| panic!("{} has no file in assets/fonts", e.path)).clone()
+            } else if let Some(rest) = e.path.strip_prefix("blocks/") {
+                // the block tiles and materials (pack_official.sh drops assets/ from the path)
+                root.join("assets/blocks").join(rest)
             } else {
                 continue;
             };

@@ -1,57 +1,36 @@
 ---
 type: Status
 title: Current State of main (as of 2026-11-26)
-description: "A dated snapshot of main at 7c4e517: maturity, metrics, what works, what is unverified and what is not started."
+description: "A dated snapshot of main (2026-12-03, release 0.4.0): maturity, metrics, what ships, what is unverified and what waits on the owner."
 tags: [status, snapshot, main]
-generated: { by: agent/mcp, at: "2026-11-26T17:38:54Z" }
+generated: { by: agent/mcp, at: "2026-12-04T08:44:16Z" }
 status: stable
 stale_after: 2026-12-26
 ---
 
-# Current State of `main` (2026-11-26)
+# Current State of `main` (2026-12-04, release 0.4.0)
 
-**Scope**: `main` = `origin/main` at `7c4e517` after the restructure and follow-on work (see `status/restructure-and-follow-on-work`). 35 commits; the first six are dated 2026-11-25, the other 29 2026-11-25 to 26.
+**Scope**: `main` plus branch `feat-0.4.1-into-0.4.0` (the 0.4.1 plan folded into 0.4.0, PR into `main`), prepared for the `v0.4.0` tag. The last tag is `v0.3.0` (2026-12-01); `launcher-v0.1.0` is published. Earlier snapshots: 2026-12-03, 2026-11-26.
 
 ## Maturity
-Pre-release. No git tags, no GitHub releases, no open GitHub issues (public repo `johnbellone/vox.fail`). `v0.1.0` not cut.
+Three releases tagged (`v0.2.0`, `v0.2.1`, `v0.3.0`); 0.4.0 next. vox.fail runs on Cloudflare (Worker, container, R2). The launcher ships on its own `launcher-v*` tag.
 
-## Metrics
+## Metrics (2026-12-04)
 | Measure | Value |
 | --- | --- |
-| Rust | about 45k lines (vox-avatar 23.9k, vox-world 8.7k, directory 3.1k, vox-core 2.5k, avatar-voice 2.2k, server 1.8k, relay 1.1k, format 0.7k, client 0.7k, link 0.2k) |
-| Site (TypeScript) | about 2.6k lines, 1 test file |
-| Python tools | about 4.3k lines |
-| Tests | 256 pass, 0 fail, 1 ignored (ran 2026-11-26, 2 min 20 s warm) |
-| Tracked files | 984 (193 `.glb`); assets 110 MB |
-| Content | 38 characters; 143 prop files; 6 sets; 3 worlds |
+| Tests | `cargo test --workspace` 3,097 pass, 0 fail; `vox-launcher` (own workspace) 108 pass; site 277, edge 93, launcher page 43 |
+| Worlds | Limbo, home (a planet), yard, islands, sea, orbit, the Crypt (dungeon), void (benchmarks), as world folders in `data/worlds/` |
+| Blocks | 160 base blocks and one hidden (`sodden_dirt`), shape variants to about 840 ids; 148 CC0 materials in 79 texture-array layers |
+| Protocol | 17 (adds `PutScript` / `ScriptDone`; unreleased, so no bump) |
+| R2 buckets | `vox-packs` (signed packs, uploaded), `vox-dl`, `vox-originals`, `vox-support` (30-day rule), `vox-symbols` |
 
-## What works (by evidence)
-| Area | State | Evidence |
-| --- | --- | --- |
-| Lip sync, voice analysis, laugh/sing | Done; tested on real recordings | 21 tests in avatar-voice |
-| Avatar window, sets, lighting, effects | Done; headless-verified (software render) | screenshots, visual tests |
-| Chat features, polls, dress-up, crowd, question queue | Done; unit-tested against fakes | 85 app tests |
-| Shorts and comics | Done; one MP4 produced under Xvfb | headless run |
-| Show networking | Done; run end to end under Xvfb; relay now rate-limited | 13 relay tests |
-| World server, client, portals, weather, sky | Done; server checks moves; snapshots and restore | 16 server tests |
-| World format phase 1 | Done: region blobs, snapshots every 5 min, restore | 7 format tests |
-| Controls and HUD phases 1-4 | Built (first person, gamepad hints, menus, palette) | 48 world tests; not hardware-verified |
-| Directory: accounts, Steam/Discord, characters, economy, friends | Done; hardened Steam check, Argon2 concurrency cap | 12 tests |
-| Site | React/Mantine rewrite, builds with Bun | 1 test file |
-| Browser client | Verified in headless Chromium (earlier) | `tools/test/web_e2e.py` |
+## What 0.4.0 adds
+The block catalogue with photo textures, shapes, working blocks, circuits, `Charged` and reactions; signed packs (which may carry circuits and reactions); content packs; Lua triggers with the editor's Scripts panel and trigger tool; the planet with a far-tile cache shared in `vox-host`; Limbo, respawning, the fall from orbit; the desktop launcher; support bundles (crash prompt, Show everything, Save, Send to a private bucket, moderator read route, server bundles, split symbols; `decisions/support-bundles`); the hotbar back, default controls, UI fonts and icons. Notes: `docs/releases/0.4.0.md`.
 
-## Unverified or missing
-- **Windows**: nothing has ever run (installer, hotkeys, webcam, paths); the release workflow has never run (no tags).
-- Real GPU, real audio, live Twitch/YouTube/Kick, iPhone tracking, Whisper, relay on the internet, controllers. See `status/verification-gaps`.
-- **vox.fail production**: the domain did not resolve from the analysis machine on 2026-11-26. Unconfirmed.
-- Not started: Capitol world (backlog), built-in webcam face tracking, hosted relay, macOS, level editor, voice/chat/name tags in worlds, survival mode, 60 km worlds, world graph and generated art.
-- beads not installed.
+## Unverified
+- The live site serves `/packs/<hash>` only after the 0.4.0 Worker deploys (the tag); the browser smoke test on vox.fail waits for it. The bucket holds every planned file, and the Steam pack fetch passed against it through the Worker code run locally.
+- The symbols upload to `vox-symbols` has not run on a tagged build (`R2_SYM_*` secrets unset).
+- Texture memory and frame time measured on one integrated GPU only.
 
-# Related Concepts
-- [Restructure and Follow-on Work (the former branch, now on main)](restructure-and-follow-on-work.md): the restructure and follow-on commits
-- [Test Results on main (2026-11-26 run)](test-results.md): measured test results
-- [Verification Gaps: What Has Never Been Run](verification-gaps.md): what has never been run
-- [Risks and Open Issues (re-checked 2026-11-26)](risks-and-open-issues.md): ranked risks
-- [Roadmap and Next Steps](roadmap.md): what comes next
-- [Documentation Drift: Where the Docs Disagree with the Code](documentation-drift.md): which docs are stale
-- [Repository and Disk Hygiene Findings](repository-hygiene.md): housekeeping findings
+## Waiting on the owner
+Tagging `v0.4.0` after the merge; Steamworks and signing items as in `status/roadmap`.

@@ -16,4 +16,5 @@ Player help for Vox: how to get in, play, build and get out of trouble.
 - [Launcher](launcher.md): installing and starting Vox outside Steam, signing in and profiles.
 - [Troubleshooting](troubleshooting.md): when something does not start or connect.
 - [Checking a download](verify-downloads.md): that a release file is genuine and unchanged.
+- [Privacy: support bundles](privacy.md): what a bundle holds, when it is sent, and how long we keep it.
 - [FAQ](faq.md): short answers to common questions.

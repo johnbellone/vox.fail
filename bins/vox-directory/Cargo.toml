@@ -6,6 +6,8 @@ description = "Vox's directory: accounts, characters, sign-in tokens for world s
 
 [dependencies]
 vox-core.workspace = true
+# the panic hook's crash records and --support-bundle (docs/design/support-bundles.md, S5)
+vox-support = { path = "../../crates/vox-support" }
 vox-format.workspace = true
 axum.workspace = true
 tower-http = { version = "0.6", features = ["fs"] }

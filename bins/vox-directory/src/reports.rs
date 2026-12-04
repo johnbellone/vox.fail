@@ -133,6 +133,10 @@ pub struct NewReport {
     /// the form's hidden field: people leave it empty
     #[serde(default)]
     pub website: String,
+    /// a support bundle's id (`support::new_id`), when the player sent one: an id only, the
+    /// bundle itself is never in the issue
+    #[serde(default)]
+    pub support: String,
 }
 
 /// Who sent it, as their session says, when they agreed to say.
@@ -190,6 +194,10 @@ fn defuse(s: &str) -> String {
 /// Checks a report and writes its issue. `Err` says what's wrong, for the reporter.
 pub fn compose(r: &NewReport, who: Option<&Reporter>) -> Result<Issue, String> {
     let kind = KINDS.iter().find(|k| k.name == r.kind).ok_or("say what kind of report it is")?;
+    let support = r.support.trim();
+    if !support.is_empty() && !super::support::id_ok(support) {
+        return Err("the support bundle's id is S- and eight letters or digits".into());
+    }
     let title = clean(&r.title, false);
     let description = clean(&r.description, true);
     let (tn, dn) = (title.chars().count(), description.chars().count());
@@ -224,6 +232,10 @@ pub fn compose(r: &NewReport, who: Option<&Reporter>) -> Result<Issue, String> {
     let mut body = String::new();
     body.push_str("_Sent from the Report / Suggest form on vox.fail during the closed alpha. What the reporter wrote is quoted as written._\n\n");
     body.push_str(&format!("**Kind:** {}\n", kind.shown));
+    if !support.is_empty() {
+        // the bundle itself is private (kept 30 days, read by maintainers and moderators only)
+        body.push_str(&format!("**Support bundle:** {support} (private; not in this issue)\n"));
+    }
     match who {
         Some(w) => {
             // names are letters, digits, spaces, `_ - .` (check_name): no backticks, so code spans
@@ -424,6 +436,7 @@ mod tests {
             include_name: true,
             context: Context::default(),
             website: String::new(),
+            support: String::new(),
         }
     }
 
@@ -524,5 +537,23 @@ mod tests {
         assert!(!l.allow(t, &both));
         assert!(l.allow(t, &[("b".to_string(), (2, 2))]));
         assert!(!l.allow(t, &[("b".to_string(), (2, 2))]));
+    }
+
+    #[test]
+    fn a_support_id_is_checked_and_written_as_one_line() {
+        let mut r = report("bug", "The game closed", "It closed on the splash screen.");
+        r.support = "S-ABCDEFGH".into();
+        let issue = compose(&r, None).expect("a bug with a bundle");
+        let lines: Vec<&str> = issue.body.lines().filter(|l| l.contains("Support bundle")).collect();
+        assert_eq!(lines, vec!["**Support bundle:** S-ABCDEFGH (private; not in this issue)"]);
+        r.support = "S-ABCDEFG".into();
+        assert!(compose(&r, None).is_err(), "seven characters");
+        r.support = "S-ABCDEFGI".into();
+        assert!(compose(&r, None).is_err(), "I is not an id letter");
+        r.support = "S-ABCD\n@x".into();
+        assert!(compose(&r, None).is_err(), "no text in the id");
+        r.support = String::new();
+        let plain = compose(&r, None).expect("no bundle");
+        assert!(!plain.body.contains("Support bundle"));
     }
 }

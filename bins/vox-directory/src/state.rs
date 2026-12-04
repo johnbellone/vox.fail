@@ -185,6 +185,7 @@ impl Directory {
                 packs_dir: std::sync::OnceLock::new(),
                 packs_busy: tokio::sync::Mutex::new(()),
                 sent: Mutex::new(reports::Limiter::default()),
+                support_sent: Mutex::new(reports::Limiter::default()),
                 tries: Mutex::new(HashMap::new()),
                 hashing: tokio::sync::Semaphore::new(HASHING_AT_ONCE),
                 dummy: Argon2::default()
@@ -289,6 +290,8 @@ impl Directory {
             .route("/api/key", get(key))
             .route("/api/signed-packs/publishers", get(publishers))
             .route("/api/report", post(reports::report))
+            .route("/api/support/admit", post(support::admit))
+            .route("/api/support/may-read", post(support::may_read))
             .route("/api/wallet", get(game::wallet))
             .route("/api/send", post(game::send))
             .route("/api/inventory", get(game::inventory))

@@ -506,6 +506,16 @@ struct FarJob {
     palette: Vec<String>,
     classes: vox_core::octree::Classes,
     chunk_y: std::ops::RangeInclusive<i32>,
+    /// the host's far-tile cache and each tile's key in it, aligned with `keys`: None where the tile may
+    /// not be cached (no cache, or an edit lies under it, see `far::CacheKey::new`)
+    cache: Vec<Option<(far::FarCache, far::CacheKey)>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tiles `build_far_column` built on this thread, not served from the cache. The cache tests count
+    /// them; a column's build runs on the calling thread, so each test sees only its own.
+    static FAR_TILES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The map's rows in a planet tile's frame, as z from `north` up to `south` (exclusive). The map does
@@ -564,6 +574,20 @@ fn column_scratch(planet: &vox_core::planet::Planet, at: [i32; 2], keys: &[TileK
 /// tile past the world's bounds is held without one.
 fn build_far_column(job: FarJob, mut done: impl FnMut(TileKey, far::Encodings)) {
     use vox_core::terrain::TILE;
+    // a tile the host's cache holds is handed over as it is, so the planet is filled only for the rest
+    let mut todo = Vec::new();
+    for (i, &key) in job.keys.iter().enumerate() {
+        match job.cache.get(i).and_then(Option::as_ref) {
+            Some((cache, ck)) => match cache.get(ck) {
+                Some(made) => done(key, (*made).clone()),
+                None => todo.push(i),
+            },
+            None => todo.push(i),
+        }
+    }
+    if todo.is_empty() {
+        return;
+    }
     let mut scratch = World::new(job.scratch, job.palette.len() as u16);
     job.planet.fill(&mut scratch, job.at, &job.palette);
     // a far tile's box is 1024 blocks in the tile's own frame, which the planet's tiles (1024 wide,
@@ -587,9 +611,16 @@ fn build_far_column(job: FarJob, mut done: impl FnMut(TileKey, far::Encodings)) 
     for (k, c) in job.own {
         scratch.put_chunk(k, c);
     }
-    for &key in &job.keys {
+    for i in todo {
+        let key = job.keys[i];
         let tile = vox_core::octree::Tile::build(key, |k| scratch.chunk(k), job.chunk_y.clone(), &job.classes);
-        done(key, far::encode_tile(&tile));
+        let made = far::encode_tile(&tile);
+        #[cfg(test)]
+        FAR_TILES_BUILT.with(|n| n.set(n.get() + 1));
+        if let Some((cache, ck)) = job.cache.get(i).and_then(Option::as_ref) {
+            cache.put(ck.clone(), made.clone());
+        }
+        done(key, made);
     }
 }
 
@@ -901,8 +932,13 @@ impl WorldState {
         let rules_json = required.as_ref().map_or(cfg.blocks_json.as_deref(), |a| Some(a.merged.blocks_json.as_str()));
         let pack_defs: Vec<serde_json::Value> = packs.iter().flat_map(|p| p.blocks.iter().cloned()).collect();
         let mut rules = sim::Rules::from_palette_with(names, rules_json, &pack_defs);
-        let (circuit_rules, circuit_scan) = circuit_rules_for(&cfg);
-        let reaction_table = reaction_table_for(&cfg, &rules);
+        // the packs' circuit parts and reaction rows join the base files in pack order; a pack row
+        // that does not check refuses the open, while a bad base file only logs (signed-packs.md section 7)
+        let circuit_base = cfg.circuits_json.as_deref().unwrap_or(NO_CIRCUITS);
+        let merged_circuits = crate::signed_packs::merged_circuits(circuit_base, &packs)?;
+        let (circuit_rules, circuit_scan) = circuit_rules_for(&cfg, merged_circuits.as_deref())?;
+        let merged_reactions = crate::signed_packs::merged_reactions(cfg.reactions_json.as_deref(), &packs)?;
+        let reaction_table = reaction_table_for(&cfg, merged_reactions.as_deref(), &rules)?;
         // fire's wet thresholds come from the table's fire rows (`sim::WET_OUT_ROW`), else the constants
         rules.take_wet_thresholds(&reaction_table);
         let mut reactions = reactions::Reactions::default();
@@ -954,6 +990,13 @@ impl WorldState {
                 }
             }
         }
+        // the far-tile cache's identity of this config: the palette and the classes are final here, after
+        // the packs have joined them, and nothing later changes them (`far::identity`)
+        let far_id = cfg
+            .tile
+            .as_ref()
+            .and_then(|t| t.planet.as_deref())
+            .map_or(0, |p| far::identity(p, cfg.bounds, &cfg.places, &cfg.palette, &cfg.far_classes));
         let mut s = WorldState {
             cfg,
             db,
@@ -965,6 +1008,7 @@ impl WorldState {
             watcher_far: HashMap::new(),
             far: far::FarField::default(),
             far_events: None,
+            far_id,
             borrowed: HashMap::new(),
             neighbour_chunks: HashMap::new(),
             border_dirty: HashSet::new(),
@@ -3655,6 +3699,17 @@ impl WorldState {
         for &k in &keys {
             self.far.begin_build(k);
         }
+        // a tile whose ground may hold edits (the world's own stored chunks in its box, or a neighbour's
+        // edited chunks) is built by this world and never cached (`far::CacheKey::new`)
+        let edited: Vec<ChunkKey> = own.iter().map(|(k, _)| *k).chain(self.neighbour_chunks.keys().copied()).collect();
+        let cache: Vec<Option<(far::FarCache, far::CacheKey)>> = keys
+            .iter()
+            .map(|&k| {
+                let shared = self.cfg.far_cache.as_ref()?;
+                let ck = far::CacheKey::new(planet.seed, planet.size, self.far_id, tile.at, k, edited.iter().copied())?;
+                Some((shared.clone(), ck))
+            })
+            .collect();
         let job = FarJob {
             column: [key[0], key[2]],
             keys: keys.clone(),
@@ -3666,6 +3721,7 @@ impl WorldState {
             palette: self.cfg.palette.clone(),
             classes: self.cfg.far_classes.clone(),
             chunk_y: chunk_y(bounds),
+            cache,
         };
         let spawned = std::thread::Builder::new().name(format!("far-{}", self.cfg.name)).spawn(move || {
             // the slot is given back when this closure ends, however it ends
@@ -3854,6 +3910,35 @@ impl WorldState {
     fn refuse_entity(&mut self, conn: u64, tx: &mpsc::Sender<Message>, id: u32, why: EntityWhy) {
         if !Self::send_to(tx, &ToClient::EntityRefused { id, why }) {
             self.leave(conn);
+        }
+    }
+
+    /// Keeps an uploaded script (`ToServer::PutScript`; scripting.md, How a script gets there). The
+    /// source was checked by `judge`; it is compiled in the world's VM first, so a script that does
+    /// not compile is not kept, and its error goes to the sender as a notice (the first line, with
+    /// no paths in it). A kept script is answered with its name. Its cap is `entities::MAX_SCRIPTS`,
+    /// the most `add_script` holds.
+    fn store_script(&mut self, conn: u64, id: u32, source: &str) -> bool {
+        let Some(tx) = self.players.get(&conn).map(|p| p.tx.clone()) else { return false };
+        let hex: String = vox_format::script::hash(source.as_bytes()).0.iter().map(|b| format!("{b:02x}")).collect();
+        if let Err(why) = self.script_vm.compile(&hex, source) {
+            let shown: String = why.split_whitespace().filter(|w| !w.contains(['/', '\\'])).collect::<Vec<_>>().join(" ");
+            let text: String = format!("your script was not kept: {shown}").chars().take(120).collect();
+            let _ = Self::send_to(&tx, &ToClient::Notice { text });
+            self.refuse_entity(conn, &tx, id, EntityWhy::Invalid);
+            return false;
+        }
+        match self.scripts.add_script(source.as_bytes()) {
+            Ok(hash) => {
+                if !Self::send_to(&tx, &ToClient::ScriptDone { id, hash }) {
+                    self.leave(conn);
+                }
+                true
+            }
+            Err(_) => {
+                self.refuse_entity(conn, &tx, id, EntityWhy::TooMany);
+                false
+            }
         }
     }
 
@@ -4111,6 +4196,7 @@ impl WorldState {
                 (EntityChange { seq, entity: eid, component: Some(component) }, zones, touched)
             }
             Edit::Build { node } => return self.start_build(conn, id, node),
+            Edit::Script { source } => return self.store_script(conn, id, &source),
             Edit::Remove { entity, .. } => {
                 let Some(old) = self.entities.remove(seq, when, name, account, entity) else {
                     self.refuse_entity(conn, &tx, id, EntityWhy::Changed);
@@ -4908,6 +4994,19 @@ impl WorldState {
                 }
                 Ok(())
             }
+            // a script is the world's own code, so only an editor keeps one (scripting.md, How a
+            // script gets there). Checked here, so a source that does not check is never compiled.
+            Edit::Script { source } => {
+                if role != Role::Editor {
+                    return Err(EntityWhy::NotYours);
+                }
+                vox_format::script::check(source.as_bytes()).map_err(|_| EntityWhy::Invalid)?;
+                let name = vox_format::script::hash(source.as_bytes()).0;
+                if self.scripts.script(&name).is_none() && self.scripts.held().len() >= entities::MAX_SCRIPTS {
+                    return Err(EntityWhy::TooMany);
+                }
+                Ok(())
+            }
             Edit::Remove { entity, expect } => {
                 let old = self.held(*entity, *expect)?;
                 let (known_prop, footprint_free, prop_cells, prop_supported) = self.prop_rules(Some(*entity));
@@ -5037,6 +5136,8 @@ impl WorldState {
                 self.entity_edit(conn, id, Edit::Remove { entity, expect });
             }
             ToServer::Build { id, node } => self.entity_edit(conn, id, Edit::Build { node }),
+            // an editor's script (protocol 17): rate limited and judged as an edit, then kept by `store_script`
+            ToServer::PutScript { id, source } => self.entity_edit(conn, id, Edit::Script { source }),
             ToServer::Unbuild { id, build } => self.start_unbuild(conn, id, build),
             // a box fill (protocol 14): judged and queued by `start_fill`
             ToServer::Fill { id, min, max, block, mode } => self.start_fill(conn, id, min, max, block, mode),
@@ -5308,22 +5409,32 @@ struct CircuitScan {
     sensors: Vec<[i32; 3]>,
 }
 
-/// The circuit's rules for a world, read from `cfg.circuits_json` against the palette, and the
-/// palette ids the tick scans for (every part but conductors, which nothing lists). A
-/// file that does not read is logged and the world runs with no parts, so a bad file cannot stop
-/// it. `data/blocks.json` names no conducting blocks, so none is passed.
-fn circuit_rules_for(cfg: &Config) -> (circuit::Rules, Vec<u16>) {
-    const EMPTY: &str = r#"{"version": 1, "conducts_tag": "conducts", "parts": []}"#;
-    let text = cfg.circuits_json.as_deref().unwrap_or(EMPTY);
-    let rules = circuit::Rules::from_json(text, &cfg.palette, &[]).unwrap_or_else(|why| {
-        eprintln!("{}: circuits: {why}; the world runs with no circuit parts", cfg.name);
-        circuit::Rules::from_json(EMPTY, &[], &[]).expect("the empty circuits file reads")
-    });
+/// The circuits file a world reads when it has none: no parts.
+const NO_CIRCUITS: &str = r#"{"version": 1, "conducts_tag": "conducts", "parts": []}"#;
+
+/// The circuit's rules for a world, and the palette ids the tick scans for (every part but
+/// conductors, which nothing lists). `merged` is the base file with the signed packs' parts in
+/// (`signed_packs::merged_circuits`), or None for `cfg.circuits_json` alone. A base file that does
+/// not read is logged and the world runs with no parts, so a bad file cannot stop it. Parts from
+/// packs that do not check refuse the open, since the pack's own parts would be lost silently.
+/// `data/blocks.json` names no conducting blocks, so none is passed.
+fn circuit_rules_for(cfg: &Config, merged: Option<&str>) -> Result<(circuit::Rules, Vec<u16>), String> {
+    let rules = match merged {
+        Some(text) => circuit::Rules::from_json(text, &cfg.palette, &[])
+            .map_err(|why| format!("{}: circuits: the packs' parts do not check: {why}", cfg.name))?,
+        None => {
+            let text = cfg.circuits_json.as_deref().unwrap_or(NO_CIRCUITS);
+            circuit::Rules::from_json(text, &cfg.palette, &[]).unwrap_or_else(|why| {
+                eprintln!("{}: circuits: {why}; the world runs with no circuit parts", cfg.name);
+                circuit::Rules::from_json(NO_CIRCUITS, &[], &[]).expect("the empty circuits file reads")
+            })
+        }
+    };
     let scan = (1..=cfg.palette.len())
         .filter_map(|i| u16::try_from(i).ok())
         .filter(|&id| rules.part(id).is_some_and(|p| !matches!(p.kind, circuit::PartKind::Conductor)))
         .collect();
-    (rules, scan)
+    Ok((rules, scan))
 }
 
 /// Who makes a block edit, as the block step needs them: the log keeps `name` and `account`; the
@@ -6880,6 +6991,92 @@ fn chunk_y(bounds: Bounds) -> std::ops::RangeInclusive<i32> {
 mod far_measure {
     use super::*;
 
+    /// Two worlds on one planet share the host's far-tile cache: a generated tile is built once, and the
+    /// second world is handed the same encodings. With no key (an edit lies under the tile) it is built
+    /// again and nothing is stored.
+    #[test]
+    fn two_worlds_sharing_a_far_cache_build_a_generated_tile_once() {
+        let planet = std::sync::Arc::new(vox_core::planet::Planet::new(7, [4, 3], vox_core::planet::Params::default()).unwrap());
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json")).unwrap();
+        let palette = vox_core::palette_names(&text).unwrap();
+        let classes = vox_core::octree::Classes::from_blocks_json(&text).unwrap();
+        let bounds = Bounds { lo: [-(1 << 20), -1024, -(1 << 20)], hi: [1 << 20, 3072, 1 << 20] };
+        let (at, key): ([i32; 2], TileKey) = ([0, 1], [0, 0, 0]);
+        let scratch = column_scratch(&planet, at, &[key], bounds);
+        let job = |cache: Vec<Option<(far::FarCache, far::CacheKey)>>| FarJob {
+            column: [key[0], key[2]],
+            keys: vec![key],
+            planet: planet.clone(),
+            at,
+            scratch,
+            own: Vec::new(),
+            places: Vec::new(),
+            palette: palette.clone(),
+            classes: classes.clone(),
+            chunk_y: chunk_y(bounds),
+            cache,
+        };
+        let run = |j: FarJob| {
+            let mut out = Vec::new();
+            build_far_column(j, |k, m| {
+                assert_eq!(k, key);
+                out = m.depths;
+            });
+            out
+        };
+        let built = || FAR_TILES_BUILT.with(std::cell::Cell::get);
+        let shared = far::FarCache::host();
+        let id = far::identity(&planet, bounds, &[], &palette, &classes);
+        let keyed = || vec![far::CacheKey::new(planet.seed, planet.size, id, at, key, []).map(|ck| (shared.clone(), ck))];
+        FAR_TILES_BUILT.with(|n| n.set(0));
+        let first = run(job(keyed()));
+        let second = run(job(keyed()));
+        assert_eq!(built(), 1, "the second world is served from the cache");
+        assert_eq!(first, second, "the same encodings");
+        assert!(far::CacheKey::new(planet.seed, planet.size, id, at, key, [ChunkKey([0, 0, 0])]).is_none(), "an edit under the tile: no key");
+        run(job(vec![None]));
+        assert_eq!(built(), 2, "without a key the tile is built, not served");
+    }
+
+    /// A far tile is keyed by its planet tile, not its own key: two worlds one planet tile apart make other
+    /// ground (so other encodings), and a tile that is the same planet tile in another world's frame makes
+    /// the same ground (the planet wraps east to west, `Planet::u_of`), so it shares the entry.
+    #[test]
+    fn a_far_tile_is_made_from_its_planet_tile() {
+        let planet = std::sync::Arc::new(vox_core::planet::Planet::new(7, [4, 3], vox_core::planet::Params::default()).unwrap());
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/blocks.json")).unwrap();
+        let palette = vox_core::palette_names(&text).unwrap();
+        let classes = vox_core::octree::Classes::from_blocks_json(&text).unwrap();
+        let bounds = Bounds { lo: [-(1 << 20), -1024, -(1 << 20)], hi: [1 << 20, 3072, 1 << 20] };
+        let id = far::identity(&planet, bounds, &[], &palette, &classes);
+        // the encodings of far tile `key` of a world on tile `at`, built with no cache
+        let made = |at: [i32; 2], key: TileKey| {
+            let job = FarJob {
+                column: [key[0], key[2]],
+                keys: vec![key],
+                planet: planet.clone(),
+                at,
+                scratch: column_scratch(&planet, at, &[key], bounds),
+                own: Vec::new(),
+                places: Vec::new(),
+                palette: palette.clone(),
+                classes: classes.clone(),
+                chunk_y: chunk_y(bounds),
+                cache: vec![None],
+            };
+            let mut out = Vec::new();
+            build_far_column(job, |_, m| out = m.depths);
+            out
+        };
+        let key = |at: [i32; 2], tile: TileKey| far::CacheKey::new(planet.seed, planet.size, id, at, tile, []).unwrap();
+        // tile [0,0,0] of a world on tile [0,1] is planet tile (0, 1); on [1,1] it is (1, 1)
+        assert_ne!(key([0, 1], [0, 0, 0]), key([1, 1], [0, 0, 0]), "the same local key, another planet tile");
+        assert_ne!(made([0, 1], [0, 0, 0]), made([1, 1], [0, 0, 0]), "the same local key, other ground");
+        // tile [-1,0,0] of a world on [1,1] is planet tile (0, 1), the same as tile [0,0,0] of one on [0,1]
+        assert_eq!(key([0, 1], [0, 0, 0]), key([1, 1], [-1, 0, 0]), "the same planet tile, from another frame");
+        assert_eq!(made([0, 1], [0, 0, 0]), made([1, 1], [-1, 0, 0]), "the same planet tile, the same encodings");
+    }
+
     /// A measurement, not a check: the far tiles of one planet column (seed 7, a 200 x 200 map, tile
     /// [39, 154], where the yard stands), for the tile's neighbours to the west, east, north and south.
     /// The yard's own column is `[0, 0]`. It prints each tile's encoded bytes at each depth 1 to 9
@@ -6920,6 +7117,7 @@ mod far_measure {
                     palette: palette.clone(),
                     classes: classes.clone(),
                     chunk_y: chunk_y(bounds),
+                    cache: vec![None; keys.len()],
                 };
                 let started = Instant::now();
                 let mut last = started;
@@ -7216,12 +7414,14 @@ fn build_blocks(named: Vec<(String, u16)>, blocks_json: Option<&str>) -> Vec<(St
     named.into_iter().filter(|(n, _)| n.contains(':') || bases.iter().any(|b| b == n)).collect()
 }
 
-/// The reaction rows the config's `reactions_json` gives, checked against the palette (with `air`)
-/// and the tags its blocks have. A file that does not check leaves the world with no reactions, and
-/// the reason is noted once at open, as the circuits do.
-fn reaction_table_for(cfg: &Config, rules: &sim::Rules) -> vox_core::reaction::Table {
+/// The reaction rows of a world, checked against the palette (with `air`) and the tags its blocks
+/// have. `merged` is `data/reactions.json` with the signed packs' rows in (`signed_packs::merged_reactions`),
+/// or None for `cfg.reactions_json` alone. A base file that does not check leaves the world with no
+/// reactions, and the reason is noted once at open, as the circuits do. Pack rows that do not check
+/// refuse the open.
+fn reaction_table_for(cfg: &Config, merged: Option<&str>, rules: &sim::Rules) -> Result<vox_core::reaction::Table, String> {
     let empty = vox_core::reaction::Table { rows: Vec::new() };
-    let Some(text) = cfg.reactions_json.as_deref() else { return empty };
+    let Some(text) = merged.or(cfg.reactions_json.as_deref()) else { return Ok(empty) };
     let mut names = cfg.palette.clone();
     names.push("air".to_string());
     let mut tags: Vec<String> = Vec::new();
@@ -7234,10 +7434,11 @@ fn reaction_table_for(cfg: &Config, rules: &sim::Rules) -> vox_core::reaction::T
         }
     }
     match vox_core::reaction::Table::parse(text, &names, &tags) {
-        Ok(table) => table,
+        Ok(table) => Ok(table),
+        Err(e) if merged.is_some() => Err(format!("{}: reactions: the packs' rows do not check: {e}", cfg.name)),
         Err(e) => {
             eprintln!("{}: reactions: {e}; the world runs with no reactions", cfg.name);
-            empty
+            Ok(empty)
         }
     }
 }
@@ -12714,5 +12915,121 @@ mod pack_script_tests {
         assert!(s.scripts.state(&key(gone)).is_none(), "a stale prop row survived the reopen");
         assert_eq!(row(&key(gone)), 0, "a stale prop row's row survived the reopen");
         let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[cfg(test)]
+mod script_upload_tests {
+    //! The editor's script upload (`ToServer::PutScript`): who may send one, what is refused, and
+    //! that a kept script is named by a Trigger.
+    use super::*;
+    use crate::entities::MAX_SCRIPTS;
+    use vox_core::trigger::{On, Trigger, Watch};
+
+    const SRC: &str = "function on_event(ev, ctx)\n  ctx.state.n = 1\nend\n";
+
+    fn db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("vox-script-upload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{name}.db"));
+        let _ = std::fs::remove_file(&p);
+        p.to_str().unwrap().to_string()
+    }
+
+    fn open(name: &str) -> WorldState {
+        let mut c = Config::new(db(name), vec!["grass".into(), "stone".into()]);
+        c.name = "unit".into();
+        WorldState::open(c).unwrap()
+    }
+
+    /// Joins a guest standing at `at`, with no account: an editor on an `editors_all` world, else a builder.
+    fn join(s: &mut WorldState, conn: u64, at: [f32; 3]) -> mpsc::Receiver<Message> {
+        let (tx, rx) = mpsc::channel(16_384);
+        s.join(conn, tx, PROTOCOL, format!("P{conn}"), vec![], None, Some(at), None);
+        rx
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<Message>) -> Vec<ToClient> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(b) = m {
+                out.push(wire::decode(&b).unwrap());
+            }
+        }
+        out
+    }
+
+    fn put(s: &mut WorldState, id: u32, source: &str) {
+        s.message(1, ToServer::PutScript { id, source: source.into() });
+    }
+
+    #[test]
+    fn an_editors_script_is_kept_and_a_trigger_may_name_it() {
+        let mut s = open("kept");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        put(&mut s, 1, SRC);
+        let hash = vox_format::script::hash(SRC.as_bytes()).0;
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::ScriptDone { id: 1, hash: h } if *h == hash)), "{got:?}");
+        assert_eq!(s.scripts.script(&hash), Some(SRC));
+        // a Trigger that names the uploaded script is not refused for want of it
+        let t = Trigger { name: "t".into(), watch: Watch::Box { min: [0, 0, 0], max: [1, 1, 1] }, on: vec![On::Enter], script: hash, func: "on_event".into(), params: String::new(), owner: Some(1), enabled: true, off: None };
+        let edit = Edit::Put { entity: None, expect: None, component: Component::Trigger(t) };
+        assert!(!matches!(s.judge(&edit, Role::Editor, Some(1), Some([0.5, 3.0, 0.5]), None), Err(EntityWhy::NoSuchScript)));
+    }
+
+    #[test]
+    fn a_player_who_is_not_an_editor_may_not_keep_a_script() {
+        let mut s = open("builder");
+        let mut rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        put(&mut s, 2, SRC);
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 2, why: EntityWhy::NotYours })), "{got:?}");
+        assert!(s.scripts.held().is_empty());
+    }
+
+    #[test]
+    fn a_script_that_does_not_check_is_refused_and_kept_nowhere() {
+        let mut s = open("check");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        put(&mut s, 3, "print('a\u{7}')\n");
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 3, why: EntityWhy::Invalid })), "{got:?}");
+        assert!(s.scripts.held().is_empty());
+    }
+
+    #[test]
+    fn a_script_that_does_not_compile_is_refused_with_its_first_line() {
+        let mut s = open("compile");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        put(&mut s, 4, "function on_event(ev, ctx\n  ctx.state.n = 1\nend\n");
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 4, why: EntityWhy::Invalid })), "{got:?}");
+        assert!(
+            got.iter().any(|m| matches!(m, ToClient::Notice { text } if text.starts_with("your script was not kept: ") && !text.contains('\n') && !text.contains('/'))),
+            "{got:?}"
+        );
+        assert!(s.scripts.held().is_empty());
+    }
+
+    #[test]
+    fn a_world_keeps_at_most_max_scripts() {
+        let mut s = open("cap");
+        s.cfg.editors_all = true;
+        let mut rx = join(&mut s, 1, [0.5, 3.0, 0.5]);
+        for i in 0..MAX_SCRIPTS {
+            s.scripts.add_script(format!("local n = {i}\n").as_bytes()).unwrap();
+        }
+        put(&mut s, 5, "local n = 'one more'\n");
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::EntityRefused { id: 5, why: EntityWhy::TooMany })), "{got:?}");
+        assert_eq!(s.scripts.held().len(), MAX_SCRIPTS);
+        // a script the world already holds is not a new one: it is answered as kept
+        put(&mut s, 6, "local n = 0\n");
+        let got = drain(&mut rx);
+        assert!(got.iter().any(|m| matches!(m, ToClient::ScriptDone { id: 6, .. })), "{got:?}");
     }
 }

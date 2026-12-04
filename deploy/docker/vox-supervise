@@ -14,6 +14,23 @@ say() { echo "supervise: $*"; }
 # Litestream holds the R2 keys; the servers don't need them
 unset LITESTREAM_ACCESS_KEY_ID LITESTREAM_SECRET_ACCESS_KEY
 
+# Everything this script and the servers write to stderr also goes to $DATA/logs/supervise.log, for
+# the operator reading the host. It is not in a support bundle: a bundle holds no log
+# (docs/design/support-bundles.md, S5). The lines can hold player names and account ids the servers
+# print, so the folder and file are private to the service user (mode 700 and 600). Litestream
+# replicates only *.db, so the file stays on the host. The file is cut once per start: an earlier
+# one over 8 MiB becomes supervise.prev.log. A bash tee cannot cut a file while a run is still
+# writing it, so one run may write past the cap.
+LOGS="$DATA/logs"
+LOG_CAP=$((8 * 1024 * 1024))
+mkdir -p "$LOGS" && chmod 700 "$LOGS"
+if [ -f "$LOGS/supervise.log" ] && [ "$(wc -c < "$LOGS/supervise.log")" -gt "$LOG_CAP" ]; then
+  mv -f "$LOGS/supervise.log" "$LOGS/supervise.prev.log"
+fi
+# touch and chmod first: a file made by an earlier start may have a looser mode
+touch "$LOGS/supervise.log" && chmod 600 "$LOGS/supervise.log"
+exec 2> >(tee -a "$LOGS/supervise.log" >&2)
+
 read_args() { # file -> the array named by $2, skipping blank lines and # comments
   local -n out="$2"
   out=()

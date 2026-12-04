@@ -15,7 +15,7 @@
 //! | a `shaders` folder; `.wgsl`, `.wesl`, `.glsl`, `.spv` | refused | |
 //! | `.wasm`; `.js`, `.lua`, `.py`, `.sh` | refused | |
 //! | `textures/<map>.<px>.<format>.ktx2` | texture | `ktx2-<format>` |
-//! | `blocks.json`, `shapes.json`, `reactions.json`, `materials.json` (any folder) | blocks, shapes, reactions, materials | `json` |
+//! | `blocks.json`, `shapes.json`, `reactions.json`, `circuits.json`, `materials.json` (any folder) | blocks, shapes, reactions, circuits, materials | `json` |
 //! | other `.json` under a `props` folder | prop | `json` |
 //! | other `.json` | data | `json` |
 //! | `.voxp` | prop | `voxp` |
@@ -314,6 +314,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Blocks => "blocks",
         Kind::Shapes => "shapes",
         Kind::Reactions => "reactions",
+        Kind::Circuits => "circuits",
         Kind::Materials => "materials",
         Kind::Texture => "texture",
         Kind::Prop => "prop",
@@ -436,6 +437,7 @@ fn classify(path: &str) -> Result<(Kind, String, u16), String> {
                 "blocks.json" => Kind::Blocks,
                 "shapes.json" => Kind::Shapes,
                 "reactions.json" => Kind::Reactions,
+                "circuits.json" => Kind::Circuits,
                 "materials.json" => Kind::Materials,
                 _ if path.split('/').any(|part| part == "props") => Kind::Prop,
                 _ => Kind::Data,
@@ -1177,6 +1179,13 @@ mod tests {
     fn fonts_take_their_licence_as_text() {
         assert_eq!(classify("fonts/PressStart2P-OFL.txt"), Ok((Kind::Font, "txt".into(), 0)));
         assert_eq!(classify("fonts/PressStart2P-Regular.ttf"), Ok((Kind::Font, "ttf".into(), 0)));
+    }
+
+    #[test]
+    fn rule_files_take_their_kinds_anywhere() {
+        assert_eq!(classify("data/reactions.json"), Ok((Kind::Reactions, "json".into(), 0)));
+        assert_eq!(classify("acme/circuits.json"), Ok((Kind::Circuits, "json".into(), 0)));
+        assert_eq!(classify("data/works.json"), Ok((Kind::Data, "json".into(), 0)));
     }
 
     #[test]

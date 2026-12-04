@@ -868,6 +868,14 @@ pub fn receive(
                             out.0.push(ev);
                         }
                     }
+                    // the world kept a script the editor sent (protocol 17): the page hears its name
+                    ToClient::ScriptDone { id, hash } => {
+                        if let (Some(out), Some(st)) = (editor.as_mut(), editing.as_mut())
+                            && let Some(ev) = st.script_done(id, hash)
+                        {
+                            out.0.push(ev);
+                        }
+                    }
                     // the player's rights (protocol 14): a list over the cap or with an inverted plot is
                     // refused whole. Otherwise the editor's previews judge with it from now on, and the
                     // page hears the answer (edit mode only): whether they may edit any box, and how many

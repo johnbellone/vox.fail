@@ -2,7 +2,7 @@
 # Sets up vox.fail's Cloudflare side with the cf command line (signed in with `cf auth login`), for
 # the servers in a Cloudflare Container behind the edge Worker (docs/design/cloudflare-hosting.md):
 # the zone settings, the cache and www redirect rules, the DNS records, the R2 buckets (the one the
-# databases are streamed to, and the two for signed packs), and the Worker's secrets. It also
+# databases are streamed to, the two for signed packs, and the symbol store), and the Worker's secrets. It also
 # takes away the old tunnel "vox".
 # Safe to run again: each step checks what's there first, a secret already set is left as it is
 # (a new directory key would sign everyone out), and it stops rather than replace a DNS record it
@@ -25,6 +25,9 @@ BUCKET=vox-data
 # PACKS binding in apps/edge/wrangler.jsonc names the same bucket; the originals are never served.
 PACKS_BUCKET="${VOX_PACKS_BUCKET:-vox-packs}"
 ORIGINALS_BUCKET="${VOX_ORIGINALS_BUCKET:-vox-originals}"
+SUPPORT_BUCKET=vox-support
+# the debug info of each build (steam.yml uploads it under <commit>/<target>/; symbolicate.sh reads it)
+SYMBOLS_BUCKET=vox-symbols
 CF="${CF:-cf}"
 command -v "$CF" >/dev/null || CF="$HOME/.bun/bin/cf"
 command -v "$CF" >/dev/null || { echo "needs the cf command line"; exit 1; }
@@ -134,6 +137,17 @@ r2_bucket "$DL_BUCKET"
 r2_bucket "$BUCKET"
 r2_bucket "$PACKS_BUCKET"
 r2_bucket "$ORIGINALS_BUCKET"
+# the support bundles (docs/design/support-bundles.md section 6): private, written by the Worker
+# (SUPPORT in apps/edge/wrangler.jsonc), read only by a moderator through its GET; kept 30 days
+# (docs/help/privacy.md). The rule replaces the bucket's rules, so running this again changes nothing.
+r2_bucket "$SUPPORT_BUCKET"
+"$CF" r2 buckets lifecycle update "$SUPPORT_BUCKET" -f --rules '[{"id":"expire-30-days","enabled":true,"conditions":{"prefix":""},"deleteObjectsTransition":{"condition":{"type":"Age","maxAge":2592000}}}]'
+"$CF" r2 buckets lifecycle get "$SUPPORT_BUCKET"
+log "R2 bucket $SUPPORT_BUCKET keeps its bundles 30 days"
+
+# The symbol store is private like the rest (no public URL, no rule for it here). It has no lifecycle
+# rule, so its files stay until someone deletes them; docs/design/support-bundles.md, section 7.
+r2_bucket "$SYMBOLS_BUCKET"
 
 # ---- the Worker's secrets (read by the container, apps/edge/src/container.ts)
 HAVE="$("$CF" workers secrets list --worker "$WORKER" | q '" ".join(r["name"] for r in rows)')"

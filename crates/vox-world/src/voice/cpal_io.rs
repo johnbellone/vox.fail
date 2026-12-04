@@ -72,7 +72,8 @@ pub fn find_input(want: Option<&str>, fallback: bool) -> Result<cpal::Device, St
         None if fallback => host
             .default_input_device()
             .ok_or_else(|| "no microphone found".to_string()),
-        None => Err(format!("no microphone matches \"{w}\"")),
+        // the name the player typed stays out of the message: it is logged, and a bundle may carry the log
+        None => Err("the microphone set in your voice settings was not found".to_string()),
     }
 }
 

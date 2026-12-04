@@ -134,6 +134,10 @@ pub enum Command {
         #[serde(rename = "ref", default)]
         r#ref: Option<u32>,
     },
+    /// upload a script the editor wrote: the world checks it, compiles it and keeps it (an editor's
+    /// own code, scripting.md, How a script gets there). The page hears `ScriptDone` with its name,
+    /// or `ScriptRefused`; the world's first error line comes as a notice.
+    PutScript { source: String },
 }
 
 /// One entity's change: its new component, or None when it was removed.
@@ -229,6 +233,14 @@ pub enum Event {
     /// only in the portal's first minute. Sent when any of them changes, once after the editor
     /// starts, and again after a reset.
     History { undo: u32, redo: u32, undo_buys: bool, undo_takes_back: bool, redo_buys: bool, redo_takes_back: bool },
+    /// the world kept the script the page sent: its name, as a Trigger names it (32 hex characters)
+    ScriptDone {
+        #[serde(with = "prop_hash")]
+        hash: [u8; 16],
+    },
+    /// the world did not keep the script the page sent: `why` is the reason's name (as `Refused`'s)
+    /// and `message` the sentence for it
+    ScriptRefused { why: String, message: String },
 }
 
 /// Parses a command from the page. Refuses it over [`MAX_COMMAND_BYTES`] before reading it,
@@ -295,11 +307,27 @@ pub fn event_json(e: &Event) -> String {
 mod tests {
     use super::*;
     use vox_core::entity::{Dest, EntityWhy, Portal};
+    use vox_core::trigger::{On, Trigger, Watch};
 
     const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/site/src/game/editor.samples.json");
 
     /// A catalogue prop's hash for the samples: 0102...10 in hex.
     const SAMPLE_PROP: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+    /// A script trigger watching a box, as the trigger form makes it (its script is the sample hash).
+    fn sample_trigger() -> Component {
+        Component::Trigger(Trigger {
+            name: "gate".into(),
+            watch: Watch::Box { min: [0, 0, 0], max: [3, 1, 3] },
+            on: vec![On::Enter, On::Leave],
+            script: SAMPLE_PROP,
+            func: "on_enter".into(),
+            params: r#"{"door":"north"}"#.into(),
+            owner: None,
+            enabled: true,
+            off: None,
+        })
+    }
 
     /// The yard's `void` doorway, as its level file has it.
     fn yard_portal() -> Component {
@@ -347,6 +375,8 @@ mod tests {
             Command::Play { on: true },
             Command::Fill { r#ref: Some(5) },
             Command::Fill { r#ref: None },
+            Command::Create { component: sample_trigger(), r#ref: Some(6) },
+            Command::PutScript { source: "vox.log('hi')\n".into() },
         ]
     }
 
@@ -357,6 +387,7 @@ mod tests {
                 changes: vec![
                     Change { entity: 3, seq: 12, component: Some(yard_portal()) },
                     Change { entity: 4, seq: 13, component: None },
+                    Change { entity: 5, seq: 14, component: Some(sample_trigger()) },
                 ],
             },
             Event::Selected { entity: Some(3) },
@@ -364,6 +395,8 @@ mod tests {
             Event::Refused { id: 7, r#ref: Some(2), why: "TooFar".into(), text: "that's out of reach".into() },
             Event::Refused { id: 0, r#ref: None, why: "NotYet".into(), text: "build is not in the editor yet".into() },
             Event::Done { r#ref: 2, entity: 3, seq: 13 },
+            Event::ScriptDone { hash: SAMPLE_PROP },
+            Event::ScriptRefused { why: "NotYours".into(), message: "that's not yours".into() },
             Event::PropSpot { prop: SAMPLE_PROP, at: [25, 30, -12], yaw: 3 },
             Event::Picked { cell: [1, -2, 30] },
             Event::Spot { at: [4.5, 3.0, -2.5], axis: Axis::X, size: [4.0, 6.0] },
@@ -506,5 +539,19 @@ mod tests {
 
         let objective = r#"{"type":"set","entity":1,"component":{"Objective":{"name":"altar","at":[0,0,0],"radius":0}},"expect":null}"#;
         assert_eq!(parse_command(objective), Err("that isn't a valid value".to_string()));
+    }
+
+    #[test]
+    fn script_upload_messages_have_the_names_the_page_uses() {
+        let put = parse_command(r#"{"type":"put_script","source":"print('hi')\n"}"#).unwrap();
+        assert_eq!(put, Command::PutScript { source: "print('hi')\n".into() });
+        let done = Event::ScriptDone { hash: SAMPLE_PROP };
+        let text = serde_json::to_string(&done).unwrap();
+        assert_eq!(text, r#"{"type":"script_done","hash":"0102030405060708090a0b0c0d0e0f10"}"#);
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), done);
+        let refused = Event::ScriptRefused { why: "NotYours".into(), message: "that's not yours".into() };
+        let text = serde_json::to_string(&refused).unwrap();
+        assert_eq!(text, r#"{"type":"script_refused","why":"NotYours","message":"that's not yours"}"#);
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), refused);
     }
 }

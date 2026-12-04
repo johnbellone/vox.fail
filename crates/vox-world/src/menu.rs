@@ -7,7 +7,8 @@
 //! mouse works on the same screens: hovering focuses, clicking chooses. While a menu is open
 //! [`UiMode::Menu`] tells the game to leave the input alone.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use bevy::{
     input::gamepad::Gamepad,
@@ -21,7 +22,7 @@ use crate::{
     blocks::Blocks,
     client::WorldClient,
     hud::{BlockIcons, pretty},
-    wheel::{PropMenu, hidden_names},
+    wheel::{Entry, PropMenu, ShapeMenu, all_blocks, block_entries, hidden_names},
     input::{
         Action, ActiveDevice, Actions, InputSettings, UiMode,
         bindings::{self, Bindings, Input},
@@ -41,6 +42,10 @@ pub enum Screen {
     Settings,
     Voice,
     Emotes,
+    /// Send a report: the support bundle's summary and files, Save, and (later) Send
+    Report,
+    /// Show everything: one file of the report's text at a time, in a scroll area
+    ReportText,
 }
 
 impl Screen {
@@ -52,8 +57,117 @@ impl Screen {
             Screen::Settings => "Settings",
             Screen::Voice => "Voice",
             Screen::Emotes => "Emotes",
+            Screen::Report => "Send a report",
+            Screen::ReportText => "Everything in the report",
         }
     }
+}
+
+/// What the Send a report screen shows. The menu cannot build a bundle (it does not know the
+/// game's folder or logs), so vox-client fills this in from [`SupportRequest`]s.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct SupportReport {
+    /// the bundle's summary, as the player reads it
+    pub summary: String,
+    /// each file of the bundle and its size in bytes
+    pub files: Vec<(String, usize)>,
+    /// where Save wrote the zip, once it has
+    pub saved: Option<String>,
+    /// what went wrong with the last build or Save
+    pub error: Option<String>,
+    /// open the screen once, at the start, because a crash record is waiting
+    pub once: bool,
+    /// the bytes behind the summary are shown, so Send may send them (set with the summary)
+    pub shown: bool,
+    /// a send is on its way
+    pub sending: bool,
+    /// the directory kept the bundle: its id, and the page to finish the report on
+    pub sent: Option<SupportSent>,
+    /// each file's name and text, read back from the bytes the screen shows (Show everything)
+    pub texts: Arc<Vec<(String, String)>>,
+}
+
+/// A bundle the directory kept: its id, and the page the player finishes the report on.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct SupportSent {
+    pub id: String,
+    pub page: String,
+}
+
+/// Whether Send may be pressed: the bundle the screen shows is there, nothing is being sent, and
+/// nothing was sent for it yet. Send is never on before the player has seen the contents.
+pub fn can_send(report: &SupportReport) -> bool {
+    report.shown && !report.sending && report.sent.is_none()
+}
+
+/// Columns a long line is wrapped at on the Show everything screen.
+pub const WRAP_COLUMNS: usize = 100;
+/// Rows one page of a file's text shows. A page is the most the screen draws at once, so a long log
+/// costs no more to draw than a short one; the page buttons move between pages.
+pub const PAGE_ROWS: usize = 200;
+/// How far one wheel notch or one Scroll button moves the Show everything text, in pixels.
+const SCROLL_STEP: f32 = 48.0;
+
+/// One page of a file's text, as the Show everything screen draws it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TextPage {
+    /// the page's rows, long lines already wrapped
+    pub rows: Vec<String>,
+    /// which page this is, counted from 0 (a page past the last is the last one)
+    pub page: usize,
+    /// how many pages the text has (at least one, even for an empty text)
+    pub pages: usize,
+}
+
+/// The page `page` of `text`: every line wrapped at [`WRAP_COLUMNS`] characters (by characters, so a
+/// multi-byte character is never cut in two), cut into pages of [`PAGE_ROWS`] rows.
+pub fn text_page(text: &str, page: usize) -> TextPage {
+    let rows: Vec<String> = text.lines().flat_map(wrap_line).collect();
+    let pages = rows.len().div_ceil(PAGE_ROWS).max(1);
+    let page = page.min(pages - 1);
+    let rows = rows.into_iter().skip(page * PAGE_ROWS).take(PAGE_ROWS).collect();
+    TextPage { rows, page, pages }
+}
+
+/// A line as rows of at most [`WRAP_COLUMNS`] characters. An empty line is one empty row.
+fn wrap_line(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    chars.chunks(WRAP_COLUMNS).map(|c| c.iter().collect()).collect()
+}
+
+/// `at` moved by `step`, kept within the `count` items there are (an empty list keeps 0).
+pub fn step_within(at: usize, step: i32, count: usize) -> usize {
+    let last = count.saturating_sub(1) as i64;
+    (at as i64 + i64::from(step)).clamp(0, last) as usize
+}
+
+/// The wheel and the Scroll buttons move the Show everything screen's text. The scroll area is
+/// rebuilt with each page, so its position starts at the top of every page.
+fn report_text_scroll(actions: Res<Actions>, mut menus: ResMut<Menus>, mut views: Query<&mut ScrollPosition, With<TextScroll>>) {
+    let wheel = if actions.scroll.is_finite() && actions.scroll != 0.0 { -actions.scroll.signum() * SCROLL_STEP } else { 0.0 };
+    let by = std::mem::take(&mut menus.text_scroll) + wheel;
+    if by == 0.0 || menus.top() != Some(Screen::ReportText) {
+        return;
+    }
+    for mut at in &mut views {
+        at.0.y = (at.0.y + by).max(0.0);
+    }
+}
+
+/// Work the menu asks vox-client to do with the game's folder (see [`SupportReport`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupportRequest {
+    /// the screen opened: build the summary and file list again
+    Refresh,
+    /// Save to file
+    Save,
+    /// Send the bundle the screen showed to vox.fail (only after the player pressed Send)
+    Send,
+    /// the screen was left: the records it showed are seen
+    Seen,
 }
 
 /// The open screens (the top one shows) and what they're in the middle of.
@@ -67,21 +181,72 @@ pub struct Menus {
     last: Vec<(Screen, Choice)>,
     /// the page of props the Blocks screen shows
     prop_page: usize,
-    /// the page of blocks the Blocks screen shows
+    /// the page of the group's blocks the Blocks screen shows
     block_page: usize,
+    /// the group (tab) the Blocks screen shows; any number, wrapped to the groups there are when drawn
+    block_group: i32,
+    /// the base block whose shape families the Blocks screen shows in a row under its grid
+    block_base: Option<u16>,
+    /// the Send a report screen's contents, filled in by vox-client
+    pub report: SupportReport,
+    /// requests for vox-client, taken by it each frame
+    pub support_requests: Vec<SupportRequest>,
+    /// the Send a report screen has been on screen while the player was in a world
+    report_shown: bool,
+    /// the file the Show everything screen shows (an index into `report.texts`)
+    text_file: usize,
+    /// the page of that file the Show everything screen shows
+    text_page: usize,
+    /// pixels the text is to move (from the Scroll buttons), taken by the scroll system
+    text_scroll: f32,
 }
 
 impl Menus {
+    /// Leaving the Send a report screen says the records it showed are seen. That needs the player
+    /// to leave it (`by_player`) and the screen to have been on screen in a world: a screen closed
+    /// while the world loads was never shown. Going Back from Show everything to the report also
+    /// counts (the player has read the files); a second `Seen` on leaving the report after that is
+    /// harmless, as nothing is left unseen.
+    fn report_left(&mut self, by_player: bool) {
+        let shown = std::mem::take(&mut self.report_shown);
+        if by_player && shown && matches!(self.top(), Some(Screen::Report | Screen::ReportText)) {
+            self.support_requests.push(SupportRequest::Seen);
+        }
+    }
+    /// Opens the Send a report screen once, when a crash record is waiting and the player is in a
+    /// world. Until then the request waits, so the screen is not opened over the loading screen.
+    pub fn take_report_once(&mut self, in_world: bool) -> bool {
+        if in_world && std::mem::take(&mut self.report.once) {
+            self.open(Screen::Report);
+            true
+        } else {
+            false
+        }
+    }
+    /// Redraws the top screen after vox-client changed what it shows.
+    pub fn changed(&mut self) {
+        self.dirty = true;
+    }
     pub fn open(&mut self, s: Screen) {
         self.stack.push(s);
         self.dirty = true;
     }
     pub fn back(&mut self) {
+        self.report_left(true);
         self.stack.pop();
         self.capture = None;
         self.dirty = true;
     }
     pub fn close(&mut self) {
+        self.report_left(true);
+        self.stack.clear();
+        self.capture = None;
+        self.dirty = true;
+    }
+    /// Closes every screen because the player is not in a world (loading, or watching). That is
+    /// not the player leaving, so it marks no record seen.
+    fn close_unplayed(&mut self) {
+        self.report_left(false);
         self.stack.clear();
         self.capture = None;
         self.dirty = true;
@@ -95,6 +260,24 @@ impl Menus {
             *t = s;
             self.dirty = true;
         }
+    }
+    /// Opens the Show everything screen at the first file's first page.
+    pub fn open_text(&mut self) {
+        self.text_file = 0;
+        self.text_page = 0;
+        self.open(Screen::ReportText);
+    }
+    /// How many pages the file the Show everything screen shows has.
+    fn text_pages(&self) -> usize {
+        let file = self.text_file.min(self.report.texts.len().saturating_sub(1));
+        self.report.texts.get(file).map_or(1, |(_, body)| text_page(body, 0).pages)
+    }
+    /// Step the Blocks screen's group tab by `step`, back to its first page.
+    fn step_group(&mut self, step: i32) {
+        self.block_group = self.block_group.wrapping_add(step);
+        self.block_page = 0;
+        self.block_base = None;
+        self.dirty = true;
     }
 }
 
@@ -126,8 +309,12 @@ pub enum Choice {
     VoiceStep(VoiceItem, i8),
     /// mute or hear one player (their number), by the Voice screen's rows
     Mute(u32),
-    /// put this block in your hand (the current quick slot)
+    /// put this block in your hand (the current quick slot), and show its shape families
     Block(u16),
+    /// put this shape family (its index in the base's list) of a base block in your hand
+    Family(u16, usize),
+    /// show this group of blocks on the Blocks screen (its tab)
+    BlockGroup(usize),
     /// put this prop in your hand, as the block wheel's Props sector does (the Blocks screen)
     Prop(usize),
     /// step the Blocks screen's props by this many pages
@@ -138,6 +325,18 @@ pub enum Choice {
     Slot(usize),
     /// step the emote in this slot of the emote wheel through the character's clips
     Emote(usize, i8),
+    /// ask vox-client to save the support bundle to a file (the Send a report screen)
+    SupportSave,
+    /// ask vox-client to send the support bundle to vox.fail (the Send a report screen)
+    SupportSend,
+    /// open the Show everything screen (the Send a report screen)
+    TextShow,
+    /// the next or previous file on the Show everything screen, by this step
+    TextFile(i8),
+    /// the next or previous page of the file on the Show everything screen, by this step
+    TextPage(i8),
+    /// scroll the Show everything text by this many Scroll steps (down is positive)
+    TextScroll(i8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +360,9 @@ pub enum VoiceItem {
 
 #[derive(Component)]
 struct MenuRoot;
+/// The scroll area of the Show everything screen's text, moved by the wheel and the Scroll buttons.
+#[derive(Component)]
+struct TextScroll;
 #[derive(Component)]
 struct CaptureNote;
 
@@ -179,6 +381,10 @@ const EDGE: Color = Color::srgba(1.0, 1.0, 1.0, 0.16);
 const EDGE_FOCUS: Color = Color::srgb(0.62, 0.66, 1.0);
 const INK: Color = Color::srgb(0.96, 0.96, 0.98);
 const QUIET: Color = Color::srgb(0.66, 0.69, 0.78);
+
+/// What the Send a report screen says about consent. It says only what is true: the program removes
+/// what it can, and the player can read every file first.
+const CONSENT: &str = "You can read every file before you send it. We remove what we can (passwords, tokens, addresses, your home folder name); read it and do not send if you see something private.";
 
 fn text(s: impl Into<String>, style: &HintStyle, size: f32, colour: Color) -> impl Bundle {
     (
@@ -217,6 +423,11 @@ fn choice(c: Choice, node: Node) -> impl Bundle {
 
 // ---- opening and closing
 
+/// Whether the player is in a world: connected, ready, and not only watching it.
+pub fn in_world(w: &WorldClient) -> bool {
+    w.active() && w.ready && !w.watch
+}
+
 /// Open the pause menu or the inventory from the game; back out and close from a menu.
 pub fn open_close(
     actions: Res<Actions>,
@@ -224,10 +435,14 @@ pub fn open_close(
     mut menus: ResMut<Menus>,
     mut mode: ResMut<UiMode>,
 ) {
-    let playing = w.active() && w.ready && !w.watch;
+    let playing = in_world(&w);
+    // the Send a report screen counts as shown once it is on screen in a world
+    if playing && menus.top() == Some(Screen::Report) {
+        menus.report_shown = true;
+    }
     if !playing {
         if !menus.stack.is_empty() {
-            menus.close();
+            menus.close_unplayed();
         }
     } else if menus.capture.is_some() {
         // rebinding: every button is a candidate, not a command
@@ -243,9 +458,11 @@ pub fn open_close(
     } else if actions.just_pressed(Action::Menu) || (actions.just_pressed(Action::Inventory) && menus.top() == Some(Screen::Inventory)) {
         menus.close();
     } else if actions.just_pressed(Action::TabNext) || actions.just_pressed(Action::TabPrev) {
+        let step = if actions.just_pressed(Action::TabNext) { 1 } else { -1 };
         match menus.top() {
             Some(Screen::Controls) => menus.switch(Screen::Settings),
             Some(Screen::Settings) => menus.switch(Screen::Controls),
+            Some(Screen::Inventory) => menus.step_group(step),
             _ => {}
         }
     }
@@ -257,8 +474,8 @@ pub fn open_close(
 
 // ---- drawing
 
-/// The voice and emote settings and the props, for `build`: one parameter, to stay within Bevy's sixteen.
-type Extra<'w> = (Option<Res<'w, VoiceSettings>>, Option<Res<'w, EmoteSettings>>, Option<ResMut<'w, PropMenu>>);
+/// The voice and emote settings, the props and the shape families, for `build`: one parameter, to stay within Bevy's sixteen.
+type Extra<'w> = (Option<Res<'w, VoiceSettings>>, Option<Res<'w, EmoteSettings>>, Option<ResMut<'w, PropMenu>>, Option<ResMut<'w, ShapeMenu>>);
 
 #[allow(clippy::too_many_arguments)]
 fn build(
@@ -279,7 +496,9 @@ fn build(
     choices: Query<(Entity, &Choice)>,
     mut seen: Local<Seen>,
 ) {
-    let (voice, emotes, mut props) = extra;
+    let (voice, emotes, mut props, mut shapes) = extra;
+    // a copy, so the screen's closures do not borrow the menus
+    let report = menus.report.clone();
     // the controls screen shows the device in use: redraw when it changes
     let device_changed = seen.device != Some(active.generation);
     seen.device = Some(active.generation);
@@ -313,6 +532,12 @@ fn build(
         focus.clear();
         return;
     };
+    // the shape families are read once the palette is here (the wheel does this too, when it opens)
+    if screen == Screen::Inventory
+        && let (Some(p), Some(s)) = (blocks.palette.as_ref(), shapes.as_deref_mut())
+    {
+        s.refresh(p);
+    }
     let gamepad = active.is_gamepad();
     visible.0 = gamepad;
     let want_focus = menus.last.iter().find(|(s, _)| *s == screen).map(|(_, c)| *c);
@@ -344,7 +569,8 @@ fn build(
             Node {
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
-                row_gap: Val::Px(14.0),
+                // the Blocks screen packs its rows closer, so the shape families fit under its grid at 720p
+                row_gap: Val::Px(if screen == Screen::Inventory { 10.0 } else { 14.0 }),
                 padding: UiRect::all(Val::Px(24.0)),
                 border: UiRect::all(Val::Px(2.0)),
                 border_radius: BorderRadius::all(Val::Px(8.0)),
@@ -367,8 +593,14 @@ fn build(
                         ("Emotes", Choice::Open(Screen::Emotes)),
                         ("Voice", Choice::Open(Screen::Voice)),
                         ("Settings", Choice::Open(Screen::Settings)),
+                        ("Send a report", Choice::Open(Screen::Report)),
                         ("Leave world", Choice::Leave),
-                    ] {
+                    ]
+                    .into_iter()
+                    // the browser has no game folder to read a report from (its errors go with the
+                    // site's Report form), so the entry is the desktop's only
+                    .filter(|(_, c)| cfg!(not(target_arch = "wasm32")) || !matches!(c, Choice::Open(Screen::Report)))
+                    {
                         let e = panel
                             .spawn(choice(c, Node { width: Val::Px(260.0), ..button_node() }))
                             .with_children(|b| {
@@ -429,6 +661,114 @@ fn build(
                         })
                         .id();
                     note(e, Choice::ResetAll);
+                }
+                Screen::Report => {
+                    if report.summary.is_empty() {
+                        panel.spawn(text("Reading the game's folder...", &style, 16.0, QUIET));
+                    }
+                    for line in report.summary.lines() {
+                        panel.spawn(text(line, &style, 14.0, QUIET));
+                    }
+                    // the files on one line, and the buttons in one row: the screen fits 1280 x 720
+                    if !report.files.is_empty() {
+                        let files: Vec<String> = report.files.iter().map(|(name, bytes)| format!("{name} ({bytes} bytes)")).collect();
+                        panel.spawn(text(files.join("   "), &style, 13.0, QUIET));
+                    }
+                    if let Some(path) = &report.saved {
+                        panel.spawn(text(format!("Saved to {path}"), &style, 15.0, INK));
+                    }
+                    if let Some(err) = &report.error {
+                        panel.spawn(text(err.clone(), &style, 15.0, INK));
+                    }
+                    panel.spawn(text(CONSENT, &style, 13.0, QUIET));
+                    panel.spawn(text("Sends these files to vox.fail. Kept privately for 30 days. Privacy: https://vox.fail/help#privacy", &style, 13.0, QUIET));
+                    if let Some(sent) = &report.sent {
+                        panel.spawn(text(format!("Sent: {}", sent.id), &style, 15.0, INK));
+                        panel.spawn(text(format!("To finish your report, open {} in a browser.", sent.page), &style, 14.0, QUIET));
+                    } else if report.sending {
+                        panel.spawn(text("Sending...", &style, 15.0, QUIET));
+                    } else if !can_send(&report) {
+                        panel.spawn(text("Send (after the contents show)", &style, 16.0, QUIET));
+                    }
+                    let mut items: Vec<(&str, Choice)> = vec![("Save to file", Choice::SupportSave)];
+                    if !report.texts.is_empty() {
+                        items.push(("Show everything", Choice::TextShow));
+                    }
+                    if report.sent.is_none() && !report.sending && can_send(&report) {
+                        items.push(("Send to vox.fail", Choice::SupportSend));
+                    }
+                    panel
+                        .spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(12.0), ..default() })
+                        .with_children(|bar| {
+                            for (label, c) in items {
+                                let e = bar
+                                    .spawn(choice(c, Node { width: Val::Px(230.0), ..button_node() }))
+                                    .with_children(|b| {
+                                        b.spawn(text(label, &style, 18.0, INK));
+                                    })
+                                    .id();
+                                note(e, c);
+                            }
+                        });
+                }
+                Screen::ReportText => {
+                    // one file at a time; the file and page are kept within what there is
+                    let count = report.texts.len();
+                    let file = menus.text_file.min(count.saturating_sub(1));
+                    match report.texts.get(file) {
+                        None => {
+                            panel.spawn(text("There is nothing to show. Go back and make the report again.", &style, 16.0, QUIET));
+                        }
+                        Some((name, body)) => {
+                            let page = text_page(body, menus.text_page);
+                            panel.spawn(text(format!("File {} of {count}: {name}", file + 1), &style, 15.0, INK));
+                            panel.spawn(text(format!("Page {} of {}. Lines longer than {WRAP_COLUMNS} characters wrap.", page.page + 1, page.pages), &style, 13.0, QUIET));
+                            // the rows scroll inside a fixed height, so a page of them never takes the screen
+                            panel
+                                .spawn((
+                                    Node {
+                                        flex_direction: FlexDirection::Column,
+                                        width: Val::Px(860.0),
+                                        max_height: Val::Vh(56.0),
+                                        overflow: Overflow::scroll_y(),
+                                        padding: UiRect::right(Val::Px(10.0)),
+                                        ..default()
+                                    },
+                                    ScrollPosition::default(),
+                                    TextScroll,
+                                ))
+                                .with_children(|rows| {
+                                    if page.rows.is_empty() {
+                                        rows.spawn(text("(empty)", &style, 13.0, QUIET));
+                                    }
+                                    for row in &page.rows {
+                                        rows.spawn(text(row.as_str(), &style, 13.0, QUIET));
+                                    }
+                                });
+                            let mut bars: Vec<Vec<(&str, Choice)>> = vec![
+                                vec![("Previous file", Choice::TextFile(-1)), ("Next file", Choice::TextFile(1))],
+                                vec![("Scroll up", Choice::TextScroll(-1)), ("Scroll down", Choice::TextScroll(1))],
+                            ];
+                            if page.pages > 1 {
+                                bars.push(vec![("Previous page", Choice::TextPage(-1)), ("Next page", Choice::TextPage(1))]);
+                            }
+                            for items in bars {
+                                panel
+                                    .spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(12.0), ..default() })
+                                    .with_children(|bar| {
+                                        for (label, c) in items {
+                                            let e = bar
+                                                .spawn(choice(c, Node { width: Val::Px(200.0), ..button_node() }))
+                                                .with_children(|b| {
+                                                    b.spawn(text(label, &style, 16.0, INK));
+                                                })
+                                                .id();
+                                            note(e, c);
+                                        }
+                                    });
+                            }
+                        }
+                    }
                 }
                 Screen::Settings | Screen::Voice | Screen::Emotes => {
                     let rows: Vec<Row> = if screen == Screen::Emotes {
@@ -504,12 +844,46 @@ fn build(
                 }
                 Screen::Inventory => {
                     panel.spawn(text("Choose a block to put in your hand. Every block is yours to build with.", &style, 14.0, QUIET));
-                    // a page of blocks at a time, as the props have: a full grid runs off the panel at 1280x720
-                    let ids = inventory_ids(&w, &blocks);
+                    // the groups are tabs (TabNext and TabPrev step through them too). A group's bases show a page
+                    // at a time, as the props do: a full grid runs off the panel at 1280x720. A base's shape families
+                    // are a row under the grid, for the base chosen last; the families are not grid entries of their own.
+                    let groups = inventory_groups(&w, &blocks, shapes.as_deref().unwrap_or(&ShapeMenu::default()));
+                    // the props are a tab of their own after the groups (not on this screen's grid), when the world has any
+                    let list = props.as_deref_mut().map(|p| { p.refresh(); p.props.clone() }).unwrap_or_default();
+                    let on_props = !list.is_empty();
+                    let group = wrap_group(menus.block_group, groups.len() + usize::from(on_props));
+                    menus.block_group = group as i32;
+                    let on_blocks = group < groups.len();
+                    let (name, bases) = groups.get(group).map_or((None, &[][..]), |(g, ids)| (*g, ids.as_slice()));
+                    panel
+                        .spawn(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, justify_content: JustifyContent::Center, column_gap: Val::Px(4.0), row_gap: Val::Px(4.0), ..default() })
+                        .with_children(|tabs| {
+                            for (i, (g, _)) in groups.iter().enumerate() {
+                                let c = Choice::BlockGroup(i);
+                                let e = tabs
+                                    .spawn((choice(c, button_node()), Outline::new(Val::Px(2.0), Val::Px(2.0), if i == group { Color::WHITE } else { Color::NONE })))
+                                    .with_children(|b| {
+                                        b.spawn(text(tab_label(*g), &style, 15.0, INK));
+                                    })
+                                    .id();
+                                note(e, c);
+                            }
+                            if on_props {
+                                let c = Choice::BlockGroup(groups.len());
+                                let e = tabs
+                                    .spawn((choice(c, button_node()), Outline::new(Val::Px(2.0), Val::Px(2.0), if group == groups.len() { Color::WHITE } else { Color::NONE })))
+                                    .with_children(|b| {
+                                        b.spawn(text("Props", &style, 15.0, INK));
+                                    })
+                                    .id();
+                                note(e, c);
+                            }
+                        });
                     let per_row = 9;
-                    let pages = pages_of(ids.len(), BLOCKS_PER_PAGE);
+                    let pages = pages_of(bases.len(), BLOCKS_PER_PAGE);
                     let page = menus.block_page.min(pages - 1);
-                    let shown: Vec<u16> = ids.iter().skip(page * BLOCKS_PER_PAGE).take(BLOCKS_PER_PAGE).copied().collect();
+                    menus.block_page = page;
+                    let shown: Vec<u16> = bases.iter().skip(page * BLOCKS_PER_PAGE).take(BLOCKS_PER_PAGE).copied().collect();
                     panel
                         .spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(4.0), ..default() })
                         .with_children(|grid| {
@@ -537,36 +911,40 @@ fn build(
                                 b.spawn(text("Previous page", &style, 15.0, INK));
                             }).id();
                             note(prev, Choice::BlockPage(-1));
-                            r.spawn(text(format!("Blocks, page {} of {}", page + 1, pages), &style, 15.0, QUIET));
+                            r.spawn(text(format!("{}, page {} of {}", tab_label(name), page + 1, pages), &style, 15.0, QUIET));
                             let next = r.spawn(choice(Choice::BlockPage(1), button_node())).with_children(|b| {
                                 b.spawn(text("Next page", &style, 15.0, INK));
                             }).id();
                             note(next, Choice::BlockPage(1));
                         });
                     }
-                    panel.spawn(text("The hotbar: 1 to 9 pick a block. The bumpers (LB, RB) step through them.", &style, 15.0, QUIET));
-                    panel.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
-                        for i in 0..9 {
-                            let c = Choice::Slot(i);
-                            let icon = w.hotbar().get(i).and_then(|id| icons.get(*id, &w, &blocks, &assets));
-                            let picked = i == w.slot;
-                            let e = r
-                                .spawn((
-                                    choice(c, Node { width: Val::Px(52.0), height: Val::Px(52.0), padding: UiRect::all(Val::Px(5.0)), ..button_node() }),
-                                    Outline::new(Val::Px(2.0), Val::Px(2.0), if picked { Color::WHITE } else { Color::NONE }),
-                                ))
-                                .with_children(|b| {
-                                    if let Some((h, tint)) = icon {
-                                        b.spawn((ImageNode { color: tint, ..ImageNode::new(h) }, Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
+                    // the shape families of the base chosen last: one button each, in hand as that family
+                    let no_shapes = ShapeMenu::default();
+                    let shapes_now = shapes.as_deref().unwrap_or(&no_shapes);
+                    if let Some(base) = menus.block_base.filter(|_| on_blocks) {
+                        let base_name = w.block_name(base).to_string();
+                        let families = shapes_now.families_of(&base_name);
+                        if !families.is_empty() {
+                            panel
+                                .spawn(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, justify_content: JustifyContent::Center, align_items: AlignItems::Center, column_gap: Val::Px(4.0), row_gap: Val::Px(4.0), ..default() })
+                                .with_children(|r| {
+                                    // the label shares the row, so the families take one row's height
+                                    r.spawn(text("Shapes:", &style, 15.0, QUIET));
+                                    for (i, fam) in families.iter().enumerate() {
+                                        let c = Choice::Family(base, i);
+                                        let e = r
+                                            .spawn(choice(c, button_node()))
+                                            .with_children(|b| {
+                                                b.spawn(text(pretty(fam), &style, 15.0, INK));
+                                            })
+                                            .id();
+                                        note(e, c);
                                     }
-                                })
-                                .id();
-                            note(e, c);
+                                });
                         }
-                    });
+                    }
                     // the props, as the block wheel's Props sector gave them: a page at a time, in hand the same way
-                    let list = props.as_deref_mut().map(|p| { p.refresh(); p.props.clone() }).unwrap_or_default();
-                    if !list.is_empty() {
+                    if !on_blocks && on_props {
                         let pages = pages_of(list.len(), PROPS_PER_PAGE);
                         let page = menus.prop_page.min(pages - 1);
                         panel.spawn(text(format!("Props, page {} of {}: put one in your hand", page + 1, pages), &style, 15.0, QUIET));
@@ -598,9 +976,37 @@ fn build(
                             });
                         }
                     }
+                    panel.spawn(text("The hotbar: 1 to 9 pick a block. The bumpers (LB, RB) step through them.", &style, 15.0, QUIET));
+                    panel.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
+                        for i in 0..9 {
+                            let c = Choice::Slot(i);
+                            let icon = w.hotbar().get(i).and_then(|id| icons.get(*id, &w, &blocks, &assets));
+                            let picked = i == w.slot;
+                            let e = r
+                                .spawn((
+                                    choice(c, Node { width: Val::Px(52.0), height: Val::Px(52.0), padding: UiRect::all(Val::Px(5.0)), ..button_node() }),
+                                    Outline::new(Val::Px(2.0), Val::Px(2.0), if picked { Color::WHITE } else { Color::NONE }),
+                                ))
+                                .with_children(|b| {
+                                    if let Some((h, tint)) = icon {
+                                        b.spawn((ImageNode { color: tint, ..ImageNode::new(h) }, Node { width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }));
+                                    }
+                                })
+                                .id();
+                            note(e, c);
+                        }
+                    });
                     let name = match &w.hand_prop {
                         Some(p) => p.name.clone(),
-                        None => w.hotbar().get(w.slot).map(|b| pretty(w.block_name(*b))).unwrap_or_default(),
+                        None => {
+                            let held = w.hotbar().get(w.slot).copied();
+                            let base = held.map(|b| pretty(w.block_name(b))).unwrap_or_default();
+                            // a shape family in hand (a stair, a slab) says so, not just its base
+                            match shapes_now.held.as_ref().filter(|(b, _)| Some(*b) == held) {
+                                Some((_, family)) => format!("{base} {family}"),
+                                None => base,
+                            }
+                        }
                     };
                     panel.spawn(text(format!("In your hand: {name}"), &style, 15.0, INK));
                 }
@@ -618,7 +1024,7 @@ fn build(
                     if screen == Screen::Controls {
                         bar.spawn((hint_node(), Hint::with_label(Action::Alternate, "Reset")));
                     }
-                    if matches!(screen, Screen::Controls | Screen::Settings) {
+                    if matches!(screen, Screen::Controls | Screen::Settings | Screen::Inventory) {
                         bar.spawn((hint_node(), Hint::with_label(Action::TabNext, "Next tab")));
                     }
                     bar.spawn((hint_node(), Hint::with_label(Action::Back, "Back")));
@@ -794,7 +1200,7 @@ fn choose(
     mut voice: Option<ResMut<VoiceSettings>>,
     emotes: (Option<ResMut<EmoteSettings>>, Option<Res<crate::LocalAvatar>>),
     mut w: ResMut<WorldClient>,
-    blocks: Res<Blocks>,
+    mut shapes: Option<ResMut<ShapeMenu>>,
     active: Res<ActiveDevice>,
     time: Res<Time<Real>>,
     mut exit: MessageWriter<AppExit>,
@@ -823,8 +1229,26 @@ fn choose(
             w.respawn();
             menus.close();
         }
-        Choice::Open(s) => menus.open(s),
+        Choice::Open(s) => {
+            if s == Screen::Report {
+                menus.support_requests.push(SupportRequest::Refresh);
+            }
+            menus.open(s);
+        }
         Choice::Leave => leave(&mut exit),
+        Choice::SupportSave => menus.support_requests.push(SupportRequest::Save),
+        Choice::SupportSend => menus.support_requests.push(SupportRequest::Send),
+        Choice::TextShow => menus.open_text(),
+        Choice::TextFile(d) => {
+            menus.text_file = step_within(menus.text_file, i32::from(d), menus.report.texts.len());
+            menus.text_page = 0;
+            menus.changed();
+        }
+        Choice::TextPage(d) => {
+            menus.text_page = step_within(menus.text_page, i32::from(d), menus.text_pages());
+            menus.changed();
+        }
+        Choice::TextScroll(d) => menus.text_scroll += f32::from(d) * SCROLL_STEP,
         Choice::Bind(a) => {
             menus.capture = Some(Capture { action: a, gamepad: active.is_gamepad(), armed: false, started: time.elapsed_secs() });
         }
@@ -861,6 +1285,29 @@ fn choose(
             let slot = w.slot;
             w.set_hotbar(slot, id);
             w.hand_prop = None;
+            if let Some(s) = shapes.as_deref_mut() {
+                s.held = None;
+            }
+            menus.block_base = Some(id);
+            menus.dirty = true;
+        }
+        Choice::Family(base, i) => {
+            // a family holds its base in the slot and remembers the family, which a place click then builds
+            let fam = shapes.as_deref().and_then(|s| s.families_of(w.block_name(base)).get(i).cloned());
+            if let Some(fam) = fam {
+                let slot = w.slot;
+                w.set_hotbar(slot, base);
+                w.hand_prop = None;
+                if let Some(s) = shapes.as_deref_mut() {
+                    s.held = Some((base, fam));
+                }
+            }
+            menus.dirty = true;
+        }
+        Choice::BlockGroup(i) => {
+            menus.block_group = i as i32;
+            menus.block_page = 0;
+            menus.block_base = None;
             menus.dirty = true;
         }
         Choice::Prop(k) => {
@@ -875,14 +1322,18 @@ fn choose(
             menus.dirty = true;
         }
         Choice::BlockPage(step) => {
-            let pages = pages_of(inventory_ids(&w, &blocks).len(), BLOCKS_PER_PAGE);
-            menus.block_page = page_step(menus.block_page, step, pages);
+            // (the Blocks screen keeps the page to the group's pages when it draws)
+            menus.block_page = (menus.block_page as i64 + i64::from(step)).max(0) as usize;
             menus.dirty = true;
         }
         Choice::Slot(i) => {
             if i < w.hotbar().len() {
                 w.slot = i;
                 w.hand_prop = None;
+                // a family in hand is the slot's, so the slot changing takes it away (as the wheel's quick pick does)
+                if let Some(s) = shapes.as_deref_mut() {
+                    s.held = None;
+                }
             }
             menus.dirty = true;
         }
@@ -1003,11 +1454,51 @@ const PROPS_PER_PAGE: usize = 6;
 /// grid ran past its bottom edge.
 const BLOCKS_PER_PAGE: usize = 18;
 
-/// The blocks the Blocks screen lists, in the order the world gives them (see [`inventory_shows`]).
-fn inventory_ids(w: &WorldClient, blocks: &Blocks) -> Vec<u16> {
+/// The Blocks screen's groups (its tabs), read from the world's blocks: see [`group_bases`].
+fn inventory_groups<'a>(w: &WorldClient, blocks: &'a Blocks, shapes: &ShapeMenu) -> Vec<(Option<&'a str>, Vec<u16>)> {
     let hidden = hidden_names(blocks.palette.as_ref());
+    // the groups by name, from the palette (the server's ids are its own: see `wheel::ShapeMenu`)
+    let groups: HashMap<&str, Option<&'a str>> =
+        blocks.palette.as_ref().map_or_else(HashMap::new, |p| p.defs.iter().map(|d| (d.name.as_str(), d.group.as_deref())).collect());
     // the All blocks wheel's list (no liquid, no hole of a pack's range), less the hidden blocks
-    crate::wheel::all_blocks(w).into_iter().filter(|id| inventory_shows(w.block_name(*id), w.is_liquid(*id), &hidden)).collect()
+    let listed: Vec<(u16, &str, Option<&'a str>)> = all_blocks(w)
+        .into_iter()
+        .filter(|id| inventory_shows(w.block_name(*id), w.is_liquid(*id), &hidden))
+        .map(|id| {
+            let name = w.block_name(id);
+            (id, name, groups.get(name).copied().flatten())
+        })
+        .collect();
+    group_bases(&listed, shapes)
+}
+
+/// The Blocks screen's groups from `(id, name, group)` in id order (liquids and hidden blocks already
+/// left out), in the block wheel's order (see `wheel::block_pages`): the blocks without a group first,
+/// then each group in the order its first block appears. A group lists its bases only: a variant is
+/// in no group, and a base's shape families are reached through the base (`block_entries`).
+fn group_bases<'a>(listed: &[(u16, &str, Option<&'a str>)], shapes: &ShapeMenu) -> Vec<(Option<&'a str>, Vec<u16>)> {
+    let mut groups: Vec<(Option<&'a str>, Vec<u16>)> = Vec::new();
+    for (entry, group) in block_entries(listed, shapes) {
+        // a family's entry is listed beside its base, so only the bases (the block entries) count here
+        let Entry::Block(id) = entry else { continue };
+        match groups.iter_mut().find(|(g, _)| *g == group) {
+            Some((_, ids)) => ids.push(id),
+            None => groups.push((group, vec![id])),
+        }
+    }
+    // a stable sort keeps first-appearance order, and `None` sorts first
+    groups.sort_by_key(|(g, _)| g.is_some());
+    groups
+}
+
+/// The name of a group's tab: the palette's group name, or "Other" for the blocks without one.
+fn tab_label(group: Option<&str>) -> String {
+    group.map_or_else(|| "Other".to_string(), pretty)
+}
+
+/// The tab a stored group index means, wrapped round the `n` groups there are (round the ends).
+fn wrap_group(group: i32, n: usize) -> usize {
+    group.rem_euclid(n.max(1) as i32) as usize
 }
 
 /// Whether the Blocks screen lists a block: not a liquid, and not hidden (`BlockDef::hidden`), the
@@ -1042,7 +1533,13 @@ impl Plugin for MenuPlugin {
         if !app.is_plugin_added::<DirectionalNavigationPlugin>() {
             app.add_plugins(DirectionalNavigationPlugin);
         }
-        app.init_resource::<Menus>().init_resource::<Clicked>().add_observer(clicked).add_systems(Update, (open_close, capture, build, navigate, choose, style_focus).chain());
+        app.init_resource::<Menus>().init_resource::<Clicked>().add_observer(clicked).add_systems(
+            Update,
+            // before the hints: `build` despawns the old menu with its hints, and a hint's redraw
+            // queued earlier in the frame would then act on a despawned entity and panic (seen in
+            // tools/dev/support_e2e.sh); ordered, the despawn is applied before the hints look
+            (open_close, capture, build, navigate, choose, style_focus, report_text_scroll).chain().before(crate::input::hints::update_hints),
+        );
     }
 }
 
@@ -1187,6 +1684,122 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_report_screen_says_its_records_are_seen() {
+        let mut menus = Menus::default();
+        menus.open(Screen::Pause);
+        menus.open(Screen::Report);
+        // open_close marks the screen shown once it is on screen in a world
+        menus.report_shown = true;
+        menus.back();
+        assert_eq!(menus.support_requests, vec![SupportRequest::Seen]);
+        // closing from the report says so too, once
+        menus.open(Screen::Report);
+        menus.report_shown = true;
+        menus.close();
+        assert_eq!(menus.support_requests, vec![SupportRequest::Seen, SupportRequest::Seen]);
+        // leaving another screen says nothing
+        menus.open(Screen::Pause);
+        menus.back();
+        assert_eq!(menus.support_requests.len(), 2);
+    }
+
+    #[test]
+    fn a_report_closed_while_loading_is_not_seen() {
+        let mut menus = Menus::default();
+        // opened and closed before the player was in a world: never shown, never seen
+        menus.open(Screen::Report);
+        menus.close_unplayed();
+        assert_eq!(menus.top(), None);
+        menus.open(Screen::Report);
+        menus.back();
+        assert!(menus.support_requests.is_empty());
+        // shown, then the world is lost: that is not the player leaving, so nothing is marked
+        menus.open(Screen::Report);
+        menus.report_shown = true;
+        menus.close_unplayed();
+        assert!(menus.support_requests.is_empty());
+    }
+
+    #[test]
+    fn a_report_waiting_for_a_record_opens_only_in_a_world() {
+        let mut menus = Menus::default();
+        menus.report.once = true;
+        // not ready yet: nothing opens, the request waits and no record is marked
+        assert!(!menus.take_report_once(false));
+        assert_eq!(menus.top(), None);
+        assert!(menus.report.once);
+        assert!(menus.support_requests.is_empty());
+        // in a world it opens, once
+        assert!(menus.take_report_once(true));
+        assert_eq!(menus.top(), Some(Screen::Report));
+        assert!(!menus.take_report_once(true));
+        assert_eq!(menus.stack.len(), 1);
+    }
+
+    #[test]
+    fn send_is_off_until_the_contents_show_and_once_only() {
+        let mut report = SupportReport::default();
+        assert!(!can_send(&report));
+        // a summary alone is not the bytes: Send waits for the shown flag
+        report.summary = "Vox\n".into();
+        assert!(!can_send(&report));
+        report.shown = true;
+        assert!(can_send(&report));
+        // not again while a send is on its way, or after it has an id
+        report.sending = true;
+        assert!(!can_send(&report));
+        report.sending = false;
+        report.sent = Some(SupportSent { id: "S-0123ABCD".into(), page: "https://vox.fail/?report=bug&support=S-0123ABCD".into() });
+        assert!(!can_send(&report));
+    }
+
+    #[test]
+    fn the_report_screen_has_its_title() {
+        assert_eq!(Screen::Report.title(), "Send a report");
+    }
+
+    #[test]
+    fn a_long_text_pages_by_rows_and_wraps_long_lines() {
+        assert_eq!(text_page("one\ntwo", 0), TextPage { rows: vec!["one".into(), "two".into()], page: 0, pages: 1 });
+        // a 250-character line is three rows; with 199 one-row lines that is 202 rows: two pages
+        let long = format!("{}\n{}", "x".repeat(250), vec!["y"; 199].join("\n"));
+        let first = text_page(&long, 0);
+        assert_eq!((first.pages, first.rows.len()), (2, PAGE_ROWS));
+        assert_eq!(first.rows[2].len(), 50);
+        let last = text_page(&long, 1);
+        assert_eq!((last.page, last.rows.len()), (1, 2));
+        // a page past the last one is the last one
+        assert_eq!(text_page(&long, 9).page, 1);
+    }
+
+    #[test]
+    fn wrapping_never_cuts_a_character_and_an_empty_text_is_one_page() {
+        let page = text_page(&"é".repeat(150), 0);
+        assert_eq!((page.pages, page.rows.len()), (1, 2));
+        assert_eq!(page.rows[0].chars().count(), WRAP_COLUMNS);
+        assert_eq!(text_page("", 0), TextPage { rows: Vec::new(), page: 0, pages: 1 });
+    }
+
+    #[test]
+    fn stepping_stays_within_the_list() {
+        assert_eq!(step_within(0, -1, 3), 0);
+        assert_eq!(step_within(1, 1, 3), 2);
+        assert_eq!(step_within(2, 1, 3), 2);
+        assert_eq!(step_within(0, 1, 0), 0);
+    }
+
+    #[test]
+    fn leaving_the_contents_screen_says_the_records_are_seen() {
+        let mut menus = Menus::default();
+        menus.open(Screen::Report);
+        menus.report_shown = true;
+        menus.open_text();
+        menus.report_shown = true;
+        menus.close();
+        assert_eq!(menus.support_requests, vec![SupportRequest::Seen]);
+    }
+
+    #[test]
     fn no_menus_while_watching_or_loading() {
         let mut app = app();
         app.world_mut().resource_mut::<WorldClient>().ready = false;
@@ -1225,6 +1838,54 @@ mod tests {
         assert_eq!(pages_of(BLOCKS_PER_PAGE + 1, BLOCKS_PER_PAGE), 2);
         assert_eq!(BLOCKS_PER_PAGE % 9, 0, "whole rows of nine");
         assert_eq!(BLOCKS_PER_PAGE / 9, 2, "two rows");
+    }
+
+    #[test]
+    fn blocks_groups_list_in_first_appearance_order_ungrouped_first() {
+        let listed: Vec<(u16, &str, Option<&str>)> = vec![(1, "a", Some("stone")), (2, "b", None), (3, "c", Some("wood")), (4, "d", Some("stone")), (5, "e", None)];
+        assert_eq!(group_bases(&listed, &ShapeMenu::default()), vec![(None, vec![2, 5]), (Some("stone"), vec![1, 4]), (Some("wood"), vec![3])]);
+    }
+
+    #[test]
+    fn blocks_tabs_wrap_round_the_groups() {
+        assert_eq!(wrap_group(0, 8), 0);
+        assert_eq!(wrap_group(8, 8), 0, "past the last tab is the first");
+        assert_eq!(wrap_group(-1, 8), 7, "before the first is the last");
+        assert_eq!(wrap_group(3, 0), 0, "no groups: no tab");
+        assert_eq!(tab_label(None), "Other");
+        assert_eq!(tab_label(Some("ore")), "Ore");
+    }
+
+    #[test]
+    fn blocks_groups_of_the_real_palette_fit_three_pages_and_list_no_variant() {
+        use vox_core::shape::{Families, variant_of};
+        let base = crate::files::base();
+        let blocks_json = std::fs::read_to_string(base.join("data/blocks.json")).expect("data/blocks.json");
+        let shapes_json = std::fs::read_to_string(base.join("data/shapes.json")).expect("data/shapes.json");
+        let pal = crate::blocks::Palette::load(&base.join("data/blocks.json")).expect("the palette");
+        let menu = ShapeMenu::from_palette(&pal, &blocks_json, &shapes_json).expect("the families");
+        let hidden = hidden_names(Some(&pal));
+        let listed: Vec<(u16, &str, Option<&str>)> = pal
+            .defs
+            .iter()
+            .filter(|d| inventory_shows(&d.name, false, &hidden))
+            .map(|d| (pal.id(&d.name).expect("a palette name has an id"), d.name.as_str(), d.group.as_deref()))
+            .collect();
+        let groups = group_bases(&listed, &menu);
+        assert!(groups.len() > 2, "the palette has several groups");
+        let names = vox_core::palette_names(&blocks_json).expect("the base names");
+        let fams = Families::parse(&shapes_json, &names).expect("the families");
+        let mut bases = 0;
+        for (group, ids) in &groups {
+            assert!(pages_of(ids.len(), BLOCKS_PER_PAGE) <= 3, "{group:?} has {} bases", ids.len());
+            for id in ids {
+                let name = pal.def(*id).expect("a def").name.as_str();
+                assert!(variant_of(name, &fams, &names).is_none(), "{name} is a variant, not a top-level entry");
+                bases += 1;
+            }
+        }
+        let expected = listed.iter().filter(|(_, n, _)| variant_of(n, &fams, &names).is_none()).count();
+        assert_eq!(bases, expected, "every base is in a group, once");
     }
 
     #[test]

@@ -16,6 +16,10 @@
 # the pack's paths only (their repository names are unchanged). Other markdown files are not packed,
 # and each one is named in the output.
 #
+# The block tiles and materials (assets/blocks/tiles, assets/blocks/materials) are packed for the
+# browser, which fetches them by hash (bins/vox-client/src/lib.rs, entry_for); its site copy is the
+# fallback. CREDITS.md in the materials folder is documentation, so it is named as skipped.
+#
 # Left out on purpose: data/levels/ (world data, not assets) and assets/sets/ (Vox Avatar only).
 set -euo pipefail
 
@@ -86,6 +90,8 @@ PLAN = [
     ("assets/props", "props", "tree", False),
     ("assets/sounds/ambience", "sounds/ambience", "tree", False),
     ("assets/fonts", "fonts", "tree", True),
+    ("assets/blocks/tiles", "blocks/tiles", "tree", False),
+    ("assets/blocks/materials", "blocks/materials", "tree", False),
 ]
 FILES = [
     ("assets/sounds/splat.wav", "sounds/splat.wav"),

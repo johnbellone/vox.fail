@@ -1,0 +1,25 @@
+[package]
+name = "vox-support"
+version.workspace = true
+edition.workspace = true
+description = "Support bundles for Vox: the crash record, the run marker, the scrubber, and the bundle's checked reader and writer. No engine; the pure parts build for WebAssembly."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+
+# The zip writer and reader are native only; the record and scrub code is shared with the browser.
+# zip's deflate names no flate2 backend, so one is named here, the pure Rust one vox-format uses
+# too (default features off, so the build does not switch to zlib-rs).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zip.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+# kill(pid, 0) asks whether a run's process is alive (crash::pid_alive). Unix only.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# the scrubber's tests sign real tokens and tickets with vox-core's auth
+[dev-dependencies]
+vox-core.workspace = true

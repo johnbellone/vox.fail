@@ -15,6 +15,7 @@ import launcher from "../../../../../docs/help/launcher.md" with { type: "text" 
 import troubleshooting from "../../../../../docs/help/troubleshooting.md" with { type: "text" };
 import faq from "../../../../../docs/help/faq.md" with { type: "text" };
 import verifyDownloads from "../../../../../docs/help/verify-downloads.md" with { type: "text" };
+import privacy from "../../../../../docs/help/privacy.md" with { type: "text" };
 
 export interface HelpDoc {
   /** The file name inside docs/help/, used to rewrite links between pages. */
@@ -50,4 +51,5 @@ export const pages: HelpDoc[] = [
   doc("troubleshooting.md", "troubleshooting", troubleshooting),
   doc("faq.md", "faq", faq),
   doc("verify-downloads.md", "verify-downloads", verifyDownloads),
+  doc("privacy.md", "privacy", privacy),
 ];

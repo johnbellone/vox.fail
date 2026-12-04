@@ -1,10 +1,14 @@
 ## 2026-12-04
+* **Update** [2026-12-04T08:44:16Z]: Updated concept `status/current-state.md`. — 0.4.1 folded into 0.4.0: support bundles, far cache, editor scripts; ops done
 * **Relate** [2026-12-04T08:21:26Z]: Linked `architecture/avatar-app-runtime.md` to `decisions/avatar-and-game-shared-code.md` (the rename, the shared data folder and the code shared with the game).
 * **Creation** [2026-12-04T08:21:21Z]: Documented concept `decisions/avatar-and-game-shared-code.md` (Decision: Vox Avatar and the Game Share One Codebase (Rename, Data Folder, Dedup)).
 * **Update** [2026-12-04T08:21:05Z]: Updated concept `architecture/rendering-and-output.md`. — Bevel pass moved to vox_world::bevel (S19); the game draws it behind --bevel on (S20); S20b deferred on measured cost.
+* **Creation** [2026-12-04T07:19:10Z]: Documented concept `decisions/support-bundles.md` (Support bundles: private crash reports the player reads and sends). — 0.4.0: support bundles S1-S6 built (owner answers 2026-12-03)
 
 ## 2026-12-03
 * **Update** [2026-12-03T18:00:00Z]: Renamed Block Avatar to Vox Avatar across concepts; `project/block-avatar-features.md` moved to `project/vox-avatar-features.md`. — Owner request (vox-9xt): crate vox_avatar, files in the shared Vox folder
+* **Update** [2026-12-03T16:09:16Z]: Updated concept `status/current-state.md`. — Snapshot for release 0.4.0
+* **Update** [2026-12-03T16:09:16Z]: Updated concept `status/roadmap.md`. — Release 0.4.0: what ships, and the owner's steps before the tag
 * **Update** [2026-12-03T15:16:27Z]: Updated concept `architecture/wire-protocol.md`. — Protocol 17 also carries the block catalogue's UseBlock, signed packs and the reserved players
 * **Update** [2026-12-03T14:46:17Z]: Updated concept `decisions/content-packs.md`. — Merged with the block catalogue (owner, 2026-12-03): base ids 1-2047, ranges from 2048; scripts kept
 * **Update** [2026-12-03T13:42:42Z]: Updated concept `decisions/block-catalogue-and-resource-packs.md`. — Merged with main: protocol 17, signed packs renamed

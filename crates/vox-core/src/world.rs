@@ -189,6 +189,17 @@ impl Chunk {
     pub fn is_empty(&self) -> bool {
         self.solid == 0
     }
+    /// The ids this chunk holds, each once: its one id when uniform, else its palette. A paletted
+    /// chunk keeps an id after `set` replaces its last block (the palette is not pruned), so an id
+    /// may be listed that no block holds now. A caller that skips a chunk when no listed id matters
+    /// can only be too careful, never wrong. O(palette), not O(blocks).
+    pub fn palette(&self) -> impl Iterator<Item = u16> + '_ {
+        let (one, rest): (Option<u16>, &[u16]) = match &self.store {
+            Store::Uniform(b) => (Some(*b), &[]),
+            Store::Packed { palette, .. } => (None, palette.as_slice()),
+        };
+        one.into_iter().chain(rest.iter().copied())
+    }
     /// Bytes this chunk's blocks take in memory (for measuring; not the encoded size).
     pub fn heap_bytes(&self) -> usize {
         match &self.store {
@@ -692,6 +703,55 @@ mod tests {
         // a run of 1, then a run of u32::MAX: `at + n` would wrap on a 32-bit target
         let data = [1, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 1];
         assert!(Chunk::decode(&data, 0).is_err());
+    }
+
+    #[test]
+    fn palette_of_uniform_and_empty_chunks_is_their_one_id() {
+        assert_eq!(Chunk::default().palette().collect::<Vec<_>>(), vec![0], "empty");
+        assert_eq!(Chunk::filled(7).palette().collect::<Vec<_>>(), vec![7], "uniform");
+        let stone = Chunk::decode(&[0x80, 0x80, 0x02, 3], 1).unwrap();
+        assert_eq!(stone.palette().collect::<Vec<_>>(), vec![3], "decoded uniform");
+        // a chunk of one kind that was emptied goes back to air alone
+        let mut c = Chunk::default();
+        c.set([1, 2, 3], 9);
+        c.set([1, 2, 3], 0);
+        assert_eq!(c.palette().collect::<Vec<_>>(), vec![0], "emptied");
+    }
+
+    #[test]
+    fn palette_of_a_paletted_chunk_holds_each_id_it_has_at_every_width() {
+        // 2, 3, 5, 17 and 257 kinds cross each width; each cell is set once, so nothing is stale
+        for kinds in [2u16, 3, 5, 17, 257, 1000] {
+            let origin = [-64, 32, 0];
+            let mut c = Chunk::default();
+            for (i, cell) in cells(origin).enumerate() {
+                c.set(cell, (i as u16).wrapping_mul(7919) % kinds);
+            }
+            let mut held: Vec<u16> = cells(origin).map(|cell| c.get(cell)).collect();
+            held.sort_unstable();
+            held.dedup();
+            let mut listed: Vec<u16> = c.palette().collect();
+            listed.sort_unstable();
+            assert_eq!(listed, held, "{kinds} kinds");
+            let back = Chunk::decode(&c.encode(), c.version).unwrap();
+            let mut decoded: Vec<u16> = back.palette().collect();
+            decoded.sort_unstable();
+            assert_eq!(decoded, held, "{kinds} kinds, decoded");
+        }
+    }
+
+    #[test]
+    fn palette_lists_every_id_a_block_holds_after_replacements() {
+        let mut c = Chunk::default();
+        c.set([1, 1, 1], 9);
+        c.set([2, 2, 2], 4);
+        c.set([1, 1, 1], 5);
+        // 9 is held by no block now; the palette may still list it, but must list every held id
+        for cell in cells([0, 0, 0]) {
+            let b = c.get(cell);
+            assert!(c.palette().any(|p| p == b), "{cell:?} holds {b}, not listed");
+        }
+        assert!(c.palette().any(|p| p == 5));
     }
 
     #[test]

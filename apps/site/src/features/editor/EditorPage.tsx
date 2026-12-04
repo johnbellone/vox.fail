@@ -10,7 +10,7 @@ import { useApi } from "../../api/hooks";
 import type { Inventory, Me, Token, WorldEntry, Worlds } from "../../api/types";
 import { loadClient, webgpuProblem } from "../../game/wasm";
 import { setPageContext } from "../../report/context";
-import { type Brush, type Command, type FillChoice, type NodePreview, type Tool, type ViewChoice, onEvent, sendCommand } from "../../game/editor";
+import { type Brush, type Command, type FillChoice, type NodePreview, type Tool, type Trigger, type Vec3, type ViewChoice, onEvent, sendCommand } from "../../game/editor";
 import { chooseBlock } from "./BlockPalette";
 import { EditorHeader, type Mode } from "./EditorHeader";
 import { EntityList } from "./EntityList";
@@ -19,6 +19,10 @@ import { chooseProp, useCatalogue } from "./PropCatalogue";
 import { NewBiomePaint } from "./BiomePaint";
 import { NewNode } from "./NewNode";
 import { NewPortal } from "./NewPortal";
+import { NewTrigger } from "./NewTrigger";
+import { ScriptsPanel, type ScriptResult } from "./ScriptsPanel";
+import { scriptAnswer } from "./scripts";
+import { TriggerInspector } from "./TriggerInspector";
 import { PlaceProp } from "./PlaceProp";
 import { ObjectivePanel, SpawnPanel } from "./SpawnObjective";
 import { SettingsPanel } from "./SettingsPanel";
@@ -44,6 +48,7 @@ import {
   retryCommand,
   stepAction,
   rowOfKind,
+  type Row,
   type RowOf,
   type Entities,
   sentEdit,
@@ -163,6 +168,17 @@ export function EditorPage() {
   // the Paint biome form, opened by its button with nothing selected (Advanced only)
   const [biomeOpen, setBiomeOpen] = useState(false);
   const closeBiome = useCallback(() => setBiomeOpen(false), []);
+  // the Scripts panel and the New trigger form, opened by their buttons with nothing selected (Advanced only)
+  const [scriptsOpen, setScriptsOpen] = useState(false);
+  const closeScripts = useCallback(() => setScriptsOpen(false), []);
+  const [triggerOpen, setTriggerOpen] = useState(false);
+  const closeTrigger = useCallback(() => setTriggerOpen(false), []);
+  // the world's answer to the last script the page sent, and the script hashes it kept this session
+  const [scriptResult, setScriptResult] = useState<ScriptResult>();
+  const [kept, setKept] = useState<string[]>([]);
+  const keepScript = useCallback((hash: string) => setKept((prev) => (prev.includes(hash) ? prev : [...prev, hash])), []);
+  // the block the pointer last picked: a trigger's box corner can take it
+  const [picked, setPicked] = useState<Vec3>();
   // the worlds to lead to, and the player's keys to pair with (both for the portal forms)
   const worldList = useApi<Worlds>("/api/worlds");
   const inventory = useApi<Inventory>("/api/inventory");
@@ -212,12 +228,19 @@ export function EditorPage() {
           if (e.entity !== null) {
             setPanelOpen(undefined);
             setNodeOpen(false);
+            setScriptsOpen(false);
+            setTriggerOpen(false);
           }
           break;
         case "refused":
           // a refusal of an open portal edit is shown by its form; any other goes in the banner
           if (e.ref === null || !editsRef.current.has(e.ref)) setRefusal(e.text);
           setEdits((prev) => settleEdit(prev, e));
+          // a refusal with no ref may be the answer to a script check, which would wait for ever without it
+          {
+            const answer = scriptAnswer(e);
+            if (answer) setScriptResult(answer);
+          }
           break;
         case "done":
           setRefusal(undefined);
@@ -242,6 +265,15 @@ export function EditorPage() {
           break;
         case "node_preview":
           setNodePreview({ node: e.node, blocks: e.blocks, tooBig: e.too_big });
+          break;
+        case "picked":
+          setPicked(e.cell);
+          break;
+        case "script_done":
+          setScriptResult({ kind: "done", hash: e.hash });
+          break;
+        case "script_refused":
+          setScriptResult({ kind: "refused", why: e.why, message: e.message });
           break;
         case "box":
         case "no_box":
@@ -470,6 +502,11 @@ export function EditorPage() {
   // the Add node form shows when a button opened it and nothing is selected
   const showNode = isAdvanced && nodeOpen && selectedKind === undefined;
   const showBiome = isAdvanced && biomeOpen && !showNode && selectedKind === undefined;
+  const showScripts = isAdvanced && scriptsOpen && selectedKind === undefined;
+  const showTrigger = isAdvanced && triggerOpen && !showNode && !showBiome && selectedKind === undefined;
+  // a selected trigger shows its inspector in Advanced only; Basic shows the generic one (the world
+  // refuses a builder's trigger edits, so a builder has none to make here)
+  const triggerRow = isAdvanced && selectedKind === "Trigger" ? (selectedRow as Row & { component: { Trigger: Trigger } }) : undefined;
   const spawnRow = panelRow("Spawn");
   const objectiveRow = panelRow("Objective");
   const settingsRow = panelRow("Settings");
@@ -479,6 +516,26 @@ export function EditorPage() {
     setPanelOpen(undefined);
     setNodeOpen(false);
     setBiomeOpen(true);
+    setScriptsOpen(false);
+    setTriggerOpen(false);
+    setSelected(null);
+    send({ type: "select", entity: null });
+  };
+  const openScripts = () => {
+    setPanelOpen(undefined);
+    setNodeOpen(false);
+    setBiomeOpen(false);
+    setTriggerOpen(false);
+    setScriptsOpen(true);
+    setSelected(null);
+    send({ type: "select", entity: null });
+  };
+  const openTrigger = () => {
+    setPanelOpen(undefined);
+    setNodeOpen(false);
+    setBiomeOpen(false);
+    setScriptsOpen(false);
+    setTriggerOpen(true);
     setSelected(null);
     send({ type: "select", entity: null });
   };
@@ -486,11 +543,15 @@ export function EditorPage() {
     setPanelOpen(undefined);
     setBiomeOpen(false);
     setNodeOpen(true);
+    setScriptsOpen(false);
+    setTriggerOpen(false);
     setSelected(null);
     send({ type: "select", entity: null });
   };
   const openPanel = (kind: PanelKind) => {
     setNodeOpen(false);
+    setScriptsOpen(false);
+    setTriggerOpen(false);
     setPanelOpen(kind);
     setSelected(null);
     send({ type: "select", entity: null });
@@ -653,6 +714,35 @@ export function EditorPage() {
               onClose={closeBiome}
             />
           </Stack>
+        ) : showScripts ? (
+          <Stack gap="xs" p="sm" w={{ base: "100%", md: 360 }} style={{ flexShrink: 0 }}>
+            <ScriptsPanel result={scriptResult} onKept={keepScript} send={send} onClose={closeScripts} />
+          </Stack>
+        ) : showTrigger ? (
+          <Stack gap="xs" p="sm" w={{ base: "100%", md: 360 }} style={{ flexShrink: 0 }}>
+            <NewTrigger
+              picked={picked}
+              kept={kept}
+              edits={edits}
+              submit={submit}
+              retry={retry}
+              forget={forget}
+              onClose={closeTrigger}
+            />
+          </Stack>
+        ) : triggerRow ? (
+          <Stack gap="xs" p="sm" w={{ base: "100%", md: 360 }} style={{ flexShrink: 0 }}>
+            <TriggerInspector
+              key={triggerRow.entity}
+              row={triggerRow}
+              picked={picked}
+              kept={kept}
+              edits={edits}
+              submit={submit}
+              retry={retry}
+              forget={forget}
+            />
+          </Stack>
         ) : showNode ? (
           <Stack gap="xs" p="sm" w={{ base: "100%", md: 280 }} style={{ flexShrink: 0 }}>
             <NewNode
@@ -704,6 +794,12 @@ export function EditorPage() {
           </Button>
           <Button size="xs" variant="default" onClick={openBiome}>
             Paint biome
+          </Button>
+          <Button size="xs" variant="default" onClick={openScripts}>
+            Scripts
+          </Button>
+          <Button size="xs" variant="default" onClick={openTrigger}>
+            Add trigger
           </Button>
         </Group>
       )}

@@ -244,13 +244,13 @@ impl ShapeMenu {
     }
 
     /// The families a base of this name takes, in the file's order.
-    fn families_of(&self, base: &str) -> &[String] {
+    pub(crate) fn families_of(&self, base: &str) -> &[String] {
         self.families.get(base).map_or(&[][..], Vec::as_slice)
     }
 
     /// Read the families if they are here (for the palette `pal`); in the browser, ask for the
     /// file the first time.
-    fn refresh(&mut self, pal: &Palette) {
+    pub(crate) fn refresh(&mut self, pal: &Palette) {
         if self.read {
             return;
         }

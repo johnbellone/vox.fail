@@ -13,17 +13,30 @@ import {
   onGameLine,
   offlineNote,
   onInstallProgress,
+  SUPPORT_CONSENT,
+  SUPPORT_PRIVACY_URL,
+  canSendSupport,
   openReport,
   percent,
   packNote,
   playButton,
   selectedProfile,
   startGame,
+  supportBannerText,
+  supportDismiss,
+  supportOpenFolder,
+  supportPending,
+  supportPreview,
+  supportReportUrl,
+  supportSave,
+  supportSend,
   versionsState,
   type GameExit,
   type InstallProgress,
   type PackInfo,
   type Profiles,
+  type SupportPending,
+  type SupportPreview,
   type VersionsState,
 } from "./api";
 
@@ -62,6 +75,8 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
   const logBox = useRef<HTMLPreElement>(null);
   const [logTail, setLogTail] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The crash record the banner shows, if the player has not dismissed it.
+  const [support, setSupport] = useState<SupportPending | null>(null);
   // A late answer for another channel must not replace the one on screen.
   const latest = useRef(channel);
 
@@ -83,6 +98,18 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
     void refresh(channel);
   }, [channel, refresh]);
 
+  const refreshSupport = useCallback(async () => {
+    try {
+      setSupport(await supportPending());
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshSupport();
+  }, [refreshSupport]);
+
   const showLog = useCallback(async () => {
     try {
       setLogTail(await gameLogTail());
@@ -103,12 +130,14 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
         const message = describeExit(x);
         setStopped(message);
         if (message) void showLog();
+        // a run that stopped may have left a crash record for the banner
+        void refreshSupport();
       }),
     ];
     return () => {
       for (const u of unlisten) void u.then((off) => off());
     };
-  }, [showLog]);
+  }, [showLog, refreshSupport]);
 
   useEffect(() => {
     onRunning(running);
@@ -207,6 +236,7 @@ export function Play({ signedIn, locked, book, packs, onSelect, onProtocol, onRu
           <Text size="sm">You are not signed in. Sign in above to play as your character; without it you can join guest worlds only.</Text>
         )}
         {state?.error && state.version && <Text size="sm" c="ember">{state.error}</Text>}
+        {support && <SupportBanner pending={support} onDone={() => setSupport(null)} onError={setError} />}
         {error && <Alert color="ember" title="Something went wrong">{error}</Alert>}
         {offline && <Alert color="ember" title={offline} />}
         {stopped && <Alert color="ember" title={stopped} />}
@@ -277,4 +307,141 @@ function packWarnings(enabled: string[], packs: PackInfo[], protocol: number | n
     if (pack && note) out.push(`${pack.name}: ${note}.`);
   }
   return out;
+}
+
+/**
+ * The banner for a crash record the player has not dismissed. The player sees what the bundle
+ * holds before anything is saved or sent. Save writes the zip to the player's folder. Send is
+ * enabled only after the contents show; it uploads those same bytes (step S3 of
+ * docs/design/support-bundles.md) and opens the report form with the id.
+ */
+function SupportBanner({
+  pending,
+  onDone,
+  onError,
+}: {
+  pending: SupportPending;
+  onDone: () => void;
+  onError: (message: string) => void;
+}) {
+  const [preview, setPreview] = useState<SupportPreview | null>(null);
+  const [saved, setSaved] = useState<string | null>(null);
+  const [sent, setSent] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [everything, setEverything] = useState(false);
+
+  async function showContents() {
+    try {
+      setPreview(await supportPreview());
+    } catch (e) {
+      onError(String(e));
+    }
+  }
+
+  async function save() {
+    try {
+      setSaved(await supportSave());
+    } catch (e) {
+      onError(String(e));
+    }
+  }
+
+  async function send() {
+    setSending(true);
+    try {
+      const id = await supportSend(pending.time);
+      setSent(id);
+      await openReport(id);
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function openFolder() {
+    try {
+      await supportOpenFolder();
+    } catch (e) {
+      onError(String(e));
+    }
+  }
+
+  async function dismiss() {
+    try {
+      await supportDismiss(pending.time);
+      onDone();
+    } catch (e) {
+      onError(String(e));
+    }
+  }
+
+  return (
+    <Alert color="ember" title={supportBannerText(pending)}>
+      <Stack gap="xs">
+        <Text size="sm">
+          This is what we would send. It has your operating system, your processor's design and how many
+          processors you have, the game's log and the crash. You can read every file before you send it. We remove what we can (passwords, tokens, addresses, your home folder name); read it and do not send if you see something private.
+        </Text>
+        {preview === null ? (
+          <Button variant="default" size="xs" onClick={showContents} w="fit-content">
+            Show what is in it
+          </Button>
+        ) : (
+          <>
+            <Code block>{preview.summary}</Code>
+            {preview.files.map((f) => (
+              <Text size="sm" key={f.name}>
+                {f.name} ({f.bytes} bytes)
+              </Text>
+            ))}
+            <Button variant="default" size="xs" w="fit-content" onClick={() => setEverything((on) => !on)}>
+              {everything ? "Hide everything" : "Show everything"}
+            </Button>
+            {everything &&
+              preview.texts.map((f) => (
+                <Stack gap="xs" key={f.name}>
+                  <Text size="sm" fw={600}>
+                    {f.name}
+                    {f.cut ? " (cut short here; Save and Send keep all of it)" : ""}
+                  </Text>
+                  <ScrollArea h={260} type="auto">
+                    <pre style={{ margin: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontSize: 12 }}>{f.text}</pre>
+                  </ScrollArea>
+                </Stack>
+              ))}
+          </>
+        )}
+        {saved && <Text size="sm">Saved to {saved}</Text>}
+        {preview !== null && (
+          <Text size="sm">
+            {SUPPORT_CONSENT} Privacy: {SUPPORT_PRIVACY_URL}
+          </Text>
+        )}
+        {sent !== null && (
+          <Text size="sm">
+            Sent: {sent}. Your report page should open in your browser. If it does not, open {supportReportUrl(sent)}
+          </Text>
+        )}
+        <Group>
+          <Button
+            onClick={send}
+            disabled={!canSendSupport(preview !== null, sending, sent)}
+            title={preview === null ? "Show what is in it first" : undefined}
+          >
+            {sent !== null ? "Sent" : sending ? "Sending..." : "Send to vox.fail"}
+          </Button>
+          <Button variant="default" onClick={save}>
+            Save
+          </Button>
+          <Button variant="default" onClick={openFolder}>
+            Open folder
+          </Button>
+          <Button variant="default" onClick={dismiss}>
+            Dismiss
+          </Button>
+        </Group>
+      </Stack>
+    </Alert>
+  );
 }

@@ -143,7 +143,7 @@ impl Directory {
     }
 }
 
-fn is_moderator(db: &Connection, account: u64) -> Res<bool> {
+pub(crate) fn is_moderator(db: &Connection, account: u64) -> Res<bool> {
     let found = db.query_row("SELECT 1 FROM pack_moderators WHERE account = ?1", params![account as i64], |_| Ok(())).optional().map_err(oops)?;
     Ok(found.is_some())
 }

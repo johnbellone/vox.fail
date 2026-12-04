@@ -2,9 +2,9 @@
 
 Status: **built** · 2026-12-01, built on the branch released as 0.4.0 · `vox_core::signed_pack`, the
 `vox-pack` tool, packs in the world server and the client (protocol 17), the signed official packs
-(`data/packs/vox.signed` version 3 and `data/packs/vox-textures.signed` version 2), the edge's `/packs/<hash>`
-and the Steam depots are in. What is left out: the 128 px PNG tiles of the browser's fallback are not
-moved onto the pack; a pack's blocks get no circuit or reaction rows; uploading a signed pack to R2 is
+(`data/packs/vox.signed` version 4 and `data/packs/vox-textures.signed` version 2), the edge's `/packs/<hash>`
+and the Steam depots are in. The browser's block tiles and materials (PNGs) are in the official pack,
+fetched by hash; the page's copy stays as the fallback. A pack may carry `circuits.json` and `reactions.json` for its own blocks (below). What is left out: uploading a signed pack to R2 is
 the owner's step (`deploy/README.md`, "Signed packs"); one texture index per world (section 12). The
 text below is the design as it was written, with its phases. A lead turns each step into a bead for
 `vox-writer` (see [AGENTS.md](../../AGENTS.md), "Models and subagents"). Every step below is sized
@@ -68,7 +68,8 @@ closed list in version 1:
 | --- | --- | --- |
 | `blocks` | block definitions, the shape of `data/blocks.json` | `data/blocks.json` |
 | `shapes` | block shape families (block-catalogue section 7) | not built |
-| `reactions` | reaction rows (block-catalogue section 9) | not built |
+| `reactions` | reaction rows (block-catalogue section 9; a pack's own blocks, section 7) | `data/reactions.json` |
+| `circuits` | circuit parts (block-catalogue section 8; a pack's own blocks, section 7). Appended last: a pack that carries one needs a build that knows the kind (an older one refuses the manifest) | `data/circuits.json` |
 | `materials` | the material index and table (block-catalogue section 5) | not built |
 | `texture` | one texture array file, per size and format | not built |
 | `prop` | a prop blob or the prop catalogue | `data/props/` |
@@ -335,6 +336,16 @@ pack's, `acme-castle:models/fox.glb` is another's. Rules:
 - A world's packs have unique names. No pack overrides another's files; each file has one
   owner. (A pack that re-textures `stone` would need an overlay rule. Not in version 1.)
 - A player's character from a pack their world does not list shows as the default model.
+- A pack may carry `circuits.json` and `reactions.json` next to its `blocks.json` (kinds `circuits`
+  and `reactions`). Each is `{"version": 1, "parts": [...]}` or `{"version": 1, "reactions": [...]}`
+  with no other top-level key, capped at 64 KiB as the base files are; a larger file refuses the
+  pack before it is read. A pack adds rows for its own blocks only: a circuit part's `name` is
+  `<pack>:<name>`; a reaction row's `when.block` and every `set_block` name the pack's own blocks,
+  and its actions act on the cell decided (`on` is `cell` or absent), while its `near` may read
+  base blocks and tags. At world open the server merges the base files with each pack's rows in
+  pack load order. A salt or row id already used by the base or an earlier pack refuses the open
+  and names the owner; a pack row or part that does not check refuses the open, while a bad base
+  file only logs, as before.
 
 ## 8. The tool: `vox-pack`
 
@@ -372,8 +383,9 @@ credentials, which never go in the repository.
   nothing at run time (step R8.1).
 - **Device sizes:** the client picks entries with `kind == texture`, the `px` from `Detail` and
   the `format` from the GPU (block-catalogue section 5; `pick_format`, `texture_px`), and
-  fetches nothing else from the pack. The 128 px fallback stays in git and in the page, so the
-  first frame never waits for a pack.
+  fetches nothing else from the pack. The block tiles and materials are in the pack too (the
+  browser fetches them by hash, step R6.3); the site copy stays as the fallback when the pack
+  can't be had.
 - **Before packs:** the files the browser fetches one by one today
   (`bins/vox-client/src/lib.rs`, `start`: `data/blocks.json`, the wardrobe files, the tiles)
   keep working until step R6.3 replaces them with the official pack.

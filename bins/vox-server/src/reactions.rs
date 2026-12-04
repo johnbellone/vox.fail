@@ -135,21 +135,25 @@ impl Reactions {
         keys.extend(view.world.state_chunks());
         keys.sort();
         keys.dedup();
+        // An id the table does not know is not skipped: the full check decides.
+        let may_match = |id: u16| candidate.get(usize::from(id)).copied().unwrap_or(true);
         for key in keys {
             let origin = key.origin();
             let chunk = view.world.chunk(key);
-            // Chunk exposes no palette, so a chunk with blocks is read cell by cell, one lookup each;
-            // only a candidate cell gets the rows. An empty chunk is all air: it is read only when
-            // air is a candidate.
-            let has_blocks = chunk.is_some_and(|c| !c.is_empty());
-            if !block_rows.is_empty() && (has_blocks || candidate.first().copied().unwrap_or(false)) {
+            // A block row can match a cell only through a candidate id, and every id a chunk holds is
+            // in its palette. So a chunk whose palette holds no candidate is skipped without a cell
+            // read. An absent chunk is all air: it is read only when air is a candidate.
+            let reads = match chunk {
+                Some(c) => c.palette().any(may_match),
+                None => may_match(0),
+            };
+            if !block_rows.is_empty() && reads {
                 for x in 0..CHUNK {
                     for y in 0..CHUNK {
                         for z in 0..CHUNK {
                             let cell = offset(origin, [x, y, z]);
                             let id = chunk.map_or(0, |c| c.get(cell));
-                            // an id the palette does not know is not skipped: the full check decides
-                            if !candidate.get(usize::from(id)).copied().unwrap_or(true) {
+                            if !may_match(id) {
                                 continue;
                             }
                             if block_rows.iter().any(|r| near_matched(view, r, cell).is_some()) {
@@ -857,6 +861,29 @@ mod tests {
         r.rebuild(&View { world: &s.world, palette: &s.cfg.palette, rules: &s.rules, table: &s.reaction_table });
         assert!(r.is_empty(), "stone terrain woke a cell at open");
         assert_eq!(NEAR_CALLS.with(|n| n.get()), 0, "rebuild ran a row on a cell of stone");
+    }
+
+    /// A paletted chunk of stone, water and air has no candidate id, so rebuild skips it: no row runs
+    /// on any of its cells. A magma under water in the next chunk still wakes, so the rebuild did run.
+    #[test]
+    fn reactions_rebuild_skips_a_paletted_chunk_with_no_candidate() {
+        let mut s = open("rebuild_skip_palette");
+        stone_chunk(&mut s, 0);
+        let (water, magma) = (id(&s, "water"), id(&s, "magma"));
+        for x in 0..8 {
+            s.world.set([x, 10, 4], water);
+        }
+        s.world.set([8, 10, 4], 0);
+        let magma_cell = [36, 10, 4];
+        s.world.set(magma_cell, magma);
+        s.world.set([36, 11, 4], water);
+        NEAR_CALLS.with(|n| n.set(0));
+        let mut r = Reactions::default();
+        r.rebuild(&View { world: &s.world, palette: &s.cfg.palette, rules: &s.rules, table: &s.reaction_table });
+        let awake: Vec<Cell> = r.awake.iter().copied().collect();
+        assert_eq!(awake, vec![magma_cell], "rebuild woke the wrong cells");
+        let calls = NEAR_CALLS.with(|n| n.get());
+        assert!(calls > 0 && calls < 100, "rebuild made {calls} row checks; expected a few");
     }
 
     /// Rebuild checks a candidate block's cells and a state's cells, and no other: a magma under water
