@@ -36,9 +36,12 @@ pub(super) fn save_keys(pairs: &[(&str, String)]) {
             None => m.push((k.to_string(), v)),
         }
     }
-    let _ = std::fs::write(
-        settings_path(),
-        m.iter()
+    // Atomic: the control page and this app both rewrite this file, and a crash mid-write
+    // must not leave it truncated.
+    let _ = vox_settings::write_atomic(
+        &applog::user_dir(),
+        SETTINGS_FILE,
+        &m.iter()
             .map(|(k, v)| format!("{k}={v}\n"))
             .collect::<String>(),
     );

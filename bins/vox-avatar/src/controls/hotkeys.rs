@@ -187,6 +187,11 @@ fn path() -> std::path::PathBuf {
     crate::applog::user_dir().join("hotkeys.txt")
 }
 
+/// Rewrite hotkeys.txt atomically: a crash mid-write must not lose the player's bindings.
+fn save(text: &str) -> std::io::Result<()> {
+    vox_settings::write_atomic(&crate::applog::user_dir(), "hotkeys.txt", text)
+}
+
 #[derive(Resource)]
 pub struct Hotkeys {
     pub bindings: Vec<Binding>,
@@ -206,7 +211,7 @@ impl Hotkeys {
     pub fn start() -> Self {
         let p = path();
         if !p.exists() {
-            let _ = std::fs::write(&p, DEFAULTS);
+            let _ = save(DEFAULTS);
         }
         let (bindings, problems) = parse(&std::fs::read_to_string(&p).unwrap_or_default());
         for b in &problems {
@@ -232,7 +237,7 @@ impl Hotkeys {
     }
 
     fn apply(&mut self) -> Result<(), String> {
-        std::fs::write(path(), write(&self.bindings)).map_err(|e| e.to_string())?;
+        save(&write(&self.bindings)).map_err(|e| e.to_string())?;
         *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = self.bindings.clone();
         self.reload_thread();
         Ok(())
@@ -336,7 +341,7 @@ fn start_thread(
 ) -> Option<u32> {
     *state.lock().unwrap_or_else(|e| e.into_inner()) = shared
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|b| {
             (
