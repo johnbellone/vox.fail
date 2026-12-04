@@ -38,6 +38,8 @@ pub const ROUGHNESS: f32 = 0.5;
 
 pub use vox_world::{FillLight, KeyLight, Level, RimLight};
 
+use vox_world::detail::{AUTO_WINDOW_S, auto_level};
+
 #[derive(Resource)]
 pub struct Studio {
     pub on: bool,
@@ -578,14 +580,15 @@ pub fn update(
     }
     fps.1 += dt;
     fps.2 += 1.0;
-    if rt - fps.0 >= 5.0 {
+    if rt - fps.0 >= AUTO_WINDOW_S {
         let rate = fps.2 / fps.1.max(1e-3);
-        if studio.auto && rt > 12.0 && rate < 45.0 && studio.level > Level::Low {
-            studio.level = if studio.level == Level::High {
-                Level::Medium
-            } else {
-                Level::Low
-            };
+        let stepped = if studio.auto {
+            auto_level(studio.level, rate, rt)
+        } else {
+            None
+        };
+        if let Some(next) = stepped {
+            studio.level = next;
             let msg = format!(
                 "Quality stepped down to {} ({rate:.0} fps)",
                 studio.level.name()
