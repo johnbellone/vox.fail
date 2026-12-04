@@ -25,3 +25,8 @@ Bundles hold logs and machine facts, so they never go into public GitHub issues 
 ## Known limits
 
 The scrubber removes what it recognises (tokens, keys, addresses, home folders); a name in free text or a folder outside the usual home folders can remain, which is why the player sees every file before sending.
+
+## Related
+
+- [Closed alpha banner and reports filed as GitHub issues](alpha-reports-to-github.md): the public report form that carries a bundle's id, never the bundle.
+- [Current state](../status/current-state.md)
