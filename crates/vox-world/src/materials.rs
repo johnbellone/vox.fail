@@ -527,9 +527,9 @@ impl PackSwap {
     }
 
     /// One step. `list_text` is `packs.json` if it is here yet. `have`, `read` and `want` take a path
-    /// under the base folder (`files::exists`, `files::read`, `files::want`). `arrives_later` is true in
-    /// the browser, where a missing file is fetched and may come later; on the desktop a file that is
-    /// not there is final. `size` is the texture size the device asks for and `fmt` the format it reads
+    /// under the base folder (`files::exists`, `files::read`, `files::want`). `arrives_later` is true where
+    /// a missing file is fetched and may come later; false where a file that is not there is final
+    /// (`swap_packs` passes false on every target: the site serves no folder packs). `size` is the texture size the device asks for and `fmt` the format it reads
     /// (`pick_format`); `effective_px` and the fallback chain in [`choose_set`] decide the set.
     /// `supported` decodes the files, `materials` is the index's row count. Returns the three arrays
     /// once, when all three are read and checked; then the state is `Loaded`.
@@ -551,7 +551,7 @@ impl PackSwap {
         }
         let Some(text) = list_text else {
             if !arrives_later {
-                crate::note!("[blocks] no block packs list ({PACK_LIST}); the fallback arrays stay");
+                crate::note!("[blocks] no block packs folder ({PACK_LIST}); the textures wait for the world's pack");
                 self.state = SwapState::Fallback;
                 return None;
             }
@@ -629,8 +629,9 @@ impl PackSwap {
 /// ([`network_set`]). Whichever set is read first is swapped in, and nothing is swapped again. The
 /// larger set does not win: the folder's set is decided on the desktop's first frame, before a world's
 /// list can arrive, so a size comparison would need a second swap. A network set that fails keeps the
-/// fallback and is not tried again. On the desktop a missing folder list or pack is final (the
-/// fallback arrays stay); in the browser it is fetched, and the swap gives up after `WAIT_FRAMES`.
+/// fallback and is not tried again. A missing folder list or pack is final on every target: the
+/// desktop has the folder or not, and the site serves none (the browser's textures come only in the
+/// world's pack, so it never asks for the folder list).
 #[allow(clippy::too_many_arguments)] // the system's parameters: one per resource it reads
 pub fn swap_packs(
     mut swap: Local<PackSwap>,
@@ -670,7 +671,9 @@ pub fn swap_packs(
             have,
             read,
             want,
-            cfg!(target_arch = "wasm32"),
+            // the folder's packs are the desktop's: the site serves none (its block textures come in
+            // the world's vox-textures pack, `network_set` below), so the browser does not ask
+            false,
             px,
             fmt,
             supported,
