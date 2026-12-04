@@ -2,6 +2,7 @@
 //! frame (also: a WAV file standing in for the mic, and --list-mics).
 
 use crate::*;
+use vox_world::voice::cpal_io;
 
 // ------------------------------------------------------------------------------------------
 // Microphone: a dedicated thread owns the cpal stream and publishes the latest analysis frame
@@ -68,11 +69,6 @@ impl Mic {
     }
 }
 
-#[allow(deprecated)]
-pub(crate) fn device_name(d: &cpal::Device) -> String {
-    d.name().unwrap_or_else(|_| "unknown device".into())
-}
-
 /// Feed a WAV file into the analyzer in real time, looping. Handy for tuning without talking,
 /// and for recording demos.
 pub(crate) fn start_wav(path: String) -> Mic {
@@ -133,106 +129,41 @@ pub(crate) fn start_input(want: Option<String>, fallback: bool) -> Mic {
                 crate::problem!("[mic] {msg}");
                 *s.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
             };
-            let host = cpal::default_host();
-            let device = match &want {
-                Some(w) => host
-                    .input_devices()
-                    .ok()
-                    .and_then(|mut it| {
-                        it.find(|d| device_name(d).to_lowercase().contains(&w.to_lowercase()))
-                    })
-                    .or_else(|| {
-                        if fallback {
-                            host.default_input_device()
-                        } else {
-                            None
-                        }
-                    }),
-                None => host.default_input_device(),
+            // The device search and the sample-format conversions are shared with the game
+            // (`cpal_io`). A named mic that matches nothing is used only with `fallback`.
+            let device = match cpal_io::find_input(want.as_deref(), fallback) {
+                Ok(d) => d,
+                Err(e) => return fail(e),
             };
-            let Some(device) = device else {
-                return fail("no input device found".into());
-            };
-            let config = match device.default_input_config() {
-                Ok(c) => c,
-                Err(e) => return fail(format!("can't read input config: {e}")),
-            };
-            let (rate, ch) = (config.sample_rate(), config.channels() as usize);
-            *s.device.lock().unwrap_or_else(|e| e.into_inner()) =
-                format!("{} ({} Hz, {} ch)", device_name(&device), rate, ch);
-            crate::note!("[mic] using {}", s.device.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut analyzer = Analyzer::new(rate);
             let out = s.clone();
             let tap = s.clone();
             let publish = move |f: Frame| out.publish(f);
+            // The analyzer needs the device's rate, which `open_input` reports only once the
+            // stream is open, so it is made on the first block.
+            let mut analyzer: Option<Analyzer> = None;
+            let on = move |d: &[f32], rate: u32, ch: usize| {
+                let an = analyzer.get_or_insert_with(|| Analyzer::new(rate));
+                tap.send_tap(rate, d, ch);
+                an.process(d, ch, &publish);
+            };
             let err_s = s.clone();
             let on_err = move |e: cpal::StreamError| {
-                *err_s.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("stream error: {e}"));
+                *err_s.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("stream error: {e}"));
             };
-            let stream_cfg: cpal::StreamConfig = config.config();
-            let stream = match config.sample_format() {
-                cpal::SampleFormat::F32 => device.build_input_stream(
-                    &stream_cfg,
-                    move |d: &[f32], _: &_| {
-                        tap.send_tap(rate, d, ch);
-                        analyzer.process(d, ch, &publish)
-                    },
-                    on_err,
-                    None,
-                ),
-                cpal::SampleFormat::I16 => {
-                    let mut buf = Vec::new();
-                    device.build_input_stream(
-                        &stream_cfg,
-                        move |d: &[i16], _: &_| {
-                            buf.clear();
-                            buf.extend(d.iter().map(|v| *v as f32 / 32768.0));
-                            tap.send_tap(rate, &buf, ch);
-                            analyzer.process(&buf, ch, &publish)
-                        },
-                        on_err,
-                        None,
-                    )
-                }
-                cpal::SampleFormat::I32 => {
-                    let mut buf = Vec::new();
-                    device.build_input_stream(
-                        &stream_cfg,
-                        move |d: &[i32], _: &_| {
-                            buf.clear();
-                            buf.extend(d.iter().map(|v| *v as f32 / 2147483648.0));
-                            tap.send_tap(rate, &buf, ch);
-                            analyzer.process(&buf, ch, &publish)
-                        },
-                        on_err,
-                        None,
-                    )
-                }
-                cpal::SampleFormat::U16 => {
-                    let mut buf = Vec::new();
-                    device.build_input_stream(
-                        &stream_cfg,
-                        move |d: &[u16], _: &_| {
-                            buf.clear();
-                            buf.extend(d.iter().map(|v| (*v as f32 - 32768.0) / 32768.0));
-                            tap.send_tap(rate, &buf, ch);
-                            analyzer.process(&buf, ch, &publish)
-                        },
-                        on_err,
-                        None,
-                    )
-                }
-                other => return fail(format!("unsupported sample format {other:?}")),
+            let (_stream, rate, ch) = match cpal_io::open_input(&device, on, on_err) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
             };
-            let stream = match stream {
-                Ok(st) => st,
-                Err(e) => return fail(format!("can't open the microphone: {e}")),
-            };
-            if let Err(e) = stream.play() {
-                return fail(format!("can't start the microphone: {e}"));
-            }
+            *s.device.lock().unwrap_or_else(|e| e.into_inner()) =
+                format!("{} ({} Hz, {} ch)", cpal_io::device_name(&device), rate, ch);
+            crate::note!(
+                "[mic] using {}",
+                s.device.lock().unwrap_or_else(|e| e.into_inner())
+            );
             s.running.store(true, Ordering::Relaxed);
-            // The stream lives as long as this thread: until this mic is replaced.
+            // The stream lives as long as this thread (`_stream` is dropped at the end of it):
+            // until this mic is replaced.
             while !s.stop.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
@@ -242,23 +173,18 @@ pub(crate) fn start_input(want: Option<String>, fallback: bool) -> Mic {
 }
 
 pub(crate) fn list_mics() {
-    let host = cpal::default_host();
-    let default = host.default_input_device().map(|d| device_name(&d));
-    match host.input_devices() {
-        Ok(devs) => {
-            for d in devs {
-                let n = device_name(&d);
-                println!(
-                    "{} {n}",
-                    if Some(&n) == default.as_ref() {
-                        "*"
-                    } else {
-                        " "
-                    }
-                );
+    let default = cpal::default_host()
+        .default_input_device()
+        .map(|d| cpal_io::device_name(&d));
+    for n in cpal_io::input_names() {
+        println!(
+            "{} {n}",
+            if Some(&n) == default.as_ref() {
+                "*"
+            } else {
+                " "
             }
-        }
-        Err(e) => println!("can't list input devices: {e}"),
+        );
     }
 }
 

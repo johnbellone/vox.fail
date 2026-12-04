@@ -579,19 +579,15 @@ pub fn free_space(dir: &std::path::Path) -> Option<u64> {
 
 /// Input devices, for the setup page's microphone list.
 fn mics_json() -> String {
-    use cpal::traits::{DeviceTrait, HostTrait};
-    let host = cpal::default_host();
-    #[allow(deprecated)]
-    let name = |d: &cpal::Device| d.name().unwrap_or_default();
-    let default = host.default_input_device().map(|d| name(&d));
-    let devices: Vec<String> = host
-        .input_devices()
-        .map(|it| {
-            it.map(|d| name(&d))
-                .filter(|n| !n.trim().is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    use cpal::traits::HostTrait;
+    use vox_world::voice::cpal_io;
+    let default = cpal::default_host()
+        .default_input_device()
+        .map(|d| cpal_io::device_name(&d));
+    let devices: Vec<String> = cpal_io::input_names()
+        .into_iter()
+        .filter(|n| !n.trim().is_empty())
+        .collect();
     serde_json::json!({"devices": devices, "default": default}).to_string()
 }
 
