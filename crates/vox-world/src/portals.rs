@@ -51,7 +51,7 @@ use bevy::{
 };
 use serde_json::Value;
 
-use crate::blocks::{Blocks, Meshes};
+use crate::blocks::{Blocks, MeshPart, Meshes, PartMaterials, insert_part};
 use crate::outdoors::{FloorExt, FloorMaterial, SkyLook, SkyMaterial, Style};
 use crate::client::WorldClient;
 
@@ -619,22 +619,14 @@ pub fn update(
         let look = crate::outdoors::sky_at(style, hours);
         let Meshes { opaque, glass, water, flame } = m;
         let o = s.offset;
-        if opaque.faces() > 0 {
-            let aabb = opaque.bounds();
-            let mut e = commands.spawn((Mesh3d(meshes.add(opaque.into_packed_mesh())), MeshMaterial3d(blocks.world_solid.clone()), Transform::from_translation(o), layer.clone(), crate::NoBevel));
-            if let Some(b) = aabb {
-                e.insert(b);
+        let parts = PartMaterials::of(&blocks);
+        for (part, data) in [(MeshPart::Solid, opaque), (MeshPart::Glass, glass), (MeshPart::Water, water), (MeshPart::Flame, flame)] {
+            if data.faces() == 0 {
+                continue;
             }
+            let mut e = commands.spawn((Transform::from_translation(o), layer.clone()));
+            insert_part(&mut e, &parts, &mut meshes, part, data);
             s.spawned.push(e.id());
-        }
-        if glass.faces() > 0 {
-            s.spawned.push(commands.spawn((Mesh3d(meshes.add(glass.into_mesh())), MeshMaterial3d(blocks.glass.clone()), Transform::from_translation(o), layer.clone(), crate::NoBevel)).id());
-        }
-        if water.faces() > 0 {
-            s.spawned.push(commands.spawn((Mesh3d(meshes.add(water.into_mesh())), MeshMaterial3d(blocks.water.clone()), Transform::from_translation(o), NotShadowCaster, layer.clone(), crate::NoBevel)).id());
-        }
-        if flame.faces() > 0 {
-            s.spawned.push(commands.spawn((Mesh3d(meshes.add(flame.into_mesh())), MeshMaterial3d(blocks.flame.clone()), Transform::from_translation(o), NotShadowCaster, layer.clone(), crate::NoBevel)).id());
         }
         // its sky, its light and (the void) its endless floor
         let sky = commands.spawn((

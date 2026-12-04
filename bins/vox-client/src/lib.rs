@@ -22,6 +22,7 @@ use serde::Deserialize;
 use vox_world::{
     KeyLight, Level, LocalAvatar, WorldCamera, WorldRender, blocks, client as world, materials, outdoors, portals, pose,
 };
+use vox_world::wardrobe::{DEFAULT_FIT, Fit, Slot, hat_top, load_bare, load_fits, placement};
 
 /// The studio intro: the one the desktop game plays at its start (`intro::ink_drop`), and the lab
 /// its candidates were made in, each an example (docs/design/studio-intro.md).
@@ -105,6 +106,10 @@ pub struct Start {
     /// platform's default.
     #[serde(default)]
     pub detail: Option<String>,
+    /// the draw level: `low`, `medium`, `high` or `auto`. `auto` starts at the platform's level and
+    /// steps down while the frame rate stays low (`auto_quality`); unset means the platform's level
+    #[serde(default)]
+    pub quality: Option<String>,
     /// overrides of the far-field numbers, each `key=value` (keys and rules in
     /// vox_world::detail). The desktop fills them from `--far-<key>` flags and `VOX_FAR_<KEY>`
     /// environment variables; the page may send them too. Bad pairs are logged and ignored.
@@ -114,6 +119,10 @@ pub struct Start {
     /// `--no-intro` (or `VOX_NO_INTRO`) or `--watch`; the browser never plays it
     #[serde(default)]
     pub intro: bool,
+    /// draw the characters bevelled (`vox_world::bevel`): the desktop sets it from `--bevel on`;
+    /// off by default, and the browser leaves it off
+    #[serde(default)]
+    pub bevel: bool,
     /// the directory (`https://vox.fail`), where the signed publisher list is read
     /// (signed-packs.md section 5). The desktop sets it from `--directory`; the browser leaves it
     /// out and uses the page's own origin, which is the directory
@@ -194,7 +203,21 @@ pub fn app(start: Start, assets: String) -> App {
     let start_edit = start.edit;
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     let start_intro = start.intro && !start.watch;
-    let level = if cfg!(target_arch = "wasm32") { Level::Medium } else { Level::High };
+    let bevel_on = start.bevel;
+    let default_level = if cfg!(target_arch = "wasm32") { Level::Medium } else { Level::High };
+    // `auto` is opt-in: the default's budgets do not move unless it is asked for
+    let quality = start.quality.as_deref().map(|q| q.trim().to_ascii_lowercase());
+    let (level, auto_quality_on) = match quality.as_deref() {
+        None | Some("") => (default_level, false),
+        Some("auto") => (default_level, true),
+        Some(q) => match Level::parse(q) {
+            Some(l) => (l, false),
+            None => {
+                vox_world::note!("[quality] {q:?} is not low, medium, high or auto; using the default");
+                (default_level, false)
+            }
+        },
+    };
     // screenshots at a set size (`VOX_SCREENSHOT_SIZE=960x540`), so pictures stay comparable
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut window = bevy::window::WindowResolution::default();
@@ -296,6 +319,16 @@ pub fn app(start: Start, assets: String) -> App {
     );
     #[cfg(target_arch = "wasm32")]
     app.add_systems(Update, (web::fetch_wanted, web::fetch_packs, web::remember_position.after(world::controls)));
+    if auto_quality_on {
+        app.add_systems(Update, auto_quality);
+    }
+    // bevelled characters are opt-in (`--bevel on`): without it the bevel pass is not registered,
+    // and no atlas is painted (the pass paints it on the first marked mesh)
+    if bevel_on {
+        app.insert_resource(vox_world::bevel::Bevel::new(true, vox_world::bevel::Look::default()))
+            .insert_resource(vox_world::bevel::BevelInputs { studio_on: true, level, rebuilds_per_frame: BEVEL_REBUILDS_PER_FRAME })
+            .add_systems(PostUpdate, (bevel_level, vox_world::bevel::apply::<With<vox_world::bevel::Bevellable>>).chain().after(vox_world::fluid::adopt));
+    }
     // the editor talks to a page, so it exists only in the browser: its commands come in before
     // the editor acts, its events go out after it
     #[cfg(target_arch = "wasm32")]
@@ -440,6 +473,38 @@ fn spawn_fps(mut commands: Commands) {
     ));
 }
 
+/// Auto quality (`--quality auto`): counts the frames in windows of `AUTO_WINDOW_S` real seconds and
+/// steps `WorldRender.level` down one step when a window runs under `AUTO_MIN_FPS` (the rule is
+/// `vox_world::detail::auto_level`). It never raises the level. Shadows and volumetric fog read the
+/// level each frame (`outdoors.rs`, `portals.rs`), so a step takes them too. At `Low` the camera
+/// also loses its bloom and HDR, as the avatar's does.
+fn auto_quality(
+    mut render: ResMut<WorldRender>,
+    real: Res<Time<Real>>,
+    // the real time the window began, and the frames counted in it
+    mut window: Local<(f32, u32)>,
+    cams: Query<Entity, With<WorldCamera>>,
+    mut commands: Commands,
+) {
+    let now = real.elapsed_secs();
+    window.1 += 1;
+    let span = now - window.0;
+    if span < vox_world::detail::AUTO_WINDOW_S {
+        return;
+    }
+    let rate = window.1 as f32 / span;
+    if let Some(next) = vox_world::detail::auto_level(render.level, rate, now) {
+        render.level = next;
+        vox_world::note!("[quality] stepped down to {} ({rate:.0} fps)", next.name());
+        if next == Level::Low {
+            for cam in &cams {
+                commands.entity(cam).remove::<(Bloom, Hdr)>();
+            }
+        }
+    }
+    *window = (now, 0);
+}
+
 fn update_fps(diagnostics: Res<DiagnosticsStore>, mut q: Query<&mut Text, With<FpsText>>) {
     let Some(fps) = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()) else {
         return;
@@ -490,22 +555,34 @@ fn load_me(
     let Some(scene) = gltf.default_scene.clone().or_else(|| gltf.scenes.first().cloned()) else { return };
     // every clip in one graph: standing, walking, and the emotes, which the wheel picks by name
     let mut graph = AnimationGraph::new();
-    let mut names: Vec<&str> = gltf.named_animations.keys().map(|n| n.as_ref()).collect();
-    names.sort();
-    for name in &names {
-        let c = gltf.named_animations[*name].clone();
-        let node = graph.add_clip(c, 1.0, graph.root);
-        me.clips.insert(name.to_string(), node);
+    let mut clips = vox_world::clips::add_clips(&mut graph, gltf, |_| true);
+    clips.sort_by(|a, b| a.name.cmp(&b.name));
+    for c in &clips {
+        me.clips.insert(c.name.clone(), c.node);
     }
+    let names: Vec<&str> = clips.iter().map(|c| c.name.as_str()).collect();
     me.idle = me.clips.get("Idle").copied();
     me.walk = me.clips.get("Walk").copied();
     me.graph = Some(graphs.add(graph));
     local.clips = names.iter().filter(|n| vox_world::emote::is_emote(n)).map(|n| n.to_string()).collect();
-    let root = commands.spawn((WorldAssetRoot(scene), Transform::default(), Name::new("me"))).observe(on_ready).id();
+    let root = commands.spawn((WorldAssetRoot(scene), Transform::default(), Name::new("me"))).observe(on_ready).observe(vox_world::bevel::mark_bevellable).id();
     local.root = Some(root);
     local.gltf = Some(h);
     local.can_walk = me.walk.is_some();
     me.spawned = true;
+}
+
+/// Most meshes the bevel pass builds in one frame for models that come into view (`--bevel on`).
+/// A distinct model's rebuild is a whole mesh on the main thread, so one a frame keeps the frame
+/// budget; the cost is a few frames' delay before a new model is bevelled.
+const BEVEL_REBUILDS_PER_FRAME: usize = 1;
+
+/// Keeps the bevel pass's level in step with the draw level: auto quality can step down to Low,
+/// where bevels are off. Runs only with `--bevel on`.
+fn bevel_level(render: Res<WorldRender>, mut inputs: ResMut<vox_world::bevel::BevelInputs>) {
+    if inputs.level != render.level {
+        inputs.level = render.level;
+    }
 }
 
 /// Your character is in the world: start its animation; its bare head (if it has one) stays
@@ -593,10 +670,10 @@ fn dress(
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             .unwrap_or_default()
     };
-    let (fits, bare, wardrobe) = (json("data/head_fit.json"), json("data/bare_heads.json"), json("data/wardrobe.json"));
-    let fit = |k: &str, d: f32| fits.get(&file).and_then(|f| f.get(k)).and_then(|v| v.as_f64()).map_or(d, |v| v as f32);
-    let (top, width, front, eye_y, mouth_y) = (fit("top", 0.62), fit("width", 0.7), fit("front", 0.31), fit("eye_y", 0.25), fit("mouth_y", 0.07));
-    let head_scale = (width / 0.62).clamp(0.85, 1.35);
+    let wardrobe = json("data/wardrobe.json");
+    let fit: Fit = load_fits().get(&file).copied().unwrap_or(DEFAULT_FIT);
+    let bare = load_bare();
+    let bare_top = bare.get(&file).copied();
     let mut head = None;
     let mut hand = None;
     let mut bare_head = None;
@@ -614,30 +691,22 @@ fn dress(
         let slot = it.get("slot").and_then(|v| v.as_str()).unwrap_or("");
         let Some(path) = it.get("file").and_then(|v| v.as_str()) else { continue };
         let scene = assets.load(GltfAssetLabel::Scene(0).from_asset(path.to_string()));
-        let (parent, at, scale) = match slot {
-            "hat" => {
-                // a character with its own cap takes it off for a hat
-                let bare_top = bare.get(&file).and_then(|v| v.as_f64()).map(|v| v as f32);
-                if let (Some(t), Some(b)) = (bare_top, bare_head) {
-                    if let Ok(mut v) = vis.get_mut(b) {
-                        *v = Visibility::Inherited;
-                    }
-                    let _ = t;
-                }
-                (head, Vec3::new(0.0, bare_top.filter(|_| bare_head.is_some()).unwrap_or(top) - 0.01, 0.0), head_scale)
-            }
-            "face" => {
-                let y = match id.as_str() {
-                    "moustache" => mouth_y + 0.06,
-                    "clown" => (eye_y + mouth_y) / 2.0,
-                    _ => eye_y,
-                };
-                (head, Vec3::new(0.0, y, front + 0.005), head_scale)
-            }
-            _ => (hand, Vec3::new(0.0, -0.25, 0.05), 1.0),
+        let kind = match slot {
+            "hat" => Slot::Hat,
+            "face" => Slot::Face,
+            _ => Slot::Hand,
         };
+        if let (Slot::Hat, Some(_), Some(b)) = (kind, bare_top, bare_head) {
+            // a character with its own cap takes it off for a hat
+            if let Ok(mut v) = vis.get_mut(b) {
+                *v = Visibility::Inherited;
+            }
+        }
+        let parent = if kind == Slot::Hand { hand } else { head };
+        let placed = Fit { top: hat_top(&fit, bare_top, bare_head.is_some()), ..fit };
+        let (at, scale) = placement(kind, id.as_str(), &placed);
         let Some(p) = parent else { continue };
-        commands.spawn((WorldAssetRoot(scene), Transform::from_translation(at).with_scale(Vec3::splat(scale)), ChildOf(p)));
+        commands.spawn((WorldAssetRoot(scene), Transform::from_translation(at).with_scale(Vec3::splat(scale)), ChildOf(p))).observe(vox_world::bevel::mark_bevellable);
     }
     // under a hat, the capped head gives way to the bare one
     if start.wear.iter().any(|id| items.iter().any(|i| i.get("id").and_then(|v| v.as_str()) == Some(id) && i.get("slot").and_then(|v| v.as_str()) == Some("hat"))) && bare_head.is_some() && bare.get(&file).is_some()

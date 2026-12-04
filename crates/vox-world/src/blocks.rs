@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use bevy::{
     asset::RenderAssetUsages,
+    ecs::system::EntityCommands,
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
@@ -983,6 +984,142 @@ pub struct Meshes {
     pub water: MeshData,
     /// crossed quads for flames
     pub flame: MeshData,
+}
+
+/// One part of a block mesh, as [`insert_part`] puts it on an entity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshPart {
+    Solid,
+    Glass,
+    Water,
+    Flame,
+}
+
+/// The materials the parts are drawn with, taken from [`Blocks`]. Plain handles rather than
+/// `&Blocks`, because `Blocks` has no `Default` and a test could not build one.
+pub struct PartMaterials {
+    pub solid: Handle<BlockMaterial>,
+    pub glass: Handle<StandardMaterial>,
+    pub water: Handle<WaterMaterial>,
+    pub flame: Handle<FlameMaterial>,
+}
+
+impl PartMaterials {
+    pub fn of(blocks: &Blocks) -> PartMaterials {
+        PartMaterials {
+            solid: blocks.world_solid.clone(),
+            glass: blocks.glass.clone(),
+            water: blocks.water.clone(),
+            flame: blocks.flame.clone(),
+        }
+    }
+}
+
+/// Puts one part of a block mesh on `e`: its mesh (GPU only, so the bounds are taken from the
+/// data first), its material, [`crate::NoBevel`], and the `Aabb` when the part has vertices.
+/// Water is not a shadow caster. The caller spawns the entity and decides whether the part has
+/// faces, so each caller keeps its own entity structure.
+pub fn insert_part(e: &mut EntityCommands, mats: &PartMaterials, meshes: &mut Assets<Mesh>, part: MeshPart, data: MeshData) {
+    let aabb = data.bounds();
+    match part {
+        MeshPart::Solid => {
+            e.insert((Mesh3d(meshes.add(data.into_packed_mesh())), MeshMaterial3d(mats.solid.clone()), crate::NoBevel));
+        }
+        MeshPart::Glass => {
+            e.insert((Mesh3d(meshes.add(data.into_gpu_mesh())), MeshMaterial3d(mats.glass.clone()), crate::NoBevel));
+        }
+        MeshPart::Water => {
+            e.insert((
+                Mesh3d(meshes.add(data.into_water_mesh())),
+                MeshMaterial3d(mats.water.clone()),
+                bevy::light::NotShadowCaster,
+                crate::NoBevel,
+            ));
+        }
+        MeshPart::Flame => {
+            e.insert((Mesh3d(meshes.add(data.into_gpu_mesh())), MeshMaterial3d(mats.flame.clone()), crate::NoBevel));
+        }
+    }
+    if let Some(b) = aabb {
+        e.insert(b);
+    }
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+    use bevy::camera::primitives::Aabb;
+    use bevy::light::NotShadowCaster;
+
+    /// One quad with every list filled as the mesher fills it, so the packed form has its data.
+    fn quad() -> MeshData {
+        let mut out = MeshData::default();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]] {
+            out.pos.push(p);
+            out.nrm.push([0.0, 0.0, 1.0]);
+            out.uv.push([0.0, 0.0]);
+            out.tan.push([1.0, 0.0, 0.0, 1.0]);
+            out.col.push([1.0, 1.0, 1.0, 1.0]);
+            out.local.push([0, 0]);
+            out.slot.push(0);
+            out.sub.push(false);
+            out.mood.push(0);
+        }
+        out.idx.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        out
+    }
+
+    fn spawn_part(world: &mut World, meshes: &mut Assets<Mesh>, mats: &PartMaterials, part: MeshPart, data: MeshData) -> Entity {
+        let id = {
+            let mut commands = world.commands();
+            let mut e = commands.spawn_empty();
+            insert_part(&mut e, mats, meshes, part, data);
+            e.id()
+        };
+        world.flush();
+        id
+    }
+
+    #[test]
+    fn each_part_gets_its_mesh_material_and_no_bevel() {
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mats = PartMaterials {
+            solid: Handle::default(),
+            glass: Handle::default(),
+            water: Handle::default(),
+            flame: Handle::default(),
+        };
+        for part in [MeshPart::Solid, MeshPart::Glass, MeshPart::Water, MeshPart::Flame] {
+            let id = spawn_part(&mut world, &mut meshes, &mats, part, quad());
+            let mesh = world.get::<Mesh3d>(id).unwrap_or_else(|| panic!("{part:?}: no mesh"));
+            assert!(meshes.get(&mesh.0).is_some(), "{part:?}: the mesh is in the assets");
+            assert!(world.get::<crate::NoBevel>(id).is_some(), "{part:?}: NoBevel");
+            assert!(world.get::<Aabb>(id).is_some(), "{part:?}: the bounds come from the faces");
+            assert_eq!(world.get::<NotShadowCaster>(id).is_some(), part == MeshPart::Water, "{part:?}: shadow caster");
+            let has_material = match part {
+                MeshPart::Solid => world.get::<MeshMaterial3d<BlockMaterial>>(id).is_some(),
+                MeshPart::Glass => world.get::<MeshMaterial3d<StandardMaterial>>(id).is_some(),
+                MeshPart::Water => world.get::<MeshMaterial3d<WaterMaterial>>(id).is_some(),
+                MeshPart::Flame => world.get::<MeshMaterial3d<FlameMaterial>>(id).is_some(),
+            };
+            assert!(has_material, "{part:?}: its material");
+        }
+    }
+
+    #[test]
+    fn no_bounds_without_vertices() {
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mats = PartMaterials {
+            solid: Handle::default(),
+            glass: Handle::default(),
+            water: Handle::default(),
+            flame: Handle::default(),
+        };
+        let id = spawn_part(&mut world, &mut meshes, &mats, MeshPart::Solid, MeshData::default());
+        assert!(world.get::<Aabb>(id).is_none(), "an empty part has no bounds");
+    }
 }
 
 pub fn mesh_level(cells: &HashMap<IVec3, u16>, pal: &Palette, rects: &HashMap<String, [f32; 4]>, materials: &MaterialIndex) -> Meshes {

@@ -6,12 +6,12 @@ tags: [architecture, security, viewer-questions, moderation]
 generated: { by: agent/mcp, at: "2026-11-26T15:57:58Z" }
 status: stable
 governance: constraint
-code_refs: [bins/block-avatar/src/audience/ask/, bins/block-avatar/src/audience/questions/, bins/block-avatar/src/audience/guest/]
+code_refs: [bins/vox-avatar/src/audience/ask/, bins/vox-avatar/src/audience/questions/, bins/vox-avatar/src/audience/guest/]
 ---
 
 # Viewer Questions
 
-The only streamer-side surface designed to face the internet. Code: `bins/block-avatar/src/audience/ask/` (page and API, port 7778), `bins/block-avatar/src/audience/questions/` (queue), `bins/block-avatar/src/audience/guest/` (the on-stage guest).
+The only streamer-side surface designed to face the internet. Code: `bins/vox-avatar/src/audience/ask/` (page and API, port 7778), `bins/vox-avatar/src/audience/questions/` (queue), `bins/vox-avatar/src/audience/guest/` (the on-stage guest).
 
 ## Flow
 1. Viewer signs in with Twitch (device-code flow at twitch.tv/activate; the app reads the username once and discards the token) or, if `ask_names=true`, types a name (shown as *unverified*).

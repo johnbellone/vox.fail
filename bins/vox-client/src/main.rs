@@ -5,6 +5,9 @@
 //! that lets guests in. `--world` defaults to the Void at vox.fail (`--world
 //! ws://127.0.0.1:7780/ws` for one on this machine). `--detail browser` or `--detail mobile`
 //! draws and keeps as little as a browser or a phone would (`vox_world::detail`), to try them.
+//! `--quality <low|medium|high|auto>` sets the draw level; `auto` steps down by itself while the
+//! frame rate stays low, and never up. `--bevel on` draws the characters bevelled (the block
+//! rig's bevels, `vox_world::bevel`); off by default, and `--bevel off` says so outright.
 //! `--far-<key> <value>` (or `--far-<key>=<value>`) overrides one of its far-field numbers, such
 //! as `--far-march 0` or `--far-march_m 1500`; `VOX_FAR_<KEY>` in the environment does the same,
 //! and the command line wins. The keys are in `vox_world::detail::OVERRIDE_KEYS`.
@@ -39,7 +42,7 @@
 //! start only and not saved (the desktop launcher passes its codes this way). An expired code is
 //! ignored and the next source is tried.
 
-// a release build on Windows opens no console window beside the game (as block_avatar)
+// a release build on Windows opens no console window beside the game (as vox_avatar)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 // the log file, crash records and support bundles: the desktop's only (the browser runs the
@@ -121,7 +124,10 @@ fn main() {
         // the in-world editor is a page feature: only the browser client starts it
         edit: false,
         detail: arg("--detail").or_else(|| graphics.detail.clone()),
+        // `low`, `medium`, `high` or `auto` (vox_client `auto_quality`); unset keeps the platform's level
+        quality: arg("--quality"),
         far: far_with_defaults(&graphics, far_overrides(&args)),
+        bevel: bevel_flag(arg("--bevel").as_deref()),
         intro: intro_on(args.iter().any(|a| a == "--no-intro"), std::env::var("VOX_NO_INTRO").ok().as_deref(), graphics.intro),
         // the desktop's directory (the browser build uses its page's origin instead)
         #[cfg(not(target_arch = "wasm32"))]
@@ -179,6 +185,19 @@ fn far_with_defaults(graphics: &vox_settings::Graphics, given: Vec<String>) -> V
     let mut far = graphics.far_pairs();
     far.extend(given);
     far
+}
+
+/// Whether the characters are drawn bevelled: `--bevel on` says so. Off, or no value, leaves them
+/// plain; any other value is logged and taken as off.
+fn bevel_flag(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("off") => false,
+        Some("on") => true,
+        Some(other) => {
+            vox_world::note!("[bevel] {other:?} is not on or off; using off");
+            false
+        }
+    }
 }
 
 /// Whether the intro plays. `--no-intro` leaves it out; so does `VOX_NO_INTRO` set to anything but
@@ -337,19 +356,16 @@ fn tile_decodes(bytes: &[u8]) -> bool {
     r.next_frame(&mut buf).is_ok()
 }
 
-/// The folder holding data/ and assets/: here, or above the executable.
+/// The folder holding data/ and assets/: here, or above the executable. The browser has no disk,
+/// so there it is the working folder, as the search would find it anyway.
 fn find_root() -> PathBuf {
-    let mut tries = vec![PathBuf::from(".")];
-    if let Ok(exe) = std::env::current_exe() {
-        for dir in exe.ancestors().skip(1).take(4) {
-            tries.push(dir.to_path_buf());
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        vox_world::files::find_root(|p| p.join("data/blocks.json").exists() && p.join("assets").is_dir(), 4)
+            .unwrap_or_else(|| PathBuf::from("."))
     }
-    tries
-        .into_iter()
-        .find(|p| p.join("data/blocks.json").exists() && p.join("assets").is_dir())
-        .map(|p| p.canonicalize().unwrap_or(p))
-        .unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(target_arch = "wasm32")]
+    PathBuf::from(".")
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -358,6 +374,15 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_bevel_is_off_unless_asked() {
+        assert!(!bevel_flag(None));
+        assert!(!bevel_flag(Some("off")));
+        assert!(bevel_flag(Some("on")));
+        assert!(bevel_flag(Some(" ON ")));
+        assert!(!bevel_flag(Some("yes")));
     }
 
     #[test]

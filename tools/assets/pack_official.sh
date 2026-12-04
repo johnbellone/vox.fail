@@ -20,7 +20,7 @@
 # browser, which fetches them by hash (bins/vox-client/src/lib.rs, entry_for); its site copy is the
 # fallback. CREDITS.md in the materials folder is documentation, so it is named as skipped.
 #
-# Left out on purpose: data/levels/ (world data, not assets) and assets/sets/ (Block Avatar only).
+# Left out on purpose: data/levels/ (world data, not assets) and assets/sets/ (Vox Avatar only).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

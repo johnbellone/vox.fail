@@ -14,7 +14,7 @@ Basis: `knowledge/status/project-audit-2026-11-28.md`, `risks-and-open-issues`, 
 | 52 | Undo wedges on a permanently refused step | `vox-6iq.4.2` | Read from code (`undo.rs` `refused`) | Keep a step only for refusals that can pass later; drop and say why; test |
 | 51 | Basic portal limits disagree (world, directory, page) | `vox-6iq.4.1` | **Confirmed** by reading all three | One set in metres in `vox-core`, used by the three; drift test |
 | 50 | Authority farmed by place/break and idling | `vox-6iq.2.1` | Read from code | Net new blocks only; presence paid after movement; opus review of the rule |
-| 42 | Separate tags for Vox and Block Avatar | `vox-1e4` | n/a | `windows.yml` on `avatar-v*`; roadmap and deploy docs |
+| 42 | Separate tags for Vox and Vox Avatar (formerly Block Avatar) | `vox-1e4` | n/a | `windows.yml` on `avatar-v*`; roadmap and deploy docs |
 | 41 | Visual tests fail on main | `vox-alv` | **Already fixed**: references refreshed in `f9436ac`; `visual` has passed on main since | Verify, comment and close |
 | 40 | Windows client writes no logs | `vox-pek` | **Confirmed**: `vox-client` never calls `files::set_logger` | Log file in the player's folder; troubleshooting page; unit test |
 | 39 | Steam depots ship only client assets | `vox-7xd` | n/a | List what the client loads, stage it, keep the list beside the workflow |

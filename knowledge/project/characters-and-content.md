@@ -24,7 +24,7 @@ Every character shares **one rig** (`Character > Rig > Hips > Head, UpperArm/Low
 ## The cat family (tools/assets/build_cats.py)
 - 25 cats: the classic grey tabby (`cat`, id kept) and 24 outfits, each on a different coat (orange tabby chef, black wizard, white astronaut, calico pirate, blue-grey knight, tortoiseshell detective, smoke ninja, cream royal, tuxedo sailor, ginger-and-white firefighter, chocolate barista, spotted rock star, lilac DJ, dilute-calico gardener, seal-point painter, grey-and-white scientist, cinnamon cowhand, flame-point ballerina, silver-tabby superhero, lucky beckoning cat, ruddy explorer, sphynx in a sweater, Maine Coon office cat, tabby-and-white in pyjamas).
 - Every cat carries the same cat props (tuna can, fish, two balls of yarn, a cardboard box and three laser dots parented to `Rig` so they stay on the floor, a catnip mouse) and plays the same six cat emotes: Tuna snack, Catch a fish, Yarn ball, If I fits, Laser chase, Catnip. Each outfit adds two of its own (with its own props): eight own clips each, the avatar maximum.
-- The tuna, fish, yarn and catnip mouse are also wardrobe hand items for anyone (`assets/props/cats/`, `bins/block-avatar/src/character/wardrobe.rs`).
+- The tuna, fish, yarn and catnip mouse are also wardrobe hand items for anyone (`assets/props/cats/`, `bins/vox-avatar/src/character/wardrobe.rs`).
 - Each cat GLB is about 4 MB (the shared clips dominate), so the family adds about 100 MB to `assets/models/`.
 
 ## Other content

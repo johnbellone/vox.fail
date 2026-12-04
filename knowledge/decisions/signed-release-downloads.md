@@ -15,7 +15,7 @@ status: stable
     - Built in `rust:1.100-bookworm`, like the image, so glibc 2.36 or newer.
     - The site comes from the Dockerfile's `site` stage.
     - Layout: `bin/`, `web/`, `assets/`, `data/`, `systemd/` and a README.
-  - **vox-avatar** (the avatar app, crate `block_avatar`): `avatar.yml` (was `windows.yml`), avatar-v* tags.
+  - **vox-avatar** (the avatar app, crate `vox_avatar`): `avatar.yml` (was `windows.yml`), avatar-v* tags.
     - Windows: a zip and an NSIS installer.
     - Linux: a native build in the Steam Linux Runtime SDK.
     - A separate Steam app with a Windows depot only (Proton on Linux and the Deck). It's skipped until `STEAM_AVATAR_APP_ID` is set.
@@ -30,7 +30,7 @@ status: stable
 - **Publishing:** `tools/release/publish.sh` makes the release as a draft, fills it, and publishes it.
   - A v* release is published only when both the vox-client and vox-server sums are on it.
   - The two jobs share the concurrency group `release-files-<tag>`.
-- **Upgrade path:** the installer keeps the old registry key and `%APPDATA%\Block Avatar`. It removes the old exe, its shortcuts and its firewall rule.
+- **Upgrade path:** the installer keeps the old registry key and `%APPDATA%\Vox Avatar`. It removes the old exe, its shortcuts and its firewall rule.
 - **CI:** the docs job runs `tools/release/test_pack.py` and `tools/ci/release_dry_run.sh`.
 
 ## Why

@@ -2,7 +2,7 @@
 """The character catalogue for the web: who you can be and what you can wear.
 
 Reads the models that have portraits (assets/portraits/<id>.png), their names from
-data/cast_manifest.json, and the wardrobe from bins/block-avatar/src/character/wardrobe.rs, and writes
+data/cast_manifest.json, and the wardrobe from bins/vox-avatar/src/character/wardrobe.rs, and writes
 data/characters.json and data/wardrobe.json, which the directory serves to the character
 creator.
 
@@ -93,7 +93,7 @@ order = {"Main": -1, "Cast": 0, "Roast": 1, "Animals": 2}
 # families stay together, in their own order, under the family's name
 chars.sort(key=lambda c: (c["id"] != MAIN, order[c["group"]], c.get("family_name", c["name"]), FAMILY_OF.get(c["id"], (0, 0, 0, 0))[3]))
 
-src = (ROOT / "bins/block-avatar/src/character/wardrobe.rs").read_text()
+src = (ROOT / "bins/vox-avatar/src/character/wardrobe.rs").read_text()
 body = src[src.index("pub const ITEMS"):]
 body = body[:body.index("];")]
 items = []

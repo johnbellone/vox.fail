@@ -59,8 +59,10 @@ fn read_capped(dir: &Path, name: &str) -> io::Result<String> {
     Ok(text)
 }
 
-/// Write `text` to `dir/name` through a temporary file and a rename.
-fn write_atomic(dir: &Path, name: &str, text: &str) -> io::Result<()> {
+/// Write `text` to `dir/name` through a temporary file and a rename. Callers outside this crate
+/// (the avatar's settings and hotkeys files) use it too, so every rewrite of a hand-kept file
+/// gets the same crash safety.
+pub fn write_atomic(dir: &Path, name: &str, text: &str) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     // the process id keeps the launcher and a running game from sharing one temporary file
     let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));

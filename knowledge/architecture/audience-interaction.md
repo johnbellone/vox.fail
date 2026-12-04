@@ -5,7 +5,7 @@ description: "How chat from Twitch, YouTube and Kick reaches the avatar and what
 tags: [architecture, chat, twitch, audience]
 generated: { by: agent/mcp, at: "2026-11-26T15:57:58Z" }
 status: stable
-code_refs: [bins/block-avatar/src/audience/chat/, bins/block-avatar/src/audience/streamchat.rs, bins/block-avatar/src/character/wardrobe.rs, bins/block-avatar/src/audience/poll.rs, bins/block-avatar/src/scene/crowd.rs, bins/block-avatar/src/audience/events.rs, bins/block-avatar/src/character/puppet.rs]
+code_refs: [bins/vox-avatar/src/audience/chat/, bins/vox-avatar/src/audience/streamchat.rs, bins/vox-avatar/src/character/wardrobe.rs, bins/vox-avatar/src/audience/poll.rs, bins/vox-avatar/src/scene/crowd.rs, bins/vox-avatar/src/audience/events.rs, bins/vox-avatar/src/character/puppet.rs]
 ---
 
 # Audience Interaction

@@ -54,10 +54,10 @@ pub fn blend_transform(a: &Transform, b: &Transform, s: f32) -> Transform {
     }
 }
 
-/// With `BLOCK_AVATAR_NET_DEBUG=1`, log what arrives (to stderr).
+/// With `VOX_AVATAR_NET_DEBUG=1` (or the old `BLOCK_AVATAR_NET_DEBUG=1`), log what arrives (to stderr).
 pub fn debug(f: impl FnOnce() -> String) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("BLOCK_AVATAR_NET_DEBUG").is_some()) {
+    if *ON.get_or_init(|| crate::files::env_var_renamed("VOX_AVATAR_NET_DEBUG", "BLOCK_AVATAR_NET_DEBUG").is_some()) {
         eprintln!("net: {}", f());
     }
 }
@@ -279,7 +279,11 @@ pub fn load_remotes(
                 let Some(scene) = gltf.default_scene.clone().or_else(|| gltf.scenes.first().cloned()) else {
                     continue;
                 };
-                let inner = commands.spawn((WorldAssetRoot(scene), Transform::default(), ChildOf(e))).id();
+                // the marker is inert unless the game runs the bevel pass (`--bevel on`)
+                let inner = commands
+                    .spawn((WorldAssetRoot(scene), Transform::default(), ChildOf(e)))
+                    .observe(crate::bevel::mark_bevellable)
+                    .id();
                 r.inner = Some(inner);
             }
             Some(inner) => {

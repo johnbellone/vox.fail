@@ -2199,34 +2199,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "block_avatar"
-version = "0.4.0"
-dependencies = [
- "ab_glyph",
- "avatar-voice",
- "bevy",
- "cpal",
- "getrandom 0.3.4",
- "jpeg-decoder",
- "jpeg-encoder",
- "libc",
- "png",
- "postcard",
- "serde",
- "serde_json",
- "tiny_http",
- "tungstenite 0.27.0",
- "ureq",
- "vox-core",
- "vox-link",
- "vox-voice",
- "vox-world",
- "whisper-rs",
- "windows-sys 0.59.0",
- "winresource",
-]
-
-[[package]]
 name = "blocking"
 version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7118,6 +7090,7 @@ dependencies = [
  "serde_json",
  "steamworks",
  "ureq",
+ "vox-art",
  "vox-core",
  "vox-dist",
  "vox-settings",
@@ -7346,6 +7319,36 @@ dependencies = [
  "vox-voice",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "vox_avatar"
+version = "0.4.0"
+dependencies = [
+ "ab_glyph",
+ "avatar-voice",
+ "bevy",
+ "cpal",
+ "getrandom 0.3.4",
+ "jpeg-decoder",
+ "jpeg-encoder",
+ "libc",
+ "png",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "tungstenite 0.27.0",
+ "ureq",
+ "vox-art",
+ "vox-core",
+ "vox-link",
+ "vox-settings",
+ "vox-voice",
+ "vox-world",
+ "whisper-rs",
+ "windows-sys 0.59.0",
+ "winresource",
 ]
 
 [[package]]

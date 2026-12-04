@@ -10,10 +10,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use vox_voice::resample::Resampler;
-use vox_voice::{Packet, Packetizer, RATE};
+use vox_voice::uplink::{Uplink, downmix};
+use vox_voice::{Packet, Packetizer};
 
+use super::cpal_io::{self, device_name, find_input, open_input};
 use super::device::{self, Slot, Status};
 
 /// Most packets handed out per [`Capture::drain`] call (about 2 s of speech).
@@ -38,57 +38,13 @@ pub struct Capture {
     slot: Slot,
 }
 
-/// The device's name. `description()` is the cpal 0.17 way; `name()` is deprecated.
-fn dev_name(d: &cpal::Device) -> Option<String> {
-    d.description().ok().map(|d| d.name().to_string())
-}
-
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Names of the input devices this machine has. Empty if the audio host cannot list them.
 pub fn input_devices() -> Vec<String> {
-    let host = cpal::default_host();
-    match host.input_devices() {
-        Ok(devs) => devs.filter_map(|d| dev_name(&d)).collect(),
-        Err(e) => {
-            crate::note!("[voice] can't list input devices: {e}");
-            Vec::new()
-        }
-    }
-}
-
-/// The device whose name contains `want` (case-insensitive), or the default when `want` is `None`.
-/// A name that matches nothing is an error: a player who picked a mic should not get another.
-fn find_device(want: Option<&str>) -> Result<cpal::Device, String> {
-    let host = cpal::default_host();
-    match want {
-        None => host
-            .default_input_device()
-            .ok_or_else(|| "no microphone found".to_string()),
-        Some(w) => {
-            let w = w.to_lowercase();
-            host.input_devices()
-                .map_err(|e| format!("can't list microphones: {e}"))?
-                .find(|d| dev_name(d).is_some_and(|n| n.to_lowercase().contains(&w)))
-                // the name the player typed stays out of the message: it is logged, and a bundle may carry the log
-                .ok_or_else(|| "the microphone set in your voice settings was not found".to_string())
-        }
-    }
-}
-
-/// Averages each frame of interleaved samples into one mono sample. `ch == 0` gives nothing.
-fn downmix(interleaved: &[f32], ch: usize, out: &mut Vec<f32>) {
-    out.clear();
-    if ch == 0 {
-        return;
-    }
-    out.extend(
-        interleaved
-            .chunks_exact(ch)
-            .map(|fr| fr.iter().sum::<f32>() / ch as f32),
-    );
+    cpal_io::input_names()
 }
 
 /// Multiplies samples by `gain`, clamped to `0..=GAIN_MAX`. A non-finite gain counts as 1.
@@ -102,25 +58,22 @@ fn clamp_gain(gain: f32) -> f32 {
 
 /// Everything the audio callback needs; it is moved into the callback, so nothing locks for it.
 struct Feed {
-    ch: usize,
-    rs: Resampler,
+    up: Uplink,
     mono: Vec<f32>,
-    rate16: Vec<f32>,
     pk: Vec<Packet>,
 }
 
 impl Feed {
     /// One block of device audio: mono, gain, 16 kHz, packets, queue.
-    fn push(&mut self, shared: &Shared, interleaved: &[f32]) {
-        downmix(interleaved, self.ch, &mut self.mono);
+    fn push(&mut self, shared: &Shared, interleaved: &[f32], rate: u32, ch: usize) {
+        downmix(interleaved, ch, &mut self.mono);
         let gain = clamp_gain(f32::from_bits(shared.gain.load(Ordering::Relaxed)));
         if gain != 1.0 {
             self.mono.iter_mut().for_each(|v| *v *= gain);
         }
-        self.rate16.clear();
-        self.rs.push(&self.mono, &mut self.rate16);
         self.pk.clear();
-        lock(&shared.packer).push(&self.rate16, &mut self.pk);
+        self.up
+            .push(&self.mono, rate, &mut lock(&shared.packer), &mut self.pk);
         if self.pk.is_empty() {
             return;
         }
@@ -132,78 +85,23 @@ impl Feed {
     }
 }
 
-/// Opens the microphone on the calling thread (the device thread).
+/// Opens the microphone on the calling thread (the device thread). A named mic that matches
+/// nothing is an error (`fallback: false`): see [`find_input`].
 fn open(shared: Arc<Shared>, want: Option<String>) -> Result<(cpal::Stream, String), String> {
-        let device = find_device(want.as_deref())?;
-        let name = dev_name(&device).unwrap_or_else(|| "microphone".into());
-        let config = device
-            .default_input_config()
-            .map_err(|e| format!("can't read the microphone settings: {e}"))?;
-        let ch = config.channels() as usize;
-        if ch == 0 {
-            return Err("the microphone reports no channels".into());
-        }
-        let rate = config.sample_rate();
-        let feed = Feed {
-            ch,
-            rs: Resampler::new(rate, RATE),
-            mono: Vec::new(),
-            rate16: Vec::new(),
-            pk: Vec::new(),
-        };
-        let cfg: cpal::StreamConfig = config.config();
-        let err = |e: cpal::StreamError| crate::note!("[voice] microphone error: {e}");
-        let open_err = |e: cpal::BuildStreamError| {
-            format!(
-                "can't open the microphone: {e}. Check that no other app is using it and that \
-                 this app may use the microphone."
-            )
-        };
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => {
-                let (s, mut feed) = (shared.clone(), feed);
-                device.build_input_stream(
-                    &cfg,
-                    move |d: &[f32], _: &_| feed.push(&s, d),
-                    err,
-                    None,
-                )
-            }
-            cpal::SampleFormat::I16 => {
-                let (s, mut feed) = (shared.clone(), feed);
-                let mut buf = Vec::new();
-                device.build_input_stream(
-                    &cfg,
-                    move |d: &[i16], _: &_| {
-                        buf.clear();
-                        buf.extend(d.iter().map(|v| *v as f32 / 32768.0));
-                        feed.push(&s, &buf)
-                    },
-                    err,
-                    None,
-                )
-            }
-            cpal::SampleFormat::U16 => {
-                let (s, mut feed) = (shared.clone(), feed);
-                let mut buf = Vec::new();
-                device.build_input_stream(
-                    &cfg,
-                    move |d: &[u16], _: &_| {
-                        buf.clear();
-                        buf.extend(d.iter().map(|v| (*v as f32 - 32768.0) / 32768.0));
-                        feed.push(&s, &buf)
-                    },
-                    err,
-                    None,
-                )
-            }
-            other => return Err(format!("unsupported microphone format {other:?}")),
-        }
-        .map_err(open_err)?;
-        stream
-            .play()
-            .map_err(|e| format!("can't start the microphone: {e}"))?;
-        Ok((stream, name))
+    let device = find_input(want.as_deref(), false)?;
+    let name = device_name(&device);
+    let mut feed = Feed {
+        up: Uplink::new(),
+        mono: Vec::new(),
+        pk: Vec::new(),
+    };
+    let err = |e: cpal::StreamError| crate::note!("[voice] microphone error: {e}");
+    let (stream, _rate, _ch) = open_input(
+        &device,
+        move |d, rate, ch| feed.push(&shared, d, rate, ch),
+        err,
+    )?;
+    Ok((stream, name))
 }
 
 impl Capture {
@@ -252,31 +150,6 @@ impl Drop for Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn downmix_averages_each_frame() {
-        let mut out = Vec::new();
-        downmix(&[0.2, 0.4, -1.0, 1.0], 2, &mut out);
-        assert_eq!(out.len(), 2);
-        assert!((out[0] - 0.3).abs() < 1e-6);
-        assert!(out[1].abs() < 1e-6);
-    }
-
-    #[test]
-    fn downmix_mono_is_a_copy_and_zero_channels_is_empty() {
-        let mut out = Vec::new();
-        downmix(&[0.5, -0.5], 1, &mut out);
-        assert_eq!(out, vec![0.5, -0.5]);
-        downmix(&[0.5, -0.5], 0, &mut out);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn downmix_drops_a_partial_frame() {
-        let mut out = Vec::new();
-        downmix(&[1.0, 1.0, 1.0], 2, &mut out);
-        assert_eq!(out, vec![1.0]);
-    }
 
     #[test]
     fn gain_is_clamped_and_non_finite_means_unity() {

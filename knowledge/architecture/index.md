@@ -1,6 +1,6 @@
 # Architecture
 * [System Overview and Crate Dependencies](system-overview.md) - The processes, ports and Rust crates of vox.fail and how they depend on each other.
-* [Block Avatar Runtime: Bevy Schedule, Threads and State](avatar-app-runtime.md) - How the streaming app is organised: the ordered Bevy system chains, worker threads, shared state, and the 120 Hz fixed simulation.
+* [Vox Avatar Runtime: Bevy Schedule, Threads and State](avatar-app-runtime.md) - How the streaming app is organised: the ordered Bevy system chains, worker threads, shared state, and the 120 Hz fixed simulation.
 * [Voice Analysis and Lip Sync](voice-and-lipsync.md) - How the microphone signal becomes mouth shapes, vowels, pitch-based body language and laugh/sing events, with measured accuracy.
 * [Rendering, Cameras and Outputs (Avatar App)](rendering-and-output.md) - How the avatar app renders to the window, the virtual webcam and the portrait shorts camera, plus lighting, bevels and retro mode.
 * [Avatar Control Surfaces: Control API, Commands, Settings and Files](control-surfaces.md) - The local control page and HTTP API, the single text command language shared by keys, hotkeys and bots, the settings file and the user folder.
@@ -18,7 +18,7 @@
 * [Weather Simulation](weather-simulation.md) - A small server-side atmosphere model whose keyframes drive haze, fog, clouds, rain, wind and the water standing on the ground in every client.
 * [Worlds, Levels and Blocks](worlds-catalogue.md) - The level file format, the block palette, the three shipped worlds and how portals connect them.
 * [Asset Pipeline: MagicaVoxel to glTF](asset-pipeline.md) - How characters, props, sets, levels and textures are authored and generated, and which script rebuilds what.
-* [Deployment: vox.fail on Cloudflare Tunnel, and Windows Packaging](deployment.md) - How vox.fail is hosted (one Linux box, systemd, Cloudflare Tunnel with no open ports) and how Block Avatar is packaged for Windows.
+* [Deployment: vox.fail on Cloudflare Tunnel, and Windows Packaging](deployment.md) - How vox.fail is hosted (one Linux box, systemd, Cloudflare Tunnel with no open ports) and how Vox Avatar is packaged for Windows.
 * [Testing and Continuous Integration](testing-and-ci.md) - What the tests cover, how to run them (unit, integration, visual, browser end-to-end) and what CI does.
 * [Design (proposed): Worlds at 60 km x 60 km](world-scaling-design.md) - The unbuilt plan to scale worlds to about 55,000 times today's size with zones and regions, generated terrain, streaming, simulation owners and caches.
 * [Design (phase 1 built): The World Format](world-format-design.md) - Zones stored as content-addressed zstd blobs, grouped into regions (32 x 32 zones) whose hashed blobs a snapshot lists, in a folder or an Oxen repository (squashed daily), with structure entitlements; phase 1 and the Oxen store are built.

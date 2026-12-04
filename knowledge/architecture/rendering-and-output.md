@@ -3,9 +3,9 @@ type: Architecture
 title: "Rendering, Cameras and Outputs (Avatar App)"
 description: "How the avatar app renders to the window, the virtual webcam and the portrait shorts camera, plus lighting, bevels and retro mode."
 tags: [architecture, rendering, webcam, shorts, lighting]
-generated: { by: agent/mcp, at: "2026-11-26T15:57:58Z" }
+generated: { by: agent/mcp, at: "2026-12-04T08:21:05Z" }
 status: stable
-code_refs: [bins/block-avatar/src/scene/stage.rs, bins/block-avatar/src/scene/lighting.rs, bins/block-avatar/src/character/bevel/, bins/block-avatar/src/output/webcam.rs, bins/block-avatar/src/output/clips.rs, bins/block-avatar/src/output/cards.rs, bins/block-avatar/src/scene/camera.rs]
+code_refs: [bins/vox-avatar/src/scene/stage.rs, bins/vox-avatar/src/scene/lighting.rs, crates/vox-world/src/bevel/, bins/vox-avatar/src/output/webcam.rs, bins/vox-avatar/src/output/clips.rs, bins/vox-avatar/src/output/cards.rs, bins/vox-avatar/src/scene/camera.rs]
 ---
 
 # Rendering, Cameras and Outputs
@@ -27,8 +27,9 @@ Three-point studio rig: warm key light (soft shadows), cool fill, rim from behin
 
 **Quality** `low|medium|high|auto`: High has everything; Medium drops glow and uses smaller shadow maps; Low also drops shadows and bevels. Auto starts High and steps down when frame rate stays below 45.
 
-## Block bevels (`bevel.rs`, 1,962 lines)
-No high-poly model exists, so detail is hand-painted: a normal-map atlas with one tile per voxel face, rounded bevels on real outside edges, faint seams, per-block wobble, and 64x64 per-face surface detail (stubble, hair, cloth) from one height field that drives colour and bump. `data/surfaces.json` maps palette colours to surfaces; `tools/assets/guess_surfaces.py` suggests first guesses. "Blend blocks" removes seams between same-surface neighbours. Merged glTF quads are cut back into voxel faces at load. A NaN pixel bug on the night set was fixed by orthogonalising tangents and welding block corners; `bevel::real_models` tests every model.
+## Block bevels (`vox_world::bevel`, `crates/vox-world/src/bevel/`)
+The pass moved from the avatar into `vox-world` (2026-12, epic `vox-9xt`, S19): the avatar fills `BevelInputs` from its studio each frame and runs `apply::<()>`; the game can draw bevelled characters too with `vox-client --bevel on` (off by default; on a laptop iGPU with 21 characters it cost about +3 ms a frame, so it stays opt-in).
+No high-poly model exists, so detail is hand-painted: a normal-map atlas with one tile per voxel face, rounded bevels on real outside edges, faint seams, per-block wobble, and 64x64 per-face surface detail (stubble, hair, cloth) from one height field that drives colour and bump. `data/surfaces.json` maps palette colours to surfaces; `tools/assets/guess_surfaces.py` suggests first guesses. "Blend blocks" removes seams between same-surface neighbours. Merged glTF quads are cut back into voxel faces at load. A NaN pixel bug on the night set was fixed by orthogonalising tangents and welding block corners; `bevel::tests::real_models` tests every model.
 
 ## Motion and feel
 `jiggle.rs`: damped springs for hats, face pieces and animal tails, stepped in 1/120 s substeps in PostUpdate (they follow animated pose, so cannot live in FixedUpdate). `fx.rs`: head squash on hit, camera shake, dust, hop crouch/stretch/squash, six sound effects. `particles.rs`: voxel weather per set, bursts for subs/raids/hits, hearts, Zs, sweat.

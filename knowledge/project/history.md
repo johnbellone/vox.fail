@@ -28,7 +28,7 @@ Developed in a separate worktree and pushed to `origin/main` on 2026-11-26 (the 
 okf agent memory set up (CLI v0.9.0, MCP server in `.mcp.json`, this `knowledge/` bundle, AGENTS.md okf block), a work-tracking convention (GitHub Issues, beads, okf; `convention/work-tracking`).
 
 ## Naming history
-"warren" (early name for worlds and the client) became "Vox". The domain moved from vox.pub to vox.fail. The streaming app keeps its package name `block_avatar` and user-facing name "Block Avatar".
+"warren" (early name for worlds and the client) became "Vox". The domain moved from vox.pub to vox.fail. The streaming app kept its package name `block_avatar` and user-facing name "Block Avatar" (renamed to `vox_avatar` and "Vox Avatar" on 2026-12-03).
 
 ## Provenance note
 Anything earlier than 2026-11-25 comes from the project's own documents and cannot be checked against git.

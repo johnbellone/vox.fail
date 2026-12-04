@@ -22,18 +22,18 @@ Filed 2026-11-28 as epic `vox-6iq` (61 beads, label `audit-2026-11-28`): `vox-6i
 - **Editor:** the server side is sound; the page misleads in several places, three bugs touch money or wedge undo, and there are no block operations at all.
 
 ## Engineering practice
-Size: 99,026 lines of Rust; `vox-world` 25.5k, `block_avatar` 23.8k, `vox-server` 13.4k, `vox-core` 12.6k. `bins/vox-server/src/world.rs` is 2,537 lines with about 2,400 of non-test code.
+Size: 99,026 lines of Rust; `vox-world` 25.5k, `vox_avatar` 23.8k, `vox-server` 13.4k, `vox-core` 12.6k. `bins/vox-server/src/world.rs` is 2,537 lines with about 2,400 of non-test code.
 
 **Good, keep doing:** zero `.unwrap()` outside tests in the servers and the wire, auth, octree and tree64 decoders; `unsafe` only in the avatar app's Windows code; decoders cap counts and use checked arithmetic before allocating; SQL parameterised; Argon2 with a semaphore of four and a dummy hash for unknown names; the edge Worker refuses `/api/world/`, `/api/host/` and `/w/<id>/link`; strict TypeScript; integration tests over real sockets; `--locked` release builds; no `todo!`, TODO or FIXME anywhere.
 
 **Missing:**
-- **No Rust gate on pull requests (checked).** Only `edge.yml` (site build, edge tests), `visual.yml` (avatar pictures) and `avatar-review.yml` run on a PR. The only `cargo test` in CI is `windows.yml:18`, `-p block_avatar`, on tags. `release.yml` builds and deploys without tests. No wasm32 check, no clippy, no fmt, no link check. The site's own typecheck and seven test files never run in CI.
-- **No lint policy.** No `[workspace.lints]`, rustfmt.toml, clippy.toml, deny.toml, rust-toolchain file, Dependabot or cargo audit. Clippy today: no errors, about 130 distinct warnings (68 collapsible `if`, 24 complex types), 67 in `block_avatar` and 33 in `vox-world` **(checked)**.
+- **No Rust gate on pull requests (checked).** Only `edge.yml` (site build, edge tests), `visual.yml` (avatar pictures) and `avatar-review.yml` run on a PR. The only `cargo test` in CI is `windows.yml:18`, `-p vox_avatar`, on tags. `release.yml` builds and deploys without tests. No wasm32 check, no clippy, no fmt, no link check. The site's own typecheck and seven test files never run in CI.
+- **No lint policy.** No `[workspace.lints]`, rustfmt.toml, clippy.toml, deny.toml, rust-toolchain file, Dependabot or cargo audit. Clippy today: no errors, about 130 distinct warnings (68 collapsible `if`, 24 complex types), 67 in `vox_avatar` and 33 in `vox-world` **(checked)**.
 - **No fuzzing** of the hand-written decoders of untrusted bytes (`octree::Tile::decode`, tree64, `Zone::decode`, wire).
 - **Observability:** 67 bare `eprintln!` in `vox-server` and `vox-host` (the log macros exist only in the avatar app and `vox-world`), no health route, no metrics, no panic hook, no scheduled restore drill. `vox-relay` has no graceful shutdown.
 - **Token audience (checked):** `Claims` (`crates/vox-core/src/auth.rs:41`) has no audience; tickets do.
 - **Dependencies:** 739 packages, 52 crates at more than one version (tungstenite three times; the workspace pins `tungstenite 0.27` beside `tokio-tungstenite 0.30`).
-- **Thin tests:** `vox-link` none; `vox-host` 8; `block_avatar` 83 for 23.8k lines; no React component or hook tests.
+- **Thin tests:** `vox-link` none; `vox-host` 8; `vox_avatar` 83 for 23.8k lines; no React component or hook tests.
 - **Duplicated helpers:** four xorshift generators in shipping code though `vox-art::rng` exists; value noise in `vox-core::weather` and `vox-world::outdoors`; integer noise in `relief.rs` and `terrain.rs`.
 
 **Recommended, in order:** (1) `ci.yml` on pull requests: `cargo test --workspace --locked` with a cache, S. (2) `cargo check -p vox-client --target wasm32-unknown-unknown` in the same job, S. (3) site typecheck and tests in `edge.yml`, S. (4) `[workspace.lints]` with `clippy::unwrap_used = "deny"` for the server crates (already at zero), then a clippy job, then `-D warnings` once the backlog is cleared, M. (5) `deny.toml`, advisories job, Dependabot, pinned toolchain, S. (6) one cargo-fuzz target for `Tile::decode`, then the others, M. (7) a log macro pair for the servers and `GET /healthz` on host and directory, M. (8) split `world.rs` by message family; optional `aud` in `Claims`, M to L.

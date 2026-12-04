@@ -11,6 +11,7 @@
 
 use bevy::prelude::*;
 
+use crate::Level;
 use crate::materials::clamp_px;
 
 /// Which kind of device this is.
@@ -270,9 +271,48 @@ fn float(value: &str) -> Result<f32, String> {
     }
 }
 
+/// Auto quality: no step is made before this many seconds, so the first frames (shader
+/// compiles, asset loads) do not count against the device.
+pub const AUTO_SETTLE_S: f32 = 12.0;
+/// Auto quality judges the frame rate over windows this long; the caller counts the frames.
+pub const AUTO_WINDOW_S: f32 = 5.0;
+/// Auto quality steps down when a window's frame rate is below this.
+pub const AUTO_MIN_FPS: f32 = 45.0;
+
+/// The level one step down when the frame rate can't keep up, or `None` to stay. `fps` is the
+/// rate over the last window and `elapsed_s` the time since start. Nothing steps before
+/// [`AUTO_SETTLE_S`], nothing steps at [`AUTO_MIN_FPS`] or more, and `Low` stays. The test is
+/// written as one `due` so that a NaN rate or time stays put, as it did inline.
+pub fn auto_level(level: Level, fps: f32, elapsed_s: f32) -> Option<Level> {
+    let due = elapsed_s > AUTO_SETTLE_S && fps < AUTO_MIN_FPS;
+    match level {
+        Level::High if due => Some(Level::Medium),
+        Level::Medium if due => Some(Level::Low),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_level_steps_down_once_when_slow_after_settling() {
+        // High at 30 fps after 20 s goes to Medium; Medium goes to Low; Low stays
+        assert_eq!(auto_level(Level::High, 30.0, 20.0), Some(Level::Medium));
+        assert_eq!(auto_level(Level::Medium, 30.0, 20.0), Some(Level::Low));
+        assert_eq!(auto_level(Level::Low, 30.0, 20.0), None);
+        // still settling: 30 fps at 5 s does nothing
+        assert_eq!(auto_level(Level::High, 30.0, 5.0), None);
+        // fast enough: 60 fps does nothing
+        assert_eq!(auto_level(Level::High, 60.0, 20.0), None);
+        // exactly at the settle time and the threshold, nothing steps (strict, as before)
+        assert_eq!(auto_level(Level::High, 30.0, AUTO_SETTLE_S), None);
+        assert_eq!(auto_level(Level::High, AUTO_MIN_FPS, 20.0), None);
+        // a NaN rate or time never steps
+        assert_eq!(auto_level(Level::High, f32::NAN, 20.0), None);
+        assert_eq!(auto_level(Level::High, 30.0, f32::NAN), None);
+    }
 
     fn ov(pairs: &[&str]) -> Vec<String> {
         pairs.iter().map(|p| p.to_string()).collect()

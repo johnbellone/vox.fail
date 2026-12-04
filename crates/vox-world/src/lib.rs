@@ -1,8 +1,10 @@
-//! vox-world: a Vox world on screen, shared by the desktop app (`block_avatar --world`)
+//! vox-world: a Vox world on screen, shared by the desktop app (`vox_avatar --world`)
 //! and the player client (`vox-client`, on the desktop and in the browser).
 //!
 //! - [`ambience`]: the biome's sound round you (loops of real recordings, blended).
 //! - [`works_sound`]: the click or creak when a door, lever, button or plate changes, near you.
+//! - [`bevel`]: the bevelled edges, seams and beard, hair and cloth detail on voxel models (a
+//!   normal-map atlas, and the pass that puts it on the meshes).
 //! - [`biomes`]: the biome round the camera, blended: tints for the sky and haze, the weather shifted
 //! - [`blocks`]: block definitions, the texture atlas, meshing, and the block, water and flame
 //!   materials.
@@ -16,16 +18,24 @@
 //! - [`files`]: reading the game's files from disk, or (in the browser) from what was fetched.
 //! - [`detail`]: how much a desktop, a browser or a phone draws and keeps.
 //! - [`wheel`] and [`emote`]: the block wheel and the emote wheel, held open by the bumpers.
+//! - [`wardrobe`]: where a hat, a face piece or a held item sits on a character (its head fit).
+//! - [`clips`]: one animation-graph builder for the avatar, the puppets and the game's character.
+//! - [`voice`]: voice chat; `voice::cpal_io` finds and opens the microphone and speaker for the
+//!   game and for Vox Avatar.
+//! - [`appdir`]: the Vox folder both desktop apps keep their files in, and the log's shared sink.
 //!
 //! What the host app provides: a camera marked [`WorldCamera`], a [`LocalAvatar`] describing
 //! the player's own character (and acting on its `walking`), and a [`WorldRender`] with the
 //! quality to draw at. Lights it wants the sun to drive are marked [`KeyLight`].
 
 pub mod ambience;
+pub mod appdir;
+pub mod bevel;
 pub mod works_sound;
 pub mod biomes;
 pub mod blocks;
 pub mod client;
+pub mod clips;
 pub mod detail;
 pub mod editor;
 pub mod emote;
@@ -51,6 +61,7 @@ pub mod props;
 pub mod proto;
 pub mod ui_fonts;
 pub mod voice;
+pub mod wardrobe;
 pub mod wheel;
 
 use bevy::{gltf::Gltf, prelude::*};

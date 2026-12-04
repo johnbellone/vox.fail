@@ -50,6 +50,11 @@ use bevy::{
     window::{PresentMode, WindowResolution},
 };
 
+// The seeded generator for splashes, scatter and wobble is the shared one (`vox_art::Rng`), so the
+// game and the avatar draw from the same code. It stays public under this path because the intro
+// examples name `intro::Rng`.
+pub use vox_art::Rng;
+
 /// One block's edge, in metres.
 pub const BLOCK: f32 = vox_core::BLOCK_M;
 /// Frames a second while recording.
@@ -272,30 +277,6 @@ pub fn distance_to_fit_view(width: f32, fov: f32, aspect: f32) -> f32 {
 /// time otherwise, so each launch differs a little.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct IntroSeed(pub u64);
-
-/// A small seeded random number generator (xorshift64*): for splashes, scatter, wobble.
-#[derive(Clone, Debug)]
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    /// 0 (inclusive) to 1 (exclusive)
-    pub fn unit(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
-    }
-    /// `lo` to `hi`
-    pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.unit()
-    }
-}
 
 /// The middle of cell `c`, in metres.
 pub fn cell_centre(c: IVec3) -> Vec3 {

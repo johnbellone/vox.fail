@@ -14,7 +14,7 @@ use bevy::prelude::*;
 use vox_core::state::{ChunkStates, Kind};
 use vox_core::world::{Cell, ChunkKey};
 
-use crate::blocks::{Blocks, MeshData, Palette, flame_quads};
+use crate::blocks::{Blocks, MeshData, MeshPart, PartMaterials, Palette, flame_quads, insert_part};
 use crate::client::WorldClient;
 
 /// Most chunks' flame meshes rebuilt in a frame; the rest wait for the next.
@@ -109,6 +109,7 @@ pub fn draw_fire(
     if fire.seen == Some(dirty.0) {
         return;
     }
+    let mats = PartMaterials::of(&blocks);
     let mut live = HashSet::new();
     let mut rebuilt = 0;
     // a chunk left for the next frame (the budget was spent) keeps the scan due
@@ -131,17 +132,8 @@ pub fn draw_fire(
         }
         rebuilt += 1;
         let mesh = flame_mesh(&cells, pal.size);
-        let bounds = mesh.bounds();
-        let mut e = commands.spawn((
-            Mesh3d(meshes.add(mesh.into_gpu_mesh())),
-            MeshMaterial3d(blocks.flame.clone()),
-            crate::NoBevel,
-            Name::new(format!("fire {:?}", k.0)),
-        ));
-        // (its data lives only on the GPU, so its bounds are given, as the chunk's are)
-        if let Some(b) = bounds {
-            e.insert(b);
-        }
+        let mut e = commands.spawn(Name::new(format!("fire {:?}", k.0)));
+        insert_part(&mut e, &mats, &mut meshes, MeshPart::Flame, mesh);
         let e = e.id();
         if let Some((old, _)) = fire.chunks.insert(k, (e, cells)) {
             commands.entity(old).try_despawn();

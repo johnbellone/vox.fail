@@ -14,7 +14,7 @@ Command: `cargo test --workspace --release` on `main` at `7c4e517`, 2026-11-26, 
 
 | Target | Passed | Failed | Ignored |
 | --- | --- | --- | --- |
-| `block_avatar` | 85 | 0 | 0 |
+| `vox_avatar` | 85 | 0 | 0 |
 | `avatar-voice` | 21 | 0 | 1 |
 | `vox-core` | 51 | 0 | 0 |
 | `vox-world` | 48 | 0 | 0 |
@@ -38,7 +38,7 @@ History: 206 passed on the old flat layout (`ca58e25`); the extra tests come fro
 Tests write runtime files into the repo root (`gags.txt`, `questions/`, settings). They are untracked; see `status/repository-hygiene`.
 
 ## Coverage gaps (known)
-Rendering and Bevy systems are verified by screenshots, not assertions; no test of the control page's JavaScript; `windows.yml` tests only `block_avatar` (`-p block_avatar`) and no workflow runs `cargo test --workspace`.
+Rendering and Bevy systems are verified by screenshots, not assertions; no test of the control page's JavaScript; `windows.yml` tests only `vox_avatar` (`-p vox_avatar`) and no workflow runs `cargo test --workspace`.
 
 See `architecture/testing-and-ci`.
 

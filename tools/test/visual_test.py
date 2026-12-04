@@ -28,7 +28,7 @@ from PIL import Image, ImageChops
 ROOT = Path(__file__).resolve().parents[2]
 REF = ROOT / "testdata" / "visual" / "ref"
 OUT = ROOT / "testdata" / "visual" / "out"
-EXE = ROOT / "target" / "release" / ("block_avatar.exe" if os.name == "nt" else "block_avatar")
+EXE = ROOT / "target" / "release" / ("vox_avatar.exe" if os.name == "nt" else "vox_avatar")
 MEAN_MAX = 2.0
 CHANGED_MAX = 0.01
 
@@ -57,7 +57,7 @@ def render(name, case, out):
     fx = extra.pop("snapshot_fx", None)
     settings.update(extra)
     (home / "avatar_settings.txt").write_text("".join(f"{k}={v}\n" for k, v in settings.items()))
-    env = dict(os.environ, BLOCK_AVATAR_HOME=str(home), BLOCK_AVATAR_NO_BROWSER="1")
+    env = dict(os.environ, VOX_AVATAR_HOME=str(home), VOX_AVATAR_NO_BROWSER="1")
     args = [str(EXE), "--no-browser", "--port", "7790", "--ask-port", "7791", "--model", model, "--snapshot", str(out)]
     if set_:
         args += ["--snapshot-set", set_]

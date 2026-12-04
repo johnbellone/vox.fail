@@ -5,7 +5,7 @@ description: "How the microphone signal becomes mouth shapes, vowels, pitch-base
 tags: [architecture, audio, dsp, lipsync, voice]
 generated: { by: agent/cli, at: "2026-11-26T23:26:41Z" }
 status: stable
-code_refs: [crates/avatar-voice/src/lipsync.rs, crates/avatar-voice/src/voice.rs, crates/avatar-voice/src/detect.rs, bins/block-avatar/src/sound/audio.rs, crates/avatar-voice/src/tests_real.rs]
+code_refs: [crates/avatar-voice/src/lipsync.rs, crates/avatar-voice/src/voice.rs, crates/avatar-voice/src/detect.rs, bins/vox-avatar/src/sound/audio.rs, crates/avatar-voice/src/tests_real.rs]
 ---
 
 # Voice Analysis and Lip Sync

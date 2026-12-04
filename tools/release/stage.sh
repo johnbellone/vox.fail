@@ -2,9 +2,9 @@
 # Stages a release download into one folder, ready for tools/release/pack.py. The desktop game
 # has its own (deploy/steam/stage.sh, which Steam's depots use too); this does the other two.
 #
-#   tools/release/stage.sh avatar <block_avatar binary> <folder>
+#   tools/release/stage.sh avatar <vox_avatar binary> <folder>
 #       vox-avatar: the program (renamed vox-avatar / vox-avatar.exe), assets/ and data/ beside it
-#       (asset_base in bins/block-avatar/src/main.rs looks there), and the manual as README.md.
+#       (asset_base in bins/vox-avatar/src/main.rs looks there), and the manual as README.md.
 #   tools/release/stage.sh server <folder with the four server programs> <site folder> <folder>
 #       vox-server: bin/ (vox-directory, vox-server, vox-host, vox-relay), web/ (the built site,
 #       with the browser client), assets/, data/, systemd/ (the units in deploy/) and README.md.

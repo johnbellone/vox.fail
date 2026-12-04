@@ -77,7 +77,7 @@ under bash on Windows and macOS too). It copies the client and the paths listed 
 nothing, or if the folder lacks `data/blocks.json` or `assets/shaders`.
 
 The list is the files the client loads. Each entry's comment names the code that loads it, and
-the comments also say what is left out and why (Block Avatar's sets, portraits, sounds and
+the comments also say what is left out and why (Vox Avatar's sets, portraits, sounds and
 speech bubbles; the lead's early and variant models). Before you add a file to the client, add it
 to the list too, or the depot won't have it.
 
@@ -354,7 +354,7 @@ tries again (docs/design/launcher.md).
 
 ## vox-avatar
 
-vox-avatar, the streaming avatar app (the `block_avatar` crate), is its own Steam app with one
+vox-avatar, the streaming avatar app (the `vox_avatar` crate), is its own Steam app with one
 depot: the Windows build, which Proton runs on Linux and the Steam Deck. Its GitHub release also
 has a native Linux build, but that one isn't uploaded to Steam. `.github/workflows/avatar.yml`
 builds it on every `avatar-v*` tag. Its `steam` job uploads the depot to a test branch with the

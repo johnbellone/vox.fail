@@ -1,8 +1,8 @@
 ---
 type: Decision
-title: "Decision: Block Avatar Is Local-First, Voice-First, One Binary"
+title: "Decision: Vox Avatar Is Local-First, Voice-First, One Binary"
 description: "The design principles of the streaming app: microphone drives everything, no account or cloud, every feature is a text command, failures are visible but not fatal."
-tags: [decision, principles, block-avatar]
+tags: [decision, principles, vox-avatar]
 generated: { by: agent/mcp, at: "2026-11-26T15:54:16Z" }
 status: stable
 ---

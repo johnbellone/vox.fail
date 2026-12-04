@@ -14,7 +14,7 @@ use vox_core::world::Cell;
 
 use super::{ChunkMesh, WorldClient};
 use super::rings::{self, GRID_SIDE, RingGrid, RingKey};
-use crate::blocks::{Blocks, MeshTables, Meshes, Palette, mesh_cells_with_tables};
+use crate::blocks::{Blocks, MeshPart, MeshTables, Meshes, PartMaterials, Palette, insert_part, mesh_cells_with_tables};
 use crate::detail::Detail;
 
 /// Cells along a ring chunk's side (as in [`super::rings`], which keeps its own copy private).
@@ -275,52 +275,27 @@ fn spawn_ring(
             Name::new(format!("far ring {key:?}")),
         ))
         .id();
+    // (the parts' data lives only on the GPU, so their bounds are taken from the data: `insert_part`)
+    let mats = PartMaterials::of(blocks);
     let mut parts = 0;
     if want.opaque {
-        // (its data lives only on the GPU, so its bounds are given, not worked out from it)
-        let aabb = opaque.bounds();
         let host = part_host(commands, root, single);
-        let mut e = commands.entity(host);
-        e.insert((Mesh3d(meshes.add(opaque.into_packed_mesh())), MeshMaterial3d(blocks.world_solid.clone()), crate::NoBevel));
-        if let Some(b) = aabb {
-            e.insert(b);
-        }
+        insert_part(&mut commands.entity(host), &mats, meshes, MeshPart::Solid, opaque);
         parts += 1;
     }
-    // (as the solid part, these parts' data lives only on the GPU, so their bounds are given)
     if want.glass {
-        let aabb = glass.bounds();
         let host = part_host(commands, root, single);
-        let mut e = commands.entity(host);
-        e.insert((Mesh3d(meshes.add(glass.into_gpu_mesh())), MeshMaterial3d(blocks.glass.clone()), crate::NoBevel));
-        if let Some(b) = aabb {
-            e.insert(b);
-        }
+        insert_part(&mut commands.entity(host), &mats, meshes, MeshPart::Glass, glass);
         parts += 1;
     }
     if want.flame {
-        let aabb = flame.bounds();
         let host = part_host(commands, root, single);
-        let mut e = commands.entity(host);
-        e.insert((Mesh3d(meshes.add(flame.into_gpu_mesh())), MeshMaterial3d(blocks.flame.clone()), crate::NoBevel));
-        if let Some(b) = aabb {
-            e.insert(b);
-        }
+        insert_part(&mut commands.entity(host), &mats, meshes, MeshPart::Flame, flame);
         parts += 1;
     }
     if want.water {
-        let aabb = water.bounds();
         let host = part_host(commands, root, single);
-        let mut e = commands.entity(host);
-        e.insert((
-            Mesh3d(meshes.add(water.into_water_mesh())),
-            MeshMaterial3d(blocks.water.clone()),
-            bevy::light::NotShadowCaster,
-            crate::NoBevel,
-        ));
-        if let Some(b) = aabb {
-            e.insert(b);
-        }
+        insert_part(&mut commands.entity(host), &mats, meshes, MeshPart::Water, water);
         parts += 1;
     }
     // a single part is the root itself, so the ring is one entity; otherwise the root plus each child
