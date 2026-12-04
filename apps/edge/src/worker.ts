@@ -120,7 +120,19 @@ export function siteHeaders(path: string, status: number): Record<string, string
 function withHeaders(res: Response, extra: Record<string, string>): Response {
   const out = new Response(res.body, res);
   for (const [k, v] of Object.entries(extra)) out.headers.set(k, v);
+  // a page's CSP gets a fresh nonce: Cloudflare's bot checks (JavaScript Detections, on with Bot
+  // Fight Mode) inject an inline script, and Cloudflare puts the CSP's nonce on it. Our own scripts
+  // are files ('self'), so the nonce is theirs only
+  if ((out.headers.get("content-type") ?? "").includes("text/html")) out.headers.set("content-security-policy", pageCsp());
   return out;
+}
+
+/** The CSP for a page: CSP with a fresh script nonce. */
+export function pageCsp(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  const nonce = btoa(String.fromCharCode(...bytes));
+  return CSP.replace("script-src 'self'", `script-src 'self' 'nonce-${nonce}'`);
 }
 
 function wantsPage(req: Request): boolean {
@@ -183,7 +195,7 @@ async function offline(req: Request, env: Env, url: URL, upstream: Response | un
     const page = await env.ASSETS.fetch(new URL(OFFLINE_PAGE, url).toString());
     return new Response(req.method === "HEAD" ? null : page.body, {
       status: 503,
-      headers: { ...OFFLINE_HEADERS, "content-type": "text/html; charset=utf-8" },
+      headers: { ...OFFLINE_HEADERS, "content-type": "text/html; charset=utf-8", "content-security-policy": pageCsp() },
     });
   }
   // a world's socket: nothing useful to stand in for it

@@ -890,3 +890,20 @@ describe("the launcher's installers at /download/<platform>", () => {
     expect(post.status).toBe(405);
   });
 });
+
+describe("page CSP", () => {
+  test("a page gets a fresh script nonce, and nothing looser", async () => {
+    const { pageCsp } = await import("./worker");
+    const a = pageCsp(), b = pageCsp();
+    expect(a).toMatch(/script-src 'self' 'nonce-[A-Za-z0-9+/=]{24}' 'wasm-unsafe-eval'/);
+    expect(a).not.toBe(b);
+    const script = a.split(";").find((d) => d.trim().startsWith("script-src")) ?? "";
+    expect(script).not.toContain("unsafe-inline");
+    expect(a).toContain("frame-ancestors 'none'");
+  });
+  test("a page from the site has a nonce, and other files keep the plain CSP", async () => {
+    const { siteHeaders, pageCsp } = await import("./worker");
+    expect(siteHeaders("/assets/x.png", 200)["content-security-policy"]).not.toContain("nonce-");
+    expect(pageCsp()).toContain("nonce-");
+  });
+});

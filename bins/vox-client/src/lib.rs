@@ -58,7 +58,7 @@ mod overlay_reader {
             })
         }
 
-        // packs hold no .meta files: the base's apply
+        // packs hold no .meta files: the base's apply (and AssetMetaCheck::Never asks for none)
         async fn read_meta<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
             self.base.read_meta(path).await
         }
@@ -259,7 +259,9 @@ pub fn app(start: Start, assets: String) -> App {
                 }),
                 ..default()
             })
-            .set(AssetPlugin { file_path: assets, ..default() }),
+            // no asset has a .meta file: looking for one would cost a request per asset in the
+            // browser (each a 404 in the console)
+            .set(AssetPlugin { file_path: assets, meta_check: bevy::asset::AssetMetaCheck::Never, ..default() }),
     )
     .add_plugins((
         MaterialPlugin::<blocks::BlockMaterial>::default(),
@@ -1293,11 +1295,26 @@ mod web {
                 .into_iter()
                 .filter(|t| index.slot(t).is_none())
                 .collect();
+            // a legacy tile's glow map (fire's, say) exists only for a block that glows: asking for the
+            // others would only fill the console with 404s
+            let glowing: std::collections::HashSet<String> = vox_world::blocks::Palette::load(std::path::Path::new("data/blocks.json"))
+                .map(|p| {
+                    p.defs
+                        .iter()
+                        .filter(|d| d.glow > 0.0)
+                        .flat_map(|d| [d.top.clone(), d.side().to_string(), d.bottom().to_string()])
+                        .collect()
+                })
+                .unwrap_or_default();
             let jobs: Vec<_> = tiles
                 .iter()
-                // a legacy tile's glow (fire's, say) is optional, like the desktop's: a tile with none
-                // answers 404, which `get` ignores
-                .flat_map(|t| [format!("assets/blocks/tiles/{t}.png"), format!("assets/blocks/tiles/{t}.height.png"), format!("assets/blocks/tiles/{t}.glow.png")])
+                .flat_map(|t| {
+                    let mut files = vec![format!("assets/blocks/tiles/{t}.png"), format!("assets/blocks/tiles/{t}.height.png")];
+                    if glowing.contains(t) {
+                        files.push(format!("assets/blocks/tiles/{t}.glow.png"));
+                    }
+                    files
+                })
                 .chain(rows.iter().flat_map(|(m, glows)| {
                     // the glow PNG only where the index says the material glows (as on the desktop,
                     // where it is optional)
