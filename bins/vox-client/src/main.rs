@@ -42,6 +42,9 @@
 // a release build on Windows opens no console window beside the game (as block_avatar)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// the log file, crash records and support bundles: the desktop's only (the browser runs the
+// library, and its reports go through the site's form)
+#[cfg(not(target_arch = "wasm32"))]
 mod applog;
 #[cfg(not(target_arch = "wasm32"))]
 mod launch;
@@ -84,9 +87,11 @@ fn main() {
         });
     }
     // first, so that what happens after it (and any panic) reaches vox.log
+    #[cfg(not(target_arch = "wasm32"))]
     applog::init();
     // settings, bindings and levels share vox.log's folder (the program's, or the player's own
     // for a Steam or macOS install: applog::user_dir)
+    #[cfg(not(target_arch = "wasm32"))]
     vox_world::files::set_user_dir(applog::user_dir());
     #[cfg(not(target_arch = "wasm32"))]
     let graphics = load_graphics();
@@ -127,12 +132,16 @@ fn main() {
     .from_token();
     let mut app = vox_client::app(start, root.join("assets").to_string_lossy().into_owned());
     // the Send a report screen's work in the game's folder (applog::support_report)
+    #[cfg(not(target_arch = "wasm32"))]
     app.add_systems(bevy::prelude::Update, applog::support_report);
     let exit = app.run();
     // only a clean exit removes run.json (applog::clean_exit); anything else is a run to report
+    #[cfg(not(target_arch = "wasm32"))]
     if exit.is_success() {
         applog::clean_exit();
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = exit;
 }
 
 /// The folder given as `--data-dir <path>` or `--data-dir=<path>`. A following flag is not a value;
