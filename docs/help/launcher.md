@@ -9,7 +9,7 @@ need the launcher: Steam installs and updates the game itself.
 Download it from the start page, under **Get the Vox launcher**: the button for your own system
 comes first. The buttons always fetch the newest launcher (`https://vox.fail/download/windows`,
 `/download/macos`, `/download/linux`, and `/download/linux-deb` for the `.deb`). The same files are
-on Vox's [GitHub releases](https://github.com/johnbellone/vox.fail/releases), as
+on Vox's [GitHub releases](https://github.com/machineink/vox/releases), as
 `vox-launcher-<version>-<platform>` files: a `setup.exe` for Windows, a `.dmg` for macOS, and an
 AppImage and a `.deb` for Linux.
 
@@ -18,7 +18,7 @@ covers the launcher's `vox-launcher-<version>-SHA256SUMS.txt` too), or with the 
 the file's name:
 
 ```bash
-gh attestation verify vox-launcher-v0.1.0-windows-x64-setup.exe -R johnbellone/vox.fail
+gh attestation verify vox-launcher-v0.1.0-windows-x64-setup.exe -R machineink/vox
 ```
 
 The Windows installer is not signed with a Windows certificate yet, so SmartScreen may warn. See

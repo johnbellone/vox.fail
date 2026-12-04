@@ -86,7 +86,7 @@ Installing over an older install upgrades it in place; your files move on the fi
 [Upgrading from Block Avatar](#upgrading-from-block-avatar)). Without installing, unpack `vox-avatar-v<version>-windows-x64.zip`, or on
 Linux `vox-avatar-v<version>-linux-x64.tar.gz`, and run `vox-avatar` from the folder; the Linux
 build has no virtual webcam. How to check a download is genuine:
-[Checking a download](https://github.com/johnbellone/vox.fail/blob/main/docs/help/verify-downloads.md).
+[Checking a download](https://github.com/machineink/vox/blob/main/docs/help/verify-downloads.md).
 
 The files are built by `.github/workflows/avatar.yml` on every `avatar-v*` tag, or by hand on
 Windows: `cargo build --release -p vox_avatar`, then

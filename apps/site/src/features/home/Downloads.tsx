@@ -6,7 +6,7 @@
 import { Anchor, Button, Container, Group, Paper, SimpleGrid, Stack, Text, Title } from "@mantine/core";
 
 /** Every release, with its checksums and the versions before it. */
-export const RELEASES = "https://github.com/johnbellone/vox.fail/releases";
+export const RELEASES = "https://github.com/machineink/vox/releases";
 
 export type Platform = "windows" | "macos" | "linux";
 

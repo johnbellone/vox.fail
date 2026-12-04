@@ -32,7 +32,7 @@
 //! from a Discord application whose redirect is `<public url>/auth/discord/return`. Secrets
 //! come from the environment so they don't show in the process list. The site's Report /
 //! Suggest form files GitHub issues with `VOX_GITHUB_TOKEN` (a fine-grained token with Issues:
-//! read and write on johnbellone/vox.fail, or on `VOX_GITHUB_REPO`); without it the form says
+//! read and write on machineink/vox, or on `VOX_GITHUB_REPO`); without it the form says
 //! reports are off.
 //!
 //! The signing key is made the first time and kept in `--key`; its public half is written

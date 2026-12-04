@@ -16,7 +16,7 @@
 #   cloudflared optional: a Cloudflare Tunnel to the edge.
 
 image:
-  repository: ghcr.io/johnbellone/vox
+  repository: ghcr.io/machineink/vox
   tag: ""          # defaults to the chart's appVersion
   pullPolicy: IfNotPresent
 imagePullSecrets: []

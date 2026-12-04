@@ -858,7 +858,7 @@ describe("the launcher's installers at /download/<platform>", () => {
   test("each platform goes to the installer of the version latest.json names", async () => {
     const seen = servers(200);
     const withLatest = pointer('{"version":"0.2.0","platforms":{}}');
-    const base = "https://github.com/johnbellone/vox.fail/releases/download/launcher-v0.2.0/vox-launcher-v0.2.0-";
+    const base = "https://github.com/machineink/vox/releases/download/launcher-v0.2.0/vox-launcher-v0.2.0-";
     for (const [platform, file] of [
       ["windows", "windows-x64-setup.exe"],
       ["macos", "macos-universal.dmg"],
@@ -878,7 +878,7 @@ describe("the launcher's installers at /download/<platform>", () => {
     for (const e of [env, pointer(undefined), pointer("not json"), pointer('{"version":"../x"}'), pointer("{}")]) {
       const r = await worker.fetch(get("/download/windows"), e);
       expect(r.status).toBe(302);
-      expect(r.headers.get("location")).toBe("https://github.com/johnbellone/vox.fail/releases");
+      expect(r.headers.get("location")).toBe("https://github.com/machineink/vox/releases");
     }
   });
 

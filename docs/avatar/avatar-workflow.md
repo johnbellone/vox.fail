@@ -2,7 +2,7 @@
 
 How a new avatar (an animal or creature on the shared block rig) is asked for, made, checked and
 reviewed: by a person, by an agent in Pi, or by the avatar bot from an issue. The capybara
-(johnbellone/vox.fail#14) is the worked example.
+(machineink/vox#14) is the worked example.
 
 ```
 issue (New avatar form)          ──label avatar-request──▶  a maintainer reads it
@@ -65,7 +65,7 @@ page command sent once the character is ready, such as `play:Hot spring`) and `-
 checks:
 
 1. At the top, the portrait, the in-game sheet and the close-up sheet, as
-   `https://github.com/johnbellone/vox.fail/blob/<commit>/<path>?raw=true`: pinned to a commit, so
+   `https://github.com/machineink/vox/blob/<commit>/<path>?raw=true`: pinned to a commit, so
    they still show after the branch is deleted.
 2. A table of its own poses, one row per own clip, by name (pose, length, face, prop).
 3. A `## How it's made` section: the scripts run, and anything regenerated and left out.

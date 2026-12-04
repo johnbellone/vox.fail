@@ -152,7 +152,7 @@ for plots and doorways.
 - **Browser tests in CI.** Every pull request runs the tests, the browser build check and the
   site's checks; the browser end-to-end tests (`tools/test/*_e2e.py`) are still run by hand.
 
-Known bugs are in [GitHub Issues](https://github.com/johnbellone/vox.fail/issues).
+Known bugs are in [GitHub Issues](https://github.com/machineink/vox/issues).
 
 ## Quick start: walk around in Vox
 
@@ -215,7 +215,7 @@ On Linux, install the audio, input and Wayland headers first:
 ## How we track work
 
 Bugs, requests and questions go in
-[GitHub Issues](https://github.com/johnbellone/vox.fail/issues). How tasks are split up for
+[GitHub Issues](https://github.com/machineink/vox/issues). How tasks are split up for
 contributors and AI agents, and where the project's long-term notes are kept, is in
 [AGENTS.md](AGENTS.md).
 

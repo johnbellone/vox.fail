@@ -31,7 +31,7 @@ impl std::fmt::Debug for Reports {
 }
 
 /// The project's own repository.
-pub const REPO: &str = "johnbellone/vox.fail";
+pub const REPO: &str = "machineink/vox";
 
 impl Reports {
     /// Issues on GitHub itself, in `repo` (the project's own by default).

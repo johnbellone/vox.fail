@@ -1,6 +1,6 @@
 # Checking a download
 
-Every file on Vox's [GitHub releases](https://github.com/johnbellone/vox.fail/releases) is signed
+Every file on Vox's [GitHub releases](https://github.com/machineink/vox/releases) is signed
 when it is built, so you can check that it came from this project and wasn't changed. There are
 four downloads:
 
@@ -25,10 +25,13 @@ You only need one of the two ways below.
 workflow, from its source:
 
 ```bash
-gh attestation verify vox-client-v0.4.0-linux-x64.tar.gz -R johnbellone/vox.fail
+gh attestation verify vox-client-v0.4.0-linux-x64.tar.gz -R machineink/vox
 ```
 
-It prints `Verification succeeded!` and the workflow that built the file. Anything else means
+It prints `Verification succeeded!` and the workflow that built the file. The repository was
+`johnbellone/vox.fail` until 2026-12-04: files released before then (`launcher-v0.1.0`, `v0.3.0`
+and older) name that repository in their signatures, so check them with `-R johnbellone/vox.fail`,
+and with `johnbellone/vox\.fail` in place of `machineink/vox` in the cosign check below. Anything else means
 the file isn't one this project built: don't run it.
 
 ## With cosign and sha256sum
@@ -39,7 +42,7 @@ the checksum list, and `sha256sum` checks your file against the list:
 ```bash
 cosign verify-blob vox-client-v0.4.0-SHA256SUMS.txt \
   --bundle vox-client-v0.4.0-SHA256SUMS.txt.sigstore.json \
-  --certificate-identity-regexp '^https://github\.com/johnbellone/vox\.fail/\.github/workflows/(steam|servers|avatar|launcher)\.yml@refs/tags/(avatar-|launcher-)?v' \
+  --certificate-identity-regexp '^https://github\.com/machineink/vox/\.github/workflows/(steam|servers|avatar|launcher)\.yml@refs/tags/(avatar-|launcher-)?v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 sha256sum -c --ignore-missing vox-client-v0.4.0-SHA256SUMS.txt
 ```

@@ -50,7 +50,7 @@ browser ──► Worker vox-edge (vox.fail/*, apps/edge)
    - **Steam:** nothing to register. A Steam Web API key (steamcommunity.com/dev/apikey) lets
      new accounts take their Steam name.
    - **Reports to GitHub:** the site's Report / Suggest form (every page, and the closed alpha's
-     banner) files issues on johnbellone/vox.fail for people without a GitHub account. Make a
+     banner) files issues on machineink/vox for people without a GitHub account. Make a
      fine-grained token (github.com/settings/personal-access-tokens → only that repository →
      Issues: read and write; nothing else) and pass it as `VOX_GITHUB_TOKEN=…`. Make the labels
      `alpha`, `bug`, `enhancement`, `avatar` and `prop` in the repository first (an issue is

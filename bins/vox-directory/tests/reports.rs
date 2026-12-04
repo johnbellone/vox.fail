@@ -30,9 +30,9 @@ async fn fake_github(refuse_labels: bool) -> (String, Seen) {
             return (axum::http::StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "message": "Validation Failed" })));
         }
         let n = s.len() as u64 + 40;
-        (axum::http::StatusCode::CREATED, Json(json!({ "number": n, "html_url": format!("https://github.com/johnbellone/vox.fail/issues/{n}") })))
+        (axum::http::StatusCode::CREATED, Json(json!({ "number": n, "html_url": format!("https://github.com/machineink/vox/issues/{n}") })))
     }
-    let app = Router::new().route("/repos/johnbellone/vox.fail/issues", post(issue)).with_state((seen.clone(), refuse_labels));
+    let app = Router::new().route("/repos/machineink/vox/issues", post(issue)).with_state((seen.clone(), refuse_labels));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -67,7 +67,7 @@ async fn serve(reports: Option<Reports>) -> (Directory, String) {
 }
 
 fn to(api: &str) -> Option<Reports> {
-    Some(Reports { token: "test-token".into(), repo: "johnbellone/vox.fail".into(), api: api.into() })
+    Some(Reports { token: "test-token".into(), repo: "machineink/vox".into(), api: api.into() })
 }
 
 fn client() -> reqwest::Client {
@@ -121,7 +121,7 @@ async fn reports_become_issues() {
     let (st, v) = post_json(&c, format!("{base}/api/report"), a_bug()).await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["number"], 41);
-    assert_eq!(v["url"], "https://github.com/johnbellone/vox.fail/issues/41");
+    assert_eq!(v["url"], "https://github.com/machineink/vox/issues/41");
     {
         let s = seen.lock().unwrap();
         let (auth, issue) = &s[0];
