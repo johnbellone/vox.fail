@@ -11,3 +11,7 @@ pub mod scrub;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bundle;
+
+/// The servers' side: the panic hook and the bundle for `--support-bundle` (native only).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod server;

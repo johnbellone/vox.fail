@@ -2,6 +2,7 @@
 //! [--seed data/worlds/limbo | data/levels/limbo.json] [--blocks data/blocks.json] [--max-players 100] [--max-watchers 200] [--trust-moves]
 //! [--voice-radius <blocks, default 64, which is 16 m>]
 //! [--directory-key <hex or file> [--guests]] [--directory-url http://127.0.0.1:7700]
+//! [--support-bundle <out.zip>: a bundle of the crash records beside the database and this command line, secrets removed; the world stays closed]
 //! [--snapshots <dir> | --no-snapshots] [--snapshot-every <seconds>] [--oxen [<binary>]]
 //! [--packs <folder of unpacked content packs>] [--fire off|on] [--fire-cap <1 to 4096: burning cells spreading per tick, default 256>] [--snow off|on] [--wet off|on]`.
 //!
@@ -36,12 +37,15 @@
 //! players built. Ctrl-C (or SIGTERM) saves and stops. Put it behind TLS (a reverse proxy or Cloudflare)
 //! for `wss://` on the internet.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned());
+    // the database's name is read first: a panic's crash record goes in its folder, beside it
+    let db = arg("--db").unwrap_or_else(|| "world.db".into());
+    vox_support::server::install_panic_hook(&vox_support::server::data_dir_of(Path::new(&db)));
     let listen = arg("--listen").unwrap_or_else(|| "127.0.0.1:7780".into());
     let data = find_data();
     let blocks_path = arg("--blocks").map(PathBuf::from).unwrap_or_else(|| data.join("blocks.json"));
@@ -58,7 +62,7 @@ async fn main() {
     };
     // the far field's classes read the palette, so they are made before the palette moves into the config
     let far_classes = vox_core::octree::Classes::from_palette(&palette, &blocks).unwrap_or_default();
-    let mut cfg = vox_server::Config::new(arg("--db").unwrap_or_else(|| "world.db".into()), palette);
+    let mut cfg = vox_server::Config::new(db.clone(), palette);
     cfg.block_size = vox_core::block_size(&blocks).expect("block palette");
     cfg.blocks_json = Some(blocks.clone());
     // data/circuits.json and data/works.json beside blocks.json. A missing file is noted: no circuit
@@ -119,6 +123,25 @@ async fn main() {
     // one world alone may put its snapshots anywhere
     if let (Some(dir), Some(_)) = (arg("--snapshots"), &cfg.snapshots) {
         cfg.snapshots = Some(PathBuf::from(dir));
+    }
+    // the world closed: a support bundle of this folder's crash records and this command line
+    // (secrets removed; no world data), then stop
+    if args.iter().any(|a| a == "--support-bundle") {
+        let Some(out) = arg("--support-bundle") else {
+            eprintln!("vox-server: --support-bundle takes the file to write");
+            std::process::exit(2);
+        };
+        let dir = vox_support::server::data_dir_of(Path::new(&db));
+        let written = vox_support::server::bundle_bytes(&dir, vox_core::wire::PROTOCOL, &args)
+            .and_then(|bytes| std::fs::write(&out, &bytes).map(|_| bytes.len()).map_err(|e| e.to_string()));
+        match written {
+            Ok(n) => println!("support bundle: {out} ({n} bytes)"),
+            Err(e) => {
+                eprintln!("vox-server: can't write the support bundle: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
     }
     // the world closed: list or restore snapshots, then stop
     if args.iter().any(|a| a == "--list-snapshots") {

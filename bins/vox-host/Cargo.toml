@@ -7,6 +7,8 @@ description = "Many Vox worlds in one process, on one port, told apart by path (
 [dependencies]
 vox-core.workspace = true
 vox-server.workspace = true
+# the operator's support bundle route and the panic hook (docs/design/support-bundles.md, S5)
+vox-support = { path = "../../crates/vox-support" }
 vox-format.workspace = true
 reqwest.workspace = true
 axum = { workspace = true, features = ["ws"] }

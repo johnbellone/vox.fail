@@ -7,6 +7,8 @@
 //! `vox-host --instances`. `--publishers <file>` serves the signed publisher list at
 //! `/api/signed-packs/publishers`, checked with the built-in official key before it starts;
 //! `--signed-packs-official-key <hex>` replaces that key (tests and local play).
+//! `--support-bundle <out.zip>` writes a support bundle of the crash records beside the database
+//! and this command line (secrets removed), and stops without reading or making the key.
 //!
 //! On vox.fail (see deploy/): `--secure --behind-proxy --public-url https://vox.fail --steam
 //! --world "The Void=/w/7780/ws"`.
@@ -50,6 +52,28 @@ async fn main() {
     let all = |k: &str| -> Vec<String> { args.windows(2).filter(|w| w[0] == k).map(|w| w[1].clone()).collect() };
     let listen = arg("--listen").unwrap_or_else(|| "127.0.0.1:7700".into());
     let root = find_root();
+    // a panic writes its crash record into the database's folder, beside the database
+    let db_name = arg("--db").unwrap_or_else(|| "directory.db".into());
+    vox_support::server::install_panic_hook(&vox_support::server::data_dir_of(std::path::Path::new(&db_name)));
+    // the directory closed: a support bundle of that folder's crash records and this command line,
+    // secrets removed (`--key` is one of them); it runs before the key is read or made
+    if args.iter().any(|a| a == "--support-bundle") {
+        let Some(out) = arg("--support-bundle") else {
+            eprintln!("vox-directory: --support-bundle takes the file to write");
+            std::process::exit(2);
+        };
+        let dir = vox_support::server::data_dir_of(std::path::Path::new(&db_name));
+        let written = vox_support::server::bundle_bytes(&dir, vox_core::wire::PROTOCOL, &args)
+            .and_then(|bytes| std::fs::write(&out, &bytes).map(|_| bytes.len()).map_err(|e| e.to_string()));
+        match written {
+            Ok(n) => println!("support bundle: {out} ({n} bytes)"),
+            Err(e) => {
+                eprintln!("vox-directory: can't write the support bundle: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let key_path = PathBuf::from(arg("--key").unwrap_or_else(|| "directory.key".into()));
     let key = load_or_make_key(&key_path).unwrap_or_else(|e| panic!("{e}"));
     let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
@@ -76,7 +100,7 @@ async fn main() {
         ok.then_some(tag)
     });
     let cfg = Config {
-        db: arg("--db").unwrap_or_else(|| "directory.db".into()).into(),
+        db: db_name.clone().into(),
         key,
         // the built site: apps/site/dist in the repository, web/ where the deployment copies it
         web: arg("--web").map(PathBuf::from).unwrap_or_else(|| {

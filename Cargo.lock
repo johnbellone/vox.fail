@@ -7167,6 +7167,7 @@ dependencies = [
  "tower-http",
  "vox-core",
  "vox-format",
+ "vox-support",
  "zip",
 ]
 
@@ -7224,6 +7225,7 @@ dependencies = [
  "vox-dist",
  "vox-format",
  "vox-server",
+ "vox-support",
  "zip",
 ]
 
@@ -7288,6 +7290,7 @@ dependencies = [
  "vox-graph",
  "vox-link",
  "vox-props",
+ "vox-support",
  "vox-voice",
 ]
 

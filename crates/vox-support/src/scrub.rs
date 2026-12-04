@@ -50,6 +50,8 @@ struct Rules {
     windows_home: Regex,
     unix_home: Regex,
     ws_host: Regex,
+    /// `scheme://user:pass@`, the userinfo of any URL (a password may sit there).
+    userinfo: Regex,
     bearer: Regex,
     /// `name=value`, `name: value`, quoted or not, with `Some(` or `Bearer ` before the value.
     pair: Regex,
@@ -78,6 +80,8 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         windows_home: regex(r#"(?i)[a-z]:[\\/]users[\\/][^\\/"'\r\n]+"#),
         unix_home: regex(r#"(?i)/(?:home|users)/[^/\s"']+"#),
         ws_host: regex(r#"\bwss?://[^/\s"']+"#),
+        // greedy to the last `@` before the path, so a raw `@` in a password goes too
+        userinfo: regex(r#"(?P<scheme>\b[A-Za-z][A-Za-z0-9+.\-]*://)[^/\s"']+@"#),
         bearer: regex(r#"(?i)\bbearer\s+(?:"[^"\n]*"?|'[^'\n]*'?|[A-Za-z0-9._~+/=\-]+)"#),
         pair: regex(
             r#"(?P<name>["']?[A-Za-z0-9_.\-]+["']?)(?P<sep>\s*[=:]\s*)(?P<pre>Some\(|Bearer\s+)?(?P<val>"[^"\n]*"?|'[^'\n]*'?|[^\s&;,"'():]*)"#,
@@ -95,6 +99,7 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
 pub fn scrub(text: &str, homes: &Homes) -> String {
     let lines: Vec<String> = text.split('\n').map(clean_line).collect();
     let out = replace_homes(&lines.join("\n"), homes);
+    let out = userinfo(&out);
     let out = ws_hosts(&out);
     let out = secret_bearer(&out);
     let out = secret_pairs(&out);
@@ -168,6 +173,12 @@ fn replace_prefix(text: &str, prefix: &str, with: &str) -> String {
 /// The character compared when matching a path: lower case, and `\` as `/`.
 fn fold(c: char) -> char {
     if c == '\\' { '/' } else { c.to_ascii_lowercase() }
+}
+
+/// The userinfo of a URL (`user:pass@` after `scheme://`) is removed, whatever the scheme: a
+/// password in an address is a secret, and the host is kept so the line still says where it went.
+pub fn userinfo(text: &str) -> String {
+    RULES.userinfo.replace_all(text, "${scheme}").into_owned()
 }
 
 /// The host of a `ws://` or `wss://` address becomes `[host]`. The bundle never needs the server
@@ -250,6 +261,12 @@ fn is_stamp(s: &str) -> bool {
 /// (`api_key`, `auth_token`, `token`, `accessToken`). Quotes around the name do not count.
 fn is_secret_name(name: &str) -> bool {
     words(name).iter().any(|w| SECRET_WORDS.iter().any(|s| w.eq_ignore_ascii_case(s)))
+}
+
+/// Whether a name (a flag's, `directory-key`, or a field's) names a secret: one of its words is
+/// a secret word. The same test the pairs rule uses.
+pub fn secret_name(name: &str) -> bool {
+    is_secret_name(name)
 }
 
 /// The words of a name. They are split on `_`, `-` and `.`, and on a camel case break: a capital
@@ -395,6 +412,9 @@ mod tests {
         assert_eq!(scrub("[10:00:01.250] token: x", &none()), "[10:00:01.250] token: [removed]");
         // prose after a time stamp is not a pair
         assert_eq!(scrub("10:00:01 launch code: x", &none()), "10:00:01 launch code: x");
+        // known gap: a pair nested after a label (`Error: token: x`) is read as the label's value
+        // and kept (docs/design/support-bundles.md, the scrubber's limits)
+        assert_eq!(scrub("Error: token: x", &none()), "Error: token: x");
     }
 
     #[test]
@@ -516,6 +536,19 @@ mod tests {
     fn a_time_and_a_rust_path_are_not_addresses() {
         assert_eq!(scrub("10:00:00 vox_world::files::set_logger", &none()), "10:00:00 vox_world::files::set_logger");
         assert_eq!(scrub("std::fs::read zz::yy", &none()), "std::fs::read zz::yy");
+    }
+
+    #[test]
+    fn a_url_loses_its_userinfo_and_keeps_its_host() {
+        assert_eq!(
+            scrub("--directory-url http://sam:hunter2@vox.example:7700/api x", &none()),
+            "--directory-url http://vox.example:7700/api x"
+        );
+        assert_eq!(scrub("get https://deploy@vox.fail/x", &none()), "get https://vox.fail/x");
+        // an address without a scheme is not a URL, and stays
+        assert_eq!(scrub("mail sam@vox.example", &none()), "mail sam@vox.example");
+        // a raw `@` in the password goes with it
+        assert_eq!(scrub("http://sam:p@ss@vox.example/x", &none()), "http://vox.example/x");
     }
 
     #[test]

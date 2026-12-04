@@ -136,6 +136,15 @@ pub struct Options {
     pub atlases: Vec<Atlas>,
 }
 
+/// What the operator's support bundle (`GET /api/host/support-bundle`) is built from: the folder
+/// the crash records are in (the host's data folder), the world secret that guards the route, and
+/// the command line this host was started with (its secrets are removed from the bundle).
+pub struct Support {
+    pub data: PathBuf,
+    pub secret: String,
+    pub args: Vec<String>,
+}
+
 /// A big map of tiles (`docs/design/world-network.md`, *The atlas*): tile `(i, j)` is the
 /// world `atlas-<name>-<i>-<j>`, made the first time someone goes there, its ground generated
 /// from the seed, kept in `<data>/atlas-<name>/<i>-<j>.db`, and stopped when idle like any.
@@ -381,6 +390,7 @@ impl HostWays {
                 None => None,
             },
             atlases: h.atlases.upgrade()?,
+            support: None,
         })
     }
 }
@@ -429,9 +439,17 @@ pub struct Host {
     worlds: Arc<RwLock<Worlds>>,
     instances: Option<Arc<Instances>>,
     atlases: Arc<Vec<Atlas>>,
+    support: Option<Arc<Support>>,
 }
 
 impl Host {
+    /// Gives the host its operator's support route (`GET /api/host/support-bundle`), when `support`
+    /// is Some. Set it before [`Host::router`]; the route is not in a router made before.
+    pub fn with_support(mut self, support: Option<Support>) -> Host {
+        self.support = support.map(Arc::new);
+        self
+    }
+
     /// Check the ids and aliases, then start the worlds that start now: all of them without an
     /// idle time, only the `keep` ones with one (the rest start when first asked for, and stop
     /// after the idle time unused). If one can't start, the ones already started are stopped
@@ -479,7 +497,7 @@ impl Host {
             i.base.ways = Some(dyn_ways.clone());
             Arc::new(i)
         });
-        let host = Host { worlds: Arc::new(RwLock::new(worlds)), instances, atlases: Arc::new(atlases) };
+        let host = Host { worlds: Arc::new(RwLock::new(worlds)), instances, atlases: Arc::new(atlases), support: None };
         let _ = ways.host.set(WeakHost {
             worlds: Arc::downgrade(&host.worlds),
             instances: host.instances.as_ref().map(Arc::downgrade),
@@ -514,6 +532,9 @@ impl Host {
         let mut r = Router::new().route("/", get(list)).route("/w/{name}/", get(status)).route("/w/{name}/ws", get(connect)).route("/w/{name}/link", get(link));
         if self.instances.is_some() {
             r = r.route("/api/host/instance", post(make_instance));
+        }
+        if self.support.is_some() {
+            r = r.route("/api/host/support-bundle", get(support_bundle));
         }
         r.with_state(self.clone())
     }
@@ -762,6 +783,32 @@ async fn make_instance(State(host): State<Host>, h: HeaderMap, Json(m): Json<Mak
     }
     eprintln!("vox-host: made instance {} of {} for {} min", m.id, m.template, lasts.as_secs() / 60);
     Json(serde_json::json!({ "id": m.id, "made": true })).into_response()
+}
+
+/// The operator's support bundle (docs/design/support-bundles.md, step S5): the host's crash
+/// records and its command line with the secrets removed, as a zip. Guarded by the world secret
+/// like the other `/api/host` routes; the edge refuses `/api/host/` from outside. Nothing of a
+/// world's players is in it.
+async fn support_bundle(State(host): State<Host>, h: HeaderMap) -> Response {
+    let Some(sup) = host.support.clone() else { return StatusCode::NOT_FOUND.into_response() };
+    let given = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    if !given.is_some_and(|g| same(g.trim(), &sup.secret)) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // reading the folder is file work: it runs off the async workers
+    let built = tokio::task::spawn_blocking(move || vox_support::server::bundle_bytes(&sup.data, vox_core::wire::PROTOCOL, &sup.args)).await;
+    match built {
+        Ok(Ok(bytes)) => (
+            [(header::CONTENT_TYPE, "application/zip"), (header::CONTENT_DISPOSITION, "attachment; filename=\"vox-host-support.zip\"")],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(e)) => {
+            eprintln!("vox-host: the support bundle could not be made: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// Compare two secrets in time that doesn't depend on where they differ.

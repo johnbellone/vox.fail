@@ -25,11 +25,16 @@ pub const LOG_CAP: usize = 256 * 1024;
 pub const MANIFEST_CAP: usize = 16 * 1024;
 /// The summary's cap: 8 KiB.
 pub const SUMMARY_CAP: usize = 8 * 1024;
+/// The flags' cap: 8 KiB. A server's flags are a few lines; the cap only stops a huge command line.
+pub const FLAGS_CAP: usize = 8 * 1024;
 
 pub const MANIFEST: &str = "manifest.json";
 pub const SUMMARY: &str = "summary.txt";
 pub const LOG: &str = "log.txt";
 pub const LOG_PREV: &str = "log.prev.txt";
+/// The command-line flags a server was started with, secrets removed (one flag a line). Only a
+/// server's bundle has it (vox-support's `server` module); a player's bundle never does.
+pub const FLAGS: &str = "flags.txt";
 
 /// What a bundle is built from. The log texts may be any length: only their ends are kept.
 pub struct Input {
@@ -48,6 +53,16 @@ pub struct Input {
 /// previous log goes first, then the front of the log, then the older crash records, and the
 /// manifest and the newest record are never dropped.
 pub fn build(input: &Input) -> io::Result<Vec<u8>> {
+    build_parts(input, None)
+}
+
+/// As [`build`], with `flags` (already scrubbed by the caller, see `server::flags_text`) as the
+/// `flags.txt` entry after the summary.
+pub fn build_with_flags(input: &Input, flags: &str) -> io::Result<Vec<u8>> {
+    build_parts(input, Some(&cap_head(flags, FLAGS_CAP)))
+}
+
+fn build_parts(input: &Input, flags: Option<&str>) -> io::Result<Vec<u8>> {
     let manifest = input.manifest.to_json();
     if manifest.len() > MANIFEST_CAP {
         return Err(io::Error::other("the manifest is over its cap"));
@@ -72,7 +87,7 @@ pub fn build(input: &Input) -> io::Result<Vec<u8>> {
     let mut log = input.log.as_deref().map(|t| scrub::scrub(tail_text(t, LOG_CAP), &input.homes));
     let mut prev = input.log_prev.as_deref().map(|t| scrub::scrub(tail_text(t, LOG_CAP), &input.homes));
     loop {
-        let bytes = assemble(&manifest, &summary, &crashes, log.as_deref(), prev.as_deref())?;
+        let bytes = assemble(&manifest, &summary, flags, &crashes, log.as_deref(), prev.as_deref())?;
         if bytes.len() <= MAX_FILE {
             return Ok(bytes);
         }
@@ -95,6 +110,7 @@ pub fn build(input: &Input) -> io::Result<Vec<u8>> {
 fn assemble(
     manifest: &[u8],
     summary: &str,
+    flags: Option<&str>,
     crashes: &[(String, Vec<u8>)],
     log: Option<&str>,
     prev: Option<&str>,
@@ -109,6 +125,9 @@ fn assemble(
     };
     put(&mut w, MANIFEST, manifest)?;
     put(&mut w, SUMMARY, summary.as_bytes())?;
+    if let Some(text) = flags {
+        put(&mut w, FLAGS, text.as_bytes())?;
+    }
     for (name, bytes) in crashes {
         put(&mut w, name, bytes)?;
     }
@@ -176,7 +195,7 @@ pub fn last_lines(text: &str, n: usize) -> Vec<String> {
 /// Whether `name` is one of the fixed entry names: the four files, or `crash/<time>.json` (or
 /// `crash/<time>-<n>.json`, digits only). Anything else, a folder or a path, is refused.
 pub fn allowed_name(name: &str) -> bool {
-    if matches!(name, MANIFEST | SUMMARY | LOG | LOG_PREV) {
+    if matches!(name, MANIFEST | SUMMARY | FLAGS | LOG | LOG_PREV) {
         return true;
     }
     let Some(stem) = name.strip_prefix("crash/").and_then(|s| s.strip_suffix(".json")) else {
