@@ -491,7 +491,10 @@ not run on a real tag yet):
   `launcher/<version>/` and then `launcher/latest.json`, which `tools/release/launcher_latest.py`
   builds with a URL `https://vox.fail/dl/launcher/<version>/<file>` per system (the macOS file
   serves both `darwin-aarch64` and `darwin-x86_64`). A pre-release version doesn't move
-  `latest.json`.
+  `latest.json`. The `r2` job also uploads the macOS dmg and the Linux deb to
+  `launcher/<version>/` (no Tauri signature; the release's SHA256SUMS covers them), so every
+  installer is on vox.fail as well as on GitHub. The site's buttons (`/download/<platform>` on the
+  edge Worker) redirect to the GitHub release's files.
 - Listed in `vox-launcher-<version>-SHA256SUMS.txt` by `pack.py`, signed with cosign and attested
   like the other products, and attached to the tag's release by `publish.sh` (product
   `vox-launcher`).
