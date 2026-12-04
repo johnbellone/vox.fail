@@ -12,3 +12,16 @@ export function toContainer(req: Request): Request {
   const url = new URL(req.url);
   return new Request(`http://container${url.pathname}${url.search}`, req);
 }
+
+/** `p`, or `undefined` when it takes longer than `ms` (the container's health check uses it). */
+export async function within<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>((r) => {
+    timer = setTimeout(() => r(undefined), ms);
+  });
+  try {
+    return await Promise.race([p, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

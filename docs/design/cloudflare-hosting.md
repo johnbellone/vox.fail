@@ -233,9 +233,16 @@ Checked in `apps/edge/src/worker.ts`, `container.ts` and `apps/site/src/componen
   interval.
 - **Cold start.** Cloudflare quotes 1–3 s for a container. Restoring the databases adds a
   little: they are small today. The phase 7 bead measures it.
-- **Memory.** 1 GiB has to hold the directory and every running world. vox-host's
-  `--idle-stop 10` stops worlds nobody is in. This is to be measured; the next size up is
-  standard-1 (4 GiB).
+- **Memory.** Measured 2026-12-04: a planet tile holds about 1 GB once a player is on it (a
+  fall from orbit to the planet peaks near 900 MB), so basic's 1 GiB froze the servers when the
+  planet first ran in production. The container is standard-1 (4 GiB, half a vCPU;
+  `INSTANCE` in `apps/edge/src/container.ts`), which costs more per awake hour than basic.
+  vox-host's `--idle-stop 10` still stops worlds nobody is in. A container whose servers stop
+  answering (a plain request unanswered for 30 s, then a health check of both ports, 5 s each,
+  failing twice 3 s apart) is replaced by the Durable Object, once however many requests found it
+  hung, since Cloudflare keeps a hung one running while requests arrive. It gets SIGTERM first, so
+  the worlds save and Litestream sends the last changes; if it hasn't stopped after 20 s the stop
+  is forced, which can lose the last second of writes. World sockets don't set the check off.
 - **Atlas tiles** are made on demand, so Litestream wouldn't know their databases. Running an
   atlas on vox.fail needs Litestream's directory replication, or a list made at start. Not
   needed today.

@@ -8,9 +8,11 @@
 // the container awake, since a quiet game may send nothing Cloudflare counts as a request.
 //
 // When it can't start the servers it answers 530, which the Worker turns into its offline answers.
+// Servers that stop answering (a plain request unanswered for ANSWER_MS, then both ports silent)
+// get their container replaced: Cloudflare would keep a hung one running while requests come in.
 
 import { DurableObject } from "cloudflare:workers";
-import { DIRECTORY_PORT as DIRECTORY, HOST_PORT as HOST, portFor, toContainer } from "./ports";
+import { DIRECTORY_PORT as DIRECTORY, HOST_PORT as HOST, portFor, toContainer, within } from "./ports";
 
 /** The Worker's secrets and settings the container needs (set by deploy/cloudflare-setup.sh). */
 export const CONTAINER_ENV = [
@@ -31,6 +33,16 @@ const IDLE_MS = 15 * 60 * 1000; // asleep after a quarter of an hour without req
 const READY_MS = 120 * 1000; // restoring from R2 and starting both servers
 const BOOT_MS = 10 * 1000; // how long `running` may stay false right after start()
 const KEEPALIVE_MS = 5 * 60 * 1000; // while sockets are open, renew the timeout this often
+const ANSWER_MS = 30 * 1000; // a plain request the servers don't answer in this long sets off a health check
+const PROBE_MS = 5 * 1000; // how long each server has to answer the health check
+const PROBE_GAP_MS = 3 * 1000; // a second check after this, so one busy moment is not taken for a hang
+const TERM_MS = 20 * 1000; // after SIGTERM, how long the servers get to save before the stop is forced
+/**
+ * The container's size. A planet tile alone holds about 1 GB once a player is on it (measured
+ * 2026-12-04, docs/design/cloudflare-hosting.md), so basic's 1 GiB froze the servers: standard-1
+ * has 4 GiB.
+ */
+export const INSTANCE = "standard-1" as const;
 
 const isUpgrade = (req: Request) => req.headers.get("upgrade")?.toLowerCase() === "websocket";
 
@@ -41,6 +53,8 @@ export class VoxServers extends DurableObject<ContainerEnv> {
   private settled = false;
   /** Open world sockets relayed through here. */
   private sockets = 0;
+  /** The replacement under way, if any: requests that time out together share it. */
+  private replacing: Promise<void> | undefined;
 
   constructor(ctx: DurableObjectState, env: ContainerEnv) {
     super(ctx, env);
@@ -58,6 +72,10 @@ export class VoxServers extends DurableObject<ContainerEnv> {
   }
 
   override async fetch(req: Request): Promise<Response> {
+    // the container is being replaced: say so now rather than send to the one that is stopping
+    if (this.replacing) {
+      return new Response("the servers are restarting; try again in a minute", { status: 503, headers: { "retry-after": "30" } });
+    }
     const upgrade = isUpgrade(req);
     const ready = this.ensureReady();
     if (upgrade && !this.settled) {
@@ -74,13 +92,87 @@ export class VoxServers extends DurableObject<ContainerEnv> {
       console.error("vox: the servers didn't start:", e);
       return new Response("the servers didn't start", { status: 530 });
     }
+    // the container this request is sent to: a check or a stop for it never touches a newer one
+    const gen = this.generation;
     try {
-      const res = await this.ctx.container!.getTcpPort(portFor(new URL(req.url).pathname)).fetch(toContainer(req));
-      return upgrade ? this.relay(res) : res;
+      const sent = this.ctx.container!.getTcpPort(portFor(new URL(req.url).pathname)).fetch(toContainer(req));
+      if (upgrade) return this.relay(await sent);
+      const res = await within(sent, ANSWER_MS);
+      if (res) return res;
+      // no answer: a slow request, or servers that have stopped answering (out of memory, say).
+      // Ask both servers; a container whose servers don't answer is replaced, as no request or
+      // idle stop would ever end it while visitors keep knocking
+      if (gen === this.generation && !this.replacing && !(await this.healthy(gen))) {
+        await this.replace(gen);
+      }
+      if (gen !== this.generation || this.replacing) {
+        return new Response("the servers are restarting; try again in a minute", {
+          status: 503,
+          headers: { "retry-after": "30" },
+        });
+      }
+      return (await sent) ?? new Response("the servers can't be reached", { status: 502 });
     } catch (e) {
       console.error("vox: the servers can't be reached:", e);
       return new Response("the servers can't be reached", { status: 502 });
     }
+  }
+
+  /**
+   * Whether container `gen`'s servers answer. Each check asks both for `/` within PROBE_MS; one
+   * failed check is tried again after PROBE_GAP_MS, since vox-host's `/` asks every world and a
+   * world busy for a few seconds (a planet tile being made) is not a hang. A newer container counts
+   * as healthy: this check is only about the one the request went to.
+   */
+  private async healthy(gen: number): Promise<boolean> {
+    const check = async () => {
+      const c = this.ctx.container;
+      if (!c?.running) return false;
+      for (const port of [DIRECTORY, HOST]) {
+        const r = await within(c.getTcpPort(port).fetch("http://container/").catch(() => undefined), PROBE_MS);
+        if (!r || r.status >= 500) return false;
+      }
+      return true;
+    };
+    if (await check()) return true;
+    await new Promise((r) => setTimeout(r, PROBE_GAP_MS));
+    if (gen !== this.generation) return true;
+    return check();
+  }
+
+  /**
+   * Stops container `gen`, whose servers no longer answer; the next request starts a new one. Only
+   * once, however many requests found it hung. SIGTERM first, so vox-host saves the worlds and
+   * Litestream sends the last changes (start.sh); if the servers don't stop within TERM_MS, the
+   * stop is forced (destroy), which can lose the last second of writes, as a hard kill does.
+   */
+  private replace(gen: number): Promise<void> {
+    if (gen !== this.generation) return Promise.resolve();
+    if (this.replacing) return this.replacing;
+    console.error("vox: the servers stopped answering; the container is replaced");
+    this.replacing = (async () => {
+      const c = this.ctx.container;
+      try {
+        if (c?.running) {
+          try {
+            c.signal(15);
+          } catch {
+            // already stopping
+          }
+          await within(c.monitor().catch(() => {}), TERM_MS);
+          if (c.running) await c.destroy("the servers stopped answering");
+        }
+      } catch (e) {
+        console.error("vox: the container couldn't be stopped:", e);
+      } finally {
+        // a new start begins with the next request
+        this.generation++;
+        this.ready = undefined;
+        this.settled = false;
+        this.replacing = undefined;
+      }
+    })();
+    return this.replacing;
   }
 
   /** While world sockets are open, keep the container from its idle stop. */
@@ -158,7 +250,7 @@ export class VoxServers extends DurableObject<ContainerEnv> {
       try {
         c.start({
           image: c.images.vox,
-          instance: "basic",
+          instance: INSTANCE,
           enableInternet: true, // R2, and Steam and Discord for sign-in
           entrypoint: ["/usr/bin/tini", "--", "/opt/vox/bin/start.sh"],
           env,
