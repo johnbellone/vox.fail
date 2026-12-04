@@ -151,19 +151,8 @@ export class VoxServers extends DurableObject<ContainerEnv> {
     if (this.replacing) return this.replacing;
     console.error("vox: the servers stopped answering; the container is replaced");
     this.replacing = (async () => {
-      const c = this.ctx.container;
       try {
-        if (c?.running) {
-          try {
-            c.signal(15);
-          } catch {
-            // already stopping
-          }
-          await within(c.monitor().catch(() => {}), TERM_MS);
-          if (c.running) await c.destroy("the servers stopped answering");
-        }
-      } catch (e) {
-        console.error("vox: the container couldn't be stopped:", e);
+        await this.stop();
       } finally {
         // a new start begins with the next request
         this.generation++;
@@ -173,6 +162,23 @@ export class VoxServers extends DurableObject<ContainerEnv> {
       }
     })();
     return this.replacing;
+  }
+
+  /** SIGTERM, up to TERM_MS for the servers to save and exit, then a forced stop. */
+  private async stop(): Promise<void> {
+    const c = this.ctx.container;
+    try {
+      if (!c?.running) return;
+      try {
+        c.signal(15);
+      } catch {
+        // already stopping
+      }
+      await within(c.monitor().catch(() => {}), TERM_MS);
+      if (c.running) await c.destroy("the servers stopped answering");
+    } catch (e) {
+      console.error("vox: the container couldn't be stopped:", e);
+    }
   }
 
   /** While world sockets are open, keep the container from its idle stop. */
@@ -241,6 +247,8 @@ export class VoxServers extends DurableObject<ContainerEnv> {
   private async start(gen: number): Promise<void> {
     const c = this.ctx.container!;
     const began = Date.now();
+    // a container this start did not begin was adopted (after a deploy, say): it may be hung
+    const adopted = c.running;
     if (!c.running) {
       const env: Record<string, string> = {};
       for (const k of CONTAINER_ENV) {
@@ -279,14 +287,24 @@ export class VoxServers extends DurableObject<ContainerEnv> {
     for (const port of [DIRECTORY, HOST]) {
       for (;;) {
         try {
-          const r = await c.getTcpPort(port).fetch("http://container/");
-          if (r.status < 500) break;
+          // time-limited: a hung server accepts the connection and never answers
+          const r = await within(c.getTcpPort(port).fetch("http://container/"), PROBE_MS);
+          if (r && r.status < 500) break;
         } catch {
           // not listening yet
         }
         const waited = Date.now() - began;
         if (!c.running && waited > BOOT_MS) throw new Error("the container stopped while starting");
-        if (waited > READY_MS) throw new Error(`port ${port} didn't answer within ${READY_MS / 1000} s`);
+        if (waited > READY_MS) {
+          // an adopted container that runs but doesn't answer (hung) would be adopted again by
+          // every request: stop it, so the next starts afresh. One this start began is left to
+          // finish a slow restore, as before
+          if (adopted) {
+            console.error(`vox: port ${port} didn't answer within ${READY_MS / 1000} s; the container is stopped`);
+            await this.stop();
+          }
+          throw new Error(`port ${port} didn't answer within ${READY_MS / 1000} s`);
+        }
         await new Promise((r) => setTimeout(r, 500));
       }
     }
