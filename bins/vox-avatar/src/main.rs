@@ -76,7 +76,7 @@ use bevy::{
     window::CompositeAlphaMode,
     world_serialization::{WorldAssetRoot, WorldInstanceReady},
 };
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::HostTrait;
 
 use audio::*;
 use camera::*;
