@@ -25,6 +25,7 @@ pub mod ghost;
 pub mod node;
 pub mod pick;
 pub mod slice;
+pub mod trigger;
 pub mod undo;
 pub mod view;
 
@@ -336,7 +337,7 @@ impl Plugin for EditorPlugin {
             // the Box tool takes the click (its press is `pointer_claimed`-checked), so it runs after the controls
             .add_systems(Update, fill::box_tool.after(EditorSystems).after(crate::client::controls))
             .add_systems(Update, ghost::ghost.after(EditorSystems).after(crate::client::controls))
-            .add_systems(Update, (node::outlines, node::paint_outlines, node::node_preview).after(EditorSystems));
+            .add_systems(Update, (node::outlines, node::paint_outlines, trigger::outlines, node::node_preview).after(EditorSystems));
     }
 }
 

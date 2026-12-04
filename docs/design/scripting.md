@@ -800,6 +800,10 @@ clocks, wasm-safe, tested in `vox-core`. `check_batch(auth, &[Action], ctx)` run
 call's actions with the overlay of the earlier ones (two phases, above). The server applies what
 passes.
 
+### Editor panel (as built)
+
+The editor's Scripts panel (Advanced, editors only) holds a script's source; Check and keep sends it, and the world compiles and keeps it under its hash (the page hears the hash, or the refusal's reason). That is the only check: the script is not run, and a dry run is not in this version. The Add trigger form makes a box or timer trigger from typed corners (or the pointer's picked block), its events, a kept script's hash, a function and JSON parameters, checked with the caps of `Trigger::validate`. A selected trigger opens its inspector, where the author can pause, resume or remove it (pausing is allowed to any editor, as the world's rules say), and its box is drawn in edit mode (`vox-world::editor::trigger`).
+
 ### The definition file
 
 `data/scripting/vox.d.luau` declares `vox`, `Cell`, `Vec3`, `Player`, `PropInfo`, `Event`, `Ctx`

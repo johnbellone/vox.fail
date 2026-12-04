@@ -124,6 +124,175 @@ export interface BiomePaint {
   biome: string;
 }
 
+/** Most characters in a trigger's name (`MAX_NAME`, as the other names). */
+export const MAX_TRIGGER_NAME = 32;
+/** Most bytes in a trigger's function name (`MAX_FUNC`): a Luau name of letters, digits and `_`. */
+export const MAX_FUNC = 32;
+/** Most bytes of a trigger's parameters, JSON text (`MAX_PARAMS`). */
+export const MAX_PARAMS = 4096;
+/** Deepest a trigger's parameters may nest, the outer object counting 1 (`MAX_PARAMS_DEPTH`). */
+export const MAX_PARAMS_DEPTH = 8;
+/** Most characters in the reason a trigger was switched off (`MAX_OFF`). */
+export const MAX_OFF = 160;
+/** How far from the origin a box corner may be, in blocks (`MAX_TRIGGER_COORD`, 2^20). */
+export const MAX_TRIGGER_COORD = 2 ** 20;
+/** Most cells along one side of a box watch (`MAX_BOX_SIDE`). */
+export const MAX_BOX_SIDE = 64;
+/** Longest a timer waits, in seconds (`MAX_EVERY_S`). */
+export const MAX_EVERY_S = 3600;
+
+/** What a trigger watches (`vox-core::trigger::Watch`, externally tagged). A box is whole cells,
+ *  inclusive; a prop is a placed prop's entity number; a channel is 0 to 65535; a timer waits
+ *  `every_s` seconds. */
+export type Watch =
+  | { Box: { min: [number, number, number]; max: [number, number, number] } }
+  | { Prop: { prop: number } }
+  | { Channel: { channel: number } }
+  | { Timer: { every_s: number } };
+
+/** What makes a trigger run (`vox-core::trigger::On`, a unit variant per name). */
+export type On = "Enter" | "Leave" | "Use" | "State" | "Signal" | "Tick";
+
+/** A script trigger (`vox-core::trigger::Trigger`). `script` is the script's hash as 16 bytes;
+ *  `params` is a JSON object as text; `owner` is set by the server (the page sends back what it
+ *  read); `off` is the reason the runtime switched it off, null while it is on. */
+export interface Trigger {
+  name: string;
+  watch: Watch;
+  on: On[];
+  script: number[];
+  func: string;
+  params: string;
+  owner: number | null;
+  enabled: boolean;
+  off: string | null;
+}
+
+/** The events a watch may listen to (`Watch::allows`). */
+export function watchAllows(w: Watch, on: On): boolean {
+  if ("Box" in w) return on === "Enter" || on === "Leave";
+  if ("Prop" in w) return on === "Use" || on === "State";
+  if ("Channel" in w) return on === "Signal";
+  return on === "Tick";
+}
+
+/** The first reason a trigger breaks `Trigger::validate`'s checks (caps, the watch's box or timer,
+ *  the events against the watch), or null when it passes. The form and the guard both use it. */
+export function triggerProblem(t: Trigger): string | null {
+  const bytes = (s: string) => new TextEncoder().encode(s).length;
+  if ([...t.name].length > MAX_TRIGGER_NAME) return `A name is at most ${MAX_TRIGGER_NAME} characters.`;
+  if (/\p{Cc}/u.test(t.name)) return "A name has no control characters.";
+  if (bytes(t.func) > MAX_FUNC || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(t.func)) {
+    return `The function name is a Luau name: letters, digits and _, at most ${MAX_FUNC}.`;
+  }
+  if (bytes(t.params) > MAX_PARAMS) return `The parameters are at most ${MAX_PARAMS} bytes.`;
+  let params: unknown;
+  try {
+    params = JSON.parse(t.params);
+  } catch {
+    return "The parameters are JSON text.";
+  }
+  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+    return "The parameters are a JSON object.";
+  }
+  if (jsonDepth(params) > MAX_PARAMS_DEPTH) return `The parameters nest at most ${MAX_PARAMS_DEPTH} deep.`;
+  if (t.off !== null && ([...t.off].length > MAX_OFF || /\p{Cc}/u.test(t.off))) {
+    return `The reason is at most ${MAX_OFF} characters, with no control characters.`;
+  }
+  if (t.enabled && t.off !== null) return "A trigger that is on has no reason it is off.";
+  const w = t.watch;
+  if ("Box" in w) {
+    const { min, max } = w.Box;
+    if (![...min, ...max].every((c) => Number.isSafeInteger(c) && Math.abs(c) <= MAX_TRIGGER_COORD)) {
+      return "The box's corners are whole blocks, at most 2^20 from the origin.";
+    }
+    for (let i = 0; i < 3; i++) {
+      if (min[i]! > max[i]!) return "The box's low corner is past its high corner.";
+      const side = max[i]! - min[i]! + 1;
+      if (side < 1 || side > MAX_BOX_SIDE) return `Each side of a box is 1 to ${MAX_BOX_SIDE} blocks.`;
+    }
+  } else if ("Timer" in w) {
+    const e = w.Timer.every_s;
+    if (!Number.isInteger(e) || e < 1 || e > MAX_EVERY_S) return `A timer waits 1 to ${MAX_EVERY_S} seconds.`;
+  } else if ("Channel" in w) {
+    const c = w.Channel.channel;
+    if (!Number.isInteger(c) || c < 0 || c > 0xffff) return "A channel is a number from 0 to 65535.";
+  }
+  if (t.on.length === 0) return "A trigger listens to at least one event.";
+  for (let i = 0; i < t.on.length; i++) {
+    const on = t.on[i]!;
+    if (!watchAllows(w, on)) return `This watch does not listen to ${on}.`;
+    if (t.on.indexOf(on) !== i) return `${on} is listed twice.`;
+  }
+  return null;
+}
+
+/** How deeply parsed JSON nests: a scalar is 0, an array or object one more than its deepest child. */
+function jsonDepth(v: unknown): number {
+  if (typeof v !== "object" || v === null) return 0;
+  const kids = Object.values(v);
+  return 1 + kids.reduce((m, k) => Math.max(m, jsonDepth(k)), 0);
+}
+
+const isTriggerWatch = (v: unknown): v is Watch => {
+  const t = tagged(v);
+  if (!t) return false;
+  const [tag, body] = t;
+  switch (tag) {
+    case "Box":
+      return exact(body, ["min", "max"]) && isIntVec3(body.min) && isIntVec3(body.max);
+    case "Prop":
+      return exact(body, ["prop"]) && isU32(body.prop);
+    case "Channel":
+      return exact(body, ["channel"]) && isU16(body.channel);
+    case "Timer":
+      return exact(body, ["every_s"]) && isU16(body.every_s);
+    default:
+      return false;
+  }
+};
+
+const ON_NAMES: readonly On[] = ["Enter", "Leave", "Use", "State", "Signal", "Tick"];
+
+/** A trigger as a component carries it: exactly its fields, and `triggerProblem` passes. */
+function isTrigger(v: unknown): v is Trigger {
+  return (
+    exact(v, ["name", "watch", "on", "script", "func", "params", "owner", "enabled", "off"]) &&
+    isStr(v.name) &&
+    isTriggerWatch(v.watch) &&
+    Array.isArray(v.on) &&
+    v.on.every((o) => ON_NAMES.includes(o as On)) &&
+    isPropBytes(v.script) &&
+    isStr(v.func) &&
+    isStr(v.params) &&
+    isOpt(v.owner, isU64) &&
+    typeof v.enabled === "boolean" &&
+    isOpt(v.off, isStr) &&
+    triggerProblem(v as unknown as Trigger) === null
+  );
+}
+
+/** Reads a trigger from an event, or null when a field is missing or the trigger breaks its checks. */
+function readTrigger(v: unknown): Trigger | null {
+  if (!has(v, ["name", "watch", "on", "script", "func", "params", "owner", "enabled", "off"])) return null;
+  const owner = isU64(v.owner) ? v.owner : null;
+  const t: Trigger = {
+    name: v.name as string,
+    watch: v.watch as Watch,
+    on: v.on as On[],
+    script: v.script as number[],
+    func: v.func as string,
+    params: v.params as string,
+    owner,
+    enabled: v.enabled as boolean,
+    off: (v.off as string | null) ?? null,
+  };
+  return isTriggerWatch(t.watch) && Array.isArray(t.on) && isPropBytes(t.script) && isStr(t.name) && isStr(t.func) &&
+    isStr(t.params) && typeof t.enabled === "boolean" && isOpt(t.off, isStr) && triggerProblem(t) === null
+    ? t
+    : null;
+}
+
 /** One entity's data (`vox-core::entity::Component`, externally tagged). */
 export type Component =
   | { Portal: Portal }
@@ -132,7 +301,21 @@ export type Component =
   | { Settings: Settings }
   | { Prop: Prop }
   | { Node: Node }
-  | { BiomePaint: BiomePaint };
+  | { BiomePaint: BiomePaint }
+  | { Trigger: Trigger };
+
+/** Most bytes a command may be as JSON text (`vox-world::editor::bridge::MAX_COMMAND_BYTES`). The
+ *  bridge refuses a bigger one before it reads it, with a refusal that has no ref. */
+export const MAX_COMMAND_BYTES = 64 * 1024;
+
+/** Most bytes of a script's source the page accepts. The command is JSON, so its escapes (new lines,
+ *  tabs, quotes) make it longer; `scriptProblem` measures the whole command against MAX_COMMAND_BYTES too. */
+export const MAX_SCRIPT_SOURCE = 60 * 1024;
+
+/** The UTF-8 bytes of a command as `sendCommand` sends it (its JSON text). */
+export function commandBytes(c: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(c)).length;
+}
 
 /** What the page asks the editor to do (`vox-world::editor::bridge::Command`). */
 export type Command =
@@ -152,7 +335,8 @@ export type Command =
   | { type: "slice"; top: number | null }
   | { type: "view"; mode: ViewChoice }
   | { type: "play"; on: boolean }
-  | { type: "fill"; ref?: number | null };
+  | { type: "fill"; ref?: number | null }
+  | { type: "put_script"; source: string };
 
 /** One entity's change: its new component, or null when it was removed. */
 export interface Change {
@@ -207,7 +391,11 @@ export type Event =
       undo_takes_back: boolean;
       redo_buys: boolean;
       redo_takes_back: boolean;
-    };
+    }
+  /** the world kept the script the page sent, by its hash (32 hex characters) */
+  | { type: "script_done"; hash: string }
+  /** the world did not keep the script: the reason's name and its sentence */
+  | { type: "script_refused"; why: string; message: string };
 
 type Obj = Record<string, unknown>;
 
@@ -392,6 +580,8 @@ export function isComponent(v: unknown): v is Component {
       return isNode(body);
     case "BiomePaint":
       return exact(body, ["at", "size", "biome"]) && biomePaintOk(body);
+    case "Trigger":
+      return isTrigger(body);
     default:
       return false;
   }
@@ -400,7 +590,7 @@ export function isComponent(v: unknown): v is Component {
 /** The tags a destination may have, in the order an event is read: the first present wins. */
 const DEST_TAGS = ["Here", "World", "Pair", "Dungeon", "Url"] as const;
 /** The tags a component may have, in the order an event is read: the first present wins. */
-const COMPONENT_TAGS = ["Portal", "Spawn", "Objective", "Settings", "Prop", "Node", "BiomePaint"] as const;
+const COMPONENT_TAGS = ["Portal", "Spawn", "Objective", "Settings", "Prop", "Node", "BiomePaint", "Trigger"] as const;
 
 /** Reads a destination from an event: the first known tag in `DEST_TAGS`, with only its known
  *  fields, or null when there is no known tag or that tag's body is malformed. */
@@ -468,6 +658,10 @@ export function readComponent(v: unknown): Component | null {
       return has(body, ["at", "size", "biome"]) && biomePaintOk(body)
         ? { BiomePaint: { at: [body.at[0], body.at[1]], size: [body.size[0], body.size[1]], biome: body.biome } }
         : null;
+    case "Trigger": {
+      const trigger = readTrigger(body);
+      return trigger ? { Trigger: trigger } : null;
+    }
   }
 }
 
@@ -545,6 +739,13 @@ export function isCommand(v: unknown): v is Command {
       return exact(v, ["type", "on"]) && typeof v.on === "boolean";
     case "fill":
       return exactOr(v, ["type"], ["ref"]) && isRef(v.ref);
+    case "put_script":
+      return (
+        exact(v, ["type", "source"]) &&
+        isStr(v.source) &&
+        new TextEncoder().encode(v.source).length <= MAX_SCRIPT_SOURCE &&
+        commandBytes(v) <= MAX_COMMAND_BYTES
+      );
     default:
       return false;
   }
@@ -646,6 +847,12 @@ export function readEvent(v: unknown): Event | null {
             redo_buys: v.redo_buys,
             redo_takes_back: v.redo_takes_back,
           }
+        : null;
+    case "script_done":
+      return has(v, ["hash"]) && isPropHash(v.hash) ? { type: "script_done", hash: v.hash } : null;
+    case "script_refused":
+      return has(v, ["why", "message"]) && isStr(v.why) && isStr(v.message)
+        ? { type: "script_refused", why: v.why, message: v.message }
         : null;
     default:
       return null;

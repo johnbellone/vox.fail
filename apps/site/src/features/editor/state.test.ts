@@ -30,7 +30,7 @@ import {
   toolStateOf,
   viewCommand,
 } from "./state";
-import type { Node } from "../../game/editor";
+import type { Node, Trigger } from "../../game/editor";
 import { biomeFormOf, biomeName, biomePaintOf, newBiomeFormOf, newNodeFormOf, nodeFormOf, nodeOf, recipeProblem } from "./state";
 import type { Item } from "../../api/types";
 import {
@@ -782,6 +782,27 @@ describe("node forms", () => {
 
   test("a node's label is its kind", () => {
     expect(labelOf({ entity: 1, seq: 1, component: { Node: node } })).toBe("house (node)");
+  });
+
+  test("a trigger's label is its name, and triggers sort after the other kinds", () => {
+    const trigger: Trigger = {
+      name: "gate",
+      watch: { Box: { min: [0, 0, 0], max: [1, 1, 1] } },
+      on: ["Enter"],
+      script: new Array<number>(16).fill(0),
+      func: "on_event",
+      params: "{}",
+      owner: null,
+      enabled: true,
+      off: null,
+    };
+    expect(labelOf({ entity: 1, seq: 1, component: { Trigger: trigger } })).toBe('Trigger "gate"');
+    const e = applyChanges(cleared(), [
+      { entity: 5, seq: 1, component: { Trigger: trigger } },
+      { entity: 9, seq: 1, component: { Settings: { json: "{}" } } },
+      { entity: 2, seq: 1, component: { Spawn: { at: [0, 0, 0], yaw: 0 } } },
+    ]);
+    expect(sortedRows(e).map((r) => r.entity)).toEqual([2, 9, 5]);
   });
 });
 

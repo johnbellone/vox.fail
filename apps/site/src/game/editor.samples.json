@@ -239,6 +239,60 @@
     {
       "ref": null,
       "type": "fill"
+    },
+    {
+      "component": {
+        "Trigger": {
+          "enabled": true,
+          "func": "on_enter",
+          "name": "gate",
+          "off": null,
+          "on": [
+            "Enter",
+            "Leave"
+          ],
+          "owner": null,
+          "params": "{\"door\":\"north\"}",
+          "script": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16
+          ],
+          "watch": {
+            "Box": {
+              "max": [
+                3,
+                1,
+                3
+              ],
+              "min": [
+                0,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      },
+      "ref": 6,
+      "type": "create"
+    },
+    {
+      "source": "vox.log('hi')\n",
+      "type": "put_script"
     }
   ],
   "events": [
@@ -288,6 +342,56 @@
           "component": null,
           "entity": 4,
           "seq": 13
+        },
+        {
+          "component": {
+            "Trigger": {
+              "enabled": true,
+              "func": "on_enter",
+              "name": "gate",
+              "off": null,
+              "on": [
+                "Enter",
+                "Leave"
+              ],
+              "owner": null,
+              "params": "{\"door\":\"north\"}",
+              "script": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16
+              ],
+              "watch": {
+                "Box": {
+                  "max": [
+                    3,
+                    1,
+                    3
+                  ],
+                  "min": [
+                    0,
+                    0,
+                    0
+                  ]
+                }
+              }
+            }
+          },
+          "entity": 5,
+          "seq": 14
         }
       ],
       "type": "entities"
@@ -319,6 +423,15 @@
       "ref": 2,
       "seq": 13,
       "type": "done"
+    },
+    {
+      "hash": "0102030405060708090a0b0c0d0e0f10",
+      "type": "script_done"
+    },
+    {
+      "message": "that's not yours",
+      "type": "script_refused",
+      "why": "NotYours"
     },
     {
       "at": [

@@ -318,12 +318,13 @@ export function labelOf(row: Row, catalogue: readonly PropEntry[] = []): string 
   if ("BiomePaint" in c) return `${biomeName(c.BiomePaint.biome)} (painted biome)`;
   if ("Objective" in c) return `Objective "${c.Objective.name}"`;
   if ("Spawn" in c) return "Spawn";
+  if ("Trigger" in c) return `Trigger "${c.Trigger.name}"`;
   return "Settings";
 }
 
 /** Sorts rows by kind, then by entity id, so the list keeps its order between batches. */
 export function sortedRows(entities: Entities): Row[] {
-  const order = ["Portal", "Prop", "Objective", "Spawn", "Settings", "Node", "BiomePaint"];
+  const order = ["Portal", "Prop", "Objective", "Spawn", "Settings", "Node", "BiomePaint", "Trigger"];
   return [...entities.rows.values()].sort(
     (a, b) => order.indexOf(kindOf(a.component)) - order.indexOf(kindOf(b.component)) || a.entity - b.entity,
   );

@@ -307,11 +307,27 @@ pub fn event_json(e: &Event) -> String {
 mod tests {
     use super::*;
     use vox_core::entity::{Dest, EntityWhy, Portal};
+    use vox_core::trigger::{On, Trigger, Watch};
 
     const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/site/src/game/editor.samples.json");
 
     /// A catalogue prop's hash for the samples: 0102...10 in hex.
     const SAMPLE_PROP: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+    /// A script trigger watching a box, as the trigger form makes it (its script is the sample hash).
+    fn sample_trigger() -> Component {
+        Component::Trigger(Trigger {
+            name: "gate".into(),
+            watch: Watch::Box { min: [0, 0, 0], max: [3, 1, 3] },
+            on: vec![On::Enter, On::Leave],
+            script: SAMPLE_PROP,
+            func: "on_enter".into(),
+            params: r#"{"door":"north"}"#.into(),
+            owner: None,
+            enabled: true,
+            off: None,
+        })
+    }
 
     /// The yard's `void` doorway, as its level file has it.
     fn yard_portal() -> Component {
@@ -359,6 +375,8 @@ mod tests {
             Command::Play { on: true },
             Command::Fill { r#ref: Some(5) },
             Command::Fill { r#ref: None },
+            Command::Create { component: sample_trigger(), r#ref: Some(6) },
+            Command::PutScript { source: "vox.log('hi')\n".into() },
         ]
     }
 
@@ -369,6 +387,7 @@ mod tests {
                 changes: vec![
                     Change { entity: 3, seq: 12, component: Some(yard_portal()) },
                     Change { entity: 4, seq: 13, component: None },
+                    Change { entity: 5, seq: 14, component: Some(sample_trigger()) },
                 ],
             },
             Event::Selected { entity: Some(3) },
@@ -376,6 +395,8 @@ mod tests {
             Event::Refused { id: 7, r#ref: Some(2), why: "TooFar".into(), text: "that's out of reach".into() },
             Event::Refused { id: 0, r#ref: None, why: "NotYet".into(), text: "build is not in the editor yet".into() },
             Event::Done { r#ref: 2, entity: 3, seq: 13 },
+            Event::ScriptDone { hash: SAMPLE_PROP },
+            Event::ScriptRefused { why: "NotYours".into(), message: "that's not yours".into() },
             Event::PropSpot { prop: SAMPLE_PROP, at: [25, 30, -12], yaw: 3 },
             Event::Picked { cell: [1, -2, 30] },
             Event::Spot { at: [4.5, 3.0, -2.5], axis: Axis::X, size: [4.0, 6.0] },

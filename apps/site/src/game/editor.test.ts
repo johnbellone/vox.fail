@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BIOME_IDS, type Component, type Event, isCommand, isComponent, isEvent, onEvent, readComponent, readEvent } from "./editor";
+import { BIOME_IDS, type Component, type Event, isCommand, isComponent, isEvent, onEvent, readComponent, readEvent, type Trigger } from "./editor";
 
 const samples = JSON.parse(readFileSync(new URL("./editor.samples.json", import.meta.url), "utf8")) as {
   commands: unknown[];
@@ -24,10 +24,10 @@ describe("editor samples", () => {
   test("the samples cover every command and event type", () => {
     const types = (xs: unknown[]) => new Set(xs.map((x) => (x as { type: string }).type));
     expect([...types(samples.commands)].sort()).toEqual(
-      ["block", "brush", "build", "create", "fill", "fill_mode", "fly_to", "play", "prop", "redo", "remove", "select", "set", "slice", "tool", "undo", "view"],
+      ["block", "brush", "build", "create", "fill", "fill_mode", "fly_to", "play", "prop", "put_script", "redo", "remove", "select", "set", "slice", "tool", "undo", "view"],
     );
     expect([...types(samples.events)].sort()).toEqual(
-      ["box", "done", "entities", "fill_done", "here", "history", "link", "no_box", "node_preview", "picked", "play", "prop_spot", "ready", "refused", "rights", "selected", "slice", "spot", "view"],
+      ["box", "done", "entities", "fill_done", "here", "history", "link", "no_box", "node_preview", "picked", "play", "prop_spot", "ready", "refused", "rights", "script_done", "script_refused", "selected", "slice", "spot", "view"],
     );
   });
 
@@ -454,3 +454,49 @@ describe("painted biomes", () => {
     }
   });
 });
+
+describe("trigger components", () => {
+  const trigger = (samples.commands.find((c) => "Trigger" in ((c as { component?: object }).component ?? {})) as {
+    component: { Trigger: Trigger };
+  }).component.Trigger;
+
+  test("a trigger is a component, and its checks are the bridge's", () => {
+    const c = { Trigger: trigger } as Component;
+    expect(isComponent(c)).toBe(true);
+    expect(isComponent({ Trigger: { ...trigger, name: "x".repeat(33) } })).toBe(false);
+    expect(isComponent({ Trigger: { ...trigger, on: ["Tick"] } })).toBe(false);
+    expect(isComponent({ Trigger: { ...trigger, extra: 1 } })).toBe(false);
+  });
+
+  test("a trigger change in an entities batch is read; a bad one is filtered out", () => {
+    const change = (c: unknown) => readEvent({ type: "entities", changes: [{ entity: 5, seq: 14, component: c }] });
+    const ok = change({ Trigger: { ...trigger, owner: 9, off: null } });
+    expect(ok).toEqual({ type: "entities", changes: [{ entity: 5, seq: 14, component: { Trigger: { ...trigger, owner: 9, off: null } } }] });
+    expect(change({ Trigger: { ...trigger, watch: { Timer: { every_s: 0 } } } })).toEqual({ type: "entities", changes: [] });
+  });
+
+  test("a script upload is a command, and its source is capped in bytes", () => {
+    expect(isCommand({ type: "put_script", source: "vox.log('hi')" })).toBe(true);
+    expect(isCommand({ type: "put_script", source: "a".repeat(60 * 1024) })).toBe(true);
+    expect(isCommand({ type: "put_script", source: "a".repeat(60 * 1024 + 1) })).toBe(false);
+    // each new line is two bytes in the JSON the bridge reads, so 40 KiB of them is over its 64 KiB
+    expect(isCommand({ type: "put_script", source: "\n".repeat(20 * 1024) })).toBe(true);
+    expect(isCommand({ type: "put_script", source: "\n".repeat(40 * 1024) })).toBe(false);
+    expect(isCommand({ type: "put_script", source: "x", extra: 1 })).toBe(false);
+  });
+
+  test("a script result is read: a 32-hex hash, and a refusal's two sentences", () => {
+    expect(readEvent({ type: "script_done", hash: "0102030405060708090a0b0c0d0e0f10" })).toEqual({
+      type: "script_done",
+      hash: "0102030405060708090a0b0c0d0e0f10",
+    });
+    expect(readEvent({ type: "script_done", hash: "nope" })).toBeNull();
+    expect(readEvent({ type: "script_refused", why: "Invalid", message: "it doesn't compile" })).toEqual({
+      type: "script_refused",
+      why: "Invalid",
+      message: "it doesn't compile",
+    });
+    expect(readEvent({ type: "script_refused", why: "Invalid" })).toBeNull();
+  });
+});
+
