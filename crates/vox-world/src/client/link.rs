@@ -40,17 +40,24 @@ pub(super) fn url_host(url: &str) -> String {
     .to_ascii_lowercase()
 }
 
-pub fn ws_url(url: &str) -> String {
-    let u = url.trim().trim_end_matches('/');
-    let u = if let Some(r) = u.strip_prefix("http://") {
+/// The websocket form of an address: `http://` becomes `ws://`, `https://` becomes `wss://`, an
+/// existing `ws://` or `wss://` stays as it is, and a bare host gets `ws://`. Nothing is trimmed;
+/// the caller does that. Shared by the game and the avatar app, so the rewrite lives in one place
+/// (vox-link is native-only and this runs in the browser too).
+pub fn ws_scheme(url: &str) -> String {
+    if let Some(r) = url.strip_prefix("http://") {
         format!("ws://{r}")
-    } else if let Some(r) = u.strip_prefix("https://") {
+    } else if let Some(r) = url.strip_prefix("https://") {
         format!("wss://{r}")
-    } else if u.starts_with("ws://") || u.starts_with("wss://") {
-        u.to_string()
+    } else if url.starts_with("ws://") || url.starts_with("wss://") {
+        url.to_string()
     } else {
-        format!("ws://{u}")
-    };
+        format!("ws://{url}")
+    }
+}
+
+pub fn ws_url(url: &str) -> String {
+    let u = ws_scheme(url.trim().trim_end_matches('/'));
     if u.ends_with("/ws") { u } else { format!("{u}/ws") }
 }
 
@@ -89,5 +96,21 @@ mod tests {
         assert_eq!(portal_url(Some("wss://vox.fail/w/7780/ws"), ":7781"), "wss://vox.fail/w/7781/ws");
         // a plain path is still a path on the same host
         assert_eq!(portal_url(Some("wss://vox.fail/w/atlas-home-39-154/ws"), "/yard/ws"), "wss://vox.fail/yard/ws");
+    }
+
+    #[test]
+    fn ws_scheme_takes_the_five_forms() {
+        assert_eq!(ws_scheme("http://relay.example:7779"), "ws://relay.example:7779");
+        assert_eq!(ws_scheme("https://relay.example"), "wss://relay.example");
+        assert_eq!(ws_scheme("ws://127.0.0.1:7780/ws"), "ws://127.0.0.1:7780/ws");
+        assert_eq!(ws_scheme("wss://vox.fail/w/7780/ws"), "wss://vox.fail/w/7780/ws");
+        assert_eq!(ws_scheme("relay.example:7779"), "ws://relay.example:7779");
+    }
+
+    #[test]
+    fn ws_url_adds_the_path_after_the_scheme() {
+        assert_eq!(ws_url("http://h:7780/"), "ws://h:7780/ws");
+        assert_eq!(ws_url("  https://w.example/ "), "wss://w.example/ws");
+        assert_eq!(ws_url("ws://h:7780/ws"), "ws://h:7780/ws");
     }
 }

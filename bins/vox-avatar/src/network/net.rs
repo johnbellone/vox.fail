@@ -236,14 +236,7 @@ impl Net {
 // The network thread
 
 fn ws_url(relay: &str, path: &str) -> String {
-    let base = if let Some(r) = relay.strip_prefix("https://") {
-        format!("wss://{r}")
-    } else if let Some(r) = relay.strip_prefix("http://") {
-        format!("ws://{r}")
-    } else {
-        format!("ws://{relay}")
-    };
-    format!("{base}{path}")
+    format!("{}{path}", vox_world::client::ws_scheme(relay))
 }
 
 fn create_session(relay: &str, title: &str) -> Result<(String, String, String), String> {
