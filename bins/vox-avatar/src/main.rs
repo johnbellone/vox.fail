@@ -295,16 +295,10 @@ impl Avatar {
 /// (an installed copy keeps assets beside the exe; a build in target/ finds the repository).
 fn asset_base() -> std::path::PathBuf {
     let cwd = std::env::current_dir().unwrap_or_default();
-    if cwd.join(MODELS_DIR).is_dir() {
-        return cwd;
-    }
     let exe = std::env::current_exe().ok();
-    let found = exe
-        .iter()
-        .flat_map(|p| p.ancestors().skip(1).take(8))
-        .find(|d| d.join(MODELS_DIR).is_dir())
-        .map(|d| d.to_path_buf());
-    found.or_else(|| exe.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()))).unwrap_or(cwd)
+    vox_world::files::find_root(|d| d.join(MODELS_DIR).is_dir(), 8)
+        .or_else(|| exe.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())))
+        .unwrap_or(cwd)
 }
 
 fn find_models() -> Vec<(String, String)> {

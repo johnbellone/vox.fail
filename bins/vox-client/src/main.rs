@@ -292,19 +292,16 @@ fn tile_decodes(bytes: &[u8]) -> bool {
     r.next_frame(&mut buf).is_ok()
 }
 
-/// The folder holding data/ and assets/: here, or above the executable.
+/// The folder holding data/ and assets/: here, or above the executable. The browser has no disk,
+/// so there it is the working folder, as the search would find it anyway.
 fn find_root() -> PathBuf {
-    let mut tries = vec![PathBuf::from(".")];
-    if let Ok(exe) = std::env::current_exe() {
-        for dir in exe.ancestors().skip(1).take(4) {
-            tries.push(dir.to_path_buf());
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        vox_world::files::find_root(|p| p.join("data/blocks.json").exists() && p.join("assets").is_dir(), 4)
+            .unwrap_or_else(|| PathBuf::from("."))
     }
-    tries
-        .into_iter()
-        .find(|p| p.join("data/blocks.json").exists() && p.join("assets").is_dir())
-        .map(|p| p.canonicalize().unwrap_or(p))
-        .unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(target_arch = "wasm32")]
+    PathBuf::from(".")
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

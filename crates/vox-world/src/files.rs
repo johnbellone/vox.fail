@@ -44,6 +44,38 @@ pub fn set_base(p: PathBuf) {
     let _ = BASE.set(p);
 }
 
+/// The folder that holds the game's files (`data/`, `assets/`): the first of the working folder and
+/// the executable's `exe_levels` nearest folders (its own folder, then the ones above it) that
+/// `marker` accepts, made absolute. `None` if none does. The browser has no disk, so it has no search.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn find_root(marker: impl Fn(&Path) -> bool, exe_levels: usize) -> Option<PathBuf> {
+    let mut tries = vec![PathBuf::from(".")];
+    if let Ok(exe) = std::env::current_exe() {
+        // skip(1): the first ancestor is the executable's own path, a file, not a folder
+        tries.extend(exe.ancestors().skip(1).take(exe_levels).map(Path::to_path_buf));
+    }
+    first_root(tries, marker)
+}
+
+/// The first of `tries` that `marker` accepts, made absolute, so that a log shows the real folder.
+/// Split out of [`find_root`] so that the search can be tested on a temporary tree.
+#[cfg(not(target_arch = "wasm32"))]
+fn first_root(tries: Vec<PathBuf>, marker: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    tries.into_iter().find(|p| marker(p)).map(|p| plain(p.canonicalize().unwrap_or(p)))
+}
+
+/// `canonicalize` on Windows gives a verbatim path (`\\?\C:\…`); the avatar hands its root to
+/// native code (the speech model) and Bevy as text, so a drive path loses the prefix. A verbatim
+/// UNC path (`\\?\UNC\…`) is left as it is.
+#[cfg(not(target_arch = "wasm32"))]
+fn plain(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with(r"UNC\") && rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
 /// A resource pack's folder and the paths, relative to `assets/`, it replaces. Only those paths are
 /// served from it: the folder's other contents are never looked at.
 #[derive(Clone, Debug)]
@@ -178,6 +210,62 @@ pub fn want(p: &Path) {
 /// The files asked for since last time (the browser client fetches them).
 pub fn take_wanted() -> Vec<String> {
     WANTED.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| s.into_iter().collect()).unwrap_or_default()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod root_tests {
+    use super::*;
+
+    /// A scratch tree, emptied first: `outer/assets/models` and `outer/inner/deep`.
+    fn tree(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vox-root-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("outer/assets/models")).unwrap();
+        std::fs::create_dir_all(d.join("outer/inner/deep")).unwrap();
+        d
+    }
+
+    fn has_models(d: &Path) -> bool {
+        d.join("assets/models").is_dir()
+    }
+
+    #[test]
+    fn first_root_walks_up_to_the_marked_folder() {
+        let t = tree("up");
+        let tries = vec![t.join("outer/inner/deep"), t.join("outer/inner"), t.join("outer")];
+        assert_eq!(first_root(tries, has_models), Some(t.join("outer").canonicalize().unwrap()));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn first_root_takes_the_nearest_marked_folder() {
+        let t = tree("near");
+        std::fs::create_dir_all(t.join("outer/inner/assets/models")).unwrap();
+        let tries = vec![t.join("outer/inner/deep"), t.join("outer/inner"), t.join("outer")];
+        assert_eq!(first_root(tries, has_models), Some(t.join("outer/inner").canonicalize().unwrap()));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn first_root_is_none_when_no_folder_is_marked() {
+        let t = tree("none");
+        let tries = vec![t.join("outer/inner/deep"), t.join("outer/inner")];
+        assert_eq!(first_root(tries, has_models), None);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_verbatim_drive_path_loses_its_prefix() {
+        assert_eq!(plain(PathBuf::from(r"\\?\C:\Vox")), PathBuf::from(r"C:\Vox"));
+        assert_eq!(plain(PathBuf::from(r"\\?\UNC\srv\share")), PathBuf::from(r"\\?\UNC\srv\share"));
+        assert_eq!(plain(PathBuf::from("/home/vox")), PathBuf::from("/home/vox"));
+    }
+
+    #[test]
+    fn find_root_tries_the_working_folder_first() {
+        assert_eq!(find_root(|d| d == Path::new("."), 0), Path::new(".").canonicalize().ok());
+        assert_eq!(find_root(|_| false, 8), None);
+    }
 }
 
 #[cfg(test)]
