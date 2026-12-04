@@ -45,7 +45,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use vox_core::planet::{PlaceShape, Planet};
 use vox_format::level::Level;
-use vox_server::{Config, Server};
+use vox_server::{Config, FarCache, Server};
 
 mod packs;
 
@@ -134,6 +134,15 @@ pub struct Options {
     pub instances: Option<Instances>,
     /// big maps made of tiles, each tile a world made on its first visit
     pub atlases: Vec<Atlas>,
+}
+
+/// What the operator's support bundle (`GET /api/host/support-bundle`) is built from: the folder
+/// the crash records are in (the host's data folder), the world secret that guards the route, and
+/// the command line this host was started with (its secrets are removed from the bundle).
+pub struct Support {
+    pub data: PathBuf,
+    pub secret: String,
+    pub args: Vec<String>,
 }
 
 /// A big map of tiles (`docs/design/world-network.md`, *The atlas*): tile `(i, j)` is the
@@ -381,6 +390,7 @@ impl HostWays {
                 None => None,
             },
             atlases: h.atlases.upgrade()?,
+            support: None,
         })
     }
 }
@@ -429,9 +439,17 @@ pub struct Host {
     worlds: Arc<RwLock<Worlds>>,
     instances: Option<Arc<Instances>>,
     atlases: Arc<Vec<Atlas>>,
+    support: Option<Arc<Support>>,
 }
 
 impl Host {
+    /// Gives the host its operator's support route (`GET /api/host/support-bundle`), when `support`
+    /// is Some. Set it before [`Host::router`]; the route is not in a router made before.
+    pub fn with_support(mut self, support: Option<Support>) -> Host {
+        self.support = support.map(Arc::new);
+        self
+    }
+
     /// Check the ids and aliases, then start the worlds that start now: all of them without an
     /// idle time, only the `keep` ones with one (the rest start when first asked for, and stop
     /// after the idle time unused). If one can't start, the ones already started are stopped
@@ -469,14 +487,17 @@ impl Host {
             }
         }
         let mut atlases = options.atlases;
+        // one far-tile cache for the whole host: its entries are keyed by planet, so planets never mix
+        let far_cache = FarCache::host();
         for a in &mut atlases {
             a.base.ways = Some(dyn_ways.clone());
+            a.base.far_cache = Some(far_cache.clone());
         }
         let instances = options.instances.map(|mut i| {
             i.base.ways = Some(dyn_ways.clone());
             Arc::new(i)
         });
-        let host = Host { worlds: Arc::new(RwLock::new(worlds)), instances, atlases: Arc::new(atlases) };
+        let host = Host { worlds: Arc::new(RwLock::new(worlds)), instances, atlases: Arc::new(atlases), support: None };
         let _ = ways.host.set(WeakHost {
             worlds: Arc::downgrade(&host.worlds),
             instances: host.instances.as_ref().map(Arc::downgrade),
@@ -511,6 +532,9 @@ impl Host {
         let mut r = Router::new().route("/", get(list)).route("/w/{name}/", get(status)).route("/w/{name}/ws", get(connect)).route("/w/{name}/link", get(link));
         if self.instances.is_some() {
             r = r.route("/api/host/instance", post(make_instance));
+        }
+        if self.support.is_some() {
+            r = r.route("/api/host/support-bundle", get(support_bundle));
         }
         r.with_state(self.clone())
     }
@@ -761,6 +785,32 @@ async fn make_instance(State(host): State<Host>, h: HeaderMap, Json(m): Json<Mak
     Json(serde_json::json!({ "id": m.id, "made": true })).into_response()
 }
 
+/// The operator's support bundle (docs/design/support-bundles.md, step S5): the host's crash
+/// records and its command line with the secrets removed, as a zip. Guarded by the world secret
+/// like the other `/api/host` routes; the edge refuses `/api/host/` from outside. Nothing of a
+/// world's players is in it.
+async fn support_bundle(State(host): State<Host>, h: HeaderMap) -> Response {
+    let Some(sup) = host.support.clone() else { return StatusCode::NOT_FOUND.into_response() };
+    let given = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    if !given.is_some_and(|g| same(g.trim(), &sup.secret)) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // reading the folder is file work: it runs off the async workers
+    let built = tokio::task::spawn_blocking(move || vox_support::server::bundle_bytes(&sup.data, vox_core::wire::PROTOCOL, &sup.args)).await;
+    match built {
+        Ok(Ok(bytes)) => (
+            [(header::CONTENT_TYPE, "application/zip"), (header::CONTENT_DISPOSITION, "attachment; filename=\"vox-host-support.zip\"")],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(e)) => {
+            eprintln!("vox-host: the support bundle could not be made: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 /// Compare two secrets in time that doesn't depend on where they differ.
 fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -779,6 +829,25 @@ mod tests {
         for bad in ["", "Void", "../x", "a/b", "a b", "a~b", &"x".repeat(65)] {
             assert!(!valid_id(bad), "{bad}");
         }
+    }
+
+    /// The tiles of an atlas (and so of a planet) all hold the host's one far-tile cache.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tiles_share_one_far_cache() {
+        const BLOCKS: &str = include_str!("../../../data/blocks.json");
+        let palette = vox_core::palette_names(BLOCKS).unwrap();
+        let dir = std::env::temp_dir().join(format!("vox-host-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = hosted_config(":memory:", palette, BLOCKS, &[], "127.0.0.1:7790").unwrap();
+        let atlas = Atlas { name: "earth".into(), seed: 1, size: [2, 1], base, data: dir.clone(), snapshots: false, planet: None, places: Vec::new(), landing: None, aliases: Vec::new(), keep: false };
+        let options = Options { idle: Some(Duration::from_secs(60)), atlases: vec![atlas], ..Default::default() };
+        let host = Host::start(Vec::new(), options).await.unwrap();
+        let a = host.world_or_tile("atlas-earth-0-0").expect("tile 0,0");
+        let b = host.world_or_tile("atlas-earth-1-0").expect("tile 1,0");
+        let (ca, cb) = (a.cfg.far_cache.as_ref().expect("a cache"), b.cfg.far_cache.as_ref().expect("a cache"));
+        assert!(ca.same_as(cb), "two tiles of one host, one cache");
+        host.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -314,9 +314,10 @@ mod native {
                     fail(&mut d, &mut state, e);
                     false
                 }
-                Status::Ready(name) => {
+                Status::Ready(_) => {
                     if state.status != "On" {
-                        crate::note!("[voice] microphone: {name}");
+                        // the device's name stays out of the log (a bundle may carry it)
+                        crate::note!("[voice] microphone ready");
                         state.status = "On".into();
                     }
                     true

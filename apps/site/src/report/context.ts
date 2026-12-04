@@ -6,6 +6,7 @@
 // id, no address; secrets in the address (sign-in codes, tickets) are cut out.
 
 import { playerPosition } from "../game/wasm";
+import { noteDiagnostic } from "./ring";
 
 declare const __VOX_BUILD__: string | undefined;
 
@@ -71,6 +72,16 @@ export const KINDS: KindInfo[] = [
 export function reportFromSearch(search: string): ReportKind | null {
   const value = new URLSearchParams(search).get("report");
   return KINDS.find((k) => k.value === value)?.value ?? null;
+}
+
+/**
+ * The support bundle a link names (`?support=S-XXXXXXXX`), when it is one the server makes: the
+ * launcher's and the game's "Send" open the form this way with the id of the bundle they sent. The
+ * id is only a name for the report's issue line; the bundle itself is private (docs/help/privacy.md).
+ */
+export function supportFromSearch(search: string): string | null {
+  const value = new URLSearchParams(search).get("support") ?? "";
+  return /^S-[0-9A-HJKMNP-TV-Z]{8}$/.test(value) ? value : null;
 }
 
 export const kindInfo = (k: ReportKind): KindInfo => KINDS.find((i) => i.value === k) ?? KINDS[0]!;
@@ -143,18 +154,46 @@ export const recentErrors = (): string[] => [...errors];
 /** For tests: forget what was noted. */
 export const clearErrors = () => void errors.splice(0);
 
-/** Start keeping console errors, uncaught errors and unhandled rejections (once per page). */
+/**
+ * Start keeping console errors, uncaught errors and unhandled rejections (once per page). The same
+ * lines also go to the diagnostics ring (ring.ts), which a report attaches only when asked. The
+ * browser client's panic text reaches the page this way too: its panic hook writes to the console.
+ */
 export function captureErrors(): void {
   if (capturing || typeof window === "undefined") return;
   capturing = true;
-  const original = console.error.bind(console);
+  const error = console.error.bind(console);
   console.error = (...args: unknown[]) => {
-    noteError(...args);
-    original(...args);
+    quietly(() => noteError(...args));
+    quietly(() => noteDiagnostic("error", ...args));
+    error(...args);
   };
-  window.addEventListener("error", (e) => noteError(e.error ?? e.message));
-  window.addEventListener("unhandledrejection", (e) => noteError("unhandled:", e.reason));
+  const warn = console.warn.bind(console);
+  console.warn = (...args: unknown[]) => {
+    quietly(() => noteDiagnostic("warning", ...args));
+    warn(...args);
+  };
+  window.addEventListener("error", (e) => {
+    quietly(() => noteError(e.error ?? e.message));
+    quietly(() => noteDiagnostic("error", e.error ?? e.message));
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    quietly(() => noteError("unhandled:", e.reason));
+    quietly(() => noteDiagnostic("error", "unhandled:", e.reason));
+  });
 }
+
+/**
+ * Runs a note and drops it if it throws (a value that will not describe itself). The page's own log
+ * call must still run after it: a logging hook that throws would hide the very error it was logging.
+ */
+const quietly = (note: () => void): void => {
+  try {
+    note();
+  } catch {
+    // the line is dropped; the caller's log still runs
+  }
+};
 
 // ---- what the page itself knows (the world on /play and /edit)
 

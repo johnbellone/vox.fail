@@ -76,6 +76,13 @@ impl Decodable for Clip {
     }
 }
 
+/// A `.wav` file's bytes as a [`Clip`], as [`ClipLoader`] reads them (public for tests that check
+/// a sound decodes before it ships: issue #83).
+pub fn clip_from_wav(bytes: &[u8]) -> Result<Clip, String> {
+    let (rate, samples) = avatar_voice::wav::decode_wav_mono(bytes).map_err(|e| e.to_string())?;
+    Ok(Clip { rate, samples: samples.into() })
+}
+
 /// Reads `.wav` files as [`Clip`]s. The asset type picks this loader over the ambience's loop
 /// loader, which reads the same extension.
 #[derive(Default, TypePath)]
@@ -89,8 +96,7 @@ impl AssetLoader for ClipLoader {
     async fn load(&self, reader: &mut dyn Reader, _: &(), _: &mut LoadContext<'_>) -> Result<Clip, std::io::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        let (rate, samples) = avatar_voice::wav::decode_wav_mono(&bytes).map_err(std::io::Error::other)?;
-        Ok(Clip { rate, samples: samples.into() })
+        clip_from_wav(&bytes).map_err(std::io::Error::other)
     }
 
     fn extensions(&self) -> &[&str] {
@@ -161,9 +167,24 @@ pub fn play(mut sounds: ResMut<WorksSounds>, w: Res<WorldClient>, cams: Query<&T
 
 pub struct WorksSoundPlugin;
 
+/// The [`Clip`] asset, its `.wav` loader and its audio source, on their own so the desktop intro
+/// (which may run without [`WorksSoundPlugin`]) plays its cues the same way. Bevy's own
+/// `AudioSource` must never be handed a `.wav`: this build decodes only Ogg there, and Bevy
+/// unwraps the decode error, which crashed every desktop start (issue #83).
+pub struct ClipPlugin;
+
+impl Plugin for ClipPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_asset::<Clip>().init_asset_loader::<ClipLoader>().add_audio_source::<Clip>();
+    }
+}
+
 impl Plugin for WorksSoundPlugin {
     fn build(&self, app: &mut App) {
-        app.init_asset::<Clip>().init_asset_loader::<ClipLoader>().add_audio_source::<Clip>().init_resource::<WorksSounds>().add_systems(Update, play);
+        if !app.is_plugin_added::<ClipPlugin>() {
+            app.add_plugins(ClipPlugin);
+        }
+        app.init_resource::<WorksSounds>().add_systems(Update, play);
     }
 }
 

@@ -25,6 +25,7 @@ pub mod ghost;
 pub mod node;
 pub mod pick;
 pub mod slice;
+pub mod trigger;
 pub mod undo;
 pub mod view;
 
@@ -99,6 +100,8 @@ pub struct EditorState {
     fill_refs: BTreeMap<u32, u32>,
     /// the box fills sent and not yet answered, by the client's number (the Box tool waits on them)
     fills_out: BTreeSet<u32>,
+    /// the scripts the page sent and the world has not answered, by the client's number
+    scripts_out: BTreeSet<u32>,
     /// the answers to `fills_out` since the Box tool last looked: the number, and true when the fill
     /// was finished (false when it was refused). Taken by the Box tool each frame.
     pub(crate) fill_answers: Vec<(u32, bool)>,
@@ -181,6 +184,7 @@ impl EditorState {
         self.fill_request = None;
         self.fill_refs.clear();
         self.fills_out.clear();
+        self.scripts_out.clear();
         self.fill_answers.clear();
     }
 
@@ -233,6 +237,10 @@ impl EditorState {
     /// the page's retry reuses its number; any other reason ends it. An undo or redo whose step
     /// was dropped says so in the text, so the author knows which step is gone and why.
     pub(crate) fn refused(&mut self, id: u32, why: EntityWhy) -> Event {
+        // a script the page sent is refused to the page as a script, not as an edit
+        if self.scripts_out.remove(&id) {
+            return Event::ScriptRefused { why: format!("{why:?}"), message: why.to_string() };
+        }
         let text = match self.history.refused(id, why) {
             undo::Refusal::Dropped { undo } => {
                 format!("{} step dropped: {why}", if undo { "undo" } else { "redo" })
@@ -268,6 +276,12 @@ impl EditorState {
         let i = self.tracked.iter().position(|t| t.id == id)?;
         let t = self.tracked.remove(i)?;
         Some(Event::Done { r#ref: t.page, entity: entity.0, seq })
+    }
+
+    /// The world kept the script numbered `id` (`ToClient::ScriptDone`): the page's `ScriptDone`, with
+    /// its name. None for an id this client did not send a script under.
+    pub(crate) fn script_done(&mut self, id: u32, hash: [u8; 16]) -> Option<Event> {
+        self.scripts_out.remove(&id).then_some(Event::ScriptDone { hash })
     }
 
     /// The server finished the box fill (or the undo or redo of one) numbered `id`. The history
@@ -323,7 +337,7 @@ impl Plugin for EditorPlugin {
             // the Box tool takes the click (its press is `pointer_claimed`-checked), so it runs after the controls
             .add_systems(Update, fill::box_tool.after(EditorSystems).after(crate::client::controls))
             .add_systems(Update, ghost::ghost.after(EditorSystems).after(crate::client::controls))
-            .add_systems(Update, (node::outlines, node::paint_outlines, node::node_preview).after(EditorSystems));
+            .add_systems(Update, (node::outlines, node::paint_outlines, trigger::outlines, node::node_preview).after(EditorSystems));
     }
 }
 
@@ -485,6 +499,10 @@ fn apply_commands(
                 state.brush = *size;
                 continue;
             }
+            Command::PutScript { source } => {
+                put_script(&w, &mut state, &mut outbox, source);
+                continue;
+            }
             Command::Fill { r#ref } => {
                 // the Box tool sends the box with this ref (see `send_fill`)
                 state.fill_request = Some(*r#ref);
@@ -624,6 +642,31 @@ pub fn send_fill(w: &WorldClient, state: &mut EditorState, spec: FillSpec, page_
     }
     w.send_entity(&fill_message(id, spec));
     Ok(id)
+}
+
+/// Sends the editor's script to the world (`ToServer::PutScript`), numbered like an edit. It is
+/// checked here first (size, UTF-8, control characters), and one too big for a message is not
+/// sent. The world's answer comes as `ScriptDone` or `ScriptRefused` (see `EditorState::refused`).
+fn put_script(w: &WorldClient, state: &mut EditorState, outbox: &mut EditorOutbox, source: &str) {
+    if !w.linked() {
+        outbox.0.push(Event::ScriptRefused { why: "Offline".into(), message: "the world isn't connected right now".into() });
+        return;
+    }
+    if let Err(why) = vox_format::script::check(source.as_bytes()) {
+        outbox.0.push(Event::ScriptRefused { why: "Invalid".into(), message: why.to_string() });
+        return;
+    }
+    let id = state.fresh_id();
+    let msg = ToServer::PutScript { id, source: source.to_owned() };
+    if vox_core::wire::encode(&msg).len() > vox_core::wire::MAX_MESSAGE {
+        outbox.0.push(Event::ScriptRefused { why: "Invalid".into(), message: "the script is too big to send in one message".into() });
+        return;
+    }
+    state.scripts_out.insert(id);
+    while state.scripts_out.len() > MAX_TRACKED {
+        state.scripts_out.pop_first();
+    }
+    w.send_entity(&msg);
 }
 
 /// The palette's id of the block called `name`, if this world has one.

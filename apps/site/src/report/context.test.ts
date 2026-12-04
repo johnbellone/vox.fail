@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 import { contextLines } from "../components/ReportDialog";
-import { KINDS, clearErrors, reportFromSearch, scrubText, setPositionSource, collectContext, kindInfo, noteError, recentErrors, safePage, setPageContext } from "./context";
+import { KINDS, captureErrors, clearErrors, reportFromSearch, supportFromSearch, scrubText, setPositionSource, collectContext, kindInfo, noteError, recentErrors, safePage, setPageContext } from "./context";
 
 test("the address loses its host and anything secret", () => {
   expect(safePage("https://vox.fail/play?world=The%20Yard")).toBe("/play?world=The+Yard");
@@ -77,4 +77,37 @@ test("a link asks for the report form with ?report=<kind>", () => {
   expect(reportFromSearch("?world=yard&report=prop")).toBe("prop");
   expect(reportFromSearch("?report=nonsense")).toBeNull();
   expect(reportFromSearch("")).toBeNull();
+});
+
+test("a link names a support bundle with ?support=<id>, only when the id has the server's shape", () => {
+  expect(supportFromSearch("?report=bug&support=S-ABCDEFGH")).toBe("S-ABCDEFGH");
+  expect(supportFromSearch("?support=S-23456789")).toBe("S-23456789");
+  expect(supportFromSearch("?support=S-abcdefgh")).toBeNull();
+  expect(supportFromSearch("?support=S-ABCDEFGI")).toBeNull();
+  expect(supportFromSearch("?support=S-ABCDEFG")).toBeNull();
+  expect(supportFromSearch("?support=%3Cscript%3E")).toBeNull();
+  expect(supportFromSearch("?report=bug")).toBeNull();
+});
+
+test("a console call still logs when its line cannot be noted", () => {
+  // a null-prototype object that refers to itself: JSON.stringify and String both throw on it
+  const cyclic: Record<string, unknown> = Object.create(null);
+  cyclic.self = cyclic;
+  const saved = { error: console.error, warn: console.warn };
+  const calls: unknown[][] = [];
+  const stub = (...args: unknown[]) => void calls.push(args);
+  (globalThis as unknown as { window?: unknown }).window = { addEventListener: () => {} };
+  console.error = stub;
+  console.warn = stub;
+  try {
+    captureErrors();
+    expect(() => console.error("bad", cyclic)).not.toThrow();
+    expect(calls.at(-1)).toEqual(["bad", cyclic]);
+    expect(() => console.warn(cyclic)).not.toThrow();
+    expect(calls.at(-1)).toEqual([cyclic]);
+  } finally {
+    console.error = saved.error;
+    console.warn = saved.warn;
+    delete (globalThis as unknown as { window?: unknown }).window;
+  }
 });

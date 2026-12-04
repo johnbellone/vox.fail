@@ -42,6 +42,9 @@
 // a release build on Windows opens no console window beside the game (as block_avatar)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// the log file, crash records and support bundles: the desktop's only (the browser runs the
+// library, and its reports go through the site's form)
+#[cfg(not(target_arch = "wasm32"))]
 mod applog;
 #[cfg(not(target_arch = "wasm32"))]
 mod launch;
@@ -63,10 +66,32 @@ fn main() {
     if let Some(dir) = data_dir_arg(&args) {
         applog::set_data_dir(dir);
     }
+    // a support bundle is made before the log opens: opening it moves vox.log to vox.prev.log
+    #[cfg(not(target_arch = "wasm32"))]
+    if args.iter().any(|a| a == "--support-bundle" || a.starts_with("--support-bundle=")) && flag_path(&args, "--support-bundle").is_none() {
+        // as the servers do: a bare flag is a mistake, not a request to start the game
+        eprintln!("--support-bundle needs a path: --support-bundle <file.zip>");
+        std::process::exit(2);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(out) = flag_path(&args, "--support-bundle") {
+        std::process::exit(match applog::support_bundle(&out) {
+            Ok(bytes) => {
+                println!("support bundle: {} ({bytes} bytes)", out.display());
+                0
+            }
+            Err(e) => {
+                eprintln!("support bundle: {e}");
+                1
+            }
+        });
+    }
     // first, so that what happens after it (and any panic) reaches vox.log
+    #[cfg(not(target_arch = "wasm32"))]
     applog::init();
     // settings, bindings and levels share vox.log's folder (the program's, or the player's own
     // for a Steam or macOS install: applog::user_dir)
+    #[cfg(not(target_arch = "wasm32"))]
     vox_world::files::set_user_dir(applog::user_dir());
     #[cfg(not(target_arch = "wasm32"))]
     let graphics = load_graphics();
@@ -105,15 +130,34 @@ fn main() {
         directory: None,
     }
     .from_token();
-    vox_client::app(start, root.join("assets").to_string_lossy().into_owned()).run();
+    let mut app = vox_client::app(start, root.join("assets").to_string_lossy().into_owned());
+    // the Send a report screen's work in the game's folder (applog::support_report)
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_systems(bevy::prelude::Update, applog::support_report);
+    let exit = app.run();
+    // only a clean exit removes run.json (applog::clean_exit); anything else is a run to report
+    #[cfg(not(target_arch = "wasm32"))]
+    if exit.is_success() {
+        applog::clean_exit();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = exit;
 }
 
 /// The folder given as `--data-dir <path>` or `--data-dir=<path>`. A following flag is not a value;
 /// an empty one is no value.
 #[cfg(not(target_arch = "wasm32"))]
 fn data_dir_arg(args: &[String]) -> Option<PathBuf> {
+    flag_path(args, "--data-dir")
+}
+
+/// The path given after `flag` (as `flag <path>` or `flag=<path>`), with the same rules as
+/// `--data-dir`: a following flag is not a value, and an empty one is no value.
+#[cfg(not(target_arch = "wasm32"))]
+fn flag_path(args: &[String], flag: &str) -> Option<PathBuf> {
+    let eq = format!("{flag}=");
     args.iter().enumerate().find_map(|(i, a)| {
-        let v = if a == "--data-dir" { args.get(i + 1).filter(|v| !v.starts_with("--"))?.as_str() } else { a.strip_prefix("--data-dir=")? };
+        let v = if a == flag { args.get(i + 1).filter(|v| !v.starts_with("--"))?.as_str() } else { a.strip_prefix(eq.as_str())? };
         (!v.is_empty()).then(|| PathBuf::from(v))
     })
 }
@@ -175,11 +219,12 @@ fn launch_token(args: &[String], flag: Option<String>, env: Option<String>, nosa
     for note in &notes {
         vox_world::note!("{note}");
     }
-    if let Some((h, name)) = good {
+    // the name stays out of the log: a bundle may carry this log, and the name is the player's
+    if let Some((h, _)) = good {
         if h.link {
-            vox_world::note!("[launch] signing in as {name} from a link");
+            vox_world::note!("[launch] signing in from a link");
         } else if h.source == "VOX_TOKEN" && nosave {
-            vox_world::note!("[launch] signing in as {name} for this start only");
+            vox_world::note!("[launch] signing in for this start only");
         } else {
             launch::remember(&dir, &h.code);
         }
@@ -336,6 +381,14 @@ mod tests {
         assert_eq!(data_dir_arg(&args(&["vox-client", "--data-dir", "--watch"])), None);
         assert_eq!(data_dir_arg(&args(&["vox-client", "--data-dir="])), None);
         assert_eq!(data_dir_arg(&args(&["vox-client"])), None);
+    }
+
+    #[test]
+    fn the_support_bundle_path_is_read_from_either_form() {
+        assert_eq!(flag_path(&args(&["vox-client", "--support-bundle", "/tmp/a.zip"]), "--support-bundle"), Some(PathBuf::from("/tmp/a.zip")));
+        assert_eq!(flag_path(&args(&["vox-client", "--support-bundle=b.zip"]), "--support-bundle"), Some(PathBuf::from("b.zip")));
+        assert_eq!(flag_path(&args(&["vox-client", "--support-bundle", "--watch"]), "--support-bundle"), None);
+        assert_eq!(flag_path(&args(&["vox-client"]), "--support-bundle"), None);
     }
 
     #[test]

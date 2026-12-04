@@ -1067,7 +1067,9 @@ impl WorldClient {
                 self.travel = Some((back, self.now(), self.body.pos));
             }
         }
-        crate::note!("[world] through a portal to {url}");
+        // the path only: the host is another server's, and stays out of the log
+        let path = url.split_once("://").and_then(|(_, rest)| rest.split_once('/')).map_or(String::new(), |(_, p)| format!("/{p}"));
+        crate::note!("[world] through a portal to {path}");
         self.url = Some(url);
         self.back = None;
         self.pack_reset();
@@ -1335,7 +1337,9 @@ impl WorldClient {
         if self.url.as_deref() == Some(url.as_str()) || self.prepared.as_ref().is_some_and(|p| p.url == url) {
             return;
         }
-        crate::note!("[world] preparing {url}");
+        // the path only, as above
+        let path = url.split_once("://").and_then(|(_, rest)| rest.split_once('/')).map_or(String::new(), |(_, p)| format!("/{p}"));
+        crate::note!("[world] preparing {path}");
         self.prepared = Some(Prepared {
             link: open_link(url.clone()),
             url,

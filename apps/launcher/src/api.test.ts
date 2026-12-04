@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   accountName,
+  canSendSupport,
+  supportBannerText,
+  supportReportUrl,
   changedSections,
   crashHelpVisible,
   accountView,
@@ -301,5 +304,32 @@ describe("changedSections", () => {
     expect(changedSections(now, base)).toEqual({ graphics: now.graphics });
     now.voice.ptt = true;
     expect(Object.keys(changedSections(now, base))).toEqual(["graphics", "voice"]);
+  });
+});
+
+describe("supportBannerText", () => {
+  test("says the run stopped when a panic or a lost device was recorded", () => {
+    expect(supportBannerText({ time: 1, lastExit: "panic" })).toBe("Vox stopped unexpectedly last time");
+    expect(supportBannerText({ time: 1, lastExit: "device-lost" })).toBe("Vox stopped unexpectedly last time");
+  });
+
+  test("says it may have stopped when only a stale run was found", () => {
+    expect(supportBannerText({ time: 1, lastExit: "unknown" })).toBe("Vox may have stopped unexpectedly last time");
+  });
+});
+
+describe("support send", () => {
+  test("Send is off until the contents are shown", () => {
+    expect(canSendSupport(false, false, null)).toBe(false);
+    expect(canSendSupport(true, false, null)).toBe(true);
+  });
+
+  test("Send is off while a send is on its way and once a bundle has an id", () => {
+    expect(canSendSupport(true, true, null)).toBe(false);
+    expect(canSendSupport(true, false, "S-0123ABCD")).toBe(false);
+  });
+
+  test("the report link carries the id the directory kept", () => {
+    expect(supportReportUrl("S-0123ABCD")).toBe("https://vox.fail/?report=bug&support=S-0123ABCD");
   });
 });

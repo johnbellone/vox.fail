@@ -490,6 +490,11 @@ pub fn play_in_game(app: &mut App, intro: Intro) {
 
 /// The harness's resources and systems, then the intro's own.
 fn add(app: &mut App, intro: &Intro, seed: u64, warmup: Warmup, in_game: bool, capture: Option<PathBuf>) {
+    // the cues are `.wav` recordings, played as `Clip`s (see `ClipPlugin`: never Bevy's own
+    // `AudioSource`, which can't read a `.wav` here and panics, issue #83)
+    if !app.is_plugin_added::<vox_world::works_sound::ClipPlugin>() {
+        app.add_plugins(vox_world::works_sound::ClipPlugin);
+    }
     app.insert_resource(IntroClock { seconds: intro.seconds, ..default() })
         .insert_resource(IntroSeed(seed))
         .insert_resource(warmup)
@@ -584,7 +589,7 @@ fn play_cues(mut commands: Commands, clock: Res<IntroClock>, mut cues: ResMut<Cu
         // a recording is silent; its cues are mixed in afterwards from cues.txt
         if rec.is_none() {
             commands.spawn((
-                AudioPlayer::new(assets.load(cue.path.clone())),
+                AudioPlayer(assets.load::<vox_world::works_sound::Clip>(cue.path.clone())),
                 PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(cue.volume)),
             ));
         }
@@ -702,6 +707,21 @@ fn record(
 
 #[cfg(test)]
 mod tests {
+
+    /// Every cue the game's intro plays decodes as a `Clip` (issue #83: a `.wav` handed to Bevy's
+    /// own `AudioSource` crashed every desktop start).
+    #[test]
+    fn the_intros_cues_decode_as_clips() {
+        // the cue paths as ink_drop.rs names them (its cues are set inside a system)
+        let src = include_str!("ink_drop.rs");
+        let paths: Vec<&str> = src.split('"').filter(|p| p.starts_with("sounds/")).collect();
+        assert!(!paths.is_empty(), "the intro names its sounds");
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        for path in paths {
+            let bytes = std::fs::read(assets.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(vox_world::works_sound::clip_from_wav(&bytes).is_ok(), "{path} does not decode");
+        }
+    }
     use super::*;
 
     #[test]

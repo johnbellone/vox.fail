@@ -44,6 +44,10 @@
 //! keeps the landing tile running. The tiles made are listed in `<data>/atlas-<id>.db`;
 //! `vox-host --list-tiles <path.db>` prints that list, one id a line.
 //!
+//! `--support-bundle <out.zip>` writes a support bundle of the data folder's crash records and this
+//! command line, secrets removed, and stops (the worlds stay closed). With `VOX_WORLD_SECRET` set,
+//! `GET /api/host/support-bundle` (with `Authorization: Bearer <secret>`) returns the same bundle.
+//!
 //! Ctrl-C (or SIGTERM) saves every world and stops.
 
 use std::{
@@ -70,6 +74,31 @@ async fn main() {
     }
     let listen = arg("--listen").unwrap_or_else(|| "127.0.0.1:7790".into());
     let data_dir = PathBuf::from(arg("--data").unwrap_or_else(|| ".".into()));
+    // a panic writes its crash record into the data folder (docs/design/support-bundles.md, S5)
+    vox_support::server::install_panic_hook(&data_dir);
+    // the host closed: a support bundle of the data folder's crash records and this command line
+    if args.iter().any(|a| a == "--support-bundle") {
+        let Some(out) = arg("--support-bundle") else {
+            eprintln!("vox-host: --support-bundle takes the file to write");
+            std::process::exit(2);
+        };
+        let written = vox_support::server::bundle_bytes(&data_dir, vox_core::wire::PROTOCOL, &args)
+            .and_then(|bytes| std::fs::write(&out, &bytes).map(|_| bytes.len()).map_err(|e| e.to_string()));
+        match written {
+            Ok(n) => println!("support bundle: {out} ({n} bytes)"),
+            Err(e) => {
+                eprintln!("vox-host: can't write the support bundle: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    // the operator's route (GET /api/host/support-bundle) is guarded by the world secret, as the
+    // instances route is; without one there is no route
+    let support = std::env::var("VOX_WORLD_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|secret| vox_host::Support { data: data_dir.clone(), secret, args: args.clone() });
     let game = find_data();
     let blocks_path = arg("--blocks").map(PathBuf::from).unwrap_or_else(|| game.join("blocks.json"));
     let blocks = std::fs::read_to_string(&blocks_path).unwrap_or_else(|e| panic!("can't read {}: {e}", blocks_path.display()));
@@ -224,7 +253,7 @@ async fn main() {
             let snapshots = base.snapshots.is_some();
             Atlas { name: name.into(), seed: seed.parse().unwrap_or_else(|_| bad_atlas(a)), size: [n(wd), n(ht)], base, data: data_dir.clone(), snapshots, planet: None, places: Vec::new(), landing: None, aliases: Vec::new(), keep: false }
         }));
-    let host = Host::start(specs, Options { idle, instances, atlases }).await.unwrap_or_else(|e| panic!("vox-host: {e}"));
+    let host = Host::start(specs, Options { idle, instances, atlases }).await.unwrap_or_else(|e| panic!("vox-host: {e}")).with_support(support);
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| panic!("can't listen on {listen}: {e}"));
     let names = if host.ids().is_empty() { "no worlds yet (an atlas's tiles are made when visited)".to_string() } else { host.ids().join(", ") };
     eprintln!("vox-host: {names} on {listen} (ws://{listen}/w/<id>/ws), saved in {}", data_dir.display());

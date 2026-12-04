@@ -790,7 +790,7 @@ first cell after a reopen, so a change can come on a different tick, though each
 Open reads each loaded block's id once when reactions are on (skipping empty chunks; returning at once
 when no row runs) and runs a row's check only on a cell whose block a row names, or, for a row whose
 `when` is a state alone, only on the cells a chunk lists states for; a state-only `when` must ask for
-1 or more. A chunk's ids are still read cell by cell: `Chunk` has no palette accessor yet. **Charged is not covered:** it is cleared on open by design (section 8), so a
+1 or more. A chunk whose palette (`Chunk::palette`) holds no candidate id is skipped without a cell read; a chunk that does hold one is read cell by cell. **Charged is not covered:** it is cleared on open by design (section 8), so a
 charged wire pending at a restart resumes only once circuits solve it again; the restart test leaves
 it out.
 

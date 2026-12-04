@@ -1,6 +1,7 @@
 # vox-directory's flags on Cloudflare, one per line (vox-supervise reads them). The same as
 # deploy/vox-directory.service, except it listens on every address: the Durable Object reaches
-# the container from outside it, and the edge Worker refuses /api/world/ and /api/host/.
+# the container from outside it, and the edge Worker refuses /api/world/, /api/host/ and the
+# support answers /api/support/admit and /api/support/may-read.
 --listen
 0.0.0.0:7700
 --db

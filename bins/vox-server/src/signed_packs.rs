@@ -803,6 +803,10 @@ pub struct Resolved {
     /// the block definitions this pack adds to the palette, each named `<pack>:<name>` (see
     /// [`pack_block_defs`]); empty for the base pack `vox`, whose blocks are the bare names
     pub blocks: Vec<serde_json::Value>,
+    /// the circuit parts this pack adds, each named `<pack>:<name>` (see [`pack_rows`])
+    pub circuits: Vec<serde_json::Value>,
+    /// the reaction rows this pack adds (see [`pack_rows`])
+    pub reactions: Vec<serde_json::Value>,
 }
 
 /// A resolved pack as a `Welcome` carries it (`PackUse`): the same fields, in the same order.
@@ -825,6 +829,172 @@ const BASE_PACK: &str = "vox";
 /// kilobytes; the file cap for any pack is 256 MiB, and a publisher's list parsed into a JSON value
 /// at that size would cost the server far more memory than its blocks need.
 const MAX_BLOCKS_FILE_BYTES: u64 = 1 << 20;
+
+/// The largest `circuits` or `reactions` file a pack may hold: the base files' own cap, so a pack
+/// cannot carry more rows than the base table reads (`circuit::MAX_JSON`, `reaction::MAX_JSON`).
+const MAX_CIRCUITS_FILE_BYTES: u64 = vox_core::circuit::MAX_JSON as u64;
+const MAX_REACTIONS_FILE_BYTES: u64 = vox_core::reaction::MAX_JSON as u64;
+
+/// The rows one pack adds: its blocks, its circuit parts and its reaction rows (signed-packs.md
+/// section 7).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PackRows {
+    pub blocks: Vec<serde_json::Value>,
+    pub circuits: Vec<serde_json::Value>,
+    pub reactions: Vec<serde_json::Value>,
+}
+
+/// The rows a loaded pack adds: [`pack_block_defs`] for its blocks, and for its `circuits` and
+/// `reactions` files the rows they list. A pack may add rows for its own blocks only:
+///
+/// - a circuit part's `name` is `<pack>:<name>`, a block of this pack;
+/// - a reaction row's `when` names one of this pack's blocks (no tag: a tag could match a base
+///   block), and its `set_block` actions name this pack's blocks; its actions act on the cell the row
+///   was decided on (`on` is `cell` or missing), so a pack row never changes a base block;
+/// - a reaction row's `near` may name any block, base or its own, and a tag: it only reads them.
+///
+/// Names are written in full (`<pack>:<name>`), so a base name never needs a prefix. A file that
+/// does not read, or that holds a key the pack's file may not have, refuses the pack. The base pack
+/// `vox` adds no rows.
+pub fn pack_rows(got: &Loaded) -> Result<PackRows, String> {
+    let m = &got.verified.manifest;
+    if m.name == BASE_PACK {
+        return Ok(PackRows::default());
+    }
+    let blocks = pack_block_defs(got)?;
+    let circuits = pack_json_rows(got, signed_pack::Kind::Circuits, "parts", MAX_CIRCUITS_FILE_BYTES)?;
+    let reactions = pack_json_rows(got, signed_pack::Kind::Reactions, "reactions", MAX_REACTIONS_FILE_BYTES)?;
+    for part in &circuits {
+        let name = part.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+        if !is_own(&m.name, name) {
+            return Err(format!("{}: circuit part {name:?} is not one of this pack's blocks (<pack>:<name>)", m.name));
+        }
+    }
+    for row in &reactions {
+        check_pack_row(&m.name, row)?;
+    }
+    Ok(PackRows { blocks, circuits, reactions })
+}
+
+/// Whether `name` is one of `pack`'s own blocks: `<pack>:` and a non-empty name after it.
+fn is_own(pack: &str, name: &str) -> bool {
+    name.strip_prefix(pack).and_then(|r| r.strip_prefix(':')).is_some_and(|bare| !bare.is_empty())
+}
+
+/// The rows of every `kind` file of a pack under `field` (`parts` or `reactions`). The file is
+/// `{"version": 1, "<field>": [...]}` and no other key; its length is checked from the manifest
+/// before it is read, as the blocks file is.
+fn pack_json_rows(got: &Loaded, kind: signed_pack::Kind, field: &str, cap: u64) -> Result<Vec<serde_json::Value>, String> {
+    let mut rows = Vec::new();
+    for e in got.verified.manifest.entries.iter().filter(|e| e.kind == kind) {
+        if e.len > cap {
+            return Err(format!("{}: a {field} file is larger than {cap} bytes", e.path));
+        }
+        let bytes = got.file(&e.path)?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", e.path))?;
+        let obj = v.as_object().ok_or_else(|| format!("{}: not a JSON object", e.path))?;
+        if let Some(k) = obj.keys().find(|k| *k != "version" && *k != field) {
+            return Err(format!("{}: {k:?} is not a key a pack's {field} file may have", e.path));
+        }
+        if obj.get("version").and_then(|x| x.as_u64()) != Some(1) {
+            return Err(format!("{}: version must be 1", e.path));
+        }
+        let list = obj.get(field).and_then(|l| l.as_array()).ok_or_else(|| format!("{}: no {field} list", e.path))?;
+        rows.extend(list.iter().cloned());
+    }
+    Ok(rows)
+}
+
+/// Checks one reaction row of pack `pack` against the rules in [`pack_rows`].
+fn check_pack_row(pack: &str, row: &serde_json::Value) -> Result<(), String> {
+    let id = row.get("id").and_then(|x| x.as_str()).unwrap_or("?");
+    let when = row.get("when").and_then(|w| w.get("block")).and_then(|b| b.as_str());
+    match when {
+        Some(b) if is_own(pack, b) => {}
+        _ => return Err(format!("{pack}: reaction {id:?}: when must name one of this pack's blocks (<pack>:<name>)")),
+    }
+    if let Some(b) = row.get("near").and_then(|n| n.get("block")).and_then(|b| b.as_str()) {
+        // a tag is read-only by nature; a name with a colon must be the pack's own
+        if !b.starts_with("tag:") && b.contains(':') && !is_own(pack, b) {
+            return Err(format!("{pack}: reaction {id:?}: near names {b:?}, which is not this pack's block"));
+        }
+    }
+    for a in row.get("then").and_then(|t| t.as_array()).into_iter().flatten() {
+        if let Some(b) = a.get("set_block").and_then(|b| b.as_str())
+            && !is_own(pack, b)
+        {
+            return Err(format!("{pack}: reaction {id:?}: set_block {b:?} is not this pack's block"));
+        }
+        match a.get("on").and_then(|o| o.as_str()) {
+            None | Some("cell") => {}
+            Some(o) => return Err(format!("{pack}: reaction {id:?}: on {o:?} would change a neighbour; a pack row acts on its cell only")),
+        }
+    }
+    Ok(())
+}
+
+/// The circuit file a world runs with: the base file `base` with every pack's parts after its own,
+/// in pack order. None when no pack adds a part, so the base file is used as it is. The base
+/// file's `conducts_tag` and version stay; the solver's own checks (names, kinds, the caps) run on
+/// the result, and a refusal there refuses the world (see `circuit_rules_for`).
+pub fn merged_circuits(base: &str, packs: &[Resolved]) -> Result<Option<String>, String> {
+    if packs.iter().all(|p| p.circuits.is_empty()) {
+        return Ok(None);
+    }
+    let mut v: serde_json::Value = serde_json::from_str(base).map_err(|e| format!("the base circuits file: {e}"))?;
+    let parts = v
+        .get_mut("parts")
+        .and_then(|p| p.as_array_mut())
+        .ok_or_else(|| "the base circuits file has no parts list".to_string())?;
+    for p in packs {
+        parts.extend(p.circuits.iter().cloned());
+    }
+    Ok(Some(v.to_string()))
+}
+
+/// The reaction file a world runs with: the base rows `base` (`data/reactions.json`, None for no
+/// file) and every pack's rows after them, in pack order. A salt or a row id that is already used,
+/// by the base or by an earlier pack, refuses the open with the name of the owner, so two rows never
+/// roll the same salt and a pack never replaces a base row. None when no pack adds a row.
+pub fn merged_reactions(base: Option<&str>, packs: &[Resolved]) -> Result<Option<String>, String> {
+    if packs.iter().all(|p| p.reactions.is_empty()) {
+        return Ok(None);
+    }
+    let mut rows: Vec<serde_json::Value> = match base {
+        Some(t) => {
+            let v: serde_json::Value = serde_json::from_str(t).map_err(|e| format!("the base reactions file: {e}"))?;
+            v.get("reactions").and_then(|r| r.as_array()).cloned().ok_or_else(|| "the base reactions file has no reactions list".to_string())?
+        }
+        None => Vec::new(),
+    };
+    // who holds each salt and id: the base file's rows, then each pack's as it is added
+    let mut salts: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    let mut ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for r in &rows {
+        if let Some(s) = r.get("salt").and_then(|s| s.as_u64()) {
+            salts.insert(s, "the base reactions".to_string());
+        }
+        if let Some(i) = r.get("id").and_then(|i| i.as_str()) {
+            ids.insert(i.to_string(), "the base reactions".to_string());
+        }
+    }
+    for p in packs {
+        for r in &p.reactions {
+            let id = r.get("id").and_then(|i| i.as_str()).ok_or_else(|| format!("{}: a reaction has no id", p.name))?;
+            let salt = r.get("salt").and_then(|s| s.as_u64()).ok_or_else(|| format!("{}: reaction {id:?} has no salt", p.name))?;
+            if let Some(who) = salts.get(&salt) {
+                return Err(format!("{}: reaction {id:?} salt {salt} is already used by {who}", p.name));
+            }
+            if let Some(who) = ids.get(id) {
+                return Err(format!("{}: reaction {id:?} is already listed by {who}", p.name));
+            }
+            salts.insert(salt, p.name.clone());
+            ids.insert(id.to_string(), p.name.clone());
+            rows.push(r.clone());
+        }
+    }
+    Ok(Some(serde_json::json!({ "version": 1, "reactions": rows }).to_string()))
+}
 
 /// The block definitions a loaded pack adds to the palette (signed-packs.md section 7): every
 /// `blocks` file's `blocks` list, each named `<pack>:<name>`. The base pack adds none. A file that
@@ -1071,8 +1241,8 @@ fn open_here(
                 }
             }
         };
-        let blocks = match pack_block_defs(&got) {
-            Ok(b) => b,
+        let rows = match pack_rows(&got) {
+            Ok(r) => r,
             Err(e) => {
                 if explicit {
                     return Err(format!("{world}: pack {} does not open: {e}", r.name));
@@ -1088,7 +1258,9 @@ fn open_here(
             version: v.manifest.version,
             id: v.id.to_hex(),
             urls: r.urls.clone(),
-            blocks,
+            blocks: rows.blocks,
+            circuits: rows.circuits,
+            reactions: rows.reactions,
         });
         verified.push(v);
     }
@@ -2194,6 +2366,8 @@ mod welcome {
             id: "cd".repeat(32),
             urls: vec!["https://packs.test/vox".into()],
             blocks: Vec::new(),
+            circuits: Vec::new(),
+            reactions: Vec::new(),
         };
         let u = to_use(&r);
         assert_eq!(
@@ -2459,6 +2633,8 @@ mod palette {
             id: String::new(),
             urls: Vec::new(),
             blocks: name_blocks(name, defs(json)).unwrap(),
+            circuits: Vec::new(),
+            reactions: Vec::new(),
         }
     }
 
@@ -2593,5 +2769,200 @@ mod palette {
         let again = open_with(&packs, &db);
         assert_eq!(again.cfg.palette, ["grass", "stone", "dirt", "vox-textures:tower"]);
         assert_eq!(again.world.kinds, 4);
+    }
+
+    /// Writes a pack of the files `(path, kind, body)` into `folder` and heads it, signed by `key`.
+    fn files_pack(folder: &Path, key: &SigningKey, name: &str, files: &[(&str, Kind, &[u8])]) {
+        let mut sorted: Vec<(&str, Kind, &[u8])> = files.to_vec();
+        sorted.sort_by_key(|f| f.0);
+        let entries = sorted
+            .iter()
+            .map(|(path, kind, body)| Entry {
+                path: (*path).into(),
+                kind: *kind,
+                format: "json".into(),
+                px: 0,
+                len: body.len() as u64,
+                hash: pack_id(body).0,
+            })
+            .collect();
+        let m = Manifest {
+            format: FORMAT,
+            name: name.into(),
+            version: 1,
+            publisher: key.verifying_key().to_bytes(),
+            depends: Vec::new(),
+            entries,
+            mirrors: Vec::new(),
+        };
+        let signed = sign(&m, key);
+        let bytes: Vec<(&str, Vec<u8>)> = sorted.iter().map(|(p, _, b)| (*p, b.to_vec())).collect();
+        put(folder, &bytes, &signed, pack_id(&signed));
+        set_head(folder, key, name, &signed);
+    }
+
+    /// The rows of the pack `name` in `folder`, as `open_here` reads them.
+    fn rows_of(folder: &Path, key: &SigningKey, name: &str) -> Result<PackRows, String> {
+        let mut store = PackStore::open(folder).unwrap();
+        let got = store.load(&reference(key, name), &trust_for(key)).unwrap();
+        pack_rows(&got)
+    }
+
+    /// A pack's rows as a resolved pack carries them.
+    fn resolved_rows(name: &str, rows: PackRows) -> Resolved {
+        Resolved {
+            name: name.into(),
+            publisher: String::new(),
+            version: 1,
+            id: String::new(),
+            urls: Vec::new(),
+            blocks: rows.blocks,
+            circuits: rows.circuits,
+            reactions: rows.reactions,
+        }
+    }
+
+    const BASE_CIRCUITS: &str = r#"{"version": 1, "conducts_tag": "conducts", "parts": []}"#;
+
+    #[test]
+    fn a_pack_circuit_part_on_its_own_block_is_merged_after_the_base() {
+        let folder = scratch("circuit-own");
+        let key = official();
+        let blocks = br#"{"blocks":[{"name":"lever"}]}"#;
+        let circuits = br#"{"version":1,"parts":[{"name":"vox-castle:lever","kind":"source"}]}"#;
+        files_pack(&folder, &key, "vox-castle", &[("blocks.json", Kind::Blocks, blocks), ("circuits.json", Kind::Circuits, circuits)]);
+        let rows = rows_of(&folder, &key, "vox-castle").unwrap();
+        assert_eq!(rows.circuits.len(), 1);
+        let r = resolved_rows("vox-castle", rows);
+        let mut palette = base();
+        add_block_names(&mut palette, std::slice::from_ref(&r)).unwrap();
+        let text = merged_circuits(BASE_CIRCUITS, std::slice::from_ref(&r)).unwrap().expect("the pack adds a part");
+        let names: Vec<String> = palette.clone();
+        let rules = vox_core::circuit::Rules::from_json(&text, &names, &[]).unwrap();
+        let id = u16::try_from(palette.iter().position(|n| n == "vox-castle:lever").unwrap() + 1).unwrap();
+        assert_eq!(rules.part(id).map(|p| p.kind), Some(vox_core::circuit::PartKind::Source));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_pack_part_on_a_base_block_is_refused() {
+        let folder = scratch("circuit-base");
+        let key = official();
+        let circuits = br#"{"version":1,"parts":[{"name":"grass","kind":"source"}]}"#;
+        files_pack(&folder, &key, "vox-castle", &[("circuits.json", Kind::Circuits, circuits)]);
+        let err = rows_of(&folder, &key, "vox-castle").unwrap_err();
+        assert!(err.contains("is not one of this pack's blocks"), "{err}");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn pack_rows_refuse_rows_that_change_or_name_a_base_block() {
+        let own = |v: serde_json::Value| check_pack_row("vox-castle", &v);
+        // a row that fires on a base block, or on a tag that base blocks may carry
+        assert!(own(serde_json::json!({"id":"a","when":{"block":"stone"},"then":[]})).is_err());
+        assert!(own(serde_json::json!({"id":"a","when":{"block":"tag:burnable"},"then":[]})).is_err());
+        // a row that writes a base block, or a neighbour
+        let set = |b: &str| serde_json::json!({"id":"a","when":{"block":"vox-castle:tower"},"then":[{"set_block":b}]});
+        assert!(own(set("dirt")).is_err());
+        assert!(own(set("vox-castle:rust")).is_ok());
+        let near = serde_json::json!({"id":"a","when":{"block":"vox-castle:tower"},"then":[{"set_block":"vox-castle:rust","on":"near"}]});
+        assert!(own(near).unwrap_err().contains("acts on its cell only"));
+        // a neighbour may be read: a base block or a tag
+        let read = serde_json::json!({"id":"a","when":{"block":"vox-castle:tower"},"near":{"where":"faces","block":"tag:burnable","count":1},"then":[{"set_block":"vox-castle:rust"}]});
+        assert!(own(read).is_ok());
+    }
+
+    #[test]
+    fn a_pack_reaction_row_on_its_own_block_is_merged_after_the_base_and_fires_the_same_each_time() {
+        let folder = scratch("reaction-own");
+        let key = official();
+        let blocks = br#"{"blocks":[{"name":"tower"},{"name":"rust"}]}"#;
+        let reactions = br#"{"version":1,"reactions":[{"id":"castle_tower_rust","salt":150,"chance":200,
+            "when":{"block":"vox-castle:tower"},"near":{"where":"faces","block":"grass","count":1},
+            "then":[{"set_block":"vox-castle:rust"}]}]}"#;
+        files_pack(&folder, &key, "vox-castle", &[("blocks.json", Kind::Blocks, blocks), ("reactions.json", Kind::Reactions, reactions)]);
+        let r = resolved_rows("vox-castle", rows_of(&folder, &key, "vox-castle").unwrap());
+        let mut palette = base();
+        add_block_names(&mut palette, std::slice::from_ref(&r)).unwrap();
+        let base_text = r#"{"version":1,"reactions":[{"id":"base_row","salt":100,"chance":10,
+            "when":{"block":"stone"},"near":{"where":"faces","block":"grass","count":1},"then":[{"set_block":"dirt"}]}]}"#;
+        let text = merged_reactions(Some(base_text), std::slice::from_ref(&r)).unwrap().expect("the pack adds a row");
+        assert_eq!(merged_reactions(Some(base_text), std::slice::from_ref(&r)).unwrap().as_deref(), Some(text.as_str()));
+        let mut names = palette.clone();
+        names.push("air".into());
+        let table = vox_core::reaction::Table::parse(&text, &names, &[]).unwrap();
+        assert_eq!(table.rows.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["base_row", "castle_tower_rust"]);
+        let row = &table.rows[1];
+        assert_eq!((row.salt, row.chance), (150, 200));
+        // the same cell gives the same answer every time: the row's own block matches, a base one does not
+        for _ in 0..3 {
+            assert!(vox_core::reaction::matches(&row.when, "vox-castle:tower", &[], |_| 0));
+            assert!(!vox_core::reaction::matches(&row.when, "stone", &[], |_| 0));
+        }
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_colliding_salt_refuses_the_merge_and_names_the_owner() {
+        let key = official();
+        let folder = scratch("salt-collide");
+        let row = |salt: u32, id: &str| format!(r#"{{"id":"{id}","salt":{salt},"chance":5,"when":{{"block":"vox-castle:tower"}},"near":{{"where":"faces","block":"grass","count":1}},"then":[{{"set_block":"vox-castle:rust"}}]}}"#);
+        let file = |rows: &[String]| format!(r#"{{"version":1,"reactions":[{}]}}"#, rows.join(",")).into_bytes();
+        let blocks = br#"{"blocks":[{"name":"tower"},{"name":"rust"}]}"#;
+        files_pack(&folder, &key, "vox-castle", &[("blocks.json", Kind::Blocks, blocks), ("reactions.json", Kind::Reactions, &file(&[row(100, "castle_a")]))]);
+        let castle = resolved_rows("vox-castle", rows_of(&folder, &key, "vox-castle").unwrap());
+        let base_text = r#"{"version":1,"reactions":[{"id":"base_row","salt":100,"chance":10,"when":{"block":"stone"},"near":{"where":"faces","block":"grass","count":1},"then":[{"set_block":"dirt"}]}]}"#;
+        let err = merged_reactions(Some(base_text), std::slice::from_ref(&castle)).unwrap_err();
+        assert_eq!(err, r#"vox-castle: reaction "castle_a" salt 100 is already used by the base reactions"#);
+        // two packs: the second one's salt is refused and the first is named
+        let other = resolved_rows("vox-farm", PackRows { reactions: vec![serde_json::from_str(&row(100, "farm_a")).unwrap()], ..PackRows::default() });
+        let err = merged_reactions(None, &[castle.clone(), other]).unwrap_err();
+        assert!(err.contains("salt 100 is already used by vox-castle"), "{err}");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_circuits_or_reactions_file_is_refused_before_it_is_parsed() {
+        let folder = scratch("pack-rows-cap");
+        let key = official();
+        let head = br#"{"version":1,"parts":[{"name":"vox-castle:lever","kind":"source"}]}"#;
+        let mut over = head.to_vec();
+        over.resize(MAX_CIRCUITS_FILE_BYTES as usize + 1, b' ');
+        files_pack(&folder, &key, "vox-castle", &[("circuits.json", Kind::Circuits, &over)]);
+        let err = rows_of(&folder, &key, "vox-castle").unwrap_err();
+        assert!(err.contains("larger"), "{err}");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_pack_file_with_a_key_it_may_not_have_is_refused() {
+        let folder = scratch("pack-rows-keys");
+        let key = official();
+        let body = br#"{"version":1,"parts":[],"conducts_tag":"copper"}"#;
+        files_pack(&folder, &key, "vox-castle", &[("circuits.json", Kind::Circuits, body)]);
+        assert!(rows_of(&folder, &key, "vox-castle").unwrap_err().contains("may have"));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_pack_whose_salt_collides_with_the_base_refuses_the_world_at_open() {
+        let (packs, db) = world_with_packs("palette-salt");
+        // the default pack `vox-textures` carries a reaction row with salt 100
+        let key = official();
+        let blocks = br#"{"blocks":[{"name":"tower"}]}"#;
+        let reactions = br#"{"version":1,"reactions":[{"id":"tower_rust","salt":100,"chance":5,"when":{"block":"vox-textures:tower"},"near":{"where":"faces","block":"grass","count":1},"then":[{"set_block":"vox-textures:tower"}]}]}"#;
+        files_pack(&packs, &key, "vox-textures", &[("blocks.json", Kind::Blocks, blocks), ("reactions.json", Kind::Reactions, reactions)]);
+        let base_reactions = r#"{"version":1,"reactions":[{"id":"base_row","salt":100,"chance":10,"when":{"block":"stone"},"near":{"where":"faces","block":"grass","count":1},"then":[{"set_block":"dirt"}]}]}"#;
+        let mut c = Config::new(db.to_str().unwrap(), base());
+        c.name = "palette-salt".into();
+        c.signed_packs = Some(packs.clone());
+        c.official_key = Some(official().verifying_key().to_bytes());
+        c.reactions_json = Some(base_reactions.into());
+        let err = match WorldState::open(c) {
+            Ok(_) => panic!("a colliding salt must refuse the world"),
+            Err(e) => e,
+        };
+        assert!(err.contains("salt 100 is already used by the base reactions"), "{err}");
+        fs::remove_dir_all(&packs).unwrap();
     }
 }

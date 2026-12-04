@@ -89,7 +89,7 @@ pub fn hud(
                 Text::new("+"),
                 TextFont { font_size: bevy::text::FontSize::Px(28.0), ..default() },
                 TextColor(Color::srgba(1.0, 1.0, 1.0, 0.85)),
-                TextShadow::default(),
+                // no shadow: an offset shadow reads as a second, doubled crosshair
                 Node {
                     position_type: PositionType::Absolute,
                     left: Val::Percent(50.0),

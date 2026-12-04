@@ -22,15 +22,17 @@ import {
 import { useEffect, useState } from "react";
 import { sentence } from "../api/client";
 import type { Me } from "../api/types";
-import { KINDS, collectContext, kindInfo, type ReportContext, type ReportKind } from "../report/context";
+import { KINDS, collectContext, kindInfo, supportFromSearch, type ReportContext, type ReportKind } from "../report/context";
+import { diagnosticsText } from "../report/diagnostics";
 
 /** Where people can still go when the form can't send (the servers are down, say). */
 export const ISSUES_URL = "https://github.com/johnbellone/vox.fail/issues/new";
 
-// the directory's limits (bins/vox-directory/src/reports.rs: TITLE_MAX, DESCRIPTION_MAX, FIELD_MAX)
+// the directory's limits (bins/vox-directory/src/reports.rs: TITLE_MAX, DESCRIPTION_MAX, FIELD_MAX, TOTAL_MAX)
 const TITLE_MAX = 120;
 const TEXT_MAX = 4000;
 const FIELD_MAX = 2000;
+const TOTAL_MAX = 8000;
 
 interface Sent {
   number?: number;
@@ -85,12 +87,17 @@ export function ReportDialog({
   const [includeName, setIncludeName] = useState(true);
   // a field people don't see: bots fill it in, and the directory drops what they send
   const [website, setWebsite] = useState("");
+  const [support] = useState(() => supportFromSearch(window.location.search));
   const [context, setContext] = useState<ReportContext>();
   const [me, setMe] = useState<Me>();
   const [showContext, setShowContext] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string>();
   const [sent, setSent] = useState<Sent>();
+  // the browser's diagnostics, attached only when ticked; `diag` is the exact text that is sent
+  const [attach, setAttach] = useState(false);
+  const [diag, setDiag] = useState<string>();
+  const [diagBusy, setDiagBusy] = useState(false);
 
   // what the page looks like as the dialog opens is what goes with the report
   useEffect(() => {
@@ -98,10 +105,32 @@ export function ReportDialog({
     setContext(collectContext());
     setSent(undefined);
     setError(undefined);
+    setAttach(false);
+    setDiag(undefined);
     void who().then(setMe);
   }, [opened]);
 
+  // collected when the box is ticked, so the preview shows what is sent (not what it was a moment ago)
+  useEffect(() => {
+    if (!opened || !attach) return;
+    let live = true;
+    setDiagBusy(true);
+    void diagnosticsText().then((t) => {
+      if (live) setDiag(t);
+    });
+    return () => {
+      live = false;
+      setDiagBusy(false);
+    };
+  }, [opened, attach]);
+
   const info = kindInfo(kind);
+  // the diagnostics after the reporter's own words, fenced; the directory fences the whole text again
+  const attachment = attach && diag ? attachmentText(diag) : "";
+  const fullDescription = description.trim() + attachment;
+  const fieldsLength = info.prompts.reduce((n, p) => n + (fields[p.key]?.trim().length ?? 0), 0);
+  // the directory refuses a report over its limits (description, and title, fields and description in all)
+  const over = Math.max(fullDescription.length - TEXT_MAX, title.trim().length + fullDescription.length + fieldsLength - TOTAL_MAX);
   const reset = () => {
     setTitle("");
     setDescription("");
@@ -110,7 +139,7 @@ export function ReportDialog({
   };
 
   const submit = async () => {
-    if (!context) return;
+    if (!context || (attachment && over > 0)) return;
     setSending(true);
     setError(undefined);
     try {
@@ -122,11 +151,13 @@ export function ReportDialog({
       const r = await send({
         kind,
         title: title.trim(),
-        description: description.trim(),
+        description: fullDescription,
         fields: extra,
         include_name: includeName,
         context,
         website,
+        // a bundle the game or the launcher sent (the form opened with ?support=): its id only
+        support: support ?? "",
       });
       if (r.number === undefined) {
         // the directory took it for a bot's (its hidden field was filled, by autofill perhaps)
@@ -235,6 +266,31 @@ export function ReportDialog({
             disabled={!signedIn}
             label={signedIn ? `Include my name (${me?.name}) and character` : "Include my name (sign in to add it)"}
           />
+          <Checkbox
+            checked={attach}
+            onChange={(e) => {
+              setAttach(e.currentTarget.checked);
+              setDiag(undefined);
+            }}
+            label="Attach diagnostics (your browser and graphics card, and the page's recent console lines)"
+          />
+          {attach && (
+            <Stack gap={4}>
+              <Text fz="xs" c="moon.5">
+                This is exactly what is added to your description. Addresses, secrets and home folders are removed
+                from it, and we try to remove names and accounts too. A console line can still hold something we do
+                not recognise, so read it before you send.
+              </Text>
+              <Code block fz="xs" style={{ maxHeight: 220, overflow: "auto" }}>
+                {diagBusy || !diag ? "Collecting…" : attachment.trimStart()}
+              </Code>
+              {over > 0 && (
+                <Text fz="xs" c="ember.6">
+                  To attach diagnostics, shorten what you wrote by {over} characters.
+                </Text>
+              )}
+            </Stack>
+          )}
           <Text fz="xs" c="moon.5">
             It becomes a public issue on GitHub. Don't put passwords or anything private in it.{" "}
             <UnstyledButton fz="xs" c="gate.6" fw={700} onClick={() => setShowContext((s) => !s)} aria-expanded={showContext}>
@@ -258,7 +314,7 @@ export function ReportDialog({
             <Button variant="default" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" loading={sending} disabled={tooShort || !context}>
+            <Button type="submit" loading={sending} disabled={tooShort || !context || diagBusy || (attach && (!diag || over > 0))}>
               Send
             </Button>
           </Group>
@@ -267,6 +323,9 @@ export function ReportDialog({
     </Modal>
   );
 }
+
+/** The diagnostics as the report's description carries them: after the reporter's words, fenced. */
+export const attachmentText = (diag: string) => `\n\nDiagnostics (from the reporter's browser):\n\`\`\`text\n${diag}\n\`\`\``;
 
 /** A position as people read it: x, y, z in blocks, one decimal. */
 export const positionText = (p: { x: number; y: number; z: number }) =>

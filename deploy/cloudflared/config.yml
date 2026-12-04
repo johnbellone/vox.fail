@@ -11,6 +11,8 @@
 #   vox.fail/w/7784/...  orbit
 #   /api/world/...       refused (only the worlds use it, on localhost)
 #   /w/<id>/link         refused (worlds link to their neighbours on localhost, ADR 0005)
+#   /api/support/admit   refused (the edge Worker asks the directory this itself)
+#   /api/support/may-read refused (likewise, for a moderator's read)
 #   everything else      vox-directory on 127.0.0.1:7700
 #
 # The tunnel passes paths on unchanged; world servers answer at /w/<port>/ws as well as /ws.
@@ -43,6 +45,9 @@ ingress:
   # worlds report to the directory over localhost, never through the tunnel
   - hostname: vox.fail
     path: ^/api/world/
+    service: http_status:404
+  - hostname: vox.fail
+    path: ^/api/support/(admit|may-read)/?$
     service: http_status:404
   - hostname: vox.fail
     service: http://127.0.0.1:7700

@@ -51,7 +51,8 @@ pub const WET_CONDUCT: u16 = 4;
 /// Most parts a circuits file may list.
 pub const MAX_PARTS: usize = 256;
 /// Longest circuits file [`Rules::from_json`] reads.
-const MAX_JSON: usize = 64 * 1024;
+/// The most bytes a circuits file may hold. A signed pack's `circuits` files take the same cap.
+pub const MAX_JSON: usize = 64 * 1024;
 /// The delays a relay may have, in ticks.
 const RELAY_DELAYS: [u8; 4] = [1, 2, 4, 8];
 /// The six faces: what charge spreads to from a conductor.
@@ -853,5 +854,26 @@ mod tests {
         let id = |n: &str| u16::try_from(names.iter().position(|x| x == n).unwrap() + 1).unwrap();
         assert_eq!(r.part(id("lever_lever_u_on")).map(|p| p.kind), Some(PartKind::Source));
         assert_eq!(r.part(id("relay_relay_n_8")).map(|p| (p.delay, p.facing)), Some((8, Some(Facing::NegZ))));
+    }
+
+    #[test]
+    fn circuit_pack_lever_on_its_own_block_runs_the_solver() {
+        // a signed pack's block joins the palette after the base (id 8 here, after `stone`), and
+        // its part is named `<pack>:<name>`; the solver reads it as it reads a base lever
+        let mut names = names();
+        names.push("vox-castle:lever".to_string());
+        let text = r#"{"version": 1, "conducts_tag": "conducts", "parts": [{"name": "vox-castle:lever", "kind": "source"}]}"#;
+        let r = Rules::from_json(text, &names, &["copper".to_string()]).unwrap();
+        let pack_lever: u16 = 8;
+        assert_eq!(r.part(pack_lever).map(|p| p.kind), Some(PartKind::Source));
+        let mut f = Field::default();
+        f.put(&[[0, 0, 0]], pack_lever);
+        f.put(&row(1, 3), COPPER);
+        let mut t = Timers::default();
+        tick(&mut f, &r, &mut t, &[[0, 0, 0]], 0);
+        assert_eq!(f.charge([1, 0, 0]), 14, "the copper next to the pack lever is charged");
+        assert_eq!(f.charge([3, 0, 0]), 12, "and the charge runs on, one less a block");
+        let off = tick(&mut f, &r, &mut t, &[], 1);
+        assert!(off.iter().any(|c| matches!(c, Change::Clear { cell: [1, 0, 0] })), "{off:?}");
     }
 }

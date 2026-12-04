@@ -1,6 +1,6 @@
 # Design: the desktop launcher
 
-- **Status:** being built (phases 1 to 4 built, phase 4's workflow not yet run on a real tag; phase 5's local pack install built; see the phase list), 2026-12-01
+- **Status:** being built (phases 1 to 4 built, phase 4's workflow run for `launcher-v0.1.0`, published; phase 5's local pack install built; see the phase list), 2026-12-01
 - **Decisions:** [ADR 0007](../decisions/0007-launcher-updates-and-links.md) (release key, `vox://`)
 - **Builds on:** [signed release downloads](../help/verify-downloads.md) (`tools/release/pack.py`),
   [cloudflare-hosting.md](cloudflare-hosting.md) (the edge Worker, R2), the launch code
@@ -474,8 +474,8 @@ The directory keeps packs, next to `structures`:
 
 ## Packaging
 
-As built (`.github/workflows/launcher.yml`, `bins/vox-launcher/tauri.conf.json`; the workflow has
-not run on a real tag yet):
+As built (`.github/workflows/launcher.yml`, `bins/vox-launcher/tauri.conf.json`; the workflow ran
+for `launcher-v0.1.0`):
 
 - The workflow runs on `launcher-v*` tags, like `avatar-v*`. The tag must be `launcher-v` plus the
   version in `Cargo.toml`, which must equal `tauri.conf.json`'s.
@@ -515,7 +515,7 @@ not run on a real tag yet):
    - `VOX_TOKEN_NOSAVE` in the client.
 3. **Sign-in and profiles:** (built) the loopback flow and device credentials, the keychain, `vox://`,
    profiles as flags.
-4. **Packaging:** (built; the workflow has not run on a real tag yet) `launcher.yml` and installers;
+4. **Packaging:** (built; the workflow ran for `launcher-v0.1.0`) `launcher.yml` and installers;
    the scheme moves off the client's Info.plist.
 5. **Resource packs:** (built: `--pack`, the pack format, local install and per-profile use; not built: the registry)
 6. **Content packs:** the palette design, `required_packs`, the registry and review.
