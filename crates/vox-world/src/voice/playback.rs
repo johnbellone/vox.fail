@@ -13,6 +13,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use vox_voice::jitter::Jitter;
 use vox_voice::{Packet, RATE};
 
+use super::cpal_io::find_output;
 use super::device::{self, Slot, Status};
 
 /// Most speakers mixed at once. A new speaker past this evicts the one idle longest, so a
@@ -73,7 +74,8 @@ pub struct Playback {
 impl Playback {
     /// Starts opening the output device named `device` (a case-insensitive part of its name),
     /// or the default output when it is `None` or not found. Returns at once: [`Self::status`]
-    /// says when it is open, or why it couldn't be (no output at all, say).
+    /// says when it is open and under which device's name (the default's, after a fallback), or
+    /// why it couldn't be (no output at all, say).
     pub fn start(device: Option<&str>) -> Result<Playback, String> {
         let shared = Arc::new(Mutex::new(Shared {
             volume: 1.0,
@@ -82,8 +84,7 @@ impl Playback {
         let stop = Arc::new(AtomicBool::new(false));
         let (s, want) = (shared.clone(), device.map(str::to_string));
         let slot = device::spawn("voice-out", stop.clone(), move || {
-            let stream = open_stream(s, want.as_deref())?;
-            Ok((stream, want.unwrap_or_else(|| "the default output".into())))
+            open_stream(s, want.as_deref())
         })?;
         Ok(Playback { shared, stop, slot })
     }
@@ -168,26 +169,13 @@ pub fn output_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
-#[allow(deprecated)]
-fn open_stream(shared: Arc<Mutex<Shared>>, want: Option<&str>) -> Result<cpal::Stream, String> {
-    let host = cpal::default_host();
-    let device = match want {
-        Some(w) => {
-            let w = w.to_lowercase();
-            host.output_devices()
-                .ok()
-                .and_then(|mut it| {
-                    it.find(|d| {
-                        d.name()
-                            .map(|n| n.to_lowercase().contains(&w))
-                            .unwrap_or(false)
-                    })
-                })
-                .or_else(|| host.default_output_device())
-        }
-        None => host.default_output_device(),
-    }
-    .ok_or("no output device")?;
+/// Opens the speaker `want` names (or the default) and starts it. Returns the stream and the
+/// name of the device it opened.
+fn open_stream(
+    shared: Arc<Mutex<Shared>>,
+    want: Option<&str>,
+) -> Result<(cpal::Stream, String), String> {
+    let (device, name) = find_output(want)?;
     let config = device.default_output_config().map_err(|e| e.to_string())?;
     let ch = config.channels() as usize;
     let out_rate = config.sample_rate();
@@ -209,7 +197,7 @@ fn open_stream(shared: Arc<Mutex<Shared>>, want: Option<&str>) -> Result<cpal::S
         other => return Err(format!("unsupported output format {other:?}")),
     }?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok(stream)
+    Ok((stream, name))
 }
 
 /// Builds an output stream of sample type `T`. `conv` turns a mixed f32 sample into `T`.
