@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use vox_voice::resample::Resampler;
-use vox_voice::{Packet, Packetizer, RATE};
+use vox_voice::uplink::{Uplink, downmix};
+use vox_voice::{Packet, Packetizer};
 
 use super::device::{self, Slot, Status};
 
@@ -77,19 +77,6 @@ fn find_device(want: Option<&str>) -> Result<cpal::Device, String> {
     }
 }
 
-/// Averages each frame of interleaved samples into one mono sample. `ch == 0` gives nothing.
-fn downmix(interleaved: &[f32], ch: usize, out: &mut Vec<f32>) {
-    out.clear();
-    if ch == 0 {
-        return;
-    }
-    out.extend(
-        interleaved
-            .chunks_exact(ch)
-            .map(|fr| fr.iter().sum::<f32>() / ch as f32),
-    );
-}
-
 /// Multiplies samples by `gain`, clamped to `0..=GAIN_MAX`. A non-finite gain counts as 1.
 fn clamp_gain(gain: f32) -> f32 {
     if gain.is_finite() {
@@ -102,9 +89,10 @@ fn clamp_gain(gain: f32) -> f32 {
 /// Everything the audio callback needs; it is moved into the callback, so nothing locks for it.
 struct Feed {
     ch: usize,
-    rs: Resampler,
+    /// the device's rate, fixed for the stream
+    rate: u32,
+    up: Uplink,
     mono: Vec<f32>,
-    rate16: Vec<f32>,
     pk: Vec<Packet>,
 }
 
@@ -116,10 +104,13 @@ impl Feed {
         if gain != 1.0 {
             self.mono.iter_mut().for_each(|v| *v *= gain);
         }
-        self.rate16.clear();
-        self.rs.push(&self.mono, &mut self.rate16);
         self.pk.clear();
-        lock(&shared.packer).push(&self.rate16, &mut self.pk);
+        self.up.push(
+            &self.mono,
+            self.rate,
+            &mut lock(&shared.packer),
+            &mut self.pk,
+        );
         if self.pk.is_empty() {
             return;
         }
@@ -145,9 +136,9 @@ fn open(shared: Arc<Shared>, want: Option<String>) -> Result<(cpal::Stream, Stri
         let rate = config.sample_rate();
         let feed = Feed {
             ch,
-            rs: Resampler::new(rate, RATE),
+            rate,
+            up: Uplink::new(),
             mono: Vec::new(),
-            rate16: Vec::new(),
             pk: Vec::new(),
         };
         let cfg: cpal::StreamConfig = config.config();
@@ -251,31 +242,6 @@ impl Drop for Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn downmix_averages_each_frame() {
-        let mut out = Vec::new();
-        downmix(&[0.2, 0.4, -1.0, 1.0], 2, &mut out);
-        assert_eq!(out.len(), 2);
-        assert!((out[0] - 0.3).abs() < 1e-6);
-        assert!(out[1].abs() < 1e-6);
-    }
-
-    #[test]
-    fn downmix_mono_is_a_copy_and_zero_channels_is_empty() {
-        let mut out = Vec::new();
-        downmix(&[0.5, -0.5], 1, &mut out);
-        assert_eq!(out, vec![0.5, -0.5]);
-        downmix(&[0.5, -0.5], 0, &mut out);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn downmix_drops_a_partial_frame() {
-        let mut out = Vec::new();
-        downmix(&[1.0, 1.0, 1.0], 2, &mut out);
-        assert_eq!(out, vec![1.0]);
-    }
 
     #[test]
     fn gain_is_clamped_and_non_finite_means_unity() {

@@ -4,11 +4,13 @@
 //! - [`resample`]: a linear resampler to the wire rate.
 //! - [`jitter`]: the playout buffer that turns packets that arrive unevenly into an even stream.
 //! - [`packet`]: cuts audio into 20 ms ADPCM packets behind a silence gate, and checks packets it gets.
+//! - [`uplink`]: the microphone's way to the wire: a downmix, then the resampler, then the packetizer.
 
 pub mod adpcm;
 pub mod jitter;
 pub mod packet;
 pub mod resample;
+pub mod uplink;
 
 /// Samples a second on the wire.
 pub const RATE: u32 = 16_000;
@@ -20,3 +22,4 @@ pub const PREBUFFER: usize = (RATE as usize) * 12 / 100;
 pub const MAX_HELD: usize = (RATE as usize) * 4 / 10;
 
 pub use packet::{Packet, Packetizer};
+pub use uplink::{Uplink, downmix};

@@ -20,7 +20,8 @@ use std::sync::{
 };
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use vox_voice::{Packet, Packetizer, RATE, jitter::Jitter, resample::Resampler};
+use vox_voice::uplink::Uplink;
+use vox_voice::{Packet, Packetizer, RATE, jitter::Jitter};
 
 use crate::proto::{self, Msg};
 
@@ -178,23 +179,15 @@ impl Sender {
         std::thread::Builder::new()
             .name("voice-out".into())
             .spawn(move || {
-                // the resampler is rebuilt when the mic's rate changes; the rate is kept beside it
-                let mut rs: Option<(u32, Resampler)> = None;
-                let mut resampled: Vec<f32> = vec![];
+                // the uplink rebuilds its resampler when the mic's rate changes
+                let mut uplink = Uplink::new();
                 let mut packetizer = Packetizer::new();
                 let mut packets: Vec<Packet> = vec![];
                 while !s2.load(Ordering::Relaxed) {
                     let Ok((rate, mono)) = tap.recv_timeout(std::time::Duration::from_millis(200)) else {
                         continue;
                     };
-                    let (from, r) = rs.get_or_insert_with(|| (rate, Resampler::new(rate, RATE)));
-                    if *from != rate {
-                        *from = rate;
-                        *r = Resampler::new(rate, RATE);
-                    }
-                    r.push(&mono, &mut resampled);
-                    packetizer.push(&resampled, &mut packets);
-                    resampled.clear();
+                    uplink.push(&mono, rate, &mut packetizer, &mut packets);
                     for p in packets.drain(..) {
                         if out.send(proto::encode(&Msg::Voice(to_wire(who, p)))).is_err() {
                             return;

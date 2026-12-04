@@ -36,10 +36,11 @@ impl MicShared {
     }
     pub(crate) fn send_tap(&self, rate: u32, d: &[f32], ch: usize) {
         clips::program_mic(rate, d, ch);
+        // the shared downmix: a partial last frame is dropped, as the game's capture does
         let mono = || -> Vec<f32> {
-            d.chunks(ch.max(1))
-                .map(|c| c.iter().sum::<f32>() / c.len() as f32)
-                .collect()
+            let mut m = Vec::new();
+            vox_voice::uplink::downmix(d, ch, &mut m);
+            m
         };
         if let Ok(g) = self.tap.try_lock() {
             if let Some(tx) = g.as_ref() {
