@@ -852,6 +852,14 @@ Two rules apply to the beads they name.
 - accept: `cargo test -p vox-client` -> pass;
   `cargo check -p vox-client --target wasm32-unknown-unknown --locked` -> ok; the same measured run
   as S20, without `--bevel`, shows the same numbers as with `--bevel on` in S20.
+- **Result (2026-12-04): not started; the gate did not pass.** S20's measured run (one measured
+  `vox-client`, `VOX_FRAME_WARMUP=0`, 1,200 frames, 20 other clients with 20 distinct models at the
+  Limbo spawn, release builds, on a Radeon 890M laptop iGPU, base `3ebc84e` against S20's
+  `--bevel on`, five interleaved pairs on a quiet machine): mean 36.4 ms at the base against 39.8 ms
+  with bevels (+2.4 to +5.9 ms a pair, about +3 ms), p99 about the same (67-81 against 71-83 ms), and
+  no frame over 133 ms in either (no spike when a model is rebuilt or the atlas painted). The +3 ms
+  is far over the 0.3 ms the gate allows, so bevelled characters stay opt-in (`--bevel on`). Retry
+  on a discrete GPU, or after a cheaper mesh (fewer cut faces), before turning it on.
 
 ### S22. Docs: AGENTS.md and the module list say what is now shared
 
