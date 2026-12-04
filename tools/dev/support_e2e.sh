@@ -232,7 +232,8 @@ sys.exit(0 if ok else 1)
 PY
 
 say "5. upload and moderator fetch, through the real Worker (apps/edge/src/worker.ts)"
-E2E="$E2E" DIRECTORY="$DIRECTORY_URL" BUNDLE="$E2E/bundle.zip" bun tools/dev/support_e2e.ts check \
+bundle="$E2E/bundle.zip"
+E2E="$E2E" DIRECTORY="$DIRECTORY_URL" BUNDLE="$bundle" bun tools/dev/support_e2e.ts check \
   || FAILS=$((FAILS + 1))
 
 say "6. stop the servers this script started"

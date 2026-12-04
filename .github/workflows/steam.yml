@@ -200,8 +200,10 @@ jobs:
           strip -S target/universal/vox-client
           # the .dSYM must be for this program: the same UUID for each architecture (the Mach-O build id)
           uuids() { dwarfdump --uuid "$1" | awk '/^UUID:/ { print $2, $3 }' | sort; }
-          [ -n "$(uuids target/universal/vox-client)" ] && [ "$(uuids target/universal/vox-client)" = "$(uuids symbols/macos-universal/vox-client.dSYM)" ] \
-            || { echo "the program and its .dSYM have different UUIDs"; exit 1; }
+          prog="$(uuids target/universal/vox-client)"
+          if [ -z "$prog" ] || [ "$prog" != "$(uuids symbols/macos-universal/vox-client.dSYM)" ]; then
+            echo "the program and its .dSYM have different UUIDs"; exit 1
+          fi
           # strip -S takes the debug map out: nm -a lists its entries with type '-'
           if nm -a target/universal/vox-client | grep -q ' - '; then echo "debug map left in the program"; exit 1; fi
       # stage.sh uses GNU tools (cp --parents, realpath -m), and macOS has the BSD ones, so the
