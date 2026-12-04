@@ -13,6 +13,10 @@ DATA="${VOX_DATA:-/var/lib/vox}"
 say() { echo "supervise: $*"; }
 # Litestream holds the R2 keys; the servers don't need them
 unset LITESTREAM_ACCESS_KEY_ID LITESTREAM_SECRET_ACCESS_KEY
+# glibc gives each busy thread its own malloc arena and keeps what is freed in it: vox-host's far-tile
+# builders and world threads left a planet tile with one player at about 1.2 GB, against about 370 MB
+# with two arenas (measured 2026-12-04, docs/releases/0.4.2.md). An operator's own value wins
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 
 # Everything this script and the servers write to stderr also goes to $DATA/logs/supervise.log, for
 # the operator reading the host. It is not in a support bundle: a bundle holds no log

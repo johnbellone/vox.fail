@@ -3055,11 +3055,22 @@ impl WorldState {
         let mut buttons = Vec::new();
         let mut sensors = Vec::new();
         let size = vox_core::world::CHUNK;
+        // the ids worth a look: the circuit parts, plates and buttons. A chunk whose palette has none
+        // is skipped whole, and a cell is looked up only when its id is one. Without this every cell
+        // of every chunk was read each tick: on a planet tile (about 17,000 chunks) a tick took longer
+        // than the tick, so the world thread never caught up and its host stopped answering
+        let mut wanted = vec![false; self.cfg.palette.len() + 1];
+        for id in self.circuit_scan.iter().copied().chain(self.presses.ids()) {
+            if let Some(w) = wanted.get_mut(usize::from(id)) {
+                *w = true;
+            }
+        }
+        let wanted_id = |id: u16| wanted.get(usize::from(id)).copied().unwrap_or(false);
         for key in self.world.chunk_keys() {
             let Some(chunk) = self.world.chunk(key) else {
                 continue;
             };
-            if chunk.is_empty() {
+            if chunk.is_empty() || !chunk.palette().any(wanted_id) {
                 continue;
             }
             let origin = key.origin();
@@ -3068,6 +3079,9 @@ impl WorldState {
                     for dx in 0..size {
                         let c = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
                         let block = chunk.get(c);
+                        if !wanted_id(block) {
+                            continue;
+                        }
                         if let Some((pressed, other)) = self.presses.plate(block) {
                             plates.push((c, pressed, other));
                         }
@@ -9034,6 +9048,23 @@ mod circuit_tests {
         }
         put(s, [4, 0, z], "lamp");
         [4, 0, z]
+    }
+
+    /// The scan that skips chunks and cells with no part (`circuit_parts`) finds every part the full
+    /// scan did: a source, a door sink and a lamp sink each in its own chunk, far apart, beside a chunk
+    /// of plain stone and one of wire (a conductor, which the scan leaves out).
+    #[test]
+    fn circuit_scan_finds_the_parts_in_their_chunks_and_skips_the_rest() {
+        let mut s = open_with("scan", false);
+        put(&mut s, [0, 0, 0], "gen");
+        put(&mut s, [70, 0, 0], "oak_door_n_shut_low");
+        put(&mut s, [0, 0, 70], "lamp");
+        put(&mut s, [140, 0, 0], "stone");
+        put(&mut s, [0, 0, 140], "wire");
+        let scan = s.circuit_parts();
+        assert_eq!(scan.sources, vec![[0, 0, 0]], "the generator is a source");
+        assert_eq!(scan.sinks, vec![[70, 0, 0]], "the door is the one sink a door grid is made of");
+        assert!(scan.plates.is_empty() && scan.buttons.is_empty() && scan.sensors.is_empty());
     }
 
     #[test]
