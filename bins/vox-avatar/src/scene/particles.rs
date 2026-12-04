@@ -123,7 +123,7 @@ pub struct Particles {
     shapes: HashMap<&'static str, Handle<Mesh>>,
     mats: HashMap<(u32, bool), Handle<StandardMaterial>>,
     count: usize,
-    rng: u32,
+    rng: vox_art::Rng,
     timers: HashMap<&'static str, f32>,
 }
 
@@ -179,7 +179,7 @@ impl Particles {
             shapes: HashMap::new(),
             mats: HashMap::new(),
             count: 0,
-            rng: 0x2545_f491,
+            rng: vox_art::Rng::new(0x2545_f491),
             timers: HashMap::new(),
         }
     }
@@ -224,13 +224,10 @@ impl Particles {
     }
 
     fn r(&mut self) -> f32 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 17;
-        self.rng ^= self.rng << 5;
-        (self.rng & 0xFF_FFFF) as f32 / 16_777_216.0
+        self.rng.unit()
     }
     fn range(&mut self, a: f32, b: f32) -> f32 {
-        a + (b - a) * self.r()
+        self.rng.range(a, b)
     }
 }
 

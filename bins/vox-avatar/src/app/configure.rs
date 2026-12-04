@@ -133,7 +133,7 @@ pub(crate) fn configure(app: &mut App, args: &Args) {
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default(),
         next_dart: 1.0,
-        rng: 0x9E3779B97F4A7C15,
+        rng: vox_art::Rng::new(0x9E37_79B9_7F4A_7C15),
         background,
         transparent_window: args.transparent,
         framing: saved

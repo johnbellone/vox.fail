@@ -36,6 +36,11 @@ impl Rng {
     pub fn unit(&mut self) -> f32 {
         (self.next_u64() >> 40) as f32 * (1.0 / (1u32 << 24) as f32)
     }
+
+    /// A number in `[lo, hi)`, built from `unit`, so it never reaches `hi`.
+    pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.unit()
+    }
 }
 
 #[cfg(test)]
@@ -66,6 +71,15 @@ mod tests {
         for _ in 0..1000 {
             let x = rng.unit();
             assert!((0.0..1.0).contains(&x));
+        }
+    }
+
+    #[test]
+    fn range_stays_in_bounds() {
+        let mut rng = Rng::new(42);
+        for _ in 0..1000 {
+            let x = rng.range(2.0, 3.0);
+            assert!((2.0..3.0).contains(&x));
         }
     }
 }
