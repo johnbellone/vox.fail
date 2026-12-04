@@ -65,6 +65,12 @@ fn main() {
     }
     // a support bundle is made before the log opens: opening it moves vox.log to vox.prev.log
     #[cfg(not(target_arch = "wasm32"))]
+    if args.iter().any(|a| a == "--support-bundle" || a.starts_with("--support-bundle=")) && flag_path(&args, "--support-bundle").is_none() {
+        // as the servers do: a bare flag is a mistake, not a request to start the game
+        eprintln!("--support-bundle needs a path: --support-bundle <file.zip>");
+        std::process::exit(2);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(out) = flag_path(&args, "--support-bundle") {
         std::process::exit(match applog::support_bundle(&out) {
             Ok(bytes) => {

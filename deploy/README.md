@@ -192,7 +192,7 @@ Set once in the repository:
 Not signed yet: Windows has no Authenticode certificate, so SmartScreen warns about the
 installer. The macOS app is signed and notarised only when the five Apple secrets `steam.yml`'s
 macOS job uses are all set; otherwise it is built unsigned and the log says so. The workflow
-has not run on a real tag yet.
+has run for `launcher-v0.1.0`, which is published.
 
 ### Data, backups and restores
 
