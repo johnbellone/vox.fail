@@ -8,7 +8,7 @@ Related: [world-network.md](world-network.md) (the atlas), [world-scaling.md](wo
 (generated terrain, stored edits, weather in two layers), [world-format.md](world-format.md)
 (levels as files), [biomes.md](biomes.md), [far-field-octree.md](far-field-octree.md),
 [ADR 0004](../decisions/0004-seamless-transitions.md) (the fall), [ADR 0005](../decisions/0005-traversing-servers.md)
-(the border margin).
+(the border margin), [planet-graph.md](planet-graph.md) (proposed: sites and roles on the planet).
 
 ## Summary
 
