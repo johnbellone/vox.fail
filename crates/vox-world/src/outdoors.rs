@@ -1372,6 +1372,61 @@ fn biome_fog_tint(tint: Vec3) -> Vec3 {
     (Vec3::ONE + (tint - Vec3::ONE) * BIOME_FOG_STRENGTH).max(Vec3::ZERO)
 }
 
+/// The camera's exposure in EV100 at noon: Bevy's own default, so a noon sky looks as it always did.
+const EXPOSURE_NOON_EV100: f32 = bevy::camera::Exposure::EV100_BLENDER;
+/// The sky's ambient light at noon (`earth_with_sun`: 250 + 550 when the sun is high).
+const AMBIENT_NOON: f32 = 800.0;
+/// Stops of exposure per stop of ambient light. Ambient, not the key light, drives it: the key is
+/// the sun until it sets and then the moon (`earth_with_sun` takes the larger), so the key's lux jumps
+/// from 5 to 150 within the hour after sunset, while ambient falls smoothly. Half a stop per stop
+/// keeps dusk and night darker than noon after the tonemapper, which lifts dim values.
+const EXPOSURE_SLOPE: f32 = 0.5;
+
+/// The camera's exposure (EV100) for a sky. Less ambient light, a higher EV100, so a darker image:
+/// the reverse of a camera stopping down for bright light, on purpose (see [`EXPOSURE_SLOPE`]). Noon's
+/// value is Bevy's default. The result is held within two stops of noon's: a guard for an ambient of
+/// 0 or a huge one, which no sky makes (the bound is reached at a sixteenth of noon's ambient).
+/// Limbo keeps noon's value: its one white is authored as it is, with no sun to follow.
+pub fn exposure_ev100(look: &SkyLook) -> f32 {
+    if look.style == Style::Limbo {
+        return EXPOSURE_NOON_EV100;
+    }
+    let ambient = look.ambient.max(1.0);
+    (EXPOSURE_NOON_EV100 + EXPOSURE_SLOPE * (AMBIENT_NOON / ambient).log2())
+        .clamp(EXPOSURE_NOON_EV100 - 2.0, EXPOSURE_NOON_EV100 + 2.0)
+}
+
+/// Marks a camera whose exposure and colour grade follow the sky ([`exposure_ev100`], [`grade_for`]).
+/// The avatar app's camera does not carry it, so its look does not change.
+#[derive(Component, Debug, Default)]
+pub struct SkyGrade;
+
+/// A colour grade for a sky style: lift, gamma and gain on the shadows, midtones and highlights, and
+/// saturation after the tonemapper. Bevy applies these in the tonemapping pass it already runs, so
+/// the grade costs no extra pass or texture (a 3D LUT would need one of each). Kept close to neutral:
+/// the values are a few hundredths, which is a grade, not a filter.
+pub fn grade_for(style: Style) -> bevy::render::view::ColorGrading {
+    use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection};
+    // (shadow lift, midtone gamma, highlight gain, saturation after tonemapping)
+    let (lift, gamma, gain, saturation) = match style {
+        Style::Earth => (0.0, 1.0, 1.0, 1.04),
+        // the one white: left as it is
+        Style::Limbo => (0.0, 1.0, 1.0, 1.0),
+        // the dark fog lifts its blacks a little, so the islands do not sink into black
+        Style::Islands => (0.02, 1.0, 0.98, 0.95),
+        // a storm: the midtones a little darker (gamma below 1 darkens them), and grey
+        Style::Sea => (0.0, 0.95, 0.97, 0.9),
+        Style::Orbit => (0.0, 1.0, 1.0, 1.05),
+    };
+    let section = |lift: f32, gamma: f32, gain: f32| ColorGradingSection { lift, gamma, gain, ..default() };
+    ColorGrading {
+        global: ColorGradingGlobal { post_saturation: saturation, ..default() },
+        shadows: section(lift, 1.0, 1.0),
+        midtones: section(0.0, gamma, 1.0),
+        highlights: section(0.0, 1.0, gain),
+    }
+}
+
 /// Every frame in a world: the clock, the key light, the sky dome, the environment map, the
 /// haze, and the lamps and fires.
 #[allow(clippy::too_many_arguments)]
@@ -1390,6 +1445,7 @@ pub fn update(
     mut pool: Query<(&mut PointLight, &mut Transform, &mut Visibility), (With<PoolLight>, Without<DirectionalLight>, Without<SkyDome>)>,
     extras: FrameExtras,
     biome: Option<Res<crate::biomes::BiomeHere>>,
+    mut graded: Query<(&mut bevy::camera::Exposure, Option<&mut bevy::render::view::ColorGrading>), (With<SkyGrade>, With<crate::WorldCamera>)>,
     mut commands: Commands,
 ) {
     if !w.active() {
@@ -1519,6 +1575,20 @@ pub fn update(
         look.ground *= fog;
         look.lux *= b.light;
         look.visibility *= b.haze;
+    }
+    // the exposure and the grade follow the sky as it is now (biome included). A camera without the
+    // grade (the browser and mobile levels) keeps none, so it pays nothing new for it.
+    let ev100 = exposure_ev100(&look);
+    let grade = grade_for(look.style);
+    for (mut exposure, colour) in &mut graded {
+        if exposure.ev100 != ev100 {
+            exposure.ev100 = ev100;
+        }
+        if let Some(mut c) = colour
+            && *c != grade
+        {
+            *c = grade.clone();
+        }
     }
     w.hours = out.hours;
     let Ok((cam, cam_t)) = cams.single() else { return };
@@ -2198,6 +2268,34 @@ mod tests {
         assert!((planet_hour(&p, -512, 720.0) - 12.0).abs() < 1e-3);
         // east of the last tile is the first tile again
         assert_eq!(planet_hour(&p, -512 + 4096, 0.0), planet_hour(&p, -512, 0.0));
+    }
+
+    #[test]
+    fn exposure_follows_the_light_but_not_all_of_it() {
+        let ev = |h: f32| exposure_ev100(&sky_at(Style::Earth, h));
+        // 17.7, not 18.2: by 18.2 the sun is below the horizon and the fill is already at its
+        // night floor, so dusk and night would be the same input
+        let (noon, dusk, night) = (ev(12.0), ev(17.7), ev(0.0));
+        // what the exposure itself does to the picture: `Exposure::exposure` is exp2(-ev100)/1.2,
+        // so a higher ev100 is a darker frame. Dusk and night must be stopped down against noon,
+        // and this says so whatever the fill does (a test on the fill's own fall would pass even
+        // with the sign reversed).
+        let stop = |h: f32| 2f32.powf(-exposure_ev100(&sky_at(Style::Earth, h)));
+        assert!(stop(17.7) < stop(12.0) && stop(0.0) < stop(12.0), "noon {} dusk {} night {}", stop(12.0), stop(17.7), stop(0.0));
+        // noon keeps the default; dusk and night are stopped down, not compensated back to noon's grey
+        assert!((noon - EXPOSURE_NOON_EV100).abs() < 1e-4, "noon keeps the default: {noon}");
+        assert!(dusk > noon && night > noon, "ev100 noon {noon} dusk {dusk} night {night}");
+        // the clamp: no ambient at all, and far more than any sky makes, stay within two stops
+        let mut dark = sky_at(Style::Earth, 12.0);
+        dark.ambient = 0.0;
+        let mut bright_sky = sky_at(Style::Earth, 12.0);
+        bright_sky.ambient = 1e9;
+        for look in [dark, bright_sky] {
+            let e = exposure_ev100(&look);
+            assert!(e.is_finite() && (e - EXPOSURE_NOON_EV100).abs() <= 2.0, "clamped: {e}");
+        }
+        // Limbo keeps noon's value whatever its light
+        assert_eq!(exposure_ev100(&sky_at(Style::Limbo, 12.0)), EXPOSURE_NOON_EV100);
     }
 
     #[test]
