@@ -340,6 +340,12 @@ Proposals live in `docs/design/`. Read the relevant one before large changes:
   [far-march-pass.md](docs/design/far-march-pass.md) (the ray-march pass),
   [far-bench-2026-11-28.md](docs/design/far-bench-2026-11-28.md) (why the march is off),
   [render-hot-path.md](docs/design/render-hot-path.md) (measured meshing costs).
+- The look (proposed, nothing built): [teardown-look-and-light.md](docs/design/teardown-look-and-light.md)
+  (how close to Teardown we could get, in four tiers, with measured frame costs: the renderer is
+  CPU-bound, so grading and light are cheap and finer voxels are not), and
+  [natural-light-art-direction.md](docs/design/natural-light-art-direction.md) (the second
+  opinion, from an art director: the dark worlds are filled brighter than a sunny afternoon, and
+  that one number is first).
 - [vehicles.md](docs/design/vehicles.md) (proposed, ADR 0006): vehicles simulated by their driver.
 - [planet.md](docs/design/planet.md) (built, ADR 0008): the yard becomes `home`, a generated
   planet of tiles wrapping east to west (generator layers, places, edits-only storage), the view
