@@ -590,12 +590,13 @@ fn day_sun(hours: f32) -> Vec3 {
 /// so dawn and dusk come where the sun really is (a planet's, from its latitude and season).
 fn earth_with_sun(sun: Vec3) -> SkyLook {
     let alt = sun.y;
-    let day = smooth(-0.08, 0.22, alt);
     let low = 1.0 - smooth(0.0, 0.32, alt);
     let dusk = low * smooth(-0.22, 0.02, alt);
     let night = 1.0 - smooth(-0.24, -0.02, alt);
-    let day_zen = Vec3::new(0.16, 0.36, 0.88);
-    let day_hor = Vec3::new(0.6, 0.76, 0.95);
+    // a warmer horizon and a less saturated zenith than the engine's stock sky, so the air reads
+    // as air and the sky stops competing with cloth and emissives (docs/design/light.md 0.3)
+    let day_zen = Vec3::new(0.30, 0.46, 0.78);
+    let day_hor = Vec3::new(0.72, 0.78, 0.86);
     let dusk_zen = Vec3::new(0.18, 0.22, 0.5);
     let dusk_hor = Vec3::new(1.1, 0.48, 0.22);
     let night_zen = Vec3::new(0.005, 0.009, 0.028);
@@ -623,7 +624,10 @@ fn earth_with_sun(sun: Vec3) -> SkyLook {
         lux,
         key,
         night,
-        ambient: 450.0 + 350.0 * day,
+        // the fill follows the sun's height, not the clock: 800 at noon, about 294 with the sun 5
+        // degrees up, and 250 at night. The floor is 250, not 450, so a night is darker than a sunny
+        // afternoon; the first draft's 450 floor could not reach dusk (docs/design/light.md 0.1).
+        ambient: 250.0 + 550.0 * smooth(0.0, 0.5, alt),
         visibility: 520.0 - 260.0 * night,
         moons: [moon, None, None],
         altitude_km: 0.0,
@@ -928,7 +932,9 @@ fn sea_at(hours: f32) -> SkyLook {
         lux: 520.0,
         key: dir,
         night: 1.0,
-        ambient: 900.0,
+        // 220, not 900: the dark sea was filled about twice as brightly as a sunny afternoon, so its
+        // moon could not key the water (docs/design/light.md 0.1)
+        ambient: 220.0,
         visibility: 120.0,
         moons: [Some(moon), None, None],
         altitude_km: 0.0,
@@ -959,7 +965,9 @@ fn islands_at(hours: f32) -> SkyLook {
         lux: 420.0,
         key: pale.dir,
         night: 1.0,
-        ambient: 1600.0,
+        // 350, not 1600: the islands were filled about twice as brightly as a sunny afternoon, so
+        // their pale moon (the key light) could not key anything (docs/design/light.md 0.1)
+        ambient: 350.0,
         visibility: 95.0,
         moons: [Some(pale), Some(red), Some(cold)],
         altitude_km: 0.0,
@@ -1353,6 +1361,17 @@ pub struct FrameExtras<'w> {
     detail: Option<Res<'w, Detail>>,
 }
 
+/// How far a biome's air tint is pushed from white. It was 1.0 (the tint as `data/biomes.json`
+/// gives it, applied once); it is 1.25, so walking from meadow into forest turns the air green and
+/// into ash wastes bronze (docs/design/light.md 0.4).
+const BIOME_FOG_STRENGTH: f32 = 1.25;
+
+/// A biome's air tint with its distance from white multiplied by [`BIOME_FOG_STRENGTH`]. Clamped
+/// at zero, so a tint in the data cannot make the air negative.
+fn biome_fog_tint(tint: Vec3) -> Vec3 {
+    (Vec3::ONE + (tint - Vec3::ONE) * BIOME_FOG_STRENGTH).max(Vec3::ZERO)
+}
+
 /// Every frame in a world: the clock, the key light, the sky dome, the environment map, the
 /// haze, and the lamps and fires.
 #[allow(clippy::too_many_arguments)]
@@ -1494,9 +1513,10 @@ pub fn update(
     let mut look = out.sky();
     // the biome you're in tints the sky and the haze, and changes the light and how far you see
     if let Some(b) = biome.as_deref() {
+        let fog = biome_fog_tint(b.fog);
         look.zenith *= b.sky;
-        look.horizon *= b.sky * b.fog;
-        look.ground *= b.fog;
+        look.horizon *= b.sky * fog;
+        look.ground *= fog;
         look.lux *= b.light;
         look.visibility *= b.haze;
     }
@@ -2194,6 +2214,30 @@ mod tests {
     }
 
     #[test]
+    fn the_yard_hour_and_clouds_match_in_both_files() {
+        // data/levels/yard.json and data/worlds/yard/world.ron carry the same settings (the
+        // one-time conversion compares them); at 17.6 the sun is about 4.9 degrees up, low enough for
+        // a warm light and long shadows (docs/design/light.md 0.2)
+        let base = crate::files::base();
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(base.join("data/levels/yard.json")).unwrap()).unwrap();
+        assert_eq!(json["world"]["time"].as_f64(), Some(17.6));
+        assert_eq!(json["world"]["clouds"].as_f64(), Some(0.25));
+        let ron = std::fs::read_to_string(base.join("data/worlds/yard/world.ron")).unwrap();
+        assert!(ron.contains("\"time\": 17.6,") && ron.contains("\"clouds\": 0.25,"), "world.ron must match yard.json");
+        let alt = sky_at(Style::Earth, 17.6).sun.y.asin().to_degrees();
+        assert!((alt - 4.9).abs() < 0.3, "sun {alt} degrees up");
+    }
+
+    #[test]
+    fn the_biome_air_tint_is_pushed_further() {
+        // forest's air is [0.86, 0.95, 0.86] in data/biomes.json: 1 + (t - 1) * 1.25 is [0.825, 0.9375, 0.825]
+        let f = biome_fog_tint(Vec3::new(0.86, 0.95, 0.86));
+        assert!((f - Vec3::new(0.825, 0.9375, 0.825)).abs().max_element() < 1e-5, "{f:?}");
+        assert_eq!(biome_fog_tint(Vec3::ONE), Vec3::ONE);
+        assert_eq!(biome_fog_tint(Vec3::new(-2.0, 0.5, 0.5)).x, 0.0);
+    }
+
+    #[test]
     fn limbo() {
         // endless white: bright pale light all round, no sun, no moons
         let v = sky_at(Style::Limbo, 16.5);
@@ -2247,6 +2291,26 @@ mod tests {
         assert!(m.dir.y > 0.05 && m.dir.y < 0.3, "{}", m.dir);
         assert_eq!(v.key, m.dir);
         assert!(sky_colour(&v, m.dir).length() > sky_colour(&v, Vec3::X).length() * 2.0);
+    }
+
+    #[test]
+    fn the_ambient_fill_is_pinned() {
+        // docs/design/light.md 0.1: the dark worlds' fill is half what it was, so their moons key
+        // something; a change to these numbers has to be made on purpose
+        assert_eq!(sky_at(Style::Islands, 16.5).ambient, 350.0);
+        assert_eq!(sky_at(Style::Sea, 0.0).ambient, 220.0);
+        // earth: 250 + 550 * smooth(0, 0.5, sin(elevation)) (docs/design/light.md 0.1). Pinned by the
+        // sun's elevation, not the clock: noon (72 degrees, sin 0.951) is 800; 5 degrees up (sin
+        // 0.0872, smooth 0.0806) is 294.3; below the horizon is 250.
+        let fill = |deg: f32| {
+            let e = deg.to_radians();
+            earth_with_sun(Vec3::new(e.cos(), e.sin(), 0.0)).ambient
+        };
+        assert!((fill(72.0) - 800.0).abs() < 1e-3, "noon {}", fill(72.0));
+        assert!((fill(5.0) - 294.3).abs() < 0.5, "5 degrees up {}", fill(5.0));
+        assert!((fill(-10.0) - 250.0).abs() < 1e-3, "night {}", fill(-10.0));
+        assert!((sky_at(Style::Earth, 12.0).ambient - 800.0).abs() < 1e-3);
+        assert!((sky_at(Style::Earth, 0.0).ambient - 250.0).abs() < 1e-3);
     }
 
     #[test]
