@@ -71,11 +71,22 @@ the sun rather than with the clock:
 
 ```rust
 // outdoors.rs, earth_with_sun
-ambient: 450.0 + 350.0 * smooth(-0.1, 0.3, alt),
+ambient: 250.0 + 550.0 * smooth(0.0, 0.5, alt),
 ```
 
-At the yard's new hour (below) that lands near 300 instead of near 500, which is what gives dusk
-its contrast.
+The arithmetic, with `alt` the sine of the sun's elevation. (The first draft of this note said
+`450.0 + 350.0 * smooth(-0.1, 0.3, alt)` and claimed it lands near 300 at dusk. It cannot: its
+floor is 450. The writer of bead `vox-lo1.1` caught that, and these are the numbers that hold.)
+
+| the sun | `alt` | today | proposed |
+| --- | --- | --- | --- |
+| noon | 0.95 | 800 | 800 |
+| 18° up (the yard's old hour) | 0.31 | 800 | 622 |
+| 5° up (the yard's new hour) | 0.087 | 655 | **294** |
+| night | below 0 | 450 | 250 |
+
+Noon is unchanged, dusk falls to about a third of it, and the night fill falls with it, which is
+the point: a night darker than an afternoon.
 
 **Risk.** Interiors. With the fill down, the inside of the yard's brick house is too dark to read,
 because nothing propagates light through a doorway. The authored answer for part 0 is a placed
