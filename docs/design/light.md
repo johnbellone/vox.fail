@@ -178,17 +178,33 @@ not share code.
 
 ## 1.4 Palette anchors
 
-From `data/materials.json`, the natural materials cluster between about 0.12 and 0.31 luminance
-(`grass_meadow` ~0.12, `dirt_earth` ~0.15, `gravel_pebbles` ~0.20, `sand_beach` ~0.31) with no
-anchor black and only cloth as an anchor light. Two additions and one correction:
+The first draft of this note said the palette has no anchor black and only cloth as an anchor
+light, and asked for two new materials. **Measured over all 148 rows of `data/materials.json`, that
+is wrong**, and the anchors are already there:
 
-- one near-black material (`charcoal` or `pitch`) around `[0.02, 0.02, 0.03]`;
-- one off-white (`chalk` or `lime_wash`) around `[0.86, 0.86, 0.83]`;
-- the most saturated cloths brought down about 15 % at authoring. With no bounced light, a fully
-  saturated surface reads as a sticker, because nothing around it picks up its hue.
+| end | material | luminance |
+| --- | --- | --- |
+| dark | `obsidian_dark` | 0.011 |
+| dark | `cloth_black`, `stucco_black`, `clay_black` | 0.017 |
+| light | `stucco_white`, `cloth_white`, `clay_white` | 0.871 |
+| light | `tile_white` | 0.940 |
 
-Materials are generated (`tools/assets/build_materials.py`), so this is a source change and a
-regeneration, never a hand edit of the output.
+So no new material is added. What the measurement does show is the saturation: the colour sets run
+to 0.74 to 0.82 in sRGB HSV where the palette's median is 0.38, and with no bounced light a fully
+saturated surface reads as a sticker, because nothing around it picks up its hue.
+
+The change is therefore one line of arithmetic applied to the colour sets' tints: **pull each 15 %
+toward its own luminance**, which keeps the luminance exactly and takes the saturation down (orange
+0.82 to 0.67, red 0.77 to 0.68). It covers all four sets that share the colour names — `cloth_`,
+`stucco_`, `clay_` and `glass_*_tint` — plus the three gem blocks and `ice_clear`, which are
+variants of the same kind. The greys (white, light grey, grey, black) keep their tints: they carry
+no saturation to lose, and two of them are the anchors above.
+
+A colour variant shares its base's texture and differs only by a linear tint, which the shader
+multiplies in (`build_materials.py index`: a row's `average` is the base photo's linear average
+times the tint). So this is a **data** change in `data/materials/sources.json` and the generated
+`data/materials.json`: no map is rebuilt and no texture byte moves. The averages are recomputed
+exactly as `index` computes them, from the base rows.
 
 ## 1.5 What part 1 must show
 
