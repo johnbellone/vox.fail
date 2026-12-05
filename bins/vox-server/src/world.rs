@@ -1670,6 +1670,9 @@ impl WorldState {
             return bye("the world is full");
         }
         let id = conn as u32;
+        // a world with no sign-in takes the name as it comes (`connection::admit`), so it is made
+        // fit to show here: blank, all spaces or all control characters all become `player <id>`
+        let name = crate::connection::clean(&name, 24);
         let name = if name.is_empty() { format!("player {id}") } else { name };
         // the view is centred on where they really start (a fresh client guesses before it knows
         // the spawn), so what joining sends is what is round them
