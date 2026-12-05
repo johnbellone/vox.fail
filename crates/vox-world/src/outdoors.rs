@@ -1396,6 +1396,18 @@ pub fn exposure_ev100(look: &SkyLook) -> f32 {
         .clamp(EXPOSURE_NOON_EV100 - 2.0, EXPOSURE_NOON_EV100 + 2.0)
 }
 
+/// The world's three directional lights, by their marks. A named query for the same reason as
+/// [`GradedCameras`]: [`update`] is at Bevy's limit of sixteen parameters, and the inline form
+/// trips clippy's complex-type lint (which it did before this alias, on the line below).
+type StudioLights<'w, 's> =
+    Query<'w, 's, (Entity, &'static mut DirectionalLight, &'static mut Transform, Has<KeyLight>, Has<FillLight>, Has<RimLight>)>;
+
+/// The cameras whose exposure and grade follow the sky: a named query, so [`update`] stays inside
+/// Bevy's limit of sixteen system parameters and clippy's complex-type lint. The grade is optional
+/// because the browser and mobile levels carry none (`bins/vox-client/src/lib.rs`).
+type GradedCameras<'w, 's> =
+    Query<'w, 's, (&'static mut bevy::camera::Exposure, Option<&'static mut bevy::render::view::ColorGrading>), (With<SkyGrade>, With<crate::WorldCamera>)>;
+
 /// Marks a camera whose exposure and colour grade follow the sky ([`exposure_ev100`], [`grade_for`]).
 /// The avatar app's camera does not carry it, so its look does not change.
 #[derive(Component, Debug, Default)]
@@ -1439,13 +1451,13 @@ pub fn update(
     mut images: ResMut<Assets<Image>>,
     mut sky_mats: ResMut<Assets<SkyMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut lights: Query<(Entity, &mut DirectionalLight, &mut Transform, Has<KeyLight>, Has<FillLight>, Has<RimLight>)>,
+    mut lights: StudioLights,
     cams: Query<(Entity, &Transform), (With<crate::WorldCamera>, Without<DirectionalLight>, Without<SkyDome>, Without<PoolLight>)>,
     mut domes: Query<&mut Transform, (With<SkyDome>, Without<DirectionalLight>, Without<PoolLight>)>,
     mut pool: Query<(&mut PointLight, &mut Transform, &mut Visibility), (With<PoolLight>, Without<DirectionalLight>, Without<SkyDome>)>,
     extras: FrameExtras,
     biome: Option<Res<crate::biomes::BiomeHere>>,
-    mut graded: Query<(&mut bevy::camera::Exposure, Option<&mut bevy::render::view::ColorGrading>), (With<SkyGrade>, With<crate::WorldCamera>)>,
+    mut graded: GradedCameras,
     mut commands: Commands,
 ) {
     if !w.active() {
