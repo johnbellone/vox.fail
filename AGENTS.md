@@ -340,6 +340,11 @@ Proposals live in `docs/design/`. Read the relevant one before large changes:
   [far-march-pass.md](docs/design/far-march-pass.md) (the ray-march pass),
   [far-bench-2026-11-28.md](docs/design/far-bench-2026-11-28.md) (why the march is off),
   [render-hot-path.md](docs/design/render-hot-path.md) (measured meshing costs).
+- Light (designed, reviewed, nothing built): [light.md](docs/design/light.md) — part 0 the
+  authored values (the dark worlds are filled brighter than a sunny afternoon), part 1 grading,
+  part 2 a per-cell sky and block light field at protocol 18, with the bound that keeps it off the
+  world thread; the oracle's review is
+  [light-oracle-review-2026-12-04.md](docs/design/light-oracle-review-2026-12-04.md).
 - The look (proposed, nothing built): [teardown-look-and-light.md](docs/design/teardown-look-and-light.md)
   (how close to Teardown we could get, in four tiers, with measured frame costs: the renderer is
   CPU-bound, so grading and light are cheap and finer voxels are not), and
