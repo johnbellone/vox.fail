@@ -355,6 +355,8 @@ Proposals live in `docs/design/`. Read the relevant one before large changes:
   places sites (groups and members with roles, as world-graph `intent` nodes) from a per-world
   vocabulary, draws each role's stock recipe at once, and Claude refines them ahead of players into
   checked, reviewed recipes stored once per planet; the generator stays generic, the words are data.
+  Weather: the local simulation runs only on tiles with players (Live / Coarse / Stopped), each tile
+  under a regime the vocabulary picks for its area; sites read the formula's climate.
 - [vehicles.md](docs/design/vehicles.md) (proposed, ADR 0006): vehicles simulated by their driver.
 - [planet.md](docs/design/planet.md) (built, ADR 0008): the yard becomes `home`, a generated
   planet of tiles wrapping east to west (generator layers, places, edits-only storage), the view

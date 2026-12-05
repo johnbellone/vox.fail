@@ -336,6 +336,10 @@ was kept catches up nothing. Measured once, in release: a week's catch-up on a 3
 the planet's `Formula` (200 × 200 planet) takes about 27 ms (`week_catch_up_timing`, ignored by
 default).
 
+Proposed next ([planet-graph.md](planet-graph.md#weather)): step the local simulation only while
+players are in the tile (a coarse catch-up once a minute otherwise), and let a world's vocabulary
+choose a weather regime per area.
+
 ### Later: the global simulation
 
 A coarse simulation (2D, cells of the planet map) owned by `vox-host`, stepped continuously,

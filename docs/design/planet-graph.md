@@ -1,4 +1,4 @@
-# Design: the planet graph, generated markers and refinement by Claude
+# Design: the planet graph, generated markers, weather by presence, and refinement by Claude
 
 Status: **proposed** · 2026-12-05 · nothing built. Bead: `vox-d7v`.
 
@@ -32,6 +32,12 @@ expands it locally and no model is called again.
 The role is a gameplay fact in `vox-core`, whether or not its art has been refined. The game can
 know where the smithy is before anyone has drawn it.
 
+**Weather** follows the same pattern of a cheap function everywhere and detail only where it's
+needed. The planet's weather formula covers the whole planet and costs nothing until it is read.
+A tile runs its own local simulation **only while players are in it**. Which simulation (its
+**regime**) depends on the area, chosen by the world's vocabulary. Sites read the formula's
+climate when they are planned, so a snowy village gets steep roofs.
+
 ```
 seed + planet.ron + the world's vocabulary.json       (pure, same everywhere, never stored)
   └─ planet map (40 ms) ─ sites::plan (generic) ─ groups ─ members with roles  ── markers
@@ -56,6 +62,8 @@ Taken with the owner on 2026-12-05:
 | When does Claude run? | **Ahead of players**, in a background tool, never on the world thread. |
 | Who accepts a result? | A **person at first**, in a review queue; automatic acceptance only later, per role. |
 | What is the role for, beyond art? | A **gameplay fact** in `vox-core`, known from generation. |
+| When does local weather simulate? | **Only on tiles with players in them.** Everywhere else the planet formula stands in. |
+| Can areas have different weather? | Yes: each tile runs a **regime** the world's vocabulary picks for its area; seams meet on the formula. |
 
 Choices this note makes that the owner can still change:
 
@@ -280,6 +288,132 @@ through the `vox-forge` tools world-graph-and-art.md defines (`graph_summary`, `
 - **Spend is bounded** by the per-run budget, by library reuse, and by refining only near players.
   Which model to use stays a setting of the tool.
 
+## Weather
+
+### What is built today
+
+- **The planet formula** (`vox-core::planet::sky`, behind `PlanetWeather`): climate, season, time
+  of day, wind bands, moving highs and lows, rain, snow, storms and blizzards, as a deterministic
+  function of map column and planet time. Nothing runs until something reads it.
+- **The local simulation** (`vox-core::weather`): each planet tile's air on a grid of at most
+  64 × 64 columns (`MAX_FORCED_SIDE`), pulled towards the formula's sky every 10 s, with open edges
+  that take the formula's air. It drives fog, cloud, rain, snow on tops, wet ground, lightning and
+  the wind that flames and water follow.
+- **Catch-up** (`Weather::catch_up`): a tile that wakes walks from when it was saved to now in
+  600-second steps, reading the sky on a coarse 4 × 4 grid, at most a week. A week takes about
+  27 ms (planet.md).
+- **The gap.** A running world steps its weather on every tick, every 0.5 s (`WEATHER_STEP`),
+  whether anyone is there or not (`world.rs`, `Event::Tick`). `vox-host --keep` tiles (the landing
+  tile, Limbo) and tiles inside their `--idle-stop` grace simulate air nobody is breathing. The
+  measured cost is about 530 ms for 100 forced steps of a 32 × 10 × 32 grid (planet.md), about
+  5 ms a step. At two steps a second that's around 1% of a core per tile: an estimate from that
+  test, to measure on the host.
+
+### Three modes, by presence
+
+Each running tile's weather is in one of three modes:
+
+| Mode | When | What runs | Cost |
+| --- | --- | --- | --- |
+| **Live** | At least one player is in the tile | The full local simulation, stepped every 0.5 s, keyframes every 15 s (`KEYFRAME_EVERY`) | About 1% of a core (estimate) |
+| **Coarse** | The tile runs but has no players: kept, watched, or in its idle grace | Once a minute, `catch_up` from the last reading to now, then one keyframe | Far under the 27 ms a week costs |
+| **Stopped** | The world isn't running | Nothing; it catches up on the next open, as now | None |
+
+- **Presence means players, not watchers.** A watcher (the front page's live view) sees the
+  Coarse field, which is always current to within a minute. Raising a watched tile to Live is a
+  setting for later if the picture needs it.
+- **Hysteresis.** A tile goes Coarse 60 s after its last player leaves, so walking out and back in
+  doesn't flip it. Going Live first runs `catch_up` to now (milliseconds), then fine steps resume,
+  so a player never arrives into stale air.
+- **The block-state simulations follow.** Snow on tops (`snow.step`) and wet ground (`wet.step`)
+  read the weather. In Coarse they run once a minute with the coarse field. Snow cover is caught
+  up as on waking. Wet ground isn't caught up today (planet.md), so it holds still while Coarse:
+  the same known gap, no new one.
+- **Lightning** needs a Live tile. Strikes are rolled once a second of simulation time, and with
+  nobody there to see a strike or the fire it lights, an empty tile gets none. This also means no
+  fire starts unseen in an empty village.
+- **Neighbours and the far field read the formula, not the simulation.** A player looking across
+  a tile edge sees the neighbour's ground, but the weather around them is their own tile's. The far
+  field's clouds don't read the sky yet (planet.md). Nothing about presence changes either.
+
+Cost then scales with **occupied tiles, not the planet's size**. Simulating all 40,000 tiles of the
+default 200 × 200 planet would be hundreds of cores by the estimate above. Fifty occupied tiles is
+around half a core, and the rest of the planet is a function nobody pays for until it's read.
+
+### Regimes: different simulations for different areas
+
+A **regime** is how a tile's local weather is simulated. As with sites, the engine is generic and
+the choice is data.
+
+- **The engine has a closed, append-only list of models.** The first is `standard`, today's
+  `vox-core::weather` physics. Later models are appended, never renumbered, and each must take the
+  same forcing and keep the same open edges. Candidates are dust (dry, windy deserts), ash fall
+  (the ash wastes biome) and sea spray (coasts and the dark sea). None is designed yet.
+- **A regime is a model plus its numbers**: grid cell size and height (within `MAX_FORCED_SIDE`),
+  step interval, how hard the forcing pulls, and which effects run (snow on tops, wet ground,
+  lightning, lightning fires). Every number has a range and is clamped like `Params::sane`.
+- **The world's vocabulary maps areas to regimes**, in a `weather` section:
+
+```json
+"weather": {
+  "regimes": [
+    { "id": "temperate", "model": "standard" },
+    { "id": "alpine", "model": "standard", "step_s": 1.0, "effects": ["snow", "lightning"] },
+    { "id": "still", "model": "standard", "step_s": 2.0, "effects": [] }
+  ],
+  "areas": [
+    { "when": { "biome_tag": "mountain" }, "regime": "alpine" },
+    { "when": { "group": "village" }, "regime": "temperate" },
+    { "when": {}, "regime": "temperate" }
+  ]
+}
+```
+
+- **One regime per tile**, chosen deterministically: the first `areas` rule that matches the tile,
+  read from the dominant biome over the same 4 × 4 coarse grid catch-up uses, and from whether a
+  group of a given type stands in the tile. Rules are tried in order and the last one should match
+  everything. A world without a `weather` section runs `standard` everywhere, which is today's
+  behaviour.
+- **Seams meet on the formula.** Neighbouring tiles may run different regimes because each
+  tile's open edges already take the formula's air, so the formula is the common boundary. When
+  neighbours start swapping edge columns over the link (`vox-7jh.2`, not built), they swap only
+  between tiles of the same model and fall back to the formula across a regime change.
+- **Hand-built worlds** keep their single periodic grid and climate, as now.
+- **Clients follow the tile.** The tile's regime id goes in the settings the client already reads
+  for the planet, so the client forces its keyframes with the same model. A client that doesn't
+  know a model id keeps the keyframe's air unforced, as it already does for a grid that's too big.
+
+### Weather and sites
+
+- **Climatology from the formula.** When a tile is planned, `sites::plan` samples the formula at
+  the tile's centre over one planet year: 12 months × 4 times of day, 48 reads. From those it keeps
+  the mean temperature, the share of snow, the mean rain, the share of storms and the mean wind.
+  It's deterministic, because the formula is.
+- **New needs, appended to the closed list:** `snowy`, `wet`, `dry`, `windy`, `stormy`, each a band
+  over that climatology. A vocabulary can then place a windmill where it is `windy`, or keep camps
+  out of `stormy` cells.
+- **Stock variants by climate.** A role may list variants (`{ "when": { "snowy": true }, "stock":
+  "recipes/house-snow.recipe.json" }`), so the stock drawing already suits the place before any
+  refinement.
+- **Claude gets the climatology** with the marker's context, in words and numbers ("snow a third of
+  the year, storms in summer, wind from the west"), so it can choose steep roofs, raised floors,
+  shade or walls against the wind.
+- **Buildings are blocks, so the weather already reaches them.** Snow settles on roofs, rain wets
+  ground, icicles hang from snowy eaves, and lightning can strike the tallest top. Whether a
+  generated building may catch fire from lightning is an open question below: generated
+  settlements are not plots, so today's `may_burn` rule would let them burn.
+
+### What changes in code
+
+- `vox-server` `world.rs`, `Event::Tick`: step the weather (and lightning) only in Live; in Coarse,
+  run `catch_up` once a minute and send a keyframe; switch on player join and leave, with the
+  60-second hysteresis. This needs no sites and can ship first.
+- `vox-core::weather`: a `Regime` (model id plus clamped numbers) taken by `with_grid` and the
+  forcing, with `standard` matching today's numbers exactly, so existing tests and timings stand.
+- The vocabulary's `weather` section, its checks, and the per-tile choice in `vox-core` (used by
+  the server and the client).
+- `sites::plan`: the climatology, the new needs, stock variants.
+
 ## Gameplay
 
 The role belongs to `vox-core`, so the server knows it whether or not the art is refined:
@@ -297,6 +431,9 @@ The role belongs to `vox-core`, so the server knows it whether or not the art is
 | Laying a tile's sites on open | < 20 ms (the open must stay inside planet.md's 50 ms wake budget) |
 | Buildings per tile | at most 32 (plus their roads); a graph far under 4,096 nodes |
 | `planet::column` | unchanged (about 70 ns): sites don't touch it |
+| Weather, Live tile | about 1% of a core (estimate from planet.md's measured test; to measure) |
+| Weather, Coarse tile | one `catch_up` a minute: well under 1 ms |
+| Climatology for a tile's plan | 48 formula reads: well under 1 ms |
 | Settlements on the default 200 × 200 planet | a few per hundred tiles, from `settlement_permille` |
 
 ## Testing
@@ -315,9 +452,28 @@ The role belongs to `vox-core`, so the server knows it whether or not the art is
 - **Edits:** a stored chunk wins over a stock or refined building.
 - **Refinement:** recipes from the model that break each check fail with the expected reasons;
   nothing unreviewed reaches the planet store.
+- **Weather modes:** a tile with no players makes no fine steps and no lightning; one coarse
+  catch-up a minute keeps it within a minute of the formula; a joining player's first keyframe
+  matches a tile that stayed Live (within a tolerance); the 60-second hysteresis holds.
+- **Regimes:** `standard` gives bit-identical results to today's simulation; a regime change between
+  two tiles shows no jump at the shared edge beyond what the formula has; an unknown model id is
+  refused in the vocabulary and kept unforced on the client.
 - **Pictures:** `planet_map` gains `sites.png` (settlements over the biome map) for review.
 
 ## Phases
+
+Weather by presence (W1) needs nothing else here and is the first thing worth building: it saves
+host time today.
+
+- **W1. Weather by presence:** Live, Coarse and Stopped in `vox-server`, the hysteresis, lightning
+  in Live only, tests. No change to the simulation itself.
+- **W2. Regimes:** `Regime` in `vox-core::weather` with `standard`, the vocabulary's `weather`
+  section, the per-tile choice, the client following it.
+- **W3. Climate in sites:** the climatology, the new needs, stock variants, Claude's context
+  (with phases 1 and 4 below).
+- **W4. New models:** dust, ash fall, sea spray, each designed on its own when a world wants it.
+
+Sites and refinement:
 
 1. **Sites in `vox-core`:** `planet::sites` (needs, scoring, groups, layout), the vocabulary
    format and its checks, the home vocabulary, `sites::VERSION`, the new `planet.ron` numbers,
@@ -334,6 +490,12 @@ The role belongs to `vox-core`, so the server knows it whether or not the art is
 
 ## Open questions
 
+- Does a watched tile (the front page) need Live weather to look right, or is Coarse enough?
+- May lightning set a generated building on fire? Generated settlements aren't plots, so today
+  `may_burn` allows it. Options: a vocabulary flag per role, a world setting, or treating site
+  footprints like plots for strikes only.
+- With `weather: Simulation` (planet.md's later global simulation), Coarse tiles would read the
+  global field instead of the formula. The modes don't change.
 - Settlement density and sizes: set by looking at `sites.png` on a few seeds, as biomes were.
 - Is the closed list of needs enough? It grows by appending, like `Kind`. A need that only one
   game wants (near lava, under a cliff) is the test case.
