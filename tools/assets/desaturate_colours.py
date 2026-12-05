@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """The one-time pass that made the colour sets less saturated (light part 1, bead vox-lo1.5): pull the colour sets' tints 15 per cent toward their own
 luminance, in data/materials/sources.json, and write the same change into data/materials.json's
-tint and average columns. It was run once; it is kept so the change can be read and repeated.
+tint and average columns. It was run once, and it is **not idempotent**: running it again pulls another 15 per cent from
+tints that have already been pulled. It is kept as the record of what was done, not as a step to
+repeat.
 
 A colour variant shares its base's texture and differs only by a linear tint (build_materials.py's
 `index`: average = the base photo's linear average times the tint), so this is a data change: no
@@ -17,6 +19,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 PULL = 0.15
 GREYS = {"white", "light_grey", "grey", "black"}
+# Glass's and ice's blocks draw their faces from a tile in the atlas, not from the material, so their
+# manifest tint is never read: changing it would move no pixel. They are left out (see light.md 1.4).
+TILE_DRAWN = {"ice_clear"}
 
 
 def luminance(c):
@@ -43,7 +48,7 @@ def main():
         # glass's variants are named `glass_<colour>_tint`, so the trailing word comes off first
         suffix = name.split("_", 1)[1] if "_" in name else name
         suffix = suffix[: -len("_tint")] if suffix.endswith("_tint") else suffix
-        if suffix in GREYS:
+        if suffix in GREYS or name in TILE_DRAWN or name.endswith("_tint"):
             continue
         old = [float(c) for c in entry["tint"]]
         new = desaturated(old)
